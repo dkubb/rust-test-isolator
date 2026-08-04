@@ -23,7 +23,11 @@ members = [".", "fixture-harness"]
 
 [dependencies]
 clap = { version = "4.6.5", features = ["derive"] }
+proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 syn = { version = "3.0.3", features = ["full"] }
+
+[dev-dependencies]
+fixture-harness = { path = "fixture-harness", version = "0.1.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

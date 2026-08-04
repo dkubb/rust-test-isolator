@@ -21,6 +21,9 @@ use rust_test_isolator::failure::Failure;
 use std::process::ExitCode;
 // The source-discovery dependencies are library concerns; the thin
 // binary links them only through the library crate.
+#[cfg(test)]
+use fixture_harness as _;
+use proc_macro2 as _;
 use syn as _;
 
 fn main() -> ExitCode {

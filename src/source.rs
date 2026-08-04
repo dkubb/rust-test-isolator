@@ -10,3 +10,7 @@
 /// Configuration activity for `cfg` and `cfg_attr` predicates.
 #[path = "source/config.rs"]
 pub mod config;
+
+/// Owned byte spans, classification, and structured identity.
+#[path = "source/index.rs"]
+pub mod index;
