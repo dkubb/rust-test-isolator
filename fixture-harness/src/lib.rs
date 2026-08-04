@@ -10,6 +10,9 @@
 
 #![forbid(unsafe_code)]
 
+/// Candidate Git probe vectors and their captured behavior.
+pub mod capture;
+
 /// Deterministic minimal Cargo package fixtures.
 pub mod package;
 
