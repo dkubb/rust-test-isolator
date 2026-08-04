@@ -38,7 +38,12 @@ ratified decisions before building the product around them.
 
 ### 0.1. Establish the Documentation Baseline
 
-Proposed commit: `Document the Rust Test Isolator design`
+Delivered commits:
+
+1. `Add Rust test isolator idea`
+2. `Add Rust test isolator architecture`
+3. `Add Rust test isolator implementation plan`
+4. `Add Rust test isolator overview`
 
 - Add `README.md` and the three-document authority hierarchy.
 - Record every user decision from the design conversation.
