@@ -356,6 +356,7 @@ name = "rust-test-isolator"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "syn 3.0.3",
 ]
 
 [[package]]

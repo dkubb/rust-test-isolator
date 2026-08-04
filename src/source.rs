@@ -1,0 +1,12 @@
+//! Rust source discovery of ARCHITECTURE Section 7.
+//!
+//! This module carries the Stage 0.4 proof spike: it probes whether
+//! `syn` with span locations yields exact owned byte spans, stable
+//! module and owner identity, and complete active/inactive/unknown
+//! configuration outcomes for the supported source matrix
+//! (ARCHITECTURE Section 15, blocker 2). Every capability claim here
+//! is backed by an executable test against deterministic fixtures.
+
+/// Configuration activity for `cfg` and `cfg_attr` predicates.
+#[path = "source/config.rs"]
+pub mod config;

@@ -19,6 +19,9 @@ use clap::Parser as _;
 use rust_test_isolator::cli::Cli;
 use rust_test_isolator::failure::Failure;
 use std::process::ExitCode;
+// The source-discovery dependencies are library concerns; the thin
+// binary links them only through the library crate.
+use syn as _;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
