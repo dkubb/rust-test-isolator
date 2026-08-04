@@ -15,7 +15,10 @@ use crate::cli::Mode;
 use core::fmt;
 
 /// One typed, user-visible refusal.
-#[non_exhaustive]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the taxonomy of ARCHITECTURE Section 11.2 is closed per schema version: adding a refusal must break every match"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
     /// The requested mode is specified but not yet implemented; nothing

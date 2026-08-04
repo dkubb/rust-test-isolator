@@ -52,8 +52,11 @@ const LIBRARY: &str = "//! Fixture library following the adopted test convention
      }\n";
 
 /// The deterministic minimal Cargo package fixture.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "the fixture description is workspace-internal test support: a new field must break every constructor"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct Minimal;
 
 impl Minimal {
