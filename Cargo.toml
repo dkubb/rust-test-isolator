@@ -10,6 +10,11 @@ publish = false
 categories = ["command-line-utilities", "development-tools::testing"]
 keywords = ["git", "testing", "cli"]
 
+[[bin]]
+name = "rust-test-isolator"
+path = "src/bin/rust-test-isolator.rs"
+test = false
+
 [lints]
 workspace = true
 

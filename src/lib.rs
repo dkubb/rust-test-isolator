@@ -1,12 +1,15 @@
 //! Shared library modules for the `rust-test-isolator` binary.
 //!
-//! The crate exposes the command surface so the thin binary entrypoint
-//! can call into testable logic. The design is specified in
-//! `docs/IDEA.md` and `docs/ARCHITECTURE.md`; the staged build order
-//! lives in `docs/PLAN.md`. No product behavior exists yet beyond
-//! `--help` (PLAN Stage 0.2).
+//! The crate exposes the command surface and failure taxonomy so the
+//! thin binary entrypoint can call into testable logic. The design is
+//! specified in `docs/IDEA.md` and `docs/ARCHITECTURE.md`; the staged
+//! build order lives in `docs/PLAN.md`. No product behavior exists yet
+//! beyond `--help` and a typed not-implemented exit (PLAN Stage 0.2).
 
 #![forbid(unsafe_code)]
 
 /// The command-line surface of ARCHITECTURE Section 3.
 pub mod cli;
+
+/// The failure taxonomy of ARCHITECTURE Section 11.2.
+pub mod failure;
