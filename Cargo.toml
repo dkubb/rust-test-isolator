@@ -16,6 +16,9 @@ workspace = true
 [workspace]
 members = ["."]
 
+[dependencies]
+clap = { version = "4.6.5", features = ["derive"] }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 warnings = "deny"

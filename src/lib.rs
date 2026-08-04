@@ -1,8 +1,12 @@
 //! Shared library modules for the `rust-test-isolator` binary.
 //!
-//! The design is specified in `docs/IDEA.md` and
-//! `docs/ARCHITECTURE.md`; the staged build order lives in
-//! `docs/PLAN.md`. The crate carries no modules yet: this is the
-//! strict scaffold every later stage compiles under (PLAN Stage 0.2).
+//! The crate exposes the command surface so the thin binary entrypoint
+//! can call into testable logic. The design is specified in
+//! `docs/IDEA.md` and `docs/ARCHITECTURE.md`; the staged build order
+//! lives in `docs/PLAN.md`. No product behavior exists yet beyond
+//! `--help` (PLAN Stage 0.2).
 
 #![forbid(unsafe_code)]
+
+/// The command-line surface of ARCHITECTURE Section 3.
+pub mod cli;
