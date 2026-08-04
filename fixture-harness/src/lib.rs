@@ -21,3 +21,6 @@ pub mod scenario;
 
 /// Deterministic scratch Git repositories.
 pub mod scratch;
+
+/// Ratified Git selector mechanics.
+pub mod selector;
