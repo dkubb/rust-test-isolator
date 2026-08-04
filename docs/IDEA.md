@@ -192,7 +192,9 @@ The tool MUST record the initial `HEAD` and the current checkout inputs used by
 discovery and verification. It MUST NOT refuse solely because the index,
 tracked working tree, untracked paths, or ignored paths differ from `HEAD`.
 It MUST fail with a stale-input error if `HEAD` or a recorded input changes
-during the invocation.
+during the invocation. The recorded inputs are the executed bytes: the `HEAD`
+commit and the captured checkout snapshot. An index-only change during the
+invocation does not alter executed bytes and is not drift.
 
 All child build and verification artifacts MUST be redirected to
 invocation-owned directories outside the repository. Pre-existing ignored

@@ -206,13 +206,27 @@ stability checks.
 All Git calls use argument vectors. No selector enters a shell program. Object
 IDs returned by Git are parsed and then used for later calls.
 
+The checkout snapshot is a Git tree object built under an invocation-owned
+index file: `read-tree HEAD`, then `add --all`, then `write-tree`, using the
+repository's object store but never its real index. This capture is
+deterministic (identical checkout bytes yield an identical tree OID), includes
+non-ignored untracked paths, excludes ignored paths, and excludes index-only
+staged content. The recorded inputs for drift checking are the `HEAD` commit
+OID and this snapshot tree OID, recorded for every dispatch including explicit
+ranges; postflight recomputes both and any difference is a stale-input
+failure. An index-only change made mid-invocation is not drift, because the
+executed bytes did not change.
+
 ### 6.2. Selector Semantics
 
 `HEAD` is a `CurrentChange` selector. The adapter first asks whether tracked
 working-tree bytes differ from the `HEAD` tree or any non-ignored untracked path
-exists. Ordinary staged changes participate because their bytes remain in the
-working tree; an index-only value that is absent from the working tree does not
-become executed source.
+exists; the probe is exactly that pair (worktree-vs-`HEAD` differences plus
+untracked presence), so the index never participates. Ordinary staged changes
+participate because their bytes remain in the working tree; an index-only
+change — whether its value is absent from the working tree or the working tree
+still holds the `HEAD` bytes — dispatches clean, does not become executed
+source, and never enters the snapshot.
 
 When pending checkout changes exist, the before snapshot is the `HEAD` tree and
 the after snapshot is the captured current checkout. Untracked paths are
@@ -226,9 +240,17 @@ the complete fast-forward requires an explicit base.
 
 An explicit selector has the form `<start>..<end>` or `<start>..`. The adapter
 normalizes an omitted end to `HEAD`, resolves and peels both expressions to
-commits, and requires the end object ID to equal the current `HEAD`. It requires
-the start to be a strict ancestor of `HEAD`; equality is an identity-empty
-range, and a valid non-ancestor is refused. The selected change is the endpoint
+commits (`rev-parse --verify <expr>^{commit}`: annotated tags peel to their
+commits, so a tag end that peels to `HEAD` is accepted; blobs and trees
+refuse; an unresolvable expression such as `HEAD^1` at a root commit refuses
+with no special casing), and requires the end object ID to equal the current
+`HEAD`. It requires the start to be a strict ancestor of `HEAD`; equality is an
+identity-empty range, and a valid non-ancestor is refused. Strictness is two
+checks in order, because `merge-base --is-ancestor` treats equal commits as
+ancestors: the identity-empty refusal fires on object-ID equality first, then
+the ancestor probe decides the non-ancestor refusal. The probe's exit statuses
+must be distinguished: 1 means not an ancestor; greater than 1 is an
+operational error, never a refusal. The selected change is the endpoint
 tree diff from the start commit to `HEAD`. Pending checkout changes may affect
 execution and current-source mapping but do not widen an explicit range's
 hunks.
@@ -247,7 +269,13 @@ coalesced.
 
 Normalization is deterministic: paths use repository-relative byte ordering,
 ranges use start/end ordering, and functions deduplicate by `FunctionId` after
-historical mapping succeeds.
+historical mapping succeeds. A normalized change carries the name-status kind
+(added, deleted, modified, or a rename with its score; unknown status letters
+fail closed) plus zero-context hunks keyed by the after path (the before path
+for deletes). Pure renames carry zero hunks; untracked additions surface as
+additions from absence. Production normalization must also handle Git's
+quoted-path output and binary modifications, which the spike fixtures
+deliberately did not exercise.
 
 ## 7. Rust Function Discovery
 
@@ -606,11 +634,15 @@ drift is not.
 
 The following are blockers, ordered before broad implementation:
 
-1. **Selector mechanics.** Prove dirty and clean `HEAD` dispatch, checkout
-   snapshot diffs including untracked additions, first-parent merge behavior,
-   empty-tree root behavior, explicit endpoint tree diffs, omitted and aliased
-   ends, strict-ancestor checks, empty-range refusal, renames, and deletes with
-   real Git fixtures.
+1. **Selector mechanics.** RATIFIED by the Stage 0.3 spike: dirty and clean
+   `HEAD` dispatch, checkout snapshot diffs including untracked additions,
+   first-parent merge behavior, empty-tree root behavior, explicit endpoint
+   tree diffs, omitted and aliased ends, two-step strict-ancestor checks,
+   empty-range refusal, renames, and deletes are proven with real Git fixtures
+   and a reference resolver in `fixture-harness` (`selector::resolve`), which
+   Stage 2 implements against as its parity oracle. Remaining production
+   obligations: distinguish `merge-base` operational errors from refusals,
+   quoted-path output, binary hunks, and a rename-with-modification fixture.
 2. **Source-adapter sufficiency.** Determine whether `syn` plus validated cfg
    evaluation yields complete owned byte spans, stable module/owner identity,
    and correct active/inactive/unknown results for the supported source matrix,
@@ -637,9 +669,12 @@ The following are blockers, ordered before broad implementation:
     every verification adapter use the IDEA-defined default features, host
     target, test profile, and owning package/target without configuration
     drift; include built-in, feature, and unsupported custom cfg fixtures.
-12. **Snapshot mechanics.** Prove stable capture of dirty tracked and untracked
-    inputs, ignored configuration visibility, external child outputs, and
-    postflight input-drift detection with real Git fixtures.
+12. **Snapshot mechanics.** RATIFIED by the Stage 0.3 spike: capture is a
+    tree object written under an invocation-owned index (Section 6.1), proven
+    deterministic, untracked-inclusive, ignored-exclusive, index-exclusive,
+    and real-index-preserving; postflight drift detection over the recorded
+    (`HEAD` OID, snapshot tree OID) pair is fixtured, including the
+    index-only-staging non-drift corollary.
 
 No affected stage should be marked implemented merely because a happy-path
 command worked once. Each spike ends in a captured fixture, a documented
