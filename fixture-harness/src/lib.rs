@@ -34,6 +34,9 @@ pub mod scratch;
 /// Ratified Git selector mechanics.
 pub mod selector;
 
+/// Deterministic Rust source fixtures for the source-mapping spike.
+pub mod source;
+
 /// The supported tool-version table and preflight probe.
 pub mod versions;
 
