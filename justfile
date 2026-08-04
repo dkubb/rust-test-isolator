@@ -13,7 +13,7 @@ check:
     cargo check --quiet
 
 # Full CI validation pipeline; ends by asserting the tree stayed clean
-ci: fmt-check lint test coverage deny docs-lint assert-clean
+ci: assert-inline-tests fmt-check lint test coverage deny docs-lint assert-clean
 
 # Clean build artifacts
 clean:
@@ -144,6 +144,18 @@ coverage:
 # Report property-test coverage (proptests modules only; not gating)
 coverage-property:
     CARGO_TARGET_DIR=target/coverage-target cargo coverage-property
+
+# Assert unit and property tests live inline with the code under test
+assert-inline-tests:
+    #!/usr/bin/env -S bash --noprofile --norc -o errexit -o errtrace -o nounset -o pipefail
+
+    stray="$(find src fixture-harness/src -name 'tests.rs' -o -name 'proptests.rs')"
+    if [[ -n "$stray" ]]; then
+      echo 'Error: tests must live inline with the code under test.' >&2
+      echo 'Move these back into a mod tests/proptests block:' >&2
+      echo "$stray" >&2
+      exit 1
+    fi
 
 # Assert working tree is clean
 assert-clean:

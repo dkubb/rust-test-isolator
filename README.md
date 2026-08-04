@@ -30,10 +30,10 @@ The full repository gate is one entry point:
 just ci
 ```
 
-It runs formatting checks, the Clippy wall, unit and property tests,
-doctests, the zero-uncovered coverage thresholds, dependency and license
-auditing, and the Markdown lint. The gate must pass from a clean clone and
-must leave the worktree clean. Required tools beyond the pinned Rust
-toolchain: `just`, `cargo-nextest`, `cargo-llvm-cov`, `cargo-deny`,
-`mado`, and `python3`, which runs the coverage gate's uncovered-count
-post-check.
+It runs the inline test-layout check, formatting checks, the Clippy wall,
+unit and property tests, doctests, the zero-uncovered coverage thresholds,
+dependency and license auditing, and the Markdown lint. The gate must pass
+from a clean clone and must leave the worktree clean. Required tools beyond
+the pinned Rust toolchain: `just`, `cargo-nextest`, `cargo-llvm-cov`,
+`cargo-deny`, `mado`, and `python3`, which runs the coverage gate's
+uncovered-count post-check.
