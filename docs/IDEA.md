@@ -109,13 +109,17 @@ The initial product accepts no Cargo feature, target-triple, profile, or
 package-selection overrides. It uses default features, the host target, the
 test profile, and the Cargo package and target that own each changed function.
 The same effective build configuration MUST govern source discovery, test
-inventory, and verification. A changed function that is inactive or otherwise
-unverifiable under that configuration is a refusal, not a vacuous pass.
+inventory, and verification. A changed function that is inactive under that
+configuration is a recognized non-targeting skip. An active function whose
+test contract or verification cannot be proved still refuses rather than
+producing a vacuous pass.
 
 The initial source language is Rust. The tool targets source-level free
 functions and implementation methods that can be mapped unambiguously to the
-repository's contract-test convention. Unsupported syntax and ambiguous
-identity are refusals, not guesses.
+repository's contract-test convention. Syntactically valid constructs that do
+not target one of those supported current functions are skipped rather than
+refused. Invalid Rust syntax and ambiguous identity remain refusals, not
+guesses.
 
 The adopted test convention is:
 
@@ -134,7 +138,8 @@ The tool has three mutually exclusive verification modes:
 - coverage mode: run unit and property tests in separate isolated coverage
   tasks for each target function and require zero uncovered target functions,
   lines, regions, and branches in both classes; and
-- mutation mode: run target-scoped mutation testing against unit tests.
+- mutation mode: run target-scoped mutation testing in separate isolated unit
+  and property tasks for each target function.
 
 Coverage mode and mutation mode MUST NOT be selected together. This is a
 command-surface simplification, not a claim that mutation results logically
@@ -224,21 +229,29 @@ is verified once.
 ### 5.2. Function Discovery
 
 The tool MUST parse Rust source on both sides of each selected diff and MUST
-map every changed production Rust hunk to current source functions before any
-verification command runs.
+classify every changed production Rust hunk before any verification command
+runs. Changed ranges owned by supported current functions become targets;
+recognized valid Rust constructs that cannot target one are skipped.
 
 The discovery algorithm MUST include a function's signature, attributes, and
 body in its owned source span. A hunk that intersects several functions MUST
 target all of them.
 
-A changed production hunk that cannot be assigned to a supported function, a
-deleted function with no current target, a macro-generated function, or a
-historical identity that cannot be mapped uniquely into the current checkout
-MUST fail closed. Test-only hunks, non-Rust paths, and Rust hunks containing
-only parser-confirmed semantically inert whitespace or non-documentation
-comments MAY be ignored after they are classified explicitly; they MUST NOT be
-mistaken for production targets. Documentation comments and attributes are not
-semantically inert under this rule.
+Every syntactically valid selected Rust change MUST be admissible. Recognized
+non-targeting constructs — including structure definitions and fields,
+module-level items, macros, functions inactive under the effective build
+configuration, and deleted functions with no current target — MUST be skipped,
+not refused. A mixed hunk or change set MUST still select every supported
+current function it touches. When every selected change is non-targeting, the
+tool MUST produce the explicit `empty_selection` outcome from Section 5.4.
+
+Rust source that cannot be read or parsed, a normalized hunk that cannot be
+located in that source, and a historical identity that maps ambiguously into
+the current checkout MUST fail closed. Test-only hunks, non-Rust paths, and
+Rust hunks containing only parser-confirmed semantically inert whitespace or
+non-documentation comments MAY be skipped after they are classified
+explicitly; they MUST NOT be mistaken for production targets. Documentation
+comments and attributes owned by a supported function still target it.
 
 Source locations, display strings, and mutant names MUST NOT serve as the
 canonical function identity. They are allowed only as checked projections of
@@ -274,10 +287,11 @@ a coverage or mutation claim.
 Every selected test MUST pass. Zero selected tests, skipped required tests,
 runner startup failure, or an unparseable runner result MUST fail the task.
 
-When every selected hunk is classified as ignorable and no production function
-is targeted, the tool MUST emit an explicit `empty_selection` aggregate summary
-and MAY exit zero if the recorded repository state is unchanged. That outcome
-MUST state that no function verification was performed.
+When no supported current function is targeted, including when every selected
+Rust change is a recognized non-targeting construct, the tool MUST emit an
+explicit `empty_selection` aggregate summary and MAY exit zero if the recorded
+repository state is unchanged. That outcome MUST state that no function
+verification was performed.
 
 ### 5.5. Coverage Verification
 
@@ -310,25 +324,33 @@ coverage-tool versions MUST be pinned and verified before execution.
 
 ### 5.6. Mutation Verification
 
-Mutation mode MUST scope candidate mutants to the target function before
-execution and MUST use the function's unit contract set as the gating tests.
-Property-test mutation sensitivity MAY be measured later, but it is not part of
-the initial gate.
+Mutation mode MUST create two tasks per target function: one using only the
+function's unit contract set and one using only its property contract set. Both
+tasks MUST scope the same candidate mutants to the target function before
+execution. Their build artifacts, outcome reports, and verdicts MUST remain
+isolated and MUST NOT be merged.
+
+The unit and property tasks MUST each independently have zero surviving and
+zero unaccounted in-scope mutants. A passing result from one test class MUST NOT
+compensate for a failing result from the other; property-test mutation
+sensitivity is part of the initial gate.
 
 For a public target function, only mutants attributed to that function are in
-scope. A mutant killed only by another public function's tests is a miss,
-because incidental mutation coverage is not permitted.
+scope for both tasks. A mutant killed only by another public function's tests
+is a miss in that test class, because incidental mutation coverage is not
+permitted.
 
-For a private target function, in-scope mutants MUST be tested through the
-containing source module's public unit-contract sets. A private function that
-cannot be reached and killed through a public contract is either unsupported or
-dead code; the tool MUST NOT create a direct private-test convention to make it
-pass.
+For a private target function, each task MUST test in-scope mutants through the
+containing source module's public contract sets for that task's test class. A
+private function that cannot be reached and killed through a public contract is
+either unsupported or dead code; the tool MUST NOT create a direct private-test
+convention to make it pass.
 
-Every in-scope mutant MUST be accounted for as caught, unviable, timed out, or
-surviving according to an explicit policy. Surviving mutants and unaccounted
-outcomes MUST fail. The initial policy for unviable and timed-out mutants MUST
-be resolved by a proof spike before mutation mode is declared complete.
+Within each test class, every in-scope mutant MUST be accounted for as caught,
+unviable, timed out, or surviving according to an explicit policy. Surviving
+mutants and unaccounted outcomes MUST fail that class independently. The initial
+policy for unviable and timed-out mutants MUST be resolved by a proof spike
+before mutation mode is declared complete.
 
 ### 5.7. Parallelism and Failure Collection
 
@@ -350,6 +372,12 @@ The command has a meaningful streaming result. Standard output MUST therefore
 contain JSONL only: one versioned object per task observation followed by one
 aggregate summary object. Human-readable progress, warnings, and errors belong
 on standard error.
+
+Skipped-construct diagnostics MUST be silent by default. With `--verbose`, the
+tool MUST render every skipped Rust construct to standard error in a
+deterministic order with its source path, construct description, and owned
+byte range. Enabling verbosity MUST NOT add prose to standard output or change
+the JSONL verdict.
 
 Every failure object MUST state what was checked, what was found, the exact
 function and test class, the external command and tool version, and the next
@@ -388,6 +416,9 @@ The initial product does not:
 - generate tests, repair code, or rewrite test modules;
 - infer semantic contracts from arbitrary test names;
 - support languages other than Rust;
+- expand a change through a rust-analyzer or type/call dependency graph;
+- fall back to whole-crate verification when precise function targeting
+  selects nothing;
 - implement a Rust compiler, LLVM coverage engine, custom instrumentation, or
   per-monomorphization coverage proof;
 - provide MC/DC enforcement;
