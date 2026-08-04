@@ -13,6 +13,9 @@
 /// Candidate Git probe vectors and their captured behavior.
 pub mod capture;
 
+/// The cargo-llvm-cov and LLVM coverage JSON contracts.
+pub mod coverage;
+
 /// The cargo-nextest inventory and exact-selection contracts.
 pub mod nextest;
 
