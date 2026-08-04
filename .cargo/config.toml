@@ -1,0 +1,25 @@
+[alias]
+clippy-all = ["clippy", "--workspace", "--all-features", "--all-targets", "--tests"]
+fmt-all = ["fmt", "--all"]
+test-all = [
+  "nextest",
+  "run",
+  "--all-features",
+  "--workspace",
+  "--cargo-quiet",
+  "--show-progress",
+  "none",
+  "--status-level",
+  "fail",
+  "--final-status-level",
+  "fail",
+  "--success-output",
+  "never",
+]
+test-doc = ["test", "--doc", "--all-features", "--workspace"]
+
+[build]
+rustflags = ["--forbid", "unsafe_code", "--deny", "warnings"]
+
+[env]
+CLIPPY_CONF_DIR = { value = ".cargo", relative = true }
