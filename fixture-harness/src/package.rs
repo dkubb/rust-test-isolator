@@ -71,8 +71,8 @@ impl Minimal {
     /// pairs in install order.
     #[inline]
     #[must_use]
-    pub fn files(&self) -> Vec<(&'static str, &'static str)> {
-        vec![("Cargo.toml", MANIFEST), ("src/lib.rs", LIBRARY)]
+    pub const fn files(&self) -> [(&'static str, &'static str); 2] {
+        [("Cargo.toml", MANIFEST), ("src/lib.rs", LIBRARY)]
     }
 
     /// Writes every fixture file into the repository's working tree.
@@ -124,10 +124,8 @@ mod tests {
 
         #[test]
         fn emits_the_convention_shaped_package() {
-            let files = Minimal::new().files();
-            let paths: Vec<&str> = files.iter().map(|&(path, _)| path).collect();
-            assert_eq!(paths, ["Cargo.toml", "src/lib.rs"]);
-            let &(_, library) = files.last().expect("the file set must not be empty");
+            let [(manifest_path, _), (library_path, library)] = Minimal::new().files();
+            assert_eq!([manifest_path, library_path], ["Cargo.toml", "src/lib.rs"]);
             assert_eq!(
                 library,
                 "//! Fixture library following the adopted test convention.\n\
