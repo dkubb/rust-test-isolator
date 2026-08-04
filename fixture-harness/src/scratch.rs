@@ -287,7 +287,7 @@ mod tests {
     }
 
     mod git {
-        use super::{Repo, greeting};
+        use super::{GREETING_OID, Repo, greeting};
 
         #[test]
         fn lists_history_newest_first_in_stable_order() {
@@ -300,7 +300,7 @@ mod tests {
                 .expect("the fixture commit must succeed");
             assert_eq!(
                 repo.git(&["log", "--format=%H"]).expect("the log must run"),
-                format!("{farewell}\n056b839e8c6589ce77e343257d3512670bc276ef")
+                format!("{farewell}\n{GREETING_OID}")
             );
         }
 
