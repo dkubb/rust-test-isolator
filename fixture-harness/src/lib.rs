@@ -13,6 +13,9 @@
 /// Candidate Git probe vectors and their captured behavior.
 pub mod capture;
 
+/// The cargo-nextest inventory and exact-selection contracts.
+pub mod nextest;
+
 /// Deterministic minimal Cargo package fixtures.
 pub mod package;
 
