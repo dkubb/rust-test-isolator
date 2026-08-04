@@ -1,0 +1,650 @@
+# Rust Test Isolator Architecture
+
+Status of This Memo
+
+This document specifies the initial architecture of Rust Test Isolator. It is
+subordinate to [IDEA.md](IDEA.md). Decisions marked "proof spike" are not yet
+adopted implementation facts: implementation MUST resolve them with executable
+evidence before the affected mode is considered complete.
+
+Abstract
+
+Rust Test Isolator is a deterministic Rust CLI. It converts one change selector
+anchored at the current Git `HEAD` into changed Rust functions, maps each
+function to exact unit and property-test contracts, plans isolated tasks,
+delegates execution to existing Rust tools, parses their structured output,
+and emits JSONL evidence. The `HEAD` shorthand selects pending checkout changes
+when present and otherwise selects the current commit. It owns the mappings and
+verdicts; Git, cargo-nextest, cargo-llvm-cov, LLVM, and cargo-mutants remain
+replaceable boundary adapters.
+
+Table of Contents
+
+- [Section 1: Architecture Goals](#1-architecture-goals)
+- [Section 2: Conformance Map](#2-conformance-map)
+- [Section 3: Command Surface](#3-command-surface)
+- [Section 4: Domain Model](#4-domain-model)
+- [Section 5: Pipeline](#5-pipeline)
+- [Section 6: Git Selector Resolution](#6-git-selector-resolution)
+- [Section 7: Rust Function Discovery](#7-rust-function-discovery)
+- [Section 8: Test Inventory and Contract Mapping](#8-test-inventory-and-contract-mapping)
+- [Section 9: Task Planning and Scheduling](#9-task-planning-and-scheduling)
+- [Section 10: Verification Adapters](#10-verification-adapters)
+- [Section 11: Evidence, Failures, and Exit Status](#11-evidence-failures-and-exit-status)
+- [Section 12: Module Shape](#12-module-shape)
+- [Section 13: Testing Architecture](#13-testing-architecture)
+- [Section 14: Reliability and Security](#14-reliability-and-security)
+- [Section 15: Open Issues and Proof Spikes](#15-open-issues-and-proof-spikes)
+- [Section 16: References](#16-references)
+
+## 1. Architecture Goals
+
+The architecture prioritizes five properties:
+
+1. A narrow success has a precise meaning. It is never widened by an
+   incidental test, merged coverage profile, or unrelated mutant kill.
+2. Unsupported or ambiguous source shapes fail before expensive commands run.
+3. Every decision has structured input and output that can be replayed in a
+   unit test.
+4. External tools perform compilation, test execution, instrumentation, and
+   mutation. This project does not duplicate their semantic engines.
+5. Parallelism changes latency, not the plan, evidence schema, or verdict.
+
+The CLI contains no runtime LLM. An agent may choose a selector or act on the
+result, but the command's plan and verdict are mechanical.
+
+## 2. Conformance Map
+
+| Idea requirement | Architectural carrier |
+| --- | --- |
+| Current checkout execution | `RepositorySnapshot` captures caller-owned inputs without requiring cleanliness |
+| One effective Cargo configuration | validated `BuildConfiguration` shared by every phase |
+| One selector anchored at `HEAD` | `GitAdapter` produces one normalized `ChangeSet` |
+| Changed functions | syntax trees plus source-range intersection |
+| Stable identity | structured `FunctionId`, never an external display name |
+| Exact contract tests | nextest inventory plus convention validator |
+| Separate coverage classes | independent `CoverageTask` artifacts and reports |
+| Function-scoped mutation | structured mutant inventory, then checked CLI projection |
+| Bounded concurrency | scheduler with explicit `JobLimit` |
+| Aggregate or fail-fast | one task-state machine with two scheduling policies |
+| Machine-actionable failures | versioned JSONL event and summary schemas |
+| Fail closed | typed refusals at every unproven boundary |
+
+## 3. Command Surface
+
+The proposed initial command is:
+
+```text
+rust-test-isolator [--coverage | --mutate] [--jobs N] [--fail-fast] SELECTOR
+```
+
+`SELECTOR` is one positional value and is required. Its initial forms are
+`HEAD`, `<start>..<end>`, and `<start>..`. Clap preserves the value, but
+selector meaning belongs to the Git adapter rather than to a shell. A range's
+omitted end normalizes to `HEAD`; a supplied end may use any expression that
+resolves to the current `HEAD` commit.
+
+`--coverage` and `--mutate` conflict. With neither present, the mode is
+`test`. `--jobs` is a non-zero integer and defaults to the platform's available
+CPU count. `--jobs 1` is the supported serial form. `--fail-fast` changes task
+scheduling and cancellation, not the definition of a passing task.
+
+The first release has no implicit configuration file and accepts no Cargo
+feature, target-triple, profile, or package-selection overrides. Tool paths and
+version requirements are discovered during preflight and recorded in evidence.
+The validated effective configuration uses default features, the host target,
+the test profile, and the Cargo package and target that own each changed
+function. Default-filter mechanics remain open only insofar as they cannot
+remove an IDEA-required test.
+
+Standard output is reserved for JSONL. Standard error carries progress and a
+human summary. A future `--output-format` may add another structured format,
+but plain prose must not become the default data interface.
+
+## 4. Domain Model
+
+The core model uses validated types rather than strings passed between stages.
+Representative fields below describe identity requirements, not a frozen Rust
+API.
+
+### 4.1. Repository and Change Types
+
+- `RepositorySnapshot`: canonical repository root, `HEAD`, current tracked,
+  non-ignored untracked, and execution-relevant ignored input snapshot, Cargo
+  workspace root, effective build configuration, excluded invocation-owned
+  output roots, and supported external-tool versions.
+- `Selector`: original bytes plus `CurrentChange` or `BaseToHead` kind.
+- `SourceSnapshot`: empty tree, commit tree, or captured current checkout.
+- `ResolvedChange`: selector, before snapshot, selected after snapshot, and
+  normalized diff.
+- `DiffHunk`: old and new path, old and new line ranges, and change kind.
+- `ChangeSet`: canonically ordered normalized hunks from one resolved change.
+
+### 4.2. Source Types
+
+- `SourceRevision`: before or current.
+- `ParsedFile`: logical module, bytes, syntax tree, and indexed owned spans.
+- `FunctionId`: package, target, module path, optional owner identity, function
+  name, current file, and current source span.
+- `FunctionKind`: free function, inherent method, or supported trait method.
+- `Visibility`: public-contract surface or private implementation detail.
+- `CfgActivity`: active, inactive, or unsupported under the effective build
+  configuration, with the evaluated predicate evidence.
+- `FunctionChange`: current identity, contributing hunks, and
+  historical-to-current mapping evidence.
+
+The file and span contribute to disambiguation and diagnostics but are not
+alone sufficient identity. Owner identity distinguishes same-named methods.
+
+### 4.3. Test Types
+
+- `TestBinaryId`: package, Cargo target, binary kind, and runner binary ID.
+- `TestId`: binary ID plus exact fully qualified test name.
+- `TestClass`: unit or property.
+- `ContractPrefix`: validated module prefix derived from a public contract.
+- `ContractSet`: target function, class, prefix, and non-empty ordered tests.
+- `TestInventory`: runner version plus all parsed test binaries and test IDs.
+
+### 4.4. Execution Types
+
+- `Mode`: test, coverage, or mutation.
+- `TaskId`: stable digest or canonical encoding of mode, function identity,
+  test class, and contract scope.
+- `Task`: a fully validated execution request with no discovery left to do.
+- `TaskState`: planned, running, passed, failed, cancelled, or unstarted.
+- `Observation`: bounded structured child result.
+- `Verdict`: pass or a typed failure with evidence.
+- `RunSummary`: repository snapshot, canonical plan, observations, and aggregate
+  verdict.
+
+## 5. Pipeline
+
+One invocation moves through these phases:
+
+```text
+preflight -> resolve -> discover -> inventory -> map -> plan
+          -> execute -> parse -> judge -> render -> postflight
+```
+
+Preflight records the repository, current checkout inputs, effective Cargo
+configuration, and toolchain. Resolve converts the selector to one normalized
+change set. Discover attributes production hunks to current functions under
+that same configuration. Inventory obtains exact runnable tests. Map constructs
+required unit and property contract sets. Plan expands each function into
+mode-specific tasks. Execute runs bounded child processes. Parse translates
+tool output into domain observations. Judge applies absolute pass criteria.
+Render emits JSONL. Postflight proves that `HEAD` and recorded inputs still
+match preflight.
+
+Every phase takes immutable input and returns either validated output or a
+typed failure. Planning completes before the first verification task starts, so
+a late discovery problem cannot leave a misleading partial success.
+
+The impure shell is deliberately thin:
+
+- filesystem access reads source and owns temporary directories;
+- Git resolves revisions and emits diffs and historical file bytes;
+- the process runner owns child handles, output limits, and cancellation;
+- environment adapters supply available parallelism and supported tool paths;
+- a renderer writes already validated event objects.
+
+All normalization, range intersection, identity, mapping, task expansion,
+verdict, and ordering logic stays pure.
+
+## 6. Git Selector Resolution
+
+### 6.1. Preflight
+
+The Git adapter finds the repository root, resolves `HEAD`, and captures the
+tracked working-tree bytes and non-ignored untracked paths used as invocation
+inputs. Index, working-tree, untracked, and ignored state are not cleanliness
+preconditions. The index is recorded for evidence but does not supply executed
+source bytes; Cargo and the test processes see the current working tree.
+Invocation-owned output roots are recorded separately and excluded from input
+stability checks.
+
+All Git calls use argument vectors. No selector enters a shell program. Object
+IDs returned by Git are parsed and then used for later calls.
+
+### 6.2. Selector Semantics
+
+`HEAD` is a `CurrentChange` selector. The adapter first asks whether tracked
+working-tree bytes differ from the `HEAD` tree or any non-ignored untracked path
+exists. Ordinary staged changes participate because their bytes remain in the
+working tree; an index-only value that is absent from the working tree does not
+become executed source.
+
+When pending checkout changes exist, the before snapshot is the `HEAD` tree and
+the after snapshot is the captured current checkout. Untracked paths are
+represented as additions from absence. When no pending checkout change exists,
+the after snapshot is the `HEAD` tree and the before snapshot is its first
+parent's tree. For a merge commit that is `HEAD`, this is parent one: the state
+of the current branch immediately before the merge. For a root `HEAD`, the
+before snapshot is Git's empty tree. A fast-forward is indistinguishable from
+an ordinary commit series, so `HEAD` selects only its current change; selecting
+the complete fast-forward requires an explicit base.
+
+An explicit selector has the form `<start>..<end>` or `<start>..`. The adapter
+normalizes an omitted end to `HEAD`, resolves and peels both expressions to
+commits, and requires the end object ID to equal the current `HEAD`. It requires
+the start to be a strict ancestor of `HEAD`; equality is an identity-empty
+range, and a valid non-ancestor is refused. The selected change is the endpoint
+tree diff from the start commit to `HEAD`. Pending checkout changes may affect
+execution and current-source mapping but do not widen an explicit range's
+hunks.
+
+Missing starts, invalid or non-commit expressions, non-`HEAD` ends, explicit
+nonexistent parents such as `HEAD^1` at a root commit, standalone historical
+revisions, multiple selectors, three-dot ranges, exclusions, and other revision
+set syntax are unsupported initially.
+
+### 6.3. Diff Normalization
+
+The adapter requests or constructs machine-parseable name-status, rename, and
+zero-context hunk data for the selected snapshots. It retains original selector
+evidence while canonicalizing paths and ranges. Equivalent hunks may be
+coalesced.
+
+Normalization is deterministic: paths use repository-relative byte ordering,
+ranges use start/end ordering, and functions deduplicate by `FunctionId` after
+historical mapping succeeds.
+
+## 7. Rust Function Discovery
+
+### 7.1. Workspace and Module Context
+
+Cargo metadata supplies package roots, targets, and workspace membership. A
+module index relates source files to logical module paths. A path that belongs
+to several enabled targets is either represented with distinct target
+identities or refused; it is never silently assigned to the first match.
+
+The initial parser candidate is `syn` with full parsing and span locations. It
+can index source-written items without invoking the compiler. A proof spike
+must establish whether it can provide complete byte ranges for every supported
+free function and method shape, including outer attributes and signatures. If
+not, the architecture will adopt rust-analyzer or a compiler-derived source map
+rather than patching gaps with text heuristics.
+
+### 7.2. Configuration Activity
+
+Discovery evaluates every candidate function's own and ancestor `cfg` and
+`cfg_attr` attributes against the validated `BuildConfiguration`. The
+evaluation set combines the pinned compiler's target configuration with the
+owning package's Cargo-resolved default features. A false predicate produces an
+inactive-function discovery refusal. An unknown predicate, custom build-script
+configuration, or attribute shape that the adapter cannot evaluate completely
+is unsupported and also refuses; it never degrades into an active assumption.
+
+`syn` supplies attribute syntax but is not presumed to supply compiler
+semantics. The source-adapter spike must prove complete evaluation for the
+supported matrix. If a compiler-derived source map is required to distinguish
+active, inactive, and unknown items, that map replaces the syntactic activity
+projection rather than being patched with text heuristics.
+
+### 7.3. Owned Spans
+
+An owned span covers outer attributes, qualifiers, generic parameters,
+signature, where clause, and body. A changed current range that intersects an
+owned span selects that function. One hunk may select several spans.
+
+The discovery index classifies, rather than discards:
+
+- production function-owned ranges;
+- test-module ranges;
+- module-level production ranges;
+- unsupported macro or generated ranges; and
+- parser-confirmed semantically inert whitespace or non-documentation comments.
+
+Only the first category becomes targets automatically. Test-only changes and
+semantically inert comments or whitespace are explicitly ignorable;
+documentation comments and attributes are not inert. If all hunks are
+ignorable, the run emits the IDEA-defined `empty_selection` outcome and states
+that it performed no function verification. Module-level production changes,
+unsupported macros, and uncertain ownership fail closed until a later design
+defines their dependency impact.
+
+### 7.4. Historical-to-Current Mapping
+
+For the selected change, the adapter parses its before and after file versions.
+When the selected after state is the `HEAD` tree but the execution checkout is
+dirty, it also parses the current file version. Added and modified functions
+are related to current functions by structured module, owner, and item identity,
+with Git rename information retained. Line-number proximity is corroborating
+evidence only.
+
+Deletes, moves with competing candidates, renames not expressible by the
+supported identity, and functions absent from the current checkout fail with
+all candidate evidence. The tool does not verify a nearby function as a
+fallback.
+
+## 8. Test Inventory and Contract Mapping
+
+### 8.1. Inventory
+
+The nextest adapter asks cargo-nextest for its machine-readable test and binary
+list. The parser accepts only a proven schema/version combination and retains
+the package, target, binary ID, ignored state, and exact fully qualified test
+name. Zero matching tests is decided from this inventory before execution.
+
+Execution filters are derived from validated `TestId` values. The adapter uses
+the narrowest nextest exact-selection mechanism proven by the spike. A string
+predicate or regular expression is only a serialized projection; after
+projection, the adapter compares the selected list back to the intended set
+before running tests.
+
+### 8.2. Public Contracts
+
+For a public function named `try_new` in module `crate::widget`, accepted unit
+tests have the structural prefix `crate::widget::tests::try_new::`; property
+tests use `crate::widget::proptests::try_new::`. At least one exact leaf in each
+class is required.
+
+Methods with the same name on different owners expose an ambiguity in a
+name-only convention. The mapper refuses unless the repository convention and
+inventory provide an owner-qualified distinction. The tool does not invent a
+private naming extension silently.
+
+### 8.3. Private Functions
+
+A private function does not map to `tests::<private_name>`. The mapper finds
+all public contract modules in the same production source module. Default and
+coverage tasks use their unit and property sets. Mutation tasks use their unit
+sets. Empty public scope is a contract failure.
+
+The mapping alone proves only convention scope, not dynamic reachability.
+Coverage and mutation observations supply that proof: the private function must
+have zero uncovered items in each coverage class, and its mutants must satisfy
+the adopted mutation policy through the public unit contracts. Default mode
+makes no dynamic-reachability claim.
+
+## 9. Task Planning and Scheduling
+
+### 9.1. Plan Expansion
+
+For every deduplicated target:
+
+- test mode creates one task containing the unit and property contract sets;
+- coverage mode creates one unit task and one property task; and
+- mutation mode creates one task containing the permitted unit scope.
+
+The planner sorts by package, target, module, owner, function, mode, and test
+class. Task IDs and the final summary therefore remain stable across scheduler
+completion orders.
+
+Planning validates that every required contract set is non-empty, every tool
+version is supported, every external projection round-trips to the intended
+identity, and every output location is uniquely owned. An invalid plan never
+starts.
+
+### 9.2. Scheduler
+
+The scheduler maintains a bounded queue and owns every child handle. A task
+receives a unique, permission-restricted temporary root and bounded output
+buffers. Coverage tasks also receive distinct LLVM profile, target, and report
+paths. Mutation may delegate inner parallelism to cargo-mutants; outer and
+inner limits must be made explicit so the effective process count is
+understandable.
+
+Every child receives task-owned build and report paths outside the repository,
+including an external `CARGO_TARGET_DIR`. An adapter that cannot prevent its
+tool from writing inside the repository is unsupported until the relevant
+proof spike establishes an equally strict owned-output boundary. Child tools
+therefore do not modify the permitted pre-existing workspace target directory.
+
+Without fail-fast, every task reaches a terminal state. With fail-fast, the
+first decisive failure closes the admission queue and requests cancellation of
+running children. Child-exit races are resolved by the state machine, not by
+wall-clock assumptions. Planned tasks not admitted are `unstarted`; admitted
+tasks terminated by policy are `cancelled`.
+
+Signal handling requests the same owned-child cancellation path and still
+attempts postflight and final-summary emission. The final summary lists every
+invocation-owned artifact path that cleanup did not remove, whether retained
+deliberately or left by interruption.
+
+## 10. Verification Adapters
+
+### 10.1. Test Adapter
+
+The default adapter runs cargo-nextest with the prevalidated union of exact unit
+and property `TestId` values for one function. It rejects default filters or
+ignored-test behavior that would silently remove a required test. The spike
+must decide whether `--ignore-default-filter` is mandatory and how ignored
+tests appear in the contract.
+
+Pass requires successful runner startup, the exact intended selected set, and
+all selected tests passing. Runner summaries are parsed rather than inferred
+only from an exit code.
+
+### 10.2. Coverage Adapter
+
+Each coverage task runs only one function's one test class through
+cargo-llvm-cov and nextest. It requests LLVM JSON and branch coverage. Toolchain
+preflight pins the Rust nightly, cargo-llvm-cov version, LLVM coverage format
+version, and nextest version that the implementation actually supports.
+
+The adapter parses files, functions, regions, lines, and branches, normalizes
+paths, and intersects coverage locations with the target function's current
+owned span. It reports every zero-count target item by dimension and location.
+No task profile is merged with another task profile. Percentages do not appear
+in enforcement, JSONL events, or human summaries; verdicts and reports use only
+absolute located coverage items.
+
+LLVM may report several generated functions for one generic source function.
+The initial verdict unions their source-level locations and says so in the
+summary. It does not claim per-monomorphization coverage.
+
+### 10.3. Mutation Adapter
+
+Mutation planning first invokes cargo-mutants list mode with JSON. The parser
+maps each reported mutant's structured file and function span back to the
+target `FunctionId`. Only mapped candidates enter the task.
+
+If cargo-mutants execution accepts only a name regular expression, the adapter
+renders an escaped, anchored expression from the validated candidate names and
+proves by a second list operation that it selects exactly the intended set.
+For a public function, its unit contract set is the test filter. For a private
+function, all public unit contracts in the containing module are the filter.
+
+The result parser accounts for every planned mutant. Caught and surviving are
+semantically clear. The gating treatment of unviable and timed-out outcomes,
+the stability of the execution report schema, and test-filter forwarding are
+proof-spike blockers.
+
+The mutation adapter does not imply the coverage verdict. That is why coverage
+and mutation remain exclusive user-selected modes with distinct claims.
+
+## 11. Evidence, Failures, and Exit Status
+
+### 11.1. JSONL
+
+Every stdout line is a self-contained object with at least:
+
+- `schema_version`;
+- `event`;
+- `run_id`, defined as a deterministic digest of the repository snapshot,
+  effective build configuration, selector, mode, CLI options, and supported
+  tool versions;
+- stable task or run identity;
+- repository `HEAD` and selector evidence;
+- tool names and versions relevant to the event; and
+- typed result or failure data.
+
+Every failure object also carries the next useful corrective action required by
+IDEA. The deterministic `run_id` correlates evidence; it is not a unique
+temporary-directory name and identical invocations intentionally share it.
+
+Task events may be emitted in completion order for streaming. The final
+`run_summary` repeats terminal tasks in canonical plan order and is sufficient
+for an embedding caller to determine the verdict without reconstructing timing.
+Unknown schema versions are rejected by consumers.
+
+Child stdout and stderr are never copied unbounded into events. The observation
+records an explicit truncation marker and a retained-artifact path when
+diagnostic retention is enabled.
+
+### 11.2. Failure Taxonomy
+
+Failures are classified at minimum as:
+
+- `usage`: invalid CLI combination or value;
+- `repository`: missing repository, invalid `HEAD`, or input-state drift;
+- `selector`: invalid, empty, or unsupported Git meaning;
+- `discovery`: unowned hunk, unsupported syntax, or ambiguous function;
+- `contract`: missing or colliding test scope;
+- `verification`: failing test, uncovered item, or disallowed mutant outcome;
+- `tooling`: missing tool, unsupported version/schema, spawn failure, or
+  malformed external output; and
+- `internal`: violated invariant in an already validated plan.
+
+Stable broad exit codes distinguish these classes, while the JSONL object
+carries precise variants. The exact numeric table is fixed with the first
+schema version and then treated as compatibility surface.
+
+## 12. Module Shape
+
+The initial crate should keep policy independent of subprocesses:
+
+```text
+src/
+  main.rs                 CLI wiring and top-level exit
+  cli.rs                  clap types and usage validation
+  model.rs                validated domain types
+  pipeline.rs             phase composition
+  git.rs                  repository and selector adapter
+  cargo.rs                metadata and workspace adapter
+  source.rs               parser-independent source model
+  source/syn.rs           initial syn adapter
+  contracts.rs            test convention and mapping
+  plan.rs                 pure task expansion and ordering
+  scheduler.rs            bounded execution state machine
+  process.rs              owned child-process boundary
+  adapters/nextest.rs     inventory and test execution
+  adapters/coverage.rs    cargo-llvm-cov and LLVM JSON
+  adapters/mutants.rs     cargo-mutants list and execution
+  evidence.rs             versioned events and final summary
+  failure.rs              typed failure taxonomy and exit mapping
+```
+
+Likely foundational crates are Clap, Serde/serde_json, cargo_metadata, a Rust
+syntax adapter, a temporary-directory crate, and a narrow regular-expression
+crate at the cargo-mutants projection boundary. Dependencies are not approved
+by this list; each is added only when a staged implementation needs it and its
+API matches the proof spike.
+
+## 13. Testing Architecture
+
+### 13.1. Pure Tests
+
+Table and property tests cover:
+
+- range intersection and diff normalization;
+- selector and function ordering;
+- structured function identity and collisions;
+- syntax-owned spans for supported Rust item forms;
+- public and private contract mapping;
+- exact inventory projection and round-trip validation;
+- mode-to-task expansion;
+- coverage location intersection in all four dimensions;
+- mutant accounting; and
+- scheduler state transitions under every event order.
+
+Property tests assert idempotent function deduplication, canonical summary
+ordering, bounded scheduling, and total mutant accounting.
+
+### 13.2. Fixture Repositories
+
+Deterministic scratch repositories cover clean ordinary, merge, and root
+`HEAD` selection; tracked and untracked pending changes; explicit ranges with
+present and omitted ends; end aliases; invalid, equal, and non-ancestor starts;
+non-`HEAD` ends; renames; deletes; moves; and input drift. Rust fixtures include
+free functions, inherent methods, trait implementations, generics, attributes,
+nested modules, same-named methods, private helpers, macros, test-only hunks,
+and module-level constants or types.
+
+The fixture workspace adopts the exact `tests`/`proptests` convention. It
+contains deliberate missing modules, empty modules, collisions, ignored tests,
+uncovered lines/regions/branches, surviving mutants, and private helpers reached
+through several public contracts.
+
+### 13.3. Adapter Contract Tests
+
+Checked-in bounded fixtures from each supported tool version exercise schema
+parsers, while scratch-workspace integration tests exercise real commands.
+Golden JSONL tests verify evidence compatibility. Fake process, filesystem,
+clock, CPU-count, and child-control adapters deterministically cover failure,
+cancellation, truncation, and postflight drift without sleeping.
+
+At least one end-to-end dogfood test runs each complete mode against a pinned
+fixture workspace. The target `git-precommit` repository is a later acceptance
+consumer, not the only test fixture.
+
+## 14. Reliability and Security
+
+Repository content and child output are untrusted. The implementation uses no
+extra shell, validates canonical paths before cleanup, bounds output and JSON
+input, rejects unsupported schemas, and deletes only invocation-owned temporary
+roots. External commands are recorded as argument arrays with secrets redacted.
+
+A task may execute arbitrary repository build scripts and tests with the
+caller's authority; documentation must state that trust boundary. The tool
+does not sandbox Cargo.
+
+Postflight compares `HEAD` and every recorded input to the preflight snapshot.
+A mismatch overrides otherwise passing tasks because their evidence no longer
+describes a stable invocation. Dirty initial state is valid; concurrent input
+drift is not.
+
+## 15. Open Issues and Proof Spikes
+
+The following are blockers, ordered before broad implementation:
+
+1. **Selector mechanics.** Prove dirty and clean `HEAD` dispatch, checkout
+   snapshot diffs including untracked additions, first-parent merge behavior,
+   empty-tree root behavior, explicit endpoint tree diffs, omitted and aliased
+   ends, strict-ancestor checks, empty-range refusal, renames, and deletes with
+   real Git fixtures.
+2. **Source-adapter sufficiency.** Determine whether `syn` plus validated cfg
+   evaluation yields complete owned byte spans, stable module/owner identity,
+   and correct active/inactive/unknown results for the supported source matrix,
+   or whether a compiler-derived source map is required.
+3. **Unowned production changes.** Decide how module attributes, types,
+   constants, macros, and generated code affect target functions. Until then,
+   refuse them.
+4. **Method collisions.** Ratify an owner-qualified test-module convention or
+   reject ambiguous same-named methods.
+5. **Nextest exactness.** Pin the machine-readable list schema and prove that a
+   rendered filter selects exactly the planned package, binary, and tests,
+   including default and ignored filters.
+6. **Coverage isolation.** Prove the exact cargo-llvm-cov/nextest command,
+   unique artifact paths, LLVM JSON mapping, and zero-count branch behavior.
+7. **Coverage toolchain.** Pin the nightly and versions required by unstable
+   branch coverage; define the compatibility probe and upgrade procedure.
+8. **Generic functions.** Verify source-level union behavior and wording; do
+   not expose a per-monomorphization claim.
+9. **Mutation selection.** Prove cargo-mutants JSON list attribution, escaped
+   exact execution projection, selected test forwarding, and result accounting.
+10. **Mutation policy.** Ratify whether unviable and timed-out mutants pass,
+    fail, or require a separate explicit outcome.
+11. **Workspace realization.** Prove that Cargo metadata, test inventory, and
+    every verification adapter use the IDEA-defined default features, host
+    target, test profile, and owning package/target without configuration
+    drift; include built-in, feature, and unsupported custom cfg fixtures.
+12. **Snapshot mechanics.** Prove stable capture of dirty tracked and untracked
+    inputs, ignored configuration visibility, external child outputs, and
+    postflight input-drift detection with real Git fixtures.
+
+No affected stage should be marked implemented merely because a happy-path
+command worked once. Each spike ends in a captured fixture, a documented
+decision, and a regression test.
+
+## 16. References
+
+- [Cargo test command](https://doc.rust-lang.org/cargo/commands/cargo-test.html)
+- [cargo-nextest filtersets](https://nexte.st/docs/filtersets/)
+- [cargo-nextest machine-readable test lists](https://nexte.st/docs/machine-readable/list/)
+- [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov)
+- [LLVM `llvm-cov` command](https://llvm.org/docs/CommandGuide/llvm-cov.html)
+- [cargo-mutants filtering](https://mutants.rs/filter_mutants.html)
+- [cargo-mutants list output](https://mutants.rs/list.html)
+- [`syn` crate documentation](https://docs.rs/syn/latest/syn/)
