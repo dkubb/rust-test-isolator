@@ -226,6 +226,25 @@ pub const SERVICE_MODULE: &str = "pub mod service {\n\
      \x20   }\n\
      }";
 
+/// Two impl blocks distinguished only by their generic arguments; the
+/// rendered owner ignores generics, so their same-named methods carry
+/// colliding identities.
+pub const GENERIC_ONLY_IMPLS: &str = "pub struct Holder<T> {\n\
+     \x20   value: T,\n\
+     }\n\
+     \n\
+     impl Holder<u8> {\n\
+     \x20   fn get(&self) -> u8 {\n\
+     \x20       12\n\
+     \x20   }\n\
+     }\n\
+     \n\
+     impl Holder<u16> {\n\
+     \x20   fn get(&self) -> u16 {\n\
+     \x20       13\n\
+     \x20   }\n\
+     }";
+
 /// A conventional gated unit-test module.
 pub const TEST_MODULE: &str = "#[cfg(test)]\n\
      mod tests {\n\
