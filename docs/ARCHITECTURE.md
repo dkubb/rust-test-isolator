@@ -507,7 +507,8 @@ The initial crate should keep policy independent of subprocesses:
 
 ```text
 src/
-  main.rs                 CLI wiring and top-level exit
+  bin/
+    rust-test-isolator.rs CLI wiring and top-level exit
   cli.rs                  clap types and usage validation
   model.rs                validated domain types
   pipeline.rs             phase composition
@@ -525,6 +526,12 @@ src/
   evidence.rs             versioned events and final summary
   failure.rs              typed failure taxonomy and exit mapping
 ```
+
+The entry point lives under `src/bin/` rather than `src/main.rs` so the
+coverage gate can exclude process entry points by path
+(`src/bin/.*`) while holding every library module to the
+zero-uncovered thresholds; the binary stays a thin wiring shim with
+its logic in the library crate.
 
 Likely foundational crates are Clap, Serde/serde_json, cargo_metadata, a Rust
 syntax adapter, a temporary-directory crate, and a narrow regular-expression
