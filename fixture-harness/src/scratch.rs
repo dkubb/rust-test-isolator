@@ -172,12 +172,36 @@ impl Repo {
     /// produces non-UTF-8 output.
     #[inline]
     pub fn git(&self, arguments: &[&str]) -> Result<String, Error> {
-        let output = self
-            .command(arguments)
-            .output()
-            .map_err(|source| Error::Git {
-                detail: format!("git {arguments:?} could not run: {source}"),
-            })?;
+        Self::capture(&mut self.command(arguments), arguments)
+    }
+
+    /// Runs one `git` command against an invocation-owned index file
+    /// instead of the repository's real index, and returns its trimmed
+    /// standard output.
+    ///
+    /// The deterministic spawner first removes any inherited
+    /// `GIT_INDEX_FILE`, so the only index override a harness `git` can
+    /// ever see is the one supplied here. Snapshot captures use this to
+    /// build tree objects from the working tree without mutating the
+    /// repository's real index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the command cannot run, exits non-zero, or
+    /// produces non-UTF-8 output.
+    #[inline]
+    pub fn git_with_index(&self, index_file: &Path, arguments: &[&str]) -> Result<String, Error> {
+        let mut command = self.command(arguments);
+        command.env("GIT_INDEX_FILE", index_file);
+        Self::capture(&mut command, arguments)
+    }
+
+    /// Runs one prepared `git` command and captures its trimmed
+    /// standard output, rendering any failure with the argument vector.
+    fn capture(command: &mut Command, arguments: &[&str]) -> Result<String, Error> {
+        let output = command.output().map_err(|source| Error::Git {
+            detail: format!("git {arguments:?} could not run: {source}"),
+        })?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(Error::Git {
