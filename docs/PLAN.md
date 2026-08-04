@@ -12,7 +12,13 @@ until Stage 0 resolves the foundational external-tool and source-mapping risks.
 Every implementation commit MUST:
 
 - preserve a compiling and tested main branch;
-- introduce one reviewable behavior or one enabling mechanism;
+- introduce one reviewable behavior or one enabling mechanism, and exactly
+  one: a commit carrying two reasons to change is split before it is
+  published;
+- use a closed-set subject verb (Add, Remove, Fix, Move, Rename, Refactor,
+  Change, Upgrade, Downgrade);
+- keep unit and property tests inline with the code under test, in
+  `mod tests` and `mod proptests` blocks grouped by contract function;
 - include the smallest test that proves its claim;
 - avoid widening the accepted input surface beyond proven fixtures;
 - update these documents when it ratifies or changes a decision; and
@@ -49,11 +55,14 @@ Acceptance:
 
 ### 0.2. Scaffold the Crate and Full Gate
 
-Proposed commits:
+Delivered commits:
 
-1. `Scaffold the command-line crate`
-2. `Add the complete repository gate`
-3. `Add the deterministic fixture harness`
+1. `Add the strict Rust crate scaffold`
+2. `Add the command-line surface`
+3. `Add the typed not-implemented refusal`
+4. `Add the complete repository gate`
+5. `Add deterministic scratch Git repositories`
+6. `Add deterministic Cargo package fixtures`
 
 Create a strict Rust binary crate, `rust-toolchain.toml`, formatting and Clippy
 policy, dependency/license auditing, documentation checks, unit/property test
@@ -75,10 +84,12 @@ Acceptance:
 
 ### 0.3. Prove Git Selector Semantics
 
-Proposed commits:
+Delivered commits:
 
-1. `Capture candidate Git selector behavior`
-2. `Prove ratified Git selector mechanics`
+1. `Add an invocation-owned index spawner to the harness`
+2. `Add deterministic Git selector scenarios`
+3. `Add the captured Git probe vectors`
+4. `Add the ratified Git selector mechanics`
 
 Build an executable spike around real Git repositories for dirty and clean
 `HEAD` selection, ordinary and merge commits, root commits, two-dot ranges with
@@ -98,10 +109,14 @@ Acceptance:
 
 ### 0.4. Prove Rust Source Mapping
 
-Proposed commits:
+Delivered commits:
 
-1. `Probe syn source ownership`
-2. `Choose the Rust source adapter`
+1. `Add deterministic Rust source fixtures`
+2. `Add Rust configuration activity evaluation`
+3. `Add supported function-span indexing`
+4. `Add changed-range and owned-span intersection`
+5. `Add historical-to-current function mapping`
+6. `Add the ratified Rust source adapter`
 
 Test `syn` against free functions, inherent methods, trait implementations,
 generic signatures, attributes, where clauses, nested modules, same-named
@@ -122,12 +137,13 @@ Acceptance:
 
 ### 0.5. Prove External Tool Contracts
 
-Proposed commits:
+Delivered commits:
 
-1. `Capture nextest inventory and filter contracts`
-2. `Capture LLVM coverage JSON contracts`
-3. `Capture cargo-mutants selection contracts`
-4. `Pin supported verification tool versions`
+1. `Add the external-tool fixture workspace`
+2. `Add the nextest inventory and filter contracts`
+3. `Add the LLVM coverage JSON contracts`
+4. `Add the cargo-mutants selection contracts`
+5. `Add the supported verification tool pins`
 
 Use one small fixture workspace and checked-in bounded outputs. Prove:
 
