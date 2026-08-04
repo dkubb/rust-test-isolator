@@ -61,8 +61,10 @@ support, coverage checks for this crate, and one `just ci` entry point. Use the
 project's normal atomic dependency-add workflow.
 
 The fixture harness creates scratch Git repositories and Cargo workspaces with
-fixed author, timestamps, branches, and source bytes. It exposes process and
-filesystem fakes for deterministic failure tests.
+fixed author, timestamps, branches, and source bytes. Process and filesystem
+fakes for deterministic failure tests are delivered with the external-tool
+contract spikes (Stage 0.5), which first prove the real shapes the fakes must
+imitate.
 
 Acceptance:
 
