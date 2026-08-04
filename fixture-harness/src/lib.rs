@@ -34,5 +34,8 @@ pub mod scratch;
 /// Ratified Git selector mechanics.
 pub mod selector;
 
+/// The supported tool-version table and preflight probe.
+pub mod versions;
+
 /// Deterministic copies of the external-tool fixture workspace.
 pub mod workspace;
