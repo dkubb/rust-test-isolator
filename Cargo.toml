@@ -57,6 +57,12 @@ suspicious = { level = "deny", priority = -1 }
 blanket_clippy_restriction_lints = "allow"
 restriction = { level = "deny", priority = -1 }
 
+# The restriction group denies both visibility-style lints, which
+# together ban scoped visibility in every spelling. Allow the
+# idiomatic shorthand (`pub(crate)`, `pub(super)`); the verbose
+# `pub(in ...)` form stays denied via pub_without_shorthand.
+pub_with_shorthand = "allow"
+
 [workspace.lints.rustdoc]
 all = { level = "deny", priority = -1 }
 missing_crate_level_docs = "deny"
