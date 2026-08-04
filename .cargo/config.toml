@@ -1,5 +1,56 @@
 [alias]
 clippy-all = ["clippy", "--workspace", "--all-features", "--all-targets", "--tests"]
+# The gate runs UNIT tests only: property-test modules (consistently
+# named `proptests`) are excluded, so unit tests must carry the
+# zero-uncovered-count thresholds on their own and generators can never
+# mask a unit-oracle hole. `coverage-property` runs exactly the excluded
+# proptests with their own report; it carries no thresholds yet.
+#
+# The ignore-filename-regex excludes only the thin binary entrypoints,
+# which later stages exercise end to end through integration tests.
+# Every threshold is zero: there is no coverage burndown in this crate.
+# The uncovered-count thresholds are enforced by the `coverage` recipe
+# in the justfile instead of by --fail-uncovered-* flags here: inline
+# test modules share their owner's filename, so the gate has to skip
+# them by symbol, which the flags cannot express.
+coverage = [
+  "llvm-cov",
+  "nextest",
+  "--all-features",
+  "--ignore-filename-regex",
+  "src/bin/.*",
+  "--workspace",
+  "--cargo-quiet",
+  "--show-progress",
+  "none",
+  "--status-level",
+  "fail",
+  "--final-status-level",
+  "fail",
+  "--success-output",
+  "never",
+  "-E",
+  "not test(/::proptests::/)",
+]
+coverage-property = [
+  "llvm-cov",
+  "nextest",
+  "--all-features",
+  "--ignore-filename-regex",
+  "src/bin/.*",
+  "--workspace",
+  "--cargo-quiet",
+  "--show-progress",
+  "none",
+  "--status-level",
+  "fail",
+  "--final-status-level",
+  "fail",
+  "--success-output",
+  "never",
+  "-E",
+  "test(/::proptests::/)",
+]
 fmt-all = ["fmt", "--all"]
 test-all = [
   "nextest",
@@ -20,6 +71,9 @@ test-doc = ["test", "--doc", "--all-features", "--workspace"]
 
 [build]
 rustflags = ["--forbid", "unsafe_code", "--deny", "warnings"]
+
+[deny]
+config = ".cargo/deny.toml"
 
 [env]
 CLIPPY_CONF_DIR = { value = ".cargo", relative = true }

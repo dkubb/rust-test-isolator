@@ -1,0 +1,34 @@
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+ignore = [
+]
+
+[licenses]
+allow = [
+  "Apache-2.0",
+  "LicenseRef-Private",
+  "MIT",
+  "Unicode-3.0",
+]
+exceptions = []
+
+[licenses.private]
+ignore = false
+registries = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+deny = []
+skip = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

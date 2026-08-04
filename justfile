@@ -1,0 +1,156 @@
+set shell := ["bash", "--noprofile", "--norc", "-o", "errexit", "-o", "errtrace", "-o", "nounset", "-o", "pipefail", "-c"]
+
+# Default recipe shows available commands
+default:
+    just --list
+
+# Build the project
+build:
+    cargo build --quiet
+
+# Check code compiles
+check:
+    cargo check --quiet
+
+# Full CI validation pipeline
+ci: fmt-check lint test coverage deny docs-lint
+
+# Clean build artifacts
+clean:
+    cargo clean --quiet
+
+# Run cargo deny security audit
+deny:
+    cargo --config .cargo/deny.toml --quiet deny check >/dev/null
+
+# Lint the planning documents
+docs-lint:
+    mado check README.md docs >/dev/null
+
+# Format code (fix in place)
+fmt *args:
+    cargo fmt-all --quiet {{ args }}
+
+# Check formatting without changes
+fmt-check:
+    just fmt --check
+
+# Lint with auto-fix
+fix: fmt
+    just lint-rust --allow-dirty --allow-staged --fix
+
+# Lint (check only)
+lint: lint-rust
+
+# Lint Rust (check only, pass args for --fix)
+lint-rust *args:
+    cargo clippy-all --quiet {{ args }}
+
+# Run tests
+test:
+    cargo --quiet test-all
+    cargo --quiet test-doc
+
+# Run the coverage gate: unit tests only, zero-uncovered thresholds
+coverage:
+    #!/usr/bin/env -S bash --noprofile --norc -o errexit -o errtrace -o nounset -o pipefail
+    export CARGO_TARGET_DIR=target/coverage-target
+    cargo coverage --json --output-path target/coverage.summary.json >/dev/null
+    python3 - target/coverage.summary.json <<'PY'
+    import json
+    import os
+    import sys
+
+    MAX_UNCOVERED_FUNCTIONS = 0
+    MAX_UNCOVERED_LINES = 0
+    MAX_UNCOVERED_REGIONS = 0
+
+    coverage = json.load(open(sys.argv[1], encoding="utf-8"))
+
+    def gated(rel):
+        # The gate's file set: library sources only, mirroring the
+        # alias ignore-filename-regex.
+        return rel.startswith("src/") and not rel.startswith("src/bin/")
+
+    def is_test_symbol(name):
+        # Inline `tests` and `proptests` modules share their owner's
+        # filename, so the gate skips them by symbol: both manglings
+        # length-prefix path segments, so the module segments appear as
+        # `5tests` and `9proptests`.
+        return "5tests" in name or "9proptests" in name
+
+    # Aggregate across generic/crate instantiations: a function or
+    # region is uncovered only if every instantiation left it at count
+    # zero.
+    spans = {}  # (file, span) -> summed function entry count
+    regions = {}  # (file, region key) -> summed count
+    for export in coverage["data"]:
+        for function in export["functions"]:
+            rel = os.path.relpath(function["filenames"][0])
+            if not gated(rel) or is_test_symbol(function["name"]):
+                continue
+            if not function["regions"]:
+                continue
+            span = (
+                min(r[0] for r in function["regions"]),
+                max(r[2] for r in function["regions"]),
+            )
+            key = (rel, span)
+            spans[key] = spans.get(key, 0) + function["count"]
+            for r in function["regions"]:
+                if r[7] != 0:  # code regions only
+                    continue
+                rkey = (rel, r[0], r[1], r[2], r[3])
+                regions[rkey] = regions.get(rkey, 0) + r[4]
+
+    uncovered_functions = sorted(
+        f"{rel}:{span[0]}-{span[1]}"
+        for (rel, span), count in spans.items()
+        if count == 0
+    )
+    uncovered_regions = sorted(
+        rkey for rkey, count in regions.items() if count == 0
+    )
+    uncovered_lines = sorted(
+        set((rkey[0], rkey[1]) for rkey in uncovered_regions)
+    )
+
+    failures = []
+    for metric, found, budget in (
+        ("functions", uncovered_functions, MAX_UNCOVERED_FUNCTIONS),
+        ("lines", uncovered_lines, MAX_UNCOVERED_LINES),
+        ("regions", uncovered_regions, MAX_UNCOVERED_REGIONS),
+    ):
+        if len(found) > budget:
+            failures.append(f"uncovered {metric}: found "
+                            f"{len(found)}, budget {budget}")
+    print(
+        "coverage-gate: gated functions"
+        f" {len(spans)}; uncovered"
+        f" functions {len(uncovered_functions)}/{MAX_UNCOVERED_FUNCTIONS}"
+        f" lines {len(uncovered_lines)}/{MAX_UNCOVERED_LINES}"
+        f" regions {len(uncovered_regions)}/{MAX_UNCOVERED_REGIONS}"
+    )
+    if failures:
+        for failure in failures:
+            print(f"  {failure}")
+        for name in uncovered_functions:
+            print(f"  function never executed: {name}")
+        for rel, line in uncovered_lines:
+            print(f"  uncovered line: {rel}:{line}")
+        sys.exit(1)
+    PY
+
+# Report property-test coverage (proptests modules only; not gating)
+coverage-property:
+    CARGO_TARGET_DIR=target/coverage-target cargo coverage-property
+
+# Assert working tree is clean
+assert-clean:
+    #!/usr/bin/env -S bash --noprofile --norc -o errexit -o errtrace -o nounset -o pipefail
+
+    if [[ -n "$(git status --porcelain=v1)" ]]; then
+      echo 'Error: Working tree is not clean.' >&2
+      echo 'Please commit or stash changes first.' >&2
+      exit 1
+    fi
