@@ -45,7 +45,10 @@ use std::collections::BTreeMap;
 
 /// One parsed selector from the initial selector language of IDEA
 /// Section 3: `HEAD` or one two-dot range ending at `HEAD`.
-#[non_exhaustive]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the initial selector language of IDEA Section 3 is closed: adding a form must break every match"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selector {
     /// The current change.
@@ -110,7 +113,10 @@ impl Selector {
 
 /// The ratified `HEAD` and range dispatch outcomes of ARCHITECTURE
 /// Section 6.2.
-#[non_exhaustive]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the dispatch outcomes of ARCHITECTURE Section 6.2 are closed: adding a rule must break every match"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dispatch {
     /// Pending checkout changes exist: `HEAD` tree versus the captured
@@ -125,7 +131,10 @@ pub enum Dispatch {
 }
 
 /// One zero-context hunk: the exact changed line ranges on each side.
-#[non_exhaustive]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a hunk is exactly its four line ranges; the shape is the normalized-output contract"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hunk {
     /// The first changed line on the before side.
@@ -140,7 +149,10 @@ pub struct Hunk {
 
 /// One normalized change kind with Git's path and rename information
 /// preserved.
-#[non_exhaustive]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the ratified name-status set is closed: adding a kind must break every match"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
     /// The path exists only on the after side.
@@ -184,7 +196,10 @@ impl Kind {
 
 /// One normalized change: a kind plus its zero-context hunks. A pure
 /// rename carries no hunks.
-#[non_exhaustive]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a change is exactly one kind plus its hunks; the shape is the normalized-output contract"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
     /// The change's kind and paths.
@@ -195,7 +210,10 @@ pub struct Change {
 
 /// One resolved selector: the recorded invocation inputs, the chosen
 /// dispatch, the snapshot pair, and the normalized changes.
-#[non_exhaustive]
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a resolution is exactly the recorded inputs, dispatch, snapshots, and changes; the shape is the resolution contract"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolution {
     /// The dispatch rule the resolution chose.
@@ -219,7 +237,10 @@ pub struct Resolution {
     clippy::error_impl_error,
     reason = "the repository convention is one error enum named Error per module"
 )]
-#[non_exhaustive]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the refusal set of the ratified mechanics is closed: adding a refusal must break every match"
+)]
 #[derive(Debug)]
 pub enum Error {
     /// A range selects nothing: its start resolves to `HEAD` itself.

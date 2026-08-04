@@ -96,8 +96,11 @@ pub const FEATURE: &str = "feature one\n";
 /// `gamma.txt`; a second commit modifies `alpha.txt`, deletes
 /// `beta.txt`, renames `gamma.txt` to `moved/gamma.txt` without
 /// changing its bytes, and adds `delta.txt`.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "the scenario is exactly its repository and pinned commits; the fields are the fixture contract"
+)]
 #[derive(Debug)]
-#[non_exhaustive]
 pub struct Linear {
     /// The scratch repository holding the scenario.
     pub repo: Repo,
@@ -141,8 +144,11 @@ impl Linear {
 /// in a `theirs` commit; `HEAD` is the no-fast-forward merge of
 /// `feature` into `main`, with `ours` as parent one and `theirs` as
 /// parent two.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "the scenario is exactly its repository and pinned commits; the fields are the fixture contract"
+)]
 #[derive(Debug)]
-#[non_exhaustive]
 pub struct Merged {
     /// The scratch repository holding the scenario.
     pub repo: Repo,
@@ -193,8 +199,11 @@ impl Merged {
 }
 
 /// A lone root commit adding `alpha.txt`; `HEAD` has no parent.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "the scenario is exactly its repository and pinned commits; the fields are the fixture contract"
+)]
 #[derive(Debug)]
-#[non_exhaustive]
 pub struct Rooted {
     /// The scratch repository holding the scenario.
     pub repo: Repo,
@@ -220,8 +229,11 @@ impl Rooted {
 /// A fork: `main` holds a first and second commit, while an unmerged
 /// `side` branch from the first commit adds `feature.txt`. The side
 /// tip is a valid commit that is not an ancestor of `HEAD`.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "the scenario is exactly its repository and pinned commits; the fields are the fixture contract"
+)]
 #[derive(Debug)]
-#[non_exhaustive]
 pub struct Forked {
     /// The scratch repository holding the scenario.
     pub repo: Repo,
