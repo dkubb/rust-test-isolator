@@ -28,6 +28,7 @@ syn = { version = "3.0.3", features = ["full"] }
 
 [dev-dependencies]
 fixture-harness = { path = "fixture-harness", version = "0.1.0" }
+proptest = "1.11.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

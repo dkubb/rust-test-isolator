@@ -14,3 +14,7 @@ pub mod config;
 /// Owned byte spans, classification, and structured identity.
 #[path = "source/index.rs"]
 pub mod index;
+
+/// Byte-span and diff-hunk intersection arithmetic.
+#[path = "source/intersect.rs"]
+pub mod intersect;

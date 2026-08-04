@@ -358,6 +358,7 @@ dependencies = [
  "clap",
  "fixture-harness",
  "proc-macro2",
+ "proptest",
  "syn 3.0.3",
 ]
 

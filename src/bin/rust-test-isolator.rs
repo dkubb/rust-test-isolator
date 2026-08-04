@@ -24,6 +24,8 @@ use std::process::ExitCode;
 #[cfg(test)]
 use fixture_harness as _;
 use proc_macro2 as _;
+#[cfg(test)]
+use proptest as _;
 use syn as _;
 
 fn main() -> ExitCode {
