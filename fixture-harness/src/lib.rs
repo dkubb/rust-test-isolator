@@ -13,5 +13,8 @@
 /// Deterministic minimal Cargo package fixtures.
 pub mod package;
 
+/// Deterministic Git selector scenarios.
+pub mod scenario;
+
 /// Deterministic scratch Git repositories.
 pub mod scratch;
