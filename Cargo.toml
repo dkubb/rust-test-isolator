@@ -19,7 +19,7 @@ test = false
 workspace = true
 
 [workspace]
-members = ["."]
+members = [".", "fixture-harness"]
 
 [dependencies]
 clap = { version = "4.6.5", features = ["derive"] }

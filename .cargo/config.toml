@@ -6,8 +6,10 @@ clippy-all = ["clippy", "--workspace", "--all-features", "--all-targets", "--tes
 # mask a unit-oracle hole. `coverage-property` runs exactly the excluded
 # proptests with their own report; it carries no thresholds yet.
 #
-# The ignore-filename-regex excludes only the thin binary entrypoints,
-# which later stages exercise end to end through integration tests.
+# The ignore-filename-regex excludes the thin binary entrypoints, which
+# later stages exercise end to end through integration tests, and the
+# fixture harness, which is test support proven by its own behavioral
+# tests rather than a product surface under the zero-uncovered gate.
 # Every threshold is zero: there is no coverage burndown in this crate.
 # The uncovered-count thresholds are enforced by the `coverage` recipe
 # in the justfile instead of by --fail-uncovered-* flags here: inline
@@ -18,7 +20,7 @@ coverage = [
   "nextest",
   "--all-features",
   "--ignore-filename-regex",
-  "src/bin/.*",
+  "src/bin/.*|fixture-harness/.*",
   "--workspace",
   "--cargo-quiet",
   "--show-progress",
@@ -37,7 +39,7 @@ coverage-property = [
   "nextest",
   "--all-features",
   "--ignore-filename-regex",
-  "src/bin/.*",
+  "src/bin/.*|fixture-harness/.*",
   "--workspace",
   "--cargo-quiet",
   "--show-progress",
