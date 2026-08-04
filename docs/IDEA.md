@@ -1,0 +1,467 @@
+# Rust Test Isolator Idea Requirements
+
+Status of This Memo
+
+This document is an internal project specification written in an RFC-style
+Markdown form. It is authoritative for the Rust Test Isolator project's goals,
+scope, non-goals, and invariants. The companion `ARCHITECTURE.md` document is
+authoritative for concrete architecture and technology choices only when those
+choices preserve this document's requirements.
+
+Abstract
+
+This document defines a deterministic Rust command-line tool that selects the
+current change anchored at Git `HEAD`, identifies the Rust functions it
+affects, maps those functions to conventionally named unit and property-test
+contract modules, and runs the smallest useful verification task for each
+function. The shorthand `HEAD` selects pending checkout changes when they
+exist and otherwise selects the current commit. An explicit range selects a
+strict ancestor through `HEAD`. Verification always executes the current
+checkout, including caller-owned pending changes. The default mode runs the
+scoped tests. Coverage mode runs unit and property tests separately so neither
+class can supply incidental coverage for the other. Mutation mode runs
+function-scoped mutation testing. Every ambiguous mapping, missing required
+test class, uncovered target item, surviving target mutant, or external-tool
+failure is reported explicitly and causes a non-zero exit.
+
+The tool is intended to accelerate a trailblazer and verification workflow. It
+does not use an LLM at runtime: source discovery, test selection, execution,
+and verdicts are deterministic. Agents consume its structured evidence and
+decide what code or tests to change.
+
+Table of Contents
+
+- [Section 1: Introduction](#1-introduction)
+- [Section 2: Requirements Language](#2-requirements-language)
+- [Section 3: Scope](#3-scope)
+- [Section 4: Product Model](#4-product-model)
+- [Section 5: Normative Requirements](#5-normative-requirements)
+- [Section 6: Non-Goals](#6-non-goals)
+- [Section 7: Reliability and Security Considerations](#7-reliability-and-security-considerations)
+- [Section 8: References](#8-references)
+
+## 1. Introduction
+
+Fast implementation lanes benefit from running only the checks that can
+directly refute the current change. A formatter and Clippy are usually cheap,
+but a full workspace test, coverage, or mutation pass can be too expensive to
+run after every small commit. A naive test-name substring is faster, but it
+does not prove that the selected test belongs to the changed function, that a
+required test class exists, or that the changed function was covered without
+help from unrelated tests.
+
+Rust Test Isolator makes the narrow check explicit and reproducible. A Git
+selector identifies the change under examination. Rust syntax identifies the
+affected functions in the current checkout. The repository's adopted
+test-module convention supplies the mapping from each function contract to its
+unit and property tests. The selected verification mode then determines which
+isolated tasks must pass.
+
+The tool complements rather than replaces the full project gate. The fast lane
+can use default mode while a following verification lane uses coverage or
+mutation mode, and an integration lane can still run the full repository gate.
+An isolated success says only that the declared target functions passed the
+declared isolated checks.
+
+## 2. Requirements Language
+
+The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT",
+"SHOULD", "SHOULD NOT", "RECOMMENDED", "NOT RECOMMENDED", "MAY", and
+"OPTIONAL" in this document are to be interpreted as described in BCP 14
+[RFC2119] [RFC8174] when, and only when, they appear in all capitals.
+
+Lowercase uses of these words have their ordinary English meanings.
+
+## 3. Scope
+
+The tool operates inside a Git checkout containing one Rust package or a Cargo
+workspace. The index MAY differ from `HEAD`; tracked working-tree bytes MAY
+differ from both the index and `HEAD`; and untracked or ignored paths MAY
+exist. These states are not preflight errors. The caller chooses to verify the
+checkout as invoked, and verification always runs against its current bytes.
+The tool MUST NOT clean, stash, reset, or check out another tree.
+
+The initial selector forms are `HEAD` and one two-dot range. `HEAD` means the
+current change:
+
+- when tracked working-tree bytes differ from `HEAD` or a non-ignored untracked
+  path exists, compare the `HEAD` tree to a snapshot of the current checkout;
+- otherwise, when `HEAD` has at least one parent, compare its first-parent tree
+  to the `HEAD` tree; and
+- otherwise, for a root `HEAD`, compare Git's empty tree to the `HEAD` tree.
+
+A two-dot range has the form `<start>..<end>` or `<start>..`. An omitted end
+means `HEAD`. Both expressions MUST resolve to commits, the resolved end MUST
+equal the current `HEAD`, and the resolved start MUST be a strict ancestor of
+`HEAD`. A start that resolves to `HEAD` is an empty range and MUST fail. An
+explicit expression such as `HEAD^1` that does not exist at a root commit also
+MUST fail; only the `HEAD` shorthand receives the empty-tree root behavior.
+Standalone historical revisions, multiple selectors, unions, three-dot
+ranges, and other revision-set syntax are outside the initial selector
+language.
+
+Explicit ranges select the committed endpoint tree diff from their start to
+`HEAD`. Pending checkout changes do not widen that target set, but they remain
+part of the source and test bytes that execute. The tool MUST NOT check out
+another tree or silently execute historical source bytes.
+
+The initial product accepts no Cargo feature, target-triple, profile, or
+package-selection overrides. It uses default features, the host target, the
+test profile, and the Cargo package and target that own each changed function.
+The same effective build configuration MUST govern source discovery, test
+inventory, and verification. A changed function that is inactive or otherwise
+unverifiable under that configuration is a refusal, not a vacuous pass.
+
+The initial source language is Rust. The tool targets source-level free
+functions and implementation methods that can be mapped unambiguously to the
+repository's contract-test convention. Unsupported syntax and ambiguous
+identity are refusals, not guesses.
+
+The adopted test convention is:
+
+- unit tests live below `mod tests`;
+- property tests live below `mod proptests`;
+- each class groups tests by the public function or method contract, such as
+  `tests::try_new::...` and `proptests::try_new::...`;
+- a public function's tests are scoped to its own contract module; and
+- a private function is tested only through public contracts in its source
+  module, never through a direct private-function test surface.
+
+The tool has three mutually exclusive verification modes:
+
+- default mode: run the scoped unit and property tests for each target
+  function;
+- coverage mode: run unit and property tests in separate isolated coverage
+  tasks for each target function and require zero uncovered target functions,
+  lines, regions, and branches in both classes; and
+- mutation mode: run target-scoped mutation testing against unit tests.
+
+Coverage mode and mutation mode MUST NOT be selected together. This is a
+command-surface simplification, not a claim that mutation results logically
+imply every coverage metric.
+
+## 4. Product Model
+
+The product model contains these concepts:
+
+- repository and current checkout snapshot;
+- effective Cargo build configuration;
+- selector and resolved change;
+- changed source hunk;
+- current source file;
+- function identity and function span;
+- public contract and private implementation function;
+- test binary and test inventory;
+- unit contract set and property contract set;
+- verification mode;
+- isolated task;
+- job limit;
+- task observation and task verdict;
+- aggregate verdict;
+- discovery, contract, verification, and tooling failure.
+
+A selector names one change anchored at the current `HEAD`. A resolved change
+contains the selected before and after states and their changed paths and
+hunks. The `HEAD` shorthand may use the current checkout as its after state;
+an explicit range always uses the `HEAD` commit as its after state.
+
+A function identity names one function in the current checkout using its Cargo
+package, target, source module path, owner where applicable, function name,
+source file, and current span. Identity is structured; rendered names and
+regular expressions are projections used only at external-tool boundaries.
+
+A test inventory is the machine-readable list of test binaries and exact test
+names reported by the adopted runner. A contract set contains the exact tests
+whose names satisfy the repository convention for one target function and one
+test class.
+
+An isolated task combines exactly one target function, one verification mode,
+and the contract set or sets permitted by that mode. The job limit bounds the
+number of outer tasks in flight. External tools may have their own internal
+parallelism.
+
+An aggregate verdict contains every planned task and every observation, even
+when some tasks fail. With fail-fast enabled, it also records which tasks were
+not started or were cancelled after the first decisive failure.
+
+## 5. Normative Requirements
+
+### 5.1. Repository and Selector Resolution
+
+The tool MUST record the initial `HEAD` and the current checkout inputs used by
+discovery and verification. It MUST NOT refuse solely because the index,
+tracked working tree, untracked paths, or ignored paths differ from `HEAD`.
+It MUST fail with a stale-input error if `HEAD` or a recorded input changes
+during the invocation.
+
+All child build and verification artifacts MUST be redirected to
+invocation-owned directories outside the repository. Pre-existing ignored
+output paths MUST NOT participate in source discovery or change selection,
+although caller-owned configuration visible to Cargo remains part of the
+invoked checkout's execution context.
+
+Every selector MUST be parsed as structured input and resolved by Git without
+shell interpolation. For an explicit range, an omitted end MUST normalize to
+`HEAD`; a supplied end MUST resolve to the same commit as `HEAD`; and the start
+MUST resolve to a commit that is both a strict ancestor of `HEAD` and distinct
+from it. A missing start, invalid expression, non-commit object, non-ancestor
+start, identity-empty range, or unsupported selector form MUST be refused with
+the selector and reason.
+
+For `HEAD`, the tool MUST choose exactly one of the pending-checkout,
+first-parent, or root rules from Section 3. A merge commit uses its first parent
+as the branch state immediately before the merge. A fast-forward has no merge
+commit and therefore has no discoverable pre-fast-forward base; the caller
+MUST provide that base explicitly when the complete fast-forwarded series is
+the intended change.
+
+The tool MUST preserve Git's path and rename information and MUST deduplicate
+target functions by structured identity so a function touched by several hunks
+is verified once.
+
+### 5.2. Function Discovery
+
+The tool MUST parse Rust source on both sides of each selected diff and MUST
+map every changed production Rust hunk to current source functions before any
+verification command runs.
+
+The discovery algorithm MUST include a function's signature, attributes, and
+body in its owned source span. A hunk that intersects several functions MUST
+target all of them.
+
+A changed production hunk that cannot be assigned to a supported function, a
+deleted function with no current target, a macro-generated function, or a
+historical identity that cannot be mapped uniquely into the current checkout
+MUST fail closed. Test-only hunks, non-Rust paths, and Rust hunks containing
+only parser-confirmed semantically inert whitespace or non-documentation
+comments MAY be ignored after they are classified explicitly; they MUST NOT be
+mistaken for production targets. Documentation comments and attributes are not
+semantically inert under this rule.
+
+Source locations, display strings, and mutant names MUST NOT serve as the
+canonical function identity. They are allowed only as checked projections of
+the structured identity.
+
+### 5.3. Test Inventory and Mapping
+
+The tool MUST obtain the current test inventory from a machine-readable runner
+interface before it constructs execution commands. It MUST select by exact
+package, test binary, and validated test name rather than trusting an
+unverified substring to mean what the convention intends.
+
+For a public target function, the unit contract set and property contract set
+MUST each contain at least one test. A missing class is a hard contract error.
+
+For a private target function, the tool MUST select the containing source
+module's public contract tests according to the adopted review convention. It
+MUST refuse before execution when that public-contract scope is empty or cannot
+be proven structurally. Coverage and mutation modes MUST then prove dynamic
+reachability through their respective observations; failure to reach the
+private function is a verification failure. Default mode proves only that the
+selected public contracts pass and MUST NOT make a dynamic-reachability claim.
+
+If two production functions map to the same contract prefix and the inventory
+cannot distinguish them, the tool MUST report the collision and refuse.
+
+### 5.4. Default Verification
+
+Default mode MUST create one task per target function. That task MAY run the
+function's unit and property contract sets together because it does not produce
+a coverage or mutation claim.
+
+Every selected test MUST pass. Zero selected tests, skipped required tests,
+runner startup failure, or an unparseable runner result MUST fail the task.
+
+When every selected hunk is classified as ignorable and no production function
+is targeted, the tool MUST emit an explicit `empty_selection` aggregate summary
+and MAY exit zero if the recorded repository state is unchanged. That outcome
+MUST state that no function verification was performed.
+
+### 5.5. Coverage Verification
+
+Coverage mode MUST create two tasks per target function: one containing only
+the unit contract set and one containing only the property contract set.
+Profiles and reports from different tasks MUST NOT be merged.
+
+Coverage MUST use machine-readable LLVM coverage output with branch coverage
+enabled. The tool MUST evaluate every current target location that intersects
+the function's source span across four dimensions:
+
+- functions;
+- lines;
+- regions; and
+- branches.
+
+Each dimension has an absolute uncovered ceiling of zero. Percentages MUST NOT
+be used for enforcement or reporting. Every uncovered item MUST be reported
+with its dimension, file, source location, execution count where available,
+function identity, and test class.
+
+Coverage is a source-level union across monomorphizations in the initial
+product. The tool MUST NOT report that every monomorphization was independently
+covered. Any future per-instantiation check MUST be introduced only after a
+prototype proves a stable, complete mapping; an incomplete mapping MUST fail
+closed.
+
+The unstable branch-coverage interface and its required Rust toolchain and
+coverage-tool versions MUST be pinned and verified before execution.
+
+### 5.6. Mutation Verification
+
+Mutation mode MUST scope candidate mutants to the target function before
+execution and MUST use the function's unit contract set as the gating tests.
+Property-test mutation sensitivity MAY be measured later, but it is not part of
+the initial gate.
+
+For a public target function, only mutants attributed to that function are in
+scope. A mutant killed only by another public function's tests is a miss,
+because incidental mutation coverage is not permitted.
+
+For a private target function, in-scope mutants MUST be tested through the
+containing source module's public unit-contract sets. A private function that
+cannot be reached and killed through a public contract is either unsupported or
+dead code; the tool MUST NOT create a direct private-test convention to make it
+pass.
+
+Every in-scope mutant MUST be accounted for as caught, unviable, timed out, or
+surviving according to an explicit policy. Surviving mutants and unaccounted
+outcomes MUST fail. The initial policy for unviable and timed-out mutants MUST
+be resolved by a proof spike before mutation mode is declared complete.
+
+### 5.7. Parallelism and Failure Collection
+
+Tasks SHOULD run in parallel by default. `--jobs` sets the maximum number of
+outer tasks in flight; its default is the available CPU count, and `--jobs 1`
+provides serial execution.
+
+The scheduler MUST prevent two coverage tasks from sharing profile or report
+state. Every task owns its child processes and temporary artifacts.
+
+Without `--fail-fast`, the tool MUST finish every planned task and report the
+aggregate failures. With `--fail-fast`, it MUST stop scheduling new work after
+the first decisive failure, cancel owned in-flight work safely, and report
+completed, cancelled, and unstarted tasks distinctly.
+
+### 5.8. Output and Exit Status
+
+The command has a meaningful streaming result. Standard output MUST therefore
+contain JSONL only: one versioned object per task observation followed by one
+aggregate summary object. Human-readable progress, warnings, and errors belong
+on standard error.
+
+Every failure object MUST state what was checked, what was found, the exact
+function and test class, the external command and tool version, and the next
+useful corrective action. Coverage failures MUST identify every uncovered
+dimension and location; mutation failures MUST identify every surviving or
+unaccounted mutant.
+
+Exit zero means every required task passed and the recorded repository inputs
+remained stable. Usage, discovery, contract, verification, external-tool, and
+internal-invariant failures MUST be distinguishable to an embedding caller
+through exit status plus the final JSONL summary.
+
+### 5.9. Determinism and Testability
+
+Given the same current checkout snapshot, `HEAD`, selector, effective Cargo
+build configuration, tool versions, CLI options, and child observations, the
+discovery plan, task ordering, JSON fields, and aggregate verdict MUST be
+deterministic. Parallel completion order MAY vary; every event MUST carry a
+stable task identity, and the final summary MUST use a canonical order.
+
+Core discovery, mapping, planning, and verdict logic MUST be pure. Git,
+filesystem, process, clock, CPU-count, and external-tool interactions MUST be
+isolated at explicit boundaries.
+
+Tests MUST construct repositories, Rust fixtures, test inventories, coverage
+reports, and mutant lists deterministically. Timing accidents MUST NOT be the
+primary way scheduler and cancellation states are tested.
+
+## 6. Non-Goals
+
+The initial product does not:
+
+- replace the repository's full test, coverage, mutation, integration, or
+  deterministic-simulation gates;
+- prove correctness of composition across several functions or components;
+- generate tests, repair code, or rewrite test modules;
+- infer semantic contracts from arbitrary test names;
+- support languages other than Rust;
+- implement a Rust compiler, LLVM coverage engine, custom instrumentation, or
+  per-monomorphization coverage proof;
+- provide MC/DC enforcement;
+- implement custom mutation operators or the expression-removal runtime
+  instrumentation discussed separately from this tool;
+- measure property-generator distribution or behavioral state-space coverage;
+- add a repeat or determinism-stress option; or
+- silently fall back to broader tests when a precise mapping fails.
+
+Integration and deterministic-simulation tests remain separate system-level
+layers. A failure found there should normally be reduced into the smallest
+unit or property regression when possible, but this tool does not automate that
+reduction.
+
+## 7. Reliability and Security Considerations
+
+Git selectors, repository paths, child output, and external-tool JSON are
+untrusted boundary inputs. They MUST be bounded, parsed into validated domain
+types, and rejected when unknown fields or unsupported schema versions would
+change the verdict.
+
+The tool runs Cargo, nextest, cargo-llvm-cov, and cargo-mutants with the user's
+authority. It MUST document those commands and MUST NOT evaluate repository
+content through an extra shell. Child tools may compile and execute repository
+code; this trust model is the same as invoking the selected test commands
+directly.
+
+Temporary task directories MUST be unique, permission-restricted where the
+platform supports it, and removed after ordinary completion. A diagnostic mode
+MAY retain them explicitly. Cleanup MUST operate only on paths created and
+owned by the current invocation.
+
+Captured child output MUST be bounded. Cancellation MUST target owned child
+handles rather than reconstructed process identifiers. An interrupt MUST leave
+the repository source and Git state unchanged and MUST report any retained
+temporary artifacts.
+
+The tool's verdict depends on unstable and versioned external interfaces.
+Supported versions and parsed schemas are part of the correctness contract,
+not installation trivia. Unknown versions MUST fail closed until compatibility
+is proven.
+
+## 8. References
+
+### 8.1. Normative References
+
+[RFC2119] Bradner, S., "Key words for use in RFCs to Indicate Requirement
+Levels", BCP 14, RFC 2119, March 1997,
+<https://www.rfc-editor.org/rfc/rfc2119.html>.
+
+[RFC8174] Leiba, B., "Ambiguity of Uppercase vs Lowercase in RFC 2119 Key
+Words", BCP 14, RFC 8174, May 2017,
+<https://www.rfc-editor.org/rfc/rfc8174.html>.
+
+[CARGOTEST] "cargo-test(1)", The Cargo Book,
+<https://doc.rust-lang.org/cargo/commands/cargo-test.html>.
+
+[NEXTEST] "About filtersets", cargo-nextest,
+<https://nexte.st/docs/filtersets/>.
+
+[NEXTESTLIST] "Test and binary lists", cargo-nextest,
+<https://nexte.st/docs/machine-readable/list/>.
+
+[LLVMCOV] "llvm-cov — emit coverage information", LLVM Documentation,
+<https://llvm.org/docs/CommandGuide/llvm-cov.html>.
+
+[CARGOLLVMCOV] "cargo-llvm-cov", cargo-llvm-cov,
+<https://github.com/taiki-e/cargo-llvm-cov>.
+
+[MUTANTFILTER] "Filtering functions and mutants", cargo-mutants,
+<https://mutants.rs/filter_mutants.html>.
+
+[MUTANTLIST] "Listing and previewing mutations", cargo-mutants,
+<https://mutants.rs/list.html>.
+
+### 8.2. Informative References
+
+[SYN] "syn", docs.rs,
+<https://docs.rs/syn/latest/syn/>.
