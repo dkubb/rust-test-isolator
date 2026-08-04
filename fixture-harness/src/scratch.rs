@@ -306,13 +306,19 @@ mod tests {
 
         #[test]
         fn refuses_a_failing_command_with_detail() {
+            // The detail after this prefix carries the OS-formatted exit
+            // status and git's version-dependent stderr text, so only the
+            // prefix is deterministic; the assertion pins it exactly.
+            const PREFIX: &str =
+                "fixture git command failed: git [\"rev-parse\", \"HEAD\"] exited ";
             let repo = Repo::init().expect("the repository must initialize");
             let error = repo
                 .git(&["rev-parse", "HEAD"])
                 .expect_err("HEAD must not resolve in an empty repository");
+            let message = error.to_string();
             assert!(
-                error.to_string().contains("rev-parse"),
-                "the detail must name the arguments: {error}"
+                message.starts_with(PREFIX),
+                "the detail must open with the exact command prefix: {message}"
             );
         }
     }

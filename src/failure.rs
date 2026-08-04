@@ -103,13 +103,10 @@ mod tests {
                 mode: Mode::Coverage,
             }
             .to_string();
-            assert!(
-                message.contains("coverage mode is not implemented"),
-                "message must name the mode: {message}"
-            );
-            assert!(
-                message.contains("no task ran"),
-                "message must declare that nothing ran: {message}"
+            assert_eq!(
+                message,
+                "rust-test-isolator: coverage mode is not implemented yet; \
+                 no repository state was read and no task ran"
             );
         }
     }

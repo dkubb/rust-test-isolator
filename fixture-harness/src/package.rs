@@ -125,13 +125,25 @@ mod tests {
             let paths: Vec<&str> = files.iter().map(|&(path, _)| path).collect();
             assert_eq!(paths, ["Cargo.toml", "src/lib.rs"]);
             let &(_, library) = files.last().expect("the file set must not be empty");
-            assert!(
-                library.contains("mod tests {"),
-                "unit tests must live below mod tests"
-            );
-            assert!(
-                library.contains("mod double {"),
-                "tests must group by the contract function"
+            assert_eq!(
+                library,
+                "//! Fixture library following the adopted test convention.\n\
+                 \n\
+                 /// Doubles a value.\n\
+                 #[must_use]\n\
+                 pub fn double(value: u64) -> u64 {\n\
+                 \x20   value * 2\n\
+                 }\n\
+                 \n\
+                 #[cfg(test)]\n\
+                 mod tests {\n\
+                 \x20   mod double {\n\
+                 \x20       #[test]\n\
+                 \x20       fn doubles_two() {\n\
+                 \x20           assert_eq!(crate::double(2), 4);\n\
+                 \x20       }\n\
+                 \x20   }\n\
+                 }\n"
             );
         }
     }
