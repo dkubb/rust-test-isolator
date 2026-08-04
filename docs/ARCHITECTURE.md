@@ -350,15 +350,25 @@ fallback.
 ### 8.1. Inventory
 
 The nextest adapter asks cargo-nextest for its machine-readable test and binary
-list. The parser accepts only a proven schema/version combination and retains
-the package, target, binary ID, ignored state, and exact fully qualified test
-name. Zero matching tests is decided from this inventory before execution.
+list. The list document carries no schema-version field, so schema acceptance
+rides entirely on the pinned tool version. The parser retains the package,
+target, binary ID, ignored state, filter-match status, and exact fully
+qualified test name. The document's `test-count` counts listed tests, not
+matches: the matched set is the testcases whose `filter-match.status` is
+`matches`, zero matching tests is decided from that set before execution, and
+a zero-match `nextest run` exits 4. The parser fails closed on any mismatch
+reason outside the proven set (`ignored`, `expression`, `default-filter`).
 
-Execution filters are derived from validated `TestId` values. The adapter uses
-the narrowest nextest exact-selection mechanism proven by the spike. A string
-predicate or regular expression is only a serialized projection; after
-projection, the adapter compares the selected list back to the intended set
-before running tests.
+Execution filters are derived from validated `TestId` values as
+`package(=<pkg>) & (test(=<name>) | ...)` with names validated to the
+`[A-Za-z0-9_:]` charset (unqualified `test(=...)` filters match across
+packages). `--ignore-default-filter` is REQUIRED: a repository
+`.config/nextest.toml` `default-filter` otherwise silently masks an exactly
+selected test. A required test listed `ignored: true` still mismatches with
+reason `ignored`; the adapter refuses before execution rather than passing on
+a skipped required test. A string predicate is only a serialized projection;
+after projection, the adapter compares the selected list back to the intended
+set before running tests.
 
 ### 8.2. Public Contracts
 
@@ -447,9 +457,17 @@ only from an exit code.
 ### 10.2. Coverage Adapter
 
 Each coverage task runs only one function's one test class through
-cargo-llvm-cov and nextest. It requests LLVM JSON and branch coverage. Toolchain
-preflight pins the Rust nightly, cargo-llvm-cov version, LLVM coverage format
-version, and nextest version that the implementation actually supports.
+cargo-llvm-cov and nextest. It requests LLVM JSON and branch coverage. Branch
+coverage requires a nightly toolchain (`-Z coverage-options=branch`); the
+ratified pin is `nightly-2026-06-01`, and the accepted export schema is
+`llvm.coverage.json.export` version 3.1.0 only. The stable-fallback trap is
+load-bearing: without `--branch`, branch arrays are empty and the summary
+branch count is zero — indistinguishable from branch-free code — so the
+branch dimension MUST NOT be trusted until the toolchain pin is verified.
+Function names in the export are mangled; attribution uses file names and
+region spans. Task isolation needs no profile-variable juggling: disjoint
+per-task `CARGO_TARGET_DIR` and report paths keep concurrent tasks fully
+separate, proven by concurrent-run fixtures.
 
 The adapter parses files, functions, regions, lines, and branches, normalizes
 paths, and intersects coverage locations with the target function's current
@@ -468,16 +486,26 @@ Mutation planning first invokes cargo-mutants list mode with JSON. The parser
 maps each reported mutant's structured file and function span back to the
 target `FunctionId`. Only mapped candidates enter the task.
 
-If cargo-mutants execution accepts only a name regular expression, the adapter
-renders an escaped, anchored expression from the validated candidate names and
-proves by a second list operation that it selects exactly the intended set.
+Execution selection renders an anchored alternation (`^(?:...|...)$`) from the
+validated candidate names, escaping ONLY the regex metacharacter set — blanket
+escaping breaks selection because the engine reads sequences such as `\<` as
+word-boundary assertions. The mandatory second list operation then proves the
+projection selects exactly the intended set; this round-trip is what caught
+the escaping hazard and it stays a hard requirement.
 For a public function, its unit contract set is the test filter. For a private
 function, all public unit contracts in the containing module are the filter.
 
-The result parser accounts for every planned mutant. Caught and surviving are
-semantically clear. The gating treatment of unviable and timed-out outcomes,
-the stability of the execution report schema, and test-filter forwarding are
-proof-spike blockers.
+The result parser accounts for every planned mutant from
+`mutants.out/outcomes.json` under an invocation-owned `--output` directory —
+exit codes are lossy (3 with timeouts present, 2 missed-only, 0 clean) and
+never decide verdicts. The outcome vocabulary is closed (`Success` baseline,
+`CaughtMutant`, `MissedMutant`, `Timeout`, `Unviable`); anything else fails
+closed. Test filters forward via `--test-tool nextest -- -E <filterset>`.
+The ratified policy: unviable mutants are accounted, non-gating, and
+mandatorily reported (they measure the type's constructibility, not test
+strength); timed-out mutants are a distinct outcome and FAIL (the verdict is
+budget-dependent, so the adapter always passes an explicit `--timeout` to
+make the budget deterministic).
 
 The mutation adapter does not imply the coverage verdict. That is why coverage
 and mutation remain exclusive user-selected modes with distinct claims.
@@ -606,6 +634,10 @@ through several public contracts.
 
 Checked-in bounded fixtures from each supported tool version exercise schema
 parsers, while scratch-workspace integration tests exercise real commands.
+The harness's fixture parsers are tolerant subset-mirrors — they retain the
+verdict-bearing fields and let the exact version pin carry schema strictness;
+the production adapters must instead model retained and ignored fields
+explicitly and refuse unknown schema versions per IDEA Section 7.
 Golden JSONL tests verify evidence compatibility. Fake process, filesystem,
 clock, CPU-count, and child-control adapters deterministically cover failure,
 cancellation, truncation, and postflight drift without sleeping.
@@ -652,19 +684,31 @@ The following are blockers, ordered before broad implementation:
    refuse them.
 4. **Method collisions.** Ratify an owner-qualified test-module convention or
    reject ambiguous same-named methods.
-5. **Nextest exactness.** Pin the machine-readable list schema and prove that a
-   rendered filter selects exactly the planned package, binary, and tests,
-   including default and ignored filters.
-6. **Coverage isolation.** Prove the exact cargo-llvm-cov/nextest command,
-   unique artifact paths, LLVM JSON mapping, and zero-count branch behavior.
-7. **Coverage toolchain.** Pin the nightly and versions required by unstable
-   branch coverage; define the compatibility probe and upgrade procedure.
+5. **Nextest exactness.** RATIFIED by the Stage 0.5 spike (Section 8.1):
+   version-pinned schema, filter-match-based matching, mandatory
+   `--ignore-default-filter`, ignored-test refusal, fail-closed mismatch
+   reasons, and the projection round-trip against a fixture workspace.
+6. **Coverage isolation.** RATIFIED by the Stage 0.5 spike (Section 10.2):
+   command composition, disjoint per-task target and report paths proven
+   under real concurrency, LLVM JSON mapping, and zero-count branch sides
+   summing to the summary's uncovered count.
+7. **Coverage toolchain.** RATIFIED by the Stage 0.5 spike:
+   `nightly-2026-06-01` (rustc 1.98.0-nightly 14210df0e) for branch
+   coverage, export schema 3.1.0 only, and the stable-fallback trap
+   documented in Section 10.2. The preflight probe compares each tool's
+   `--version` line including build metadata against the pinned table
+   (cargo-nextest 0.9.122 14513ce84, cargo-llvm-cov 0.8.7, cargo-mutants
+   27.1.0, rustc 1.97.0 2d8144b78); with no tool emitting schema versions,
+   this table is the single schema gate.
 8. **Generic functions.** Verify source-level union behavior and wording; do
    not expose a per-monomorphization claim.
-9. **Mutation selection.** Prove cargo-mutants JSON list attribution, escaped
-   exact execution projection, selected test forwarding, and result accounting.
-10. **Mutation policy.** Ratify whether unviable and timed-out mutants pass,
-    fail, or require a separate explicit outcome.
+9. **Mutation selection.** RATIFIED by the Stage 0.5 spike (Section 10.3):
+   structured span-in-function attribution, meta-set-only escaping proven by
+   the mandatory second listing, nextest filterset forwarding, and total
+   outcome accounting from `outcomes.json`.
+10. **Mutation policy.** RATIFIED by the Stage 0.5 spike (Section 10.3):
+    unviable is accounted, non-gating, mandatorily reported; timeout is a
+    distinct gating failure under an explicit deterministic `--timeout`.
 11. **Workspace realization.** Prove that Cargo metadata, test inventory, and
     every verification adapter use the IDEA-defined default features, host
     target, test profile, and owning package/target without configuration
