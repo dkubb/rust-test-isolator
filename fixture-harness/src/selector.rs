@@ -1100,6 +1100,120 @@ mod tests {
         }
     }
 
+    mod display {
+        use super::super::Error;
+        use crate::scratch::Error as FixtureError;
+
+        #[test]
+        fn renders_an_identity_empty_range_refusal() {
+            let error = Error::EmptyRange {
+                start: "topic".to_owned(),
+                head: "1234567".to_owned(),
+            };
+            assert_eq!(
+                error.to_string(),
+                "range start topic resolves to the current HEAD 1234567: an identity-empty range \
+                 selects nothing"
+            );
+        }
+
+        #[test]
+        fn renders_an_end_not_head_refusal() {
+            let error = Error::EndNotHead {
+                expression: "topic".to_owned(),
+                resolved: "1234567".to_owned(),
+                head: "89abcde".to_owned(),
+            };
+            assert_eq!(
+                error.to_string(),
+                "range end topic resolves to 1234567, not the current HEAD 89abcde"
+            );
+        }
+
+        #[test]
+        fn renders_a_fixture_failure() {
+            let error = Error::Fixture {
+                source: FixtureError::Git {
+                    detail: "git [\"status\"] exited unexpectedly".to_owned(),
+                },
+            };
+            assert_eq!(
+                error.to_string(),
+                "fixture operation failed: fixture git command failed: git [\"status\"] exited \
+                 unexpectedly"
+            );
+        }
+
+        #[test]
+        fn renders_an_invalid_diff_refusal() {
+            let error = Error::InvalidDiff {
+                detail: "unsupported change status T".to_owned(),
+            };
+            assert_eq!(
+                error.to_string(),
+                "unexpected diff output: unsupported change status T"
+            );
+        }
+
+        #[test]
+        fn renders_a_missing_start_refusal() {
+            let error = Error::MissingStart {
+                selector: "..HEAD".to_owned(),
+            };
+            assert_eq!(
+                error.to_string(),
+                "selector ..HEAD is missing its range start"
+            );
+        }
+
+        #[test]
+        fn renders_a_non_ancestor_refusal() {
+            let error = Error::NonAncestor {
+                start: "side".to_owned(),
+                resolved: "1234567".to_owned(),
+            };
+            assert_eq!(
+                error.to_string(),
+                "range start side resolves to 1234567, which is not an ancestor of HEAD"
+            );
+        }
+
+        #[test]
+        fn renders_a_stale_input_refusal() {
+            let error = Error::StaleInput {
+                detail: "HEAD moved from 1234567 to 89abcde".to_owned(),
+            };
+            assert_eq!(
+                error.to_string(),
+                "a recorded input drifted: HEAD moved from 1234567 to 89abcde"
+            );
+        }
+
+        #[test]
+        fn renders_an_unsupported_form_refusal() {
+            let error = Error::UnsupportedForm {
+                selector: "main...HEAD".to_owned(),
+                reason: "three-dot ranges are outside the initial selector language",
+            };
+            assert_eq!(
+                error.to_string(),
+                "selector main...HEAD is unsupported: three-dot ranges are outside the initial \
+                 selector language"
+            );
+        }
+
+        #[test]
+        fn renders_an_unresolvable_expression_refusal() {
+            let error = Error::UnresolvableExpression {
+                expression: "no-such-revision".to_owned(),
+            };
+            assert_eq!(
+                error.to_string(),
+                "expression no-such-revision does not resolve to a commit"
+            );
+        }
+    }
+
     mod postflight {
         use super::super::{Error, Selector, postflight, resolve};
         use crate::scenario::{Linear, add_untracked, modify_tracked, stage_index_only};
