@@ -1,2 +1,3 @@
 /target
 /.lane-metrics.jsonl
+/mutants.out*
