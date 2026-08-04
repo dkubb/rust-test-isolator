@@ -286,12 +286,17 @@ module index relates source files to logical module paths. A path that belongs
 to several enabled targets is either represented with distinct target
 identities or refused; it is never silently assigned to the first match.
 
-The initial parser candidate is `syn` with full parsing and span locations. It
-can index source-written items without invoking the compiler. A proof spike
-must establish whether it can provide complete byte ranges for every supported
-free function and method shape, including outer attributes and signatures. If
-not, the architecture will adopt rust-analyzer or a compiler-derived source map
-rather than patching gaps with text heuristics.
+The ratified parser is `syn` 3.0.3 with full parsing plus proc-macro2
+span locations (Stage 0.4 spike): `Spanned::span().byte_range()` yields
+byte-exact owned spans — outer attributes including documentation comments,
+qualifiers, generics, signature, where clause, and body — for every supported
+free-function and method shape, proven by slice-and-compare fixtures. No
+compiler-derived source map is needed for the default mode. The major version
+is also forced: clap_derive pins syn 3 and duplicate crate versions are
+denied. Two API deltas from syn 2 worth noting: `ItemImpl::trait_` drops the
+polarity member (negative polarity lives in the impl's modifiers), and
+same-named methods are distinguished through the owner identity rather than
+span heuristics.
 
 ### 7.2. Configuration Activity
 
@@ -303,11 +308,19 @@ inactive-function discovery refusal. An unknown predicate, custom build-script
 configuration, or attribute shape that the adapter cannot evaluate completely
 is unsupported and also refuses; it never degrades into an active assumption.
 
-`syn` supplies attribute syntax but is not presumed to supply compiler
-semantics. The source-adapter spike must prove complete evaluation for the
-supported matrix. If a compiler-derived source map is required to distinguish
-active, inactive, and unknown items, that map replaces the syntactic activity
-projection rather than being patched with text heuristics.
+`syn` supplies attribute syntax but not compiler semantics; the ratified
+evaluator (Stage 0.4 spike) is a Kleene three-valued interpretation over the
+built-in predicate universes: a predicate whose result is decided by proven
+operands evaluates definitively even beside an unknown atom (`all` with a
+false operand is inactive; `any` with a true operand is active), and an
+unknown atom refuses exactly when the result genuinely depends on it — so
+unknown never degrades into a wrong definite answer. Predicate heads outside
+`all`/`any`/`not`, non-string values, multi-segment paths, atoms outside the
+built-in universes (every custom or build-script cfg), and any applied-position
+meta whose head is `cfg` or `cfg_attr` but whose shape is not a plain
+evaluable `cfg` list — including nested `cfg_attr` — refuse fail-closed.
+Production populates the universes from `rustc --print cfg` validated against
+the built-in tables; that acquisition step is what `syn` cannot supply.
 
 ### 7.3. Owned Spans
 
@@ -675,15 +688,26 @@ The following are blockers, ordered before broad implementation:
    Stage 2 implements against as its parity oracle. Remaining production
    obligations: distinguish `merge-base` operational errors from refusals,
    quoted-path output, binary hunks, and a rename-with-modification fixture.
-2. **Source-adapter sufficiency.** Determine whether `syn` plus validated cfg
-   evaluation yields complete owned byte spans, stable module/owner identity,
-   and correct active/inactive/unknown results for the supported source matrix,
-   or whether a compiler-derived source map is required.
-3. **Unowned production changes.** Decide how module attributes, types,
-   constants, macros, and generated code affect target functions. Until then,
-   refuse them.
-4. **Method collisions.** Ratify an owner-qualified test-module convention or
-   reject ambiguous same-named methods.
+2. **Source-adapter sufficiency.** RATIFIED by the Stage 0.4 spike:
+   `syn` 3.0.3 plus Kleene cfg evaluation yields byte-exact owned spans,
+   structured module/owner identity, and fail-closed
+   active/inactive/unknown results (Sections 7.1-7.2); no compiler-derived
+   source map is required for the default mode.
+3. **Unowned production changes.** RATIFIED as enumerated refusals by the
+   Stage 0.4 spike: macro definitions, invocations, and expansion-only items;
+   module-level consts, statics, type aliases, types, trait definitions
+   (default bodies included), trait aliases, uses, extern crates, foreign
+   mods, inner attributes, and out-of-file module declarations; non-path impl
+   self types; negative impls — each with a fixture proving the refusal.
+   Zero-width deletion points select any span whose boundary contains them
+   (fail-safe over-selection); test-module detection is the exact
+   `#[cfg(test)]` gate only.
+4. **Method collisions.** RATIFIED as owner-qualified identity by the Stage
+   0.4 spike: canonical identity is (module path, owner, name), with display
+   projections `mod::Type::name` and `mod::<Trait for Type>::name` proven
+   distinct for same-named methods; cfg-exclusive twins verify through the
+   sole not-provably-excluded carrier; owners distinguished only by generic
+   arguments collide and refuse as ambiguous, fixtured.
 5. **Nextest exactness.** RATIFIED by the Stage 0.5 spike (Section 8.1):
    version-pinned schema, filter-match-based matching, mandatory
    `--ignore-default-filter`, ignored-test refusal, fail-closed mismatch
@@ -700,8 +724,10 @@ The following are blockers, ordered before broad implementation:
    (cargo-nextest 0.9.122 14513ce84, cargo-llvm-cov 0.8.7, cargo-mutants
    27.1.0, rustc 1.97.0 2d8144b78); with no tool emitting schema versions,
    this table is the single schema gate.
-8. **Generic functions.** Verify source-level union behavior and wording; do
-   not expose a per-monomorphization claim.
+8. **Generic functions.** RATIFIED by the Stage 0.4 spike: a generic
+   function has one owned span; every verification claim is a source-level
+   claim over the union of instantiations its tests exercise, and no
+   per-monomorphization claim is exposed anywhere.
 9. **Mutation selection.** RATIFIED by the Stage 0.5 spike (Section 10.3):
    structured span-in-function attribution, meta-set-only escaping proven by
    the mandatory second listing, nextest filterset forwarding, and total
