@@ -49,7 +49,7 @@ use std::collections::BTreeMap;
     clippy::exhaustive_enums,
     reason = "the initial selector language of IDEA Section 3 is closed: adding a form must break every match"
 )]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Selector {
     /// The current change.
     Head,
@@ -153,7 +153,7 @@ pub struct Hunk {
     clippy::exhaustive_enums,
     reason = "the ratified name-status set is closed: adding a kind must break every match"
 )]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Kind {
     /// The path exists only on the after side.
     Added {
@@ -200,7 +200,7 @@ impl Kind {
     clippy::exhaustive_structs,
     reason = "a change is exactly one kind plus its hunks; the shape is the normalized-output contract"
 )]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Change {
     /// The change's kind and paths.
     pub kind: Kind,
@@ -214,7 +214,7 @@ pub struct Change {
     clippy::exhaustive_structs,
     reason = "a resolution is exactly the recorded inputs, dispatch, snapshots, and changes; the shape is the resolution contract"
 )]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Resolution {
     /// The dispatch rule the resolution chose.
     pub dispatch: Dispatch,
