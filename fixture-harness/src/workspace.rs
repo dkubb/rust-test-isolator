@@ -1,0 +1,355 @@
+//! Deterministic copies of the checked-in external-tool fixture
+//! workspace.
+//!
+//! The checked-in workspace below `fixtures/tool-workspace` follows the
+//! adopted `tests`/`proptests` convention with deliberate gaps: a
+//! missing property class, an ignored test, an uncovered branch, a
+//! survivable mutant, an unviable mutant, and a private helper. Every
+//! real-tool run copies those bytes into an invocation-owned temporary
+//! directory and redirects builds and reports to further
+//! invocation-owned directories, so no external tool ever writes inside
+//! this repository (ARCHITECTURE Section 9.2).
+
+#![expect(
+    clippy::implicit_return,
+    reason = "the harness uses expression tails for readability"
+)]
+#![expect(
+    clippy::question_mark_used,
+    reason = "fallible fixture construction is intentionally expressed with `?` for readability"
+)]
+#![expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "items follow the fixture lifecycle from creation to invocation"
+)]
+#![expect(
+    clippy::pattern_type_mismatch,
+    reason = "enum patterns bind by reference; the paired ref-patterns lint forbids the alternative"
+)]
+
+use core::error;
+use core::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use tempfile::TempDir;
+
+/// The pinned stable toolchain every non-coverage tool run selects
+/// explicitly, so an inherited `RUSTUP_TOOLCHAIN` can never change
+/// which toolchain a contract was proven against.
+pub const STABLE_TOOLCHAIN: &str = "1.97.0";
+
+/// The environment variables removed from every spawned tool.
+///
+/// Scrubbing them means an outer `cargo test`, `cargo llvm-cov`, or
+/// nextest invocation can never leak build redirection, coverage
+/// instrumentation, or runner configuration into a fixture run.
+pub const REMOVED_VARIABLES: [&str; 14] = [
+    "CARGO",
+    "CARGO_HOME",
+    "CARGO_LLVM_COV",
+    "CARGO_LLVM_COV_SHOW_ENV",
+    "CARGO_LLVM_COV_TARGET_DIR",
+    "CARGO_MANIFEST_DIR",
+    "CARGO_MANIFEST_PATH",
+    "CARGO_TARGET_DIR",
+    "LLVM_PROFILE_FILE",
+    "NEXTEST",
+    "NEXTEST_PROFILE",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTC_WRAPPER",
+    "RUSTFLAGS",
+];
+
+/// The checked-in fixture workspace files, as workspace-relative path
+/// and contents pairs in install order.
+const FILES: [(&str, &str); 5] = [
+    (
+        "Cargo.toml",
+        include_str!("../fixtures/tool-workspace/Cargo.toml"),
+    ),
+    (
+        "alpha/Cargo.toml",
+        include_str!("../fixtures/tool-workspace/alpha/Cargo.toml"),
+    ),
+    (
+        "alpha/src/lib.rs",
+        include_str!("../fixtures/tool-workspace/alpha/src/lib.rs"),
+    ),
+    (
+        "beta/Cargo.toml",
+        include_str!("../fixtures/tool-workspace/beta/Cargo.toml"),
+    ),
+    (
+        "beta/src/lib.rs",
+        include_str!("../fixtures/tool-workspace/beta/src/lib.rs"),
+    ),
+];
+
+/// One failure while materializing a fixture workspace or creating an
+/// invocation-owned directory.
+#[expect(
+    clippy::error_impl_error,
+    reason = "the repository convention is one error enum named Error per module"
+)]
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum Error {
+    /// Creating a directory or writing fixture bytes failed.
+    Io {
+        /// The underlying filesystem error.
+        source: io::Error,
+    },
+}
+
+impl fmt::Display for Error {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { source } => {
+                write!(f, "fixture workspace filesystem operation failed: {source}")
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the provided defaults for the remaining methods are correct for this error"
+)]
+impl error::Error for Error {
+    #[inline]
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::Io { source } => Some(source),
+        }
+    }
+}
+
+/// One invocation-owned copy of the checked-in fixture workspace,
+/// rooted in a temporary directory that is removed on drop.
+#[derive(Debug)]
+pub struct Workspace {
+    /// The owned temporary directory holding the copied workspace.
+    root: TempDir,
+}
+
+impl Workspace {
+    /// Copies the checked-in fixture workspace into a fresh temporary
+    /// directory below the platform temporary root.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the temporary directory or a fixture file
+    /// cannot be created.
+    #[inline]
+    pub fn materialize() -> Result<Self, Error> {
+        let root = owned_dir("tool-workspace")?;
+        for (relative, contents) in FILES {
+            let path = root.path().join(relative);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|source| Error::Io { source })?;
+            }
+            fs::write(path, contents).map_err(|source| Error::Io { source })?;
+        }
+        Ok(Self { root })
+    }
+
+    /// The workspace's root directory.
+    #[inline]
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.root.path()
+    }
+
+    /// The workspace's manifest path.
+    #[inline]
+    #[must_use]
+    pub fn manifest_path(&self) -> PathBuf {
+        self.root.path().join("Cargo.toml")
+    }
+
+    /// Writes one file below the workspace root, creating parent
+    /// directories as needed; fixtures use this to install repository
+    /// configuration such as a nextest `default-filter`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a directory or the file cannot be written.
+    #[inline]
+    pub fn write_file(&self, relative: &str, contents: &str) -> Result<(), Error> {
+        let path = self.root.path().join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|source| Error::Io { source })?;
+        }
+        fs::write(path, contents).map_err(|source| Error::Io { source })
+    }
+
+    /// Removes one file below the workspace root.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be removed.
+    #[inline]
+    pub fn remove_file(&self, relative: &str) -> Result<(), Error> {
+        fs::remove_file(self.root.path().join(relative)).map_err(|source| Error::Io { source })
+    }
+
+    /// Builds a scrubbed `cargo` invocation running inside this
+    /// workspace copy on the named toolchain: the inherited redirection
+    /// and instrumentation variables are removed and the toolchain is
+    /// pinned explicitly, so the contract under test is exactly the
+    /// spawned tool's.
+    #[inline]
+    #[must_use]
+    pub fn cargo(&self, toolchain: &str) -> Command {
+        let mut command = Command::new("cargo");
+        command.current_dir(self.root.path());
+        for variable in REMOVED_VARIABLES {
+            command.env_remove(variable);
+        }
+        command.env("RUSTUP_TOOLCHAIN", toolchain);
+        command
+    }
+}
+
+/// Creates one invocation-owned temporary directory with the given
+/// prefix below the platform temporary root, outside this repository.
+///
+/// # Errors
+///
+/// Returns an error when the directory cannot be created.
+#[inline]
+pub fn owned_dir(prefix: &str) -> Result<TempDir, Error> {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir()
+        .map_err(|source| Error::Io { source })
+}
+
+#[cfg(test)]
+/// Fixture-workspace tests: convention shape and invocation isolation,
+/// grouped by the function under test.
+#[expect(
+    clippy::expect_used,
+    reason = "tests fail by panicking; the harness reports the message"
+)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "tests group by contract function in the order the module documents them"
+)]
+#[expect(
+    clippy::inline_modules,
+    reason = "unit tests live inline with the code under test"
+)]
+mod tests {
+    use super::{FILES, REMOVED_VARIABLES, Workspace, owned_dir};
+    use std::fs;
+
+    mod files {
+        use super::FILES;
+
+        #[test]
+        fn ship_the_convention_shaped_workspace_with_its_deliberate_gaps() {
+            let paths: Vec<&str> = FILES.iter().map(|&(path, _)| path).collect();
+            assert_eq!(
+                paths,
+                [
+                    "Cargo.toml",
+                    "alpha/Cargo.toml",
+                    "alpha/src/lib.rs",
+                    "beta/Cargo.toml",
+                    "beta/src/lib.rs",
+                ]
+            );
+            let (_, alpha) = FILES
+                .iter()
+                .find(|&&(path, _)| path == "alpha/src/lib.rs")
+                .expect("the alpha library must ship");
+            assert!(
+                alpha.contains("mod tests {"),
+                "unit tests live below mod tests"
+            );
+            assert!(
+                alpha.contains("mod proptests {"),
+                "property tests live below mod proptests"
+            );
+            assert!(
+                alpha.contains("#[ignore = "),
+                "the deliberate ignored test must ship"
+            );
+            let (_, property_class) = alpha
+                .split_once("mod proptests {")
+                .expect("the property class must ship");
+            assert!(
+                !property_class.contains("mod describe"),
+                "describe must keep its deliberately missing property class"
+            );
+            assert!(
+                alpha.contains("fn is_large"),
+                "the private helper must ship"
+            );
+        }
+    }
+
+    mod materialize {
+        use super::{Workspace, fs};
+
+        #[test]
+        fn copies_every_fixture_file_outside_the_repository() {
+            let fixture = Workspace::materialize().expect("the fixture workspace must materialize");
+            let manifest =
+                fs::read_to_string(fixture.manifest_path()).expect("the manifest must be readable");
+            assert!(manifest.contains("[workspace]"));
+            assert!(
+                !fixture.path().starts_with(env!("CARGO_MANIFEST_DIR")),
+                "the copy must live outside the repository"
+            );
+            assert!(fixture.path().join("alpha/src/lib.rs").is_file());
+            assert!(fixture.path().join("beta/src/lib.rs").is_file());
+        }
+    }
+
+    mod cargo {
+        use super::{REMOVED_VARIABLES, Workspace};
+
+        #[test]
+        fn scrubs_the_inherited_tool_environment() {
+            let fixture = Workspace::materialize().expect("the fixture workspace must materialize");
+            let command = fixture.cargo("1.97.0");
+            let removed: Vec<&str> = command
+                .get_envs()
+                .filter(|&(_, value)| value.is_none())
+                .map(|(key, _)| key.to_str().expect("keys are UTF-8"))
+                .collect();
+            for variable in REMOVED_VARIABLES {
+                assert!(removed.contains(&variable), "{variable} must be removed");
+            }
+            let pinned = command
+                .get_envs()
+                .find(|&(key, _)| key == "RUSTUP_TOOLCHAIN")
+                .and_then(|(_, value)| value)
+                .expect("the toolchain must be pinned");
+            assert_eq!(pinned, "1.97.0");
+        }
+    }
+
+    mod owned_dir {
+        use super::owned_dir;
+
+        #[test]
+        fn creates_a_prefixed_directory_outside_the_repository() {
+            let owned = owned_dir("spike-owned").expect("the directory must create");
+            assert!(owned.path().is_dir());
+            let name = owned
+                .path()
+                .file_name()
+                .expect("the directory has a name")
+                .to_string_lossy()
+                .into_owned();
+            assert!(name.starts_with("spike-owned"));
+            assert!(!owned.path().starts_with(env!("CARGO_MANIFEST_DIR")));
+        }
+    }
+}

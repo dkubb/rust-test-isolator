@@ -24,3 +24,6 @@ pub mod scratch;
 
 /// Ratified Git selector mechanics.
 pub mod selector;
+
+/// Deterministic copies of the external-tool fixture workspace.
+pub mod workspace;
