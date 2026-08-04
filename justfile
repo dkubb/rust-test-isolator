@@ -12,8 +12,8 @@ build:
 check:
     cargo check --quiet
 
-# Full CI validation pipeline
-ci: fmt-check lint test coverage deny docs-lint
+# Full CI validation pipeline; ends by asserting the tree stayed clean
+ci: fmt-check lint test coverage deny docs-lint assert-clean
 
 # Clean build artifacts
 clean:
