@@ -10,7 +10,11 @@ clippy-all = ["clippy", "--workspace", "--all-features", "--all-targets", "--tes
 # later stages exercise end to end through integration tests, and the
 # fixture harness, which is test support proven by its own behavioral
 # tests rather than a product surface under the zero-uncovered gate.
-# Every threshold is zero: there is no coverage burndown in this crate.
+# The enforced dimensions are uncovered functions, lines, and regions,
+# each with a zero threshold: there is no coverage burndown in this
+# crate. Branch coverage is not enforced because it needs a nightly
+# toolchain and rust-toolchain.toml pins stable 1.97.0;
+# --fail-uncovered-branches arrives with the nightly coverage work.
 # The uncovered-count thresholds are enforced by the `coverage` recipe
 # in the justfile instead of by --fail-uncovered-* flags here: inline
 # test modules share their owner's filename, so the gate has to skip
