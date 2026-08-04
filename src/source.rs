@@ -18,3 +18,7 @@ pub mod index;
 /// Byte-span and diff-hunk intersection arithmetic.
 #[path = "source/intersect.rs"]
 pub mod intersect;
+
+/// Historical-to-current identity mapping.
+#[path = "source/mapping.rs"]
+pub mod mapping;

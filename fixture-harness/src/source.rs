@@ -197,6 +197,35 @@ pub const CFG_TWINS: &str = "#[cfg(unix)]\n\
      \x20   2\n\
      }";
 
+/// Two same-named free functions where one gate is unknown, so
+/// neither is provably excluded.
+pub const CFG_UNKNOWN_TWINS: &str = "#[cfg(unix)]\n\
+     fn spare() -> u8 {\n\
+     \x20   1\n\
+     }\n\
+     \n\
+     #[cfg(has_vendored_ssl)]\n\
+     fn spare() -> u8 {\n\
+     \x20   2\n\
+     }";
+
+/// The historical side of a module rename: `api` holds the function.
+pub const API_MODULE: &str = "pub mod api {\n\
+     \x20   /// Runs the request.\n\
+     \x20   pub fn run() -> u8 {\n\
+     \x20       11\n\
+     \x20   }\n\
+     }";
+
+/// The current side of a module rename: `service` holds the same
+/// function.
+pub const SERVICE_MODULE: &str = "pub mod service {\n\
+     \x20   /// Runs the request.\n\
+     \x20   pub fn run() -> u8 {\n\
+     \x20       11\n\
+     \x20   }\n\
+     }";
+
 /// A conventional gated unit-test module.
 pub const TEST_MODULE: &str = "#[cfg(test)]\n\
      mod tests {\n\
