@@ -1,0 +1,1059 @@
+{
+  "outcomes": [
+    {
+      "scenario": "Baseline",
+      "summary": "Success",
+      "log_path": "log/baseline.log",
+      "diff_path": null,
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.493814583,
+          "process_status": "Success",
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=alpha@0.1.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.168394084,
+          "process_status": "Success",
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--verbose",
+            "--package=alpha@0.1.0",
+            "-E",
+            "package(=alpha) & test(/^tests::/)"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "alpha/src/lib.rs:6:5: replace double_until -> u64 with 0",
+          "package": "alpha",
+          "file": "alpha/src/lib.rs",
+          "function": {
+            "function_name": "double_until",
+            "return_type": "-> u64",
+            "span": {
+              "start": {
+                "line": 4,
+                "column": 1
+              },
+              "end": {
+                "line": 10,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 6,
+              "column": 5
+            },
+            "end": {
+              "line": 9,
+              "column": 10
+            }
+          },
+          "replacement": "0",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/alpha__src__lib.rs_line_6_col_5.log",
+      "diff_path": "diff/alpha__src__lib.rs_line_6_col_5.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.379037375,
+          "process_status": "Success",
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=alpha@0.1.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.109632,
+          "process_status": {
+            "Failure": 100
+          },
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--verbose",
+            "--package=alpha@0.1.0",
+            "-E",
+            "package(=alpha) & test(/^tests::/)"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "alpha/src/lib.rs:6:5: replace double_until -> u64 with 1",
+          "package": "alpha",
+          "file": "alpha/src/lib.rs",
+          "function": {
+            "function_name": "double_until",
+            "return_type": "-> u64",
+            "span": {
+              "start": {
+                "line": 4,
+                "column": 1
+              },
+              "end": {
+                "line": 10,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 6,
+              "column": 5
+            },
+            "end": {
+              "line": 9,
+              "column": 10
+            }
+          },
+          "replacement": "1",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/alpha__src__lib.rs_line_6_col_5_001.log",
+      "diff_path": "diff/alpha__src__lib.rs_line_6_col_5_001.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.379685792,
+          "process_status": "Success",
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=alpha@0.1.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.112525958,
+          "process_status": {
+            "Failure": 100
+          },
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--verbose",
+            "--package=alpha@0.1.0",
+            "-E",
+            "package(=alpha) & test(/^tests::/)"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "alpha/src/lib.rs:6:17: replace < with == in double_until",
+          "package": "alpha",
+          "file": "alpha/src/lib.rs",
+          "function": {
+            "function_name": "double_until",
+            "return_type": "-> u64",
+            "span": {
+              "start": {
+                "line": 4,
+                "column": 1
+              },
+              "end": {
+                "line": 10,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 6,
+              "column": 17
+            },
+            "end": {
+              "line": 6,
+              "column": 18
+            }
+          },
+          "replacement": "==",
+          "genre": "BinaryOperator"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/alpha__src__lib.rs_line_6_col_17.log",
+      "diff_path": "diff/alpha__src__lib.rs_line_6_col_17.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.43620975,
+          "process_status": "Success",
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=alpha@0.1.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.113499792,
+          "process_status": {
+            "Failure": 100
+          },
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--verbose",
+            "--package=alpha@0.1.0",
+            "-E",
+            "package(=alpha) & test(/^tests::/)"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "alpha/src/lib.rs:6:17: replace < with > in double_until",
+          "package": "alpha",
+          "file": "alpha/src/lib.rs",
+          "function": {
+            "function_name": "double_until",
+            "return_type": "-> u64",
+            "span": {
+              "start": {
+                "line": 4,
+                "column": 1
+              },
+              "end": {
+                "line": 10,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 6,
+              "column": 17
+            },
+            "end": {
+              "line": 6,
+              "column": 18
+            }
+          },
+          "replacement": ">",
+          "genre": "BinaryOperator"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/alpha__src__lib.rs_line_6_col_17_001.log",
+      "diff_path": "diff/alpha__src__lib.rs_line_6_col_17_001.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.440406,
+          "process_status": "Success",
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=alpha@0.1.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.114011792,
+          "process_status": {
+            "Failure": 100
+          },
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--verbose",
+            "--package=alpha@0.1.0",
+            "-E",
+            "package(=alpha) & test(/^tests::/)"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "alpha/src/lib.rs:6:17: replace < with <= in double_until",
+          "package": "alpha",
+          "file": "alpha/src/lib.rs",
+          "function": {
+            "function_name": "double_until",
+            "return_type": "-> u64",
+            "span": {
+              "start": {
+                "line": 4,
+                "column": 1
+              },
+              "end": {
+                "line": 10,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 6,
+              "column": 17
+            },
+            "end": {
+              "line": 6,
+              "column": 18
+            }
+          },
+          "replacement": "<=",
+          "genre": "BinaryOperator"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/alpha__src__lib.rs_line_6_col_17_002.log",
+      "diff_path": "diff/alpha__src__lib.rs_line_6_col_17_002.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.386286792,
+          "process_status": "Success",
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=alpha@0.1.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.110513959,
+          "process_status": "Success",
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--verbose",
+            "--package=alpha@0.1.0",
+            "-E",
+            "package(=alpha) & test(/^tests::/)"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "alpha/src/lib.rs:7:23: replace * with + in double_until",
+          "package": "alpha",
+          "file": "alpha/src/lib.rs",
+          "function": {
+            "function_name": "double_until",
+            "return_type": "-> u64",
+            "span": {
+              "start": {
+                "line": 4,
+                "column": 1
+              },
+              "end": {
+                "line": 10,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 7,
+              "column": 23
+            },
+            "end": {
+              "line": 7,
+              "column": 24
+            }
+          },
+          "replacement": "+",
+          "genre": "BinaryOperator"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/alpha__src__lib.rs_line_7_col_23.log",
+      "diff_path": "diff/alpha__src__lib.rs_line_7_col_23.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.386250917,
+          "process_status": "Success",
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=alpha@0.1.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.112950959,
+          "process_status": {
+            "Failure": 100
+          },
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--verbose",
+            "--package=alpha@0.1.0",
+            "-E",
+            "package(=alpha) & test(/^tests::/)"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "alpha/src/lib.rs:7:23: replace * with / in double_until",
+          "package": "alpha",
+          "file": "alpha/src/lib.rs",
+          "function": {
+            "function_name": "double_until",
+            "return_type": "-> u64",
+            "span": {
+              "start": {
+                "line": 4,
+                "column": 1
+              },
+              "end": {
+                "line": 10,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 7,
+              "column": 23
+            },
+            "end": {
+              "line": 7,
+              "column": 24
+            }
+          },
+          "replacement": "/",
+          "genre": "BinaryOperator"
+        }
+      },
+      "summary": "Timeout",
+      "log_path": "log/alpha__src__lib.rs_line_7_col_23_001.log",
+      "diff_path": "diff/alpha__src__lib.rs_line_7_col_23_001.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.440186,
+          "process_status": "Success",
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=alpha@0.1.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 10.037845917,
+          "process_status": "Timeout",
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--verbose",
+            "--package=alpha@0.1.0",
+            "-E",
+            "package(=alpha) & test(/^tests::/)"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "alpha/src/lib.rs:14:5: replace describe -> &'static str with \"\"",
+          "package": "alpha",
+          "file": "alpha/src/lib.rs",
+          "function": {
+            "function_name": "describe",
+            "return_type": "-> &'static str",
+            "span": {
+              "start": {
+                "line": 12,
+                "column": 1
+              },
+              "end": {
+                "line": 19,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 14,
+              "column": 5
+            },
+            "end": {
+              "line": 18,
+              "column": 6
+            }
+          },
+          "replacement": "\"\"",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/alpha__src__lib.rs_line_14_col_5.log",
+      "diff_path": "diff/alpha__src__lib.rs_line_14_col_5.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.440012541,
+          "process_status": "Success",
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=alpha@0.1.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.111598125,
+          "process_status": {
+            "Failure": 100
+          },
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--verbose",
+            "--package=alpha@0.1.0",
+            "-E",
+            "package(=alpha) & test(/^tests::/)"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "alpha/src/lib.rs:14:5: replace describe -> &'static str with \"xyzzy\"",
+          "package": "alpha",
+          "file": "alpha/src/lib.rs",
+          "function": {
+            "function_name": "describe",
+            "return_type": "-> &'static str",
+            "span": {
+              "start": {
+                "line": 12,
+                "column": 1
+              },
+              "end": {
+                "line": 19,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 14,
+              "column": 5
+            },
+            "end": {
+              "line": 18,
+              "column": 6
+            }
+          },
+          "replacement": "\"xyzzy\"",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/alpha__src__lib.rs_line_14_col_5_001.log",
+      "diff_path": "diff/alpha__src__lib.rs_line_14_col_5_001.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.431748208,
+          "process_status": "Success",
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=alpha@0.1.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.111299417,
+          "process_status": {
+            "Failure": 100
+          },
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--verbose",
+            "--package=alpha@0.1.0",
+            "-E",
+            "package(=alpha) & test(/^tests::/)"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "alpha/src/lib.rs:29:5: replace issue_token -> Token with Default::default()",
+          "package": "alpha",
+          "file": "alpha/src/lib.rs",
+          "function": {
+            "function_name": "issue_token",
+            "return_type": "-> Token",
+            "span": {
+              "start": {
+                "line": 27,
+                "column": 1
+              },
+              "end": {
+                "line": 30,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 29,
+              "column": 5
+            },
+            "end": {
+              "line": 29,
+              "column": 20
+            }
+          },
+          "replacement": "Default::default()",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "Unviable",
+      "log_path": "log/alpha__src__lib.rs_line_29_col_5.log",
+      "diff_path": "diff/alpha__src__lib.rs_line_29_col_5.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.166200917,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=alpha@0.1.0"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "alpha/src/lib.rs:33:5: replace is_large -> bool with true",
+          "package": "alpha",
+          "file": "alpha/src/lib.rs",
+          "function": {
+            "function_name": "is_large",
+            "return_type": "-> bool",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 34,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 33,
+              "column": 5
+            },
+            "end": {
+              "line": 33,
+              "column": 16
+            }
+          },
+          "replacement": "true",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/alpha__src__lib.rs_line_33_col_5.log",
+      "diff_path": "diff/alpha__src__lib.rs_line_33_col_5.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.428279041,
+          "process_status": "Success",
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=alpha@0.1.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.112761625,
+          "process_status": {
+            "Failure": 100
+          },
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--verbose",
+            "--package=alpha@0.1.0",
+            "-E",
+            "package(=alpha) & test(/^tests::/)"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "alpha/src/lib.rs:33:5: replace is_large -> bool with false",
+          "package": "alpha",
+          "file": "alpha/src/lib.rs",
+          "function": {
+            "function_name": "is_large",
+            "return_type": "-> bool",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 34,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 33,
+              "column": 5
+            },
+            "end": {
+              "line": 33,
+              "column": 16
+            }
+          },
+          "replacement": "false",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/alpha__src__lib.rs_line_33_col_5_001.log",
+      "diff_path": "diff/alpha__src__lib.rs_line_33_col_5_001.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.37380875,
+          "process_status": "Success",
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=alpha@0.1.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.111291875,
+          "process_status": "Success",
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--verbose",
+            "--package=alpha@0.1.0",
+            "-E",
+            "package(=alpha) & test(/^tests::/)"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "alpha/src/lib.rs:33:11: replace > with == in is_large",
+          "package": "alpha",
+          "file": "alpha/src/lib.rs",
+          "function": {
+            "function_name": "is_large",
+            "return_type": "-> bool",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 34,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 33,
+              "column": 11
+            },
+            "end": {
+              "line": 33,
+              "column": 12
+            }
+          },
+          "replacement": "==",
+          "genre": "BinaryOperator"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/alpha__src__lib.rs_line_33_col_11.log",
+      "diff_path": "diff/alpha__src__lib.rs_line_33_col_11.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.376161917,
+          "process_status": "Success",
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=alpha@0.1.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.108954459,
+          "process_status": "Success",
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--verbose",
+            "--package=alpha@0.1.0",
+            "-E",
+            "package(=alpha) & test(/^tests::/)"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "alpha/src/lib.rs:33:11: replace > with < in is_large",
+          "package": "alpha",
+          "file": "alpha/src/lib.rs",
+          "function": {
+            "function_name": "is_large",
+            "return_type": "-> bool",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 34,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 33,
+              "column": 11
+            },
+            "end": {
+              "line": 33,
+              "column": 12
+            }
+          },
+          "replacement": "<",
+          "genre": "BinaryOperator"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/alpha__src__lib.rs_line_33_col_11_001.log",
+      "diff_path": "diff/alpha__src__lib.rs_line_33_col_11_001.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.43642575,
+          "process_status": "Success",
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=alpha@0.1.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.11128975,
+          "process_status": {
+            "Failure": 100
+          },
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--verbose",
+            "--package=alpha@0.1.0",
+            "-E",
+            "package(=alpha) & test(/^tests::/)"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "alpha/src/lib.rs:33:11: replace > with >= in is_large",
+          "package": "alpha",
+          "file": "alpha/src/lib.rs",
+          "function": {
+            "function_name": "is_large",
+            "return_type": "-> bool",
+            "span": {
+              "start": {
+                "line": 32,
+                "column": 1
+              },
+              "end": {
+                "line": 34,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 33,
+              "column": 11
+            },
+            "end": {
+              "line": 33,
+              "column": 12
+            }
+          },
+          "replacement": ">=",
+          "genre": "BinaryOperator"
+        }
+      },
+      "summary": "MissedMutant",
+      "log_path": "log/alpha__src__lib.rs_line_33_col_11_002.log",
+      "diff_path": "diff/alpha__src__lib.rs_line_33_col_11_002.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.435184417,
+          "process_status": "Success",
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--no-run",
+            "--verbose",
+            "--package=alpha@0.1.0"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.111279292,
+          "process_status": "Success",
+          "argv": [
+            "/fixture/rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo",
+            "nextest",
+            "run",
+            "--verbose",
+            "--package=alpha@0.1.0",
+            "-E",
+            "package(=alpha) & test(/^tests::/)"
+          ]
+        }
+      ]
+    }
+  ],
+  "total_mutants": 15,
+  "missed": 4,
+  "caught": 9,
+  "timeout": 1,
+  "unviable": 1,
+  "success": 0,
+  "start_time": "2026-08-04T07:17:13.333812Z",
+  "end_time": "2026-08-04T07:17:31.472614Z",
+  "cargo_mutants_version": "27.1.0"
+}

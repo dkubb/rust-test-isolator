@@ -1,0 +1,858 @@
+//! The cargo-mutants selection, projection, and accounting contracts
+//! (ARCHITECTURE Section 10.3, blockers 9 and 10).
+//!
+//! Proven against cargo-mutants 27.1.0:
+//!
+//! - `cargo mutants --list --json` reports each mutant with its
+//!   package, file, structured owning-function name and span, mutation
+//!   span, replacement, and genre, so candidates project onto a target
+//!   function by structured attribution rather than name matching;
+//! - execution selects mutants through `--re`, a regular-expression
+//!   search over the mutant name; an anchored alternation of
+//!   meta-escaped exact names is proven exact by a second
+//!   `--list --json --re` whose result must equal the intended
+//!   candidate set, and blanket escaping is proven to break selection
+//!   because the engine reads `\<` and `\>` as word boundaries;
+//! - additional arguments after `--` forward to the test tool
+//!   (`--test-tool nextest` forwards a nextest filterset), and the same
+//!   mutant flips between `MissedMutant` and `CaughtMutant` purely on
+//!   the forwarded filter, so test scoping is enforceable;
+//! - `mutants.out/outcomes.json` under `--output` accounts every
+//!   planned mutant with exactly one summary from `CaughtMutant`,
+//!   `MissedMutant`, `Timeout`, or `Unviable` (`Success` marks the
+//!   baseline), and the process exit code alone does not encode the
+//!   full result, so verdicts must parse the outcome document; and
+//! - `--timeout` bounds each mutant's test phase; without it an
+//!   infinite-loop mutant would inherit an auto budget, so the adapter
+//!   always sets the budget explicitly.
+
+#![expect(
+    clippy::implicit_return,
+    reason = "the harness uses expression tails for readability"
+)]
+#![expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "items follow the contract lifecycle from listing to accounting"
+)]
+#![expect(
+    clippy::pattern_type_mismatch,
+    reason = "enum patterns bind by reference; the paired ref-patterns lint forbids the alternative"
+)]
+#![expect(
+    clippy::std_instead_of_alloc,
+    reason = "the crate always links std; declaring an alloc dependency for one import adds no value"
+)]
+#![expect(
+    clippy::single_call_fn,
+    reason = "the escape helper is a named single-call function so the metacharacter set stays reviewable"
+)]
+
+use core::error;
+use core::fmt;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+
+/// One failure while parsing mutants output or projecting a selection.
+#[expect(
+    clippy::error_impl_error,
+    reason = "the repository convention is one error enum named Error per module"
+)]
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum Error {
+    /// A mutants document did not match the proven schema.
+    Parse {
+        /// The underlying deserialization error.
+        source: serde_json::Error,
+    },
+    /// An exact selection regular expression for zero mutants would
+    /// select everything downstream; the caller must refuse earlier.
+    EmptySelection,
+    /// A planned mutant name is missing from, or duplicated or
+    /// unplanned in, the parsed outcomes; the task verdict must not
+    /// silently drop or invent a mutant.
+    Unaccounted {
+        /// The rendered accounting failure.
+        detail: String,
+    },
+}
+
+impl fmt::Display for Error {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parse { source } => {
+                write!(
+                    f,
+                    "mutants output did not match the proven schema: {source}"
+                )
+            }
+            Self::EmptySelection => {
+                write!(f, "an exact mutant selection requires at least one name")
+            }
+            Self::Unaccounted { detail } => {
+                write!(f, "mutant accounting failed: {detail}")
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the provided defaults for the remaining methods are correct for this error"
+)]
+impl error::Error for Error {
+    #[inline]
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::Parse { source } => Some(source),
+            Self::EmptySelection | Self::Unaccounted { .. } => None,
+        }
+    }
+}
+
+/// One planned mutant from `cargo mutants --list --json`.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Mutant {
+    /// The unique mutant name `--re` searches, in
+    /// `file:line:column: replace …` form.
+    pub name: String,
+
+    /// The owning package's name.
+    pub package: String,
+
+    /// The workspace-relative source file.
+    pub file: String,
+
+    /// The owning function, with its structured span.
+    pub function: Function,
+
+    /// The mutated source span inside the owning function.
+    pub span: Span,
+
+    /// The replacement source text.
+    pub replacement: String,
+
+    /// The mutation genre, such as `FnValue` or `BinaryOperator`.
+    pub genre: String,
+}
+
+/// One mutant's owning function.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Function {
+    /// The function's unqualified name.
+    pub function_name: String,
+
+    /// The function's rendered return type, such as `-> u64`.
+    pub return_type: String,
+
+    /// The function's full source span.
+    pub span: Span,
+}
+
+/// One source span in line and column positions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct Span {
+    /// The span's inclusive start.
+    pub start: Position,
+
+    /// The span's end.
+    pub end: Position,
+}
+
+impl Span {
+    /// Whether the other span starts and ends inside this span.
+    #[inline]
+    #[must_use]
+    pub const fn contains(&self, other: &Self) -> bool {
+        self.start.at_or_before(&other.start) && other.end.at_or_before(&self.end)
+    }
+}
+
+/// One line and column position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct Position {
+    /// The one-based line.
+    pub line: u64,
+
+    /// The one-based column.
+    pub column: u64,
+}
+
+impl Position {
+    /// Whether this position is at or before the other position.
+    #[inline]
+    #[must_use]
+    pub const fn at_or_before(&self, other: &Self) -> bool {
+        self.line < other.line || (self.line == other.line && self.column <= other.column)
+    }
+}
+
+/// The parsed `mutants.out/outcomes.json` document.
+#[non_exhaustive]
+#[derive(Debug, Deserialize)]
+pub struct Outcomes {
+    /// Every scenario outcome, baseline included.
+    pub outcomes: Vec<Outcome>,
+
+    /// The number of planned mutants.
+    pub total_mutants: u64,
+
+    /// The number of surviving mutants.
+    pub missed: u64,
+
+    /// The number of caught mutants.
+    pub caught: u64,
+
+    /// The number of timed-out mutants.
+    pub timeout: u64,
+
+    /// The number of unviable mutants.
+    pub unviable: u64,
+
+    /// The reporting tool's version.
+    pub cargo_mutants_version: String,
+}
+
+/// One scenario's outcome.
+#[non_exhaustive]
+#[derive(Debug, Deserialize)]
+pub struct Outcome {
+    /// What ran: the baseline or one mutant.
+    pub scenario: Scenario,
+
+    /// The scenario's one-word verdict.
+    pub summary: Summary,
+}
+
+/// One executed scenario.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "outcomes are bounded by the planned mutant count; boxing would complicate parsing for no measurable gain"
+)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub enum Scenario {
+    /// The unmutated baseline build and test run.
+    Baseline,
+
+    /// One mutant scenario.
+    Mutant(Mutant),
+}
+
+/// One proven scenario verdict. Any other verdict fails parsing,
+/// because an unproven outcome state must not be silently accepted.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the proven 27.1.0 verdicts are closed by the version pin: adding a verdict must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+pub enum Summary {
+    /// The baseline built and its tests passed.
+    Success,
+
+    /// The mutant was caught by a failing test.
+    CaughtMutant,
+
+    /// The mutant survived the forwarded tests.
+    MissedMutant,
+
+    /// The mutant's test phase exceeded the explicit budget.
+    Timeout,
+
+    /// The mutant did not compile.
+    Unviable,
+}
+
+/// Parses one `cargo mutants --list --json` document.
+///
+/// # Errors
+///
+/// Returns an error when the document does not match the proven
+/// 27.1.0 schema.
+#[inline]
+pub fn parse_list(json: &str) -> Result<Vec<Mutant>, Error> {
+    serde_json::from_str(json).map_err(|source| Error::Parse { source })
+}
+
+/// Parses one `mutants.out/outcomes.json` document.
+///
+/// # Errors
+///
+/// Returns an error when the document does not match the proven
+/// 27.1.0 schema, including any unproven summary verdict.
+#[inline]
+pub fn parse_outcomes(json: &str) -> Result<Outcomes, Error> {
+    serde_json::from_str(json).map_err(|source| Error::Parse { source })
+}
+
+/// Renders the anchored alternation of escaped exact mutant names for
+/// `--re`.
+///
+/// The rendered expression is only a projection: the caller must run a
+/// second `--list --json --re` and compare the listed set against the
+/// intended candidates before executing mutants.
+///
+/// # Errors
+///
+/// Returns an error when the name set is empty.
+#[inline]
+pub fn exact_selection_regex(names: &[&str]) -> Result<String, Error> {
+    if names.is_empty() {
+        return Err(Error::EmptySelection);
+    }
+    let escaped: Vec<String> = names.iter().map(|name| escape(name)).collect();
+    let alternation = escaped.join("|");
+    Ok(format!("^(?:{alternation})$"))
+}
+
+/// Escapes one mutant name for literal use inside a regular
+/// expression by backslash-escaping exactly the metacharacter set the
+/// regex syntax reserves. Over-escaping is proven harmful, not safe:
+/// the tool's engine reads `\<` and `\>` as word-boundary assertions,
+/// so a blanket-escaped name silently selects nothing.
+fn escape(name: &str) -> String {
+    let mut escaped = String::new();
+    for character in name.chars() {
+        if matches!(
+            character,
+            '\\' | '.'
+                | '+'
+                | '*'
+                | '?'
+                | '('
+                | ')'
+                | '|'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '^'
+                | '$'
+                | '#'
+                | '&'
+                | '-'
+                | '~'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
+/// Accounts every planned mutant against the parsed outcomes: each
+/// planned name must map to exactly one mutant verdict, and no mutant
+/// verdict may be unplanned. The baseline is excluded.
+///
+/// # Errors
+///
+/// Returns an error when a planned mutant is missing, duplicated, or
+/// joined by an unplanned mutant outcome.
+#[inline]
+pub fn account(
+    planned: &[Mutant],
+    outcomes: &Outcomes,
+) -> Result<BTreeMap<String, Summary>, Error> {
+    let mut verdicts = BTreeMap::new();
+    for outcome in &outcomes.outcomes {
+        match &outcome.scenario {
+            Scenario::Baseline => {}
+            Scenario::Mutant(mutant) => {
+                if verdicts
+                    .insert(mutant.name.clone(), outcome.summary)
+                    .is_some()
+                {
+                    return Err(Error::Unaccounted {
+                        detail: format!("mutant {:?} has more than one outcome", mutant.name),
+                    });
+                }
+            }
+        }
+    }
+    for mutant in planned {
+        if !verdicts.contains_key(&mutant.name) {
+            return Err(Error::Unaccounted {
+                detail: format!("planned mutant {:?} has no outcome", mutant.name),
+            });
+        }
+    }
+    if verdicts.len() != planned.len() {
+        return Err(Error::Unaccounted {
+            detail: format!(
+                "{} outcomes for {} planned mutants",
+                verdicts.len(),
+                planned.len()
+            ),
+        });
+    }
+    Ok(verdicts)
+}
+
+#[cfg(test)]
+/// Mutants contract tests, grouped by contract function: checked-in
+/// captures pin the parsed schemas, and real-tool runs prove listing,
+/// exact projection, filter forwarding, and outcome accounting.
+#[expect(
+    clippy::expect_used,
+    reason = "tests fail by panicking; the harness reports the message"
+)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "tests group by contract function in the order the module documents them"
+)]
+#[expect(
+    clippy::inline_modules,
+    reason = "unit tests live inline with the code under test"
+)]
+mod tests {
+    use super::{
+        Mutant, Outcomes, Scenario, Summary, account, exact_selection_regex, parse_list,
+        parse_outcomes,
+    };
+    use crate::workspace::{STABLE_TOOLCHAIN, Workspace, owned_dir};
+    use std::fs;
+    use std::path::Path;
+
+    /// The cargo-mutants exit code of a fully caught run.
+    const CAUGHT_EXIT_CODE: i32 = 0;
+
+    /// The cargo-mutants exit code when a mutant survives.
+    const MISSED_EXIT_CODE: i32 = 2;
+
+    /// The checked-in listing of the whole fixture workspace.
+    const LIST: &str = include_str!("../fixtures/mutants/list.json");
+
+    /// The checked-in outcome document of the alpha package run with its
+    /// unit contract classes forwarded and a ten-second timeout budget.
+    const OUTCOMES: &str = include_str!("../fixtures/mutants/outcomes.json");
+
+    /// Runs one scrubbed `cargo mutants --list --json` in the workspace
+    /// copy with the given extra arguments.
+    fn list(fixture: &Workspace, extra: &[&str]) -> Vec<Mutant> {
+        let mut command = fixture.cargo(STABLE_TOOLCHAIN);
+        command.args(["mutants", "--list", "--json"]).args(extra);
+        let output = command.output().expect("the tool must spawn");
+        assert!(
+            output.status.success(),
+            "the listing must exit zero: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).expect("the listing must be UTF-8");
+        parse_list(&stdout).expect("the real listing must match the proven schema")
+    }
+
+    /// Runs one scrubbed `cargo mutants` execution against the alpha
+    /// package with the nextest test tool, an explicit timeout budget, an
+    /// invocation-owned output directory, and the given selection and
+    /// forwarded-filter arguments, returning the exit code and outcomes.
+    fn run_mutants(
+        fixture: &Workspace,
+        output_dir: &Path,
+        selection: &[&str],
+        forwarded_filterset: &str,
+    ) -> (i32, Outcomes) {
+        let mut command = fixture.cargo(STABLE_TOOLCHAIN);
+        command
+            .args([
+                "mutants",
+                "--package",
+                "alpha",
+                "--test-tool",
+                "nextest",
+                "--timeout",
+                "10",
+                "--output",
+            ])
+            .arg(output_dir)
+            .args(selection)
+            .args(["--", "-E", forwarded_filterset]);
+        let output = command.output().expect("the tool must spawn");
+        let code = output
+            .status
+            .code()
+            .expect("the tool must exit with a code");
+        let outcomes_path = output_dir.join("mutants.out/outcomes.json");
+        let json = fs::read_to_string(outcomes_path).expect("the outcome document must exist");
+        let outcomes =
+            parse_outcomes(&json).expect("the real outcome document must match the proven schema");
+        (code, outcomes)
+    }
+
+    /// The verdicts of the non-baseline outcomes, in document order.
+    fn mutant_verdicts(outcomes: &Outcomes) -> Vec<(String, Summary)> {
+        outcomes
+            .outcomes
+            .iter()
+            .filter_map(|outcome| match &outcome.scenario {
+                Scenario::Baseline => None,
+                Scenario::Mutant(mutant) => Some((mutant.name.clone(), outcome.summary)),
+            })
+            .collect()
+    }
+
+    mod parse_list {
+        use super::{LIST, Workspace, list, parse_list};
+
+        #[test]
+        fn parses_the_captured_listing_with_structured_attribution() {
+            let mutants = parse_list(LIST).expect("the capture must parse");
+            assert_eq!(mutants.len(), 20);
+            let double_until: Vec<_> = mutants
+                .iter()
+                .filter(|mutant| {
+                    mutant.package == "alpha" && mutant.function.function_name == "double_until"
+                })
+                .collect();
+            assert_eq!(double_until.len(), 7);
+            for mutant in &double_until {
+                assert_eq!(mutant.file, "alpha/src/lib.rs");
+                assert!(
+                    mutant.function.span.contains(&mutant.span),
+                    "every mutation span must sit inside its owning function span"
+                );
+            }
+        }
+
+        #[test]
+        fn distinguishes_same_named_functions_by_package_and_file() {
+            let mutants = parse_list(LIST).expect("the capture must parse");
+            let describes: Vec<(&str, &str)> = mutants
+                .iter()
+                .filter(|mutant| mutant.function.function_name == "describe")
+                .map(|mutant| (mutant.package.as_str(), mutant.file.as_str()))
+                .collect();
+            assert!(describes.contains(&("alpha", "alpha/src/lib.rs")));
+            assert!(describes.contains(&("beta", "beta/src/lib.rs")));
+        }
+
+        #[test]
+        fn rejects_a_document_outside_the_schema() {
+            assert!(
+                parse_list("[{\"name\":1}]").is_err(),
+                "a document without the proven fields must fail parsing"
+            );
+        }
+
+        #[test]
+        fn parses_the_real_tool_listing() {
+            let fixture = Workspace::materialize().expect("the fixture workspace must materialize");
+            let mutants = list(&fixture, &[]);
+            assert_eq!(mutants.len(), 20, "the fixture workspace plans 20 mutants");
+            let unviable_candidate = mutants
+                .iter()
+                .find(|mutant| mutant.function.function_name == "issue_token")
+                .expect("the non-Default token function must plan a mutant");
+            assert_eq!(unviable_candidate.replacement, "Default::default()");
+        }
+    }
+
+    mod exact_selection_regex {
+        use super::{Workspace, exact_selection_regex, list};
+
+        #[test]
+        fn anchors_the_alternation_and_escapes_only_metacharacters() {
+            let regex = exact_selection_regex(&["a/b.rs:1:2: replace * with -> in f"])
+                .expect("one name must render");
+            assert_eq!(regex, "^(?:a/b\\.rs:1:2: replace \\* with \\-> in f)$");
+        }
+
+        #[test]
+        fn rejects_an_empty_selection() {
+            assert!(
+                exact_selection_regex(&[]).is_err(),
+                "an exact selection requires at least one mutant name"
+            );
+        }
+
+        #[test]
+        fn a_second_listing_proves_the_projection_exact_in_the_real_tool() {
+            let fixture = Workspace::materialize().expect("the fixture workspace must materialize");
+            let all = list(&fixture, &[]);
+            let intended: Vec<&str> = all
+                .iter()
+                .filter(|mutant| {
+                    mutant.package == "alpha" && mutant.function.function_name == "double_until"
+                })
+                .map(|mutant| mutant.name.as_str())
+                .collect();
+            assert_eq!(intended.len(), 7);
+            let regex = exact_selection_regex(&intended).expect("the candidate names must render");
+            let selected = list(&fixture, &["--re", &regex]);
+            let mut selected_names: Vec<&str> =
+                selected.iter().map(|mutant| mutant.name.as_str()).collect();
+            let mut intended_sorted = intended.clone();
+            selected_names.sort_unstable();
+            intended_sorted.sort_unstable();
+            assert_eq!(
+                selected_names, intended_sorted,
+                "the projected regex must select exactly the intended candidates"
+            );
+        }
+    }
+
+    mod parse_outcomes {
+        use super::{OUTCOMES, Summary, mutant_verdicts, parse_outcomes};
+
+        #[test]
+        fn parses_the_captured_outcome_document() {
+            let outcomes = parse_outcomes(OUTCOMES).expect("the capture must parse");
+            assert_eq!(outcomes.cargo_mutants_version, "27.1.0");
+            assert_eq!(outcomes.total_mutants, 15);
+            assert_eq!(
+                (
+                    outcomes.caught,
+                    outcomes.missed,
+                    outcomes.unviable,
+                    outcomes.timeout,
+                ),
+                (9, 4, 1, 1),
+                "the alpha run must produce all four mutant verdict states"
+            );
+        }
+
+        #[test]
+        fn attributes_each_proven_state_to_its_deliberate_fixture() {
+            let outcomes = parse_outcomes(OUTCOMES).expect("the capture must parse");
+            let verdicts = mutant_verdicts(&outcomes);
+            let verdict_of = |needle: &str| {
+                verdicts
+                    .iter()
+                    .find(|(name, _)| name.contains(needle))
+                    .map(|&(_, summary)| summary)
+                    .expect("the deliberate fixture mutant must be present")
+            };
+            assert_eq!(
+                verdict_of("replace issue_token -> Token with Default::default()"),
+                Summary::Unviable,
+                "a replacement needing a missing Default impl cannot compile"
+            );
+            assert_eq!(
+                verdict_of("replace * with / in double_until"),
+                Summary::Timeout,
+                "the division mutant loops forever and must hit the explicit budget"
+            );
+            assert_eq!(
+                verdict_of("replace > with >= in is_large"),
+                Summary::MissedMutant,
+                "the deliberate boundary gap must survive"
+            );
+            assert_eq!(
+                verdict_of("replace describe -> &'static str with \"\""),
+                Summary::CaughtMutant
+            );
+        }
+
+        #[test]
+        fn rejects_an_unproven_summary_verdict() {
+            let doctored = OUTCOMES.replace("\"MissedMutant\"", "\"Quarantined\"");
+            assert!(
+                parse_outcomes(&doctored).is_err(),
+                "an unproven summary verdict must fail parsing"
+            );
+        }
+    }
+
+    mod account {
+        use super::{LIST, OUTCOMES, Summary, account, parse_list, parse_outcomes};
+
+        #[test]
+        fn maps_every_planned_alpha_mutant_to_exactly_one_verdict() {
+            let planned: Vec<_> = parse_list(LIST)
+                .expect("the capture must parse")
+                .into_iter()
+                .filter(|mutant| mutant.package == "alpha")
+                .collect();
+            let outcomes = parse_outcomes(OUTCOMES).expect("the capture must parse");
+            let verdicts = account(&planned, &outcomes).expect("every planned mutant must account");
+            assert_eq!(verdicts.len(), 15);
+            assert_eq!(
+                verdicts
+                    .values()
+                    .filter(|&&summary| summary == Summary::CaughtMutant)
+                    .count(),
+                9
+            );
+        }
+
+        #[test]
+        fn fails_when_a_planned_mutant_has_no_outcome() {
+            let planned = parse_list(LIST).expect("the capture must parse");
+            let outcomes = parse_outcomes(OUTCOMES).expect("the capture must parse");
+            assert!(
+                account(&planned, &outcomes).is_err(),
+                "beta mutants have no outcome in the alpha run and must not vanish"
+            );
+        }
+
+        #[test]
+        fn fails_when_an_outcome_is_unplanned() {
+            let planned: Vec<_> = parse_list(LIST)
+                .expect("the capture must parse")
+                .into_iter()
+                .filter(|mutant| mutant.package == "alpha" && mutant.genre == "BinaryOperator")
+                .collect();
+            let outcomes = parse_outcomes(OUTCOMES).expect("the capture must parse");
+            assert!(
+                account(&planned, &outcomes).is_err(),
+                "outcomes outside the planned set must not be silently accepted"
+            );
+        }
+    }
+
+    mod run_mutants {
+        use super::{
+            CAUGHT_EXIT_CODE, MISSED_EXIT_CODE, Summary, Workspace, account, list, mutant_verdicts,
+            owned_dir, run_mutants,
+        };
+
+        #[test]
+        fn forwarded_filters_and_the_budget_produce_the_four_accounted_states() {
+            let fixture = Workspace::materialize().expect("the fixture workspace must materialize");
+            let planned = list(&fixture, &["--package", "alpha"]);
+            assert_eq!(planned.len(), 15);
+            let output_dir = owned_dir("mutants-out").expect("the output dir must create");
+            let (code, outcomes) = run_mutants(
+                &fixture,
+                output_dir.path(),
+                &[],
+                "package(=alpha) & test(/^tests::/)",
+            );
+            assert_ne!(
+                code, CAUGHT_EXIT_CODE,
+                "missed and timed-out mutants must not exit zero"
+            );
+            let verdicts = account(&planned, &outcomes).expect("every planned mutant must account");
+            let count = |wanted: Summary| {
+                verdicts
+                    .values()
+                    .filter(|&&summary| summary == wanted)
+                    .count()
+            };
+            assert_eq!(count(Summary::CaughtMutant), 9);
+            assert_eq!(count(Summary::MissedMutant), 4);
+            assert_eq!(count(Summary::Unviable), 1);
+            assert_eq!(count(Summary::Timeout), 1);
+            assert!(
+                !fixture.path().join("mutants.out").exists(),
+                "--output must keep every report artifact outside the source tree"
+            );
+        }
+
+        #[test]
+        fn the_forwarded_filter_alone_flips_a_mutant_between_missed_and_caught() {
+            let fixture = Workspace::materialize().expect("the fixture workspace must materialize");
+            let all = list(&fixture, &[]);
+            let target = all
+                .iter()
+                .find(|mutant| mutant.name.ends_with("replace > with < in is_large"))
+                .expect("the helper mutant must be planned");
+            let regex = super::exact_selection_regex(&[target.name.as_str()])
+                .expect("one candidate must render");
+
+            let excluded_dir = owned_dir("mutants-excluded").expect("the output dir must create");
+            let (excluded_code, excluded) = run_mutants(
+                &fixture,
+                excluded_dir.path(),
+                &["--re", &regex],
+                "package(=alpha) & test(=tests::issue_token::preserves_value)",
+            );
+            assert_eq!(
+                excluded_code, MISSED_EXIT_CODE,
+                "a missed mutant exits with code 2"
+            );
+            assert_eq!(
+                mutant_verdicts(&excluded),
+                vec![(target.name.clone(), Summary::MissedMutant)],
+                "without its killing test the mutant must survive"
+            );
+
+            let included_dir = owned_dir("mutants-included").expect("the output dir must create");
+            let (included_code, included) = run_mutants(
+                &fixture,
+                included_dir.path(),
+                &["--re", &regex],
+                "package(=alpha) & test(=tests::describe::one_is_small)",
+            );
+            assert_eq!(
+                included_code, CAUGHT_EXIT_CODE,
+                "a fully caught run exits zero"
+            );
+            assert_eq!(
+                mutant_verdicts(&included),
+                vec![(target.name.clone(), Summary::CaughtMutant)],
+                "with its killing test forwarded the same mutant must be caught"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+/// Mutants projection property tests: bounded-exhaustive sweeps over
+/// the name alphabet, grouped by contract function.
+#[expect(
+    clippy::expect_used,
+    reason = "tests fail by panicking; the harness reports the message"
+)]
+#[expect(
+    clippy::inline_modules,
+    reason = "property tests live inline with the code under test"
+)]
+mod proptests {
+    use super::exact_selection_regex;
+
+    /// The metacharacters the projection must escape; every other ASCII
+    /// character must stay literal because the tool's engine reads
+    /// unnecessary escapes such as `\<` as assertions, not literals.
+    const META: [char; 18] = [
+        '\\', '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$', '#', '&', '-', '~',
+    ];
+
+    mod exact_selection_regex_properties {
+        use super::{META, exact_selection_regex};
+
+        #[test]
+        fn every_metacharacter_is_backslash_escaped() {
+            for character in META {
+                let name = format!("m{character}");
+                let regex = exact_selection_regex(&[name.as_str()])
+                    .expect("every one-name selection must render");
+                assert_eq!(regex, format!("^(?:m\\{character})$"));
+            }
+        }
+
+        #[test]
+        fn every_other_ascii_character_stays_literal() {
+            for code in u8::MIN..=127 {
+                let character = char::from(code);
+                if META.contains(&character) {
+                    continue;
+                }
+                let name = format!("m{character}");
+                let regex = exact_selection_regex(&[name.as_str()])
+                    .expect("every one-name selection must render");
+                assert_eq!(regex, format!("^(?:m{character})$"));
+            }
+        }
+
+        #[test]
+        fn unescaped_alternations_always_equal_the_name_count() {
+            let names = ["a|b", "c.d", "e*f", "plain"];
+            for size in 1..=names.len() {
+                let selection = names.get(..size).expect("the slice bound is in range");
+                let regex = exact_selection_regex(selection).expect("every selection must render");
+                let unescaped_pipes = regex
+                    .as_bytes()
+                    .windows(2)
+                    .filter(|pair| matches!(pair, &&[prev, b'|'] if prev != b'\\'))
+                    .count();
+                let separators = size.checked_sub(1).expect("the size is at least one");
+                assert_eq!(unescaped_pipes, separators);
+            }
+        }
+    }
+}

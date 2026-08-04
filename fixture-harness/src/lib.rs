@@ -16,6 +16,9 @@ pub mod capture;
 /// The cargo-llvm-cov and LLVM coverage JSON contracts.
 pub mod coverage;
 
+/// The cargo-mutants selection and accounting contracts.
+pub mod mutants;
+
 /// The cargo-nextest inventory and exact-selection contracts.
 pub mod nextest;
 

@@ -1,0 +1,642 @@
+[
+  {
+    "diff": "--- alpha/src/lib.rs\n+++ replace double_until -> u64 with 0\n@@ -1,17 +1,14 @@\n //! Alpha fixture library exercising the tests/proptests convention\n //! with deliberate gaps.\n \n /// Doubles `value` until it reaches `limit`.\n pub fn double_until(mut value: u64, limit: u64) -> u64 {\n-    while value < limit {\n-        value = value * 2;\n-    }\n-    value\n+    0 /* ~ changed by cargo-mutants ~ */\n }\n \n /// Classifies magnitude through the private helper.\n pub fn describe(value: u64) -> &'static str {\n     if is_large(value) {\n         \"large\"\n     } else {\n         \"small\"\n",
+    "file": "alpha/src/lib.rs",
+    "function": {
+      "function_name": "double_until",
+      "return_type": "-> u64",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 10
+        },
+        "start": {
+          "column": 1,
+          "line": 4
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "alpha/src/lib.rs:6:5: replace double_until -> u64 with 0",
+    "package": "alpha",
+    "replacement": "0",
+    "span": {
+      "end": {
+        "column": 10,
+        "line": 9
+      },
+      "start": {
+        "column": 5,
+        "line": 6
+      }
+    }
+  },
+  {
+    "diff": "--- alpha/src/lib.rs\n+++ replace double_until -> u64 with 1\n@@ -1,17 +1,14 @@\n //! Alpha fixture library exercising the tests/proptests convention\n //! with deliberate gaps.\n \n /// Doubles `value` until it reaches `limit`.\n pub fn double_until(mut value: u64, limit: u64) -> u64 {\n-    while value < limit {\n-        value = value * 2;\n-    }\n-    value\n+    1 /* ~ changed by cargo-mutants ~ */\n }\n \n /// Classifies magnitude through the private helper.\n pub fn describe(value: u64) -> &'static str {\n     if is_large(value) {\n         \"large\"\n     } else {\n         \"small\"\n",
+    "file": "alpha/src/lib.rs",
+    "function": {
+      "function_name": "double_until",
+      "return_type": "-> u64",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 10
+        },
+        "start": {
+          "column": 1,
+          "line": 4
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "alpha/src/lib.rs:6:5: replace double_until -> u64 with 1",
+    "package": "alpha",
+    "replacement": "1",
+    "span": {
+      "end": {
+        "column": 10,
+        "line": 9
+      },
+      "start": {
+        "column": 5,
+        "line": 6
+      }
+    }
+  },
+  {
+    "diff": "--- alpha/src/lib.rs\n+++ replace < with == in double_until\n@@ -1,14 +1,14 @@\n //! Alpha fixture library exercising the tests/proptests convention\n //! with deliberate gaps.\n \n /// Doubles `value` until it reaches `limit`.\n pub fn double_until(mut value: u64, limit: u64) -> u64 {\n-    while value < limit {\n+    while value == /* ~ changed by cargo-mutants ~ */ limit {\n         value = value * 2;\n     }\n     value\n }\n \n /// Classifies magnitude through the private helper.\n pub fn describe(value: u64) -> &'static str {\n     if is_large(value) {\n",
+    "file": "alpha/src/lib.rs",
+    "function": {
+      "function_name": "double_until",
+      "return_type": "-> u64",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 10
+        },
+        "start": {
+          "column": 1,
+          "line": 4
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "alpha/src/lib.rs:6:17: replace < with == in double_until",
+    "package": "alpha",
+    "replacement": "==",
+    "span": {
+      "end": {
+        "column": 18,
+        "line": 6
+      },
+      "start": {
+        "column": 17,
+        "line": 6
+      }
+    }
+  },
+  {
+    "diff": "--- alpha/src/lib.rs\n+++ replace < with > in double_until\n@@ -1,14 +1,14 @@\n //! Alpha fixture library exercising the tests/proptests convention\n //! with deliberate gaps.\n \n /// Doubles `value` until it reaches `limit`.\n pub fn double_until(mut value: u64, limit: u64) -> u64 {\n-    while value < limit {\n+    while value > /* ~ changed by cargo-mutants ~ */ limit {\n         value = value * 2;\n     }\n     value\n }\n \n /// Classifies magnitude through the private helper.\n pub fn describe(value: u64) -> &'static str {\n     if is_large(value) {\n",
+    "file": "alpha/src/lib.rs",
+    "function": {
+      "function_name": "double_until",
+      "return_type": "-> u64",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 10
+        },
+        "start": {
+          "column": 1,
+          "line": 4
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "alpha/src/lib.rs:6:17: replace < with > in double_until",
+    "package": "alpha",
+    "replacement": ">",
+    "span": {
+      "end": {
+        "column": 18,
+        "line": 6
+      },
+      "start": {
+        "column": 17,
+        "line": 6
+      }
+    }
+  },
+  {
+    "diff": "--- alpha/src/lib.rs\n+++ replace < with <= in double_until\n@@ -1,14 +1,14 @@\n //! Alpha fixture library exercising the tests/proptests convention\n //! with deliberate gaps.\n \n /// Doubles `value` until it reaches `limit`.\n pub fn double_until(mut value: u64, limit: u64) -> u64 {\n-    while value < limit {\n+    while value <= /* ~ changed by cargo-mutants ~ */ limit {\n         value = value * 2;\n     }\n     value\n }\n \n /// Classifies magnitude through the private helper.\n pub fn describe(value: u64) -> &'static str {\n     if is_large(value) {\n",
+    "file": "alpha/src/lib.rs",
+    "function": {
+      "function_name": "double_until",
+      "return_type": "-> u64",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 10
+        },
+        "start": {
+          "column": 1,
+          "line": 4
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "alpha/src/lib.rs:6:17: replace < with <= in double_until",
+    "package": "alpha",
+    "replacement": "<=",
+    "span": {
+      "end": {
+        "column": 18,
+        "line": 6
+      },
+      "start": {
+        "column": 17,
+        "line": 6
+      }
+    }
+  },
+  {
+    "diff": "--- alpha/src/lib.rs\n+++ replace * with + in double_until\n@@ -1,15 +1,15 @@\n //! Alpha fixture library exercising the tests/proptests convention\n //! with deliberate gaps.\n \n /// Doubles `value` until it reaches `limit`.\n pub fn double_until(mut value: u64, limit: u64) -> u64 {\n     while value < limit {\n-        value = value * 2;\n+        value = value + /* ~ changed by cargo-mutants ~ */ 2;\n     }\n     value\n }\n \n /// Classifies magnitude through the private helper.\n pub fn describe(value: u64) -> &'static str {\n     if is_large(value) {\n         \"large\"\n",
+    "file": "alpha/src/lib.rs",
+    "function": {
+      "function_name": "double_until",
+      "return_type": "-> u64",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 10
+        },
+        "start": {
+          "column": 1,
+          "line": 4
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "alpha/src/lib.rs:7:23: replace * with + in double_until",
+    "package": "alpha",
+    "replacement": "+",
+    "span": {
+      "end": {
+        "column": 24,
+        "line": 7
+      },
+      "start": {
+        "column": 23,
+        "line": 7
+      }
+    }
+  },
+  {
+    "diff": "--- alpha/src/lib.rs\n+++ replace * with / in double_until\n@@ -1,15 +1,15 @@\n //! Alpha fixture library exercising the tests/proptests convention\n //! with deliberate gaps.\n \n /// Doubles `value` until it reaches `limit`.\n pub fn double_until(mut value: u64, limit: u64) -> u64 {\n     while value < limit {\n-        value = value * 2;\n+        value = value / /* ~ changed by cargo-mutants ~ */ 2;\n     }\n     value\n }\n \n /// Classifies magnitude through the private helper.\n pub fn describe(value: u64) -> &'static str {\n     if is_large(value) {\n         \"large\"\n",
+    "file": "alpha/src/lib.rs",
+    "function": {
+      "function_name": "double_until",
+      "return_type": "-> u64",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 10
+        },
+        "start": {
+          "column": 1,
+          "line": 4
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "alpha/src/lib.rs:7:23: replace * with / in double_until",
+    "package": "alpha",
+    "replacement": "/",
+    "span": {
+      "end": {
+        "column": 24,
+        "line": 7
+      },
+      "start": {
+        "column": 23,
+        "line": 7
+      }
+    }
+  },
+  {
+    "diff": "--- alpha/src/lib.rs\n+++ replace describe -> &'static str with \"\"\n@@ -6,21 +6,17 @@\n     while value < limit {\n         value = value * 2;\n     }\n     value\n }\n \n /// Classifies magnitude through the private helper.\n pub fn describe(value: u64) -> &'static str {\n-    if is_large(value) {\n-        \"large\"\n-    } else {\n-        \"small\"\n-    }\n+    \"\" /* ~ changed by cargo-mutants ~ */\n }\n \n /// A token without `Default` so body-replacement mutants are unviable.\n pub struct Token {\n     /// The wrapped value.\n     pub value: u64,\n }\n \n",
+    "file": "alpha/src/lib.rs",
+    "function": {
+      "function_name": "describe",
+      "return_type": "-> &'static str",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 19
+        },
+        "start": {
+          "column": 1,
+          "line": 12
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "alpha/src/lib.rs:14:5: replace describe -> &'static str with \"\"",
+    "package": "alpha",
+    "replacement": "\"\"",
+    "span": {
+      "end": {
+        "column": 6,
+        "line": 18
+      },
+      "start": {
+        "column": 5,
+        "line": 14
+      }
+    }
+  },
+  {
+    "diff": "--- alpha/src/lib.rs\n+++ replace describe -> &'static str with \"xyzzy\"\n@@ -6,21 +6,17 @@\n     while value < limit {\n         value = value * 2;\n     }\n     value\n }\n \n /// Classifies magnitude through the private helper.\n pub fn describe(value: u64) -> &'static str {\n-    if is_large(value) {\n-        \"large\"\n-    } else {\n-        \"small\"\n-    }\n+    \"xyzzy\" /* ~ changed by cargo-mutants ~ */\n }\n \n /// A token without `Default` so body-replacement mutants are unviable.\n pub struct Token {\n     /// The wrapped value.\n     pub value: u64,\n }\n \n",
+    "file": "alpha/src/lib.rs",
+    "function": {
+      "function_name": "describe",
+      "return_type": "-> &'static str",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 19
+        },
+        "start": {
+          "column": 1,
+          "line": 12
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "alpha/src/lib.rs:14:5: replace describe -> &'static str with \"xyzzy\"",
+    "package": "alpha",
+    "replacement": "\"xyzzy\"",
+    "span": {
+      "end": {
+        "column": 6,
+        "line": 18
+      },
+      "start": {
+        "column": 5,
+        "line": 14
+      }
+    }
+  },
+  {
+    "diff": "--- alpha/src/lib.rs\n+++ replace issue_token -> Token with Default::default()\n@@ -21,17 +21,17 @@\n /// A token without `Default` so body-replacement mutants are unviable.\n pub struct Token {\n     /// The wrapped value.\n     pub value: u64,\n }\n \n /// Issues a token for the value.\n pub fn issue_token(value: u64) -> Token {\n-    Token { value }\n+    Default::default() /* ~ changed by cargo-mutants ~ */\n }\n \n fn is_large(value: u64) -> bool {\n     value > 100\n }\n \n #[cfg(test)]\n mod tests {\n",
+    "file": "alpha/src/lib.rs",
+    "function": {
+      "function_name": "issue_token",
+      "return_type": "-> Token",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 30
+        },
+        "start": {
+          "column": 1,
+          "line": 27
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "alpha/src/lib.rs:29:5: replace issue_token -> Token with Default::default()",
+    "package": "alpha",
+    "replacement": "Default::default()",
+    "span": {
+      "end": {
+        "column": 20,
+        "line": 29
+      },
+      "start": {
+        "column": 5,
+        "line": 29
+      }
+    }
+  },
+  {
+    "diff": "--- alpha/src/lib.rs\n+++ replace is_large -> bool with true\n@@ -25,17 +25,17 @@\n }\n \n /// Issues a token for the value.\n pub fn issue_token(value: u64) -> Token {\n     Token { value }\n }\n \n fn is_large(value: u64) -> bool {\n-    value > 100\n+    true /* ~ changed by cargo-mutants ~ */\n }\n \n #[cfg(test)]\n mod tests {\n     mod double_until {\n         #[test]\n         fn doubles_three_past_one_hundred() {\n             assert_eq!(crate::double_until(3, 100), 192);\n",
+    "file": "alpha/src/lib.rs",
+    "function": {
+      "function_name": "is_large",
+      "return_type": "-> bool",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 34
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "alpha/src/lib.rs:33:5: replace is_large -> bool with true",
+    "package": "alpha",
+    "replacement": "true",
+    "span": {
+      "end": {
+        "column": 16,
+        "line": 33
+      },
+      "start": {
+        "column": 5,
+        "line": 33
+      }
+    }
+  },
+  {
+    "diff": "--- alpha/src/lib.rs\n+++ replace is_large -> bool with false\n@@ -25,17 +25,17 @@\n }\n \n /// Issues a token for the value.\n pub fn issue_token(value: u64) -> Token {\n     Token { value }\n }\n \n fn is_large(value: u64) -> bool {\n-    value > 100\n+    false /* ~ changed by cargo-mutants ~ */\n }\n \n #[cfg(test)]\n mod tests {\n     mod double_until {\n         #[test]\n         fn doubles_three_past_one_hundred() {\n             assert_eq!(crate::double_until(3, 100), 192);\n",
+    "file": "alpha/src/lib.rs",
+    "function": {
+      "function_name": "is_large",
+      "return_type": "-> bool",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 34
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "alpha/src/lib.rs:33:5: replace is_large -> bool with false",
+    "package": "alpha",
+    "replacement": "false",
+    "span": {
+      "end": {
+        "column": 16,
+        "line": 33
+      },
+      "start": {
+        "column": 5,
+        "line": 33
+      }
+    }
+  },
+  {
+    "diff": "--- alpha/src/lib.rs\n+++ replace > with == in is_large\n@@ -25,17 +25,17 @@\n }\n \n /// Issues a token for the value.\n pub fn issue_token(value: u64) -> Token {\n     Token { value }\n }\n \n fn is_large(value: u64) -> bool {\n-    value > 100\n+    value == /* ~ changed by cargo-mutants ~ */ 100\n }\n \n #[cfg(test)]\n mod tests {\n     mod double_until {\n         #[test]\n         fn doubles_three_past_one_hundred() {\n             assert_eq!(crate::double_until(3, 100), 192);\n",
+    "file": "alpha/src/lib.rs",
+    "function": {
+      "function_name": "is_large",
+      "return_type": "-> bool",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 34
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "alpha/src/lib.rs:33:11: replace > with == in is_large",
+    "package": "alpha",
+    "replacement": "==",
+    "span": {
+      "end": {
+        "column": 12,
+        "line": 33
+      },
+      "start": {
+        "column": 11,
+        "line": 33
+      }
+    }
+  },
+  {
+    "diff": "--- alpha/src/lib.rs\n+++ replace > with < in is_large\n@@ -25,17 +25,17 @@\n }\n \n /// Issues a token for the value.\n pub fn issue_token(value: u64) -> Token {\n     Token { value }\n }\n \n fn is_large(value: u64) -> bool {\n-    value > 100\n+    value < /* ~ changed by cargo-mutants ~ */ 100\n }\n \n #[cfg(test)]\n mod tests {\n     mod double_until {\n         #[test]\n         fn doubles_three_past_one_hundred() {\n             assert_eq!(crate::double_until(3, 100), 192);\n",
+    "file": "alpha/src/lib.rs",
+    "function": {
+      "function_name": "is_large",
+      "return_type": "-> bool",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 34
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "alpha/src/lib.rs:33:11: replace > with < in is_large",
+    "package": "alpha",
+    "replacement": "<",
+    "span": {
+      "end": {
+        "column": 12,
+        "line": 33
+      },
+      "start": {
+        "column": 11,
+        "line": 33
+      }
+    }
+  },
+  {
+    "diff": "--- alpha/src/lib.rs\n+++ replace > with >= in is_large\n@@ -25,17 +25,17 @@\n }\n \n /// Issues a token for the value.\n pub fn issue_token(value: u64) -> Token {\n     Token { value }\n }\n \n fn is_large(value: u64) -> bool {\n-    value > 100\n+    value >= /* ~ changed by cargo-mutants ~ */ 100\n }\n \n #[cfg(test)]\n mod tests {\n     mod double_until {\n         #[test]\n         fn doubles_three_past_one_hundred() {\n             assert_eq!(crate::double_until(3, 100), 192);\n",
+    "file": "alpha/src/lib.rs",
+    "function": {
+      "function_name": "is_large",
+      "return_type": "-> bool",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 34
+        },
+        "start": {
+          "column": 1,
+          "line": 32
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "alpha/src/lib.rs:33:11: replace > with >= in is_large",
+    "package": "alpha",
+    "replacement": ">=",
+    "span": {
+      "end": {
+        "column": 12,
+        "line": 33
+      },
+      "start": {
+        "column": 11,
+        "line": 33
+      }
+    }
+  },
+  {
+    "diff": "--- beta/src/lib.rs\n+++ replace describe -> &'static str with \"\"\n@@ -1,18 +1,14 @@\n //! Beta fixture library duplicating alpha's contract names to force\n //! package-scoped selection.\n \n /// Classifies magnitude with a lower threshold than alpha's.\n pub fn describe(value: u64) -> &'static str {\n-    if value > 10 {\n-        \"large\"\n-    } else {\n-        \"small\"\n-    }\n+    \"\" /* ~ changed by cargo-mutants ~ */\n }\n \n #[cfg(test)]\n mod tests {\n     mod describe {\n         #[test]\n         fn one_is_small() {\n             assert_eq!(crate::describe(1), \"small\");\n",
+    "file": "beta/src/lib.rs",
+    "function": {
+      "function_name": "describe",
+      "return_type": "-> &'static str",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 11
+        },
+        "start": {
+          "column": 1,
+          "line": 4
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "beta/src/lib.rs:6:5: replace describe -> &'static str with \"\"",
+    "package": "beta",
+    "replacement": "\"\"",
+    "span": {
+      "end": {
+        "column": 6,
+        "line": 10
+      },
+      "start": {
+        "column": 5,
+        "line": 6
+      }
+    }
+  },
+  {
+    "diff": "--- beta/src/lib.rs\n+++ replace describe -> &'static str with \"xyzzy\"\n@@ -1,18 +1,14 @@\n //! Beta fixture library duplicating alpha's contract names to force\n //! package-scoped selection.\n \n /// Classifies magnitude with a lower threshold than alpha's.\n pub fn describe(value: u64) -> &'static str {\n-    if value > 10 {\n-        \"large\"\n-    } else {\n-        \"small\"\n-    }\n+    \"xyzzy\" /* ~ changed by cargo-mutants ~ */\n }\n \n #[cfg(test)]\n mod tests {\n     mod describe {\n         #[test]\n         fn one_is_small() {\n             assert_eq!(crate::describe(1), \"small\");\n",
+    "file": "beta/src/lib.rs",
+    "function": {
+      "function_name": "describe",
+      "return_type": "-> &'static str",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 11
+        },
+        "start": {
+          "column": 1,
+          "line": 4
+        }
+      }
+    },
+    "genre": "FnValue",
+    "name": "beta/src/lib.rs:6:5: replace describe -> &'static str with \"xyzzy\"",
+    "package": "beta",
+    "replacement": "\"xyzzy\"",
+    "span": {
+      "end": {
+        "column": 6,
+        "line": 10
+      },
+      "start": {
+        "column": 5,
+        "line": 6
+      }
+    }
+  },
+  {
+    "diff": "--- beta/src/lib.rs\n+++ replace > with == in describe\n@@ -1,14 +1,14 @@\n //! Beta fixture library duplicating alpha's contract names to force\n //! package-scoped selection.\n \n /// Classifies magnitude with a lower threshold than alpha's.\n pub fn describe(value: u64) -> &'static str {\n-    if value > 10 {\n+    if value == /* ~ changed by cargo-mutants ~ */ 10 {\n         \"large\"\n     } else {\n         \"small\"\n     }\n }\n \n #[cfg(test)]\n mod tests {\n",
+    "file": "beta/src/lib.rs",
+    "function": {
+      "function_name": "describe",
+      "return_type": "-> &'static str",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 11
+        },
+        "start": {
+          "column": 1,
+          "line": 4
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "beta/src/lib.rs:6:14: replace > with == in describe",
+    "package": "beta",
+    "replacement": "==",
+    "span": {
+      "end": {
+        "column": 15,
+        "line": 6
+      },
+      "start": {
+        "column": 14,
+        "line": 6
+      }
+    }
+  },
+  {
+    "diff": "--- beta/src/lib.rs\n+++ replace > with < in describe\n@@ -1,14 +1,14 @@\n //! Beta fixture library duplicating alpha's contract names to force\n //! package-scoped selection.\n \n /// Classifies magnitude with a lower threshold than alpha's.\n pub fn describe(value: u64) -> &'static str {\n-    if value > 10 {\n+    if value < /* ~ changed by cargo-mutants ~ */ 10 {\n         \"large\"\n     } else {\n         \"small\"\n     }\n }\n \n #[cfg(test)]\n mod tests {\n",
+    "file": "beta/src/lib.rs",
+    "function": {
+      "function_name": "describe",
+      "return_type": "-> &'static str",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 11
+        },
+        "start": {
+          "column": 1,
+          "line": 4
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "beta/src/lib.rs:6:14: replace > with < in describe",
+    "package": "beta",
+    "replacement": "<",
+    "span": {
+      "end": {
+        "column": 15,
+        "line": 6
+      },
+      "start": {
+        "column": 14,
+        "line": 6
+      }
+    }
+  },
+  {
+    "diff": "--- beta/src/lib.rs\n+++ replace > with >= in describe\n@@ -1,14 +1,14 @@\n //! Beta fixture library duplicating alpha's contract names to force\n //! package-scoped selection.\n \n /// Classifies magnitude with a lower threshold than alpha's.\n pub fn describe(value: u64) -> &'static str {\n-    if value > 10 {\n+    if value >= /* ~ changed by cargo-mutants ~ */ 10 {\n         \"large\"\n     } else {\n         \"small\"\n     }\n }\n \n #[cfg(test)]\n mod tests {\n",
+    "file": "beta/src/lib.rs",
+    "function": {
+      "function_name": "describe",
+      "return_type": "-> &'static str",
+      "span": {
+        "end": {
+          "column": 2,
+          "line": 11
+        },
+        "start": {
+          "column": 1,
+          "line": 4
+        }
+      }
+    },
+    "genre": "BinaryOperator",
+    "name": "beta/src/lib.rs:6:14: replace > with >= in describe",
+    "package": "beta",
+    "replacement": ">=",
+    "span": {
+      "end": {
+        "column": 15,
+        "line": 6
+      },
+      "start": {
+        "column": 14,
+        "line": 6
+      }
+    }
+  }
+]
