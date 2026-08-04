@@ -806,7 +806,7 @@ mod tests {
         use super::{change, hunk, linear_committed_changes};
         use crate::capture::EMPTY_TREE_ID;
         use crate::scenario::{
-            Forked, Linear, Merged, Rooted, add_ignored, add_untracked, modify_tracked,
+            Forked, Linear, Merged, Rewritten, Rooted, add_ignored, add_untracked, modify_tracked,
             stage_index_only,
         };
 
@@ -878,6 +878,25 @@ mod tests {
             assert_eq!(resolution.dispatch, Dispatch::FirstParent);
             assert_eq!(resolution.head, linear.second);
             assert_eq!(resolution.changes, linear_committed_changes());
+        }
+
+        #[test]
+        fn joins_a_scored_rename_with_its_hunks_by_the_after_path() {
+            let rewritten = Rewritten::build().expect("the scenario must build");
+            let resolution =
+                resolve(&rewritten.repo, &Selector::Head).expect("the selector must resolve");
+            assert_eq!(resolution.dispatch, Dispatch::FirstParent);
+            assert_eq!(
+                resolution.changes,
+                [change(
+                    Kind::Renamed {
+                        from: "epsilon.txt".to_owned(),
+                        to: "moved/epsilon.txt".to_owned(),
+                        score: 80,
+                    },
+                    &[hunk(8, 1, 8, 1)],
+                )]
+            );
         }
 
         #[test]

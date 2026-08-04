@@ -62,6 +62,24 @@ pub const GAMMA_MOVED_PATH: &str = "moved/gamma.txt";
 /// The committed bytes of `gamma.txt` before and after its rename.
 pub const GAMMA: &str = "gamma one\n";
 
+/// The original repository-relative path of the file the rewritten
+/// scenario renames while changing its bytes.
+pub const EPSILON_PATH: &str = "epsilon.txt";
+
+/// The renamed repository-relative path of `epsilon.txt`; the bytes
+/// also change, so Git reports a scored rename below `100`.
+pub const EPSILON_MOVED_PATH: &str = "moved/epsilon.txt";
+
+/// The committed first-version bytes of `epsilon.txt`.
+pub const EPSILON: &str = "epsilon one\nepsilon two\nepsilon three\nepsilon four\nepsilon five\n\
+                           epsilon six\nepsilon seven\nepsilon eight\n";
+
+/// The committed renamed-version bytes of `epsilon.txt`: line eight
+/// changes, keeping the similarity high enough for rename detection.
+pub const EPSILON_CHANGED: &str = "epsilon one\nepsilon two\nepsilon three\nepsilon four\n\
+                                   epsilon five\nepsilon six\nepsilon seven\n\
+                                   epsilon eight changed\n";
+
 /// The repository-relative path of the file the linear scenario adds
 /// in its second commit.
 pub const DELTA_PATH: &str = "delta.txt";
@@ -129,6 +147,47 @@ impl Linear {
         repo.git(&["rm", "--quiet", BETA_PATH, GAMMA_PATH])?;
         repo.write_file(DELTA_PATH, DELTA)?;
         let second = repo.commit_all("Change, delete, rename, and add files")?;
+        Ok(Self {
+            repo,
+            first,
+            second,
+        })
+    }
+}
+
+/// A rename with modification.
+///
+/// A first commit adds `epsilon.txt`; a second commit renames it to
+/// `moved/epsilon.txt` while changing line eight, so Git reports a
+/// scored rename below `100` that carries content hunks.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "the scenario is exactly its repository and pinned commits; the fields are the fixture contract"
+)]
+#[derive(Debug)]
+pub struct Rewritten {
+    /// The scratch repository holding the scenario.
+    pub repo: Repo,
+    /// The object ID of the first commit.
+    pub first: String,
+    /// The object ID of the second commit, the scenario's `HEAD`.
+    pub second: String,
+}
+
+impl Rewritten {
+    /// Builds the scenario.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a fixture file or Git operation fails.
+    #[inline]
+    pub fn build() -> Result<Self, Error> {
+        let repo = Repo::init()?;
+        repo.write_file(EPSILON_PATH, EPSILON)?;
+        let first = repo.commit_all("Add the rewrite base file")?;
+        repo.write_file(EPSILON_MOVED_PATH, EPSILON_CHANGED)?;
+        repo.git(&["rm", "--quiet", EPSILON_PATH])?;
+        let second = repo.commit_all("Rename and change the file")?;
         Ok(Self {
             repo,
             first,
@@ -340,7 +399,7 @@ pub fn stage_index_only(repo: &Repo) -> Result<(), Error> {
     reason = "unit tests live inline with the code under test"
 )]
 mod tests {
-    use super::{Forked, Linear, Merged, Rooted};
+    use super::{Forked, Linear, Merged, Rewritten, Rooted};
 
     /// The pinned first commit of [`Linear`]; any drift means a
     /// scenario's bytes or the harness stopped being deterministic.
@@ -348,6 +407,12 @@ mod tests {
 
     /// The pinned second commit of [`Linear`].
     const LINEAR_SECOND: &str = "c7aa0d44f95dfcd119f967e1246c06e2f332c710";
+
+    /// The pinned first commit of [`Rewritten`].
+    const REWRITTEN_FIRST: &str = "3c41c56ded6130468da39d90372312b18e48ee6c";
+
+    /// The pinned second commit of [`Rewritten`].
+    const REWRITTEN_SECOND: &str = "88c47115c7a61cab91ae4ac73fc7b31505a0aa5c";
 
     /// The pinned merge commit of [`Merged`].
     const MERGED_MERGE: &str = "ad85c6ae066bc4cbf856a965545f219009740728";
@@ -387,6 +452,29 @@ mod tests {
                     .expect("the status must run"),
                 ""
             );
+        }
+    }
+
+    mod rewritten {
+        use super::{REWRITTEN_FIRST, REWRITTEN_SECOND, Rewritten};
+
+        #[test]
+        fn reproduces_the_pinned_commit_ids() {
+            let rewritten = Rewritten::build().expect("the scenario must build");
+            assert_eq!(
+                (rewritten.first.as_str(), rewritten.second.as_str()),
+                (REWRITTEN_FIRST, REWRITTEN_SECOND)
+            );
+        }
+
+        #[test]
+        fn reports_a_scored_rename_with_changed_bytes() {
+            let rewritten = Rewritten::build().expect("the scenario must build");
+            let status = rewritten
+                .repo
+                .git(&["diff", "--find-renames", "--name-status", "HEAD^1", "HEAD"])
+                .expect("the diff must run");
+            assert_eq!(status, "R080\tepsilon.txt\tmoved/epsilon.txt");
         }
     }
 
