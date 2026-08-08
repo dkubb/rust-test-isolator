@@ -14,6 +14,9 @@ pub mod cli;
 /// The workspace and module context of ARCHITECTURE Section 7.1.
 pub mod cargo;
 
+/// The test inventory and contract mapping of ARCHITECTURE Section 8.
+pub mod contracts;
+
 /// The changed-function discovery of ARCHITECTURE Section 7.
 pub mod discover;
 

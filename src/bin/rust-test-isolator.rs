@@ -26,6 +26,8 @@ use fixture_harness as _;
 use proc_macro2 as _;
 #[cfg(test)]
 use proptest as _;
+use serde as _;
+use serde_json as _;
 use syn as _;
 use tempfile as _;
 
