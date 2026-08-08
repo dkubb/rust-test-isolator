@@ -44,7 +44,7 @@ use core::fmt;
 use core::ops::Range;
 use proc_macro2::Span;
 use syn::spanned::Spanned as _;
-use syn::{ImplItem, Item, ItemImpl, ItemMod, Meta, Type};
+use syn::{ImplItem, Item, ItemImpl, ItemMod, Meta, Type, Visibility};
 
 /// One failure while indexing a source file.
 #[expect(
@@ -127,6 +127,27 @@ pub enum Owner {
     },
 }
 
+/// Whether one item's own visibility qualifier exposes it beyond the
+/// module that declares it.
+///
+/// This is the item's own qualifier, not a reachability proof: a `pub`
+/// item inside a private module is exported here and is narrowed later
+/// by the module chain. A trait-implementation method carries no
+/// qualifier of its own, because its exposure is the trait's, so it is
+/// recorded as exported.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "an item either carries an exposing qualifier or does not: a third case must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exposure {
+    /// The item carries a visibility qualifier, so it is reachable
+    /// outside its own module.
+    Exported,
+    /// The item carries no qualifier, so it is private to its module.
+    Local,
+}
+
 /// The canonical structured identity of one function: module path,
 /// owner, and item name. Display strings and locations are checked
 /// projections of this identity, never the identity itself.
@@ -183,6 +204,8 @@ pub struct Function {
     /// The configuration activity combined over the function's own
     /// and ancestor gates.
     pub activity: Activity,
+    /// Whether the item's own qualifier exposes it beyond its module.
+    pub exposure: Exposure,
 }
 
 /// One classified source range of ARCHITECTURE Section 7.3. Bytes
@@ -311,6 +334,7 @@ fn walk_item(
                 span: span.byte_range(),
                 line: span.start().line,
                 activity,
+                exposure: exposure_of(&function.vis),
             }));
             Ok(())
         }
@@ -409,6 +433,11 @@ fn walk_impl(
                     span: span.byte_range(),
                     line: span.start().line,
                     activity,
+                    exposure: if block.trait_.is_some() {
+                        Exposure::Exported
+                    } else {
+                        exposure_of(&method.vis)
+                    },
                 }));
             }
             ImplItem::Macro(invocation) => {
@@ -425,6 +454,15 @@ fn walk_impl(
         }
     }
     Ok(())
+}
+
+/// The exposure one visibility qualifier records.
+const fn exposure_of(visibility: &Visibility) -> Exposure {
+    if matches!(*visibility, Visibility::Inherited) {
+        Exposure::Local
+    } else {
+        Exposure::Exported
+    }
 }
 
 /// Whether a module is the conventional gated test module: it

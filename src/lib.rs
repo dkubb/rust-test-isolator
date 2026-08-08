@@ -14,6 +14,9 @@ pub mod cli;
 /// The workspace and module context of ARCHITECTURE Section 7.1.
 pub mod cargo;
 
+/// The changed-function discovery of ARCHITECTURE Section 7.
+pub mod discover;
+
 /// The versioned JSONL evidence of ARCHITECTURE Section 11.1.
 pub mod evidence;
 

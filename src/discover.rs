@@ -1,0 +1,18 @@
+//! Changed-function discovery (ARCHITECTURE Section 7).
+//!
+//! Discovery turns one normalized change set into the deduplicated
+//! verification targets of IDEA Section 5.2, or refuses before any
+//! verification command runs. It wires the ratified Stage 0.4 source
+//! machinery — the `syn` index, the Kleene configuration evaluator,
+//! span intersection, and historical-to-current mapping — to the
+//! validated model types, and adds the workspace context that turns a
+//! file-local identity into a canonical [`crate::model::function::FunctionKey`].
+//!
+//! The module is split into path-declared submodules along the
+//! discovery lifecycle, so the error-per-module convention gives each
+//! phase its own refusal set.
+
+/// Model-typed function spans for one located source file
+/// (ARCHITECTURE Section 7.3).
+#[path = "discover/spans.rs"]
+pub mod spans;
