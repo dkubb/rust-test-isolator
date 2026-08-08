@@ -1,0 +1,1941 @@
+//! Rust function identity (ARCHITECTURE Section 4.2).
+//!
+//! IDEA Section 5.2 forbids source locations, display strings, and
+//! mutant names from serving as canonical identity, so identity here
+//! is a structured key — Cargo target, module path, owner, and item
+//! name — and the file and span ride alongside it as evidence. The
+//! key is what deduplication, ordering, and task identity read; every
+//! rendering is a projection of it.
+//!
+//! Several invariants are carried by shape. A fully qualified name is
+//! a sequence of identifiers rather than a string, so a name can
+//! never carry a separator, a space, or a filterset metacharacter. A
+//! function's owned span is a start plus a positive length, so an
+//! inverted or empty span is unrepresentable and the constructor only
+//! has to refuse an end past the carrier. A function's kind is read
+//! off its owner rather than stored beside it, so a free function
+//! claiming to be an inherent method cannot be spelled. Configuration
+//! activity carries its evidence only in the two cases that refuse,
+//! so an inactive verdict without a predicate to explain it is
+//! likewise unrepresentable.
+//!
+//! One invariant has no constructive shape and is therefore checked:
+//! a verification target must be active under the effective build
+//! configuration. The check lives in [`crate::model::function::TargetFunction::new`], and no
+//! other path builds the type, so a later stage cannot plan a task
+//! against a function that is not compiled.
+
+#![expect(
+    clippy::implicit_return,
+    reason = "the model uses expression tails for readability"
+)]
+#![expect(
+    clippy::question_mark_used,
+    reason = "fallible parsing is intentionally expressed with `?` for readability"
+)]
+#![expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "items follow the composition order from identifier to target set"
+)]
+#![expect(
+    clippy::pattern_type_mismatch,
+    reason = "enum patterns bind by reference; the paired ref-patterns lint forbids the alternative"
+)]
+#![expect(
+    clippy::module_name_repetitions,
+    reason = "ARCHITECTURE Section 4.2 names these types; the model keeps the documented spelling"
+)]
+#![expect(
+    clippy::std_instead_of_alloc,
+    reason = "the crate always links std; declaring an alloc dependency for one import adds no value"
+)]
+
+use crate::model::repository::RepositoryPath;
+use crate::source::config::Activity;
+use core::error;
+use core::fmt;
+use core::fmt::Write as _;
+use core::iter;
+use core::num::NonZeroU32;
+use std::collections::BTreeMap;
+
+/// The greatest accepted length of one identifier, in bytes.
+/// Estimated: rustc imposes no limit, but an identifier this long is
+/// generated rather than written.
+pub const MAX_IDENTIFIER_BYTES: usize = 255;
+
+/// The greatest accepted number of components in one module or type
+/// path. Estimated from the deepest nesting a reviewed crate carries.
+pub const MAX_PATH_COMPONENTS: usize = 32;
+
+/// The greatest accepted length of one package or target name, in
+/// bytes. Estimated: crates.io caps published names well below this.
+pub const MAX_CRATE_NAME_BYTES: usize = 64;
+
+/// The greatest accepted length of one predicate rendering, in bytes.
+pub const MAX_PREDICATE_BYTES: usize = 512;
+
+/// One failure while parsing or composing function identity.
+#[expect(
+    clippy::error_impl_error,
+    reason = "the repository convention is one error enum named Error per module"
+)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the function-identity refusal set is closed by this module's contract: adding a refusal must break every match"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// A value was empty where the domain requires content.
+    Empty {
+        /// The domain that requires content.
+        domain: &'static str,
+    },
+    /// A value exceeded its recorded upper bound.
+    TooLong {
+        /// The domain that carries the bound.
+        domain: &'static str,
+        /// The bound.
+        limit: usize,
+        /// The rejected size.
+        length: usize,
+    },
+    /// A value's characters lie outside its grammar.
+    Malformed {
+        /// The domain that carries the grammar.
+        domain: &'static str,
+        /// The rendered reason the value is outside the grammar.
+        detail: String,
+    },
+    /// A source span would end past the addressable source carrier.
+    SpanOverflow {
+        /// The span's start offset.
+        start: u32,
+        /// The span's length.
+        length: u32,
+    },
+    /// A function is not compiled under the effective build
+    /// configuration, so verifying it would be vacuous.
+    NotActive {
+        /// The refused function's qualified rendering.
+        function: String,
+        /// The evaluated configuration outcome.
+        activity: CfgActivity,
+    },
+    /// Two targets share one structured identity but disagree about
+    /// the source they occupy.
+    IdentityConflict {
+        /// The shared identity's qualified rendering.
+        function: String,
+    },
+}
+
+impl fmt::Display for Error {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty { domain } => write!(f, "{domain} must not be empty"),
+            Self::TooLong {
+                domain,
+                limit,
+                length,
+            } => write!(f, "{domain} is {length}, above the limit of {limit}"),
+            Self::Malformed { domain, detail } => {
+                write!(f, "{domain} is malformed: {detail}")
+            }
+            Self::SpanOverflow { start, length } => write!(
+                f,
+                "a span starting at {start} with length {length} ends past the source carrier"
+            ),
+            Self::NotActive { function, activity } => write!(
+                f,
+                "{function} is {} under the effective build configuration",
+                activity.describe()
+            ),
+            Self::IdentityConflict { function } => {
+                write!(f, "two targets named {function} occupy different source")
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the provided defaults for the remaining methods are correct for this error"
+)]
+impl error::Error for Error {}
+
+/// One Rust identifier.
+///
+/// The grammar is the ASCII subset rustc accepts without a raw
+/// prefix. Non-ASCII identifiers and raw identifiers are refused
+/// rather than approximated, because an identifier that renders
+/// ambiguously would break the exact test-name projection of IDEA
+/// Section 5.3.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Identifier(String);
+
+impl Identifier {
+    /// Parses one identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the text is empty, longer than
+    /// [`MAX_IDENTIFIER_BYTES`], starts with a digit, or holds a
+    /// character outside the ASCII identifier grammar.
+    #[inline]
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        if text.is_empty() {
+            return Err(Error::Empty {
+                domain: "identifier",
+            });
+        }
+        if text.len() > MAX_IDENTIFIER_BYTES {
+            return Err(Error::TooLong {
+                domain: "identifier length",
+                limit: MAX_IDENTIFIER_BYTES,
+                length: text.len(),
+            });
+        }
+        if let Some(refused) = text
+            .chars()
+            .find(|character| !character.is_ascii_alphanumeric() && *character != '_')
+        {
+            return Err(Error::Malformed {
+                domain: "identifier",
+                detail: format!("character {refused:?} is not allowed in an identifier"),
+            });
+        }
+        if text.starts_with(|character: char| character.is_ascii_digit()) {
+            return Err(Error::Malformed {
+                domain: "identifier",
+                detail: "an identifier does not start with a digit".to_owned(),
+            });
+        }
+        Ok(Self(text.to_owned()))
+    }
+
+    /// The identifier text.
+    #[inline]
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Identifier {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// One logical module path from a Cargo target's root.
+///
+/// The root module has no components, so the empty path is a valid
+/// inhabitant here, unlike a filesystem path.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModulePath(Vec<Identifier>);
+
+impl ModulePath {
+    /// Builds one module path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the path carries more than
+    /// [`MAX_PATH_COMPONENTS`] components.
+    #[inline]
+    pub fn new(components: Vec<Identifier>) -> Result<Self, Error> {
+        if components.len() > MAX_PATH_COMPONENTS {
+            return Err(Error::TooLong {
+                domain: "module path depth",
+                limit: MAX_PATH_COMPONENTS,
+                length: components.len(),
+            });
+        }
+        Ok(Self(components))
+    }
+
+    /// Parses a `::`-joined module path; the empty text is the root.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a component is outside
+    /// [`Identifier`]'s grammar or the path is too deep.
+    #[inline]
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        if text.is_empty() {
+            return Self::new(Vec::new());
+        }
+        let components = text
+            .split("::")
+            .map(Identifier::parse)
+            .collect::<Result<Vec<Identifier>, Error>>()?;
+        Self::new(components)
+    }
+
+    /// The components in order.
+    #[inline]
+    #[must_use]
+    pub fn components(&self) -> &[Identifier] {
+        &self.0
+    }
+
+    /// Whether this path is the target's root module.
+    #[inline]
+    #[must_use]
+    pub const fn is_root(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Display for ModulePath {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut components = self.0.iter();
+        match components.next() {
+            None => Ok(()),
+            Some(first) => {
+                write!(f, "{first}")?;
+                for component in components {
+                    write!(f, "::{component}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// One type or trait path, which always names at least one segment.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TypePath {
+    /// The first segment, which always exists.
+    head: Identifier,
+    /// The remaining segments in order.
+    tail: Vec<Identifier>,
+}
+
+impl TypePath {
+    /// Parses a `::`-joined type or trait path.
+    ///
+    /// Generic arguments are not part of the path: owners that differ
+    /// only by generic argument collide here and are refused later as
+    /// ambiguous, which is the ratified Stage 0.4 behavior.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the path is empty, too deep, or holds a
+    /// segment outside [`Identifier`]'s grammar.
+    #[inline]
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        // Splitting at the first separator keeps the head total: text
+        // carrying no separator is its own head, so there is no empty
+        // segment sequence left for the head to refuse.
+        let (first, rest) = text
+            .split_once("::")
+            .map_or((text, None), |(before, after)| (before, Some(after)));
+        let head = Identifier::parse(first)?;
+        let tail = rest
+            .into_iter()
+            .flat_map(|remainder| remainder.split("::"))
+            .map(Identifier::parse)
+            .collect::<Result<Vec<Identifier>, Error>>()?;
+        if tail.len() >= MAX_PATH_COMPONENTS {
+            return Err(Error::TooLong {
+                domain: "type path depth",
+                limit: MAX_PATH_COMPONENTS,
+                length: tail.len().wrapping_add(1),
+            });
+        }
+        Ok(Self { head, tail })
+    }
+
+    /// The segments in order, starting with the head.
+    #[inline]
+    pub fn segments(&self) -> impl Iterator<Item = &Identifier> {
+        iter::once(&self.head).chain(self.tail.iter())
+    }
+}
+
+impl fmt::Display for TypePath {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.head)?;
+        for segment in &self.tail {
+            write!(f, "::{segment}")?;
+        }
+        Ok(())
+    }
+}
+
+/// The owner a function hangs from, part of its canonical identity
+/// (ARCHITECTURE Section 4.2).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the supported owner set is closed by PLAN Stage 0.4: extending it must break every match"
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Owner {
+    /// A free function directly inside its module.
+    Free,
+    /// A method inside an inherent implementation block.
+    Inherent {
+        /// The implemented type's path.
+        type_path: TypePath,
+    },
+    /// A method inside a trait implementation block.
+    Trait {
+        /// The implemented trait's path.
+        trait_path: TypePath,
+        /// The implementing type's path.
+        type_path: TypePath,
+    },
+}
+
+impl Owner {
+    /// The function kind this owner determines.
+    ///
+    /// Kind is derived rather than stored, so a kind that disagrees
+    /// with its owner cannot be spelled.
+    #[inline]
+    #[must_use]
+    pub const fn kind(&self) -> FunctionKind {
+        match *self {
+            Self::Free => FunctionKind::FreeFunction,
+            Self::Inherent { .. } => FunctionKind::InherentMethod,
+            Self::Trait { .. } => FunctionKind::TraitMethod,
+        }
+    }
+}
+
+/// The kind of one function (ARCHITECTURE Section 4.2).
+///
+/// This is a projection of [`Owner`], never an independent field.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the kind set is determined by the owner set: extending it must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FunctionKind {
+    /// A free function.
+    FreeFunction,
+    /// An inherent method.
+    InherentMethod,
+    /// A supported trait method.
+    TraitMethod,
+}
+
+impl FunctionKind {
+    /// The stable name used in diagnostics and evidence.
+    #[inline]
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::FreeFunction => "free-function",
+            Self::InherentMethod => "inherent-method",
+            Self::TraitMethod => "trait-method",
+        }
+    }
+}
+
+/// Whether a function is part of its module's public contract surface
+/// or a private implementation detail (ARCHITECTURE Section 4.2).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "IDEA Section 3 splits functions into public contracts and private details: a third case must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Visibility {
+    /// The function is reachable as a public contract.
+    PublicContract,
+    /// The function is a private implementation detail, tested only
+    /// through its module's public contracts.
+    PrivateImplementation,
+}
+
+impl Visibility {
+    /// The stable name used in diagnostics and evidence.
+    #[inline]
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::PublicContract => "public",
+            Self::PrivateImplementation => "private",
+        }
+    }
+}
+
+/// One rendered configuration predicate, kept as refusal evidence.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PredicateEvidence(String);
+
+impl PredicateEvidence {
+    /// Records one rendered predicate.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the rendering is empty or longer than
+    /// [`MAX_PREDICATE_BYTES`].
+    #[inline]
+    pub fn new(text: &str) -> Result<Self, Error> {
+        if text.is_empty() {
+            return Err(Error::Empty {
+                domain: "predicate evidence",
+            });
+        }
+        if text.len() > MAX_PREDICATE_BYTES {
+            return Err(Error::TooLong {
+                domain: "predicate evidence length",
+                limit: MAX_PREDICATE_BYTES,
+                length: text.len(),
+            });
+        }
+        Ok(Self(text.to_owned()))
+    }
+
+    /// The rendered predicate.
+    #[inline]
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for PredicateEvidence {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// One item's configuration activity under the effective build
+/// configuration (ARCHITECTURE Section 4.2).
+///
+/// Only the two refusing outcomes carry predicate evidence, because
+/// only they have something to explain; an active item with a
+/// leftover predicate, and an inactive item with nothing to justify
+/// it, are both unrepresentable.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the three-valued outcome of ARCHITECTURE Section 7.2 is closed: adding one must break every match"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CfgActivity {
+    /// Every gate is proven true; the item is compiled.
+    Active,
+    /// Some gate is proven false; the item is not compiled.
+    Inactive {
+        /// The predicate that decided the outcome.
+        predicate: PredicateEvidence,
+    },
+    /// The outcome depends on an atom the evaluator cannot decide.
+    Unsupported {
+        /// The predicate that could not be decided.
+        predicate: PredicateEvidence,
+    },
+}
+
+impl CfgActivity {
+    /// The three-valued outcome the ratified evaluator produces.
+    #[inline]
+    #[must_use]
+    pub const fn outcome(&self) -> Activity {
+        match *self {
+            Self::Active => Activity::Active,
+            Self::Inactive { .. } => Activity::Inactive,
+            Self::Unsupported { .. } => Activity::Unknown,
+        }
+    }
+
+    /// A stable description used in diagnostics and evidence.
+    #[inline]
+    #[must_use]
+    pub const fn describe(&self) -> &'static str {
+        match *self {
+            Self::Active => "active",
+            Self::Inactive { .. } => "inactive",
+            Self::Unsupported { .. } => "of undecidable activity",
+        }
+    }
+}
+
+/// One Cargo package name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PackageName(String);
+
+impl PackageName {
+    /// Parses one Cargo package name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the name is empty, longer than
+    /// [`MAX_CRATE_NAME_BYTES`], starts with a character other than
+    /// an ASCII letter, or holds a character outside the alphanumeric,
+    /// dash, and underscore grammar Cargo accepts.
+    #[inline]
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        crate_name(text, "package name").map(Self)
+    }
+
+    /// The name text.
+    #[inline]
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for PackageName {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// One Cargo target name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TargetName(String);
+
+impl TargetName {
+    /// Parses one Cargo target name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error under the same conditions as
+    /// [`PackageName::parse`].
+    #[inline]
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        crate_name(text, "target name").map(Self)
+    }
+
+    /// The name text.
+    #[inline]
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for TargetName {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The shared package and target name grammar.
+fn crate_name(text: &str, domain: &'static str) -> Result<String, Error> {
+    if text.is_empty() {
+        return Err(Error::Empty { domain });
+    }
+    if text.len() > MAX_CRATE_NAME_BYTES {
+        return Err(Error::TooLong {
+            domain,
+            limit: MAX_CRATE_NAME_BYTES,
+            length: text.len(),
+        });
+    }
+    if let Some(refused) = text
+        .chars()
+        .find(|character| !character.is_ascii_alphanumeric() && !matches!(*character, '-' | '_'))
+    {
+        return Err(Error::Malformed {
+            domain,
+            detail: format!("character {refused:?} is not allowed in a name"),
+        });
+    }
+    if !text.starts_with(|character: char| character.is_ascii_alphabetic()) {
+        return Err(Error::Malformed {
+            domain,
+            detail: "a name starts with an ASCII letter".to_owned(),
+        });
+    }
+    Ok(text.to_owned())
+}
+
+/// The kind of Cargo target that can own a production function.
+///
+/// Test, bench, and example targets carry no production functions, so
+/// they are not inhabitants and no later stage has to refuse them.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "production functions live in library and binary targets only: a third kind must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TargetKind {
+    /// The package's library target.
+    Library,
+    /// One of the package's binary targets.
+    Binary,
+}
+
+impl TargetKind {
+    /// The stable name used in diagnostics and evidence.
+    #[inline]
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Library => "lib",
+            Self::Binary => "bin",
+        }
+    }
+}
+
+/// One Cargo target that owns production functions.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a target is exactly its package, name, and kind: a new component must break every constructor"
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CargoTarget {
+    /// The owning package.
+    pub package: PackageName,
+    /// The target name.
+    pub name: TargetName,
+    /// The target kind.
+    pub kind: TargetKind,
+}
+
+impl fmt::Display for CargoTarget {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            package,
+            name,
+            kind,
+        } = self;
+        write!(f, "{package}:{}:{name}", kind.name())
+    }
+}
+
+/// One half-open byte range over a source file.
+///
+/// The carrier is a start plus a positive length, so an inverted
+/// range and an empty range are both unrepresentable and the ordering
+/// invariant needs no check. Offsets are `u32`, which bounds an
+/// addressable source file at four gibibytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SourceRange {
+    /// The first byte offset.
+    start: u32,
+    /// The number of bytes, which is never zero.
+    length: NonZeroU32,
+}
+
+impl SourceRange {
+    /// Builds one owned source range.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the length is zero or the range would
+    /// end past the addressable source carrier.
+    #[inline]
+    pub const fn new(start: u32, length: u32) -> Result<Self, Error> {
+        let Some(positive) = NonZeroU32::new(length) else {
+            return Err(Error::SpanOverflow { start, length });
+        };
+        if start.checked_add(length).is_none() {
+            return Err(Error::SpanOverflow { start, length });
+        }
+        Ok(Self {
+            start,
+            length: positive,
+        })
+    }
+
+    /// The first byte offset.
+    #[inline]
+    #[must_use]
+    pub const fn start(self) -> u32 {
+        self.start
+    }
+
+    /// The byte offset one past the last byte.
+    #[inline]
+    #[must_use]
+    pub const fn end(self) -> u32 {
+        self.start.wrapping_add(self.length.get())
+    }
+
+    /// The number of bytes.
+    #[inline]
+    #[must_use]
+    pub const fn length(self) -> NonZeroU32 {
+        self.length
+    }
+
+    /// Whether this range shares a byte with another.
+    #[inline]
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        self.start < other.end() && other.start < self.end()
+    }
+}
+
+impl fmt::Display for SourceRange {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}..{}", self.start, self.end())
+    }
+}
+
+/// The canonical structured identity of one function (IDEA
+/// Section 5.2).
+///
+/// The key names the target, module path, owner, and item name and
+/// nothing else. File and span are deliberately absent, so a
+/// function that moved within its file keeps one identity and
+/// deduplication cannot be defeated by a span that shifted.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "the identity components are closed by IDEA Section 5.2: a new component must break every constructor"
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FunctionKey {
+    /// The Cargo target that compiles the function.
+    pub target: CargoTarget,
+    /// The logical module path from the target's root.
+    pub module_path: ModulePath,
+    /// The owner the function hangs from.
+    pub owner: Owner,
+    /// The function's item name.
+    pub name: Identifier,
+}
+
+impl FunctionKey {
+    /// The function's kind, read from its owner.
+    #[inline]
+    #[must_use]
+    pub const fn kind(&self) -> FunctionKind {
+        self.owner.kind()
+    }
+
+    /// The owner-qualified display projection: module segments, an
+    /// owner segment for methods, and the item name. Same-named
+    /// methods on different owners render distinctly.
+    #[inline]
+    #[must_use]
+    pub fn qualified(&self) -> String {
+        let mut rendered = String::new();
+        if !self.module_path.is_root() {
+            write!(&mut rendered, "{}::", self.module_path).unwrap_or_default();
+        }
+        match &self.owner {
+            Owner::Free => {}
+            Owner::Inherent { type_path } => {
+                write!(&mut rendered, "{type_path}::").unwrap_or_default();
+            }
+            Owner::Trait {
+                trait_path,
+                type_path,
+            } => {
+                write!(&mut rendered, "<{trait_path} for {type_path}>::").unwrap_or_default();
+            }
+        }
+        rendered.push_str(self.name.text());
+        rendered
+    }
+}
+
+/// One function's identity together with the source it occupies
+/// (ARCHITECTURE Section 4.2).
+///
+/// The file and span disambiguate and diagnose; they are never the
+/// identity, which is why they sit beside the key rather than inside
+/// it.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a function identity is exactly its key plus the source it occupies: a new component must break every constructor"
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FunctionId {
+    /// The canonical structured identity.
+    pub key: FunctionKey,
+    /// The current source file, relative to the repository root.
+    pub file: RepositoryPath,
+    /// The owned span: outer attributes through closing brace.
+    pub span: SourceRange,
+}
+
+/// One function that may carry verification tasks.
+///
+/// The type exists to hold one proof: the function is active under
+/// the effective build configuration. IDEA Section 3 makes an
+/// inactive or undecidable function a refusal rather than a vacuous
+/// pass, so planning accepts this type and nothing wider.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TargetFunction {
+    /// The function's identity and source.
+    id: FunctionId,
+    /// Whether the function is a public contract or a private detail.
+    visibility: Visibility,
+}
+
+impl TargetFunction {
+    /// Accepts one function as a verification target.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the function is inactive or of
+    /// undecidable activity under the effective build configuration.
+    #[inline]
+    pub fn new(
+        id: FunctionId,
+        visibility: Visibility,
+        activity: &CfgActivity,
+    ) -> Result<Self, Error> {
+        match *activity {
+            CfgActivity::Active => Ok(Self { id, visibility }),
+            CfgActivity::Inactive { .. } | CfgActivity::Unsupported { .. } => {
+                Err(Error::NotActive {
+                    function: id.key.qualified(),
+                    activity: activity.clone(),
+                })
+            }
+        }
+    }
+
+    /// The function's identity and source.
+    #[inline]
+    #[must_use]
+    pub const fn id(&self) -> &FunctionId {
+        &self.id
+    }
+
+    /// The canonical structured identity.
+    #[inline]
+    #[must_use]
+    pub const fn key(&self) -> &FunctionKey {
+        &self.id.key
+    }
+
+    /// Whether the function is a public contract or a private detail.
+    #[inline]
+    #[must_use]
+    pub const fn visibility(&self) -> Visibility {
+        self.visibility
+    }
+}
+
+/// The deduplicated, canonically ordered verification targets of one
+/// invocation (IDEA Section 5.1).
+///
+/// The keyed carrier verifies a function touched by several hunks
+/// exactly once, and fixes the canonical target order that task
+/// planning walks. Two targets sharing a key but occupying different
+/// source are a contradiction rather than a duplicate, so they refuse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetSet(BTreeMap<FunctionKey, TargetFunction>);
+
+impl TargetSet {
+    /// Builds one deduplicated target set.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when two targets share a structured identity
+    /// but disagree about the file, span, or visibility they carry.
+    #[inline]
+    pub fn new(targets: Vec<TargetFunction>) -> Result<Self, Error> {
+        let mut keyed: BTreeMap<FunctionKey, TargetFunction> = BTreeMap::new();
+        for target in targets {
+            let key = target.key().clone();
+            match keyed.get(&key) {
+                Some(existing) if *existing != target => {
+                    return Err(Error::IdentityConflict {
+                        function: key.qualified(),
+                    });
+                }
+                Some(_) | None => {
+                    keyed.insert(key, target);
+                }
+            }
+        }
+        Ok(Self(keyed))
+    }
+
+    /// Every target in canonical identity order.
+    #[inline]
+    pub fn targets(&self) -> impl Iterator<Item = &TargetFunction> {
+        self.0.values()
+    }
+
+    /// The number of distinct targets.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether no function is targeted, which IDEA Section 5.4
+    /// reports as an empty selection.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Function-identity tests grouped by contract function.
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "tests fail by panicking; the harness reports the message"
+)]
+mod tests {
+    use crate::model::function::{
+        CargoTarget, CfgActivity, FunctionId, FunctionKey, Identifier, ModulePath, Owner,
+        PackageName, PredicateEvidence, SourceRange, TargetKind, TargetName, TypePath,
+    };
+    use crate::model::repository::RepositoryPath;
+    use core::fmt;
+
+    /// Parses an identifier the fixtures require to be valid.
+    fn identifier(text: &str) -> Identifier {
+        Identifier::parse(text).expect("the fixture identifier must parse")
+    }
+
+    /// Parses a module path the fixtures require to be valid.
+    fn module_path(text: &str) -> ModulePath {
+        ModulePath::parse(text).expect("the fixture module path must parse")
+    }
+
+    /// Parses a type path the fixtures require to be valid.
+    fn type_path(text: &str) -> TypePath {
+        TypePath::parse(text).expect("the fixture type path must parse")
+    }
+
+    /// The fixture Cargo target.
+    fn cargo_target() -> CargoTarget {
+        CargoTarget {
+            package: PackageName::parse("rust-test-isolator")
+                .expect("the fixture package must parse"),
+            name: TargetName::parse("rust-test-isolator").expect("the fixture target must parse"),
+            kind: TargetKind::Library,
+        }
+    }
+
+    /// A function key in the given module with the given owner.
+    fn key(module: &str, owner: Owner, name: &str) -> FunctionKey {
+        FunctionKey {
+            target: cargo_target(),
+            module_path: module_path(module),
+            owner,
+            name: identifier(name),
+        }
+    }
+
+    /// A function identity for the given key.
+    fn identity(key: FunctionKey) -> FunctionId {
+        FunctionId {
+            key,
+            file: RepositoryPath::parse("src/lib.rs").expect("the fixture path must parse"),
+            span: SourceRange::new(0, 32).expect("the fixture span must build"),
+        }
+    }
+
+    /// An inactive configuration outcome.
+    fn inactive() -> CfgActivity {
+        CfgActivity::Inactive {
+            predicate: PredicateEvidence::new("feature = \"extra\"")
+                .expect("the fixture predicate must record"),
+        }
+    }
+
+    /// A sink that accepts a fixed number of writes and refuses every
+    /// later one, so a rendering failure lands at a chosen write and
+    /// the propagation of that failure becomes observable.
+    struct RefusingWriter {
+        /// The number of writes still accepted.
+        accepted: usize,
+    }
+
+    #[expect(
+        clippy::missing_trait_methods,
+        reason = "the provided defaults for the remaining methods route through write_str"
+    )]
+    impl fmt::Write for RefusingWriter {
+        fn write_str(&mut self, _text: &str) -> fmt::Result {
+            match self.accepted.checked_sub(1) {
+                Some(remaining) => {
+                    self.accepted = remaining;
+                    Ok(())
+                }
+                None => Err(fmt::Error),
+            }
+        }
+    }
+
+    /// The `Error` rendering contract.
+    mod error_display {
+        use super::inactive;
+        use crate::model::function::Error;
+
+        #[test]
+        fn renders_an_empty_value() {
+            assert_eq!(
+                Error::Empty {
+                    domain: "identifier",
+                }
+                .to_string(),
+                "identifier must not be empty"
+            );
+        }
+
+        #[test]
+        fn renders_a_value_above_its_bound() {
+            assert_eq!(
+                Error::TooLong {
+                    domain: "type path depth",
+                    limit: 32,
+                    length: 33,
+                }
+                .to_string(),
+                "type path depth is 33, above the limit of 32"
+            );
+        }
+
+        #[test]
+        fn renders_a_value_outside_its_grammar() {
+            assert_eq!(
+                Error::Malformed {
+                    domain: "identifier",
+                    detail: "an identifier does not start with a digit".to_owned(),
+                }
+                .to_string(),
+                "identifier is malformed: an identifier does not start with a digit"
+            );
+        }
+
+        #[test]
+        fn renders_a_span_past_the_source_carrier() {
+            assert_eq!(
+                Error::SpanOverflow {
+                    start: u32::MAX,
+                    length: 2,
+                }
+                .to_string(),
+                "a span starting at 4294967295 with length 2 ends past the source carrier"
+            );
+        }
+
+        #[test]
+        fn renders_a_function_that_is_not_compiled() {
+            assert_eq!(
+                Error::NotActive {
+                    function: "crate::probe".to_owned(),
+                    activity: inactive(),
+                }
+                .to_string(),
+                "crate::probe is inactive under the effective build configuration"
+            );
+        }
+
+        #[test]
+        fn renders_two_targets_that_share_one_identity() {
+            assert_eq!(
+                Error::IdentityConflict {
+                    function: "crate::probe".to_owned(),
+                }
+                .to_string(),
+                "two targets named crate::probe occupy different source"
+            );
+        }
+    }
+
+    /// The `Identifier::parse` contract.
+    mod identifier_parse {
+        use crate::model::function::{Error, Identifier, MAX_IDENTIFIER_BYTES};
+
+        #[test]
+        fn accepts_an_ordinary_identifier() {
+            let parsed = Identifier::parse("try_new").expect("an ordinary identifier parses");
+            assert_eq!(parsed.text(), "try_new");
+        }
+
+        #[test]
+        fn accepts_a_leading_underscore() {
+            let parsed = Identifier::parse("_private").expect("a leading underscore parses");
+            assert_eq!(parsed.text(), "_private");
+        }
+
+        #[test]
+        fn accepts_the_longest_identifier() {
+            let longest = "a".repeat(MAX_IDENTIFIER_BYTES);
+            let parsed = Identifier::parse(&longest).expect("the bound parses");
+            assert_eq!(parsed.text(), longest);
+        }
+
+        #[test]
+        fn rejects_one_byte_past_the_longest_identifier() {
+            let length = MAX_IDENTIFIER_BYTES.wrapping_add(1);
+            assert_eq!(
+                Identifier::parse(&"a".repeat(length)),
+                Err(Error::TooLong {
+                    domain: "identifier length",
+                    limit: MAX_IDENTIFIER_BYTES,
+                    length,
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_an_empty_identifier() {
+            assert_eq!(
+                Identifier::parse(""),
+                Err(Error::Empty {
+                    domain: "identifier"
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_leading_digit() {
+            assert_eq!(
+                Identifier::parse("1st"),
+                Err(Error::Malformed {
+                    domain: "identifier",
+                    detail: "an identifier does not start with a digit".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_path_separator() {
+            assert_eq!(
+                Identifier::parse("a::b"),
+                Err(Error::Malformed {
+                    domain: "identifier",
+                    detail: "character ':' is not allowed in an identifier".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_raw_identifier_prefix() {
+            assert_eq!(
+                Identifier::parse("r#match"),
+                Err(Error::Malformed {
+                    domain: "identifier",
+                    detail: "character '#' is not allowed in an identifier".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_non_ascii_identifier() {
+            assert_eq!(
+                Identifier::parse("caf\u{e9}"),
+                Err(Error::Malformed {
+                    domain: "identifier",
+                    detail: "character '\u{e9}' is not allowed in an identifier".to_owned(),
+                })
+            );
+        }
+    }
+
+    /// The `ModulePath::parse` contract.
+    mod module_path_parse {
+        use crate::model::function::{Error, MAX_PATH_COMPONENTS, ModulePath};
+
+        #[test]
+        fn parses_the_empty_text_as_the_root_module() {
+            let parsed = ModulePath::parse("").expect("the root module parses");
+            assert!(parsed.is_root());
+        }
+
+        #[test]
+        fn parses_a_nested_module_and_renders_it_back() {
+            let parsed = ModulePath::parse("model::function").expect("a nested module parses");
+            assert_eq!(parsed.to_string(), "model::function");
+        }
+
+        #[test]
+        fn renders_the_root_module_as_empty_text() {
+            let parsed = ModulePath::parse("").expect("the root module parses");
+            assert_eq!(parsed.to_string(), "");
+        }
+
+        #[test]
+        fn accepts_the_deepest_module_path() {
+            let deepest = vec!["a"; MAX_PATH_COMPONENTS].join("::");
+            let parsed = ModulePath::parse(&deepest).expect("the bound parses");
+            assert_eq!(parsed.components().len(), MAX_PATH_COMPONENTS);
+        }
+
+        #[test]
+        fn rejects_one_component_past_the_deepest_module_path() {
+            let length = MAX_PATH_COMPONENTS.wrapping_add(1);
+            assert_eq!(
+                ModulePath::parse(&vec!["a"; length].join("::")),
+                Err(Error::TooLong {
+                    domain: "module path depth",
+                    limit: MAX_PATH_COMPONENTS,
+                    length,
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_component_outside_the_identifier_grammar() {
+            assert_eq!(
+                ModulePath::parse("model::1function"),
+                Err(Error::Malformed {
+                    domain: "identifier",
+                    detail: "an identifier does not start with a digit".to_owned(),
+                })
+            );
+        }
+    }
+
+    /// The `TypePath::parse` contract.
+    mod type_path_parse {
+        use crate::model::function::{Error, MAX_PATH_COMPONENTS, TypePath};
+
+        #[test]
+        fn parses_a_single_segment_and_renders_it_back() {
+            let parsed = TypePath::parse("ObjectId").expect("a single segment parses");
+            assert_eq!(parsed.to_string(), "ObjectId");
+        }
+
+        #[test]
+        fn parses_a_qualified_type_and_renders_it_back() {
+            let parsed = TypePath::parse("model::ObjectId").expect("a qualified type parses");
+            assert_eq!(parsed.to_string(), "model::ObjectId");
+        }
+
+        #[test]
+        fn rejects_an_empty_path() {
+            assert_eq!(
+                TypePath::parse(""),
+                Err(Error::Empty {
+                    domain: "identifier"
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_segment_outside_the_identifier_grammar() {
+            assert_eq!(
+                TypePath::parse("model::0bject"),
+                Err(Error::Malformed {
+                    domain: "identifier",
+                    detail: "an identifier does not start with a digit".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn accepts_the_deepest_path() {
+            let deepest = vec!["a"; MAX_PATH_COMPONENTS].join("::");
+            let parsed = TypePath::parse(&deepest).expect("the deepest path must parse");
+            assert_eq!(parsed.to_string(), deepest);
+        }
+
+        #[test]
+        fn rejects_one_segment_past_the_deepest_path() {
+            let length = MAX_PATH_COMPONENTS.wrapping_add(1);
+            assert_eq!(
+                TypePath::parse(&vec!["a"; length].join("::")),
+                Err(Error::TooLong {
+                    domain: "type path depth",
+                    limit: MAX_PATH_COMPONENTS,
+                    length,
+                })
+            );
+        }
+    }
+
+    /// The `TypePath::segments` contract.
+    mod type_path_segments {
+        use super::{identifier, type_path};
+        use crate::model::function::Identifier;
+
+        #[test]
+        fn reports_every_segment_starting_with_the_head() {
+            assert_eq!(
+                type_path("model::repository::ObjectId")
+                    .segments()
+                    .collect::<Vec<&Identifier>>(),
+                vec![
+                    &identifier("model"),
+                    &identifier("repository"),
+                    &identifier("ObjectId"),
+                ]
+            );
+        }
+    }
+
+    /// The `TypePath` rendering contract.
+    mod type_path_display {
+        use super::{RefusingWriter, type_path};
+        use core::fmt::{self, Write as _};
+
+        #[test]
+        fn refuses_to_render_past_a_refused_head_write() {
+            let path = type_path("model::ObjectId");
+            let mut sink = RefusingWriter { accepted: 0 };
+            assert_eq!(write!(sink, "{path}"), Err(fmt::Error));
+        }
+
+        #[test]
+        fn refuses_to_render_past_a_refused_tail_write() {
+            let path = type_path("model::ObjectId");
+            let mut sink = RefusingWriter { accepted: 1 };
+            assert_eq!(write!(sink, "{path}"), Err(fmt::Error));
+        }
+    }
+
+    /// The `ModulePath` rendering contract.
+    mod module_path_display {
+        use super::{RefusingWriter, module_path};
+        use core::fmt::{self, Write as _};
+
+        #[test]
+        fn renders_the_root_module_as_the_empty_path() {
+            assert_eq!(module_path("").to_string(), "");
+        }
+
+        #[test]
+        fn refuses_to_render_past_a_refused_head_write() {
+            let path = module_path("model::function");
+            let mut sink = RefusingWriter { accepted: 0 };
+            assert_eq!(write!(sink, "{path}"), Err(fmt::Error));
+        }
+
+        #[test]
+        fn refuses_to_render_past_a_refused_tail_write() {
+            let path = module_path("model::function");
+            let mut sink = RefusingWriter { accepted: 1 };
+            assert_eq!(write!(sink, "{path}"), Err(fmt::Error));
+        }
+    }
+
+    /// The `FunctionKind::name` contract.
+    mod function_kind_name {
+        use crate::model::function::FunctionKind;
+
+        #[test]
+        fn names_every_function_kind() {
+            assert_eq!(
+                [
+                    FunctionKind::FreeFunction,
+                    FunctionKind::InherentMethod,
+                    FunctionKind::TraitMethod,
+                ]
+                .map(FunctionKind::name),
+                ["free-function", "inherent-method", "trait-method"]
+            );
+        }
+    }
+
+    /// The `Visibility::name` contract.
+    mod visibility_name {
+        use crate::model::function::Visibility;
+
+        #[test]
+        fn names_every_visibility() {
+            assert_eq!(
+                [
+                    Visibility::PublicContract,
+                    Visibility::PrivateImplementation
+                ]
+                .map(Visibility::name),
+                ["public", "private"]
+            );
+        }
+    }
+
+    /// The `PredicateEvidence::new` contract.
+    mod predicate_evidence_new {
+        use crate::model::function::{Error, MAX_PREDICATE_BYTES, PredicateEvidence};
+
+        #[test]
+        fn records_a_rendered_predicate() {
+            let evidence =
+                PredicateEvidence::new("feature = \"extra\"").expect("a predicate must record");
+            assert_eq!(evidence.text(), "feature = \"extra\"");
+        }
+
+        #[test]
+        fn renders_back_to_the_recorded_text() {
+            let evidence =
+                PredicateEvidence::new("feature = \"extra\"").expect("a predicate must record");
+            assert_eq!(evidence.to_string(), "feature = \"extra\"");
+        }
+
+        #[test]
+        fn records_the_longest_predicate() {
+            let longest = "a".repeat(MAX_PREDICATE_BYTES);
+            let evidence = PredicateEvidence::new(&longest).expect("the longest must record");
+            assert_eq!(evidence.text(), longest);
+        }
+
+        #[test]
+        fn rejects_one_byte_past_the_longest_predicate() {
+            let length = MAX_PREDICATE_BYTES.wrapping_add(1);
+            assert_eq!(
+                PredicateEvidence::new(&"a".repeat(length)),
+                Err(Error::TooLong {
+                    domain: "predicate evidence length",
+                    limit: MAX_PREDICATE_BYTES,
+                    length,
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_an_empty_predicate() {
+            assert_eq!(
+                PredicateEvidence::new(""),
+                Err(Error::Empty {
+                    domain: "predicate evidence"
+                })
+            );
+        }
+    }
+
+    /// The `CfgActivity::describe` contract.
+    mod cfg_activity_describe {
+        use super::inactive;
+        use crate::model::function::{CfgActivity, PredicateEvidence};
+
+        #[test]
+        fn describes_every_configuration_outcome() {
+            let unsupported = CfgActivity::Unsupported {
+                predicate: PredicateEvidence::new("unknown_atom")
+                    .expect("the fixture predicate must record"),
+            };
+            assert_eq!(
+                [
+                    CfgActivity::Active.describe(),
+                    inactive().describe(),
+                    unsupported.describe(),
+                ],
+                ["active", "inactive", "of undecidable activity"]
+            );
+        }
+    }
+
+    /// The `TargetName::parse` contract.
+    mod target_name_parse {
+        use crate::model::function::TargetName;
+
+        #[test]
+        fn reports_the_parsed_name() {
+            let name = TargetName::parse("rust-test-isolator").expect("the fixture must parse");
+            assert_eq!(name.text(), "rust-test-isolator");
+        }
+    }
+
+    /// The `TargetKind::name` contract.
+    mod target_kind_name {
+        use crate::model::function::TargetKind;
+
+        #[test]
+        fn names_every_target_kind() {
+            assert_eq!(
+                [TargetKind::Library, TargetKind::Binary].map(TargetKind::name),
+                ["lib", "bin"]
+            );
+        }
+    }
+
+    /// The `CargoTarget` rendering contract.
+    mod cargo_target_display {
+        use super::cargo_target;
+
+        #[test]
+        fn renders_the_package_kind_and_name() {
+            assert_eq!(
+                cargo_target().to_string(),
+                "rust-test-isolator:lib:rust-test-isolator"
+            );
+        }
+    }
+
+    /// The `SourceRange::length` and `SourceRange` rendering contracts.
+    mod source_range_length {
+        use crate::model::function::SourceRange;
+        use core::num::NonZeroU32;
+
+        #[test]
+        fn reports_the_recorded_length() {
+            let range = SourceRange::new(4, 32).expect("the fixture span must build");
+            assert_eq!(
+                range.length(),
+                NonZeroU32::new(32).expect("thirty-two is positive")
+            );
+        }
+
+        #[test]
+        fn renders_the_half_open_range() {
+            let range = SourceRange::new(4, 32).expect("the fixture span must build");
+            assert_eq!(range.to_string(), "4..36");
+        }
+    }
+
+    /// The `Owner::kind` contract.
+    mod owner_kind {
+        use super::type_path;
+        use crate::model::function::{FunctionKind, Owner};
+
+        #[test]
+        fn a_free_owner_is_a_free_function() {
+            assert_eq!(Owner::Free.kind(), FunctionKind::FreeFunction);
+        }
+
+        #[test]
+        fn an_inherent_owner_is_an_inherent_method() {
+            let owner = Owner::Inherent {
+                type_path: type_path("ObjectId"),
+            };
+            assert_eq!(owner.kind(), FunctionKind::InherentMethod);
+        }
+
+        #[test]
+        fn a_trait_owner_is_a_trait_method() {
+            let owner = Owner::Trait {
+                trait_path: type_path("Display"),
+                type_path: type_path("ObjectId"),
+            };
+            assert_eq!(owner.kind(), FunctionKind::TraitMethod);
+        }
+    }
+
+    /// The `SourceRange::new` contract.
+    mod source_range_new {
+        use crate::model::function::{Error, SourceRange};
+
+        #[test]
+        fn accepts_a_one_byte_span() {
+            let span = SourceRange::new(7, 1).expect("a one-byte span builds");
+            assert_eq!(span.start(), 7);
+            assert_eq!(span.end(), 8);
+        }
+
+        #[test]
+        fn accepts_a_span_ending_exactly_at_the_carrier_limit() {
+            let span = SourceRange::new(u32::MAX.wrapping_sub(1), 1)
+                .expect("a span ending at the limit builds");
+            assert_eq!(span.end(), u32::MAX);
+        }
+
+        #[test]
+        fn rejects_a_zero_length_span() {
+            assert_eq!(
+                SourceRange::new(7, 0),
+                Err(Error::SpanOverflow {
+                    start: 7,
+                    length: 0
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_span_ending_one_byte_past_the_carrier_limit() {
+            assert_eq!(
+                SourceRange::new(u32::MAX, 1),
+                Err(Error::SpanOverflow {
+                    start: u32::MAX,
+                    length: 1,
+                })
+            );
+        }
+    }
+
+    /// The `SourceRange::intersects` contract.
+    mod source_range_intersects {
+        use crate::model::function::SourceRange;
+
+        /// Builds a span the fixtures require to be valid.
+        fn span(start: u32, length: u32) -> SourceRange {
+            SourceRange::new(start, length).expect("the fixture span must build")
+        }
+
+        #[test]
+        fn overlapping_spans_intersect() {
+            assert!(span(0, 10).intersects(span(5, 10)));
+        }
+
+        #[test]
+        fn a_span_intersects_itself() {
+            assert!(span(0, 10).intersects(span(0, 10)));
+        }
+
+        #[test]
+        fn adjacent_spans_never_intersect() {
+            assert!(!span(0, 10).intersects(span(10, 10)));
+        }
+
+        #[test]
+        fn intersection_is_symmetric() {
+            assert_eq!(
+                span(0, 10).intersects(span(5, 1)),
+                span(5, 1).intersects(span(0, 10))
+            );
+        }
+    }
+
+    /// The `FunctionKey::qualified` contract.
+    mod function_key_qualified {
+        use super::{key, type_path};
+        use crate::model::function::{FunctionKind, Owner};
+
+        #[test]
+        fn reports_its_kind_from_the_owner() {
+            assert_eq!(
+                key("model", Owner::Free, "double").kind(),
+                FunctionKind::FreeFunction
+            );
+        }
+
+        #[test]
+        fn renders_a_root_free_function_as_its_name() {
+            assert_eq!(key("", Owner::Free, "double").qualified(), "double");
+        }
+
+        #[test]
+        fn renders_a_nested_free_function_with_its_module() {
+            assert_eq!(
+                key("model::function", Owner::Free, "double").qualified(),
+                "model::function::double"
+            );
+        }
+
+        #[test]
+        fn renders_an_inherent_method_with_its_owner() {
+            let owner = Owner::Inherent {
+                type_path: type_path("ObjectId"),
+            };
+            assert_eq!(
+                key("model", owner, "parse").qualified(),
+                "model::ObjectId::parse"
+            );
+        }
+
+        #[test]
+        fn renders_a_trait_method_with_both_paths() {
+            let owner = Owner::Trait {
+                trait_path: type_path("Display"),
+                type_path: type_path("ObjectId"),
+            };
+            assert_eq!(
+                key("model", owner, "fmt").qualified(),
+                "model::<Display for ObjectId>::fmt"
+            );
+        }
+
+        #[test]
+        fn distinguishes_same_named_methods_on_different_owners() {
+            let inherent = Owner::Inherent {
+                type_path: type_path("ObjectId"),
+            };
+            let other = Owner::Inherent {
+                type_path: type_path("PathSegment"),
+            };
+            assert_ne!(
+                key("model", inherent, "parse").qualified(),
+                key("model", other, "parse").qualified()
+            );
+        }
+    }
+
+    /// The `TargetFunction::new` contract.
+    mod target_function_new {
+        use super::{identity, inactive, key};
+        use crate::model::function::{
+            CfgActivity, Error, Owner, PredicateEvidence, TargetFunction, Visibility,
+        };
+
+        #[test]
+        fn accepts_an_active_function() {
+            let target = TargetFunction::new(
+                identity(key("model", Owner::Free, "double")),
+                Visibility::PublicContract,
+                &CfgActivity::Active,
+            )
+            .expect("an active function is a valid target");
+            assert_eq!(target.id().key.qualified(), "model::double");
+            assert_eq!(target.visibility(), Visibility::PublicContract);
+        }
+
+        #[test]
+        fn rejects_an_inactive_function() {
+            assert_eq!(
+                TargetFunction::new(
+                    identity(key("model", Owner::Free, "double")),
+                    Visibility::PublicContract,
+                    &inactive(),
+                ),
+                Err(Error::NotActive {
+                    function: "model::double".to_owned(),
+                    activity: inactive(),
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_function_of_undecidable_activity() {
+            let unsupported = CfgActivity::Unsupported {
+                predicate: PredicateEvidence::new("custom_flag")
+                    .expect("the fixture predicate must record"),
+            };
+            assert_eq!(
+                TargetFunction::new(
+                    identity(key("model", Owner::Free, "double")),
+                    Visibility::PrivateImplementation,
+                    &unsupported,
+                ),
+                Err(Error::NotActive {
+                    function: "model::double".to_owned(),
+                    activity: unsupported,
+                })
+            );
+        }
+    }
+
+    /// The `TargetSet::new` contract.
+    mod target_set_new {
+        use super::{identity, key};
+        use crate::model::function::{
+            CfgActivity, Error, FunctionKey, Owner, SourceRange, TargetFunction, TargetSet,
+            Visibility,
+        };
+
+        /// An active public target for the given key.
+        fn target(function: FunctionKey) -> TargetFunction {
+            TargetFunction::new(
+                identity(function),
+                Visibility::PublicContract,
+                &CfgActivity::Active,
+            )
+            .expect("an active function is a valid target")
+        }
+
+        #[test]
+        fn accepts_an_empty_set() {
+            let set = TargetSet::new(Vec::new()).expect("an empty set builds");
+            assert!(set.is_empty());
+        }
+
+        #[test]
+        fn verifies_a_repeated_identity_exactly_once() {
+            let function = key("model", Owner::Free, "double");
+            let set = TargetSet::new(vec![target(function.clone()), target(function)])
+                .expect("a repeated identity deduplicates");
+            assert_eq!(set.len(), 1);
+        }
+
+        #[test]
+        fn orders_targets_canonically_regardless_of_input_order() {
+            let first = key("model", Owner::Free, "alpha");
+            let second = key("model", Owner::Free, "beta");
+            let forward = TargetSet::new(vec![target(first.clone()), target(second.clone())])
+                .expect("two targets build");
+            let reversed =
+                TargetSet::new(vec![target(second), target(first)]).expect("two targets build");
+            assert_eq!(
+                forward.targets().collect::<Vec<&TargetFunction>>(),
+                reversed.targets().collect::<Vec<&TargetFunction>>()
+            );
+        }
+
+        #[test]
+        fn rejects_one_identity_occupying_two_spans() {
+            let function = key("model", Owner::Free, "double");
+            let mut moved = identity(function.clone());
+            moved.span = SourceRange::new(64, 32).expect("the fixture span must build");
+            let shifted =
+                TargetFunction::new(moved, Visibility::PublicContract, &CfgActivity::Active)
+                    .expect("an active function is a valid target");
+            assert_eq!(
+                TargetSet::new(vec![target(function), shifted]),
+                Err(Error::IdentityConflict {
+                    function: "model::double".to_owned(),
+                })
+            );
+        }
+    }
+
+    /// The `PackageName::parse` contract.
+    mod package_name_parse {
+        use crate::model::function::{Error, MAX_CRATE_NAME_BYTES, PackageName};
+
+        #[test]
+        fn accepts_a_dashed_name() {
+            let parsed = PackageName::parse("rust-test-isolator").expect("a dashed name parses");
+            assert_eq!(parsed.text(), "rust-test-isolator");
+        }
+
+        #[test]
+        fn rejects_an_empty_name() {
+            assert_eq!(
+                PackageName::parse(""),
+                Err(Error::Empty {
+                    domain: "package name"
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_leading_digit() {
+            assert_eq!(
+                PackageName::parse("1crate"),
+                Err(Error::Malformed {
+                    domain: "package name",
+                    detail: "a name starts with an ASCII letter".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_path_separator() {
+            assert_eq!(
+                PackageName::parse("a/b"),
+                Err(Error::Malformed {
+                    domain: "package name",
+                    detail: "character '/' is not allowed in a name".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_one_byte_past_the_longest_name() {
+            let length = MAX_CRATE_NAME_BYTES.wrapping_add(1);
+            assert_eq!(
+                PackageName::parse(&"a".repeat(length)),
+                Err(Error::TooLong {
+                    domain: "package name",
+                    limit: MAX_CRATE_NAME_BYTES,
+                    length,
+                })
+            );
+        }
+    }
+
+    /// The `CfgActivity::outcome` contract.
+    mod cfg_activity_outcome {
+        use super::inactive;
+        use crate::model::function::{CfgActivity, PredicateEvidence};
+        use crate::source::config::Activity;
+
+        #[test]
+        fn an_active_item_reports_the_active_outcome() {
+            assert_eq!(CfgActivity::Active.outcome(), Activity::Active);
+        }
+
+        #[test]
+        fn an_inactive_item_reports_the_inactive_outcome() {
+            assert_eq!(inactive().outcome(), Activity::Inactive);
+        }
+
+        #[test]
+        fn an_undecidable_item_reports_the_unknown_outcome() {
+            let unsupported = CfgActivity::Unsupported {
+                predicate: PredicateEvidence::new("custom_flag")
+                    .expect("the fixture predicate must record"),
+            };
+            assert_eq!(unsupported.outcome(), Activity::Unknown);
+        }
+    }
+}

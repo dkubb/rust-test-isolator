@@ -24,3 +24,12 @@ pub mod repository;
 /// Section 4.1).
 #[path = "model/selector.rs"]
 pub mod selector;
+
+/// Rust function identity (ARCHITECTURE Section 4.2).
+#[path = "model/function.rs"]
+pub mod function;
+
+/// Test inventory and contract identity (ARCHITECTURE
+/// Section 4.3).
+#[path = "model/contract.rs"]
+pub mod contract;
