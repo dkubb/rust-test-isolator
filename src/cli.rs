@@ -5,7 +5,8 @@
 //! `--coverage` and `--mutate` conflict; with neither present the mode
 //! is the default test mode. `--jobs` is a non-zero integer and
 //! `--fail-fast` changes scheduling, not the definition of a passing
-//! task.
+//! task. `--verbose` renders skipped-construct diagnostics without
+//! changing structured output or the verdict.
 
 #![expect(
     clippy::implicit_return,
@@ -23,6 +24,10 @@ use core::num::NonZeroUsize;
 #[expect(
     clippy::exhaustive_structs,
     reason = "the surface is the closed CLI contract of ARCHITECTURE Section 3"
+)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap flags preserve the documented command surface; mode validation constrains their combinations"
 )]
 #[derive(Debug, Parser)]
 #[command(name = "rust-test-isolator", disable_help_subcommand = true)]
@@ -45,6 +50,11 @@ pub struct Cli {
     /// Cancel outstanding tasks after the first failing task.
     #[arg(long)]
     pub fail_fast: bool,
+
+    /// render deterministic skipped-construct diagnostics to standard
+    /// error.
+    #[arg(long)]
+    pub verbose: bool,
 
     /// The change selector: `HEAD`, `<start>..<end>`, or `<start>..`.
     /// Selector meaning belongs to the Git adapter, not the shell.
@@ -134,6 +144,7 @@ mod tests {
             assert!(!cli.coverage);
             assert!(!cli.mutate);
             assert!(!cli.fail_fast);
+            assert!(!cli.verbose);
             assert_eq!(cli.jobs, None);
         }
 
@@ -148,6 +159,12 @@ mod tests {
             let cli = parse(&["--jobs", "2", "--fail-fast", "HEAD"]).expect("the flags must parse");
             assert_eq!(cli.jobs, NonZeroUsize::new(2));
             assert!(cli.fail_fast);
+        }
+
+        #[test]
+        fn accepts_verbose_diagnostics() {
+            let cli = parse(&["--verbose", "HEAD"]).expect("the flag must parse");
+            assert!(cli.verbose);
         }
 
         #[test]
