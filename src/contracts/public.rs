@@ -1,0 +1,527 @@
+//! Public contract mapping (ARCHITECTURE Section 8.2).
+//!
+//! A public function named `try_new` in module `crate::widget` is
+//! verified by the tests below `crate::widget::tests::try_new::` and
+//! the property tests below `crate::widget::proptests::try_new::`.
+//! The mapping is structural: the prefix is built from the target's
+//! own validated module path and item name, and the tests are selected
+//! from the runner's inventory by exact identity, never by substring.
+//!
+//! Both classes are required. IDEA Section 5.3 makes a missing class a
+//! hard contract error rather than a silent narrowing, so a function
+//! with unit tests and no property tests refuses before anything runs.
+//!
+//! A required test that the runner lists as ignored is refused for the
+//! same reason: the Stage 0.5 spike proved an ignored test never
+//! matches, so accepting one would pass a target whose contract never
+//! executed.
+
+#![expect(
+    clippy::implicit_return,
+    reason = "the mapper uses expression tails for readability"
+)]
+#![expect(
+    clippy::question_mark_used,
+    reason = "fallible mapping is intentionally expressed with `?` for readability"
+)]
+#![expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "items follow the mapping pipeline from target to contract pair"
+)]
+#![expect(
+    clippy::pattern_type_mismatch,
+    reason = "enum patterns bind by reference; the paired ref-patterns lint forbids the alternative"
+)]
+#![expect(
+    clippy::module_name_repetitions,
+    reason = "ARCHITECTURE Section 8.2 names the public mapping; the mapper keeps the documented spelling"
+)]
+
+use crate::contracts::inventory::TestInventory;
+use crate::failure::FailureClass;
+use crate::model::contract::{
+    self, ClassTag, ContractPrefix, ContractSet, Property, TestClass, TestId, Unit,
+};
+use crate::model::function::{FunctionKey, TargetFunction};
+use core::error;
+use core::fmt;
+
+/// One failure while mapping a public function's contracts.
+#[expect(
+    clippy::error_impl_error,
+    reason = "the repository convention is one error enum named Error per module"
+)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the public-mapping refusal set is closed by this module's contract: adding a refusal must break every match"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The inventory holds no test for one required class.
+    MissingClass {
+        /// The target's owner-qualified rendering.
+        qualified: String,
+        /// The class with no test.
+        class: TestClass,
+        /// The prefix that selected nothing.
+        prefix: String,
+    },
+    /// A required test is listed as ignored, so it would not run.
+    IgnoredRequired {
+        /// The target's owner-qualified rendering.
+        qualified: String,
+        /// The ignored test's rendering.
+        test: String,
+    },
+    /// A selected contract contradicts the validated model.
+    Model {
+        /// The underlying model failure.
+        source: contract::Error,
+    },
+}
+
+impl Error {
+    /// The broad failure class this refusal belongs to.
+    #[inline]
+    #[must_use]
+    pub const fn class(&self) -> FailureClass {
+        FailureClass::Contract
+    }
+
+    /// The next useful corrective action (IDEA Section 5.8).
+    #[inline]
+    #[must_use]
+    pub const fn remedy(&self) -> &'static str {
+        match *self {
+            Self::MissingClass { .. } => "add at least one test below the reported contract prefix",
+            Self::IgnoredRequired { .. } => {
+                "remove the ignore attribute from the required contract test"
+            }
+            Self::Model { .. } => "correct the test convention the reported contract violates",
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingClass {
+                qualified,
+                class,
+                prefix,
+            } => write!(
+                f,
+                "{qualified} has no {class} contract: no test lies below {prefix}"
+            ),
+            Self::IgnoredRequired { qualified, test } => write!(
+                f,
+                "the required contract test {test} of {qualified} is ignored and would not run"
+            ),
+            Self::Model { source } => write!(f, "the selected contract is invalid: {source}"),
+        }
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the provided defaults for the remaining methods are correct for this error"
+)]
+impl error::Error for Error {
+    #[inline]
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::Model { source } => Some(source),
+            Self::MissingClass { .. } | Self::IgnoredRequired { .. } => None,
+        }
+    }
+}
+
+impl From<contract::Error> for Error {
+    #[inline]
+    fn from(source: contract::Error) -> Self {
+        Self::Model { source }
+    }
+}
+
+/// Both required contract sets of one target.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "IDEA Section 5.3 requires exactly these two classes: a new class must break every constructor"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContractPair {
+    /// The target's unit contracts.
+    pub unit: ContractSet<Unit>,
+    /// The target's property contracts.
+    pub property: ContractSet<Property>,
+}
+
+/// The contract prefix one public target carries in one class.
+#[inline]
+#[must_use]
+pub fn prefix_of<Class>(key: &FunctionKey) -> ContractPrefix<Class>
+where
+    Class: ClassTag,
+{
+    ContractPrefix::new(key.module_path.clone(), key.name.clone())
+}
+
+/// Maps one public target function onto both required contract sets.
+///
+/// # Errors
+///
+/// Returns a refusal when either class has no test below its prefix,
+/// a required test is ignored, or a selected contract contradicts the
+/// validated model.
+#[inline]
+pub fn map_public(
+    target: &TargetFunction,
+    inventory: &TestInventory,
+) -> Result<ContractPair, Error> {
+    Ok(ContractPair {
+        unit: class_set::<Unit>(target.key(), prefix_of(target.key()), inventory)?,
+        property: class_set::<Property>(target.key(), prefix_of(target.key()), inventory)?,
+    })
+}
+
+/// The contract set one target carries in one class, selected by the
+/// given prefix.
+///
+/// # Errors
+///
+/// Returns a refusal when no test lies below the prefix, a selected
+/// test is ignored, or the set contradicts the validated model.
+#[inline]
+pub fn class_set<Class>(
+    key: &FunctionKey,
+    prefix: ContractPrefix<Class>,
+    inventory: &TestInventory,
+) -> Result<ContractSet<Class>, Error>
+where
+    Class: ClassTag,
+{
+    class_set_with(key, prefix, inventory, ContractSet::new)
+}
+
+/// Selects one class with an injectable set constructor for
+/// invariant-boundary tests.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the named seam makes the model-refusal boundary directly testable"
+    )
+)]
+fn class_set_with<Class, Build>(
+    key: &FunctionKey,
+    prefix: ContractPrefix<Class>,
+    inventory: &TestInventory,
+    build: Build,
+) -> Result<ContractSet<Class>, Error>
+where
+    Class: ClassTag,
+    Build: FnOnce(
+        FunctionKey,
+        ContractPrefix<Class>,
+        Vec<TestId>,
+    ) -> Result<ContractSet<Class>, contract::Error>,
+{
+    let mut selected: Vec<TestId> = Vec::new();
+    for entry in inventory.entries() {
+        if entry.id.binary.package != key.target.package
+            || entry.id.binary.target != key.target.name
+        {
+            continue;
+        }
+        if !prefix.covers(&entry.id.name) {
+            continue;
+        }
+        if entry.ignored {
+            return Err(Error::IgnoredRequired {
+                qualified: key.qualified(),
+                test: entry.id.to_string(),
+            });
+        }
+        selected.push(entry.id.clone());
+    }
+    if selected.is_empty() {
+        return Err(Error::MissingClass {
+            qualified: key.qualified(),
+            class: Class::CLASS,
+            prefix: prefix.to_string(),
+        });
+    }
+    build(key.clone(), prefix, selected).map_err(Error::from)
+}
+
+#[cfg(test)]
+/// Public-mapping tests: the exact contract sets the convention
+/// selects and the refusals that keep a target from running an empty
+/// or skipped contract, grouped by contract function.
+#[expect(
+    clippy::expect_used,
+    reason = "tests fail by panicking; the harness reports the message"
+)]
+mod tests {
+    mod boundary_contract {
+        use crate::contracts::public::Error;
+        use crate::failure::FailureClass;
+        use crate::model::contract::{self, TestClass};
+        use core::error::Error as _;
+
+        #[test]
+        fn error_variants_retain_their_class_sources_renderings_and_remedies() {
+            let errors = [
+                Error::MissingClass {
+                    qualified: "model::run".to_owned(),
+                    class: TestClass::Unit,
+                    prefix: "tests::run".to_owned(),
+                },
+                Error::IgnoredRequired {
+                    qualified: "model::run".to_owned(),
+                    test: "alpha::tests::run::works".to_owned(),
+                },
+                Error::from(contract::Error::Empty {
+                    domain: "contract set",
+                }),
+            ];
+            let remedies = [
+                "add at least one test below the reported contract prefix",
+                "remove the ignore attribute from the required contract test",
+                "correct the test convention the reported contract violates",
+            ];
+            for (position, (error, remedy)) in errors.into_iter().zip(remedies).enumerate() {
+                assert_eq!(error.class(), FailureClass::Contract);
+                assert_eq!(error.source().is_some(), position == 2);
+                assert_eq!(error.remedy(), remedy);
+                assert!(!error.to_string().is_empty());
+            }
+        }
+    }
+
+    mod map_public {
+        use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
+        use crate::contracts::public::{Error, class_set_with, map_public, prefix_of};
+        use crate::model::contract::{self, TestId, Unit};
+        use crate::model::function::{
+            CargoTarget, CfgActivity, FunctionId, FunctionKey, Identifier, ModulePath, Owner,
+            PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
+        };
+        use crate::model::repository::{RepositoryPath, Version};
+
+        /// The checked-in unfiltered inventory of the fixture workspace.
+        const LIST_ALL: &str = include_str!("../../fixture-harness/fixtures/nextest/list-all.json");
+
+        /// The parsed fixture inventory.
+        fn inventory() -> TestInventory {
+            let runner = Version::parse(SUPPORTED_RUNNER).expect("the pinned version must parse");
+            parse(LIST_ALL, &runner).expect("the document must parse")
+        }
+
+        /// A public root-module target in the given package.
+        fn target(package: &str, name: &str) -> TargetFunction {
+            let key = FunctionKey {
+                target: CargoTarget {
+                    package: PackageName::parse(package).expect("the package must parse"),
+                    name: TargetName::parse(package).expect("the target must parse"),
+                    kind: TargetKind::Library,
+                },
+                module_path: ModulePath::default(),
+                owner: Owner::Free,
+                name: Identifier::parse(name).expect("the name must parse"),
+            };
+            let id = FunctionId {
+                key,
+                file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
+                span: SourceRange::new(0, 64).expect("the span must build"),
+            };
+            TargetFunction::new(id, Visibility::PublicContract, &CfgActivity::Active)
+                .expect("an active function must become a target")
+        }
+
+        #[test]
+        fn selects_both_classes_of_one_public_function() {
+            let inventory = inventory();
+
+            let pair =
+                map_public(&target("beta", "describe"), &inventory).expect("both classes must map");
+
+            assert_eq!(
+                (
+                    pair.unit.tests().map(TestId::to_string).collect::<Vec<_>>(),
+                    pair.property
+                        .tests()
+                        .map(TestId::to_string)
+                        .collect::<Vec<_>>()
+                ),
+                (
+                    vec!["beta::tests::describe::one_is_small".to_owned()],
+                    vec!["beta::proptests::describe::classification_is_total".to_owned()]
+                )
+            );
+        }
+
+        #[test]
+        fn refuses_a_contract_whose_test_is_ignored() {
+            let inventory = inventory();
+
+            let error = map_public(&target("alpha", "double_until"), &inventory)
+                .expect_err("an ignored contract test must refuse");
+
+            assert!(
+                error.to_string().contains("ignored_probe"),
+                "unexpected rendering: {error}"
+            );
+        }
+
+        #[test]
+        fn selects_only_the_targets_own_package() {
+            let inventory = inventory();
+
+            let pair =
+                map_public(&target("beta", "describe"), &inventory).expect("both classes must map");
+
+            let packages: Vec<String> = pair
+                .unit
+                .tests()
+                .map(|test| test.binary.package.to_string())
+                .collect();
+
+            assert_eq!(packages, vec!["beta".to_owned()]);
+        }
+
+        #[test]
+        fn refuses_a_public_function_with_no_property_class() {
+            let inventory = inventory();
+
+            let error = map_public(&target("alpha", "issue_token"), &inventory)
+                .expect_err("a missing class must refuse");
+
+            assert!(
+                error.to_string().contains("no property contract"),
+                "unexpected rendering: {error}"
+            );
+        }
+
+        #[test]
+        fn refuses_a_public_function_with_no_unit_class() {
+            let inventory = inventory();
+
+            let error = map_public(&target("alpha", "absent_function"), &inventory)
+                .expect_err("a missing class must refuse");
+
+            assert!(
+                error.to_string().contains("no unit contract"),
+                "unexpected rendering: {error}"
+            );
+        }
+
+        #[test]
+        fn names_the_prefix_that_selected_nothing() {
+            let inventory = inventory();
+
+            let error = map_public(&target("alpha", "absent_function"), &inventory)
+                .expect_err("a missing class must refuse");
+
+            assert!(
+                error.to_string().contains("tests::absent_function"),
+                "unexpected rendering: {error}"
+            );
+        }
+
+        #[test]
+        fn carries_a_contract_remedy() {
+            let inventory = inventory();
+
+            let error = map_public(&target("alpha", "absent_function"), &inventory)
+                .expect_err("a missing class must refuse");
+
+            assert_eq!(
+                error.remedy(),
+                "add at least one test below the reported contract prefix"
+            );
+        }
+
+        #[test]
+        fn retains_a_contract_set_model_failure() {
+            let inventory = inventory();
+            let target = target("beta", "describe");
+            let prefix = prefix_of::<Unit>(target.key());
+            let refuse = |_key, _prefix, _tests| {
+                Err(contract::Error::Empty {
+                    domain: "injected contract set",
+                })
+            };
+
+            let error = class_set_with(target.key(), prefix, &inventory, refuse)
+                .expect_err("a set-construction failure must propagate");
+
+            assert!(matches!(error, Error::Model { .. }));
+        }
+    }
+
+    mod ignored_required {
+        use crate::contracts::inventory::{SUPPORTED_RUNNER, parse};
+        use crate::contracts::public::map_public;
+        use crate::failure::FailureClass;
+        use crate::model::function::{
+            CargoTarget, CfgActivity, FunctionId, FunctionKey, Identifier, ModulePath, Owner,
+            PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
+        };
+        use crate::model::repository::{RepositoryPath, Version};
+
+        /// An inventory whose only unit test is ignored.
+        const IGNORED_ONLY: &str = r#"{"test-count":2,"rust-suites":{"alpha":{
+            "package-name":"alpha","binary-id":"alpha","binary-name":"alpha","kind":"lib",
+            "status":"listed","testcases":{
+            "tests::double::doubles_two":{"ignored":true,
+              "filter-match":{"status":"mismatch","reason":"ignored"}},
+            "proptests::double::holds":{"ignored":false,
+              "filter-match":{"status":"matches"}}}}}}"#;
+
+        /// The `alpha::double` target.
+        fn target() -> TargetFunction {
+            let key = FunctionKey {
+                target: CargoTarget {
+                    package: PackageName::parse("alpha").expect("the package must parse"),
+                    name: TargetName::parse("alpha").expect("the target must parse"),
+                    kind: TargetKind::Library,
+                },
+                module_path: ModulePath::default(),
+                owner: Owner::Free,
+                name: Identifier::parse("double").expect("the name must parse"),
+            };
+            let id = FunctionId {
+                key,
+                file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
+                span: SourceRange::new(0, 64).expect("the span must build"),
+            };
+            TargetFunction::new(id, Visibility::PublicContract, &CfgActivity::Active)
+                .expect("an active function must become a target")
+        }
+
+        #[test]
+        fn refuses_a_required_test_that_is_ignored() {
+            let runner = Version::parse(SUPPORTED_RUNNER).expect("the pinned version must parse");
+            let inventory = parse(IGNORED_ONLY, &runner).expect("the document must parse");
+
+            let error = map_public(&target(), &inventory).expect_err("an ignored test must refuse");
+
+            assert!(
+                error.to_string().contains("is ignored and would not run"),
+                "unexpected rendering: {error}"
+            );
+        }
+
+        #[test]
+        fn reports_a_contract_failure_class() {
+            let runner = Version::parse(SUPPORTED_RUNNER).expect("the pinned version must parse");
+            let inventory = parse(IGNORED_ONLY, &runner).expect("the document must parse");
+
+            let error = map_public(&target(), &inventory).expect_err("an ignored test must refuse");
+
+            assert_eq!(error.class(), FailureClass::Contract);
+        }
+    }
+}

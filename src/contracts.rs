@@ -9,6 +9,10 @@
 //! mapping lifecycle, so the error-per-module convention gives each
 //! phase its own refusal set.
 
+/// Public contract mapping (ARCHITECTURE Section 8.2).
+#[path = "contracts/public.rs"]
+pub mod public;
+
 /// The pinned nextest inventory (ARCHITECTURE Section 8.1).
 #[path = "contracts/inventory.rs"]
 pub mod inventory;
