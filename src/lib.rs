@@ -20,6 +20,9 @@ pub mod adapters;
 /// The test inventory and contract mapping of ARCHITECTURE Section 8.
 pub mod contracts;
 
+/// The pinned LLVM coverage export of ARCHITECTURE Section 10.2.
+pub mod coverage;
+
 /// The changed-function discovery of ARCHITECTURE Section 7.
 pub mod discover;
 
