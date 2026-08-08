@@ -605,6 +605,22 @@ mod tests {
         }
     }
 
+    mod file {
+        use super::{Assembly, indexed};
+        use crate::model::repository::RepositoryPath;
+        use fixture_harness::source::FREE_FUNCTION;
+
+        #[test]
+        fn returns_the_indexed_repository_path() {
+            let index = indexed(&Assembly::new().with(FREE_FUNCTION));
+            let expected = RepositoryPath::parse("src/model.rs").expect("the path must parse");
+
+            let file = index.file();
+
+            assert_eq!(file, &expected);
+        }
+    }
+
     mod parse {
         use super::super::FileIndex;
         use super::{Assembly, configuration, indexed, location, qualified};

@@ -387,8 +387,8 @@ mod tests {
         use core::num::NonZeroU32;
         use core::ops::Range;
         use fixture_harness::source::{
-            ALPHA_IMPL, API_MODULE, Assembly, FREE_FUNCTION, MACRO_DEFINITION, SERVICE_MODULE,
-            TEST_MODULE, TYPE_ITEMS,
+            ALPHA_IMPL, API_MODULE, Assembly, CFG_WINDOWS_FUNCTION, FREE_FUNCTION,
+            MACRO_DEFINITION, SERVICE_MODULE, TEST_MODULE, TYPE_ITEMS,
         };
 
         /// The library target every fixture file belongs to.
@@ -616,6 +616,29 @@ mod tests {
                 &[Skipped {
                     description: "deleted function double".to_owned(),
                     span: span_of(&before, FREE_FUNCTION),
+                }]
+            );
+        }
+
+        #[test]
+        fn skips_a_function_inactive_in_current_source() {
+            let source = Assembly::new().with(CFG_WINDOWS_FUNCTION).text();
+            let change = modified(vec![hunk(line_of(&source, "    2"), 1)]);
+
+            let mapped = map(
+                &change,
+                &targets(),
+                Some(&source),
+                Some(&current(&source)),
+                &configuration(),
+            )
+            .expect("an inactive current function must be admissible");
+
+            assert_eq!(
+                mapped.skipped,
+                &[Skipped {
+                    description: "function model::when_windows is inactive".to_owned(),
+                    span: span_of(&source, CFG_WINDOWS_FUNCTION),
                 }]
             );
         }
@@ -946,6 +969,32 @@ mod tests {
             assert_eq!(
                 mapped.skipped,
                 vec![Skipped {
+                    description: "macro definition or invocation".to_owned(),
+                    span: span_of(&source, MACRO_DEFINITION),
+                }]
+            );
+        }
+
+        #[test]
+        fn deduplicates_a_macro_touched_by_several_historical_hunks() {
+            let source = Assembly::new().with(MACRO_DEFINITION).text();
+            let change = modified(vec![
+                hunk(line_of(&source, "        fn answer() -> u8 {"), 1),
+                hunk(line_of(&source, "            42"), 1),
+            ]);
+
+            let mapped = map(
+                &change,
+                &targets(),
+                Some(&source),
+                Some(&current(&source)),
+                &configuration(),
+            )
+            .expect("a historical macro change must be admissible");
+
+            assert_eq!(
+                mapped.skipped,
+                &[Skipped {
                     description: "macro definition or invocation".to_owned(),
                     span: span_of(&source, MACRO_DEFINITION),
                 }]

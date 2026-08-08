@@ -1,0 +1,1395 @@
+//! Target deduplication and provenance (IDEA Section 5.1;
+//! ARCHITECTURE Section 4.2).
+//!
+//! One invocation walks every normalized change, classifies its
+//! current side, maps its historical side, and folds the result into
+//! one deduplicated target set. A function touched by several hunks,
+//! by both sides of one change, or by several files is verified once:
+//! the structured identity is the key, so a span that shifted or a
+//! file that moved cannot defeat deduplication.
+//!
+//! Deduplication keeps provenance rather than discarding it. Every
+//! target records each change that contributed to it, with the path,
+//! the change kind, and which side of the diff selected it, so a
+//! target can always answer why it is being verified.
+//!
+//! Recognized non-targeting constructs are retained canonically by
+//! path, side, range, and description. A change set whose changes are
+//! all unowned, ignorable, or skipped produces the honest empty
+//! selection of IDEA Section 5.4 rather than a silent success: the run
+//! states that it performed no function verification.
+//!
+//! Reading the two source sides is a seam. Discovery is pure over the
+//! text it is handed, and the impure shell that reads Git objects and
+//! the working tree implements the seam (ARCHITECTURE Section 5).
+//!
+//! Configuration activity is evaluated per package, because
+//! ARCHITECTURE Section 7.2 combines the compiler's target
+//! configuration with *the owning package's* resolved features: one
+//! workspace-wide feature set would evaluate a feature-gated function
+//! against another package's features. A path whose package has no
+//! recorded configuration refuses rather than falling back to one,
+//! because a wrong configuration turns a compiled function into a
+//! false refusal.
+//!
+//! Discovery also reports the functions each changed module declares,
+//! not only the ones it targets. Contract mapping needs the whole
+//! module to scope a private target through its module's public
+//! contracts and to detect two functions that share one contract
+//! prefix; re-parsing the same files later to recover what discovery
+//! already knew would be both slower and a second source of truth.
+
+#![expect(
+    clippy::implicit_return,
+    reason = "the driver uses expression tails for readability"
+)]
+#![expect(
+    clippy::question_mark_used,
+    reason = "fallible discovery is intentionally expressed with `?` for readability"
+)]
+#![expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "items follow the discovery pipeline from source seam to target set"
+)]
+#![expect(
+    clippy::pattern_type_mismatch,
+    reason = "enum patterns bind by reference; the paired ref-patterns lint forbids the alternative"
+)]
+#![expect(
+    clippy::single_call_fn,
+    reason = "each discovery step is one named single-call helper so the pipeline stays reviewable"
+)]
+#![expect(
+    clippy::std_instead_of_alloc,
+    reason = "the crate always links std; declaring an alloc dependency for one import adds no value"
+)]
+
+use crate::cargo::ModuleIndex;
+use crate::discover::classify::{self, Outcome, Skipped, classify};
+use crate::discover::history::{self, map};
+use crate::discover::spans::{self, FileIndex, IndexedFunction};
+use crate::failure::FailureClass;
+use crate::model::function::{
+    self, FunctionKey, PackageName, TargetFunction, TargetSet, Visibility,
+};
+use crate::model::repository::RepositoryPath;
+use crate::model::selector::{ChangeKind, ChangeSet, FileChange};
+use crate::source::config::Configuration;
+use core::error;
+use core::fmt;
+use core::ops::Range;
+use std::collections::BTreeMap;
+
+/// One failure while discovering targets.
+#[expect(
+    clippy::error_impl_error,
+    reason = "the repository convention is one error enum named Error per module"
+)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the discovery refusal set is closed by this module's contract: adding a refusal must break every match"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// A change's current side did not classify.
+    Classify {
+        /// The underlying classification failure.
+        source: Box<classify::Error>,
+    },
+    /// A change's historical side did not map.
+    History {
+        /// The underlying mapping failure.
+        source: Box<history::Error>,
+    },
+    /// A current file did not lift into model identity.
+    Spans {
+        /// The underlying lifting failure.
+        source: spans::Error,
+    },
+    /// A selected function cannot become a verification target.
+    Target {
+        /// The underlying model failure.
+        source: Box<function::Error>,
+    },
+    /// A changed path belongs to a package with no recorded
+    /// configuration, so its gates cannot be evaluated.
+    UnconfiguredPackage {
+        /// The package with no configuration.
+        package: String,
+    },
+}
+
+impl Error {
+    /// The broad failure class this refusal belongs to.
+    #[inline]
+    #[must_use]
+    pub const fn class(&self) -> FailureClass {
+        match self {
+            Self::Classify { source } => source.class(),
+            Self::History { source } => source.class(),
+            Self::Spans { source } => source.class(),
+            Self::Target { .. } | Self::UnconfiguredPackage { .. } => FailureClass::Discovery,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Classify { source } => write!(f, "{source}"),
+            Self::History { source } => write!(f, "{source}"),
+            Self::Spans { source } => write!(f, "{source}"),
+            Self::Target { source } => write!(f, "{source}"),
+            Self::UnconfiguredPackage { package } => {
+                write!(f, "package {package} has no recorded build configuration")
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the provided defaults for the remaining methods are correct for this error"
+)]
+impl error::Error for Error {
+    #[inline]
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::Classify { source } => Some(source.as_ref()),
+            Self::History { source } => Some(source.as_ref()),
+            Self::Spans { source } => Some(source),
+            Self::Target { source } => Some(source.as_ref()),
+            Self::UnconfiguredPackage { .. } => None,
+        }
+    }
+}
+
+impl From<classify::Error> for Error {
+    #[inline]
+    fn from(source: classify::Error) -> Self {
+        Self::Classify {
+            source: Box::new(source),
+        }
+    }
+}
+
+impl From<history::Error> for Error {
+    #[inline]
+    fn from(source: history::Error) -> Self {
+        Self::History {
+            source: Box::new(source),
+        }
+    }
+}
+
+impl From<spans::Error> for Error {
+    #[inline]
+    fn from(source: spans::Error) -> Self {
+        Self::Spans { source }
+    }
+}
+
+impl From<function::Error> for Error {
+    #[inline]
+    fn from(source: function::Error) -> Self {
+        Self::Target {
+            source: Box::new(source),
+        }
+    }
+}
+
+/// The effective configuration of every package under discovery
+/// (ARCHITECTURE Section 7.2).
+///
+/// The table is keyed by package because a feature set belongs to one
+/// package; a lookup that finds nothing refuses rather than guessing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Configurations(BTreeMap<PackageName, Configuration>);
+
+impl Configurations {
+    /// Records one configuration per package.
+    #[inline]
+    #[must_use]
+    pub fn new(entries: Vec<(PackageName, Configuration)>) -> Self {
+        Self(entries.into_iter().collect())
+    }
+
+    /// The configuration of one package.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the package has no recorded
+    /// configuration.
+    #[inline]
+    pub fn require(&self, package: &PackageName) -> Result<&Configuration, Error> {
+        self.0
+            .get(package)
+            .ok_or_else(|| Error::UnconfiguredPackage {
+                package: package.to_string(),
+            })
+    }
+
+    /// The configuration of one package, when recorded.
+    #[inline]
+    #[must_use]
+    pub fn get(&self, package: &PackageName) -> Option<&Configuration> {
+        self.0.get(package)
+    }
+}
+
+/// The two source sides discovery reads.
+///
+/// The implementation supplies the historical bytes of the before
+/// snapshot and the current bytes of the after snapshot; `None` means
+/// the path does not exist on that side.
+pub trait Sources {
+    /// The historical text of one path.
+    fn before(&self, path: &RepositoryPath) -> Option<String>;
+
+    /// The current text of one path.
+    fn after(&self, path: &RepositoryPath) -> Option<String>;
+}
+
+/// Which side of one change selected a target.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a diff has exactly two sides: a third case must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Side {
+    /// The current side selected the function directly.
+    Current,
+    /// The historical side selected it and mapping carried it forward.
+    Historical,
+}
+
+impl Side {
+    /// The stable name used in diagnostics and evidence.
+    #[inline]
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Historical => "historical",
+        }
+    }
+}
+
+/// One recognized source construct that changed without selecting a
+/// verification target (ARCHITECTURE Section 4.2).
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "skipped evidence is exactly its path, side, description, and owned range"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedConstruct {
+    /// The canonical path carrying the construct.
+    pub path: RepositoryPath,
+    /// The source side carrying the construct.
+    pub side: Side,
+    /// The stable source-index description.
+    pub description: String,
+    /// The construct's owned byte range.
+    pub span: Range<usize>,
+}
+
+/// One change that contributed to one target.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a contribution is exactly its path, kind, and side: a new component must break every constructor"
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Contribution {
+    /// The canonical path of the contributing change.
+    pub path: RepositoryPath,
+    /// The contributing change's kind name.
+    pub kind: &'static str,
+    /// The side that selected the function.
+    pub side: Side,
+}
+
+/// One target function with every change that selected it
+/// (ARCHITECTURE Section 4.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionChange {
+    /// The verification target.
+    target: TargetFunction,
+    /// Every contributing change, in discovery order.
+    contributions: Vec<Contribution>,
+}
+
+impl FunctionChange {
+    /// The verification target.
+    #[inline]
+    #[must_use]
+    pub const fn target(&self) -> &TargetFunction {
+        &self.target
+    }
+
+    /// Every contributing change, in discovery order.
+    #[inline]
+    #[must_use]
+    pub fn contributions(&self) -> &[Contribution] {
+        &self.contributions
+    }
+}
+
+/// The discovered targets of one change set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Discovery {
+    /// The deduplicated targets in canonical identity order.
+    targets: TargetSet,
+    /// Every target's provenance, in canonical identity order.
+    changes: Vec<FunctionChange>,
+    /// Every function the changed modules declare, with its
+    /// visibility, in canonical identity order.
+    functions: Vec<(FunctionKey, Visibility)>,
+    /// Every recognized non-targeting construct, in canonical order.
+    skipped: Vec<SkippedConstruct>,
+}
+
+impl Discovery {
+    /// The deduplicated targets in canonical identity order.
+    #[inline]
+    #[must_use]
+    pub const fn targets(&self) -> &TargetSet {
+        &self.targets
+    }
+
+    /// Every target's provenance, in canonical identity order.
+    #[inline]
+    #[must_use]
+    pub fn changes(&self) -> &[FunctionChange] {
+        &self.changes
+    }
+
+    /// Every function the changed modules declare, with its
+    /// visibility, in canonical identity order.
+    ///
+    /// Contract mapping reads this to scope a private target through
+    /// its module's public contracts and to detect two functions that
+    /// share one contract prefix.
+    #[inline]
+    #[must_use]
+    pub fn module_functions(&self) -> &[(FunctionKey, Visibility)] {
+        &self.functions
+    }
+
+    /// Every recognized non-targeting construct, ordered by path,
+    /// side, byte range, and description.
+    #[inline]
+    #[must_use]
+    pub fn skipped(&self) -> &[SkippedConstruct] {
+        &self.skipped
+    }
+
+    /// Whether the change set selected no function at all, which IDEA
+    /// Section 5.4 reports as an empty selection.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.targets.is_empty()
+    }
+}
+
+/// Discovers every verification target one change set selects.
+///
+/// # Errors
+///
+/// Returns a refusal when any change fails to classify, map, or become
+/// a verification target.
+#[inline]
+pub fn discover(
+    changes: &ChangeSet,
+    index: &ModuleIndex,
+    sources: &dyn Sources,
+    configurations: &Configurations,
+) -> Result<Discovery, Error> {
+    discover_with(changes, index, sources, configurations, &mut record)
+}
+
+/// One target-recording strategy used by discovery and its
+/// invariant-boundary tests.
+type Recorder<'record> = dyn FnMut(
+        &mut BTreeMap<FunctionKey, FunctionChange>,
+        &IndexedFunction,
+        &FileChange,
+        Side,
+    ) -> Result<(), Error>
+    + 'record;
+
+/// Discovery with an injectable target recorder for invariant-boundary
+/// tests.
+fn discover_with(
+    changes: &ChangeSet,
+    index: &ModuleIndex,
+    sources: &dyn Sources,
+    configurations: &Configurations,
+    recorder: &mut Recorder<'_>,
+) -> Result<Discovery, Error> {
+    let mut collected: BTreeMap<FunctionKey, FunctionChange> = BTreeMap::new();
+    let mut declared: BTreeMap<FunctionKey, Visibility> = BTreeMap::new();
+    let mut skipped: Vec<SkippedConstruct> = Vec::new();
+    for change in changes.changes() {
+        let path = change.kind().key();
+        let Some(location) = index.locate(path).map_err(classify::Error::from)? else {
+            continue;
+        };
+        let configuration = configurations.require(&location.target.package)?;
+        let after = sources.after(path);
+        let outcome = classify(change, index, after.as_deref(), configuration)?;
+        let parsed = current_index(&outcome, change, index, after.as_deref(), configuration)?;
+        if let Some(file) = parsed.as_ref() {
+            for function in file.functions() {
+                declared.insert(function.id.key.clone(), function.visibility);
+            }
+        }
+        if let Outcome::Selected { functions, .. } = &outcome {
+            for function in functions {
+                recorder(&mut collected, function, change, Side::Current)?;
+            }
+        }
+        match &outcome {
+            Outcome::Skipped { constructs, .. } => {
+                record_skipped(&mut skipped, path, Side::Current, constructs);
+            }
+            Outcome::Selected {
+                skipped: constructs,
+                ..
+            } => record_skipped(&mut skipped, path, Side::Current, constructs),
+            Outcome::Unowned | Outcome::Historical | Outcome::Ignorable => {}
+        }
+        let historical_path = historical(change);
+        let before_configuration = match index
+            .locate(historical_path)
+            .map_err(classify::Error::from)?
+        {
+            Some(before_location) => configurations.require(&before_location.target.package)?,
+            None => configuration,
+        };
+        let before = sources.before(historical_path);
+        let historical = map(
+            change,
+            index,
+            before.as_deref(),
+            parsed.as_ref(),
+            before_configuration,
+        )?;
+        record_skipped(
+            &mut skipped,
+            historical_path,
+            Side::Historical,
+            &historical.skipped,
+        );
+        for function in historical.functions {
+            recorder(&mut collected, &function, change, Side::Historical)?;
+        }
+    }
+    let targets = TargetSet::from_keyed(
+        collected
+            .iter()
+            .map(|(key, found)| (key.clone(), found.target.clone()))
+            .collect(),
+    );
+    let discovered: Vec<FunctionChange> = collected.into_values().collect();
+    skipped.sort_by(|left, right| {
+        (
+            &left.path,
+            left.side,
+            left.span.start,
+            left.span.end,
+            &left.description,
+        )
+            .cmp(&(
+                &right.path,
+                right.side,
+                right.span.start,
+                right.span.end,
+                &right.description,
+            ))
+    });
+    skipped.dedup();
+    Ok(Discovery {
+        targets,
+        changes: discovered,
+        functions: declared.into_iter().collect(),
+        skipped,
+    })
+}
+
+/// Records one side's skipped constructs for canonicalization after
+/// every change has been visited.
+fn record_skipped(
+    collected: &mut Vec<SkippedConstruct>,
+    path: &RepositoryPath,
+    side: Side,
+    constructs: &[Skipped],
+) {
+    collected.extend(constructs.iter().map(|construct| SkippedConstruct {
+        path: path.clone(),
+        side,
+        description: construct.description.clone(),
+        span: construct.span.clone(),
+    }));
+}
+
+/// The parsed current file the historical mapper compares against.
+///
+/// A classified selection already parsed it; an ignorable current side
+/// still needs it, because a historical hunk may map into a file whose
+/// current side changed nothing this run selects.
+fn current_index(
+    outcome: &Outcome,
+    change: &FileChange,
+    index: &ModuleIndex,
+    after: Option<&str>,
+    configuration: &Configuration,
+) -> Result<Option<FileIndex>, Error> {
+    if let Outcome::Selected { index: parsed, .. } = outcome {
+        return Ok(Some(parsed.clone()));
+    }
+    let path = change.kind().key();
+    let (Some(text), Some(location)) = (after, index.locate(path).map_err(classify::Error::from)?)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(FileIndex::parse(
+        text,
+        path.clone(),
+        location,
+        configuration,
+    )?))
+}
+
+/// The path whose historical text one change reads.
+const fn historical(change: &FileChange) -> &RepositoryPath {
+    match change.kind() {
+        ChangeKind::Renamed(rename) => rename.from(),
+        kind @ (ChangeKind::Added(_) | ChangeKind::Deleted(_) | ChangeKind::Modified(_)) => {
+            kind.key()
+        }
+    }
+}
+
+/// Folds one selected function into the collected targets, merging
+/// provenance when the identity is already present.
+fn record(
+    collected: &mut BTreeMap<FunctionKey, FunctionChange>,
+    function: &IndexedFunction,
+    change: &FileChange,
+    side: Side,
+) -> Result<(), Error> {
+    let contribution = Contribution {
+        path: change.kind().key().clone(),
+        kind: change.kind().name(),
+        side,
+    };
+    if let Some(existing) = collected.get_mut(&function.id.key) {
+        if !existing.contributions.contains(&contribution) {
+            existing.contributions.push(contribution);
+        }
+        return Ok(());
+    }
+    let target = TargetFunction::new(function.id.clone(), function.visibility, &function.activity)?;
+    collected.insert(
+        function.id.key.clone(),
+        FunctionChange {
+            target,
+            contributions: vec![contribution],
+        },
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+/// Discovery tests: the deduplicated targets and provenance one change
+/// set produces, and the honest empty selection, grouped by contract
+/// function.
+#[expect(
+    clippy::expect_used,
+    reason = "tests fail by panicking; the harness reports the message"
+)]
+mod tests {
+    mod boundary_contract {
+        use crate::discover::{classify, history, spans, targets};
+        use crate::failure::FailureClass;
+        use crate::model::function::{self, PackageName};
+        use crate::model::repository::RepositoryPath;
+        use crate::source::config::Configuration;
+        use core::error::Error as _;
+
+        fn path() -> RepositoryPath {
+            RepositoryPath::parse("src/model.rs").expect("the path must parse")
+        }
+
+        #[test]
+        fn error_variants_retain_their_classes_sources_and_renderings() {
+            let errors = [
+                targets::Error::from(classify::Error::MissingSource { file: path() }),
+                targets::Error::from(history::Error::MissingSource { file: path() }),
+                targets::Error::from(spans::Error::Span {
+                    file: path(),
+                    span: 1..1,
+                }),
+                targets::Error::from(function::Error::Empty { domain: "function" }),
+                targets::Error::UnconfiguredPackage {
+                    package: "alpha".to_owned(),
+                },
+            ];
+            for (position, error) in errors.into_iter().enumerate() {
+                assert_eq!(error.class(), FailureClass::Discovery);
+                assert_eq!(error.source().is_some(), position < 4);
+                assert!(!error.to_string().is_empty());
+            }
+        }
+
+        #[test]
+        fn configurations_expose_recorded_entries() {
+            let package = PackageName::parse("alpha").expect("the package must parse");
+            let configuration =
+                Configuration::new(&["unix"], &[], &[]).expect("the configuration must build");
+            let configurations =
+                targets::Configurations::new(vec![(package.clone(), configuration.clone())]);
+
+            assert_eq!(configurations.get(&package), Some(&configuration));
+        }
+    }
+
+    mod discover {
+        use super::super::{current_index, discover_with, record};
+        use crate::cargo::{ModuleIndex, SourceTarget};
+        use crate::discover::classify::Outcome;
+        use crate::discover::spans::FileIndex;
+        use crate::discover::targets::{
+            Configurations, Discovery, Error, Side, SkippedConstruct, Sources, discover,
+        };
+        use crate::model::function::{
+            CargoTarget, PackageName, TargetKind, TargetName, Visibility,
+        };
+        use crate::model::repository::RepositoryPath;
+        use crate::model::selector::{
+            ChangeKind, ChangeSet, FileChange, Hunk, LineSpan, Rename, SimilarityScore,
+        };
+        use crate::source::config::Configuration;
+        use core::num::NonZeroU32;
+        use core::ops::Range;
+        use fixture_harness::source::{
+            ALPHA_IMPL, Assembly, CFG_FEATURE_FUNCTION, CFG_WINDOWS_FUNCTION, FREE_FUNCTION,
+            TEST_MODULE, TYPE_ITEMS,
+        };
+        use std::collections::BTreeMap;
+
+        /// One non-targeting struct whose field can change.
+        const RECORD_STRUCT: &str = "pub struct Alpha {\n    pub value: u8,\n}";
+
+        /// A source seam backed by fixed text per path and side.
+        #[derive(Debug, Default)]
+        struct Fixed {
+            /// The historical text of each path.
+            before: BTreeMap<String, String>,
+            /// The current text of each path.
+            after: BTreeMap<String, String>,
+        }
+
+        impl Sources for Fixed {
+            fn before(&self, path: &RepositoryPath) -> Option<String> {
+                self.before.get(&path.to_string()).cloned()
+            }
+
+            fn after(&self, path: &RepositoryPath) -> Option<String> {
+                self.after.get(&path.to_string()).cloned()
+            }
+        }
+
+        /// The library target every fixture file belongs to.
+        fn targets() -> ModuleIndex {
+            let target = SourceTarget {
+                target: CargoTarget {
+                    package: PackageName::parse("alpha").expect("the package must parse"),
+                    name: TargetName::parse("alpha").expect("the target must parse"),
+                    kind: TargetKind::Library,
+                },
+                root: path("src/lib.rs"),
+            };
+            let source = |file: &RepositoryPath| match file.to_string().as_str() {
+                "src/lib.rs" => Some("mod alpha; mod model;".to_owned()),
+                "src/alpha.rs" | "src/model.rs" => Some(String::new()),
+                _ => None,
+            };
+            let configuration =
+                Configuration::new(&["unix"], &[], &["extra"]).expect("the set must build");
+            ModuleIndex::from_sources(vec![target], source, source, |_package| {
+                Some(&configuration)
+            })
+            .expect("the graph must resolve")
+        }
+
+        /// One standalone target rooted at `root`.
+        fn target(package: &str, name: &str, root: &str) -> SourceTarget {
+            SourceTarget {
+                target: CargoTarget {
+                    package: PackageName::parse(package).expect("the package must parse"),
+                    name: TargetName::parse(name).expect("the target must parse"),
+                    kind: TargetKind::Binary,
+                },
+                root: path(root),
+            }
+        }
+
+        /// One exact rename between two paths.
+        fn renamed(from: &str, to: &str) -> FileChange {
+            let rename = Rename::new(
+                path(from),
+                path(to),
+                SimilarityScore::new(100).expect("the score must build"),
+            )
+            .expect("the rename must build");
+            FileChange::new(ChangeKind::Renamed(rename), Vec::new()).expect("the change must build")
+        }
+
+        /// The evaluation set every test discovers under: one entry
+        /// for the only package the fixtures name.
+        fn configuration() -> Configurations {
+            Configurations::new(vec![(
+                PackageName::parse("alpha").expect("the package must parse"),
+                effective_configuration(),
+            )])
+        }
+
+        /// The raw configuration of the fixture package.
+        fn effective_configuration() -> Configuration {
+            Configuration::new(&["unix"], &[], &["extra"]).expect("the set must build")
+        }
+
+        /// One canonical repository path.
+        fn path(text: &str) -> RepositoryPath {
+            RepositoryPath::parse(text).expect("the path must parse")
+        }
+
+        /// One hunk changing `count` lines from `start` on both sides.
+        fn hunk(start: u32, count: u32) -> Hunk {
+            let side = LineSpan::Present {
+                start: NonZeroU32::new(start).expect("a hunk starts at a positive line"),
+                count: NonZeroU32::new(count).expect("a hunk names at least one line"),
+            };
+            Hunk::new(side, side).expect("the hunk must build")
+        }
+
+        /// The one-based line the given snippet starts on.
+        fn line_of(text: &str, snippet: &str) -> u32 {
+            let offset = text.find(snippet).expect("the snippet must appear");
+            let before = text.get(..offset).expect("the prefix must slice");
+            let counted = before
+                .matches('\n')
+                .count()
+                .checked_add(1)
+                .expect("the line count must not overflow");
+            u32::try_from(counted).expect("the line must convert")
+        }
+
+        /// The exact byte range of one fixture snippet.
+        fn span_of(text: &str, snippet: &str) -> Range<usize> {
+            let start = text.find(snippet).expect("the snippet must appear");
+            let end = start
+                .checked_add(snippet.len())
+                .expect("the snippet end must not overflow");
+            start..end
+        }
+
+        /// One modification of `file` carrying the given hunks.
+        fn modified(file: &str, hunks: Vec<Hunk>) -> FileChange {
+            FileChange::new(ChangeKind::Modified(path(file)), hunks).expect("the change must build")
+        }
+
+        /// A seam serving one text as both sides of one path.
+        fn both(file: &str, text: &str) -> Fixed {
+            let mut sources = Fixed::default();
+            sources.before.insert(file.to_owned(), text.to_owned());
+            sources.after.insert(file.to_owned(), text.to_owned());
+            sources
+        }
+
+        /// One parsed fixture file at `src/model.rs`.
+        fn indexed(text: &str) -> FileIndex {
+            let file = path("src/model.rs");
+            let index = targets();
+            let location = index
+                .locate(&file)
+                .expect("the path must locate")
+                .expect("the target must own the path");
+            FileIndex::parse(text, file, location, &effective_configuration())
+                .expect("the file must index")
+        }
+
+        /// Every discovered target's qualified rendering.
+        fn qualified(discovery: &Discovery) -> Vec<String> {
+            discovery
+                .targets()
+                .targets()
+                .map(|target| target.key().qualified())
+                .collect()
+        }
+
+        /// The current and historical skip records for one unchanged
+        /// struct spanning both sides of a modification.
+        fn structural_skips(span: Range<usize>) -> Vec<SkippedConstruct> {
+            vec![
+                SkippedConstruct {
+                    path: path("src/model.rs"),
+                    side: Side::Current,
+                    description: "struct definition".to_owned(),
+                    span: span.clone(),
+                },
+                SkippedConstruct {
+                    path: path("src/model.rs"),
+                    side: Side::Historical,
+                    description: "struct definition".to_owned(),
+                    span,
+                },
+            ]
+        }
+
+        #[test]
+        fn verifies_a_function_touched_by_several_hunks_once() {
+            let text = Assembly::new().with(FREE_FUNCTION).text();
+            let change = modified(
+                "src/model.rs",
+                vec![
+                    hunk(line_of(&text, "#[must_use]"), 1),
+                    hunk(line_of(&text, "    value * 2"), 1),
+                ],
+            );
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+
+            let discovery = discover(
+                &changes,
+                &targets(),
+                &both("src/model.rs", &text),
+                &configuration(),
+            )
+            .expect("the change set must discover");
+
+            assert_eq!(qualified(&discovery), vec!["model::double".to_owned()]);
+        }
+
+        #[test]
+        fn keeps_every_contributing_change_as_provenance() {
+            let text = Assembly::new().with(FREE_FUNCTION).text();
+            let change = modified(
+                "src/model.rs",
+                vec![
+                    hunk(line_of(&text, "#[must_use]"), 1),
+                    hunk(line_of(&text, "    value * 2"), 1),
+                ],
+            );
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+
+            let discovery = discover(
+                &changes,
+                &targets(),
+                &both("src/model.rs", &text),
+                &configuration(),
+            )
+            .expect("the change set must discover");
+
+            let sides: Vec<&str> = discovery
+                .changes()
+                .first()
+                .expect("one target must be discovered")
+                .contributions()
+                .iter()
+                .map(|contribution| contribution.side.name())
+                .collect();
+            assert_eq!(sides, vec!["current", "historical"]);
+            let found = discovery
+                .changes()
+                .first()
+                .expect("one target must be discovered");
+            let target = discovery
+                .targets()
+                .targets()
+                .next()
+                .expect("one target must be selected");
+            assert_eq!(found.target(), target);
+        }
+
+        #[test]
+        fn orders_targets_from_several_files_by_canonical_identity() {
+            let free = Assembly::new().with(FREE_FUNCTION).text();
+            let methods = Assembly::new().with(TYPE_ITEMS).with(ALPHA_IMPL).text();
+            let mut sources = Fixed::default();
+            sources
+                .after
+                .insert("src/model.rs".to_owned(), free.clone());
+            sources
+                .before
+                .insert("src/model.rs".to_owned(), free.clone());
+            sources
+                .after
+                .insert("src/alpha.rs".to_owned(), methods.clone());
+            sources
+                .before
+                .insert("src/alpha.rs".to_owned(), methods.clone());
+            let changes = ChangeSet::new(vec![
+                modified(
+                    "src/model.rs",
+                    vec![hunk(line_of(&free, "    value * 2"), 1)],
+                ),
+                modified(
+                    "src/alpha.rs",
+                    vec![hunk(line_of(&methods, "        \"alpha\""), 1)],
+                ),
+            ])
+            .expect("the change set must build");
+
+            let discovery = discover(&changes, &targets(), &sources, &configuration())
+                .expect("the change set must discover");
+
+            assert_eq!(
+                qualified(&discovery),
+                vec!["alpha::Alpha::name".to_owned(), "model::double".to_owned()]
+            );
+        }
+
+        #[test]
+        fn reports_an_honest_empty_selection_for_a_non_rust_change() {
+            let changes = ChangeSet::new(vec![modified("docs/PLAN.md", vec![hunk(1, 1)])])
+                .expect("the change set must build");
+
+            let discovery = discover(&changes, &targets(), &Fixed::default(), &configuration())
+                .expect("a non-Rust change must discover nothing");
+
+            assert!(discovery.is_empty(), "the selection must be empty");
+        }
+
+        #[test]
+        fn reports_an_empty_selection_for_a_deleted_rust_file_without_hunks() {
+            let change = FileChange::new(ChangeKind::Deleted(path("src/model.rs")), Vec::new())
+                .expect("the change must build");
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+
+            let discovery = discover(&changes, &targets(), &Fixed::default(), &configuration())
+                .expect("a mode-only deletion must discover nothing");
+
+            assert!(discovery.is_empty());
+        }
+
+        #[test]
+        fn refuses_an_ambiguous_current_path() {
+            let index = ModuleIndex::new(vec![
+                target("alpha", "first", "src/model.rs"),
+                target("alpha", "second", "src/model.rs"),
+            ])
+            .expect("distinct targets must index");
+            let changes = ChangeSet::new(vec![modified("src/model.rs", vec![hunk(1, 1)])])
+                .expect("the change set must build");
+
+            let error = discover(&changes, &index, &Fixed::default(), &configuration())
+                .expect_err("an ambiguous current path must refuse");
+
+            assert!(matches!(error, Error::Classify { .. }));
+        }
+
+        #[test]
+        fn refuses_missing_current_source() {
+            let changes = ChangeSet::new(vec![modified("src/model.rs", vec![hunk(1, 1)])])
+                .expect("the change set must build");
+
+            let error = discover(&changes, &targets(), &Fixed::default(), &configuration())
+                .expect_err("missing current source must refuse");
+
+            assert!(matches!(error, Error::Classify { .. }));
+        }
+
+        #[test]
+        fn refuses_invalid_current_source_for_an_exact_rename() {
+            let changes = ChangeSet::new(vec![renamed("src/old.rs", "src/model.rs")])
+                .expect("the change set must build");
+            let mut sources = Fixed::default();
+            sources
+                .after
+                .insert("src/model.rs".to_owned(), "fn {".to_owned());
+
+            let error = discover(&changes, &targets(), &sources, &configuration())
+                .expect_err("invalid current source must refuse");
+
+            assert!(matches!(error, Error::Spans { .. }));
+        }
+
+        #[test]
+        fn refuses_an_ambiguous_historical_path() {
+            let index = ModuleIndex::new(vec![
+                target("alpha", "current", "src/model.rs"),
+                target("beta", "old-first", "src/old.rs"),
+                target("beta", "old-second", "src/old.rs"),
+            ])
+            .expect("distinct targets must index");
+            let changes = ChangeSet::new(vec![renamed("src/old.rs", "src/model.rs")])
+                .expect("the change set must build");
+
+            let error = discover(&changes, &index, &Fixed::default(), &configuration())
+                .expect_err("an ambiguous historical path must refuse");
+
+            assert!(matches!(error, Error::Classify { .. }));
+        }
+
+        #[test]
+        fn uses_the_current_configuration_for_an_unowned_historical_path() {
+            let index = ModuleIndex::new(vec![target("alpha", "current", "src/model.rs")])
+                .expect("the target must index");
+            let changes = ChangeSet::new(vec![renamed("docs/old.rs", "src/model.rs")])
+                .expect("the change set must build");
+
+            let discovery = discover(&changes, &index, &Fixed::default(), &configuration())
+                .expect("an unowned historical path must use the current configuration");
+
+            assert!(discovery.is_empty());
+        }
+
+        #[test]
+        fn uses_the_historical_packages_configuration() {
+            let index = ModuleIndex::new(vec![
+                target("alpha", "current", "src/model.rs"),
+                target("beta", "old", "src/old.rs"),
+            ])
+            .expect("the targets must index");
+            let configurations = Configurations::new(vec![
+                (
+                    PackageName::parse("alpha").expect("the package must parse"),
+                    Configuration::new(&["unix"], &[], &[]).expect("the configuration must build"),
+                ),
+                (
+                    PackageName::parse("beta").expect("the package must parse"),
+                    Configuration::new(&["windows"], &[], &[])
+                        .expect("the configuration must build"),
+                ),
+            ]);
+            let changes = ChangeSet::new(vec![renamed("src/old.rs", "src/model.rs")])
+                .expect("the change set must build");
+
+            let discovery = discover(&changes, &index, &Fixed::default(), &configurations)
+                .expect("the historical package must use its own configuration");
+
+            assert!(discovery.is_empty());
+        }
+
+        #[test]
+        fn refuses_a_historical_package_without_a_configuration() {
+            let index = ModuleIndex::new(vec![
+                target("alpha", "current", "src/model.rs"),
+                target("beta", "old", "src/old.rs"),
+            ])
+            .expect("the targets must index");
+            let changes = ChangeSet::new(vec![renamed("src/old.rs", "src/model.rs")])
+                .expect("the change set must build");
+
+            let error = discover(&changes, &index, &Fixed::default(), &configuration())
+                .expect_err("an unconfigured historical package must refuse");
+
+            assert!(matches!(error, Error::UnconfiguredPackage { .. }));
+        }
+
+        #[test]
+        fn current_index_retains_a_late_location_failure() {
+            let index = ModuleIndex::new(vec![
+                target("alpha", "first", "src/model.rs"),
+                target("alpha", "second", "src/model.rs"),
+            ])
+            .expect("distinct targets must index");
+            let change = modified("src/model.rs", Vec::new());
+
+            let error = current_index(
+                &Outcome::Ignorable,
+                &change,
+                &index,
+                Some("fn run() {}\n"),
+                &effective_configuration(),
+            )
+            .expect_err("a late ambiguous location must refuse");
+
+            assert!(matches!(error, Error::Classify { .. }));
+        }
+
+        #[test]
+        fn record_deduplicates_one_contribution() {
+            let parsed = indexed(&Assembly::new().with(FREE_FUNCTION).text());
+            let function = parsed.functions().first().expect("one function must index");
+            let change = modified("src/model.rs", vec![hunk(1, 1)]);
+            let mut collected = BTreeMap::new();
+
+            record(&mut collected, function, &change, Side::Current)
+                .expect("the first contribution must record");
+            record(&mut collected, function, &change, Side::Current)
+                .expect("the duplicate contribution must deduplicate");
+
+            let contributions = collected
+                .values()
+                .next()
+                .expect("one target must be recorded")
+                .contributions();
+            assert_eq!(contributions.len(), 1);
+        }
+
+        #[test]
+        fn record_refuses_an_inactive_target() {
+            let parsed = indexed(&Assembly::new().with(CFG_WINDOWS_FUNCTION).text());
+            let function = parsed.functions().first().expect("one function must index");
+            let change = modified("src/model.rs", vec![hunk(1, 1)]);
+
+            let error = record(&mut BTreeMap::new(), function, &change, Side::Current)
+                .expect_err("an inactive target must refuse");
+
+            assert!(matches!(error, Error::Target { .. }));
+        }
+
+        #[test]
+        fn discovery_retains_a_current_recorder_failure() {
+            let text = Assembly::new().with(FREE_FUNCTION).text();
+            let change = modified(
+                "src/model.rs",
+                vec![hunk(line_of(&text, "    value * 2"), 1)],
+            );
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+            let mut refuse = |_collected: &mut _, _function: &_, _change: &_, _side: Side| {
+                Err(Error::UnconfiguredPackage {
+                    package: "injected".to_owned(),
+                })
+            };
+
+            let error = discover_with(
+                &changes,
+                &targets(),
+                &both("src/model.rs", &text),
+                &configuration(),
+                &mut refuse,
+            )
+            .expect_err("a current recorder failure must propagate");
+
+            assert!(matches!(error, Error::UnconfiguredPackage { .. }));
+        }
+
+        #[test]
+        fn discovery_retains_a_historical_recorder_failure() {
+            let text = Assembly::new().with(FREE_FUNCTION).text();
+            let change = modified(
+                "src/model.rs",
+                vec![hunk(line_of(&text, "    value * 2"), 1)],
+            );
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+            let mut refuse_historical =
+                |collected: &mut _, function: &_, selected_change: &_, side| {
+                    if side == Side::Historical {
+                        return Err(Error::UnconfiguredPackage {
+                            package: "injected".to_owned(),
+                        });
+                    }
+                    record(collected, function, selected_change, side)
+                };
+
+            let error = discover_with(
+                &changes,
+                &targets(),
+                &both("src/model.rs", &text),
+                &configuration(),
+                &mut refuse_historical,
+            )
+            .expect_err("a historical recorder failure must propagate");
+
+            assert!(matches!(error, Error::UnconfiguredPackage { .. }));
+        }
+
+        #[test]
+        fn reports_an_honest_empty_selection_for_a_test_only_change() {
+            let text = Assembly::new().with(FREE_FUNCTION).with(TEST_MODULE).text();
+            let change = modified(
+                "src/model.rs",
+                vec![hunk(
+                    line_of(&text, "        assert_eq!(super::double(2), 4);"),
+                    1,
+                )],
+            );
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+
+            let discovery = discover(
+                &changes,
+                &targets(),
+                &both("src/model.rs", &text),
+                &configuration(),
+            )
+            .expect("a test-only change must discover nothing");
+
+            assert!(discovery.is_empty(), "the selection must be empty");
+        }
+
+        #[test]
+        fn reports_every_function_the_changed_module_declares() {
+            let text = Assembly::new().with(TYPE_ITEMS).with(ALPHA_IMPL).text();
+            let change = modified(
+                "src/model.rs",
+                vec![hunk(line_of(&text, "        \"alpha\""), 1)],
+            );
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+
+            let discovery = discover(
+                &changes,
+                &targets(),
+                &both("src/model.rs", &text),
+                &configuration(),
+            )
+            .expect("the change set must discover");
+
+            let declared: Vec<String> = discovery
+                .module_functions()
+                .iter()
+                .map(|entry| entry.0.qualified())
+                .collect();
+            assert_eq!(
+                declared,
+                vec![
+                    "model::Alpha::helper".to_owned(),
+                    "model::Alpha::name".to_owned()
+                ],
+                "the whole module is reported, not only the target"
+            );
+        }
+
+        #[test]
+        fn records_each_declared_functions_visibility() {
+            let text = Assembly::new().with(TYPE_ITEMS).with(ALPHA_IMPL).text();
+            let change = modified(
+                "src/model.rs",
+                vec![hunk(line_of(&text, "        \"alpha\""), 1)],
+            );
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+
+            let discovery = discover(
+                &changes,
+                &targets(),
+                &both("src/model.rs", &text),
+                &configuration(),
+            )
+            .expect("the change set must discover");
+
+            let private = discovery
+                .module_functions()
+                .iter()
+                .filter(|entry| entry.1 == Visibility::PrivateImplementation)
+                .map(|entry| entry.0.qualified())
+                .collect::<Vec<String>>();
+            assert_eq!(private, vec!["model::Alpha::helper".to_owned()]);
+        }
+
+        #[test]
+        fn refuses_a_path_whose_package_has_no_configuration() {
+            let text = Assembly::new().with(FREE_FUNCTION).text();
+            let change = modified(
+                "src/model.rs",
+                vec![hunk(line_of(&text, "    value * 2"), 1)],
+            );
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+            let empty = Configurations::new(Vec::new());
+
+            let error = discover(&changes, &targets(), &both("src/model.rs", &text), &empty)
+                .expect_err("an unconfigured package must fail closed");
+
+            assert!(
+                error
+                    .to_string()
+                    .contains("no recorded build configuration"),
+                "unexpected rendering: {error}"
+            );
+        }
+
+        #[test]
+        fn refuses_a_change_whose_historical_source_is_missing() {
+            let text = Assembly::new().with(FREE_FUNCTION).text();
+            let change = modified(
+                "src/model.rs",
+                vec![hunk(line_of(&text, "    value * 2"), 1)],
+            );
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+            let mut sources = Fixed::default();
+            sources.after.insert("src/model.rs".to_owned(), text);
+
+            let error = discover(&changes, &targets(), &sources, &configuration())
+                .expect_err("missing historical source must fail closed");
+
+            assert!(
+                error.to_string().contains("historical source"),
+                "unexpected rendering: {error}"
+            );
+        }
+
+        #[test]
+        fn discovers_a_function_gated_on_an_enabled_default_feature() {
+            let text = Assembly::new().with(CFG_FEATURE_FUNCTION).text();
+            let change = modified("src/model.rs", vec![hunk(line_of(&text, "    3"), 1)]);
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+
+            let discovery = discover(
+                &changes,
+                &targets(),
+                &both("src/model.rs", &text),
+                &configuration(),
+            )
+            .expect("an enabled feature must not refuse");
+
+            assert_eq!(qualified(&discovery), vec!["model::when_extra".to_owned()]);
+        }
+
+        #[test]
+        fn reports_an_empty_selection_for_a_struct_only_change() {
+            let text = Assembly::new().with(RECORD_STRUCT).text();
+            let change = modified(
+                "src/model.rs",
+                vec![hunk(line_of(&text, "    pub value: u8,"), 1)],
+            );
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+
+            let discovery = discover(
+                &changes,
+                &targets(),
+                &both("src/model.rs", &text),
+                &configuration(),
+            )
+            .expect("a struct-only change must be admissible");
+
+            assert!(discovery.is_empty(), "the selection must be empty");
+            assert_eq!(
+                discovery.skipped(),
+                structural_skips(span_of(&text, RECORD_STRUCT))
+            );
+        }
+
+        #[test]
+        fn selects_only_the_function_in_a_mixed_struct_and_function_change() {
+            let text = Assembly::new()
+                .with(RECORD_STRUCT)
+                .with(FREE_FUNCTION)
+                .text();
+            let change = modified(
+                "src/model.rs",
+                vec![
+                    hunk(line_of(&text, "    pub value: u8,"), 1),
+                    hunk(line_of(&text, "    value * 2"), 1),
+                ],
+            );
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+
+            let discovery = discover(
+                &changes,
+                &targets(),
+                &both("src/model.rs", &text),
+                &configuration(),
+            )
+            .expect("a mixed change must be admissible");
+
+            assert_eq!(qualified(&discovery), vec!["model::double".to_owned()]);
+            assert_eq!(
+                discovery.skipped(),
+                structural_skips(span_of(&text, RECORD_STRUCT))
+            );
+        }
+    }
+}

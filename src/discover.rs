@@ -30,3 +30,7 @@ pub mod history;
 /// (ARCHITECTURE Section 7.3).
 #[path = "discover/spans.rs"]
 pub mod spans;
+
+/// Target deduplication and provenance (ARCHITECTURE Section 4.2).
+#[path = "discover/targets.rs"]
+pub mod targets;

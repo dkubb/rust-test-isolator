@@ -928,6 +928,20 @@ impl TargetFunction {
 pub struct TargetSet(BTreeMap<FunctionKey, TargetFunction>);
 
 impl TargetSet {
+    /// Builds a target set from an already-keyed carrier.
+    ///
+    /// Crate-internal discovery uses this after its collection map has
+    /// already established one target per structured identity.
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::single_call_fn,
+        reason = "the named constructor records that discovery has already established key uniqueness"
+    )]
+    pub(crate) const fn from_keyed(targets: BTreeMap<FunctionKey, TargetFunction>) -> Self {
+        Self(targets)
+    }
+
     /// Builds one deduplicated target set.
     ///
     /// # Errors
