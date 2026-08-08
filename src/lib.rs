@@ -14,6 +14,9 @@ pub mod cli;
 /// The failure taxonomy of ARCHITECTURE Section 11.2.
 pub mod failure;
 
+/// The validated domain types of ARCHITECTURE Section 4.
+pub mod model;
+
 /// The Rust source discovery probe of ARCHITECTURE Section 7 (PLAN
 /// Stage 0.4).
 pub mod source;

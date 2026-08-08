@@ -1,0 +1,2457 @@
+//! Repository, snapshot, build-configuration, and tool-version
+//! identity (ARCHITECTURE Section 4.1).
+//!
+//! The invariants here are carried by shape wherever a shape exists.
+//! A Git object ID is twenty bytes, so every inhabitant is a valid ID
+//! and only the hexadecimal boundary parser can fail. A repository
+//! path is a head segment plus a tail, so emptiness is unrepresentable
+//! and each segment already excludes separators, traversal, and
+//! control bytes. An absolute path is exactly a repository path read
+//! from the filesystem root, so the two share one grammar and one
+//! prefix test. The effective build configuration of IDEA Section 3
+//! admits no overrides, so its profile and feature selection are
+//! single-inhabitant enumerations rather than fields a later stage
+//! could disagree about.
+//!
+//! Two invariants have no constructive shape and are therefore checked
+//! by private constructors, with the failing audit condition recorded
+//! at the type: bounded lengths (an upper bound is a predicate, not a
+//! shape) and the requirement that invocation-owned output roots lie
+//! outside the repository (a cross-field relation between two
+//! independently valid paths).
+
+#![expect(
+    clippy::implicit_return,
+    reason = "the model uses expression tails for readability"
+)]
+#![expect(
+    clippy::question_mark_used,
+    reason = "fallible parsing is intentionally expressed with `?` for readability"
+)]
+#![expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "items follow the composition order from primitive identity to repository snapshot"
+)]
+#![expect(
+    clippy::pattern_type_mismatch,
+    reason = "enum patterns bind by reference; the paired ref-patterns lint forbids the alternative"
+)]
+#![expect(
+    clippy::std_instead_of_alloc,
+    reason = "the crate always links std; declaring an alloc dependency for two imports adds no value"
+)]
+#![expect(
+    clippy::module_name_repetitions,
+    reason = "ARCHITECTURE Section 4.1 names these types; the model keeps the documented spelling"
+)]
+
+use core::error;
+use core::fmt;
+use core::iter;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The greatest accepted length of one path segment, in bytes.
+/// Estimated from the POSIX `NAME_MAX` every supported platform
+/// enforces; widen it only when a real repository is refused.
+pub const MAX_SEGMENT_BYTES: usize = 255;
+
+/// The greatest accepted length of one whole path, in bytes.
+/// Estimated from the POSIX `PATH_MAX` every supported platform
+/// enforces; widen it only when a real repository is refused.
+pub const MAX_PATH_BYTES: usize = 4096;
+
+/// The greatest accepted length of one target triple, in bytes.
+/// Estimated: the longest triple rustc publishes is well under half
+/// this bound.
+pub const MAX_TRIPLE_BYTES: usize = 64;
+
+/// The greatest accepted length of one pre-release token, in bytes.
+/// Estimated from the pinned toolchain channel names.
+pub const MAX_PRE_RELEASE_BYTES: usize = 64;
+
+/// The greatest accepted length of one tool's build metadata, in
+/// bytes. Estimated from the pinned hash-and-date renderings, with
+/// room for external tools to add another short identity token.
+pub const MAX_TOOL_BUILD_BYTES: usize = 128;
+
+/// The number of bytes in a Git SHA-1 object ID.
+pub const OBJECT_ID_BYTES: usize = 20;
+
+/// One failure while parsing or composing repository identity.
+#[expect(
+    clippy::error_impl_error,
+    reason = "the repository convention is one error enum named Error per module"
+)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the repository-identity refusal set is closed by this module's contract: adding a refusal must break every match"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// A value was empty where the domain requires content.
+    Empty {
+        /// The domain that requires content.
+        domain: &'static str,
+    },
+    /// A value exceeded its recorded upper bound.
+    TooLong {
+        /// The domain that carries the bound.
+        domain: &'static str,
+        /// The bound in bytes.
+        limit: usize,
+        /// The rejected length in bytes.
+        length: usize,
+    },
+    /// A value's characters lie outside its grammar.
+    Malformed {
+        /// The domain that carries the grammar.
+        domain: &'static str,
+        /// The rendered reason the value is outside the grammar.
+        detail: String,
+    },
+    /// An invocation-owned output root lies inside the repository, so
+    /// child build artifacts would enter source discovery.
+    OutputRootInsideRepository {
+        /// The refused output root.
+        root: AbsolutePath,
+    },
+    /// The pinned tool table names one tool twice.
+    DuplicateTool {
+        /// The repeated tool.
+        tool: ToolName,
+    },
+    /// The pinned tool table omits a tool every mode needs.
+    MissingTool {
+        /// The absent tool.
+        tool: ToolName,
+    },
+}
+
+impl fmt::Display for Error {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty { domain } => write!(f, "{domain} must not be empty"),
+            Self::TooLong {
+                domain,
+                limit,
+                length,
+            } => write!(
+                f,
+                "{domain} is {length} bytes, above the {limit}-byte limit"
+            ),
+            Self::Malformed { domain, detail } => {
+                write!(f, "{domain} is malformed: {detail}")
+            }
+            Self::OutputRootInsideRepository { root } => write!(
+                f,
+                "invocation-owned output root {root} lies inside the repository"
+            ),
+            Self::DuplicateTool { tool } => {
+                write!(f, "tool {tool} is pinned more than once")
+            }
+            Self::MissingTool { tool } => {
+                write!(f, "tool {tool} is not pinned")
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the provided defaults for the remaining methods are correct for this error"
+)]
+impl error::Error for Error {}
+
+/// One Git object ID.
+///
+/// The carrier is the decoded digest rather than its rendering, so
+/// every inhabitant is a well-formed ID: mixed case, short IDs, and
+/// non-hexadecimal text are refused once at the boundary parser and
+/// can never reappear downstream. Only SHA-1 repositories are
+/// supported; a SHA-256 repository is refused by length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ObjectId([u8; OBJECT_ID_BYTES]);
+
+impl ObjectId {
+    /// Parses the canonical rendering: exactly forty lowercase
+    /// hexadecimal digits.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the text is not exactly forty lowercase
+    /// hexadecimal digits. Uppercase is refused rather than folded so
+    /// that rendering is the exact inverse of parsing.
+    #[inline]
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        let mut digest = [0; OBJECT_ID_BYTES];
+        let mut digits = text.chars();
+        for slot in &mut digest {
+            let (Some(high), Some(low)) = (digits.next(), digits.next()) else {
+                return Err(Error::Malformed {
+                    domain: "object ID",
+                    detail: format!(
+                        "expected {} hexadecimal digits",
+                        OBJECT_ID_BYTES.wrapping_mul(2)
+                    ),
+                });
+            };
+            let (Some(upper), Some(lower)) = (hex_digit(high), hex_digit(low)) else {
+                return Err(Error::Malformed {
+                    domain: "object ID",
+                    detail: "only lowercase hexadecimal digits are accepted".to_owned(),
+                });
+            };
+            *slot = upper.wrapping_mul(16).wrapping_add(lower);
+        }
+        if digits.next().is_some() {
+            return Err(Error::Malformed {
+                domain: "object ID",
+                detail: format!(
+                    "expected {} hexadecimal digits",
+                    OBJECT_ID_BYTES.wrapping_mul(2)
+                ),
+            });
+        }
+        Ok(Self(digest))
+    }
+
+    /// The decoded digest bytes.
+    #[inline]
+    #[must_use]
+    pub const fn bytes(&self) -> &[u8; OBJECT_ID_BYTES] {
+        &self.0
+    }
+}
+
+impl fmt::Display for ObjectId {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for byte in &self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+/// The value of one lowercase hexadecimal digit, or `None`.
+fn hex_digit(character: char) -> Option<u8> {
+    if character.is_ascii_uppercase() {
+        return None;
+    }
+    u8::try_from(character.to_digit(16)?).ok()
+}
+
+/// One path component.
+///
+/// The grammar excludes both separators, the two traversal names, the
+/// null byte, and every ASCII control byte, so a sequence of segments
+/// cannot encode an absolute path, escape its root, or smuggle a
+/// terminator into a child process argument.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PathSegment(String);
+
+impl PathSegment {
+    /// Parses one path component.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the component is empty, longer than
+    /// [`MAX_SEGMENT_BYTES`], a traversal name, or contains a
+    /// separator or control byte.
+    #[inline]
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        if text.is_empty() {
+            return Err(Error::Empty {
+                domain: "path segment",
+            });
+        }
+        if text.len() > MAX_SEGMENT_BYTES {
+            return Err(Error::TooLong {
+                domain: "path segment",
+                limit: MAX_SEGMENT_BYTES,
+                length: text.len(),
+            });
+        }
+        if text == "." || text == ".." {
+            return Err(Error::Malformed {
+                domain: "path segment",
+                detail: "traversal components are not part of a canonical path".to_owned(),
+            });
+        }
+        if let Some(refused) = text
+            .chars()
+            .find(|character| matches!(*character, '/' | '\\') || character.is_control())
+        {
+            return Err(Error::Malformed {
+                domain: "path segment",
+                detail: format!("character {refused:?} is not allowed in a component"),
+            });
+        }
+        Ok(Self(text.to_owned()))
+    }
+
+    /// The component text.
+    #[inline]
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for PathSegment {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// One canonical repository-relative path to a file or directory.
+///
+/// The head-plus-tail shape makes the empty path unrepresentable, and
+/// [`PathSegment`]'s grammar makes a leading separator, a trailing
+/// separator, a doubled separator, and a traversal component
+/// unrepresentable. Ordering is by component rather than by the
+/// rendered bytes so that a directory sorts immediately before its
+/// contents; that ordering is the canonical order of ARCHITECTURE
+/// Section 4.1's change set.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RepositoryPath {
+    /// The first component, which always exists.
+    head: PathSegment,
+    /// The remaining components in order.
+    tail: Vec<PathSegment>,
+}
+
+impl RepositoryPath {
+    /// Parses a separator-joined relative path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the text is empty, longer than
+    /// [`MAX_PATH_BYTES`], or holds a component outside
+    /// [`PathSegment`]'s grammar.
+    #[inline]
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        if text.len() > MAX_PATH_BYTES {
+            return Err(Error::TooLong {
+                domain: "path",
+                limit: MAX_PATH_BYTES,
+                length: text.len(),
+            });
+        }
+        // Splitting at the first separator keeps the head total: text
+        // carrying no separator is its own head, so there is no empty
+        // component sequence left for the head to refuse.
+        let (first, rest) = text
+            .split_once('/')
+            .map_or((text, None), |(before, after)| (before, Some(after)));
+        let head = PathSegment::parse(first)?;
+        let tail = rest
+            .into_iter()
+            .flat_map(|remainder| remainder.split('/'))
+            .map(PathSegment::parse)
+            .collect::<Result<Vec<PathSegment>, Error>>()?;
+        Ok(Self { head, tail })
+    }
+
+    /// The components in order, starting with the head.
+    #[inline]
+    pub fn segments(&self) -> impl Iterator<Item = &PathSegment> {
+        iter::once(&self.head).chain(self.tail.iter())
+    }
+
+    /// Whether every component of `prefix` starts this path.
+    #[inline]
+    #[must_use]
+    pub fn starts_with(&self, prefix: &Self) -> bool {
+        let mut own = self.segments();
+        prefix
+            .segments()
+            .all(|expected| own.next() == Some(expected))
+    }
+}
+
+impl fmt::Display for RepositoryPath {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.head)?;
+        for segment in &self.tail {
+            write!(f, "/{segment}")?;
+        }
+        Ok(())
+    }
+}
+
+/// One canonical absolute path.
+///
+/// An absolute path is exactly the filesystem root followed by a
+/// relative path, so it reuses that grammar rather than repeating it
+/// and inherits the same non-empty, traversal-free guarantee. The
+/// filesystem root itself is therefore not an inhabitant, which is
+/// deliberate: neither a repository root nor an invocation-owned
+/// output root may be the root directory.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AbsolutePath(RepositoryPath);
+
+impl AbsolutePath {
+    /// Parses a separator-joined absolute path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the text does not begin at the
+    /// filesystem root or its remainder is outside
+    /// [`RepositoryPath`]'s grammar.
+    #[inline]
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        let relative = text.strip_prefix('/').ok_or_else(|| Error::Malformed {
+            domain: "absolute path",
+            detail: "an absolute path begins at the filesystem root".to_owned(),
+        })?;
+        RepositoryPath::parse(relative).map(Self)
+    }
+
+    /// The path below the filesystem root.
+    #[inline]
+    #[must_use]
+    pub const fn relative(&self) -> &RepositoryPath {
+        &self.0
+    }
+
+    /// Whether this path lies at or below `prefix`.
+    #[inline]
+    #[must_use]
+    pub fn starts_with(&self, prefix: &Self) -> bool {
+        self.0.starts_with(&prefix.0)
+    }
+}
+
+impl fmt::Display for AbsolutePath {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "/{}", self.0)
+    }
+}
+
+/// One directory identified relative to a root.
+///
+/// The root itself has no components, so it cannot be spelled as a
+/// [`RepositoryPath`]; naming it as its own case keeps the empty path
+/// unrepresentable while still allowing a Cargo workspace whose root
+/// is the repository root.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a directory relative to a root is either the root or below it: a third case must break every match"
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Subdirectory {
+    /// The root directory itself.
+    Root,
+    /// A directory below the root.
+    Under(RepositoryPath),
+}
+
+impl fmt::Display for Subdirectory {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Root => f.write_str("."),
+            Self::Under(path) => write!(f, "{path}"),
+        }
+    }
+}
+
+/// One Rust target triple.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TargetTriple(String);
+
+impl TargetTriple {
+    /// Parses one target triple.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the text is empty, longer than
+    /// [`MAX_TRIPLE_BYTES`], holds a character outside the lowercase
+    /// alphanumeric grammar rustc uses, or carries fewer than two
+    /// non-empty dash-separated components.
+    #[inline]
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        if text.is_empty() {
+            return Err(Error::Empty {
+                domain: "target triple",
+            });
+        }
+        if text.len() > MAX_TRIPLE_BYTES {
+            return Err(Error::TooLong {
+                domain: "target triple",
+                limit: MAX_TRIPLE_BYTES,
+                length: text.len(),
+            });
+        }
+        if let Some(refused) = text.chars().find(|character| {
+            !character.is_ascii_lowercase()
+                && !character.is_ascii_digit()
+                && !matches!(*character, '-' | '_' | '.')
+        }) {
+            return Err(Error::Malformed {
+                domain: "target triple",
+                detail: format!("character {refused:?} is not allowed in a triple"),
+            });
+        }
+        let components: Vec<&str> = text.split('-').collect();
+        if components.len() < 2 || components.iter().any(|part| part.is_empty()) {
+            return Err(Error::Malformed {
+                domain: "target triple",
+                detail: "a triple has at least two non-empty dash-separated components".to_owned(),
+            });
+        }
+        Ok(Self(text.to_owned()))
+    }
+
+    /// The triple text.
+    #[inline]
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for TargetTriple {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The Cargo profile the initial product compiles under.
+///
+/// IDEA Section 3 accepts no profile override, so the profile has one
+/// inhabitant. Keeping it a named type rather than an implicit
+/// assumption means a later profile arrives as a new variant that
+/// breaks every match instead of as a silently ignored field.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "IDEA Section 3 fixes the test profile: adding a profile must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Profile {
+    /// Cargo's test profile.
+    Test,
+}
+
+impl Profile {
+    /// The stable lowercase name used in diagnostics and evidence.
+    #[inline]
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Test => "test",
+        }
+    }
+}
+
+impl fmt::Display for Profile {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// The Cargo feature selection the initial product resolves under.
+///
+/// IDEA Section 3 accepts no feature override, so the selection has
+/// one inhabitant for the same reason [`Profile`] does.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "IDEA Section 3 fixes the default feature selection: adding a selection must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FeatureSelection {
+    /// Each package's default features and nothing else.
+    Default,
+}
+
+impl FeatureSelection {
+    /// The stable lowercase name used in diagnostics and evidence.
+    #[inline]
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+        }
+    }
+}
+
+impl fmt::Display for FeatureSelection {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// The one effective build configuration that governs source
+/// discovery, test inventory, and verification alike (IDEA Section 3).
+///
+/// The three components are independent, and every combination of
+/// their inhabitants is valid, so the product type needs no checked
+/// constructor: fixing the profile and feature selection to single
+/// inhabitants already removes every configuration the initial product
+/// refuses to accept.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "the effective configuration is closed by IDEA Section 3: a new component must break every constructor"
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BuildConfiguration {
+    /// The host target the tool builds and runs for.
+    pub target: TargetTriple,
+    /// The Cargo profile.
+    pub profile: Profile,
+    /// The Cargo feature selection.
+    pub features: FeatureSelection,
+}
+
+/// One external tool whose version is part of the correctness
+/// contract (IDEA Section 7).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the pinned tool set is closed by ARCHITECTURE Section 10: adding a tool must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ToolName {
+    /// The Rust compiler that builds every package under test.
+    Rustc,
+    /// The nightly Rust compiler that provides the unstable
+    /// branch-coverage interface of IDEA Section 5.5.
+    RustcBranchCoverage,
+    /// The test runner that supplies inventory and execution.
+    CargoNextest,
+    /// The coverage driver.
+    CargoLlvmCov,
+    /// The mutation driver.
+    CargoMutants,
+}
+
+impl ToolName {
+    /// The stable name used in diagnostics and evidence.
+    #[inline]
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Rustc => "rustc",
+            Self::RustcBranchCoverage => "rustc-branch-coverage",
+            Self::CargoNextest => "cargo-nextest",
+            Self::CargoLlvmCov => "cargo-llvm-cov",
+            Self::CargoMutants => "cargo-mutants",
+        }
+    }
+
+    /// The name the tool reports as the first token of `--version`.
+    #[inline]
+    const fn reported_name(self) -> &'static str {
+        match self {
+            Self::Rustc | Self::RustcBranchCoverage => "rustc",
+            Self::CargoNextest => "cargo-nextest",
+            Self::CargoLlvmCov => "cargo-llvm-cov",
+            Self::CargoMutants => "cargo-mutants",
+        }
+    }
+}
+
+impl fmt::Display for ToolName {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// One pre-release token, such as the `nightly` of `1.98.0-nightly`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PreRelease(String);
+
+impl PreRelease {
+    /// Parses one pre-release token.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the token is empty, longer than
+    /// [`MAX_PRE_RELEASE_BYTES`], or holds a character outside the
+    /// alphanumeric, dot, and dash grammar.
+    #[inline]
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        if text.is_empty() {
+            return Err(Error::Empty {
+                domain: "pre-release",
+            });
+        }
+        if text.len() > MAX_PRE_RELEASE_BYTES {
+            return Err(Error::TooLong {
+                domain: "pre-release",
+                limit: MAX_PRE_RELEASE_BYTES,
+                length: text.len(),
+            });
+        }
+        if let Some(refused) = text.chars().find(|character| {
+            !character.is_ascii_alphanumeric() && !matches!(*character, '.' | '-')
+        }) {
+            return Err(Error::Malformed {
+                domain: "pre-release",
+                detail: format!("character {refused:?} is not allowed in a pre-release"),
+            });
+        }
+        Ok(Self(text.to_owned()))
+    }
+
+    /// The token text.
+    #[inline]
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for PreRelease {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// One tool version.
+///
+/// The three release numbers are decoded rather than retained as text,
+/// so `1.02.0` and `1.2.0` cannot both exist as distinct values that
+/// compare unequal while naming one release. Ordering is the derived
+/// component order, which is release order for every version this
+/// product pins.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a version is exactly its release numbers and pre-release: a new component must break every constructor"
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Version {
+    /// The major release number.
+    pub major: u16,
+    /// The minor release number.
+    pub minor: u16,
+    /// The patch release number.
+    pub patch: u16,
+    /// The pre-release token, when the release carries one.
+    pub pre_release: Option<PreRelease>,
+}
+
+impl Version {
+    /// Parses the canonical `major.minor.patch[-pre]` rendering.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the text does not carry exactly three
+    /// release numbers, a number carries a redundant leading zero or
+    /// exceeds a `u16`, or the pre-release is outside
+    /// [`PreRelease`]'s grammar.
+    #[inline]
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        let (release, pre_release) = match text.split_once('-') {
+            Some((head, tail)) => (head, Some(PreRelease::parse(tail)?)),
+            None => (text, None),
+        };
+        let mut numbers = release.split('.');
+        let (Some(major), Some(minor), Some(patch), None) = (
+            numbers.next(),
+            numbers.next(),
+            numbers.next(),
+            numbers.next(),
+        ) else {
+            return Err(Error::Malformed {
+                domain: "version",
+                detail: "a version carries exactly three dot-separated release numbers".to_owned(),
+            });
+        };
+        Ok(Self {
+            major: release_number(major)?,
+            minor: release_number(minor)?,
+            patch: release_number(patch)?,
+            pre_release,
+        })
+    }
+}
+
+impl fmt::Display for Version {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            major,
+            minor,
+            patch,
+            pre_release,
+        } = self;
+        write!(f, "{major}.{minor}.{patch}")?;
+        pre_release
+            .as_ref()
+            .map_or(Ok(()), |token| write!(f, "-{token}"))
+    }
+}
+
+/// The exact first-line identity reported by one tool probe.
+///
+/// Callers cannot assert a tool name, semantic version, and build
+/// independently: the only constructor accepts the raw `--version`
+/// output together with the logical tool that was probed. It checks
+/// the reported name at that boundary and retains the remaining build
+/// metadata so later policy can compare the whole identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolProbe {
+    /// The logical tool whose report was parsed.
+    tool: ToolName,
+    /// The parsed semantic version token.
+    version: Version,
+    /// The normalized remainder after the version token.
+    build: Option<String>,
+}
+
+impl ToolProbe {
+    /// Parses the first line of one tool's raw `--version` output.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the line has no name and version, the
+    /// reported name does not identify `tool`, the semantic version is
+    /// malformed, or the optional build metadata exceeds
+    /// [`MAX_TOOL_BUILD_BYTES`].
+    #[inline]
+    pub fn parse(tool: ToolName, output: &str) -> Result<Self, Error> {
+        let line = output.lines().next().unwrap_or_default();
+        let mut tokens = line.split_whitespace();
+        let (Some(reported), Some(version)) = (tokens.next(), tokens.next()) else {
+            return Err(Error::Malformed {
+                domain: "tool version probe",
+                detail: format!("{line:?} has no tool name and version"),
+            });
+        };
+        if reported != tool.reported_name() {
+            return Err(Error::Malformed {
+                domain: "tool version probe",
+                detail: format!(
+                    "expected {} to report name {:?}, found {reported:?}",
+                    tool,
+                    tool.reported_name()
+                ),
+            });
+        }
+        let remainder: Vec<&str> = tokens.collect();
+        let build = if remainder.is_empty() {
+            None
+        } else {
+            let found = remainder.join(" ");
+            if found.len() > MAX_TOOL_BUILD_BYTES {
+                return Err(Error::TooLong {
+                    domain: "tool build metadata",
+                    limit: MAX_TOOL_BUILD_BYTES,
+                    length: found.len(),
+                });
+            }
+            Some(found)
+        };
+        Ok(Self {
+            tool,
+            version: Version::parse(version)?,
+            build,
+        })
+    }
+
+    /// The logical tool whose raw report was parsed.
+    #[inline]
+    #[must_use]
+    pub const fn tool(&self) -> ToolName {
+        self.tool
+    }
+
+    /// The semantic version carried by the report.
+    #[inline]
+    #[must_use]
+    pub const fn version(&self) -> &Version {
+        &self.version
+    }
+
+    /// The normalized metadata following the version token, when any.
+    #[inline]
+    #[must_use]
+    pub fn build(&self) -> Option<&str> {
+        self.build.as_deref()
+    }
+}
+
+/// One release number in its canonical spelling.
+fn release_number(text: &str) -> Result<u16, Error> {
+    if text.is_empty() {
+        return Err(Error::Empty {
+            domain: "release number",
+        });
+    }
+    if text.len() > 1 && text.starts_with('0') {
+        return Err(Error::Malformed {
+            domain: "release number",
+            detail: "a release number carries no redundant leading zero".to_owned(),
+        });
+    }
+    text.parse().map_err(|_ignored| Error::Malformed {
+        domain: "release number",
+        detail: format!("{text:?} is not a release number below 65536"),
+    })
+}
+
+/// The pinned versions of every external tool an invocation trusts
+/// (IDEA Section 7).
+///
+/// The keyed carrier makes two versions of one tool unrepresentable,
+/// and keying also fixes the canonical order the run digest reads.
+/// The constructor additionally requires the compiler pin, because
+/// every mode compiles the packages under test and an unpinned
+/// compiler would leave the verdict resting on an unverified
+/// interface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolVersions(BTreeMap<ToolName, ToolIdentity>);
+
+/// The evidence available for one tool version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ToolIdentity {
+    /// A semantic version declared without retaining its raw probe.
+    Declared(Version),
+    /// An exact identity constructed from a raw probe line.
+    Probed(ToolProbe),
+}
+
+impl ToolVersions {
+    /// Builds the pinned table.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a tool is named twice or the compiler is
+    /// not pinned.
+    #[inline]
+    pub fn new(pins: Vec<(ToolName, Version)>) -> Result<Self, Error> {
+        let mut table: BTreeMap<ToolName, ToolIdentity> = BTreeMap::new();
+        for (tool, version) in pins {
+            if table
+                .insert(tool, ToolIdentity::Declared(version))
+                .is_some()
+            {
+                return Err(Error::DuplicateTool { tool });
+            }
+        }
+        Self::finish(table)
+    }
+
+    /// Builds a pinned table exclusively from exact raw probes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when two probes identify the same logical tool
+    /// or the stable compiler probe is absent.
+    #[inline]
+    pub fn from_probes(probes: Vec<ToolProbe>) -> Result<Self, Error> {
+        let mut table: BTreeMap<ToolName, ToolIdentity> = BTreeMap::new();
+        for probe in probes {
+            let tool = probe.tool();
+            if table.insert(tool, ToolIdentity::Probed(probe)).is_some() {
+                return Err(Error::DuplicateTool { tool });
+            }
+        }
+        Self::finish(table)
+    }
+
+    /// Checks the invariants shared by both construction boundaries.
+    fn finish(table: BTreeMap<ToolName, ToolIdentity>) -> Result<Self, Error> {
+        if !table.contains_key(&ToolName::Rustc) {
+            return Err(Error::MissingTool {
+                tool: ToolName::Rustc,
+            });
+        }
+        Ok(Self(table))
+    }
+
+    /// The pinned version of one tool.
+    #[inline]
+    #[must_use]
+    pub fn version(&self, tool: ToolName) -> Option<&Version> {
+        self.0.get(&tool).map(|identity| match identity {
+            ToolIdentity::Declared(version) => version,
+            ToolIdentity::Probed(probe) => probe.version(),
+        })
+    }
+
+    /// The exact parsed probe for one tool, when its raw report was
+    /// retained at construction.
+    #[inline]
+    #[must_use]
+    pub fn exact(&self, tool: ToolName) -> Option<&ToolProbe> {
+        match self.0.get(&tool) {
+            Some(ToolIdentity::Probed(probe)) => Some(probe),
+            Some(ToolIdentity::Declared(_)) | None => None,
+        }
+    }
+
+    /// Every pin in canonical tool order.
+    #[inline]
+    pub fn pins(&self) -> impl Iterator<Item = (ToolName, &Version)> {
+        self.0.iter().map(|(tool, identity)| {
+            let version = match identity {
+                ToolIdentity::Declared(version) => version,
+                ToolIdentity::Probed(probe) => probe.version(),
+            };
+            (*tool, version)
+        })
+    }
+}
+
+/// The recorded repository state one invocation reads and verifies
+/// (ARCHITECTURE Section 4.1).
+///
+/// The checkout tree is recorded for every dispatch, including an
+/// explicit range, because it is the executed bytes and therefore the
+/// input postflight must find unchanged (ARCHITECTURE Section 6.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositorySnapshot {
+    /// The canonical repository root.
+    root: AbsolutePath,
+    /// The recorded initial `HEAD` commit.
+    head: ObjectId,
+    /// The captured current-checkout tree.
+    checkout: ObjectId,
+    /// The Cargo workspace root, relative to the repository root.
+    workspace_root: Subdirectory,
+    /// The effective build configuration.
+    build_configuration: BuildConfiguration,
+    /// The invocation-owned output roots excluded from discovery.
+    excluded_roots: BTreeSet<AbsolutePath>,
+    /// The pinned external-tool versions.
+    tool_versions: ToolVersions,
+}
+
+impl RepositorySnapshot {
+    /// Records one repository state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an invocation-owned output root lies at
+    /// or below the repository root: IDEA Section 5.1 requires child
+    /// build and verification artifacts to land outside the
+    /// repository, so a root inside it would let generated files enter
+    /// source discovery.
+    #[inline]
+    pub fn new(
+        root: AbsolutePath,
+        head: ObjectId,
+        checkout: ObjectId,
+        workspace_root: Subdirectory,
+        build_configuration: BuildConfiguration,
+        excluded_roots: BTreeSet<AbsolutePath>,
+        tool_versions: ToolVersions,
+    ) -> Result<Self, Error> {
+        if let Some(inside) = excluded_roots.iter().find(|path| path.starts_with(&root)) {
+            return Err(Error::OutputRootInsideRepository {
+                root: inside.clone(),
+            });
+        }
+        Ok(Self {
+            root,
+            head,
+            checkout,
+            workspace_root,
+            build_configuration,
+            excluded_roots,
+            tool_versions,
+        })
+    }
+
+    /// The canonical repository root.
+    #[inline]
+    #[must_use]
+    pub const fn root(&self) -> &AbsolutePath {
+        &self.root
+    }
+
+    /// The recorded initial `HEAD` commit.
+    #[inline]
+    #[must_use]
+    pub const fn head(&self) -> ObjectId {
+        self.head
+    }
+
+    /// The captured current-checkout tree.
+    #[inline]
+    #[must_use]
+    pub const fn checkout(&self) -> ObjectId {
+        self.checkout
+    }
+
+    /// The Cargo workspace root, relative to the repository root.
+    #[inline]
+    #[must_use]
+    pub const fn workspace_root(&self) -> &Subdirectory {
+        &self.workspace_root
+    }
+
+    /// The effective build configuration.
+    #[inline]
+    #[must_use]
+    pub const fn build_configuration(&self) -> &BuildConfiguration {
+        &self.build_configuration
+    }
+
+    /// The invocation-owned output roots excluded from discovery, in
+    /// canonical order.
+    #[inline]
+    pub fn excluded_roots(&self) -> impl Iterator<Item = &AbsolutePath> {
+        self.excluded_roots.iter()
+    }
+
+    /// The pinned external-tool versions.
+    #[inline]
+    #[must_use]
+    pub const fn tool_versions(&self) -> &ToolVersions {
+        &self.tool_versions
+    }
+}
+
+/// Repository-identity tests grouped by contract function.
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "tests fail by panicking; the harness reports the message"
+)]
+mod tests {
+    use core::fmt;
+
+    /// A valid object ID rendering used across the groups.
+    const SAMPLE_OID: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// A sink that accepts a fixed number of writes and refuses every
+    /// later one, so a rendering failure lands at a chosen write and
+    /// the propagation of that failure becomes observable.
+    struct RefusingWriter {
+        /// The number of writes still accepted.
+        accepted: usize,
+    }
+
+    #[expect(
+        clippy::missing_trait_methods,
+        reason = "the provided defaults for the remaining methods route through write_str"
+    )]
+    impl fmt::Write for RefusingWriter {
+        fn write_str(&mut self, _text: &str) -> fmt::Result {
+            match self.accepted.checked_sub(1) {
+                Some(remaining) => {
+                    self.accepted = remaining;
+                    Ok(())
+                }
+                None => Err(fmt::Error),
+            }
+        }
+    }
+
+    /// The `Error` rendering contract.
+    mod error_display {
+        use crate::model::repository::{AbsolutePath, Error, ToolName};
+
+        #[test]
+        fn renders_an_empty_value() {
+            assert_eq!(
+                Error::Empty {
+                    domain: "path segment",
+                }
+                .to_string(),
+                "path segment must not be empty"
+            );
+        }
+
+        #[test]
+        fn renders_a_value_above_its_bound() {
+            assert_eq!(
+                Error::TooLong {
+                    domain: "path",
+                    limit: 4096,
+                    length: 4097,
+                }
+                .to_string(),
+                "path is 4097 bytes, above the 4096-byte limit"
+            );
+        }
+
+        #[test]
+        fn renders_a_value_outside_its_grammar() {
+            assert_eq!(
+                Error::Malformed {
+                    domain: "object ID",
+                    detail: "only lowercase hexadecimal digits are accepted".to_owned(),
+                }
+                .to_string(),
+                "object ID is malformed: only lowercase hexadecimal digits are accepted"
+            );
+        }
+
+        #[test]
+        fn renders_an_output_root_inside_the_repository() {
+            let root =
+                AbsolutePath::parse("/home/user/repo/target").expect("the fixture path must parse");
+            assert_eq!(
+                Error::OutputRootInsideRepository { root }.to_string(),
+                "invocation-owned output root /home/user/repo/target lies inside the repository"
+            );
+        }
+
+        #[test]
+        fn renders_a_repeated_tool() {
+            assert_eq!(
+                Error::DuplicateTool {
+                    tool: ToolName::Rustc,
+                }
+                .to_string(),
+                "tool rustc is pinned more than once"
+            );
+        }
+
+        #[test]
+        fn renders_an_absent_tool() {
+            assert_eq!(
+                Error::MissingTool {
+                    tool: ToolName::CargoNextest,
+                }
+                .to_string(),
+                "tool cargo-nextest is not pinned"
+            );
+        }
+    }
+
+    /// The `ObjectId` rendering contract.
+    mod object_id_display {
+        use super::{RefusingWriter, SAMPLE_OID};
+        use crate::model::repository::ObjectId;
+        use core::fmt::{self, Write as _};
+
+        #[test]
+        fn refuses_to_render_past_a_refused_write() {
+            let id = ObjectId::parse(SAMPLE_OID).expect("a canonical ID must parse");
+            let mut sink = RefusingWriter { accepted: 0 };
+            assert_eq!(write!(sink, "{id}"), Err(fmt::Error));
+        }
+    }
+
+    /// The `RepositoryPath` rendering contract.
+    mod repository_path_display {
+        use super::RefusingWriter;
+        use crate::model::repository::RepositoryPath;
+        use core::fmt::{self, Write as _};
+
+        #[test]
+        fn refuses_to_render_past_a_refused_head_write() {
+            let path = RepositoryPath::parse("src/lib.rs").expect("the fixture path must parse");
+            let mut sink = RefusingWriter { accepted: 0 };
+            assert_eq!(write!(sink, "{path}"), Err(fmt::Error));
+        }
+
+        #[test]
+        fn refuses_to_render_past_a_refused_tail_write() {
+            let path = RepositoryPath::parse("src/lib.rs").expect("the fixture path must parse");
+            let mut sink = RefusingWriter { accepted: 1 };
+            assert_eq!(write!(sink, "{path}"), Err(fmt::Error));
+        }
+    }
+
+    /// The `AbsolutePath::relative` contract.
+    mod absolute_path_relative {
+        use crate::model::repository::{AbsolutePath, RepositoryPath};
+
+        #[test]
+        fn reports_the_path_below_the_filesystem_root() {
+            let absolute =
+                AbsolutePath::parse("/home/user/repo").expect("the fixture path must parse");
+            assert_eq!(
+                *absolute.relative(),
+                RepositoryPath::parse("home/user/repo").expect("the fixture path must parse")
+            );
+        }
+    }
+
+    /// The `Subdirectory` rendering contract.
+    mod subdirectory_display {
+        use crate::model::repository::{RepositoryPath, Subdirectory};
+
+        #[test]
+        fn renders_the_root_as_the_current_directory() {
+            assert_eq!(Subdirectory::Root.to_string(), ".");
+        }
+
+        #[test]
+        fn renders_a_directory_below_the_root_as_its_path() {
+            let path = RepositoryPath::parse("crates/core").expect("the fixture path must parse");
+            assert_eq!(Subdirectory::Under(path).to_string(), "crates/core");
+        }
+    }
+
+    /// The `TargetTriple` bound and rendering contracts.
+    mod target_triple_bound {
+        use crate::model::repository::{Error, MAX_TRIPLE_BYTES, TargetTriple};
+
+        #[test]
+        fn accepts_the_longest_triple() {
+            let longest = format!("a-{}", "b".repeat(MAX_TRIPLE_BYTES.wrapping_sub(2)));
+            let triple = TargetTriple::parse(&longest).expect("the longest triple must parse");
+            assert_eq!(triple.text(), longest);
+        }
+
+        #[test]
+        fn rejects_one_byte_past_the_longest_triple() {
+            let length = MAX_TRIPLE_BYTES.wrapping_add(1);
+            assert_eq!(
+                TargetTriple::parse(&format!("a-{}", "b".repeat(length.wrapping_sub(2)))),
+                Err(Error::TooLong {
+                    domain: "target triple",
+                    limit: MAX_TRIPLE_BYTES,
+                    length,
+                })
+            );
+        }
+
+        #[test]
+        fn renders_back_to_the_parsed_text() {
+            let triple =
+                TargetTriple::parse("aarch64-apple-darwin").expect("the fixture triple must parse");
+            assert_eq!(triple.to_string(), "aarch64-apple-darwin");
+        }
+    }
+
+    /// The `Profile` rendering contract.
+    mod profile_display {
+        use crate::model::repository::Profile;
+
+        #[test]
+        fn renders_the_test_profile_as_its_name() {
+            assert_eq!(Profile::Test.to_string(), "test");
+        }
+    }
+
+    /// The `FeatureSelection` rendering contract.
+    mod feature_selection_display {
+        use crate::model::repository::FeatureSelection;
+
+        #[test]
+        fn renders_the_default_selection_as_its_name() {
+            assert_eq!(FeatureSelection::Default.to_string(), "default");
+        }
+    }
+
+    /// The `ToolName::name` and `ToolName` rendering contracts.
+    mod tool_name_name {
+        use crate::model::repository::ToolName;
+
+        #[test]
+        fn names_every_pinned_tool() {
+            assert_eq!(
+                [
+                    ToolName::Rustc,
+                    ToolName::RustcBranchCoverage,
+                    ToolName::CargoNextest,
+                    ToolName::CargoLlvmCov,
+                    ToolName::CargoMutants,
+                ]
+                .map(ToolName::name),
+                [
+                    "rustc",
+                    "rustc-branch-coverage",
+                    "cargo-nextest",
+                    "cargo-llvm-cov",
+                    "cargo-mutants",
+                ]
+            );
+        }
+
+        #[test]
+        fn renders_a_tool_as_its_name() {
+            assert_eq!(ToolName::CargoLlvmCov.to_string(), "cargo-llvm-cov");
+        }
+    }
+
+    /// The `PreRelease::parse` contract.
+    mod pre_release_parse {
+        use crate::model::repository::{Error, MAX_PRE_RELEASE_BYTES, PreRelease};
+
+        #[test]
+        fn accepts_a_token_carrying_a_dot_and_a_dash() {
+            let token = PreRelease::parse("rc.1-2").expect("a dotted token must parse");
+            assert_eq!(token.text(), "rc.1-2");
+        }
+
+        #[test]
+        fn accepts_the_longest_token() {
+            let longest = "a".repeat(MAX_PRE_RELEASE_BYTES);
+            let token = PreRelease::parse(&longest).expect("the longest token must parse");
+            assert_eq!(token.text(), longest);
+        }
+
+        #[test]
+        fn rejects_one_byte_past_the_longest_token() {
+            let length = MAX_PRE_RELEASE_BYTES.wrapping_add(1);
+            assert_eq!(
+                PreRelease::parse(&"a".repeat(length)),
+                Err(Error::TooLong {
+                    domain: "pre-release",
+                    limit: MAX_PRE_RELEASE_BYTES,
+                    length,
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_character_outside_the_grammar() {
+            assert_eq!(
+                PreRelease::parse("night_ly"),
+                Err(Error::Malformed {
+                    domain: "pre-release",
+                    detail: "character '_' is not allowed in a pre-release".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn renders_back_to_the_parsed_text() {
+            let token = PreRelease::parse("nightly").expect("the fixture token must parse");
+            assert_eq!(token.to_string(), "nightly");
+        }
+    }
+
+    /// The `ObjectId::parse` contract.
+    mod object_id_parse {
+        use super::SAMPLE_OID;
+        use crate::model::repository::{Error, ObjectId};
+
+        /// The refusal every wrong-length rendering carries.
+        fn wrong_length() -> Error {
+            Error::Malformed {
+                domain: "object ID",
+                detail: "expected 40 hexadecimal digits".to_owned(),
+            }
+        }
+
+        #[test]
+        fn accepts_forty_lowercase_hexadecimal_digits() {
+            let parsed = ObjectId::parse(SAMPLE_OID).expect("a canonical ID must parse");
+            assert_eq!(parsed.to_string(), SAMPLE_OID);
+        }
+
+        #[test]
+        fn decodes_every_byte() {
+            let parsed = ObjectId::parse(SAMPLE_OID).expect("a canonical ID must parse");
+            assert_eq!(
+                *parsed.bytes(),
+                [
+                    0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89,
+                    0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67
+                ]
+            );
+        }
+
+        #[test]
+        fn rejects_uppercase_so_rendering_inverts_parsing() {
+            assert_eq!(
+                ObjectId::parse("0123456789ABCDEF0123456789abcdef01234567"),
+                Err(Error::Malformed {
+                    domain: "object ID",
+                    detail: "only lowercase hexadecimal digits are accepted".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_non_hexadecimal_digit() {
+            assert_eq!(
+                ObjectId::parse("g123456789abcdef0123456789abcdef01234567"),
+                Err(Error::Malformed {
+                    domain: "object ID",
+                    detail: "only lowercase hexadecimal digits are accepted".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_one_digit_short_of_the_boundary() {
+            let short: String = SAMPLE_OID.chars().take(39).collect();
+            assert_eq!(ObjectId::parse(&short), Err(wrong_length()));
+        }
+
+        #[test]
+        fn rejects_one_digit_past_the_boundary() {
+            assert_eq!(
+                ObjectId::parse(&format!("{SAMPLE_OID}0")),
+                Err(wrong_length())
+            );
+        }
+
+        #[test]
+        fn rejects_a_sha256_length_identifier() {
+            assert_eq!(
+                ObjectId::parse(&format!("{SAMPLE_OID}{SAMPLE_OID}")),
+                Err(wrong_length())
+            );
+        }
+
+        #[test]
+        fn rejects_an_empty_rendering() {
+            assert_eq!(ObjectId::parse(""), Err(wrong_length()));
+        }
+    }
+
+    /// The `PathSegment::parse` contract.
+    mod path_segment_parse {
+        use crate::model::repository::{Error, MAX_SEGMENT_BYTES, PathSegment};
+
+        /// The refusal a character outside the grammar carries.
+        fn refused(character: char) -> Error {
+            Error::Malformed {
+                domain: "path segment",
+                detail: format!("character {character:?} is not allowed in a component"),
+            }
+        }
+
+        #[test]
+        fn accepts_an_ordinary_component() {
+            let segment = PathSegment::parse("lib.rs").expect("an ordinary component must parse");
+            assert_eq!(segment.text(), "lib.rs");
+        }
+
+        #[test]
+        fn accepts_a_leading_dot_that_is_not_a_traversal() {
+            let segment = PathSegment::parse(".gitignore").expect("a dotfile must parse");
+            assert_eq!(segment.text(), ".gitignore");
+        }
+
+        #[test]
+        fn accepts_the_longest_component() {
+            let longest = "a".repeat(MAX_SEGMENT_BYTES);
+            let segment = PathSegment::parse(&longest).expect("the longest component must parse");
+            assert_eq!(segment.text(), longest);
+        }
+
+        #[test]
+        fn rejects_one_byte_past_the_longest_component() {
+            let length = MAX_SEGMENT_BYTES.wrapping_add(1);
+            assert_eq!(
+                PathSegment::parse(&"a".repeat(length)),
+                Err(Error::TooLong {
+                    domain: "path segment",
+                    limit: MAX_SEGMENT_BYTES,
+                    length,
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_an_empty_component() {
+            assert_eq!(
+                PathSegment::parse(""),
+                Err(Error::Empty {
+                    domain: "path segment"
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_the_current_directory_component() {
+            assert_eq!(
+                PathSegment::parse("."),
+                Err(Error::Malformed {
+                    domain: "path segment",
+                    detail: "traversal components are not part of a canonical path".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_the_parent_directory_component() {
+            assert_eq!(
+                PathSegment::parse(".."),
+                Err(Error::Malformed {
+                    domain: "path segment",
+                    detail: "traversal components are not part of a canonical path".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_an_embedded_separator() {
+            assert_eq!(PathSegment::parse("src/lib.rs"), Err(refused('/')));
+        }
+
+        #[test]
+        fn rejects_an_embedded_backslash() {
+            assert_eq!(PathSegment::parse("src\\lib.rs"), Err(refused('\\')));
+        }
+
+        #[test]
+        fn rejects_an_embedded_null_byte() {
+            assert_eq!(PathSegment::parse("lib\u{0}.rs"), Err(refused('\u{0}')));
+        }
+
+        #[test]
+        fn rejects_an_embedded_newline() {
+            assert_eq!(PathSegment::parse("lib\n.rs"), Err(refused('\n')));
+        }
+    }
+
+    /// The `RepositoryPath::parse` contract.
+    mod repository_path_parse {
+        use crate::model::repository::{Error, MAX_PATH_BYTES, RepositoryPath};
+
+        /// The refusal an empty component carries.
+        fn empty_component() -> Error {
+            Error::Empty {
+                domain: "path segment",
+            }
+        }
+
+        #[test]
+        fn accepts_a_nested_path_and_renders_it_back() {
+            let path =
+                RepositoryPath::parse("src/model/repository.rs").expect("a nested path must parse");
+            assert_eq!(path.to_string(), "src/model/repository.rs");
+        }
+
+        #[test]
+        fn accepts_a_single_component_path() {
+            let path = RepositoryPath::parse("Cargo.toml").expect("a root file must parse");
+            assert_eq!(path.to_string(), "Cargo.toml");
+        }
+
+        #[test]
+        fn rejects_an_empty_path() {
+            assert_eq!(RepositoryPath::parse(""), Err(empty_component()));
+        }
+
+        #[test]
+        fn rejects_an_absolute_path() {
+            assert_eq!(RepositoryPath::parse("/src/lib.rs"), Err(empty_component()));
+        }
+
+        #[test]
+        fn rejects_a_trailing_separator() {
+            assert_eq!(RepositoryPath::parse("src/"), Err(empty_component()));
+        }
+
+        #[test]
+        fn rejects_a_doubled_separator() {
+            assert_eq!(RepositoryPath::parse("src//lib.rs"), Err(empty_component()));
+        }
+
+        #[test]
+        fn rejects_a_traversal_component() {
+            assert_eq!(
+                RepositoryPath::parse("src/../lib.rs"),
+                Err(Error::Malformed {
+                    domain: "path segment",
+                    detail: "traversal components are not part of a canonical path".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_one_byte_past_the_longest_path() {
+            let length = MAX_PATH_BYTES.wrapping_add(1);
+            assert_eq!(
+                RepositoryPath::parse(&"a".repeat(length)),
+                Err(Error::TooLong {
+                    domain: "path",
+                    limit: MAX_PATH_BYTES,
+                    length,
+                })
+            );
+        }
+    }
+
+    /// The `RepositoryPath::starts_with` contract.
+    mod repository_path_starts_with {
+        use crate::model::repository::RepositoryPath;
+
+        /// Parses a path the fixture requires to be valid.
+        fn path(text: &str) -> RepositoryPath {
+            RepositoryPath::parse(text).expect("the fixture path must parse")
+        }
+
+        #[test]
+        fn a_path_starts_with_itself() {
+            assert!(path("src/lib.rs").starts_with(&path("src/lib.rs")));
+        }
+
+        #[test]
+        fn a_nested_path_starts_with_its_directory() {
+            assert!(path("src/model/repository.rs").starts_with(&path("src/model")));
+        }
+
+        #[test]
+        fn a_shared_character_prefix_is_not_a_component_prefix() {
+            assert!(!path("srcs/lib.rs").starts_with(&path("src")));
+        }
+
+        #[test]
+        fn a_longer_prefix_never_matches() {
+            assert!(!path("src").starts_with(&path("src/lib.rs")));
+        }
+    }
+
+    /// The `AbsolutePath::parse` contract.
+    mod absolute_path_parse {
+        use crate::model::repository::{AbsolutePath, Error};
+
+        /// The refusal a path that does not begin at the root carries.
+        fn not_absolute() -> Error {
+            Error::Malformed {
+                domain: "absolute path",
+                detail: "an absolute path begins at the filesystem root".to_owned(),
+            }
+        }
+
+        #[test]
+        fn accepts_an_absolute_path_and_renders_it_back() {
+            let path = AbsolutePath::parse("/home/user/repo").expect("an absolute path must parse");
+            assert_eq!(path.to_string(), "/home/user/repo");
+        }
+
+        #[test]
+        fn rejects_a_relative_path() {
+            assert_eq!(AbsolutePath::parse("home/user/repo"), Err(not_absolute()));
+        }
+
+        #[test]
+        fn rejects_an_empty_path() {
+            assert_eq!(AbsolutePath::parse(""), Err(not_absolute()));
+        }
+
+        #[test]
+        fn rejects_the_filesystem_root_itself() {
+            assert_eq!(
+                AbsolutePath::parse("/"),
+                Err(Error::Empty {
+                    domain: "path segment"
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_traversal_component() {
+            assert_eq!(
+                AbsolutePath::parse("/home/../etc"),
+                Err(Error::Malformed {
+                    domain: "path segment",
+                    detail: "traversal components are not part of a canonical path".to_owned(),
+                })
+            );
+        }
+    }
+
+    /// The `TargetTriple::parse` contract.
+    mod target_triple_parse {
+        use crate::model::repository::{Error, TargetTriple};
+
+        /// The refusal a malformed component layout carries.
+        fn bad_components() -> Error {
+            Error::Malformed {
+                domain: "target triple",
+                detail: "a triple has at least two non-empty dash-separated components".to_owned(),
+            }
+        }
+
+        #[test]
+        fn accepts_a_four_component_triple() {
+            let triple = TargetTriple::parse("aarch64-unknown-linux-gnu")
+                .expect("a four-component triple must parse");
+            assert_eq!(triple.text(), "aarch64-unknown-linux-gnu");
+        }
+
+        #[test]
+        fn accepts_the_shortest_two_component_triple() {
+            let triple = TargetTriple::parse("wasm32-wasi").expect("a two-component triple parses");
+            assert_eq!(triple.text(), "wasm32-wasi");
+        }
+
+        #[test]
+        fn rejects_a_single_component() {
+            assert_eq!(TargetTriple::parse("wasm32"), Err(bad_components()));
+        }
+
+        #[test]
+        fn rejects_an_empty_component() {
+            assert_eq!(TargetTriple::parse("x86_64--linux"), Err(bad_components()));
+        }
+
+        #[test]
+        fn rejects_uppercase() {
+            assert_eq!(
+                TargetTriple::parse("X86_64-apple-darwin"),
+                Err(Error::Malformed {
+                    domain: "target triple",
+                    detail: "character 'X' is not allowed in a triple".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_an_empty_triple() {
+            assert_eq!(
+                TargetTriple::parse(""),
+                Err(Error::Empty {
+                    domain: "target triple"
+                })
+            );
+        }
+    }
+
+    /// The `Version::parse` contract.
+    mod version_parse {
+        use crate::model::repository::{Error, PreRelease, Version};
+
+        /// The refusal a wrong release-number count carries.
+        fn wrong_count() -> Error {
+            Error::Malformed {
+                domain: "version",
+                detail: "a version carries exactly three dot-separated release numbers".to_owned(),
+            }
+        }
+
+        #[test]
+        fn accepts_a_release_version() {
+            assert_eq!(
+                Version::parse("1.97.0").expect("a release version must parse"),
+                Version {
+                    major: 1,
+                    minor: 97,
+                    patch: 0,
+                    pre_release: None,
+                }
+            );
+        }
+
+        #[test]
+        fn accepts_a_pre_release_version() {
+            assert_eq!(
+                Version::parse("1.98.0-nightly").expect("a pre-release version must parse"),
+                Version {
+                    major: 1,
+                    minor: 98,
+                    patch: 0,
+                    pre_release: Some(PreRelease::parse("nightly").expect("the token must parse")),
+                }
+            );
+        }
+
+        #[test]
+        fn renders_back_to_the_parsed_text() {
+            let text = "1.98.0-nightly";
+            let version = Version::parse(text).expect("a pre-release version must parse");
+            assert_eq!(version.to_string(), text);
+        }
+
+        #[test]
+        fn accepts_a_lone_zero_component() {
+            assert_eq!(
+                Version::parse("0.9.122").expect("a zero major version must parse"),
+                Version {
+                    major: 0,
+                    minor: 9,
+                    patch: 122,
+                    pre_release: None,
+                }
+            );
+        }
+
+        #[test]
+        fn rejects_two_release_numbers() {
+            assert_eq!(Version::parse("1.97"), Err(wrong_count()));
+        }
+
+        #[test]
+        fn rejects_four_release_numbers() {
+            assert_eq!(Version::parse("1.97.0.1"), Err(wrong_count()));
+        }
+
+        #[test]
+        fn rejects_a_redundant_leading_zero() {
+            assert_eq!(
+                Version::parse("1.07.0"),
+                Err(Error::Malformed {
+                    domain: "release number",
+                    detail: "a release number carries no redundant leading zero".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_release_number_above_the_carrier() {
+            assert_eq!(
+                Version::parse("1.65536.0"),
+                Err(Error::Malformed {
+                    domain: "release number",
+                    detail: "\"65536\" is not a release number below 65536".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn accepts_the_greatest_release_number() {
+            assert_eq!(
+                Version::parse("1.65535.0").expect("the greatest number must parse"),
+                Version {
+                    major: 1,
+                    minor: 0xFFFF,
+                    patch: 0,
+                    pre_release: None,
+                }
+            );
+        }
+
+        #[test]
+        fn rejects_an_empty_pre_release() {
+            assert_eq!(
+                Version::parse("1.97.0-"),
+                Err(Error::Empty {
+                    domain: "pre-release"
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_malformed_major_number() {
+            assert_eq!(
+                Version::parse("01.97.0"),
+                Err(Error::Malformed {
+                    domain: "release number",
+                    detail: "a release number carries no redundant leading zero".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_malformed_patch_number() {
+            assert_eq!(
+                Version::parse("1.97.00"),
+                Err(Error::Malformed {
+                    domain: "release number",
+                    detail: "a release number carries no redundant leading zero".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_an_empty_release_number() {
+            assert_eq!(
+                Version::parse("1..0"),
+                Err(Error::Empty {
+                    domain: "release number"
+                })
+            );
+        }
+    }
+
+    /// The `Version` rendering contract.
+    mod version_display {
+        use super::RefusingWriter;
+        use crate::model::repository::Version;
+        use core::fmt::{self, Write as _};
+
+        #[test]
+        fn refuses_to_render_past_a_refused_write() {
+            let version = Version::parse("1.97.0").expect("the fixture version must parse");
+            let mut sink = RefusingWriter { accepted: 0 };
+            assert_eq!(write!(sink, "{version}"), Err(fmt::Error));
+        }
+    }
+
+    /// The `ToolProbe::parse` contract.
+    mod tool_probe_parse {
+        use crate::model::repository::{Error, MAX_TOOL_BUILD_BYTES, ToolName, ToolProbe};
+
+        #[test]
+        fn accepts_the_nextest_reported_name() {
+            let probe = ToolProbe::parse(ToolName::CargoNextest, "cargo-nextest 0.9.122")
+                .expect("the pinned test-runner report must parse");
+
+            assert_eq!(probe.tool(), ToolName::CargoNextest);
+        }
+
+        #[test]
+        fn accepts_the_mutation_driver_reported_name() {
+            let probe = ToolProbe::parse(ToolName::CargoMutants, "cargo-mutants 25.3.1")
+                .expect("the pinned mutation-driver report must parse");
+
+            assert_eq!(probe.tool(), ToolName::CargoMutants);
+        }
+
+        #[test]
+        fn retains_the_exact_branch_nightly_identity() {
+            let probe = ToolProbe::parse(
+                ToolName::RustcBranchCoverage,
+                "rustc 1.98.0-nightly (14210df0e 2026-05-31)",
+            )
+            .expect("the pinned nightly report must parse");
+
+            assert_eq!(probe.tool(), ToolName::RustcBranchCoverage);
+            assert_eq!(probe.version().to_string(), "1.98.0-nightly");
+            assert_eq!(probe.build(), Some("(14210df0e 2026-05-31)"));
+        }
+
+        #[test]
+        fn retains_an_absent_build_as_a_distinct_state() {
+            let probe = ToolProbe::parse(ToolName::CargoLlvmCov, "cargo-llvm-cov 0.8.7")
+                .expect("the pinned coverage-driver report must parse");
+
+            assert_eq!(probe.version().to_string(), "0.8.7");
+            assert_eq!(probe.build(), None);
+        }
+
+        #[test]
+        fn retains_unexpected_build_metadata_for_policy_to_refuse() {
+            let probe = ToolProbe::parse(
+                ToolName::CargoLlvmCov,
+                "cargo-llvm-cov 0.8.7 (unexpected build)",
+            )
+            .expect("a well-shaped report remains inspectable");
+
+            assert_eq!(probe.build(), Some("(unexpected build)"));
+        }
+
+        #[test]
+        fn rejects_a_different_reported_tool_name() {
+            let error = ToolProbe::parse(ToolName::CargoLlvmCov, "cargo-llvm-cov-fork 0.8.7")
+                .expect_err("a differently named executable must be refused");
+
+            assert_eq!(
+                error,
+                Error::Malformed {
+                    domain: "tool version probe",
+                    detail: concat!(
+                        "expected cargo-llvm-cov to report name ",
+                        "\"cargo-llvm-cov\", found \"cargo-llvm-cov-fork\""
+                    )
+                    .to_owned(),
+                }
+            );
+        }
+
+        #[test]
+        fn rejects_a_line_without_a_version_token() {
+            assert!(
+                ToolProbe::parse(ToolName::CargoLlvmCov, "cargo-llvm-cov").is_err(),
+                "a name alone does not prove a version"
+            );
+        }
+
+        #[test]
+        fn rejects_build_metadata_above_the_bound() {
+            let build = "x".repeat(MAX_TOOL_BUILD_BYTES + 1);
+            let report = format!("cargo-llvm-cov 0.8.7 {build}");
+
+            assert_eq!(
+                ToolProbe::parse(ToolName::CargoLlvmCov, &report),
+                Err(Error::TooLong {
+                    domain: "tool build metadata",
+                    limit: MAX_TOOL_BUILD_BYTES,
+                    length: MAX_TOOL_BUILD_BYTES + 1,
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_malformed_version() {
+            assert!(
+                ToolProbe::parse(ToolName::CargoLlvmCov, "cargo-llvm-cov not-a-version").is_err(),
+                "a tool report must carry a semantic version"
+            );
+        }
+    }
+
+    /// The `ToolVersions::new` contract.
+    mod tool_versions_new {
+        use crate::model::repository::{Error, ToolName, ToolVersions, Version};
+
+        /// Parses a version the fixture requires to be valid.
+        fn version(text: &str) -> Version {
+            Version::parse(text).expect("the fixture version must parse")
+        }
+
+        #[test]
+        fn accepts_the_compiler_pin_alone() {
+            let pins = ToolVersions::new(vec![(ToolName::Rustc, version("1.97.0"))])
+                .expect("the compiler pin alone must build");
+            assert_eq!(pins.version(ToolName::Rustc), Some(&version("1.97.0")));
+        }
+
+        #[test]
+        fn reports_no_version_for_an_unpinned_tool() {
+            let pins = ToolVersions::new(vec![(ToolName::Rustc, version("1.97.0"))])
+                .expect("the compiler pin alone must build");
+            assert_eq!(pins.version(ToolName::CargoMutants), None);
+        }
+
+        #[test]
+        fn orders_pins_canonically_regardless_of_input_order() {
+            let ordered = ToolVersions::new(vec![
+                (ToolName::Rustc, version("1.97.0")),
+                (ToolName::CargoNextest, version("0.9.122")),
+            ])
+            .expect("both pins must build");
+            let reversed = ToolVersions::new(vec![
+                (ToolName::CargoNextest, version("0.9.122")),
+                (ToolName::Rustc, version("1.97.0")),
+            ])
+            .expect("both pins must build");
+            assert_eq!(
+                ordered.pins().collect::<Vec<(ToolName, &Version)>>(),
+                reversed.pins().collect::<Vec<(ToolName, &Version)>>()
+            );
+        }
+
+        #[test]
+        fn rejects_a_repeated_tool() {
+            assert_eq!(
+                ToolVersions::new(vec![
+                    (ToolName::Rustc, version("1.97.0")),
+                    (ToolName::Rustc, version("1.98.0")),
+                ]),
+                Err(Error::DuplicateTool {
+                    tool: ToolName::Rustc
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_table_without_the_compiler() {
+            assert_eq!(
+                ToolVersions::new(vec![(ToolName::CargoNextest, version("0.9.122"))]),
+                Err(Error::MissingTool {
+                    tool: ToolName::Rustc
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_an_empty_table() {
+            assert_eq!(
+                ToolVersions::new(Vec::new()),
+                Err(Error::MissingTool {
+                    tool: ToolName::Rustc
+                })
+            );
+        }
+    }
+
+    /// The `ToolVersions::from_probes` contract.
+    mod tool_versions_from_probes {
+        use crate::model::repository::{Error, ToolName, ToolProbe, ToolVersions, Version};
+
+        /// Parses one exact report the fixture requires to be valid.
+        fn probe(tool: ToolName, report: &str) -> ToolProbe {
+            ToolProbe::parse(tool, report).expect("the fixture report must parse")
+        }
+
+        /// The exact stable compiler report required by every table.
+        fn compiler() -> ToolProbe {
+            probe(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+        }
+
+        #[test]
+        fn exposes_only_raw_line_probes_as_exact() {
+            let exact = ToolVersions::from_probes(vec![compiler()])
+                .expect("the exact compiler table must build");
+            let declared = ToolVersions::new(vec![(
+                ToolName::Rustc,
+                Version::parse("1.97.0").expect("the version must parse"),
+            )])
+            .expect("the declared compiler table must build");
+
+            assert!(exact.exact(ToolName::Rustc).is_some());
+            assert_eq!(
+                declared.version(ToolName::Rustc),
+                exact.version(ToolName::Rustc)
+            );
+            assert_eq!(
+                exact.pins().collect::<Vec<(ToolName, &Version)>>(),
+                vec![(
+                    ToolName::Rustc,
+                    exact
+                        .version(ToolName::Rustc)
+                        .expect("the exact table must contain rustc"),
+                )]
+            );
+            assert_eq!(declared.exact(ToolName::Rustc), None);
+        }
+
+        #[test]
+        fn keeps_stable_and_branch_compilers_distinct() {
+            let pins = ToolVersions::from_probes(vec![
+                compiler(),
+                probe(
+                    ToolName::RustcBranchCoverage,
+                    "rustc 1.98.0-nightly (14210df0e 2026-05-31)",
+                ),
+            ])
+            .expect("two logical rustc probes must coexist");
+
+            assert!(pins.exact(ToolName::Rustc).is_some());
+            assert!(pins.exact(ToolName::RustcBranchCoverage).is_some());
+        }
+
+        #[test]
+        fn rejects_contradictory_probes_for_one_logical_tool() {
+            assert_eq!(
+                ToolVersions::from_probes(vec![
+                    compiler(),
+                    probe(ToolName::Rustc, "rustc 1.98.0 (aaaaaaaaa 2026-08-01)"),
+                ]),
+                Err(Error::DuplicateTool {
+                    tool: ToolName::Rustc
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_an_exact_table_without_the_stable_compiler() {
+            assert_eq!(
+                ToolVersions::from_probes(vec![probe(
+                    ToolName::CargoLlvmCov,
+                    "cargo-llvm-cov 0.8.7",
+                )]),
+                Err(Error::MissingTool {
+                    tool: ToolName::Rustc
+                })
+            );
+        }
+    }
+
+    /// The `RepositorySnapshot::new` contract.
+    #[expect(
+        clippy::single_call_fn,
+        reason = "each fixture helper names one snapshot component so the constructor call reads as its contract"
+    )]
+    mod repository_snapshot_new {
+        use crate::model::repository::{
+            AbsolutePath, BuildConfiguration, Error, FeatureSelection, ObjectId, Profile,
+            RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolVersions, Version,
+        };
+        use std::collections::BTreeSet;
+
+        /// Parses an absolute path the fixture requires to be valid.
+        fn absolute(text: &str) -> AbsolutePath {
+            AbsolutePath::parse(text).expect("the fixture path must parse")
+        }
+
+        /// The fixture object ID.
+        fn object_id() -> ObjectId {
+            ObjectId::parse("0123456789abcdef0123456789abcdef01234567")
+                .expect("the fixture ID must parse")
+        }
+
+        /// The fixture build configuration.
+        fn configuration() -> BuildConfiguration {
+            BuildConfiguration {
+                target: TargetTriple::parse("aarch64-apple-darwin")
+                    .expect("the fixture triple must parse"),
+                profile: Profile::Test,
+                features: FeatureSelection::Default,
+            }
+        }
+
+        /// The fixture tool pins.
+        fn pins() -> ToolVersions {
+            ToolVersions::new(vec![(
+                ToolName::Rustc,
+                Version::parse("1.97.0").expect("the fixture version must parse"),
+            )])
+            .expect("the fixture pins must build")
+        }
+
+        /// Records a snapshot with the given excluded output roots.
+        fn snapshot(excluded: BTreeSet<AbsolutePath>) -> Result<RepositorySnapshot, Error> {
+            RepositorySnapshot::new(
+                absolute("/home/user/repo"),
+                object_id(),
+                object_id(),
+                Subdirectory::Root,
+                configuration(),
+                excluded,
+                pins(),
+            )
+        }
+
+        #[test]
+        fn accepts_an_output_root_outside_the_repository() {
+            let recorded = snapshot(BTreeSet::from([absolute("/tmp/isolator/build")]))
+                .expect("an outside output root must record");
+            assert_eq!(
+                recorded.excluded_roots().collect::<Vec<&AbsolutePath>>(),
+                vec![&absolute("/tmp/isolator/build")]
+            );
+        }
+
+        #[test]
+        fn accepts_no_output_roots() {
+            let recorded = snapshot(BTreeSet::new()).expect("an empty exclusion set must record");
+            assert_eq!(recorded.excluded_roots().next(), None);
+        }
+
+        #[test]
+        fn exposes_every_recorded_component() {
+            let recorded = snapshot(BTreeSet::new()).expect("the fixture snapshot must record");
+
+            assert_eq!(recorded.root().to_string(), "/home/user/repo");
+            assert_eq!(recorded.head().to_string(), super::SAMPLE_OID);
+            assert_eq!(recorded.checkout().to_string(), super::SAMPLE_OID);
+            assert_eq!(recorded.workspace_root(), &Subdirectory::Root);
+            assert_eq!(
+                recorded.build_configuration().target.to_string(),
+                "aarch64-apple-darwin"
+            );
+            assert_eq!(recorded.build_configuration().profile, Profile::Test);
+            assert_eq!(
+                recorded.build_configuration().features,
+                FeatureSelection::Default
+            );
+            assert_eq!(
+                recorded
+                    .tool_versions()
+                    .version(ToolName::Rustc)
+                    .map(ToString::to_string)
+                    .as_deref(),
+                Some("1.97.0")
+            );
+        }
+
+        #[test]
+        fn accepts_a_sibling_that_only_shares_a_component_prefix() {
+            let recorded = snapshot(BTreeSet::from([absolute("/home/user/repository")]))
+                .expect("a sibling directory must record");
+            assert_eq!(
+                recorded.excluded_roots().collect::<Vec<&AbsolutePath>>(),
+                vec![&absolute("/home/user/repository")]
+            );
+        }
+
+        #[test]
+        fn rejects_an_output_root_below_the_repository_root() {
+            assert_eq!(
+                snapshot(BTreeSet::from([absolute("/home/user/repo/target")])),
+                Err(Error::OutputRootInsideRepository {
+                    root: absolute("/home/user/repo/target")
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_an_output_root_equal_to_the_repository_root() {
+            assert_eq!(
+                snapshot(BTreeSet::from([absolute("/home/user/repo")])),
+                Err(Error::OutputRootInsideRepository {
+                    root: absolute("/home/user/repo")
+                })
+            );
+        }
+    }
+}
+
+/// Property tests for repository identity, grouped by contract
+/// function.
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "property tests fail by panicking; the harness reports the message"
+)]
+mod proptests {
+    /// The `ObjectId::parse` contract.
+    mod object_id_parse {
+        use crate::model::repository::{OBJECT_ID_BYTES, ObjectId};
+        use core::fmt::Write as _;
+        use proptest::array::uniform20;
+        use proptest::num::u8;
+        use proptest::prelude::{prop_assert_eq, proptest};
+        use proptest::string::string_regex;
+
+        proptest! {
+            #[test]
+            fn rendering_inverts_parsing(
+                text in string_regex("[0-9a-f]{40}").expect("the pattern must compile")
+            ) {
+                let parsed = ObjectId::parse(&text).expect("a canonical ID must parse");
+                prop_assert_eq!(parsed.to_string(), text);
+            }
+
+            #[test]
+            fn parsing_inverts_rendering(digest in uniform20(u8::ANY)) {
+                let mut rendered = String::with_capacity(OBJECT_ID_BYTES);
+                for byte in &digest {
+                    write!(&mut rendered, "{byte:02x}")
+                        .expect("writing to a string cannot fail");
+                }
+                let parsed = ObjectId::parse(&rendered).expect("a rendered ID must parse");
+                prop_assert_eq!(*parsed.bytes(), digest);
+            }
+        }
+    }
+
+    /// The `RepositoryPath::parse` contract.
+    mod repository_path_parse {
+        use crate::model::repository::RepositoryPath;
+        use proptest::collection::vec;
+        use proptest::prelude::{prop_assert, prop_assert_eq, proptest};
+        use proptest::string::string_regex;
+
+        /// The greatest component count the generators build.
+        const MAX_COMPONENTS: usize = 5;
+
+        proptest! {
+            #[test]
+            fn rendering_inverts_parsing(
+                text in string_regex("[a-z]{1,8}(/[a-z]{1,8}){0,4}")
+                    .expect("the pattern must compile")
+            ) {
+                let parsed = RepositoryPath::parse(&text).expect("a canonical path must parse");
+                prop_assert_eq!(parsed.to_string(), text);
+            }
+
+            #[test]
+            fn every_component_prefix_is_a_path_prefix(
+                components in vec(
+                    string_regex("[a-z]{1,8}").expect("the pattern must compile"),
+                    1..=MAX_COMPONENTS,
+                ),
+                requested in 1..=MAX_COMPONENTS,
+            ) {
+                let full = RepositoryPath::parse(&components.join("/"))
+                    .expect("a canonical path must parse");
+                let taken = requested.min(components.len());
+                let head: Vec<String> = components.into_iter().take(taken).collect();
+                let prefix = RepositoryPath::parse(&head.join("/"))
+                    .expect("a canonical prefix must parse");
+                prop_assert!(full.starts_with(&prefix));
+            }
+        }
+    }
+
+    /// The `Version::parse` contract.
+    mod version_parse {
+        use crate::model::repository::Version;
+        use proptest::prelude::{prop_assert_eq, proptest};
+
+        /// The greatest release number the generators build.
+        const MAX_NUMBER: u16 = 1000;
+
+        proptest! {
+            #[test]
+            fn rendering_inverts_parsing(
+                major in 0..MAX_NUMBER,
+                minor in 0..MAX_NUMBER,
+                patch in 0..MAX_NUMBER,
+            ) {
+                let text = format!("{major}.{minor}.{patch}");
+                let parsed = Version::parse(&text).expect("a canonical version must parse");
+                prop_assert_eq!(parsed.to_string(), text);
+            }
+        }
+    }
+}

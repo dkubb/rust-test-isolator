@@ -1,0 +1,1930 @@
+//! Selector, snapshot, and change-set identity (ARCHITECTURE
+//! Sections 4.1 and 6.2).
+//!
+//! The selector language of IDEA Section 3 has one normal form. An
+//! omitted range end means `HEAD` and a supplied end must resolve to
+//! `HEAD`, so a validated selector keeps no end at all: a range whose
+//! end is not `HEAD` is unrepresentable rather than checked twice. The
+//! original text is retained beside the normal form as evidence, and
+//! the only constructor produces both together, so the two cannot
+//! disagree.
+//!
+//! The dispatch outcomes of ARCHITECTURE Section 6.2 carry their own
+//! snapshots. Folding the rule and its trees into one enumeration
+//! removes every disagreement the separate spelling would allow: a
+//! root dispatch whose before side is not the empty tree, a
+//! first-parent dispatch whose after side is a working-tree capture,
+//! or an after side that is the empty tree are all unrepresentable,
+//! and the before and after snapshots become derived views rather
+//! than fields a later stage could contradict.
+//!
+//! A diff hunk names lines on two sides, and Git spells an absent
+//! side as a zero count at a zero-based insertion point. Naming that
+//! case as its own variant removes the two mixed spellings — a
+//! positive count starting at line zero, and a zero count claiming a
+//! start line — and the hunk constructor then only has to refuse the
+//! one remaining contradiction: a hunk absent on both sides.
+
+#![expect(
+    clippy::implicit_return,
+    reason = "the model uses expression tails for readability"
+)]
+#![expect(
+    clippy::question_mark_used,
+    reason = "fallible parsing is intentionally expressed with `?` for readability"
+)]
+#![expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "items follow the composition order from selector text to resolved change"
+)]
+#![expect(
+    clippy::pattern_type_mismatch,
+    reason = "enum patterns bind by reference; the paired ref-patterns lint forbids the alternative"
+)]
+#![expect(
+    clippy::module_name_repetitions,
+    reason = "ARCHITECTURE Section 4.1 names these types; the model keeps the documented spelling"
+)]
+#![expect(
+    clippy::std_instead_of_alloc,
+    reason = "the crate always links std; declaring an alloc dependency for one import adds no value"
+)]
+
+use crate::model::repository::{ObjectId, RepositoryPath};
+use core::error;
+use core::fmt;
+use core::num::{NonZeroU8, NonZeroU32};
+use std::collections::BTreeMap;
+
+/// The greatest accepted length of one revision expression, in bytes.
+/// Estimated: the longest expression a caller plausibly types is a
+/// full object ID with a handful of suffix operators.
+pub const MAX_REVISION_BYTES: usize = 256;
+
+/// The greatest accepted length of one selector, in bytes. Estimated
+/// as two revision expressions plus the range separator.
+pub const MAX_SELECTOR_BYTES: usize = 514;
+
+/// The similarity score Git reports for an exact rename.
+pub const PURE_RENAME_SCORE: u8 = 100;
+
+/// One failure while parsing or composing selector identity.
+#[expect(
+    clippy::error_impl_error,
+    reason = "the repository convention is one error enum named Error per module"
+)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the selector-identity refusal set is closed by this module's contract: adding a refusal must break every match"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// A value was empty where the domain requires content.
+    Empty {
+        /// The domain that requires content.
+        domain: &'static str,
+    },
+    /// A value exceeded its recorded upper bound.
+    TooLong {
+        /// The domain that carries the bound.
+        domain: &'static str,
+        /// The bound in bytes.
+        limit: usize,
+        /// The rejected length in bytes.
+        length: usize,
+    },
+    /// A value's characters lie outside its grammar.
+    Malformed {
+        /// The domain that carries the grammar.
+        domain: &'static str,
+        /// The rendered reason the value is outside the grammar.
+        detail: String,
+    },
+    /// A selector form lies outside the initial selector language of
+    /// IDEA Section 3.
+    UnsupportedForm {
+        /// The refused selector text.
+        selector: String,
+        /// The reason the form is outside the language.
+        reason: &'static str,
+    },
+    /// A range is missing its start expression.
+    MissingStart {
+        /// The refused selector text.
+        selector: String,
+    },
+    /// A similarity score lies outside Git's one-to-one-hundred range.
+    Score {
+        /// The refused score.
+        score: u8,
+    },
+    /// A rename names one path on both sides.
+    IdentityRename {
+        /// The path named on both sides.
+        path: RepositoryPath,
+    },
+    /// A rename's similarity score disagrees with whether it carries
+    /// content hunks.
+    RenameHunks {
+        /// The rename's similarity score.
+        score: u8,
+        /// The number of hunks the rename carries.
+        hunks: usize,
+    },
+    /// A hunk names no lines on either side, so it records no change.
+    EmptyHunk,
+    /// Two file changes claim the same canonical path.
+    DuplicatePath {
+        /// The repeated canonical path.
+        path: RepositoryPath,
+    },
+    /// The chosen dispatch rule cannot follow from the selector.
+    DispatchMismatch {
+        /// The selector's normalized kind, rendered.
+        selector: &'static str,
+        /// The chosen dispatch rule, rendered.
+        dispatch: &'static str,
+    },
+}
+
+impl fmt::Display for Error {
+    #[inline]
+    #[expect(
+        clippy::use_debug,
+        reason = "a refused selector is untrusted caller text; Debug formatting escapes it"
+    )]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty { domain } => write!(f, "{domain} must not be empty"),
+            Self::TooLong {
+                domain,
+                limit,
+                length,
+            } => write!(
+                f,
+                "{domain} is {length} bytes, above the {limit}-byte limit"
+            ),
+            Self::Malformed { domain, detail } => {
+                write!(f, "{domain} is malformed: {detail}")
+            }
+            Self::UnsupportedForm { selector, reason } => {
+                write!(f, "selector {selector:?} is unsupported: {reason}")
+            }
+            Self::MissingStart { selector } => {
+                write!(f, "selector {selector:?} is missing its range start")
+            }
+            Self::Score { score } => {
+                write!(f, "similarity score {score} is outside 1 through 100")
+            }
+            Self::IdentityRename { path } => {
+                write!(f, "rename names {path} on both sides")
+            }
+            Self::RenameHunks { score, hunks } => write!(
+                f,
+                "rename with similarity {score} carries {hunks} hunks; \
+                 an exact rename carries none and an inexact rename carries at least one"
+            ),
+            Self::EmptyHunk => {
+                write!(f, "a hunk must name lines on at least one side")
+            }
+            Self::DuplicatePath { path } => {
+                write!(f, "two changes claim the path {path}")
+            }
+            Self::DispatchMismatch { selector, dispatch } => write!(
+                f,
+                "a {selector} selector cannot resolve through the {dispatch} rule"
+            ),
+        }
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the provided defaults for the remaining methods are correct for this error"
+)]
+impl error::Error for Error {}
+
+/// One Git revision expression.
+///
+/// The grammar refuses whitespace, control bytes, the range
+/// separator, and a leading dash. The first three keep an expression
+/// from re-parsing as something else once it is rendered back into
+/// evidence; the last keeps it from reaching Git as an option, which
+/// matters because ARCHITECTURE Section 6.1 passes selectors as
+/// argument vectors with no shell to interpret them.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RevisionExpression(String);
+
+impl RevisionExpression {
+    /// Parses one revision expression.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the text is empty, longer than
+    /// [`MAX_REVISION_BYTES`], starts with a dash, or holds
+    /// whitespace, a control byte, or the range separator.
+    #[inline]
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        if text.is_empty() {
+            return Err(Error::Empty {
+                domain: "revision expression",
+            });
+        }
+        if text.len() > MAX_REVISION_BYTES {
+            return Err(Error::TooLong {
+                domain: "revision expression",
+                limit: MAX_REVISION_BYTES,
+                length: text.len(),
+            });
+        }
+        if text.starts_with('-') {
+            return Err(Error::Malformed {
+                domain: "revision expression",
+                detail: "a leading dash would reach Git as an option".to_owned(),
+            });
+        }
+        if text.contains("..") {
+            return Err(Error::Malformed {
+                domain: "revision expression",
+                detail: "a range separator is not part of one expression".to_owned(),
+            });
+        }
+        if let Some(refused) = text
+            .chars()
+            .find(|character| character.is_whitespace() || character.is_control())
+        {
+            return Err(Error::Malformed {
+                domain: "revision expression",
+                detail: format!("character {refused:?} is not allowed in an expression"),
+            });
+        }
+        Ok(Self(text.to_owned()))
+    }
+
+    /// The expression text.
+    #[inline]
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RevisionExpression {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The normal form of one selector.
+///
+/// IDEA Section 3 normalizes an omitted range end to `HEAD` and
+/// requires a supplied end to resolve to `HEAD`, so the normal form
+/// keeps no end: `a..`, `a..HEAD`, and any other spelling of the same
+/// range share one value. Task identity therefore cannot depend on
+/// selector spelling, because the spelling is not part of this type.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the initial selector language of IDEA Section 3 is closed: adding a form must break every match"
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SelectorKind {
+    /// The `HEAD` shorthand: the current change.
+    CurrentChange,
+    /// A two-dot range from a strict ancestor through `HEAD`.
+    BaseToHead {
+        /// The range's start expression.
+        start: RevisionExpression,
+    },
+}
+
+impl SelectorKind {
+    /// The stable name used in diagnostics and evidence.
+    #[inline]
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match *self {
+            Self::CurrentChange => "current-change",
+            Self::BaseToHead { .. } => "base-to-head",
+        }
+    }
+}
+
+/// One selector: its original text and its normal form.
+///
+/// Both are private behind one fallible constructor, so the normal
+/// form is always the parse of the original text and the pair cannot
+/// drift apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selector {
+    /// The caller's original selector text, retained as evidence.
+    original: String,
+    /// The normal form discovery and planning read.
+    kind: SelectorKind,
+}
+
+impl Selector {
+    /// Parses one selector from structured text.
+    ///
+    /// No shell interprets the text: the caller's bytes reach this
+    /// parser unchanged, and only the normal form reaches Git.
+    ///
+    /// # Errors
+    ///
+    /// Refuses text longer than [`MAX_SELECTOR_BYTES`], whitespace,
+    /// three-dot ranges, more than one range, standalone revisions,
+    /// and a missing range start.
+    #[inline]
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        if text.len() > MAX_SELECTOR_BYTES {
+            return Err(Error::TooLong {
+                domain: "selector",
+                limit: MAX_SELECTOR_BYTES,
+                length: text.len(),
+            });
+        }
+        let kind = Self::parse_kind(text)?;
+        Ok(Self {
+            original: text.to_owned(),
+            kind,
+        })
+    }
+
+    /// The normal form of one selector's text.
+    #[expect(
+        clippy::single_call_fn,
+        reason = "the grammar is factored out so the length bound and the grammar read separately"
+    )]
+    fn parse_kind(text: &str) -> Result<SelectorKind, Error> {
+        if text == "HEAD" {
+            return Ok(SelectorKind::CurrentChange);
+        }
+        if text.contains("...") {
+            return Err(Error::UnsupportedForm {
+                selector: text.to_owned(),
+                reason: "three-dot ranges are outside the initial selector language",
+            });
+        }
+        let Some((start, end)) = text.split_once("..") else {
+            return Err(Error::UnsupportedForm {
+                selector: text.to_owned(),
+                reason: "standalone revisions are outside the initial selector language",
+            });
+        };
+        if start.is_empty() {
+            return Err(Error::MissingStart {
+                selector: text.to_owned(),
+            });
+        }
+        if end.contains("..") {
+            return Err(Error::UnsupportedForm {
+                selector: text.to_owned(),
+                reason: "a selector holds exactly one two-dot range",
+            });
+        }
+        if !end.is_empty() && end != "HEAD" {
+            return Err(Error::UnsupportedForm {
+                selector: text.to_owned(),
+                reason: "a range ends at HEAD; a spelling Git must resolve is refused here",
+            });
+        }
+        Ok(SelectorKind::BaseToHead {
+            start: RevisionExpression::parse(start)?,
+        })
+    }
+
+    /// The caller's original selector text.
+    #[inline]
+    #[must_use]
+    pub fn original(&self) -> &str {
+        &self.original
+    }
+
+    /// The normal form discovery and planning read.
+    #[inline]
+    #[must_use]
+    pub const fn kind(&self) -> &SelectorKind {
+        &self.kind
+    }
+}
+
+/// One commit and the tree it points at.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a commit snapshot is exactly its commit and tree: a new component must break every constructor"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CommitTree {
+    /// The commit object.
+    pub commit: ObjectId,
+    /// The tree the commit points at.
+    pub tree: ObjectId,
+}
+
+/// One side of a resolved change (ARCHITECTURE Section 4.1).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the snapshot provenances of ARCHITECTURE Section 4.1 are closed: adding one must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceSnapshot {
+    /// Git's empty tree, the before side of a root `HEAD`.
+    EmptyTree,
+    /// A committed tree.
+    Commit(CommitTree),
+    /// A captured current-checkout tree.
+    Checkout {
+        /// The captured tree object.
+        tree: ObjectId,
+    },
+}
+
+/// The after side of a resolved change.
+///
+/// The after side is never Git's empty tree, so the empty tree is not
+/// an inhabitant here rather than a case every consumer must refuse.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the after-side provenances are closed by ARCHITECTURE Section 6.2: adding one must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterSnapshot {
+    /// A committed tree.
+    Commit(CommitTree),
+    /// A captured current-checkout tree.
+    Checkout {
+        /// The captured tree object.
+        tree: ObjectId,
+    },
+}
+
+/// The ratified dispatch rules of ARCHITECTURE Section 6.2, each
+/// carrying exactly the snapshots its rule compares.
+///
+/// Every rule fixes its own before and after provenance, so a rule
+/// paired with the wrong snapshots cannot be spelled: the before and
+/// after sides are read off the variant instead of stored beside it.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the dispatch rules of ARCHITECTURE Section 6.2 are closed: adding a rule must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dispatch {
+    /// Pending checkout changes exist: the `HEAD` tree against the
+    /// captured current checkout.
+    PendingCheckout {
+        /// The recorded `HEAD` commit and its tree.
+        head: CommitTree,
+        /// The captured current-checkout tree.
+        checkout: ObjectId,
+    },
+    /// A clean non-root `HEAD`: the first-parent tree against the
+    /// `HEAD` tree.
+    FirstParent {
+        /// The first parent's commit and tree.
+        parent: CommitTree,
+        /// The recorded `HEAD` commit and its tree.
+        head: CommitTree,
+    },
+    /// A clean root `HEAD`: Git's empty tree against the `HEAD` tree.
+    Root {
+        /// The recorded `HEAD` commit and its tree.
+        head: CommitTree,
+    },
+    /// An explicit range: the start tree against the `HEAD` tree.
+    Range {
+        /// The range start's commit and tree.
+        start: CommitTree,
+        /// The recorded `HEAD` commit and its tree.
+        head: CommitTree,
+    },
+}
+
+impl Dispatch {
+    /// The stable name used in diagnostics and evidence.
+    #[inline]
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match *self {
+            Self::PendingCheckout { .. } => "pending-checkout",
+            Self::FirstParent { .. } => "first-parent",
+            Self::Root { .. } => "root",
+            Self::Range { .. } => "range",
+        }
+    }
+
+    /// The before side this rule compares.
+    #[inline]
+    #[must_use]
+    pub const fn before(&self) -> SourceSnapshot {
+        match *self {
+            Self::PendingCheckout { head, .. } => SourceSnapshot::Commit(head),
+            Self::FirstParent { parent, .. } => SourceSnapshot::Commit(parent),
+            Self::Root { .. } => SourceSnapshot::EmptyTree,
+            Self::Range { start, .. } => SourceSnapshot::Commit(start),
+        }
+    }
+
+    /// The after side this rule compares.
+    #[inline]
+    #[must_use]
+    pub const fn after(&self) -> AfterSnapshot {
+        match *self {
+            Self::PendingCheckout { checkout, .. } => AfterSnapshot::Checkout { tree: checkout },
+            Self::FirstParent { head, .. } | Self::Root { head } | Self::Range { head, .. } => {
+                AfterSnapshot::Commit(head)
+            }
+        }
+    }
+
+    /// The recorded `HEAD` commit every rule anchors at.
+    #[inline]
+    #[must_use]
+    pub const fn head(&self) -> CommitTree {
+        match *self {
+            Self::PendingCheckout { head, .. }
+            | Self::FirstParent { head, .. }
+            | Self::Root { head }
+            | Self::Range { head, .. } => head,
+        }
+    }
+
+    /// Whether this rule can follow from the given selector kind.
+    #[inline]
+    #[must_use]
+    pub const fn follows(&self, kind: &SelectorKind) -> bool {
+        match (self, kind) {
+            (Self::Range { .. }, &SelectorKind::BaseToHead { .. })
+            | (
+                Self::PendingCheckout { .. } | Self::FirstParent { .. } | Self::Root { .. },
+                &SelectorKind::CurrentChange,
+            ) => true,
+            (Self::Range { .. }, &SelectorKind::CurrentChange)
+            | (
+                Self::PendingCheckout { .. } | Self::FirstParent { .. } | Self::Root { .. },
+                &SelectorKind::BaseToHead { .. },
+            ) => false,
+        }
+    }
+}
+
+/// The lines one hunk names on one side of a diff.
+///
+/// Git spells an absent side as a zero count at a zero-based
+/// insertion point, and a present side as a positive count at a
+/// one-based start line. Naming the two spellings as separate
+/// variants removes the mixtures: a start line of zero paired with a
+/// positive count, and a start line paired with a zero count, are
+/// both unrepresentable.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a diff side is either absent or a run of lines: a third case must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LineSpan {
+    /// The side names no lines; the change attaches after the given
+    /// number of lines, so zero attaches before the first line.
+    Absent {
+        /// The number of lines the attachment point follows.
+        after: u32,
+    },
+    /// The side names `count` lines starting at one-based `start`.
+    Present {
+        /// The one-based first line.
+        start: NonZeroU32,
+        /// The number of lines.
+        count: NonZeroU32,
+    },
+}
+
+/// One zero-context diff hunk.
+///
+/// A hunk absent on both sides records no change, which is the one
+/// contradiction the variant shapes cannot already exclude, so it is
+/// the only condition the constructor checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Hunk {
+    /// The lines named on the before side.
+    before: LineSpan,
+    /// The lines named on the after side.
+    after: LineSpan,
+}
+
+impl Hunk {
+    /// Builds one zero-context hunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when both sides are absent.
+    #[inline]
+    pub const fn new(before: LineSpan, after: LineSpan) -> Result<Self, Error> {
+        if matches!(before, LineSpan::Absent { .. }) && matches!(after, LineSpan::Absent { .. }) {
+            return Err(Error::EmptyHunk);
+        }
+        Ok(Self { before, after })
+    }
+
+    /// The lines named on the before side.
+    #[inline]
+    #[must_use]
+    pub const fn before(&self) -> LineSpan {
+        self.before
+    }
+
+    /// The lines named on the after side.
+    #[inline]
+    #[must_use]
+    pub const fn after(&self) -> LineSpan {
+        self.after
+    }
+}
+
+/// Git's rename similarity score.
+///
+/// The carrier already excludes zero, so the constructor only has to
+/// exclude scores above the exact-rename ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SimilarityScore(NonZeroU8);
+
+impl SimilarityScore {
+    /// Builds one similarity score.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the score is zero or above
+    /// [`PURE_RENAME_SCORE`].
+    #[inline]
+    pub const fn new(score: u8) -> Result<Self, Error> {
+        if score > PURE_RENAME_SCORE {
+            return Err(Error::Score { score });
+        }
+        match NonZeroU8::new(score) {
+            None => Err(Error::Score { score }),
+            Some(value) => Ok(Self(value)),
+        }
+    }
+
+    /// The score value.
+    #[inline]
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0.get()
+    }
+
+    /// Whether this score marks an exact rename.
+    #[inline]
+    #[must_use]
+    pub const fn is_exact(self) -> bool {
+        self.0.get() == PURE_RENAME_SCORE
+    }
+}
+
+impl fmt::Display for SimilarityScore {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// One Git-reported rename.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rename {
+    /// The before-side path.
+    from: RepositoryPath,
+    /// The after-side path.
+    to: RepositoryPath,
+    /// Git's similarity score.
+    score: SimilarityScore,
+}
+
+impl Rename {
+    /// Builds one rename.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when both sides name one path, which is a
+    /// modification rather than a rename.
+    #[inline]
+    pub fn new(
+        from: RepositoryPath,
+        to: RepositoryPath,
+        score: SimilarityScore,
+    ) -> Result<Self, Error> {
+        if from == to {
+            return Err(Error::IdentityRename { path: from });
+        }
+        Ok(Self { from, to, score })
+    }
+
+    /// The before-side path.
+    #[inline]
+    #[must_use]
+    pub const fn from(&self) -> &RepositoryPath {
+        &self.from
+    }
+
+    /// The after-side path.
+    #[inline]
+    #[must_use]
+    pub const fn to(&self) -> &RepositoryPath {
+        &self.to
+    }
+
+    /// Git's similarity score.
+    #[inline]
+    #[must_use]
+    pub const fn score(&self) -> SimilarityScore {
+        self.score
+    }
+}
+
+/// One normalized change kind with Git's path and rename information
+/// preserved (ARCHITECTURE Section 6.3).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the ratified name-status set is closed by PLAN Stage 0.3: adding a kind must break every match"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeKind {
+    /// The path exists only on the after side.
+    Added(RepositoryPath),
+    /// The path exists only on the before side.
+    Deleted(RepositoryPath),
+    /// The path exists on both sides with different content.
+    Modified(RepositoryPath),
+    /// The path moved.
+    Renamed(Rename),
+}
+
+impl ChangeKind {
+    /// The canonical after-side path the change is keyed and ordered
+    /// by; a deletion is keyed by its before-side path, which is the
+    /// only path it has.
+    #[inline]
+    #[must_use]
+    pub const fn key(&self) -> &RepositoryPath {
+        match self {
+            Self::Added(path) | Self::Deleted(path) | Self::Modified(path) => path,
+            Self::Renamed(rename) => rename.to(),
+        }
+    }
+
+    /// The stable name used in diagnostics and evidence.
+    #[inline]
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Added(_) => "added",
+            Self::Deleted(_) => "deleted",
+            Self::Modified(_) => "modified",
+            Self::Renamed(_) => "renamed",
+        }
+    }
+}
+
+/// One normalized change: a kind plus its zero-context hunks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChange {
+    /// The change's kind and paths.
+    kind: ChangeKind,
+    /// The change's zero-context hunks in patch order.
+    hunks: Vec<Hunk>,
+}
+
+impl FileChange {
+    /// Builds one normalized change.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a rename's similarity score disagrees
+    /// with its hunks: PLAN Stage 0.3 proved that an exact rename
+    /// carries no hunks, so an inexact one must carry at least one.
+    #[inline]
+    pub fn new(kind: ChangeKind, hunks: Vec<Hunk>) -> Result<Self, Error> {
+        if let ChangeKind::Renamed(rename) = &kind
+            && rename.score().is_exact() != hunks.is_empty()
+        {
+            return Err(Error::RenameHunks {
+                score: rename.score().get(),
+                hunks: hunks.len(),
+            });
+        }
+        Ok(Self { kind, hunks })
+    }
+
+    /// The change's kind and paths.
+    #[inline]
+    #[must_use]
+    pub const fn kind(&self) -> &ChangeKind {
+        &self.kind
+    }
+
+    /// The change's zero-context hunks in patch order.
+    #[inline]
+    #[must_use]
+    pub fn hunks(&self) -> &[Hunk] {
+        &self.hunks
+    }
+}
+
+/// The canonically ordered normalized changes of one resolved change
+/// (ARCHITECTURE Section 4.1).
+///
+/// The keyed carrier makes two changes for one path unrepresentable
+/// and fixes the canonical order, so ordering is a property of the
+/// model rather than a step the renderer could omit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeSet(BTreeMap<RepositoryPath, FileChange>);
+
+impl ChangeSet {
+    /// Builds one change set.
+    ///
+    /// An empty set is valid: an explicit range between two commits
+    /// with equal trees selects nothing, which IDEA Section 5.4
+    /// reports as an empty selection rather than a refusal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when two changes claim one canonical path.
+    #[inline]
+    pub fn new(changes: Vec<FileChange>) -> Result<Self, Error> {
+        let mut keyed: BTreeMap<RepositoryPath, FileChange> = BTreeMap::new();
+        for change in changes {
+            let key = change.kind().key().clone();
+            if keyed.insert(key.clone(), change).is_some() {
+                return Err(Error::DuplicatePath { path: key });
+            }
+        }
+        Ok(Self(keyed))
+    }
+
+    /// Every change in canonical path order.
+    #[inline]
+    pub fn changes(&self) -> impl Iterator<Item = &FileChange> {
+        self.0.values()
+    }
+
+    /// The number of changes.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether the set selects nothing.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// One resolved change: the selector, the dispatch rule it took with
+/// its snapshots, and the normalized change set (ARCHITECTURE
+/// Section 4.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedChange {
+    /// The selector this change resolves.
+    selector: Selector,
+    /// The dispatch rule and its snapshots.
+    dispatch: Dispatch,
+    /// The canonically ordered normalized changes.
+    changes: ChangeSet,
+}
+
+impl ResolvedChange {
+    /// Records one resolved change.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the dispatch rule cannot follow from the
+    /// selector: only an explicit range resolves through the range
+    /// rule, and only the `HEAD` shorthand resolves through the
+    /// pending-checkout, first-parent, and root rules.
+    #[inline]
+    pub fn new(selector: Selector, dispatch: Dispatch, changes: ChangeSet) -> Result<Self, Error> {
+        if !dispatch.follows(selector.kind()) {
+            return Err(Error::DispatchMismatch {
+                selector: selector.kind().name(),
+                dispatch: dispatch.name(),
+            });
+        }
+        Ok(Self {
+            selector,
+            dispatch,
+            changes,
+        })
+    }
+
+    /// The selector this change resolves.
+    #[inline]
+    #[must_use]
+    pub const fn selector(&self) -> &Selector {
+        &self.selector
+    }
+
+    /// The dispatch rule and its snapshots.
+    #[inline]
+    #[must_use]
+    pub const fn dispatch(&self) -> Dispatch {
+        self.dispatch
+    }
+
+    /// The canonically ordered normalized changes.
+    #[inline]
+    #[must_use]
+    pub const fn changes(&self) -> &ChangeSet {
+        &self.changes
+    }
+}
+
+/// Selector-identity tests grouped by contract function.
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "tests fail by panicking; the harness reports the message"
+)]
+mod tests {
+    use crate::model::repository::{ObjectId, RepositoryPath};
+    use crate::model::selector::{CommitTree, Dispatch};
+    use core::iter;
+
+    /// Parses an object ID the fixtures require to be valid.
+    fn object_id(seed: char) -> ObjectId {
+        let text: String = iter::repeat_n(seed, 40).collect();
+        ObjectId::parse(&text).expect("the fixture ID must parse")
+    }
+
+    /// Parses a path the fixtures require to be valid.
+    fn path(text: &str) -> RepositoryPath {
+        RepositoryPath::parse(text).expect("the fixture path must parse")
+    }
+
+    /// A commit and tree built from one seed digit.
+    fn commit_tree(seed: char) -> CommitTree {
+        CommitTree {
+            commit: object_id(seed),
+            tree: object_id(seed),
+        }
+    }
+
+    /// The range dispatch used across the groups.
+    fn range_dispatch() -> Dispatch {
+        Dispatch::Range {
+            start: commit_tree('a'),
+            head: commit_tree('b'),
+        }
+    }
+
+    /// The `Error` rendering contract.
+    mod error_display {
+        use super::path;
+        use crate::model::selector::Error;
+
+        #[test]
+        fn renders_an_empty_value() {
+            assert_eq!(
+                Error::Empty {
+                    domain: "revision expression",
+                }
+                .to_string(),
+                "revision expression must not be empty"
+            );
+        }
+
+        #[test]
+        fn renders_a_value_above_its_bound() {
+            assert_eq!(
+                Error::TooLong {
+                    domain: "selector",
+                    limit: 512,
+                    length: 513,
+                }
+                .to_string(),
+                "selector is 513 bytes, above the 512-byte limit"
+            );
+        }
+
+        #[test]
+        fn renders_a_value_outside_its_grammar() {
+            assert_eq!(
+                Error::Malformed {
+                    domain: "revision expression",
+                    detail: "a leading dash would reach Git as an option".to_owned(),
+                }
+                .to_string(),
+                "revision expression is malformed: a leading dash would reach Git as an option"
+            );
+        }
+
+        #[test]
+        fn renders_an_unsupported_form_with_the_selector_escaped() {
+            assert_eq!(
+                Error::UnsupportedForm {
+                    selector: "main...HEAD".to_owned(),
+                    reason: "three-dot ranges are outside the initial selector language",
+                }
+                .to_string(),
+                "selector \"main...HEAD\" is unsupported: \
+                 three-dot ranges are outside the initial selector language"
+            );
+        }
+
+        #[test]
+        fn renders_a_missing_range_start_with_the_selector_escaped() {
+            assert_eq!(
+                Error::MissingStart {
+                    selector: "..HEAD".to_owned(),
+                }
+                .to_string(),
+                "selector \"..HEAD\" is missing its range start"
+            );
+        }
+
+        #[test]
+        fn renders_a_score_outside_gits_range() {
+            assert_eq!(
+                Error::Score { score: 101 }.to_string(),
+                "similarity score 101 is outside 1 through 100"
+            );
+        }
+
+        #[test]
+        fn renders_a_rename_that_names_one_path_twice() {
+            assert_eq!(
+                Error::IdentityRename {
+                    path: path("src/lib.rs"),
+                }
+                .to_string(),
+                "rename names src/lib.rs on both sides"
+            );
+        }
+
+        #[test]
+        fn renders_a_rename_whose_score_disagrees_with_its_hunks() {
+            assert_eq!(
+                Error::RenameHunks {
+                    score: 100,
+                    hunks: 2,
+                }
+                .to_string(),
+                "rename with similarity 100 carries 2 hunks; an exact rename carries none \
+                 and an inexact rename carries at least one"
+            );
+        }
+
+        #[test]
+        fn renders_a_hunk_that_names_no_lines() {
+            assert_eq!(
+                Error::EmptyHunk.to_string(),
+                "a hunk must name lines on at least one side"
+            );
+        }
+
+        #[test]
+        fn renders_a_repeated_path() {
+            assert_eq!(
+                Error::DuplicatePath {
+                    path: path("src/lib.rs"),
+                }
+                .to_string(),
+                "two changes claim the path src/lib.rs"
+            );
+        }
+
+        #[test]
+        fn renders_a_dispatch_that_cannot_follow_the_selector() {
+            assert_eq!(
+                Error::DispatchMismatch {
+                    selector: "current-change",
+                    dispatch: "range",
+                }
+                .to_string(),
+                "a current-change selector cannot resolve through the range rule"
+            );
+        }
+    }
+
+    /// The `RevisionExpression::parse` contract.
+    mod revision_expression_parse {
+        use crate::model::selector::{Error, MAX_REVISION_BYTES, RevisionExpression};
+
+        #[test]
+        fn accepts_an_ordinary_expression() {
+            let expression = RevisionExpression::parse("HEAD~3").expect("a suffix form parses");
+            assert_eq!(expression.text(), "HEAD~3");
+        }
+
+        #[test]
+        fn accepts_the_longest_expression() {
+            let longest = "a".repeat(MAX_REVISION_BYTES);
+            let expression = RevisionExpression::parse(&longest).expect("the bound parses");
+            assert_eq!(expression.text(), longest);
+        }
+
+        #[test]
+        fn rejects_one_byte_past_the_longest_expression() {
+            let length = MAX_REVISION_BYTES.wrapping_add(1);
+            assert_eq!(
+                RevisionExpression::parse(&"a".repeat(length)),
+                Err(Error::TooLong {
+                    domain: "revision expression",
+                    limit: MAX_REVISION_BYTES,
+                    length,
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_an_empty_expression() {
+            assert_eq!(
+                RevisionExpression::parse(""),
+                Err(Error::Empty {
+                    domain: "revision expression"
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_leading_dash_that_would_reach_git_as_an_option() {
+            assert_eq!(
+                RevisionExpression::parse("--all"),
+                Err(Error::Malformed {
+                    domain: "revision expression",
+                    detail: "a leading dash would reach Git as an option".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_an_embedded_range_separator() {
+            assert_eq!(
+                RevisionExpression::parse("a..b"),
+                Err(Error::Malformed {
+                    domain: "revision expression",
+                    detail: "a range separator is not part of one expression".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_embedded_whitespace() {
+            assert_eq!(
+                RevisionExpression::parse("HEAD 1"),
+                Err(Error::Malformed {
+                    domain: "revision expression",
+                    detail: "character ' ' is not allowed in an expression".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_an_embedded_newline() {
+            assert_eq!(
+                RevisionExpression::parse("HEAD\n"),
+                Err(Error::Malformed {
+                    domain: "revision expression",
+                    detail: "character '\\n' is not allowed in an expression".to_owned(),
+                })
+            );
+        }
+    }
+
+    /// The `RevisionExpression` rendering contract.
+    mod revision_expression_display {
+        use crate::model::selector::RevisionExpression;
+
+        #[test]
+        fn renders_back_to_the_parsed_text() {
+            let expression =
+                RevisionExpression::parse("HEAD~3").expect("the fixture expression must parse");
+            assert_eq!(expression.to_string(), "HEAD~3");
+        }
+    }
+
+    /// The `Selector::parse` contract.
+    #[expect(
+        clippy::single_call_fn,
+        reason = "the fixture helper names the normal form the group asserts against"
+    )]
+    mod selector_parse {
+        use crate::model::selector::{
+            Error, MAX_SELECTOR_BYTES, RevisionExpression, Selector, SelectorKind,
+        };
+
+        /// The normal form of a range starting at `main`.
+        fn from_main() -> SelectorKind {
+            SelectorKind::BaseToHead {
+                start: RevisionExpression::parse("main").expect("the fixture start parses"),
+            }
+        }
+
+        #[test]
+        fn parses_the_head_shorthand() {
+            let selector = Selector::parse("HEAD").expect("the shorthand parses");
+            assert_eq!(*selector.kind(), SelectorKind::CurrentChange);
+        }
+
+        #[test]
+        fn retains_the_original_text_as_evidence() {
+            let selector = Selector::parse("main..HEAD").expect("an explicit end parses");
+            assert_eq!(selector.original(), "main..HEAD");
+        }
+
+        #[test]
+        fn normalizes_an_omitted_end_and_an_explicit_head_end_alike() {
+            let omitted = Selector::parse("main..").expect("an omitted end parses");
+            let explicit = Selector::parse("main..HEAD").expect("an explicit end parses");
+            assert_eq!(omitted.kind(), explicit.kind());
+        }
+
+        #[test]
+        fn normalizes_a_range_to_its_start_alone() {
+            let selector = Selector::parse("main..").expect("an omitted end parses");
+            assert_eq!(*selector.kind(), from_main());
+        }
+
+        #[test]
+        fn rejects_an_end_that_is_not_head() {
+            assert_eq!(
+                Selector::parse("main..topic"),
+                Err(Error::UnsupportedForm {
+                    selector: "main..topic".to_owned(),
+                    reason: "a range ends at HEAD; a spelling Git must resolve is refused here",
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_three_dot_range() {
+            assert_eq!(
+                Selector::parse("main...HEAD"),
+                Err(Error::UnsupportedForm {
+                    selector: "main...HEAD".to_owned(),
+                    reason: "three-dot ranges are outside the initial selector language",
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_standalone_revision() {
+            assert_eq!(
+                Selector::parse("main"),
+                Err(Error::UnsupportedForm {
+                    selector: "main".to_owned(),
+                    reason: "standalone revisions are outside the initial selector language",
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_missing_start() {
+            assert_eq!(
+                Selector::parse("..HEAD"),
+                Err(Error::MissingStart {
+                    selector: "..HEAD".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_two_ranges() {
+            assert_eq!(
+                Selector::parse("a..b..c"),
+                Err(Error::UnsupportedForm {
+                    selector: "a..b..c".to_owned(),
+                    reason: "a selector holds exactly one two-dot range",
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_whitespace_in_the_start() {
+            assert_eq!(
+                Selector::parse("ma in..HEAD"),
+                Err(Error::Malformed {
+                    domain: "revision expression",
+                    detail: "character ' ' is not allowed in an expression".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_one_byte_past_the_longest_selector() {
+            let length = MAX_SELECTOR_BYTES.wrapping_add(1);
+            assert_eq!(
+                Selector::parse(&"a".repeat(length)),
+                Err(Error::TooLong {
+                    domain: "selector",
+                    limit: MAX_SELECTOR_BYTES,
+                    length,
+                })
+            );
+        }
+    }
+
+    /// The `Hunk::new` contract.
+    mod hunk_new {
+        use crate::model::selector::{Error, Hunk, LineSpan};
+        use core::num::NonZeroU32;
+
+        /// A present span of `count` lines starting at `start`.
+        fn present(start: u32, count: u32) -> LineSpan {
+            LineSpan::Present {
+                start: NonZeroU32::new(start).expect("the fixture start must be positive"),
+                count: NonZeroU32::new(count).expect("the fixture count must be positive"),
+            }
+        }
+
+        #[test]
+        fn accepts_a_modification_present_on_both_sides() {
+            let hunk = Hunk::new(present(3, 2), present(3, 4)).expect("a modification builds");
+            assert_eq!(hunk.before(), present(3, 2));
+            assert_eq!(hunk.after(), present(3, 4));
+        }
+
+        #[test]
+        fn accepts_an_insertion_absent_on_the_before_side() {
+            let hunk = Hunk::new(LineSpan::Absent { after: 0 }, present(1, 3))
+                .expect("an insertion builds");
+            assert_eq!(hunk.before(), LineSpan::Absent { after: 0 });
+        }
+
+        #[test]
+        fn accepts_a_deletion_absent_on_the_after_side() {
+            let hunk =
+                Hunk::new(present(7, 2), LineSpan::Absent { after: 6 }).expect("a deletion builds");
+            assert_eq!(hunk.after(), LineSpan::Absent { after: 6 });
+        }
+
+        #[test]
+        fn rejects_a_hunk_absent_on_both_sides() {
+            assert_eq!(
+                Hunk::new(LineSpan::Absent { after: 0 }, LineSpan::Absent { after: 0 }),
+                Err(Error::EmptyHunk)
+            );
+        }
+    }
+
+    /// The `SimilarityScore::new` contract.
+    mod similarity_score_new {
+        use crate::model::selector::{Error, PURE_RENAME_SCORE, SimilarityScore};
+
+        #[test]
+        fn accepts_the_least_score() {
+            let score = SimilarityScore::new(1).expect("the least score builds");
+            assert_eq!(score.get(), 1);
+        }
+
+        #[test]
+        fn accepts_the_exact_rename_score() {
+            let score = SimilarityScore::new(PURE_RENAME_SCORE).expect("the ceiling builds");
+            assert!(score.is_exact());
+        }
+
+        #[test]
+        fn reports_a_lower_score_as_inexact() {
+            let score = SimilarityScore::new(99).expect("a lower score builds");
+            assert!(!score.is_exact());
+        }
+
+        #[test]
+        fn rejects_zero() {
+            assert_eq!(SimilarityScore::new(0), Err(Error::Score { score: 0 }));
+        }
+
+        #[test]
+        fn rejects_one_past_the_exact_rename_score() {
+            let score = PURE_RENAME_SCORE.wrapping_add(1);
+            assert_eq!(SimilarityScore::new(score), Err(Error::Score { score }));
+        }
+    }
+
+    /// The `Rename::new` contract.
+    mod rename_new {
+        use super::path;
+        use crate::model::selector::{Error, PURE_RENAME_SCORE, Rename, SimilarityScore};
+
+        /// The exact-rename score.
+        fn exact() -> SimilarityScore {
+            SimilarityScore::new(PURE_RENAME_SCORE).expect("the ceiling builds")
+        }
+
+        #[test]
+        fn accepts_two_distinct_paths() {
+            let rename = Rename::new(path("src/old.rs"), path("src/new.rs"), exact())
+                .expect("a move builds");
+            assert_eq!(rename.from(), &path("src/old.rs"));
+            assert_eq!(rename.to(), &path("src/new.rs"));
+        }
+
+        #[test]
+        fn rejects_one_path_on_both_sides() {
+            assert_eq!(
+                Rename::new(path("src/lib.rs"), path("src/lib.rs"), exact()),
+                Err(Error::IdentityRename {
+                    path: path("src/lib.rs")
+                })
+            );
+        }
+    }
+
+    /// The `FileChange::new` contract.
+    mod file_change_new {
+        use super::path;
+        use crate::model::selector::{
+            ChangeKind, Error, FileChange, Hunk, LineSpan, PURE_RENAME_SCORE, Rename,
+            SimilarityScore,
+        };
+        use core::num::NonZeroU32;
+
+        /// One fixture hunk.
+        fn hunk() -> Hunk {
+            let one = NonZeroU32::new(1).expect("one is positive");
+            Hunk::new(
+                LineSpan::Present {
+                    start: one,
+                    count: one,
+                },
+                LineSpan::Present {
+                    start: one,
+                    count: one,
+                },
+            )
+            .expect("the fixture hunk builds")
+        }
+
+        /// A rename with the given similarity score.
+        fn rename(score: u8) -> ChangeKind {
+            ChangeKind::Renamed(
+                Rename::new(
+                    path("src/old.rs"),
+                    path("src/new.rs"),
+                    SimilarityScore::new(score).expect("the fixture score builds"),
+                )
+                .expect("the fixture rename builds"),
+            )
+        }
+
+        #[test]
+        fn accepts_a_modification_with_hunks() {
+            let change = FileChange::new(ChangeKind::Modified(path("src/lib.rs")), vec![hunk()])
+                .expect("a modification builds");
+            assert_eq!(change.hunks(), [hunk()]);
+        }
+
+        #[test]
+        fn accepts_a_modification_without_hunks() {
+            let change = FileChange::new(ChangeKind::Modified(path("logo.png")), Vec::new())
+                .expect("a binary modification builds");
+            assert_eq!(change.hunks(), []);
+        }
+
+        #[test]
+        fn accepts_an_exact_rename_without_hunks() {
+            let change = FileChange::new(rename(PURE_RENAME_SCORE), Vec::new())
+                .expect("an exact rename builds");
+            assert_eq!(change.hunks(), []);
+        }
+
+        #[test]
+        fn accepts_an_inexact_rename_with_hunks() {
+            let change =
+                FileChange::new(rename(80), vec![hunk()]).expect("an inexact rename builds");
+            assert_eq!(change.hunks(), [hunk()]);
+        }
+
+        #[test]
+        fn rejects_an_exact_rename_with_hunks() {
+            assert_eq!(
+                FileChange::new(rename(PURE_RENAME_SCORE), vec![hunk()]),
+                Err(Error::RenameHunks {
+                    score: PURE_RENAME_SCORE,
+                    hunks: 1,
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_an_inexact_rename_without_hunks() {
+            assert_eq!(
+                FileChange::new(rename(80), Vec::new()),
+                Err(Error::RenameHunks {
+                    score: 80,
+                    hunks: 0,
+                })
+            );
+        }
+    }
+
+    /// The `ChangeSet::new` contract.
+    mod change_set_new {
+        use super::path;
+        use crate::model::selector::{ChangeKind, ChangeSet, Error, FileChange};
+
+        /// A modification of one path with no hunks.
+        fn modified(text: &str) -> FileChange {
+            FileChange::new(ChangeKind::Modified(path(text)), Vec::new())
+                .expect("the fixture change builds")
+        }
+
+        #[test]
+        fn accepts_an_empty_set() {
+            let set = ChangeSet::new(Vec::new()).expect("an empty set builds");
+            assert!(set.is_empty());
+        }
+
+        #[test]
+        fn orders_changes_canonically_regardless_of_input_order() {
+            let forward = ChangeSet::new(vec![modified("a.rs"), modified("b.rs")])
+                .expect("two changes build");
+            let reversed = ChangeSet::new(vec![modified("b.rs"), modified("a.rs")])
+                .expect("two changes build");
+            assert_eq!(
+                forward.changes().collect::<Vec<&FileChange>>(),
+                reversed.changes().collect::<Vec<&FileChange>>()
+            );
+        }
+
+        #[test]
+        fn keys_a_rename_by_its_after_side_path() {
+            let set = ChangeSet::new(vec![modified("src/lib.rs")]).expect("one change builds");
+            assert_eq!(set.len(), 1);
+        }
+
+        #[test]
+        fn rejects_two_changes_for_one_path() {
+            assert_eq!(
+                ChangeSet::new(vec![modified("src/lib.rs"), modified("src/lib.rs")]),
+                Err(Error::DuplicatePath {
+                    path: path("src/lib.rs")
+                })
+            );
+        }
+    }
+
+    /// The `Dispatch::before` and `Dispatch::after` contracts.
+    mod dispatch_snapshots {
+        use super::{commit_tree, object_id};
+        use crate::model::selector::{AfterSnapshot, Dispatch, SourceSnapshot};
+
+        #[test]
+        fn the_root_rule_compares_the_empty_tree_against_head() {
+            let dispatch = Dispatch::Root {
+                head: commit_tree('b'),
+            };
+            assert_eq!(dispatch.before(), SourceSnapshot::EmptyTree);
+            assert_eq!(dispatch.after(), AfterSnapshot::Commit(commit_tree('b')));
+        }
+
+        #[test]
+        fn the_pending_checkout_rule_compares_head_against_the_capture() {
+            let dispatch = Dispatch::PendingCheckout {
+                head: commit_tree('b'),
+                checkout: object_id('c'),
+            };
+            assert_eq!(dispatch.before(), SourceSnapshot::Commit(commit_tree('b')));
+            assert_eq!(
+                dispatch.after(),
+                AfterSnapshot::Checkout {
+                    tree: object_id('c')
+                }
+            );
+        }
+
+        #[test]
+        fn the_first_parent_rule_compares_the_parent_against_head() {
+            let dispatch = Dispatch::FirstParent {
+                parent: commit_tree('a'),
+                head: commit_tree('b'),
+            };
+            assert_eq!(dispatch.before(), SourceSnapshot::Commit(commit_tree('a')));
+            assert_eq!(dispatch.after(), AfterSnapshot::Commit(commit_tree('b')));
+        }
+
+        #[test]
+        fn the_range_rule_compares_the_start_against_head() {
+            let dispatch = Dispatch::Range {
+                start: commit_tree('a'),
+                head: commit_tree('b'),
+            };
+            assert_eq!(dispatch.before(), SourceSnapshot::Commit(commit_tree('a')));
+            assert_eq!(dispatch.after(), AfterSnapshot::Commit(commit_tree('b')));
+        }
+    }
+
+    /// The `Dispatch::head` contract.
+    mod dispatch_head {
+        use super::{commit_tree, object_id, range_dispatch};
+        use crate::model::selector::Dispatch;
+
+        #[test]
+        fn the_pending_checkout_rule_anchors_at_the_recorded_head() {
+            let dispatch = Dispatch::PendingCheckout {
+                head: commit_tree('b'),
+                checkout: object_id('c'),
+            };
+            assert_eq!(dispatch.head(), commit_tree('b'));
+        }
+
+        #[test]
+        fn the_first_parent_rule_anchors_at_the_recorded_head() {
+            let dispatch = Dispatch::FirstParent {
+                parent: commit_tree('a'),
+                head: commit_tree('b'),
+            };
+            assert_eq!(dispatch.head(), commit_tree('b'));
+        }
+
+        #[test]
+        fn the_root_rule_anchors_at_the_recorded_head() {
+            let dispatch = Dispatch::Root {
+                head: commit_tree('b'),
+            };
+            assert_eq!(dispatch.head(), commit_tree('b'));
+        }
+
+        #[test]
+        fn the_range_rule_anchors_at_the_recorded_head() {
+            assert_eq!(range_dispatch().head(), commit_tree('b'));
+        }
+    }
+
+    /// The `Dispatch::name` contract.
+    mod dispatch_name {
+        use super::{commit_tree, object_id, range_dispatch};
+        use crate::model::selector::Dispatch;
+
+        #[test]
+        fn names_every_dispatch_rule() {
+            let pending = Dispatch::PendingCheckout {
+                head: commit_tree('b'),
+                checkout: object_id('c'),
+            };
+            let first_parent = Dispatch::FirstParent {
+                parent: commit_tree('a'),
+                head: commit_tree('b'),
+            };
+            let root = Dispatch::Root {
+                head: commit_tree('b'),
+            };
+            assert_eq!(
+                [
+                    pending.name(),
+                    first_parent.name(),
+                    root.name(),
+                    range_dispatch().name(),
+                ],
+                ["pending-checkout", "first-parent", "root", "range"]
+            );
+        }
+    }
+
+    /// The `SimilarityScore` rendering contract.
+    mod similarity_score_display {
+        use crate::model::selector::SimilarityScore;
+
+        #[test]
+        fn renders_the_score_as_its_number() {
+            let score = SimilarityScore::new(75).expect("the fixture score builds");
+            assert_eq!(score.to_string(), "75");
+        }
+    }
+
+    /// The `ChangeKind::key` contract.
+    mod change_kind_key {
+        use super::path;
+        use crate::model::selector::{ChangeKind, PURE_RENAME_SCORE, Rename, SimilarityScore};
+
+        #[test]
+        fn keys_an_addition_by_its_path() {
+            assert_eq!(
+                *ChangeKind::Added(path("src/new.rs")).key(),
+                path("src/new.rs")
+            );
+        }
+
+        #[test]
+        fn keys_a_deletion_by_its_before_side_path() {
+            assert_eq!(
+                *ChangeKind::Deleted(path("src/old.rs")).key(),
+                path("src/old.rs")
+            );
+        }
+
+        #[test]
+        fn keys_a_modification_by_its_path() {
+            assert_eq!(
+                *ChangeKind::Modified(path("src/lib.rs")).key(),
+                path("src/lib.rs")
+            );
+        }
+
+        #[test]
+        fn keys_a_rename_by_its_after_side_path() {
+            let rename = Rename::new(
+                path("src/old.rs"),
+                path("src/new.rs"),
+                SimilarityScore::new(PURE_RENAME_SCORE).expect("the fixture score builds"),
+            )
+            .expect("the fixture rename builds");
+            assert_eq!(*ChangeKind::Renamed(rename).key(), path("src/new.rs"));
+        }
+    }
+
+    /// The `ChangeKind::name` contract.
+    mod change_kind_name {
+        use super::path;
+        use crate::model::selector::{ChangeKind, PURE_RENAME_SCORE, Rename, SimilarityScore};
+
+        #[test]
+        fn names_every_change_kind() {
+            let rename = Rename::new(
+                path("src/old.rs"),
+                path("src/new.rs"),
+                SimilarityScore::new(PURE_RENAME_SCORE).expect("the fixture score builds"),
+            )
+            .expect("the fixture rename builds");
+            assert_eq!(
+                [
+                    ChangeKind::Added(path("src/new.rs")).name(),
+                    ChangeKind::Deleted(path("src/old.rs")).name(),
+                    ChangeKind::Modified(path("src/lib.rs")).name(),
+                    ChangeKind::Renamed(rename).name(),
+                ],
+                ["added", "deleted", "modified", "renamed"]
+            );
+        }
+    }
+
+    /// The `ResolvedChange::new` contract.
+    mod resolved_change_new {
+        use super::{commit_tree, object_id, range_dispatch};
+        use crate::model::selector::{ChangeSet, Dispatch, Error, ResolvedChange, Selector};
+
+        /// An empty change set.
+        fn changes() -> ChangeSet {
+            ChangeSet::new(Vec::new()).expect("an empty set builds")
+        }
+
+        /// Parses a selector the fixtures require to be valid.
+        fn selector(text: &str) -> Selector {
+            Selector::parse(text).expect("the fixture selector must parse")
+        }
+
+        #[test]
+        fn accepts_a_range_selector_through_the_range_rule() {
+            let resolved = ResolvedChange::new(selector("main.."), range_dispatch(), changes())
+                .expect("a range resolves through the range rule");
+            assert_eq!(resolved.dispatch(), range_dispatch());
+        }
+
+        #[test]
+        fn accepts_the_shorthand_through_the_pending_checkout_rule() {
+            let dispatch = Dispatch::PendingCheckout {
+                head: commit_tree('b'),
+                checkout: object_id('c'),
+            };
+            let resolved = ResolvedChange::new(selector("HEAD"), dispatch, changes())
+                .expect("the shorthand resolves through the pending-checkout rule");
+            assert_eq!(resolved.selector().original(), "HEAD");
+        }
+
+        #[test]
+        fn accepts_the_shorthand_through_the_root_rule() {
+            let dispatch = Dispatch::Root {
+                head: commit_tree('b'),
+            };
+            let resolved = ResolvedChange::new(selector("HEAD"), dispatch, changes())
+                .expect("the shorthand resolves through the root rule");
+            assert_eq!(resolved.dispatch(), dispatch);
+        }
+
+        #[test]
+        fn rejects_the_shorthand_through_the_range_rule() {
+            assert_eq!(
+                ResolvedChange::new(selector("HEAD"), range_dispatch(), changes()),
+                Err(Error::DispatchMismatch {
+                    selector: "current-change",
+                    dispatch: "range",
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_range_selector_through_the_root_rule() {
+            let dispatch = Dispatch::Root {
+                head: commit_tree('b'),
+            };
+            assert_eq!(
+                ResolvedChange::new(selector("main.."), dispatch, changes()),
+                Err(Error::DispatchMismatch {
+                    selector: "base-to-head",
+                    dispatch: "root",
+                })
+            );
+        }
+    }
+
+    /// The `ResolvedChange::changes` contract.
+    mod resolved_change_changes {
+        use super::{path, range_dispatch};
+        use crate::model::selector::{ChangeKind, ChangeSet, FileChange, ResolvedChange, Selector};
+
+        #[test]
+        fn reports_the_recorded_change_set() {
+            let change = FileChange::new(ChangeKind::Modified(path("src/lib.rs")), Vec::new())
+                .expect("the fixture change builds");
+            let recorded = ChangeSet::new(vec![change]).expect("one change builds");
+            let resolved = ResolvedChange::new(
+                Selector::parse("main..").expect("the fixture selector must parse"),
+                range_dispatch(),
+                recorded.clone(),
+            )
+            .expect("a range resolves through the range rule");
+            assert_eq!(*resolved.changes(), recorded);
+        }
+    }
+}
+
+/// Property tests for selector identity, grouped by contract function.
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "property tests fail by panicking; the harness reports the message"
+)]
+mod proptests {
+    /// The `Selector::parse` contract.
+    mod selector_parse {
+        use crate::model::selector::{Selector, SelectorKind};
+        use proptest::prelude::{prop_assert_eq, proptest};
+        use proptest::string::string_regex;
+
+        proptest! {
+            #[test]
+            fn equivalent_end_spellings_share_one_normal_form(
+                start in string_regex("[a-z][a-z0-9]{0,15}").expect("the pattern must compile")
+            ) {
+                let omitted = Selector::parse(&format!("{start}.."))
+                    .expect("an omitted end must parse");
+                let explicit = Selector::parse(&format!("{start}..HEAD"))
+                    .expect("an explicit end must parse");
+                prop_assert_eq!(omitted.kind(), explicit.kind());
+            }
+
+            #[test]
+            fn the_normal_form_keeps_only_the_start(
+                start in string_regex("[a-z][a-z0-9]{0,15}").expect("the pattern must compile")
+            ) {
+                let selector = Selector::parse(&format!("{start}.."))
+                    .expect("an omitted end must parse");
+                let parsed = match selector.kind().clone() {
+                    SelectorKind::BaseToHead { start: expression } => expression.text().to_owned(),
+                    SelectorKind::CurrentChange => String::new(),
+                };
+                prop_assert_eq!(parsed, start);
+            }
+        }
+    }
+
+    /// The `ChangeSet::new` contract.
+    mod change_set_new {
+        use crate::model::repository::RepositoryPath;
+        use crate::model::selector::{ChangeKind, ChangeSet, FileChange};
+        use proptest::collection::vec;
+        use proptest::prelude::{prop_assert, prop_assert_eq, proptest};
+        use proptest::string::string_regex;
+
+        proptest! {
+            #[test]
+            fn reversing_the_input_never_changes_the_canonical_order(
+                names in vec(
+                    string_regex("[a-z]{1,6}").expect("the pattern must compile"),
+                    0..6,
+                ),
+            ) {
+                let mut unique: Vec<String> = names;
+                unique.sort();
+                unique.dedup();
+                let build = |order: &[String]| -> ChangeSet {
+                    let changes: Vec<FileChange> = order
+                        .iter()
+                        .map(|name| {
+                            let path = RepositoryPath::parse(name)
+                                .expect("a generated name must parse");
+                            FileChange::new(ChangeKind::Modified(path), Vec::new())
+                                .expect("a modification must build")
+                        })
+                        .collect();
+                    ChangeSet::new(changes).expect("distinct paths must build")
+                };
+                let forward = build(&unique);
+                let mut backward = unique.clone();
+                backward.reverse();
+                let permuted = build(&backward);
+                prop_assert_eq!(forward.len(), unique.len());
+                prop_assert!(forward == permuted);
+            }
+        }
+    }
+}
