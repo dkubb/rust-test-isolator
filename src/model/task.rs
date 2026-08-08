@@ -54,6 +54,7 @@
 )]
 
 use crate::cli::Mode;
+use crate::failure::FailureClass;
 use crate::model::contract::{ContractSet, Property, TestClass, Unit};
 use crate::model::function::{FunctionKey, TargetFunction};
 use crate::model::repository::RepositorySnapshot;
@@ -512,6 +513,20 @@ impl Capture {
         })
     }
 
+    /// The capture of a stream that produced nothing.
+    ///
+    /// An empty capture is always valid, so this constructor is
+    /// infallible: it is the one shape the checked constructor could
+    /// never reject.
+    #[inline]
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            retained: String::new(),
+            total_bytes: 0,
+        }
+    }
+
     /// The retained prefix of the stream.
     #[inline]
     #[must_use]
@@ -549,6 +564,19 @@ pub struct Observation {
     pub stdout: Capture,
     /// The bounded capture of the child's standard error.
     pub stderr: Capture,
+}
+
+impl Observation {
+    /// The observation of a task whose child never produced output,
+    /// which is what a failure before execution records.
+    #[inline]
+    #[must_use]
+    pub const fn blank() -> Self {
+        Self {
+            stdout: Capture::empty(),
+            stderr: Capture::empty(),
+        }
+    }
 }
 
 /// One child exit that is not success.
@@ -611,6 +639,34 @@ impl Diagnostic {
         Ok(Self(text.to_owned()))
     }
 
+    /// Records a non-empty bounded prefix of one diagnostic.
+    ///
+    /// An empty rendering is replaced with a stable explanation. An
+    /// oversized rendering is cut at a UTF-8 character boundary, so
+    /// a runner failure can always enter bounded terminal evidence.
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "retained is bounded below MAX_DIAGNOSTIC_BYTES and one UTF-8 character adds at most four bytes"
+    )]
+    pub fn bounded(text: &str) -> Self {
+        let content = if text.is_empty() {
+            "the runner returned no diagnostic"
+        } else {
+            text
+        };
+        let mut retained = String::with_capacity(content.len().min(MAX_DIAGNOSTIC_BYTES));
+        for character in content.chars() {
+            let length = retained.len() + character.len_utf8();
+            if length > MAX_DIAGNOSTIC_BYTES {
+                break;
+            }
+            retained.push(character);
+        }
+        Self(retained)
+    }
+
     /// The diagnostic text.
     #[inline]
     #[must_use]
@@ -650,9 +706,11 @@ pub enum TaskFailure {
         /// The number of skipped tests.
         count: NonZeroU32,
     },
-    /// The runner's result could not be parsed.
-    UnparseableResult {
-        /// The parser's rendered reason.
+    /// The runner refused before producing an observation.
+    RunnerFailure {
+        /// The broad class retained from the refusing boundary.
+        class: FailureClass,
+        /// The runner's rendered reason.
         detail: Diagnostic,
     },
     /// Coverage items in the target's span were left uncovered.
@@ -673,6 +731,21 @@ pub enum TaskFailure {
 }
 
 impl TaskFailure {
+    /// The broad class this failure belongs to.
+    #[inline]
+    #[must_use]
+    pub const fn class(&self) -> FailureClass {
+        match *self {
+            Self::RunnerFailure { class, .. } => class,
+            Self::ChildExit { .. }
+            | Self::ZeroTestsSelected
+            | Self::SkippedRequiredTests { .. }
+            | Self::UncoveredItems { .. }
+            | Self::SurvivingMutants { .. }
+            | Self::UnaccountedMutants { .. } => FailureClass::Verification,
+        }
+    }
+
     /// The stable name used in diagnostics and evidence.
     #[inline]
     #[must_use]
@@ -681,7 +754,7 @@ impl TaskFailure {
             Self::ChildExit { .. } => "child-exit",
             Self::ZeroTestsSelected => "zero-tests-selected",
             Self::SkippedRequiredTests { .. } => "skipped-required-tests",
-            Self::UnparseableResult { .. } => "unparseable-result",
+            Self::RunnerFailure { .. } => "runner-failure",
             Self::UncoveredItems { .. } => "uncovered-items",
             Self::SurvivingMutants { .. } => "surviving-mutants",
             Self::UnaccountedMutants { .. } => "unaccounted-mutants",
@@ -1301,6 +1374,7 @@ mod tests {
 
     /// The `TaskFailure::name` contract.
     mod task_failure_name {
+        use crate::failure::FailureClass;
         use crate::model::task::{Diagnostic, FailedExit, TaskFailure};
         use core::num::{NonZeroU8, NonZeroU32};
 
@@ -1316,7 +1390,8 @@ mod tests {
                     code: NonZeroU8::new(101).expect("one hundred one is positive"),
                 },
             };
-            let unparseable = TaskFailure::UnparseableResult {
+            let runner = TaskFailure::RunnerFailure {
+                class: FailureClass::Tooling,
                 detail: Diagnostic::new("unexpected end of JSON")
                     .expect("the fixture diagnostic records"),
             };
@@ -1325,7 +1400,7 @@ mod tests {
                     child_exit.name(),
                     TaskFailure::ZeroTestsSelected.name(),
                     TaskFailure::SkippedRequiredTests { count: count() }.name(),
-                    unparseable.name(),
+                    runner.name(),
                     TaskFailure::UncoveredItems { count: count() }.name(),
                     TaskFailure::SurvivingMutants { count: count() }.name(),
                     TaskFailure::UnaccountedMutants { count: count() }.name(),
@@ -1334,12 +1409,14 @@ mod tests {
                     "child-exit",
                     "zero-tests-selected",
                     "skipped-required-tests",
-                    "unparseable-result",
+                    "runner-failure",
                     "uncovered-items",
                     "surviving-mutants",
                     "unaccounted-mutants",
                 ]
             );
+            assert_eq!(runner.class(), FailureClass::Tooling);
+            assert_eq!(child_exit.class(), FailureClass::Verification);
         }
     }
 
@@ -1687,6 +1764,28 @@ mod tests {
                 .expect("the document fits the structured bound");
 
             assert_eq!(capture.retained().len(), length);
+        }
+    }
+
+    /// The `Diagnostic::bounded` contract.
+    mod diagnostic_bounded {
+        use crate::model::task::{Diagnostic, MAX_DIAGNOSTIC_BYTES};
+
+        #[test]
+        fn normalizes_empty_text_and_truncates_at_a_character_boundary() {
+            let empty = Diagnostic::bounded("");
+            let oversized = "\u{20ac}".repeat(MAX_DIAGNOSTIC_BYTES);
+            let bounded = Diagnostic::bounded(&oversized);
+
+            assert_eq!(
+                (
+                    empty.text(),
+                    bounded.text().len(),
+                    bounded.text().chars().count()
+                ),
+                ("the runner returned no diagnostic", 1023, 341),
+                "every runner diagnosis must become non-empty bounded UTF-8"
+            );
         }
     }
 

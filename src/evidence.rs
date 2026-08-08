@@ -624,7 +624,7 @@ fn failed(failure: &TaskFailure) -> Value {
                 Value::Number(u64::from(count.get())),
             ));
         }
-        TaskFailure::UnparseableResult { detail } => {
+        TaskFailure::RunnerFailure { detail, .. } => {
             entries.push((
                 KnownKey::Detail.into(),
                 Value::Text(detail.text().to_owned()),
@@ -1015,6 +1015,7 @@ mod tests {
     /// The closed `TaskFailure` evidence projection.
     mod failure_evidence {
         use super::super::failed;
+        use crate::failure::FailureClass;
         use crate::model::task::{Diagnostic, FailedExit, TaskFailure};
         use core::num::{NonZeroU8, NonZeroU32};
 
@@ -1049,13 +1050,14 @@ mod tests {
         }
 
         #[test]
-        fn renders_an_unparseable_result() {
-            let failure = TaskFailure::UnparseableResult {
-                detail: Diagnostic::new("missing status").expect("the fixture detail must record"),
+        fn renders_a_runner_failure() {
+            let failure = TaskFailure::RunnerFailure {
+                class: FailureClass::Tooling,
+                detail: Diagnostic::bounded("cargo-nextest could not start"),
             };
             assert_eq!(
                 rendered(&failure),
-                "{\"detail\":\"missing status\",\"kind\":\"unparseable-result\"}"
+                "{\"detail\":\"cargo-nextest could not start\",\"kind\":\"runner-failure\"}"
             );
         }
 

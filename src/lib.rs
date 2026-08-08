@@ -41,6 +41,9 @@ pub mod plan;
 /// The owned child-process boundary of ARCHITECTURE Section 9.2.
 pub mod process;
 
+/// The bounded execution state machine of ARCHITECTURE Section 9.2.
+pub mod scheduler;
+
 /// The Rust source discovery probe of ARCHITECTURE Section 7 (PLAN
 /// Stage 0.4).
 pub mod source;
