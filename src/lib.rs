@@ -14,6 +14,9 @@ pub mod cli;
 /// The workspace and module context of ARCHITECTURE Section 7.1.
 pub mod cargo;
 
+/// The verification adapters of ARCHITECTURE Section 10.
+pub mod adapters;
+
 /// The test inventory and contract mapping of ARCHITECTURE Section 8.
 pub mod contracts;
 
@@ -34,6 +37,9 @@ pub mod model;
 
 /// Pure task planning and ordering of ARCHITECTURE Section 9.1.
 pub mod plan;
+
+/// The owned child-process boundary of ARCHITECTURE Section 9.2.
+pub mod process;
 
 /// The Rust source discovery probe of ARCHITECTURE Section 7 (PLAN
 /// Stage 0.4).

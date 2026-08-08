@@ -1,0 +1,858 @@
+//! The default test adapter (ARCHITECTURE Section 10.1).
+//!
+//! One task runs the prevalidated union of its unit and property
+//! contracts through cargo-nextest. The string filterset is never
+//! trusted on its own: the adapter lists with it first, compares the
+//! runner's matched set back to the intended `TestId` set, and only
+//! then runs. A projection that does not round-trip fails the task
+//! before any test executes.
+//!
+//! `--ignore-default-filter` is passed to both the list and the run,
+//! because a repository default filter would otherwise remove a
+//! required test from the run after the list already proved it
+//! selected.
+//!
+//! Every child receives an invocation-owned `CARGO_TARGET_DIR`
+//! outside the repository, so no verification task writes build
+//! artifacts into the checkout under test.
+//!
+//! The verdict reads the runner's own outcome rather than only its
+//! exit code: the exactly-selected set is proven by the list
+//! round-trip, so the run's exit distinguishes the three states the
+//! runner reports — everything passed, nothing was selected, or tests
+//! failed.
+
+#![expect(
+    clippy::implicit_return,
+    reason = "the adapter uses expression tails for readability"
+)]
+#![expect(
+    clippy::question_mark_used,
+    reason = "fallible running is intentionally expressed with `?` for readability"
+)]
+#![expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "items follow the adapter lifecycle from request to terminal state"
+)]
+#![expect(
+    clippy::pattern_type_mismatch,
+    reason = "enum patterns bind by reference; the paired ref-patterns lint forbids the alternative"
+)]
+#![expect(
+    clippy::single_call_fn,
+    reason = "each adapter step is one named single-call helper so the run rules stay reviewable"
+)]
+
+use crate::contracts::inventory::{self, TestInventory};
+use crate::contracts::selection::{self, IGNORE_DEFAULT_FILTER, render, union, verify};
+use crate::failure::FailureClass;
+use crate::model::contract::TestId;
+use crate::model::repository::Version;
+use crate::model::task::{
+    FailedExit, MAX_STRUCTURED_CAPTURE_BYTES, Task, TaskFailure, TaskScope, TerminalState,
+};
+use crate::process::{
+    self, ChildRequest, ChildResult, Completion, Executor, StdoutCapture, cargo_environment,
+};
+use core::error;
+use core::fmt;
+use core::num::NonZeroU8;
+use std::path::PathBuf;
+
+/// The program every nextest invocation runs through.
+pub const PROGRAM: &str = "cargo";
+
+/// The exit code cargo-nextest uses when its filterset matched no
+/// test at all.
+pub const NO_TESTS_CODE: u8 = 4;
+
+/// An injectable projection from exact test identities to one filterset.
+type SelectionRenderer<'renderer> =
+    dyn FnMut(&[&TestId]) -> Result<String, selection::Error> + 'renderer;
+
+/// One failure while running a task's tests.
+#[expect(
+    clippy::error_impl_error,
+    reason = "the repository convention is one error enum named Error per module"
+)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the adapter refusal set is closed by this module's contract: adding a refusal must break every match"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// A child could not run.
+    Child {
+        /// The underlying process failure.
+        source: process::Error,
+    },
+    /// The runner's inventory could not be read.
+    Inventory {
+        /// The underlying parsing failure.
+        source: inventory::Error,
+    },
+    /// The runner's successful inventory output exceeded the
+    /// structured-document capture bound.
+    InventoryTruncated {
+        /// The maximum number of retained bytes.
+        limit: usize,
+        /// The exact number of bytes the runner produced.
+        total: u64,
+    },
+    /// The selection could not be projected or did not round-trip.
+    Selection {
+        /// The underlying projection failure.
+        source: selection::Error,
+    },
+    /// The list step itself failed, so no selection could be proven.
+    ListFailed {
+        /// The rendered command.
+        command: String,
+        /// The runner's captured diagnostics.
+        detail: String,
+    },
+    /// The task's scope is not a default-mode scope.
+    ForeignScope {
+        /// The scope's mode name.
+        mode: &'static str,
+    },
+}
+
+impl Error {
+    /// The broad failure class this refusal belongs to.
+    #[inline]
+    #[must_use]
+    pub const fn class(&self) -> FailureClass {
+        match self {
+            Self::Child { source } => source.class(),
+            Self::Inventory { source } => source.class(),
+            Self::InventoryTruncated { .. } | Self::ListFailed { .. } => FailureClass::Tooling,
+            Self::Selection { source } => source.class(),
+            Self::ForeignScope { .. } => FailureClass::Internal,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Child { source } => write!(f, "{source}"),
+            Self::Inventory { source } => write!(f, "{source}"),
+            Self::InventoryTruncated { limit, total } => write!(
+                f,
+                "the nextest inventory exceeded its capture bound of {limit} bytes: produced {total} bytes"
+            ),
+            Self::Selection { source } => write!(f, "{source}"),
+            Self::ListFailed { command, detail } => {
+                write!(f, "{command} could not list the selection: {detail}")
+            }
+            Self::ForeignScope { mode } => {
+                write!(f, "the default adapter cannot run a {mode} task")
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the provided defaults for the remaining methods are correct for this error"
+)]
+impl error::Error for Error {
+    #[inline]
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::Child { source } => Some(source),
+            Self::Inventory { source } => Some(source),
+            Self::Selection { source } => Some(source),
+            Self::ListFailed { .. }
+            | Self::ForeignScope { .. }
+            | Self::InventoryTruncated { .. } => None,
+        }
+    }
+}
+
+impl From<process::Error> for Error {
+    #[inline]
+    fn from(source: process::Error) -> Self {
+        Self::Child { source }
+    }
+}
+
+impl From<inventory::Error> for Error {
+    #[inline]
+    fn from(source: inventory::Error) -> Self {
+        Self::Inventory { source }
+    }
+}
+
+impl From<selection::Error> for Error {
+    #[inline]
+    fn from(source: selection::Error) -> Self {
+        Self::Selection { source }
+    }
+}
+
+/// Where one task's children run and write.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "the context is exactly the workspace, the owned target directory, and the runner pin: a new component must break every constructor"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Context {
+    /// The workspace directory the runner is invoked from.
+    pub workspace: PathBuf,
+    /// The invocation-owned Cargo target directory, outside the
+    /// repository.
+    pub target_directory: PathBuf,
+    /// The pinned runner version whose schema is accepted.
+    pub runner: Version,
+}
+
+impl Context {
+    /// The environment every child receives.
+    #[inline]
+    #[must_use]
+    pub fn environment(&self) -> Vec<(String, String)> {
+        cargo_environment(&self.target_directory)
+    }
+
+    /// One child request in this context.
+    #[inline]
+    #[must_use]
+    pub fn request(&self, arguments: Vec<String>) -> ChildRequest {
+        ChildRequest {
+            program: PROGRAM.to_owned(),
+            arguments,
+            directory: self.workspace.clone(),
+            environment: self.environment(),
+            stdout_capture: StdoutCapture::Diagnostic,
+        }
+    }
+}
+
+/// The argument vector that runs one rendered selection.
+#[inline]
+#[must_use]
+pub fn run_arguments(filterset: &str) -> Vec<String> {
+    vec![
+        "nextest".to_owned(),
+        "run".to_owned(),
+        IGNORE_DEFAULT_FILTER.to_owned(),
+        "--no-fail-fast".to_owned(),
+        "-E".to_owned(),
+        filterset.to_owned(),
+    ]
+}
+
+/// Lists exactly one rendered selection and parses the inventory.
+///
+/// # Errors
+///
+/// Returns an error when the child cannot run, the list exits
+/// unsuccessfully, or the document is outside the proven schema.
+#[inline]
+pub fn list(
+    executor: &dyn Executor,
+    context: &Context,
+    filterset: &str,
+) -> Result<TestInventory, Error> {
+    let request = ChildRequest {
+        stdout_capture: StdoutCapture::Structured,
+        ..context.request(selection::list_arguments(filterset).to_vec())
+    };
+    let result = executor.execute(&request)?;
+    match result.completion {
+        Completion::Succeeded => {
+            let document = &result.observation.stdout;
+            if document.is_truncated() {
+                return Err(Error::InventoryTruncated {
+                    limit: MAX_STRUCTURED_CAPTURE_BYTES,
+                    total: document.total_bytes(),
+                });
+            }
+            Ok(inventory::parse(document.retained(), &context.runner)?)
+        }
+        Completion::Failed { .. } => Err(Error::ListFailed {
+            command: request.rendered(),
+            detail: result.observation.stderr.retained().to_owned(),
+        }),
+    }
+}
+
+/// Runs one task's proven selection and reports its terminal state.
+///
+/// # Errors
+///
+/// Returns an error when the task is not a default-mode task, a child
+/// cannot run, the list step fails, or the rendered selection does not
+/// round-trip to the intended tests.
+#[inline]
+pub fn verified_run(
+    executor: &dyn Executor,
+    context: &Context,
+    task: &Task,
+) -> Result<TerminalState, Error> {
+    verified_run_with(executor, context, task, &mut render)
+}
+
+/// Runs one task with an injectable exact-selection renderer.
+fn verified_run_with(
+    executor: &dyn Executor,
+    context: &Context,
+    task: &Task,
+    project: &mut SelectionRenderer<'_>,
+) -> Result<TerminalState, Error> {
+    let TaskScope::Test { unit, property } = task.scope() else {
+        return Err(Error::ForeignScope {
+            mode: task.mode().name(),
+        });
+    };
+    let intended: Vec<&TestId> = union(unit, property);
+    let filterset = project(&intended)?;
+    let listed = list(executor, context, &filterset)?;
+    verify(&intended, &listed)?;
+    let result = executor.execute(&context.request(run_arguments(&filterset)))?;
+    Ok(terminal_state(result))
+}
+
+/// The terminal state one completed run reports.
+fn terminal_state(result: ChildResult) -> TerminalState {
+    let ChildResult {
+        completion,
+        observation,
+    } = result;
+    match completion {
+        Completion::Succeeded => TerminalState::Passed { observation },
+        Completion::Failed { exit } => TerminalState::Failed {
+            observation,
+            failure: failure_of(exit),
+        },
+    }
+}
+
+/// The typed failure one unsuccessful runner exit names.
+fn failure_of(exit: FailedExit) -> TaskFailure {
+    match exit {
+        FailedExit::Code { code } if code == no_tests() => TaskFailure::ZeroTestsSelected,
+        FailedExit::Code { .. } | FailedExit::Signal { .. } => TaskFailure::ChildExit { exit },
+    }
+}
+
+/// The runner's zero-match exit code, as a non-zero value.
+fn no_tests() -> NonZeroU8 {
+    NonZeroU8::new(NO_TESTS_CODE).unwrap_or(NonZeroU8::MAX)
+}
+
+#[cfg(test)]
+/// Adapter tests: the mandatory flags, the round-trip that gates
+/// execution, and the terminal state each runner exit produces,
+/// grouped by contract function.
+#[expect(
+    clippy::expect_used,
+    reason = "tests fail by panicking; the harness reports the message"
+)]
+mod tests {
+    use super::Context;
+    use crate::contracts::inventory::SUPPORTED_RUNNER;
+    use crate::model::contract::{BinaryKind, RunnerBinaryId, TestBinaryId};
+    use crate::model::contract::{ContractPrefix, ContractSet, Property, TestId, TestName, Unit};
+    use crate::model::function::{
+        CargoTarget, CfgActivity, FunctionId, FunctionKey, Identifier, ModulePath, Owner,
+        PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
+    };
+    use crate::model::repository::{RepositoryPath, Version};
+    use crate::model::task::{Capture, Observation, Task, TaskScope};
+    use crate::process::{ChildRequest, ChildResult, Completion, Error as ProcessError, Executor};
+    use core::cell::RefCell;
+    use core::fmt;
+    use std::path::PathBuf;
+
+    /// The pinned runner version.
+    fn runner() -> Version {
+        Version::parse(SUPPORTED_RUNNER).expect("the pinned version must parse")
+    }
+
+    /// The context every test runs in.
+    fn context() -> Context {
+        Context {
+            workspace: PathBuf::from("/workspace"),
+            target_directory: PathBuf::from("/owned/target"),
+            runner: runner(),
+        }
+    }
+
+    /// An executor replaying injected results in order.
+    struct Replay {
+        /// The results to return, in order.
+        results: RefCell<Vec<Result<ChildResult, ProcessError>>>,
+        /// Every request the adapter issued.
+        requests: RefCell<Vec<ChildRequest>>,
+    }
+
+    impl fmt::Debug for Replay {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("Replay")
+        }
+    }
+
+    impl Replay {
+        /// A replaying executor over the given results.
+        fn new(results: Vec<Result<ChildResult, ProcessError>>) -> Self {
+            Self {
+                results: RefCell::new(results),
+                requests: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Executor for Replay {
+        fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+            self.requests.borrow_mut().push(request.clone());
+            let mut results = self.results.borrow_mut();
+            if results.is_empty() {
+                return Err(ProcessError::Spawn {
+                    command: request.rendered(),
+                    detail: "the replay ran out of results".to_owned(),
+                });
+            }
+            results.remove(0)
+        }
+    }
+
+    /// One child result with the given stdout and completion.
+    fn result(stdout: &str, completion: Completion) -> ChildResult {
+        let total = u64::try_from(stdout.len()).expect("the length must convert");
+        ChildResult {
+            completion,
+            observation: Observation {
+                stdout: Capture::new(stdout, total).expect("the capture must build"),
+                stderr: Capture::new("", 0).expect("the capture must build"),
+            },
+        }
+    }
+
+    /// The task every test runs.
+    fn task() -> Task {
+        let key = FunctionKey {
+            target: CargoTarget {
+                package: PackageName::parse("alpha").expect("the package must parse"),
+                name: TargetName::parse("alpha").expect("the target must parse"),
+                kind: TargetKind::Library,
+            },
+            module_path: ModulePath::default(),
+            owner: Owner::Free,
+            name: Identifier::parse("double").expect("the name must parse"),
+        };
+        let id = FunctionId {
+            key: key.clone(),
+            file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
+            span: SourceRange::new(0, 32).expect("the span must build"),
+        };
+        let target = TargetFunction::new(id, Visibility::PublicContract, &CfgActivity::Active)
+            .expect("an active function must become a target");
+        let unit = ContractSet::<Unit>::new(
+            key.clone(),
+            ContractPrefix::new(ModulePath::default(), key.name.clone()),
+            vec![test_id("tests::double::doubles_two")],
+        )
+        .expect("the unit contract must build");
+        let property = ContractSet::<Property>::new(
+            key.clone(),
+            ContractPrefix::new(ModulePath::default(), key.name),
+            vec![test_id("proptests::double::holds")],
+        )
+        .expect("the property contract must build");
+        Task::new(target, TaskScope::Test { unit, property }).expect("the task must build")
+    }
+
+    /// One test identity in the `alpha` package.
+    fn test_id(name: &str) -> TestId {
+        TestId {
+            binary: TestBinaryId {
+                package: PackageName::parse("alpha").expect("the package must parse"),
+                target: TargetName::parse("alpha").expect("the target must parse"),
+                kind: BinaryKind::Library,
+                runner_id: RunnerBinaryId::parse("alpha").expect("the binary ID must parse"),
+            },
+            name: TestName::parse(name).expect("the name must parse"),
+        }
+    }
+
+    /// A list document matching exactly the task's two tests.
+    fn matching_list() -> String {
+        r#"{"test-count":2,"rust-suites":{"alpha":{"package-name":"alpha","binary-id":"alpha",
+        "binary-name":"alpha","kind":"lib","status":"listed","testcases":{
+        "tests::double::doubles_two":{"ignored":false,"filter-match":{"status":"matches"}},
+        "proptests::double::holds":{"ignored":false,"filter-match":{"status":"matches"}}}}}}"#
+            .to_owned()
+    }
+
+    mod boundary_contract {
+        use crate::adapters::nextest::Error;
+        use crate::contracts::{inventory, selection};
+        use crate::failure::FailureClass;
+        use crate::process;
+        use core::error::Error as _;
+
+        #[test]
+        fn errors_retain_their_classes_sources_and_renderings() {
+            let errors = [
+                Error::from(process::Error::Spawn {
+                    command: "cargo".to_owned(),
+                    detail: "absent".to_owned(),
+                }),
+                Error::from(inventory::Error::Schema {
+                    detail: "broken".to_owned(),
+                }),
+                Error::InventoryTruncated {
+                    limit: 10,
+                    total: 20,
+                },
+                Error::from(selection::Error::EmptySelection),
+                Error::ListFailed {
+                    command: "cargo nextest list".to_owned(),
+                    detail: "failed".to_owned(),
+                },
+                Error::ForeignScope { mode: "coverage" },
+            ];
+            let classes = [
+                FailureClass::Tooling,
+                FailureClass::Tooling,
+                FailureClass::Tooling,
+                FailureClass::Contract,
+                FailureClass::Tooling,
+                FailureClass::Internal,
+            ];
+            for (position, (error, class)) in errors.into_iter().zip(classes).enumerate() {
+                assert_eq!(error.class(), class);
+                assert_eq!(error.source().is_some(), position < 2 || position == 3);
+                assert!(!error.to_string().is_empty());
+            }
+        }
+    }
+
+    mod list {
+        use super::super::list;
+        use super::{
+            Capture, ChildResult, Completion, Observation, Replay, context, matching_list, result,
+        };
+        use crate::adapters::nextest::Error;
+        use crate::model::task::MAX_CAPTURE_BYTES;
+        use crate::process::Error as ProcessError;
+
+        #[test]
+        fn reports_a_truncated_inventory_before_parsing_it() {
+            let result = ChildResult {
+                completion: Completion::Succeeded,
+                observation: Observation {
+                    stdout: Capture::new("{}", 70_000).expect("the truncated capture must build"),
+                    stderr: Capture::new("", 0).expect("the empty capture must build"),
+                },
+            };
+            let executor = Replay::new(vec![Ok(result)]);
+
+            let error = list(&executor, &context(), "all()")
+                .expect_err("a truncated inventory must refuse before parsing");
+
+            assert!(
+                error
+                    .to_string()
+                    .contains("inventory exceeded its capture bound"),
+                "unexpected rendering: {error}"
+            );
+        }
+
+        #[test]
+        fn parses_a_complete_inventory_larger_than_the_diagnostic_bound() {
+            let mut document = matching_list();
+            document.push_str(&" ".repeat(MAX_CAPTURE_BYTES));
+            let total = u64::try_from(document.len()).expect("the length must convert");
+            let result = ChildResult {
+                completion: Completion::Succeeded,
+                observation: Observation {
+                    stdout: Capture::structured(&document, total)
+                        .expect("the structured capture must build"),
+                    stderr: Capture::new("", 0).expect("the empty capture must build"),
+                },
+            };
+            let executor = Replay::new(vec![Ok(result)]);
+
+            let inventory = list(&executor, &context(), "all()")
+                .expect("the complete structured document must parse");
+
+            assert_eq!(inventory.entries().len(), 2);
+        }
+
+        #[test]
+        fn retains_a_child_execution_failure() {
+            let executor = Replay::new(vec![Err(ProcessError::Spawn {
+                command: "cargo".to_owned(),
+                detail: "injected".to_owned(),
+            })]);
+
+            let error =
+                list(&executor, &context(), "all()").expect_err("a child failure must propagate");
+
+            assert!(matches!(error, Error::Child { .. }));
+        }
+
+        #[test]
+        fn refuses_an_invalid_inventory_document() {
+            let executor = Replay::new(vec![Ok(result("not json", Completion::Succeeded))]);
+
+            let error =
+                list(&executor, &context(), "all()").expect_err("an invalid inventory must refuse");
+
+            assert!(matches!(error, Error::Inventory { .. }));
+        }
+    }
+
+    mod verified_run {
+        use super::super::{Error, verified_run, verified_run_with};
+        use super::{Replay, context, matching_list, result, task};
+        use crate::contracts::selection;
+        use crate::model::contract::TestId;
+        use crate::model::task::{FailedExit, Task, TaskFailure, TaskScope, TerminalState};
+        use crate::process::{Completion, Error as ProcessError};
+        use core::num::NonZeroU8;
+
+        #[test]
+        fn passes_when_the_selection_round_trips_and_the_run_succeeds() {
+            let executor = Replay::new(vec![
+                Ok(result(&matching_list(), Completion::Succeeded)),
+                Ok(result("", Completion::Succeeded)),
+            ]);
+
+            let state = verified_run(&executor, &context(), &task()).expect("the task must run");
+
+            assert!(
+                matches!(state, TerminalState::Passed { .. }),
+                "unexpected state: {state:?}"
+            );
+        }
+
+        #[test]
+        fn lists_before_running() {
+            let executor = Replay::new(vec![
+                Ok(result(&matching_list(), Completion::Succeeded)),
+                Ok(result("", Completion::Succeeded)),
+            ]);
+
+            verified_run(&executor, &context(), &task()).expect("the task must run");
+
+            let issued: Vec<String> = executor
+                .requests
+                .borrow()
+                .iter()
+                .map(|request| request.arguments.join(" "))
+                .collect();
+            assert!(
+                issued.first().is_some_and(|first| first.contains("list")),
+                "the adapter must list first: {issued:?}"
+            );
+        }
+
+        #[test]
+        fn passes_the_default_filter_override_to_both_children() {
+            let executor = Replay::new(vec![
+                Ok(result(&matching_list(), Completion::Succeeded)),
+                Ok(result("", Completion::Succeeded)),
+            ]);
+
+            verified_run(&executor, &context(), &task()).expect("the task must run");
+
+            assert!(
+                executor.requests.borrow().iter().all(|request| request
+                    .arguments
+                    .iter()
+                    .any(|argument| argument == "--ignore-default-filter")),
+                "both children must ignore the default filter"
+            );
+        }
+
+        #[test]
+        fn gives_every_child_the_owned_target_directory() {
+            let executor = Replay::new(vec![
+                Ok(result(&matching_list(), Completion::Succeeded)),
+                Ok(result("", Completion::Succeeded)),
+            ]);
+
+            verified_run(&executor, &context(), &task()).expect("the task must run");
+
+            assert!(
+                executor.requests.borrow().iter().all(|request| request
+                    .environment
+                    .iter()
+                    .any(|(name, value)| name == "CARGO_TARGET_DIR" && value == "/owned/target")),
+                "every child writes to the invocation-owned directory"
+            );
+            assert!(
+                executor.requests.borrow().iter().all(|request| request
+                    .environment
+                    .iter()
+                    .any(|(name, value)| name == "CARGO_RESOLVER_LOCKFILE_PATH"
+                        && value == "/owned/target/Cargo.lock")),
+                "every child writes its lockfile to the invocation-owned directory"
+            );
+        }
+
+        #[test]
+        fn fails_the_task_when_the_runner_reports_no_selected_test() {
+            let executor = Replay::new(vec![
+                Ok(result(&matching_list(), Completion::Succeeded)),
+                Ok(result(
+                    "",
+                    Completion::Failed {
+                        exit: FailedExit::Code {
+                            code: NonZeroU8::new(4).expect("four is non-zero"),
+                        },
+                    },
+                )),
+            ]);
+
+            let state = verified_run(&executor, &context(), &task()).expect("the task must run");
+
+            assert!(
+                matches!(
+                    state,
+                    TerminalState::Failed {
+                        failure: TaskFailure::ZeroTestsSelected,
+                        ..
+                    }
+                ),
+                "unexpected state: {state:?}"
+            );
+        }
+
+        #[test]
+        fn fails_the_task_when_a_selected_test_fails() {
+            let executor = Replay::new(vec![
+                Ok(result(&matching_list(), Completion::Succeeded)),
+                Ok(result(
+                    "",
+                    Completion::Failed {
+                        exit: FailedExit::Code {
+                            code: NonZeroU8::new(100).expect("one hundred is non-zero"),
+                        },
+                    },
+                )),
+            ]);
+
+            let state = verified_run(&executor, &context(), &task()).expect("the task must run");
+
+            assert!(
+                matches!(
+                    state,
+                    TerminalState::Failed {
+                        failure: TaskFailure::ChildExit { .. },
+                        ..
+                    }
+                ),
+                "unexpected state: {state:?}"
+            );
+        }
+
+        #[test]
+        fn refuses_a_selection_that_does_not_round_trip() {
+            let narrowed = r#"{"test-count":1,"rust-suites":{"alpha":{"package-name":"alpha",
+            "binary-id":"alpha","binary-name":"alpha","kind":"lib","status":"listed",
+            "testcases":{"tests::double::doubles_two":{"ignored":false,
+            "filter-match":{"status":"matches"}}}}}}"#;
+            let executor = Replay::new(vec![Ok(result(narrowed, Completion::Succeeded))]);
+
+            let error = verified_run(&executor, &context(), &task())
+                .expect_err("a narrowed selection must refuse");
+
+            assert!(
+                error.to_string().contains("does not round-trip"),
+                "unexpected rendering: {error}"
+            );
+        }
+
+        #[test]
+        fn refuses_when_the_list_step_fails() {
+            let executor = Replay::new(vec![Ok(result(
+                "",
+                Completion::Failed {
+                    exit: FailedExit::Code {
+                        code: NonZeroU8::new(101).expect("one hundred one is non-zero"),
+                    },
+                },
+            ))]);
+
+            let error = verified_run(&executor, &context(), &task())
+                .expect_err("a failing list must refuse");
+
+            assert!(
+                error.to_string().contains("could not list the selection"),
+                "unexpected rendering: {error}"
+            );
+        }
+
+        #[test]
+        fn never_runs_tests_when_the_list_step_fails() {
+            let executor = Replay::new(vec![Ok(result(
+                "",
+                Completion::Failed {
+                    exit: FailedExit::Code {
+                        code: NonZeroU8::new(101).expect("one hundred one is non-zero"),
+                    },
+                },
+            ))]);
+
+            verified_run(&executor, &context(), &task()).expect_err("a failing list must refuse");
+
+            assert_eq!(
+                executor.requests.borrow().len(),
+                1,
+                "no run may follow a failed list"
+            );
+        }
+
+        #[test]
+        fn refuses_a_foreign_task_scope() {
+            let default = task();
+            let unit = match default.scope() {
+                TaskScope::Test { unit, .. } => Some(unit.clone()),
+                TaskScope::CoverageUnit { .. }
+                | TaskScope::CoverageProperty { .. }
+                | TaskScope::Mutation { .. } => None,
+            }
+            .expect("the fixture must be a test task");
+            let foreign = Task::new(default.target().clone(), TaskScope::CoverageUnit { unit })
+                .expect("the coverage task must build");
+
+            let error = verified_run(&Replay::new(Vec::new()), &context(), &foreign)
+                .expect_err("a foreign scope must refuse");
+
+            assert!(matches!(error, Error::ForeignScope { .. }));
+        }
+
+        #[test]
+        fn retains_a_run_child_failure() {
+            let executor = Replay::new(vec![
+                Ok(result(&matching_list(), Completion::Succeeded)),
+                Err(ProcessError::Spawn {
+                    command: "cargo".to_owned(),
+                    detail: "injected".to_owned(),
+                }),
+            ]);
+
+            let error = verified_run(&executor, &context(), &task())
+                .expect_err("a run child failure must propagate");
+
+            assert!(matches!(error, Error::Child { .. }));
+        }
+
+        #[test]
+        fn retains_a_selection_rendering_failure() {
+            let mut refuse = |_tests: &[&TestId]| Err(selection::Error::EmptySelection);
+            let error =
+                verified_run_with(&Replay::new(Vec::new()), &context(), &task(), &mut refuse)
+                    .expect_err("a rendering failure must propagate");
+
+            assert!(matches!(error, Error::Selection { .. }));
+        }
+    }
+}
