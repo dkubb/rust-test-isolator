@@ -9,6 +9,11 @@
 //! mapping lifecycle, so the error-per-module convention gives each
 //! phase its own refusal set.
 
+/// Contract mapping for a whole invocation (ARCHITECTURE
+/// Section 8.2).
+#[path = "contracts/map.rs"]
+pub mod map;
+
 /// Exact selection projection and round-trip validation
 /// (ARCHITECTURE Sections 8.1 and 10.1).
 #[path = "contracts/selection.rs"]
