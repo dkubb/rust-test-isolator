@@ -15,6 +15,10 @@
 #[path = "git/command.rs"]
 pub mod command;
 
+/// Diff normalization (ARCHITECTURE Section 6.3).
+#[path = "git/normalize.rs"]
+pub mod normalize;
+
 /// Selector dispatch and range validation (ARCHITECTURE
 /// Section 6.2).
 #[path = "git/resolve.rs"]
