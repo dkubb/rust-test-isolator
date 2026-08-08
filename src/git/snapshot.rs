@@ -311,7 +311,9 @@ fn checkout_with(
     }
     let completion = runner.run_with_index(&index_file, SNAPSHOT_WRITE_TREE.as_slice())?;
     match completion {
-        command::Completion::Succeeded { stdout } => object_id(&stdout, "checkout tree"),
+        command::Completion::Succeeded { stdout } => {
+            object_id(stdout.trim_end_matches(['\n', '\r']), "checkout tree")
+        }
         command::Completion::Refused { .. } | command::Completion::Signalled => Err(Error::Git {
             source: command::Error::Failed {
                 arguments: SNAPSHOT_WRITE_TREE

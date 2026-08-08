@@ -143,10 +143,11 @@ fn rendered(arguments: &[String]) -> String {
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Completion {
-    /// The call exited zero; the captured standard output follows,
-    /// with trailing newlines removed.
+    /// The call exited zero; the captured standard output follows
+    /// exactly as Git wrote it, because a blob's trailing newline is
+    /// part of the source the parser and the line table read.
     Succeeded {
-        /// The trimmed standard output.
+        /// The verbatim standard output.
         stdout: String,
     },
     /// The call exited non-zero.
@@ -257,9 +258,7 @@ impl ProcessRunner {
             let stdout = String::from_utf8(output.stdout).map_err(|_error| Error::Encoding {
                 arguments: owned(arguments),
             })?;
-            return Ok(Completion::Succeeded {
-                stdout: trimmed(&stdout),
-            });
+            return Ok(Completion::Succeeded { stdout });
         };
         Ok(Completion::Refused {
             code: refused,
@@ -308,7 +307,7 @@ where
 {
     let arguments: Vec<&str> = vector.iter().map(AsRef::as_ref).collect();
     match runner.run(&arguments)? {
-        Completion::Succeeded { stdout } => Ok(stdout),
+        Completion::Succeeded { stdout } => Ok(trimmed(&stdout)),
         completion @ (Completion::Refused { .. } | Completion::Signalled) => Err(Error::Failed {
             arguments: owned(&arguments),
             completion: completion.to_string(),
@@ -328,6 +327,30 @@ where
 /// produces output outside UTF-8.
 #[inline]
 pub fn probe<Argument>(runner: &dyn Runner, vector: &[Argument]) -> Result<Option<String>, Error>
+where
+    Argument: AsRef<str>,
+{
+    let arguments: Vec<&str> = vector.iter().map(AsRef::as_ref).collect();
+    match runner.run(&arguments)? {
+        Completion::Succeeded { stdout } => Ok(Some(trimmed(&stdout))),
+        Completion::Refused { .. } => Ok(None),
+        Completion::Signalled => Err(Error::Failed {
+            arguments: owned(&arguments),
+            completion: Completion::Signalled.to_string(),
+        }),
+    }
+}
+
+/// Runs one call whose output must not be trimmed, such as a blob's
+/// bytes: `Some` verbatim output on success and `None` on any non-zero
+/// exit.
+///
+/// # Errors
+///
+/// Returns an error when the call cannot start, is signalled, or
+/// produces output outside UTF-8.
+#[inline]
+pub fn verbatim<Argument>(runner: &dyn Runner, vector: &[Argument]) -> Result<Option<String>, Error>
 where
     Argument: AsRef<str>,
 {
@@ -454,7 +477,7 @@ mod tests {
         const FATAL_CODE: i32 = 128;
 
         #[test]
-        fn captures_the_trimmed_output_of_a_successful_call() {
+        fn captures_the_verbatim_output_of_a_successful_call() {
             let linear = Linear::build().expect("the scenario must build");
             let git = runner(&linear.repo);
             assert_eq!(git.directory(), linear.repo.path());
@@ -462,7 +485,7 @@ mod tests {
             assert_eq!(
                 completion,
                 Completion::Succeeded {
-                    stdout: linear.second
+                    stdout: format!("{}\n", linear.second)
                 }
             );
         }
@@ -651,6 +674,51 @@ mod tests {
             };
             assert_eq!(
                 probe(&FixedRunner(Err(expected.clone())), &["show"]),
+                Err(expected)
+            );
+        }
+    }
+
+    mod verbatim {
+        use super::super::{Completion, verbatim};
+        use super::{Error, FixedRunner};
+        use core::num::NonZeroI32;
+
+        #[test]
+        fn preserves_success_and_classifies_every_refusal() {
+            let text = "source with a trailing newline\n";
+            let success = verbatim(
+                &FixedRunner(Ok(Completion::Succeeded {
+                    stdout: text.to_owned(),
+                })),
+                &["show"],
+            )
+            .expect("the call must run");
+            assert_eq!(success.as_deref(), Some(text));
+
+            let code: i32 = 1;
+            let refused = verbatim(
+                &FixedRunner(Ok(Completion::Refused {
+                    code: NonZeroI32::new(code).expect("one is non-zero"),
+                    stderr: "absent".to_owned(),
+                })),
+                &["show"],
+            )
+            .expect("a non-zero exit is a verbatim answer");
+            assert_eq!(refused, None);
+
+            let signal = verbatim(&FixedRunner(Ok(Completion::Signalled)), &["show"])
+                .expect_err("a signal is not a verbatim answer");
+            assert!(matches!(signal, Error::Failed { .. }));
+        }
+
+        #[test]
+        fn retains_a_runner_error() {
+            let expected = Error::Encoding {
+                arguments: vec!["show".to_owned()],
+            };
+            assert_eq!(
+                verbatim(&FixedRunner(Err(expected.clone())), &["show"]),
                 Err(expected)
             );
         }

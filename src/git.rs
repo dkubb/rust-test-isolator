@@ -11,6 +11,10 @@
 //! resolution lifecycle, so the error-per-module convention gives each
 //! phase its own refusal set.
 
+/// Source-side reading from Git objects (ARCHITECTURE Section 7.4).
+#[path = "git/blob.rs"]
+pub mod blob;
+
 /// The argument-vector Git runner seam (ARCHITECTURE Section 6.1).
 #[path = "git/command.rs"]
 pub mod command;
