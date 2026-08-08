@@ -1,0 +1,233 @@
+//! The deterministic digest the run identity of ARCHITECTURE
+//! Section 11.1 is built from.
+//!
+//! The digest exists to correlate evidence, not to resist an
+//! adversary: identical invocations intentionally share a run
+//! identity, and no security decision reads one. What it must
+//! guarantee is that two different input tuples cannot collapse into
+//! one identity by accident of framing, so the encoder length-prefixes
+//! every field. `a` followed by `bc` and `ab` followed by `c` produce
+//! different byte strings, which a plain concatenation would not.
+//!
+//! The mixing function is FNV-1a over 128 bits: small, dependency
+//! free, and fully specified here, so the identity is reproducible
+//! from this file alone.
+
+#![expect(
+    clippy::implicit_return,
+    reason = "the digest uses expression tails for readability"
+)]
+#![expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "items follow the composition order from encoder to digest"
+)]
+
+use core::fmt;
+
+/// The FNV-1a 128-bit offset basis.
+const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+
+/// The FNV-1a 128-bit prime.
+const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+
+/// One deterministic 128-bit digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Digest(u128);
+
+impl Digest {
+    /// The digest of an already framed byte string.
+    #[inline]
+    #[must_use]
+    pub fn of_bytes(bytes: &[u8]) -> Self {
+        let mut state = OFFSET_BASIS;
+        for byte in bytes {
+            state ^= u128::from(*byte);
+            state = state.wrapping_mul(PRIME);
+        }
+        Self(state)
+    }
+
+    /// The digest value.
+    #[inline]
+    #[must_use]
+    pub const fn get(self) -> u128 {
+        self.0
+    }
+}
+
+impl fmt::Display for Digest {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:032x}", self.0)
+    }
+}
+
+/// An injective encoder for the fields a digest is taken over.
+///
+/// Each field is written as its decimal byte length, a colon, and its
+/// bytes. The decimal length is self-delimiting up to the colon, so
+/// the encoding of a field sequence determines that sequence: no two
+/// different sequences share an encoding, and therefore no two
+/// different input tuples share a digest by framing accident.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Encoder(Vec<u8>);
+
+impl Encoder {
+    /// An encoder with no fields.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Appends one field.
+    #[inline]
+    pub fn field(&mut self, value: &str) -> &mut Self {
+        self.0.extend_from_slice(value.len().to_string().as_bytes());
+        self.0.push(b':');
+        self.0.extend_from_slice(value.as_bytes());
+        self
+    }
+
+    /// The framed byte string.
+    #[inline]
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The digest of every appended field.
+    #[inline]
+    #[must_use]
+    pub fn finish(&self) -> Digest {
+        Digest::of_bytes(&self.0)
+    }
+}
+
+/// Digest tests grouped by contract function.
+#[cfg(test)]
+mod tests {
+    /// The `Encoder::field` contract.
+    mod encoder_field {
+        use crate::evidence::digest::Encoder;
+
+        /// The digest of one field sequence.
+        fn digest(fields: &[&str]) -> String {
+            let mut encoder = Encoder::new();
+            for field in fields {
+                encoder.field(field);
+            }
+            encoder.finish().to_string()
+        }
+
+        #[test]
+        fn frames_one_field_with_its_length() {
+            let mut encoder = Encoder::new();
+            encoder.field("abc");
+            assert_eq!(encoder.bytes(), b"3:abc");
+        }
+
+        #[test]
+        fn frames_an_empty_field() {
+            let mut encoder = Encoder::new();
+            encoder.field("");
+            assert_eq!(encoder.bytes(), b"0:");
+        }
+
+        #[test]
+        fn distinguishes_a_regrouped_field_sequence() {
+            assert_ne!(digest(&["a", "bc"]), digest(&["ab", "c"]));
+        }
+
+        #[test]
+        fn distinguishes_a_reordered_field_sequence() {
+            assert_ne!(digest(&["a", "b"]), digest(&["b", "a"]));
+        }
+
+        #[test]
+        fn distinguishes_an_extra_empty_field() {
+            assert_ne!(digest(&["a"]), digest(&["a", ""]));
+        }
+
+        #[test]
+        fn repeats_the_digest_for_one_field_sequence() {
+            assert_eq!(digest(&["a", "b"]), digest(&["a", "b"]));
+        }
+    }
+
+    /// The `Digest` rendering contract.
+    mod digest_display {
+        use crate::evidence::digest::{Digest, Encoder};
+
+        #[test]
+        fn renders_thirty_two_lowercase_hexadecimal_digits() {
+            let rendered = Encoder::new().finish().to_string();
+            assert_eq!(rendered.len(), 32);
+            assert!(rendered.chars().all(|digit| digit.is_ascii_hexdigit()));
+            assert!(!rendered.chars().any(|digit| digit.is_ascii_uppercase()));
+        }
+
+        #[test]
+        fn pads_a_small_digest_to_the_full_width() {
+            let digest = Digest::of_bytes(&[]);
+            assert_eq!(digest.to_string(), "6c62272e07bb014262b821756295c58d");
+            assert_eq!(format!("{:032x}", digest.get()), digest.to_string());
+        }
+    }
+}
+
+/// Property tests for the digest, grouped by contract function.
+#[cfg(test)]
+mod proptests {
+    /// The `Encoder::field` contract.
+    mod encoder_field {
+        use crate::evidence::digest::Encoder;
+        use proptest::collection::vec;
+        use proptest::prelude::{any, prop_assert, prop_assert_eq, proptest};
+
+        /// The framed encoding of one field sequence.
+        fn encode(fields: &[String]) -> Vec<u8> {
+            let mut encoder = Encoder::new();
+            for field in fields {
+                encoder.field(field);
+            }
+            encoder.bytes().to_vec()
+        }
+
+        proptest! {
+            #[test]
+            fn framing_is_injective(
+                left in vec(any::<String>(), 0..4),
+                right in vec(any::<String>(), 0..4),
+            ) {
+                if left == right {
+                    prop_assert_eq!(encode(&left), encode(&right));
+                } else {
+                    prop_assert!(encode(&left) != encode(&right));
+                }
+            }
+
+            #[test]
+            fn one_field_sequence_always_digests_alike(fields in vec(any::<String>(), 0..4)) {
+                let mut first = Encoder::new();
+                let mut second = Encoder::new();
+                for field in &fields {
+                    first.field(field);
+                    second.field(field);
+                }
+                prop_assert_eq!(first.finish(), second.finish());
+            }
+
+            #[test]
+            fn a_rendered_digest_is_always_thirty_two_digits(
+                fields in vec(any::<String>(), 0..4)
+            ) {
+                let mut encoder = Encoder::new();
+                for field in &fields {
+                    encoder.field(field);
+                }
+                prop_assert_eq!(encoder.finish().to_string().len(), 32);
+            }
+        }
+    }
+}

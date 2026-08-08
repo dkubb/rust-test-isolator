@@ -11,6 +11,9 @@
 /// The command-line surface of ARCHITECTURE Section 3.
 pub mod cli;
 
+/// The versioned JSONL evidence of ARCHITECTURE Section 11.1.
+pub mod evidence;
+
 /// The failure taxonomy of ARCHITECTURE Section 11.2.
 pub mod failure;
 
