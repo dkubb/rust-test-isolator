@@ -35,7 +35,7 @@
 )]
 
 use crate::cli::Mode;
-use crate::model::task::AggregateVerdict;
+use crate::model::task::{AggregateVerdict, RunSummary};
 use core::fmt;
 
 /// The exit code reserved for clap's usage errors, which the command
@@ -216,6 +216,24 @@ impl ExitStatus {
                 AggregateVerdict::Passed | AggregateVerdict::EmptySelection => Self::Success,
                 AggregateVerdict::Failed => Self::Failed(FailureClass::Verification),
             },
+        }
+    }
+
+    /// The exit status of a complete canonical run summary.
+    ///
+    /// A drifted postflight always wins. Otherwise the first actual
+    /// failure in canonical plan order supplies the class. A summary
+    /// containing only withheld work retains the aggregate verdict's
+    /// compatibility mapping.
+    #[inline]
+    #[must_use]
+    pub fn of_summary(summary: &RunSummary, stability: InputStability) -> Self {
+        match stability {
+            InputStability::Drifted => Self::Failed(FailureClass::Repository),
+            InputStability::Stable => summary.first_failure_class().map_or_else(
+                || Self::of(summary.verdict(), InputStability::Stable),
+                Self::Failed,
+            ),
         }
     }
 }

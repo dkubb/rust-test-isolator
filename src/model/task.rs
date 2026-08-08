@@ -1010,6 +1010,23 @@ impl RunSummary {
         self.outcomes.len()
     }
 
+    /// The class of the first actual failure in canonical plan order.
+    ///
+    /// Withheld tasks produced no observation and therefore carry no
+    /// class. A caller that finds no actual failure can fall back to
+    /// the aggregate verdict's compatibility class.
+    #[inline]
+    #[must_use]
+    pub fn first_failure_class(&self) -> Option<FailureClass> {
+        self.outcomes.values().find_map(|outcome| {
+            if let TerminalState::Failed { failure, .. } = &outcome.state {
+                Some(failure.class())
+            } else {
+                None
+            }
+        })
+    }
+
     /// The aggregate verdict, computed from the terminal states.
     ///
     /// The verdict is derived rather than stored, so the summary
@@ -1793,10 +1810,11 @@ mod tests {
     mod run_summary_new {
         use super::{contracts, key, observation, passed, snapshot, target, task};
         use crate::cli::Mode;
+        use crate::failure::{ExitStatus, FailureClass, InputStability};
         use crate::model::contract::Unit;
         use crate::model::task::{
-            AggregateVerdict, Error, FailedExit, RunSummary, Task, TaskFailure, TaskOutcome,
-            TaskScope, TerminalState, Withheld,
+            AggregateVerdict, Diagnostic, Error, FailedExit, RunSummary, Task, TaskFailure,
+            TaskOutcome, TaskScope, TerminalState, Withheld,
         };
         use core::num::{NonZeroU8, NonZeroU32};
 
@@ -1806,6 +1824,17 @@ mod tests {
                 observation: observation(),
                 failure: TaskFailure::SurvivingMutants {
                     count: NonZeroU32::new(1).expect("one is positive"),
+                },
+            }
+        }
+
+        /// One pre-observation failure in the given broad class.
+        fn runner_failed(class: FailureClass) -> TerminalState {
+            TerminalState::Failed {
+                observation: observation(),
+                failure: TaskFailure::RunnerFailure {
+                    class,
+                    detail: Diagnostic::bounded("the fixture runner refused"),
                 },
             }
         }
@@ -1904,6 +1933,62 @@ mod tests {
             assert_eq!(
                 forward.outcomes().collect::<Vec<&TaskOutcome>>(),
                 reversed.outcomes().collect::<Vec<&TaskOutcome>>()
+            );
+        }
+
+        #[test]
+        fn selects_the_first_actual_failure_in_canonical_plan_order() {
+            let summary = RunSummary::new(
+                snapshot(),
+                Mode::Test,
+                vec![
+                    TaskOutcome {
+                        task: task("zeta"),
+                        state: runner_failed(FailureClass::Internal),
+                    },
+                    TaskOutcome {
+                        task: task("middle"),
+                        state: TerminalState::Withheld {
+                            reason: Withheld::Cancelled,
+                        },
+                    },
+                    TaskOutcome {
+                        task: task("alpha"),
+                        state: runner_failed(FailureClass::Tooling),
+                    },
+                ],
+            )
+            .expect("the permuted fixture outcomes must record");
+
+            assert_eq!(summary.first_failure_class(), Some(FailureClass::Tooling));
+            assert_eq!(
+                ExitStatus::of_summary(&summary, InputStability::Stable),
+                ExitStatus::Failed(FailureClass::Tooling)
+            );
+            assert_eq!(
+                ExitStatus::of_summary(&summary, InputStability::Drifted),
+                ExitStatus::Failed(FailureClass::Repository)
+            );
+        }
+
+        #[test]
+        fn withheld_only_work_has_no_actual_failure_class() {
+            let summary = RunSummary::new(
+                snapshot(),
+                Mode::Test,
+                vec![TaskOutcome {
+                    task: task("alpha"),
+                    state: TerminalState::Withheld {
+                        reason: Withheld::Unstarted,
+                    },
+                }],
+            )
+            .expect("the withheld fixture outcome must record");
+
+            assert_eq!(summary.first_failure_class(), None);
+            assert_eq!(
+                ExitStatus::of_summary(&summary, InputStability::Stable),
+                ExitStatus::Failed(FailureClass::Verification)
             );
         }
 

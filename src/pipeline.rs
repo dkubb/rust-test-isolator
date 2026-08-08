@@ -1,0 +1,1904 @@
+//! Phase composition (ARCHITECTURE Section 5).
+//!
+//! One invocation moves through preflight, resolve, discover,
+//! inventory, map, plan, execute, judge, render, and postflight. Every
+//! phase takes immutable input and returns either validated output or
+//! a typed failure, and planning completes before the first
+//! verification task starts, so a late discovery problem cannot leave
+//! a misleading partial success.
+//!
+//! The pipeline owns no policy of its own. It reads the repository
+//! through the Git seam, the workspace through the Cargo seam, and the
+//! tests through the process seam; everything it decides is decided by
+//! the pure stages it calls. What it adds is order, and the guarantee
+//! that the recorded inputs are checked again at the end: a drifted
+//! invocation reports a repository failure whatever its tasks
+//! concluded.
+//!
+//! Standard output carries JSONL only — one task observation per
+//! planned task in canonical order, then one run summary. The human
+//! rendering is a separate string the entry point writes to standard
+//! error, so an embedding caller can read the stream without filtering
+//! prose out of it. Verbose skipped-construct diagnostics join only
+//! that human stream (IDEA Section 5.8).
+
+#![expect(
+    clippy::implicit_return,
+    reason = "the pipeline uses expression tails for readability"
+)]
+#![expect(
+    clippy::question_mark_used,
+    reason = "fallible phases are intentionally expressed with `?` for readability"
+)]
+#![expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "items follow the pipeline phases from preflight to postflight"
+)]
+#![expect(
+    clippy::pattern_type_mismatch,
+    reason = "enum patterns bind by reference; the paired ref-patterns lint forbids the alternative"
+)]
+#![expect(
+    clippy::single_call_fn,
+    reason = "each pipeline phase is one named single-call helper so the order stays reviewable"
+)]
+#![expect(
+    clippy::std_instead_of_alloc,
+    reason = "the crate always links std; declaring an alloc dependency for two imports adds no value"
+)]
+
+use crate::adapters::nextest::{self, Context};
+use crate::cargo::{ModuleIndex, metadata};
+use crate::cli::Mode;
+use crate::contracts::inventory::{self, TestInventory};
+use crate::contracts::map::{self, ContractMap, map_all};
+use crate::discover::targets::{self, Configurations, Discovery, Sources as _, discover};
+use crate::evidence::{self, Run, RunOptions};
+use crate::failure::{ExitStatus, FailureClass, InputStability};
+use crate::git::blob::TreeSources;
+use crate::git::command::{ProcessRunner, Runner};
+use crate::git::normalize::{self, resolved_change};
+use crate::git::postflight;
+use crate::git::resolve::{after_tree, snapshot_tree};
+use crate::git::snapshot::{self, RecordedInputs};
+use crate::model::function::{PackageName, TargetFunction};
+use crate::model::repository::{
+    AbsolutePath, BuildConfiguration, FeatureSelection, Profile, RepositoryPath,
+    RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolVersions, Version,
+};
+use crate::model::selector::{self, ResolvedChange, Selector};
+use crate::model::task::{JobLimit, RunSummary, Task, TaskOutcome, TerminalState};
+use crate::plan::{self, Plan, plan_default, task_root_name};
+use crate::process::{
+    Cancellation, ChildRequest, Completion, Executor, ProcessExecutor, StdoutCapture,
+    cargo_environment,
+};
+use crate::scheduler::{RunnerFailure, TaskRunner, run_all};
+use crate::source::config::{BUILTIN_KEYS, BUILTIN_NAMES, Configuration};
+use core::error;
+use core::fmt;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+
+/// The prefix of every invocation-owned output root.
+pub const OWNED_ROOT_PREFIX: &str = "rust-test-isolator-";
+
+/// One failure while running the pipeline.
+#[expect(
+    clippy::error_impl_error,
+    reason = "the repository convention is one error enum named Error per module"
+)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the pipeline refusal set is closed by this module's contract: adding a refusal must break every match"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The selector text is outside the initial selector language.
+    Selector {
+        /// The underlying selector failure.
+        source: selector::Error,
+    },
+    /// The repository state could not be recorded.
+    Preflight {
+        /// The underlying preflight failure.
+        source: snapshot::Error,
+    },
+    /// The selector could not be resolved into a change set.
+    Resolve {
+        /// The underlying normalization failure.
+        source: normalize::Error,
+    },
+    /// The workspace context could not be acquired.
+    Workspace {
+        /// The underlying metadata failure.
+        source: metadata::Error,
+    },
+    /// The changed functions could not be discovered.
+    Discovery {
+        /// The underlying discovery failure.
+        source: Box<targets::Error>,
+    },
+    /// The runner's inventory could not be read.
+    Inventory {
+        /// The underlying inventory failure.
+        source: inventory::Error,
+    },
+    /// The contracts could not be mapped.
+    Contracts {
+        /// The underlying mapping failure.
+        source: map::Error,
+    },
+    /// The plan could not be validated.
+    Plan {
+        /// The underlying planning failure.
+        source: plan::Error,
+    },
+    /// The recorded inputs changed during the invocation.
+    Postflight {
+        /// The underlying drift failure.
+        source: postflight::Error,
+    },
+    /// A tool version could not be probed.
+    Tooling {
+        /// The rendered probe failure.
+        detail: String,
+    },
+    /// The evidence could not be composed.
+    Evidence {
+        /// The underlying evidence failure.
+        source: evidence::Error,
+    },
+    /// The invocation-owned output root could not be created.
+    OwnedRoot {
+        /// The rendered filesystem failure.
+        detail: String,
+    },
+    /// The invocation ran in a directory the model cannot name.
+    Directory {
+        /// The refused directory.
+        directory: String,
+    },
+    /// A mode other than the default one was requested.
+    Unimplemented {
+        /// The requested mode.
+        mode: Mode,
+    },
+}
+
+impl Error {
+    /// The broad failure class this refusal belongs to.
+    #[inline]
+    #[must_use]
+    pub const fn class(&self) -> FailureClass {
+        match self {
+            Self::Selector { .. } => FailureClass::Selector,
+            Self::Preflight { source } => source.class(),
+            Self::Resolve { source } => source.class(),
+            Self::Workspace { source } => source.class(),
+            Self::Discovery { source } => source.class(),
+            Self::Inventory { source } => source.class(),
+            Self::Contracts { source } => source.class(),
+            Self::Plan { source } => source.class(),
+            Self::Postflight { source } => source.class(),
+            Self::Tooling { .. } | Self::Evidence { .. } => FailureClass::Tooling,
+            Self::OwnedRoot { .. } | Self::Directory { .. } => FailureClass::Repository,
+            Self::Unimplemented { .. } => FailureClass::Internal,
+        }
+    }
+
+    /// The exit status this refusal carries.
+    #[inline]
+    #[must_use]
+    pub const fn exit_status(&self) -> ExitStatus {
+        ExitStatus::Failed(self.class())
+    }
+}
+
+impl fmt::Display for Error {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Selector { source } => write!(f, "{source}"),
+            Self::Preflight { source } => write!(f, "{source}"),
+            Self::Resolve { source } => write!(f, "{source}"),
+            Self::Workspace { source } => write!(f, "{source}"),
+            Self::Discovery { source } => write!(f, "{source}"),
+            Self::Inventory { source } => write!(f, "{source}"),
+            Self::Contracts { source } => write!(f, "{source}"),
+            Self::Plan { source } => write!(f, "{source}"),
+            Self::Postflight { source } => write!(f, "{source}"),
+            Self::Tooling { detail } => write!(f, "{detail}"),
+            Self::Evidence { source } => write!(f, "{source}"),
+            Self::OwnedRoot { detail } => write!(
+                f,
+                "the invocation-owned output root could not be created: {detail}"
+            ),
+            Self::Directory { directory } => {
+                write!(f, "the directory {directory} is not a usable absolute path")
+            }
+            Self::Unimplemented { mode } => write!(
+                f,
+                "{} mode is not implemented yet; no task ran",
+                mode.name()
+            ),
+        }
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the provided defaults for the remaining methods are correct for this error"
+)]
+impl error::Error for Error {}
+
+/// One rendered invocation result.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a report is exactly its stream, its human rendering, and its status: a new component must break every constructor"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// The JSONL document for standard output.
+    pub events: String,
+    /// The human rendering for standard error.
+    pub summary: String,
+    /// The process exit status.
+    pub status: ExitStatus,
+}
+
+/// The command-line inputs one invocation runs under.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "the request is exactly the surface of ARCHITECTURE Section 3: a new option must break every constructor"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    /// The caller's selector text.
+    pub selector: String,
+    /// The requested verification mode.
+    pub mode: Mode,
+    /// The maximum number of outer tasks in flight.
+    pub jobs: JobLimit,
+    /// Whether scheduling stops after the first decisive failure.
+    pub fail_fast: bool,
+    /// Whether skipped constructs are rendered to standard error.
+    pub verbose: bool,
+}
+
+/// Runs one invocation from the given directory.
+///
+/// # Errors
+///
+/// Returns a typed refusal for every phase that cannot complete,
+/// including postflight input drift.
+#[inline]
+#[expect(
+    clippy::too_many_lines,
+    clippy::return_and_then,
+    reason = "the flat result chain makes every phase transition explicit and branch-free"
+)]
+pub fn run(request: &Request, directory: &Path) -> Result<Report, Error> {
+    if !matches!(request.mode, Mode::Test) {
+        return Err(Error::Unimplemented { mode: request.mode });
+    }
+    let initial_executor = ProcessExecutor;
+    let initial_git = ProcessRunner::new(directory.to_path_buf());
+    TempDir::with_prefix(OWNED_ROOT_PREFIX)
+        .map_err(owned_root_error)
+        .map(|owned| (initial_executor, initial_git, owned))
+        .and_then(|(executor, git, owned)| {
+            Selector::parse(&request.selector)
+                .map_err(selector_error)
+                .map(|selector| (executor, git, owned, selector))
+        })
+        .and_then(|(executor, git, owned, selector)| {
+            snapshot::root(&git)
+                .map_err(preflight_error)
+                .map(|root| (executor, git, owned, selector, root))
+        })
+        .and_then(|(executor, git, owned, selector, root)| {
+            snapshot::read(&git)
+                .map_err(preflight_error)
+                .map(|inputs| (executor, git, owned, selector, root, inputs))
+        })
+        .and_then(|(executor, git, owned, selector, root, inputs)| {
+            tool_versions(&executor, directory)
+                .map(|versions| (executor, git, owned, selector, root, inputs, versions))
+        })
+        .and_then(|(executor, git, owned, selector, root, inputs, versions)| {
+            build_configuration(&executor, directory).map(|configuration| {
+                (
+                    executor,
+                    git,
+                    owned,
+                    selector,
+                    root,
+                    inputs,
+                    versions,
+                    configuration,
+                )
+            })
+        })
+        .and_then(
+            |(executor, git, owned, selector, root, inputs, versions, configuration)| {
+                excluded_roots(owned.path()).map(|excluded| {
+                    (
+                        executor,
+                        git,
+                        owned,
+                        selector,
+                        root,
+                        inputs,
+                        versions,
+                        configuration,
+                        excluded,
+                    )
+                })
+            },
+        )
+        .and_then(
+            |(executor, git, owned, selector, root, inputs, versions, configuration, excluded)| {
+                inputs
+                    .into_snapshot(
+                        root.clone(),
+                        Subdirectory::Root,
+                        configuration,
+                        excluded,
+                        versions.clone(),
+                    )
+                    .map_err(preflight_error)
+                    .map(|snapshot| {
+                        (
+                            executor, git, owned, selector, root, inputs, versions, snapshot,
+                        )
+                    })
+            },
+        )
+        .and_then(
+            |(executor, git, owned, selector, root, inputs, versions, snapshot)| {
+                resolved_change(&git, &selector, inputs)
+                    .map_err(resolve_error)
+                    .map(|change| {
+                        (
+                            executor, git, owned, selector, root, inputs, versions, snapshot,
+                            change,
+                        )
+                    })
+            },
+        )
+        .and_then(
+            |(executor, git, owned, selector, root, inputs, versions, snapshot, change)| {
+                discovered(&git, &executor, directory, &root, &change).map(|discovery| {
+                    (
+                        executor, git, owned, selector, inputs, versions, snapshot, discovery,
+                    )
+                })
+            },
+        )
+        .and_then(
+            |(executor, git, owned, selector, inputs, versions, snapshot, discovery)| {
+                verified(
+                    executor,
+                    directory,
+                    owned.path(),
+                    &discovery,
+                    &versions,
+                    request,
+                )
+                .map(|outcomes| (git, owned, selector, inputs, snapshot, discovery, outcomes))
+            },
+        )
+        .and_then(
+            |(git, owned, selector, inputs, snapshot, discovery, outcomes)| {
+                let summary = summary(snapshot, request.mode, outcomes);
+                stability(&git, inputs).map(|stability| {
+                    render(
+                        &selector,
+                        request,
+                        &discovery,
+                        summary,
+                        stability,
+                        owned.path(),
+                    )
+                })
+            },
+        )
+}
+
+/// Adapts one invocation-owned directory creation failure.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Result::map_err passes its owned filesystem error to the adapter"
+)]
+fn owned_root_error(source: io::Error) -> Error {
+    Error::OwnedRoot {
+        detail: source.to_string(),
+    }
+}
+
+/// Adapts one selector parse failure.
+const fn selector_error(source: selector::Error) -> Error {
+    Error::Selector { source }
+}
+
+/// Adapts one repository snapshot refusal.
+const fn preflight_error(source: snapshot::Error) -> Error {
+    Error::Preflight { source }
+}
+
+/// Adapts one selector resolution refusal.
+const fn resolve_error(source: normalize::Error) -> Error {
+    Error::Resolve { source }
+}
+
+/// Composes outcomes the validated plan and scheduler already bind to
+/// the requested mode.
+#[expect(
+    clippy::expect_used,
+    reason = "the validated plan and scheduler construct only same-mode outcomes"
+)]
+fn summary(snapshot: RepositorySnapshot, mode: Mode, outcomes: Vec<TaskOutcome>) -> RunSummary {
+    RunSummary::new(snapshot, mode, outcomes)
+        .expect("the validated plan and scheduler construct only same-mode outcomes")
+}
+
+/// The discovered targets of one resolved change.
+#[expect(
+    clippy::return_and_then,
+    reason = "the success closure is the observable configuration-stage transition"
+)]
+fn discovered(
+    git: &dyn Runner,
+    executor: &dyn Executor,
+    directory: &Path,
+    root: &AbsolutePath,
+    change: &ResolvedChange,
+) -> Result<Discovery, Error> {
+    let context = metadata::acquire(executor, directory, Path::new(&root.to_string()))
+        .map_err(|source| Error::Workspace { source })?;
+    let dispatch = change.dispatch();
+    let before = snapshot_tree(dispatch.before());
+    let after = after_tree(dispatch.after());
+    let sources = TreeSources::new(git, before, after);
+    configurations(executor, directory, &context.features).and_then(|configurations| {
+        let before_source = |path: &RepositoryPath| sources.before(path);
+        let after_source = |path: &RepositoryPath| sources.after(path);
+        let configured = |package: &PackageName| configurations.get(package);
+        let index = ModuleIndex::from_sources(
+            context.index.targets().cloned().collect(),
+            &before_source,
+            &after_source,
+            &configured,
+        )
+        .map_err(|source| Error::Workspace {
+            source: metadata::Error::Index { source },
+        })?;
+        discover(change.changes(), &index, &sources, &configurations).map_err(discovery_error)
+    })
+}
+
+/// Adapts one changed-target discovery refusal.
+fn discovery_error(source: targets::Error) -> Error {
+    Error::Discovery {
+        source: Box::new(source),
+    }
+}
+
+/// The terminal states of every planned task.
+#[expect(
+    clippy::return_and_then,
+    reason = "the success closure is the observable inventory-stage transition"
+)]
+fn verified(
+    executor: ProcessExecutor,
+    directory: &Path,
+    owned: &Path,
+    discovery: &Discovery,
+    versions: &ToolVersions,
+    request: &Request,
+) -> Result<Vec<TaskOutcome>, Error> {
+    let targets: Vec<TargetFunction> = discovery
+        .targets()
+        .targets()
+        .map(Clone::clone)
+        .collect::<Vec<TargetFunction>>();
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    inventory(&executor, directory, owned, versions).and_then(|inventory| {
+        let contracts: ContractMap = map_all(&targets, discovery.module_functions(), &inventory)
+            .map_err(|source| Error::Contracts { source })?;
+        let plan = default_plan(&targets, &contracts, versions, request);
+        Ok(run_all(
+            &plan,
+            &tasks(executor, directory, owned, &plan, versions),
+        ))
+    })
+}
+
+/// Composes a default plan from contracts produced by the validated
+/// inventory mapping.
+#[expect(
+    clippy::expect_used,
+    reason = "mapped contracts and their inventory compose a default plan"
+)]
+fn default_plan(
+    targets: &[TargetFunction],
+    contracts: &ContractMap,
+    versions: &ToolVersions,
+    request: &Request,
+) -> Plan {
+    plan_default(
+        targets,
+        contracts,
+        versions,
+        request.jobs,
+        request.fail_fast,
+    )
+    .expect("mapped contracts and their validated inventory compose a default plan")
+}
+
+/// The task runner every planned task runs through.
+#[expect(
+    clippy::expect_used,
+    reason = "a validated default plan retains its pinned runner"
+)]
+fn tasks(
+    executor: ProcessExecutor,
+    directory: &Path,
+    owned: &Path,
+    plan: &Plan,
+    versions: &ToolVersions,
+) -> NextestRunner {
+    let runner = versions
+        .version(ToolName::CargoNextest)
+        .expect("a validated default plan retains its pinned runner");
+    let roots: Vec<(String, PathBuf)> = plan
+        .tasks()
+        .iter()
+        .map(|task| {
+            let name = task_root_name(task.id());
+            let path = owned.join(&name);
+            (name, path)
+        })
+        .collect();
+    NextestRunner {
+        executor,
+        workspace: directory.to_path_buf(),
+        runner: runner.clone(),
+        roots,
+    }
+}
+
+/// The runner that turns one planned task into verified child runs.
+#[derive(Debug)]
+struct NextestRunner {
+    /// The child boundary every run goes through.
+    executor: ProcessExecutor,
+    /// The workspace directory the runner is invoked from.
+    workspace: PathBuf,
+    /// The pinned runner version.
+    runner: Version,
+    /// Each task's invocation-owned target directory, by root name.
+    roots: Vec<(String, PathBuf)>,
+}
+
+impl TaskRunner for NextestRunner {
+    #[inline]
+    #[expect(
+        clippy::return_and_then,
+        reason = "the success closure is the observable task-root transition"
+    )]
+    fn run(
+        &self,
+        task: &Task,
+        cancellation: &Cancellation,
+    ) -> Result<TerminalState, RunnerFailure> {
+        let name = task_root_name(task.id());
+        task_root(&self.roots, &name, &task.id().to_string()).and_then(|directory| {
+            let context = Context {
+                workspace: self.workspace.clone(),
+                target_directory: directory,
+                runner: self.runner.clone(),
+            };
+            nextest::verified_run(&self.executor, &context, task, cancellation)
+                .map_err(nextest_runner_failure)
+        })
+    }
+}
+
+/// Finds the invocation-owned output root assigned to one task.
+fn task_root(
+    roots: &[(String, PathBuf)],
+    name: &str,
+    task: &str,
+) -> Result<PathBuf, RunnerFailure> {
+    roots
+        .iter()
+        .find(|entry| entry.0 == name)
+        .map(|entry| entry.1.clone())
+        .ok_or_else(|| {
+            RunnerFailure::new(
+                FailureClass::Internal,
+                &format!("task {task} owns no output root"),
+            )
+        })
+}
+
+/// Adapts one nextest execution refusal for the scheduler boundary.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Result::map_err passes its owned nextest error to the adapter"
+)]
+fn nextest_runner_failure(failure: nextest::Error) -> RunnerFailure {
+    RunnerFailure::new(failure.class(), &failure.to_string())
+}
+
+/// The full inventory the contract mapping reads.
+fn inventory(
+    executor: &dyn Executor,
+    directory: &Path,
+    owned: &Path,
+    versions: &ToolVersions,
+) -> Result<TestInventory, Error> {
+    let pinned = versions
+        .version(ToolName::CargoNextest)
+        .ok_or_else(|| Error::Tooling {
+            detail: "cargo-nextest is not pinned".to_owned(),
+        })?;
+    let arguments = vec![
+        "nextest".to_owned(),
+        "list".to_owned(),
+        "--message-format".to_owned(),
+        "json".to_owned(),
+        "--ignore-default-filter".to_owned(),
+    ];
+    let output = probe_with_capture_environment(
+        executor,
+        directory,
+        "cargo",
+        arguments,
+        cargo_environment(&owned.join("inventory")),
+        StdoutCapture::Structured,
+    )?;
+    inventory::parse(&output, pinned).map_err(|source| Error::Inventory { source })
+}
+
+/// The recorded stability of the invocation inputs.
+fn stability(git: &dyn Runner, inputs: RecordedInputs) -> Result<InputStability, Error> {
+    postflight::verify(git, inputs).map_err(postflight_error)
+}
+
+/// Adapts one postflight input-stability refusal.
+const fn postflight_error(source: postflight::Error) -> Error {
+    Error::Postflight { source }
+}
+
+/// The rendered report of one completed invocation.
+#[expect(
+    clippy::expect_used,
+    reason = "known evidence keys make JSON document composition infallible"
+)]
+fn render(
+    selector: &Selector,
+    request: &Request,
+    discovery: &Discovery,
+    summary: RunSummary,
+    stability: InputStability,
+    owned: &Path,
+) -> Report {
+    let verdict = summary.verdict();
+    let count = summary.count();
+    let status = ExitStatus::of_summary(&summary, stability);
+    let evidence = Run::new(
+        selector.clone(),
+        RunOptions {
+            jobs: request.jobs,
+            fail_fast: request.fail_fast,
+        },
+        summary,
+    );
+    let events = evidence
+        .render()
+        .expect("known evidence keys compose an infallible JSON document");
+    let mut human = format!(
+        "rust-test-isolator: selector {} resolved to {count} task(s); verdict {}\n\
+         rust-test-isolator: invocation-owned artifacts remain at {}\n",
+        selector.original(),
+        verdict.name(),
+        owned.display()
+    );
+    if request.verbose {
+        for construct in discovery.skipped() {
+            human.push_str("rust-test-isolator: skipped ");
+            human.push_str(construct.side.name());
+            human.push(' ');
+            human.push_str(&construct.path.to_string());
+            human.push_str(" bytes ");
+            human.push_str(&construct.span.start.to_string());
+            human.push_str("..");
+            human.push_str(&construct.span.end.to_string());
+            human.push_str(": ");
+            human.push_str(&construct.description);
+            human.push('\n');
+        }
+    }
+    Report {
+        events,
+        summary: human,
+        status,
+    }
+}
+
+/// The invocation-owned output roots, which must lie outside the
+/// repository.
+fn excluded_roots(owned: &Path) -> Result<BTreeSet<AbsolutePath>, Error> {
+    let rendered = owned.to_string_lossy().into_owned();
+    let path = AbsolutePath::parse(&rendered).map_err(|_error| Error::Directory {
+        directory: rendered,
+    })?;
+    Ok(BTreeSet::from([path]))
+}
+
+/// The effective build configuration of ARCHITECTURE Section 7.2.
+fn build_configuration(
+    executor: &dyn Executor,
+    directory: &Path,
+) -> Result<BuildConfiguration, Error> {
+    let output = probe(
+        executor,
+        directory,
+        "rustc",
+        vec!["--print".to_owned(), "host-tuple".to_owned()],
+    )?;
+    let triple = TargetTriple::parse(output.trim()).map_err(|source| Error::Tooling {
+        detail: format!("rustc reported an unusable host triple: {source}"),
+    })?;
+    Ok(BuildConfiguration {
+        target: triple,
+        profile: Profile::Test,
+        features: FeatureSelection::Default,
+    })
+}
+
+/// The evaluation set of every package under discovery.
+///
+/// Only atoms inside the built-in universes are recorded: an atom
+/// outside them is exactly what the evaluator must treat as unknown,
+/// so admitting it here would let a custom configuration masquerade as
+/// decidable. Each package's own effective feature set is combined
+/// with that shared target configuration, because a feature atom is
+/// decided by the owning package's resolution and by nothing else.
+fn configurations(
+    executor: &dyn Executor,
+    directory: &Path,
+    features: &BTreeMap<PackageName, Vec<String>>,
+) -> Result<Configurations, Error> {
+    let output = probe(
+        executor,
+        directory,
+        "rustc",
+        vec!["--print".to_owned(), "cfg".to_owned()],
+    )?;
+    let mut names: Vec<&str> = Vec::new();
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    for line in output.lines() {
+        match line.split_once('=') {
+            None => {
+                if BUILTIN_NAMES.contains(&line) {
+                    names.push(line);
+                }
+            }
+            Some((key, quoted)) => {
+                let value = quoted.trim_matches('"');
+                if BUILTIN_KEYS.contains(&key) {
+                    pairs.push((key, value));
+                }
+            }
+        }
+    }
+    Ok(configurations_from(&names, &pairs, features))
+}
+
+/// Builds package configurations after the tool report has been
+/// filtered to the built-in universe.
+#[expect(
+    clippy::expect_used,
+    reason = "only filtered built-in atoms enter the configuration constructor"
+)]
+fn configurations_from(
+    names: &[&str],
+    pairs: &[(&str, &str)],
+    features: &BTreeMap<PackageName, Vec<String>>,
+) -> Configurations {
+    let mut entries: Vec<(PackageName, Configuration)> = Vec::with_capacity(features.len());
+    for (package, enabled) in features {
+        let selected: Vec<&str> = enabled.iter().map(String::as_str).collect();
+        let configuration = Configuration::new(names, pairs, &selected)
+            .expect("only filtered built-in atoms enter an effective configuration");
+        entries.push((package.clone(), configuration));
+    }
+    Configurations::new(entries)
+}
+
+/// The pinned external-tool versions of IDEA Section 7.
+fn tool_versions(executor: &dyn Executor, directory: &Path) -> Result<ToolVersions, Error> {
+    let compiler = version_token(
+        executor,
+        directory,
+        "rustc",
+        vec!["--version".to_owned()],
+        "rustc",
+    )?;
+    let runner = version_token(
+        executor,
+        directory,
+        "cargo",
+        vec!["nextest".to_owned(), "--version".to_owned()],
+        "cargo-nextest",
+    )?;
+    Ok(pinned_versions(compiler, runner))
+}
+
+/// Composes the fixed required-tool table from parsed version tokens.
+#[expect(
+    clippy::expect_used,
+    reason = "the fixed table names the required compiler and runner exactly once"
+)]
+fn pinned_versions(compiler: Version, runner: Version) -> ToolVersions {
+    ToolVersions::new(vec![
+        (ToolName::Rustc, compiler),
+        (ToolName::CargoNextest, runner),
+    ])
+    .expect("the fixed tool table names rustc and cargo-nextest exactly once")
+}
+
+/// The version token one tool's `--version` output reports.
+fn version_token(
+    executor: &dyn Executor,
+    directory: &Path,
+    program: &str,
+    arguments: Vec<String>,
+    tool: &str,
+) -> Result<Version, Error> {
+    let output = probe(executor, directory, program, arguments)?;
+    let line = output.lines().next().unwrap_or_default();
+    let mut tokens = line.split_whitespace();
+    let (Some(_name), Some(token)) = (tokens.next(), tokens.next()) else {
+        return Err(Error::Tooling {
+            detail: format!("{tool} reported no version: {line}"),
+        });
+    };
+    Version::parse(token).map_err(|source| Error::Tooling {
+        detail: format!("{tool} reported an unusable version {token}: {source}"),
+    })
+}
+
+/// The standard output of one child that must succeed.
+fn probe(
+    executor: &dyn Executor,
+    directory: &Path,
+    program: &str,
+    arguments: Vec<String>,
+) -> Result<String, Error> {
+    probe_with_capture(
+        executor,
+        directory,
+        program,
+        arguments,
+        StdoutCapture::Diagnostic,
+    )
+}
+
+/// The complete standard output of one child under an explicit
+/// bounded retention policy.
+fn probe_with_capture(
+    executor: &dyn Executor,
+    directory: &Path,
+    program: &str,
+    arguments: Vec<String>,
+    stdout_capture: StdoutCapture,
+) -> Result<String, Error> {
+    probe_with_capture_environment(
+        executor,
+        directory,
+        program,
+        arguments,
+        Vec::new(),
+        stdout_capture,
+    )
+}
+
+/// The complete standard output of one child with an explicit environment
+/// and bounded retention policy.
+fn probe_with_capture_environment(
+    executor: &dyn Executor,
+    directory: &Path,
+    program: &str,
+    arguments: Vec<String>,
+    environment: Vec<(String, String)>,
+    stdout_capture: StdoutCapture,
+) -> Result<String, Error> {
+    let request = ChildRequest {
+        program: program.to_owned(),
+        arguments,
+        directory: directory.to_path_buf(),
+        environment,
+        stdout_capture,
+    };
+    let result = executor
+        .execute(&request)
+        .map_err(|source| Error::Tooling {
+            detail: source.to_string(),
+        })?;
+    match result.completion {
+        Completion::Succeeded => {
+            let stdout = &result.observation.stdout;
+            if stdout.is_truncated() {
+                return Err(Error::Tooling {
+                    detail: format!(
+                        "{} stdout exceeded its capture bound of {} bytes: produced {} bytes",
+                        request.rendered(),
+                        stdout_capture.limit(),
+                        stdout.total_bytes()
+                    ),
+                });
+            }
+            Ok(stdout.retained().to_owned())
+        }
+        Completion::Failed { exit } => Err(Error::Tooling {
+            detail: format!(
+                "{} exited with {exit}: {}",
+                request.rendered(),
+                result.observation.stderr.retained()
+            ),
+        }),
+    }
+}
+
+#[cfg(test)]
+/// Pipeline tests: the end-to-end witness of PLAN Stage 5 against a
+/// real scratch Git repository and Cargo package, grouped by contract
+/// function. The witness runs the real runner, so it proves the whole
+/// chain — resolve, discover, map, plan, execute, judge, render,
+/// postflight — rather than any one stage in isolation.
+#[expect(
+    clippy::expect_used,
+    reason = "tests fail by panicking; the harness reports the message"
+)]
+#[expect(
+    clippy::inline_modules,
+    reason = "unit tests live inline with the code under test"
+)]
+mod tests {
+    mod boundary_contract {
+        use super::super::{
+            discovery_error, nextest_runner_failure, owned_root_error, postflight_error, task_root,
+        };
+        use crate::adapters::nextest;
+        use crate::cargo::metadata;
+        use crate::cli::Mode;
+        use crate::contracts::{inventory, map};
+        use crate::discover::targets;
+        use crate::evidence;
+        use crate::failure::{ExitStatus, FailureClass};
+        use crate::git::{normalize, postflight, snapshot};
+        use crate::model::selector;
+        use crate::pipeline::Error;
+        use crate::plan;
+        use std::io;
+
+        #[test]
+        fn errors_retain_their_classes_statuses_and_renderings() {
+            let errors = [
+                Error::Selector {
+                    source: selector::Error::Empty { domain: "selector" },
+                },
+                Error::Preflight {
+                    source: snapshot::Error::Unresolvable { expression: "HEAD" },
+                },
+                Error::Resolve {
+                    source: normalize::Error::Status {
+                        detail: "invalid status".to_owned(),
+                    },
+                },
+                Error::Workspace {
+                    source: metadata::Error::Failed {
+                        detail: "metadata failed".to_owned(),
+                    },
+                },
+                Error::Discovery {
+                    source: Box::new(targets::Error::UnconfiguredPackage {
+                        package: "alpha".to_owned(),
+                    }),
+                },
+                Error::Inventory {
+                    source: inventory::Error::Schema {
+                        detail: "invalid inventory".to_owned(),
+                    },
+                },
+                Error::Contracts {
+                    source: map::Error::Unmapped {
+                        targets: Vec::new(),
+                    },
+                },
+                Error::Plan {
+                    source: plan::Error::Runner {
+                        detail: "runner absent".to_owned(),
+                    },
+                },
+                Error::Postflight {
+                    source: postflight::Error::Snapshot {
+                        source: snapshot::Error::Unresolvable { expression: "HEAD" },
+                    },
+                },
+                Error::Tooling {
+                    detail: "tool failed".to_owned(),
+                },
+                Error::Evidence {
+                    source: evidence::Error::UnsupportedSchemaVersion {
+                        version: "2".to_owned(),
+                    },
+                },
+                Error::OwnedRoot {
+                    detail: "read only".to_owned(),
+                },
+                Error::Directory {
+                    directory: "relative".to_owned(),
+                },
+                Error::Unimplemented {
+                    mode: Mode::Coverage,
+                },
+            ];
+            let classes = [
+                FailureClass::Selector,
+                FailureClass::Repository,
+                FailureClass::Tooling,
+                FailureClass::Tooling,
+                FailureClass::Discovery,
+                FailureClass::Tooling,
+                FailureClass::Contract,
+                FailureClass::Tooling,
+                FailureClass::Repository,
+                FailureClass::Tooling,
+                FailureClass::Tooling,
+                FailureClass::Repository,
+                FailureClass::Repository,
+                FailureClass::Internal,
+            ];
+            for (error, class) in errors.into_iter().zip(classes) {
+                assert_eq!(error.class(), class);
+                assert_eq!(error.exit_status(), ExitStatus::Failed(class));
+                assert!(!error.to_string().is_empty());
+            }
+        }
+
+        #[test]
+        fn private_boundary_adapters_retain_their_failure_classes() {
+            let owned = owned_root_error(io::Error::other("read only"));
+            assert!(matches!(owned, Error::OwnedRoot { .. }));
+
+            let discovery = discovery_error(targets::Error::UnconfiguredPackage {
+                package: "alpha".to_owned(),
+            });
+            assert!(matches!(discovery, Error::Discovery { .. }));
+
+            let runner = nextest_runner_failure(nextest::Error::ForeignScope { mode: "coverage" });
+            assert_eq!(runner.class, FailureClass::Internal);
+
+            let postflight = postflight_error(postflight::Error::Snapshot {
+                source: snapshot::Error::Unresolvable { expression: "HEAD" },
+            });
+            assert!(matches!(postflight, Error::Postflight { .. }));
+
+            let absent =
+                task_root(&[], "absent", "fixture").expect_err("an unassigned task must refuse");
+            assert_eq!(absent.class, FailureClass::Internal);
+        }
+    }
+
+    /// The fixture package's manifest.
+    const MANIFEST: &str = "[package]\n\
+        name = \"witness\"\n\
+        version = \"0.1.0\"\n\
+        edition = \"2021\"\n\
+        \n\
+        [lib]\n\
+        path = \"src/lib.rs\"\n";
+
+    /// The fixture library, following the adopted test convention in
+    /// both classes.
+    const LIBRARY: &str = "//! Witness library following the adopted test convention.\n\
+        \n\
+        /// Doubles a value.\n\
+        #[must_use]\n\
+        pub fn double(value: u64) -> u64 {\n\
+        \x20   value * 2\n\
+        }\n\
+        \n\
+        #[cfg(test)]\n\
+        mod tests {\n\
+        \x20   mod double {\n\
+        \x20       #[test]\n\
+        \x20       fn doubles_two() {\n\
+        \x20           assert_eq!(crate::double(2), 4);\n\
+        \x20       }\n\
+        \x20   }\n\
+        }\n\
+        \n\
+        #[cfg(test)]\n\
+        mod proptests {\n\
+        \x20   mod double {\n\
+        \x20       #[test]\n\
+        \x20       fn doubles_every_small_value() {\n\
+        \x20           for value in 0..8 {\n\
+        \x20               assert_eq!(crate::double(value), value + value);\n\
+        \x20           }\n\
+        \x20       }\n\
+        \x20   }\n\
+        }\n";
+
+    /// The changed library whose contract still holds.
+    const CORRECT_CHANGE: &str = "\x20   value.wrapping_mul(2)";
+
+    /// The changed library whose contract no longer holds.
+    const BROKEN_CHANGE: &str = "\x20   value * 3";
+
+    /// The committed body line every change replaces.
+    const ORIGINAL_BODY: &str = "\x20   value * 2";
+
+    /// A library containing only a recognized non-targeting struct.
+    const STRUCT_LIBRARY: &str = "pub struct Record {\n\
+        \x20   pub value: u8,\n\
+        }\n";
+
+    /// The struct-only library after its field changes.
+    const STRUCT_CHANGE: &str = "pub struct Record {\n\
+        \x20   pub value: u16,\n\
+        }\n";
+
+    /// A manifest whose default feature is on.
+    const FEATURE_MANIFEST: &str = "[package]\n\
+        name = \"witness\"\n\
+        version = \"0.1.0\"\n\
+        edition = \"2021\"\n\
+        \n\
+        [features]\n\
+        default = [\"extra\"]\n\
+        extra = []\n\
+        \n\
+        [lib]\n\
+        path = \"src/lib.rs\"\n";
+
+    /// A library whose only function is gated on the default feature.
+    const FEATURE_LIBRARY: &str = "//! Witness library gated on a default-on feature.\n\
+        \n\
+        /// Doubles a value when the feature is enabled.\n\
+        #[cfg(feature = \"extra\")]\n\
+        #[must_use]\n\
+        pub fn double(value: u64) -> u64 {\n\
+        \x20   value * 2\n\
+        }\n\
+        \n\
+        #[cfg(test)]\n\
+        mod tests {\n\
+        \x20   mod double {\n\
+        \x20       #[test]\n\
+        \x20       fn doubles_two() {\n\
+        \x20           assert_eq!(crate::double(2), 4);\n\
+        \x20       }\n\
+        \x20   }\n\
+        }\n\
+        \n\
+        #[cfg(test)]\n\
+        mod proptests {\n\
+        \x20   mod double {\n\
+        \x20       #[test]\n\
+        \x20       fn doubles_every_small_value() {\n\
+        \x20           for value in 0..8 {\n\
+        \x20               assert_eq!(crate::double(value), value + value);\n\
+        \x20           }\n\
+        \x20       }\n\
+        \x20   }\n\
+        }\n";
+
+    /// A library whose changed function is private and reachable only
+    /// through its module's public contract.
+    const PRIVATE_LIBRARY: &str = "//! Witness library with a private helper.\n\
+        \n\
+        /// Describes a value's magnitude.\n\
+        #[must_use]\n\
+        pub fn describe(value: u64) -> &'static str {\n\
+        \x20   if is_large(value) { \"large\" } else { \"small\" }\n\
+        }\n\
+        \n\
+        fn is_large(value: u64) -> bool {\n\
+        \x20   value > 100\n\
+        }\n\
+        \n\
+        #[cfg(test)]\n\
+        mod tests {\n\
+        \x20   mod describe {\n\
+        \x20       #[test]\n\
+        \x20       fn one_is_small() {\n\
+        \x20           assert_eq!(crate::describe(1), \"small\");\n\
+        \x20       }\n\
+        \x20   }\n\
+        }\n\
+        \n\
+        #[cfg(test)]\n\
+        mod proptests {\n\
+        \x20   mod describe {\n\
+        \x20       #[test]\n\
+        \x20       fn classification_is_total() {\n\
+        \x20           for value in 0..4 {\n\
+        \x20               assert!(!crate::describe(value).is_empty());\n\
+        \x20           }\n\
+        \x20       }\n\
+        \x20   }\n\
+        }\n";
+
+    /// The private library's committed body line.
+    const PRIVATE_BODY: &str = "\x20   value > 100";
+
+    /// The private library's changed body line, which keeps the
+    /// public contract passing.
+    const PRIVATE_CHANGE: &str = "\x20   value >= 101";
+
+    /// A library declaring two same-named methods on different owners,
+    /// which one contract prefix cannot distinguish.
+    const COLLIDING_LIBRARY: &str = "//! Witness library with a colliding contract prefix.\n\
+        \n\
+        /// The first owner.\n\
+        pub struct Alpha;\n\
+        \n\
+        /// The second owner.\n\
+        pub struct Beta;\n\
+        \n\
+        impl Alpha {\n\
+        \x20   /// Names the alpha.\n\
+        \x20   #[must_use]\n\
+        \x20   pub fn name() -> &'static str {\n\
+        \x20       \"alpha\"\n\
+        \x20   }\n\
+        }\n\
+        \n\
+        impl Beta {\n\
+        \x20   /// Names the beta.\n\
+        \x20   #[must_use]\n\
+        \x20   pub fn name() -> &'static str {\n\
+        \x20       \"beta\"\n\
+        \x20   }\n\
+        }\n";
+
+    /// The colliding library's committed body line.
+    const COLLIDING_BODY: &str = "\x20       \"alpha\"";
+
+    /// The colliding library's changed body line.
+    const COLLIDING_CHANGE: &str = "\x20       \"ALPHA\"";
+
+    mod helper_boundaries {
+        use super::super::{
+            Error, build_configuration, configurations, excluded_roots, inventory,
+            probe_with_capture, tool_versions, version_token,
+        };
+        use crate::model::function::PackageName;
+        use crate::model::repository::{ToolName, ToolVersions, Version};
+        use crate::model::task::{Capture, FailedExit, Observation};
+        use crate::process::{
+            ChildRequest, ChildResult, Completion, Error as ProcessError, Executor, StdoutCapture,
+        };
+        use core::cell::RefCell;
+        use core::fmt;
+        use core::num::NonZeroU8;
+        use std::collections::BTreeMap;
+        use std::path::Path;
+
+        /// A deterministic child-result queue.
+        struct Replay {
+            /// Answers returned in issue order.
+            answers: RefCell<Vec<Result<ChildResult, ProcessError>>>,
+            /// Requests issued through the boundary.
+            requests: RefCell<Vec<ChildRequest>>,
+        }
+
+        impl Replay {
+            /// Builds one answer queue.
+            fn new(answers: Vec<Result<ChildResult, ProcessError>>) -> Self {
+                Self {
+                    answers: RefCell::new(answers),
+                    requests: RefCell::new(Vec::new()),
+                }
+            }
+        }
+
+        impl fmt::Debug for Replay {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("Replay")
+            }
+        }
+
+        impl Executor for Replay {
+            fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                self.requests.borrow_mut().push(request.clone());
+                let mut answers = self.answers.borrow_mut();
+                if answers.is_empty() {
+                    return Err(ProcessError::Spawn {
+                        command: request.rendered(),
+                        detail: "the replay ran out of answers".to_owned(),
+                    });
+                }
+                answers.remove(0)
+            }
+        }
+
+        /// One completed child answer.
+        fn child(
+            stdout: &str,
+            stdout_total: u64,
+            stderr: &str,
+            completion: Completion,
+        ) -> ChildResult {
+            let stderr_total = u64::try_from(stderr.len()).unwrap_or(u64::MAX);
+            ChildResult {
+                completion,
+                observation: Observation {
+                    stdout: Capture::new(stdout, stdout_total)
+                        .expect("the fixture output must record"),
+                    stderr: Capture::new(stderr, stderr_total)
+                        .expect("the fixture diagnostics must record"),
+                },
+            }
+        }
+
+        /// One successful child answer with complete output.
+        fn success(stdout: &str) -> ChildResult {
+            let total = u64::try_from(stdout.len()).unwrap_or(u64::MAX);
+            child(stdout, total, "", Completion::Succeeded)
+        }
+
+        #[test]
+        fn probe_classifies_every_child_outcome_and_capture_shape() {
+            let directory = Path::new("/workspace");
+            let success = Replay::new(vec![Ok(success("answer\n"))]);
+            let answer = probe_with_capture(
+                &success,
+                directory,
+                "probe",
+                Vec::new(),
+                StdoutCapture::Diagnostic,
+            )
+            .expect("successful output must return");
+            assert_eq!(answer, "answer\n");
+
+            let process = Replay::new(vec![Err(ProcessError::Spawn {
+                command: "probe".to_owned(),
+                detail: "absent".to_owned(),
+            })]);
+            assert!(matches!(
+                probe_with_capture(
+                    &process,
+                    directory,
+                    "probe",
+                    Vec::new(),
+                    StdoutCapture::Diagnostic,
+                ),
+                Err(Error::Tooling { .. })
+            ));
+
+            let truncated = Replay::new(vec![Ok(child("prefix", 7, "", Completion::Succeeded))]);
+            let bound = probe_with_capture(
+                &truncated,
+                directory,
+                "probe",
+                Vec::new(),
+                StdoutCapture::Diagnostic,
+            )
+            .expect_err("truncated output must refuse");
+            assert!(bound.to_string().contains("capture bound"));
+
+            let code = NonZeroU8::new(1).expect("one is non-zero");
+            let failed = Replay::new(vec![Ok(child(
+                "",
+                0,
+                "failure",
+                Completion::Failed {
+                    exit: FailedExit::Code { code },
+                },
+            ))]);
+            let exit = probe_with_capture(
+                &failed,
+                directory,
+                "probe",
+                Vec::new(),
+                StdoutCapture::Diagnostic,
+            )
+            .expect_err("an unsuccessful child must refuse");
+            assert!(exit.to_string().contains("failure"));
+        }
+
+        #[test]
+        fn version_and_configuration_helpers_retain_invalid_reports() {
+            let directory = Path::new("/workspace");
+            let unavailable = || {
+                Err(ProcessError::Spawn {
+                    command: "probe".to_owned(),
+                    detail: "injected".to_owned(),
+                })
+            };
+            assert!(matches!(
+                version_token(
+                    &Replay::new(vec![unavailable()]),
+                    directory,
+                    "rustc",
+                    Vec::new(),
+                    "rustc"
+                ),
+                Err(Error::Tooling { .. })
+            ));
+            let missing = Replay::new(vec![Ok(success("rustc\n"))]);
+            assert!(matches!(
+                version_token(&missing, directory, "rustc", Vec::new(), "rustc"),
+                Err(Error::Tooling { .. })
+            ));
+
+            let invalid = Replay::new(vec![Ok(success("rustc not-a-version\n"))]);
+            assert!(matches!(
+                version_token(&invalid, directory, "rustc", Vec::new(), "rustc"),
+                Err(Error::Tooling { .. })
+            ));
+
+            let triple = Replay::new(vec![Ok(success("not a target\n"))]);
+            assert!(matches!(
+                build_configuration(&triple, directory),
+                Err(Error::Tooling { .. })
+            ));
+            assert!(matches!(
+                build_configuration(&Replay::new(vec![unavailable()]), directory),
+                Err(Error::Tooling { .. })
+            ));
+
+            let valid = Replay::new(vec![Ok(success("unix\ntarget_arch=\"aarch64\"\ncustom\n"))]);
+            let package = PackageName::parse("alpha").expect("the package must parse");
+            let features = BTreeMap::from([(package.clone(), vec!["extra".to_owned()])]);
+            let configured = configurations(&valid, directory, &features)
+                .expect("built-in atoms must configure");
+            assert!(configured.get(&package).is_some());
+            assert!(matches!(
+                configurations(&Replay::new(vec![unavailable()]), directory, &features),
+                Err(Error::Tooling { .. })
+            ));
+        }
+
+        #[test]
+        fn tool_and_inventory_helpers_require_their_pins_and_schema() {
+            let directory = Path::new("/workspace");
+            let unavailable = || {
+                Err(ProcessError::Spawn {
+                    command: "probe".to_owned(),
+                    detail: "injected".to_owned(),
+                })
+            };
+            assert!(matches!(
+                tool_versions(&Replay::new(vec![unavailable()]), directory),
+                Err(Error::Tooling { .. })
+            ));
+            assert!(matches!(
+                tool_versions(
+                    &Replay::new(vec![Ok(success("rustc 1.97.0\n")), unavailable()]),
+                    directory
+                ),
+                Err(Error::Tooling { .. })
+            ));
+            let tools = Replay::new(vec![
+                Ok(success("rustc 1.97.0\n")),
+                Ok(success("cargo-nextest 0.9.115\n")),
+            ]);
+            let versions = tool_versions(&tools, directory).expect("both tools must pin");
+            assert!(versions.version(ToolName::Rustc).is_some());
+
+            let missing = ToolVersions::new(vec![(
+                ToolName::Rustc,
+                Version::parse("1.97.0").expect("the version must parse"),
+            )])
+            .expect("the table must build");
+            let owned = Path::new("/owned");
+            let no_runner = inventory(&Replay::new(Vec::new()), directory, owned, &missing)
+                .expect_err("inventory requires a nextest pin");
+            assert!(matches!(no_runner, Error::Tooling { .. }));
+
+            let malformed = Replay::new(vec![Ok(success("not inventory"))]);
+            let invalid = inventory(&malformed, directory, owned, &versions)
+                .expect_err("an invalid inventory must refuse");
+            assert!(matches!(invalid, Error::Inventory { .. }));
+
+            let inaccessible = inventory(
+                &Replay::new(vec![unavailable()]),
+                directory,
+                owned,
+                &versions,
+            )
+            .expect_err("an inventory process failure must refuse");
+            assert!(matches!(inaccessible, Error::Tooling { .. }));
+        }
+
+        #[test]
+        fn excluded_roots_require_an_absolute_model_path() {
+            let error = excluded_roots(Path::new("relative"))
+                .expect_err("a relative output root must refuse");
+            assert!(matches!(error, Error::Directory { .. }));
+        }
+    }
+
+    mod run {
+        use super::{
+            BROKEN_CHANGE, COLLIDING_BODY, COLLIDING_CHANGE, COLLIDING_LIBRARY, CORRECT_CHANGE,
+            FEATURE_LIBRARY, FEATURE_MANIFEST, LIBRARY, MANIFEST, ORIGINAL_BODY, PRIVATE_BODY,
+            PRIVATE_CHANGE, PRIVATE_LIBRARY, STRUCT_CHANGE, STRUCT_LIBRARY,
+        };
+        use crate::cli::Mode;
+        use crate::failure::{ExitStatus, FailureClass};
+        use crate::model::task::JobLimit;
+        use crate::pipeline::{Error, Report, Request, run};
+        use core::num::NonZeroUsize;
+        use fixture_harness::scratch::Repo;
+        use std::path::Path;
+        use tempfile::TempDir;
+
+        /// A scratch repository holding the committed fixture package.
+        fn witness() -> Repo {
+            packaged(MANIFEST, LIBRARY)
+        }
+
+        /// A scratch repository holding the given committed package.
+        fn packaged(manifest: &str, library: &str) -> Repo {
+            let repo = Repo::init().expect("the repository must initialize");
+            repo.write_file("Cargo.toml", manifest)
+                .expect("the manifest must be written");
+            repo.write_file("src/lib.rs", library)
+                .expect("the library must be written");
+            // A library crate conventionally ignores its lock file,
+            // and the runner writes one; an ignored path is not
+            // executed source, so it neither enters the snapshot nor
+            // drifts it.
+            repo.write_file(".gitignore", "target\nCargo.lock\n")
+                .expect("the ignore rules must be written");
+            repo.commit_all("Add the witness package")
+                .expect("the commit must apply");
+            repo
+        }
+
+        /// Rewrites the library's body line and returns the report of
+        /// running the default mode over the resulting dirty checkout.
+        fn changed(repo: &Repo, body: &str) -> Report {
+            rewritten(repo, LIBRARY, ORIGINAL_BODY, body).expect("the invocation must complete")
+        }
+
+        /// Rewrites one library's body line and runs the default mode
+        /// over the resulting dirty checkout.
+        fn rewritten(repo: &Repo, library: &str, from: &str, to: &str) -> Result<Report, Error> {
+            write(repo, &library.replace(from, to));
+            run(&request(), repo.path())
+        }
+
+        /// Writes the library, whose failure is a broken fixture
+        /// rather than an invocation outcome.
+        fn write(repo: &Repo, library: &str) {
+            repo.write_file("src/lib.rs", library)
+                .expect("the change must be written");
+        }
+
+        /// The default-mode request every witness runs under.
+        fn request() -> Request {
+            Request {
+                selector: "HEAD".to_owned(),
+                mode: Mode::Test,
+                jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job is valid"),
+                fail_fast: false,
+                verbose: false,
+            }
+        }
+
+        #[test]
+        fn verifies_a_changed_function_end_to_end_and_exits_zero() {
+            let repo = witness();
+
+            let report = changed(&repo, CORRECT_CHANGE);
+
+            assert_eq!(
+                report.status,
+                ExitStatus::Success,
+                "the passing witness must exit zero: {}",
+                report.events
+            );
+        }
+
+        #[test]
+        fn refuses_an_unimplemented_mode_before_touching_the_repository() {
+            let mut unsupported = request();
+            unsupported.mode = Mode::Coverage;
+
+            let error = run(&unsupported, Path::new("/absent/repository"))
+                .expect_err("an unimplemented mode must refuse before preflight");
+
+            assert!(matches!(error, Error::Unimplemented { .. }));
+        }
+
+        #[test]
+        fn retains_selector_preflight_and_resolution_failures() {
+            let repo = witness();
+            let mut invalid = request();
+            invalid.selector = String::new();
+            let selector = run(&invalid, repo.path()).expect_err("an empty selector must refuse");
+            assert!(matches!(selector, Error::Selector { .. }));
+
+            let outside = TempDir::new().expect("the outside directory must build");
+            let preflight = run(&request(), outside.path())
+                .expect_err("a directory outside Git must refuse preflight");
+            assert!(matches!(preflight, Error::Preflight { .. }));
+
+            let mut absent = request();
+            absent.selector = "refs/heads/absent..".to_owned();
+            let resolution =
+                run(&absent, repo.path()).expect_err("an absent revision must refuse resolution");
+            assert!(
+                matches!(resolution, Error::Resolve { .. }),
+                "unexpected resolution failure: {resolution:?}"
+            );
+        }
+
+        #[test]
+        fn retains_workspace_acquisition_and_module_graph_failures() {
+            let invalid_manifest = witness();
+            invalid_manifest
+                .write_file("Cargo.toml", "not valid TOML\n")
+                .expect("the invalid manifest must be written");
+            let metadata = run(&request(), invalid_manifest.path())
+                .expect_err("invalid metadata must refuse the workspace");
+            assert!(matches!(metadata, Error::Workspace { .. }));
+
+            let invalid_graph = packaged(
+                MANIFEST,
+                "#[path = \"elsewhere.rs\"] mod shared;\npub fn value() {}\n",
+            );
+            invalid_graph
+                .write_file("README.md", "changed\n")
+                .expect("the non-Rust change must be written");
+            let graph = run(&request(), invalid_graph.path())
+                .expect_err("an overridden module path must refuse the workspace");
+            assert!(matches!(graph, Error::Workspace { .. }));
+        }
+
+        #[test]
+        fn emits_one_task_observation_and_one_summary_as_jsonl() {
+            let repo = witness();
+
+            let report = changed(&repo, CORRECT_CHANGE);
+
+            let events: Vec<&str> = report.events.lines().collect();
+            assert_eq!(
+                events.len(),
+                2,
+                "one observation plus one summary: {}",
+                report.events
+            );
+            assert!(
+                events
+                    .first()
+                    .is_some_and(|line| line.contains("\"event\":\"task_observation\"")),
+                "the first line must be the task observation: {}",
+                report.events
+            );
+            assert!(
+                events
+                    .get(1)
+                    .is_some_and(|line| line.contains("\"event\":\"run_summary\"")),
+                "the last line must be the run summary: {}",
+                report.events
+            );
+        }
+
+        #[test]
+        fn names_the_discovered_function_and_its_contracts_in_the_evidence() {
+            let repo = witness();
+
+            let report = changed(&repo, CORRECT_CHANGE);
+
+            assert!(
+                report.events.contains("\"target\":\"double\""),
+                "the changed function must be named: {}",
+                report.events
+            );
+            assert!(
+                report.events.contains("tests::double")
+                    && report.events.contains("proptests::double"),
+                "both contract classes must be named: {}",
+                report.events
+            );
+        }
+
+        #[test]
+        fn keeps_every_json_line_free_of_human_prose() {
+            let repo = witness();
+
+            let report = changed(&repo, CORRECT_CHANGE);
+
+            assert!(
+                report
+                    .events
+                    .lines()
+                    .all(|line| line.starts_with('{') && line.ends_with('}')),
+                "stdout carries JSONL only: {}",
+                report.events
+            );
+            assert!(
+                report.summary.starts_with("rust-test-isolator:"),
+                "the human rendering belongs on stderr: {}",
+                report.summary
+            );
+        }
+
+        #[test]
+        fn reports_a_broken_contract_as_a_verification_failure() {
+            let repo = witness();
+
+            let report = changed(&repo, BROKEN_CHANGE);
+
+            assert_eq!(
+                report.status,
+                ExitStatus::Failed(FailureClass::Verification),
+                "the failing witness must exit with the verification class: {}",
+                report.events
+            );
+        }
+
+        #[test]
+        fn records_the_failed_verdict_in_the_summary_event() {
+            let repo = witness();
+
+            let report = changed(&repo, BROKEN_CHANGE);
+
+            assert!(
+                report.events.contains("\"verdict\":\"failed\""),
+                "the summary must carry the failed verdict: {}",
+                report.events
+            );
+            assert!(
+                report.events.contains("\"state\":\"failed\""),
+                "the task must carry its failed state: {}",
+                report.events
+            );
+        }
+
+        #[test]
+        fn verifies_a_function_gated_on_an_enabled_default_feature() {
+            let repo = packaged(FEATURE_MANIFEST, FEATURE_LIBRARY);
+
+            let report = rewritten(&repo, FEATURE_LIBRARY, ORIGINAL_BODY, CORRECT_CHANGE)
+                .expect("an enabled feature must not refuse discovery");
+
+            assert_eq!(
+                report.status,
+                ExitStatus::Success,
+                "a compiled feature-gated function is a target, not a refusal: {}",
+                report.events
+            );
+            assert!(
+                report.events.contains("\"target\":\"double\""),
+                "the gated function must be discovered: {}",
+                report.events
+            );
+        }
+
+        #[test]
+        fn verifies_a_private_function_through_its_modules_public_contracts() {
+            let repo = packaged(MANIFEST, PRIVATE_LIBRARY);
+
+            let report = rewritten(&repo, PRIVATE_LIBRARY, PRIVATE_BODY, PRIVATE_CHANGE)
+                .expect("the private target must map through its module");
+
+            assert_eq!(
+                report.status,
+                ExitStatus::Success,
+                "the public contract must verify the private change: {}",
+                report.events
+            );
+            assert!(
+                report.events.contains("\"target\":\"is_large\"")
+                    && report.events.contains("\"visibility\":\"private\""),
+                "the private function is the target: {}",
+                report.events
+            );
+            assert!(
+                report.events.contains("tests::describe")
+                    && report.events.contains("proptests::describe"),
+                "its scope is the module's public contract: {}",
+                report.events
+            );
+        }
+
+        #[test]
+        fn refuses_two_functions_that_share_one_contract_prefix() {
+            let repo = packaged(MANIFEST, COLLIDING_LIBRARY);
+
+            let error = rewritten(&repo, COLLIDING_LIBRARY, COLLIDING_BODY, COLLIDING_CHANGE)
+                .expect_err("a colliding contract prefix must refuse");
+
+            assert_eq!(
+                error.exit_status(),
+                ExitStatus::Failed(FailureClass::Contract)
+            );
+            assert!(
+                error.to_string().contains("cannot distinguish"),
+                "unexpected rendering: {error}"
+            );
+        }
+
+        #[test]
+        fn reports_an_honest_empty_selection_for_a_non_rust_change() {
+            let repo = witness();
+            repo.write_file("README.md", "witness\n")
+                .expect("the change must be written");
+
+            let report = run(&request(), repo.path()).expect("the invocation must complete");
+
+            assert_eq!(report.status, ExitStatus::Success);
+            assert!(
+                report.events.contains("\"verdict\":\"empty_selection\""),
+                "a non-Rust change performs no function verification: {}",
+                report.events
+            );
+        }
+
+        #[test]
+        fn keeps_skipped_diagnostics_silent_by_default() {
+            let repo = packaged(MANIFEST, STRUCT_LIBRARY);
+            write(&repo, STRUCT_CHANGE);
+
+            let report = run(&request(), repo.path()).expect("the invocation must complete");
+
+            assert_eq!(report.status, ExitStatus::Success);
+            assert_eq!(report.summary.lines().count(), 2);
+            assert!(
+                !report.events.contains("skipped"),
+                "JSONL must not carry skipped diagnostics: {}",
+                report.events
+            );
+        }
+
+        #[test]
+        fn renders_deterministic_skipped_diagnostics_when_verbose() {
+            let repo = packaged(MANIFEST, STRUCT_LIBRARY);
+            write(&repo, STRUCT_CHANGE);
+            let mut verbose = request();
+            verbose.verbose = true;
+            let current_end = STRUCT_CHANGE.trim_end().len();
+            let historical_end = STRUCT_LIBRARY.trim_end().len();
+
+            let report = run(&verbose, repo.path()).expect("the invocation must complete");
+
+            let diagnostics: Vec<&str> = report.summary.lines().skip(2).collect();
+            assert_eq!(
+                diagnostics,
+                vec![
+                    format!(
+                        "rust-test-isolator: skipped current src/lib.rs bytes \
+                         0..{current_end}: struct definition"
+                    ),
+                    format!(
+                        "rust-test-isolator: skipped historical src/lib.rs bytes \
+                         0..{historical_end}: struct definition"
+                    ),
+                ]
+            );
+            assert!(
+                !report.events.contains("skipped"),
+                "JSONL must remain unpolluted: {}",
+                report.events
+            );
+        }
+    }
+}

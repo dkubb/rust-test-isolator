@@ -38,6 +38,9 @@ pub mod model;
 /// Pure task planning and ordering of ARCHITECTURE Section 9.1.
 pub mod plan;
 
+/// The phase composition of ARCHITECTURE Section 5.
+pub mod pipeline;
+
 /// The owned child-process boundary of ARCHITECTURE Section 9.2.
 pub mod process;
 

@@ -231,7 +231,22 @@ impl RunId {
         encoder.field("");
         for (tool, version) in snapshot.tool_versions().pins() {
             encoder.field(tool.name());
-            encoder.field(&version.to_string());
+            if let Some(probe) = snapshot.tool_versions().exact(tool) {
+                encoder.field("exact-tool-probe");
+                encoder.field(probe.reported_name());
+                encoder.field(&probe.version().to_string());
+                match probe.build() {
+                    Some(build) => {
+                        encoder.field("build");
+                        encoder.field(build);
+                    }
+                    None => {
+                        encoder.field("no-build");
+                    }
+                }
+            } else {
+                encoder.field(&version.to_string());
+            }
         }
         encoder.field("");
         encoder.field(selector.name());
@@ -465,7 +480,7 @@ impl Run {
         ));
         let mut tasks: Vec<Value> = Vec::new();
         for outcome in self.summary.outcomes() {
-            tasks.push(Value::Object(Object::from_known(vec![
+            let mut task = vec![
                 (
                     KnownKey::TaskId.into(),
                     Value::Text(outcome.task.id().to_string()),
@@ -478,7 +493,14 @@ impl Run {
                     KnownKey::State.into(),
                     Value::Text(outcome.state.name().to_owned()),
                 ),
-            ])));
+            ];
+            if let TerminalState::Failed { failure, .. } = &outcome.state {
+                task.push((
+                    KnownKey::FailureClass.into(),
+                    Value::Text(failure.class().name().to_owned()),
+                ));
+            }
+            tasks.push(Value::Object(Object::from_known(task)));
         }
         entries.push((KnownKey::Tasks.into(), Value::Array(tasks)));
         Event(Object::from_known(entries))
@@ -490,10 +512,21 @@ impl Run {
 fn tools(snapshot: &RepositorySnapshot) -> Value {
     let mut pins: Vec<Value> = Vec::new();
     for (tool, version) in snapshot.tool_versions().pins() {
-        pins.push(Value::Object(Object::from_known(vec![
+        let mut fields = vec![
             (KnownKey::Name.into(), Value::Text(tool.name().to_owned())),
             (KnownKey::Version.into(), Value::Text(version.to_string())),
-        ])));
+        ];
+        if let Some(probe) = snapshot.tool_versions().exact(tool) {
+            fields.push((KnownKey::Exact.into(), Value::Bool(true)));
+            fields.push((
+                KnownKey::ReportedName.into(),
+                Value::Text(probe.reported_name().to_owned()),
+            ));
+            if let Some(build) = probe.build() {
+                fields.push((KnownKey::Build.into(), Value::Text(build.to_owned())));
+            }
+        }
+        pins.push(Value::Object(Object::from_known(fields)));
     }
     Value::Array(pins)
 }
@@ -607,10 +640,16 @@ fn captured(capture: &Capture) -> Value {
 
 /// One task failure's evidence.
 fn failed(failure: &TaskFailure) -> Value {
-    let mut entries = vec![(
-        KnownKey::Kind.into(),
-        Value::Text(failure.name().to_owned()),
-    )];
+    let mut entries = vec![
+        (
+            KnownKey::Class.into(),
+            Value::Text(failure.class().name().to_owned()),
+        ),
+        (
+            KnownKey::Kind.into(),
+            Value::Text(failure.name().to_owned()),
+        ),
+    ];
     match failure {
         TaskFailure::ChildExit { exit } => {
             entries.push((KnownKey::Exit.into(), Value::Text(exit.to_string())));
@@ -666,7 +705,7 @@ mod tests {
     };
     use crate::model::repository::{
         AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile, RepositoryPath,
-        RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolVersions, Version,
+        RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolProbe, ToolVersions, Version,
     };
     use crate::model::selector::Selector;
     use crate::model::task::{
@@ -680,6 +719,28 @@ mod tests {
     fn snapshot_with_roots(
         head: char,
         excluded_roots: BTreeSet<AbsolutePath>,
+    ) -> RepositorySnapshot {
+        snapshot_with(
+            head,
+            excluded_roots,
+            ToolVersions::new(vec![(
+                ToolName::Rustc,
+                Version::parse("1.97.0").expect("the fixture version must parse"),
+            )])
+            .expect("the fixture pins must build"),
+        )
+    }
+
+    /// The fixture repository snapshot, with explicit tool identities.
+    fn snapshot_with_tools(head: char, tools: ToolVersions) -> RepositorySnapshot {
+        snapshot_with(head, BTreeSet::new(), tools)
+    }
+
+    /// The fixture repository snapshot, with explicit roots and tools.
+    fn snapshot_with(
+        head: char,
+        excluded_roots: BTreeSet<AbsolutePath>,
+        tools: ToolVersions,
     ) -> RepositorySnapshot {
         let head_id = ObjectId::parse(&iter::repeat_n(head, 40).collect::<String>())
             .expect("the fixture ID must parse");
@@ -695,11 +756,7 @@ mod tests {
                 features: FeatureSelection::Default,
             },
             excluded_roots,
-            ToolVersions::new(vec![(
-                ToolName::Rustc,
-                Version::parse("1.97.0").expect("the fixture version must parse"),
-            )])
-            .expect("the fixture pins must build"),
+            tools,
         )
         .expect("the fixture snapshot must record")
     }
@@ -905,10 +962,11 @@ mod tests {
 
     /// The `RunId::of` contract.
     mod run_id_of {
-        use super::{options, run, snapshot, snapshot_with_roots};
+        use super::super::tools;
+        use super::{ToolProbe, options, run, snapshot, snapshot_with_roots, snapshot_with_tools};
         use crate::cli::Mode;
         use crate::evidence::{RunId, RunOptions};
-        use crate::model::repository::AbsolutePath;
+        use crate::model::repository::{AbsolutePath, RepositorySnapshot, ToolName, ToolVersions};
         use crate::model::selector::Selector;
         use std::collections::BTreeSet;
 
@@ -916,6 +974,23 @@ mod tests {
         fn identity(selector: &str, head: char, mode: Mode) -> RunId {
             let parsed = Selector::parse(selector).expect("the fixture selector must parse");
             RunId::of(&snapshot(head), parsed.kind(), mode, options())
+        }
+
+        /// One snapshot carrying an exact compiler report.
+        fn exact_snapshot(build: Option<&str>) -> RepositorySnapshot {
+            let suffix = build.map_or_else(String::new, |value| format!(" {value}"));
+            let probe = ToolProbe::parse(ToolName::Rustc, &format!("rustc 1.97.0{suffix}"))
+                .expect("the exact fixture probe must parse");
+            let tools =
+                ToolVersions::from_probes(vec![probe]).expect("the exact fixture pins must build");
+            snapshot_with_tools('a', tools)
+        }
+
+        /// The identity of one invocation carrying an exact compiler report.
+        fn exact_identity(build: Option<&str>) -> RunId {
+            let recorded = exact_snapshot(build);
+            let selector = Selector::parse("HEAD").expect("the fixture selector must parse");
+            RunId::of(&recorded, selector.kind(), Mode::Test, options())
         }
 
         #[test]
@@ -1010,6 +1085,24 @@ mod tests {
             let composed = run("main..", 'a', &[]);
             assert_eq!(composed.run_id(), identity("main..", 'a', Mode::Test));
         }
+
+        #[test]
+        fn exact_probe_metadata_is_part_of_the_identity_and_evidence() {
+            let first = exact_identity(Some("(alpha 2026-08-01)"));
+            let second = exact_identity(Some("(beta 2026-08-01)"));
+            let no_build = exact_identity(None);
+            let first_tools = tools(&exact_snapshot(Some("(alpha 2026-08-01)")));
+            let second_tools = tools(&exact_snapshot(Some("(beta 2026-08-01)")));
+            let no_build_tools = tools(&exact_snapshot(None));
+            let declared_tools = tools(&snapshot('a'));
+
+            assert_ne!(first, second);
+            assert_ne!(first_tools, second_tools);
+            assert_ne!(first, no_build);
+            assert_ne!(no_build, identity("HEAD", 'a', Mode::Test));
+            assert_ne!(no_build_tools, declared_tools);
+            assert!(no_build_tools.render().contains("\"exact\":true"));
+        }
     }
 
     /// The closed `TaskFailure` evidence projection.
@@ -1032,7 +1125,7 @@ mod tests {
                         code: NonZeroU8::new(101).expect("one hundred and one is positive"),
                     },
                 }),
-                "{\"exit\":\"exit code 101\",\"kind\":\"child-exit\"}"
+                "{\"class\":\"verification\",\"exit\":\"exit code 101\",\"kind\":\"child-exit\"}"
             );
         }
 
@@ -1057,7 +1150,7 @@ mod tests {
             };
             assert_eq!(
                 rendered(&failure),
-                "{\"detail\":\"cargo-nextest could not start\",\"kind\":\"runner-failure\"}"
+                "{\"class\":\"tooling\",\"detail\":\"cargo-nextest could not start\",\"kind\":\"runner-failure\"}"
             );
         }
 
@@ -1065,7 +1158,7 @@ mod tests {
         fn renders_a_zero_test_selection() {
             assert_eq!(
                 rendered(&TaskFailure::ZeroTestsSelected),
-                "{\"kind\":\"zero-tests-selected\"}"
+                "{\"class\":\"verification\",\"kind\":\"zero-tests-selected\"}"
             );
         }
     }

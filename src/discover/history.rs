@@ -407,10 +407,9 @@ mod tests {
                 _ => None,
             };
             let configuration = configuration();
-            ModuleIndex::from_sources(vec![target], source, source, |_package| {
-                Some(&configuration)
-            })
-            .expect("the graph must resolve")
+            let configured = |_package: &PackageName| Some(&configuration);
+            ModuleIndex::from_sources(vec![target], &source, &source, &configured)
+                .expect("the graph must resolve")
         }
 
         /// The evaluation set every test maps under.

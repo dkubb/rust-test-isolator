@@ -250,17 +250,12 @@ impl ModuleIndex {
     /// Returns an error for duplicate targets or any unusable module
     /// graph.
     #[inline]
-    pub fn from_sources<'configuration, Before, After, Config>(
+    pub fn from_sources<'configuration>(
         targets: Vec<SourceTarget>,
-        before: Before,
-        after: After,
-        configuration: Config,
-    ) -> Result<Self, Error>
-    where
-        Before: Fn(&RepositoryPath) -> Option<String>,
-        After: Fn(&RepositoryPath) -> Option<String>,
-        Config: Fn(&PackageName) -> Option<&'configuration Configuration>,
-    {
+        before: &dyn Fn(&RepositoryPath) -> Option<String>,
+        after: &dyn Fn(&RepositoryPath) -> Option<String>,
+        configuration: &dyn Fn(&PackageName) -> Option<&'configuration Configuration>,
+    ) -> Result<Self, Error> {
         let mut index = Self::new(targets)?;
         let mut claims = index.claims.clone();
         for source in index.targets.values() {
@@ -321,16 +316,13 @@ impl ModuleIndex {
 }
 
 /// Resolves one target root and every active module it declares.
-fn resolve_graph<Read>(
+fn resolve_graph(
     source: &SourceTarget,
     text: &str,
-    read: &Read,
+    read: &dyn Fn(&RepositoryPath) -> Option<String>,
     configuration: &Configuration,
     claims: &mut BTreeMap<RepositoryPath, Vec<Location>>,
-) -> Result<(), Error>
-where
-    Read: Fn(&RepositoryPath) -> Option<String>,
-{
+) -> Result<(), Error> {
     let target = source.target.to_string();
     let parsed = syn::parse_file(text).map_err(|failure| Error::ModuleGraph {
         target: target.clone(),
@@ -362,18 +354,42 @@ where
 }
 
 /// Walks explicit module declarations below one declaring module.
-fn walk_modules<Read>(
+fn walk_modules(
     source: &SourceTarget,
     items: &[Item],
     directory: &RepositoryPath,
     module: &[Identifier],
-    read: &Read,
+    read: &dyn Fn(&RepositoryPath) -> Option<String>,
     configuration: &Configuration,
     claims: &mut BTreeMap<RepositoryPath, Vec<Location>>,
-) -> Result<(), Error>
-where
-    Read: Fn(&RepositoryPath) -> Option<String>,
-{
+) -> Result<(), Error> {
+    walk_modules_with(
+        source,
+        items,
+        directory,
+        module,
+        read,
+        configuration,
+        claims,
+        &has_path_override,
+    )
+}
+
+/// Walks modules through an injected path-override boundary.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the private test seam adds one behavior without hiding resolver inputs in mutable state"
+)]
+fn walk_modules_with(
+    source: &SourceTarget,
+    items: &[Item],
+    directory: &RepositoryPath,
+    module: &[Identifier],
+    read: &dyn Fn(&RepositoryPath) -> Option<String>,
+    configuration: &Configuration,
+    claims: &mut BTreeMap<RepositoryPath, Vec<Location>>,
+    path_override: &dyn Fn(&SourceTarget, &ItemMod, &Configuration) -> Result<bool, Error>,
+) -> Result<(), Error> {
     for item in items {
         let Item::Mod(declaration) = item else {
             continue;
@@ -398,7 +414,7 @@ where
             }
             Activity::Active => {}
         }
-        if has_path_override(source, declaration, configuration)? {
+        if path_override(source, declaration, configuration)? {
             return Err(graph_error(
                 source,
                 format!(
@@ -420,7 +436,7 @@ where
         nested.push(identifier);
         let nested_directory = joined(directory, &declaration.ident.to_string())?;
         match &declaration.content {
-            Some((_brace, nested_items)) => walk_modules(
+            Some((_brace, nested_items)) => walk_modules_with(
                 source,
                 nested_items,
                 &nested_directory,
@@ -428,6 +444,7 @@ where
                 read,
                 configuration,
                 claims,
+                path_override,
             )?,
             None => resolve_external(
                 source,
@@ -437,6 +454,7 @@ where
                 read,
                 configuration,
                 claims,
+                path_override,
             )?,
         }
     }
@@ -492,28 +510,27 @@ fn has_path_override(
 }
 
 /// Resolves one out-of-file module declaration to exactly one source.
-fn resolve_external<Read>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the private test seam adds one behavior without hiding resolver inputs in mutable state"
+)]
+fn resolve_external(
     source: &SourceTarget,
     declaration: &ItemMod,
     directory: &RepositoryPath,
     module: &[Identifier],
-    read: &Read,
+    read: &dyn Fn(&RepositoryPath) -> Option<String>,
     configuration: &Configuration,
     claims: &mut BTreeMap<RepositoryPath, Vec<Location>>,
-) -> Result<(), Error>
-where
-    Read: Fn(&RepositoryPath) -> Option<String>,
-{
+    path_override: &dyn Fn(&SourceTarget, &ItemMod, &Configuration) -> Result<bool, Error>,
+) -> Result<(), Error> {
     let nested_directory = joined(directory, &declaration.ident.to_string())?;
     let flat = joined(directory, &format!("{}.rs", declaration.ident))?;
     let rooted = joined(&nested_directory, "mod.rs")?;
-    let candidates = [flat.clone(), rooted.clone()];
-    let found: Vec<(RepositoryPath, String)> = candidates
-        .into_iter()
-        .filter_map(|path| read(&path).map(|text| (path, text)))
-        .collect();
-    let (path, text) = match found.as_slice() {
-        [] => {
+    let flat_text = read(&flat);
+    let rooted_text = read(&rooted);
+    let (path, text) = match (flat_text, rooted_text) {
+        (None, None) => {
             return Err(graph_error(
                 source,
                 format!(
@@ -522,27 +539,19 @@ where
                 ),
             ));
         }
-        [(path, text)] => (path, text),
-        [(first, _), (second, _)] => {
+        (Some(text), None) => (flat, text),
+        (None, Some(text)) => (rooted, text),
+        (Some(_), Some(_)) => {
             return Err(graph_error(
                 source,
                 format!(
-                    "module {} resolves to both {first} and {second}",
-                    declaration.ident
-                ),
-            ));
-        }
-        _ => {
-            return Err(graph_error(
-                source,
-                format!(
-                    "module {} has too many source candidates",
+                    "module {} resolves to both {flat} and {rooted}",
                     declaration.ident
                 ),
             ));
         }
     };
-    let parsed = syn::parse_file(text).map_err(|failure| {
+    let parsed = syn::parse_file(&text).map_err(|failure| {
         graph_error(
             source,
             format!("module source {path} did not parse: {failure}"),
@@ -556,13 +565,13 @@ where
     })?;
     claim(
         claims,
-        path.clone(),
+        path,
         Location {
             target: source.target.clone(),
             module: logical,
         },
     );
-    walk_modules(
+    walk_modules_with(
         source,
         &parsed.items,
         &nested_directory,
@@ -570,6 +579,7 @@ where
         read,
         configuration,
         claims,
+        path_override,
     )
 }
 
@@ -666,12 +676,9 @@ mod tests {
                 detail: failure.to_string(),
             }
         })?;
-        ModuleIndex::from_sources(
-            targets,
-            |file| sources.get(&file.to_string()).cloned(),
-            |file| sources.get(&file.to_string()).cloned(),
-            |_package| Some(&configuration),
-        )
+        let read = |file: &RepositoryPath| sources.get(&file.to_string()).cloned();
+        let configured = |_package: &PackageName| Some(&configuration);
+        ModuleIndex::from_sources(targets, &read, &read, &configured)
     }
 
     /// Resolves one conventional library plus binary package.
@@ -845,8 +852,68 @@ mod tests {
     }
 
     mod from_sources {
-        use super::{TargetKind, graph, path};
+        use super::super::Error;
+        use super::{Configuration, ModuleIndex, PackageName, TargetKind, graph, path, source};
         use crate::failure::FailureClass;
+        use crate::model::repository::RepositoryPath;
+
+        #[test]
+        fn retains_each_root_context_refusal() {
+            let target = source("alpha", TargetKind::Library, "src/lib.rs");
+            let read = |_path: &RepositoryPath| Some("pub fn value() {}".to_owned());
+            let no_configuration = |_package: &PackageName| None;
+            let missing_configuration =
+                ModuleIndex::from_sources(vec![target.clone()], &read, &read, &no_configuration)
+                    .expect_err("a package without configuration must refuse");
+            assert!(
+                missing_configuration
+                    .to_string()
+                    .contains("no effective configuration")
+            );
+
+            let configuration =
+                Configuration::new(&["unix"], &[], &[]).expect("the configuration must build");
+            let configured = |_package: &PackageName| Some(&configuration);
+            let absent = |_path: &RepositoryPath| None;
+            let missing_current =
+                ModuleIndex::from_sources(vec![target.clone()], &absent, &absent, &configured)
+                    .expect_err("a missing current root must refuse");
+            assert!(missing_current.to_string().contains("current root"));
+
+            let duplicate =
+                ModuleIndex::from_sources(vec![target.clone(), target], &read, &read, &configured)
+                    .expect_err("duplicate target identities must refuse");
+            assert!(matches!(duplicate, Error::DuplicateTarget { .. }));
+
+            let valid = |_path: &RepositoryPath| Some("pub fn value() {}".to_owned());
+            let invalid = |_path: &RepositoryPath| Some("fn {".to_owned());
+            let current_graph = ModuleIndex::from_sources(
+                vec![source("alpha", TargetKind::Library, "src/lib.rs")],
+                &valid,
+                &invalid,
+                &configured,
+            )
+            .expect_err("a malformed current graph must refuse");
+            assert!(current_graph.to_string().contains("did not parse"));
+        }
+
+        #[test]
+        fn retains_each_root_graph_refusal() {
+            let malformed = graph(&[("src/lib.rs", "fn {"), ("src/main.rs", "fn main() {}")])
+                .expect_err("a malformed root must refuse");
+            assert!(
+                malformed
+                    .to_string()
+                    .contains("root src/lib.rs did not parse")
+            );
+
+            let no_directory = super::resolved(
+                vec![source("alpha", TargetKind::Library, "lib.rs")],
+                &[("lib.rs", "pub fn value() {}")],
+            )
+            .expect_err("a repository-root source has no module directory");
+            assert!(no_directory.to_string().contains("no module directory"));
+        }
 
         #[test]
         fn gives_a_library_only_module_to_the_library() {
@@ -998,6 +1065,76 @@ mod tests {
         }
 
         #[test]
+        fn refuses_unusable_and_unknown_module_gates() {
+            let unusable = graph(&[
+                ("src/lib.rs", "#[cfg(custom(unix))] mod shared;"),
+                ("src/main.rs", "fn main() {}"),
+            ])
+            .expect_err("an unsupported gate must refuse");
+            assert!(unusable.to_string().contains("unusable gate"));
+
+            let unknown = graph(&[
+                ("src/lib.rs", "#[cfg(custom)] mod shared;"),
+                ("src/main.rs", "fn main() {}"),
+            ])
+            .expect_err("an unknown gate must refuse");
+            assert!(unknown.to_string().contains("undecidable gate"));
+
+            let cfg_attr = graph(&[
+                ("src/lib.rs", "#[cfg_attr] mod shared;"),
+                ("src/main.rs", "fn main() {}"),
+            ])
+            .expect_err("an unusable path gate must refuse");
+            assert!(cfg_attr.to_string().contains("unusable gate"));
+        }
+
+        #[test]
+        fn follows_inline_modules_and_refuses_ambiguous_or_malformed_sources() {
+            let inline = graph(&[
+                ("src/lib.rs", "mod domain { pub fn value() {} }"),
+                ("src/main.rs", "fn main() {}"),
+            ])
+            .expect("an inline module needs no external source");
+            assert!(
+                inline
+                    .locate(&path("src/lib.rs"))
+                    .expect("the root must locate")
+                    .is_some()
+            );
+
+            let ambiguous = graph(&[
+                ("src/lib.rs", "mod shared;"),
+                ("src/main.rs", "fn main() {}"),
+                ("src/shared.rs", "pub fn flat() {}"),
+                ("src/shared/mod.rs", "pub fn rooted() {}"),
+            ])
+            .expect_err("two conventional sources must refuse");
+            assert!(ambiguous.to_string().contains("resolves to both"));
+
+            let malformed = graph(&[
+                ("src/lib.rs", "mod shared;"),
+                ("src/main.rs", "fn main() {}"),
+                ("src/shared.rs", "fn {"),
+            ])
+            .expect_err("a malformed module source must refuse");
+            assert!(malformed.to_string().contains("did not parse"));
+
+            let nested_failure = graph(&[
+                ("src/lib.rs", "mod outer { mod missing; }"),
+                ("src/main.rs", "fn main() {}"),
+            ])
+            .expect_err("an unresolved inline descendant must refuse");
+            assert!(nested_failure.to_string().contains("resolves to neither"));
+
+            let raw = graph(&[
+                ("src/lib.rs", "mod r#type { pub fn value() {} }"),
+                ("src/main.rs", "fn main() {}"),
+            ])
+            .expect_err("a raw module identity outside the model grammar must refuse");
+            assert!(raw.to_string().contains("unusable identity"));
+        }
+
+        #[test]
         fn ignores_an_unrelated_module_attribute() {
             graph(&[
                 ("src/lib.rs", "#[allow(dead_code)] mod shared;"),
@@ -1085,6 +1222,133 @@ mod tests {
         fn refuses_an_invalid_component() {
             let error = joined(&path("src"), "..").expect_err("a traversal must refuse");
             assert!(error.to_string().contains("module path"));
+        }
+    }
+
+    mod resolver_boundaries {
+        use super::super::{Error, has_path_override, resolve_external, walk_modules_with};
+        use super::{Configuration, TargetKind, path, source};
+        use crate::model::function::{Identifier, MAX_PATH_COMPONENTS};
+        use crate::model::repository::RepositoryPath;
+        use std::collections::BTreeMap;
+        use syn::{Item, ItemMod};
+
+        /// One active fixture configuration.
+        fn configuration() -> Configuration {
+            Configuration::new(&["unix"], &[], &[]).expect("the configuration must validate")
+        }
+
+        /// One valid repository path with exactly the requested byte
+        /// length.
+        fn long_path(length: usize) -> RepositoryPath {
+            let full = length.div_euclid(256);
+            let remainder = length.rem_euclid(256);
+            let mut segments = vec!["a".repeat(255); full];
+            if remainder > 0 {
+                segments.push("a".repeat(remainder));
+            }
+            path(&segments.join("/"))
+        }
+
+        /// One out-of-file module declaration.
+        fn declaration() -> ItemMod {
+            syn::parse_str("mod leaf;").expect("the declaration must parse")
+        }
+
+        #[test]
+        fn propagates_the_path_override_boundary() {
+            let items: Vec<Item> = syn::parse_file("mod leaf;")
+                .expect("the source must parse")
+                .items;
+            let failure = |_source: &_, _declaration: &_, _configuration: &_| {
+                Err(Error::ModuleGraph {
+                    target: "fixture".to_owned(),
+                    detail: "injected path-override failure".to_owned(),
+                })
+            };
+
+            let error = walk_modules_with(
+                &source("alpha", TargetKind::Library, "src/lib.rs"),
+                &items,
+                &path("src"),
+                &[],
+                &|_path| None,
+                &configuration(),
+                &mut BTreeMap::new(),
+                &failure,
+            )
+            .expect_err("a path-override refusal must propagate");
+
+            assert!(error.to_string().contains("injected path-override failure"));
+        }
+
+        #[test]
+        fn refuses_an_overlong_inline_module_directory() {
+            let items: Vec<Item> = syn::parse_file("mod leaf {}")
+                .expect("the source must parse")
+                .items;
+
+            let error = walk_modules_with(
+                &source("alpha", TargetKind::Library, "src/lib.rs"),
+                &items,
+                &long_path(4093),
+                &[],
+                &|_path| None,
+                &configuration(),
+                &mut BTreeMap::new(),
+                &has_path_override,
+            )
+            .expect_err("an overlong inline module directory must refuse");
+
+            assert!(error.to_string().contains("module path"));
+        }
+
+        #[test]
+        fn refuses_each_overlong_conventional_path() {
+            let target = source("alpha", TargetKind::Library, "src/lib.rs");
+            let module = [Identifier::parse("leaf").expect("the identity must parse")];
+            let read = |_path: &RepositoryPath| None;
+
+            for directory in [long_path(4093), long_path(4089), long_path(4086)] {
+                let error = resolve_external(
+                    &target,
+                    &declaration(),
+                    &directory,
+                    &module,
+                    &read,
+                    &configuration(),
+                    &mut BTreeMap::new(),
+                    &has_path_override,
+                )
+                .expect_err("an overlong conventional path must refuse");
+                assert!(error.to_string().contains("module path"));
+            }
+        }
+
+        #[test]
+        fn refuses_an_overdeep_logical_module() {
+            let target = source("alpha", TargetKind::Library, "src/lib.rs");
+            let module = vec![
+                Identifier::parse("nested").expect("the identity must parse");
+                MAX_PATH_COMPONENTS + 1
+            ];
+            let read = |path: &RepositoryPath| {
+                (path.to_string() == "src/leaf.rs").then(|| "pub fn value() {}".to_owned())
+            };
+
+            let error = resolve_external(
+                &target,
+                &declaration(),
+                &path("src"),
+                &module,
+                &read,
+                &configuration(),
+                &mut BTreeMap::new(),
+                &has_path_override,
+            )
+            .expect_err("an overdeep logical module must refuse");
+
+            assert!(error.to_string().contains("module leaf is unusable"));
         }
     }
 

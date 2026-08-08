@@ -107,6 +107,8 @@ pub struct Key(String);
 /// One fixed evidence key whose validity is closed by its variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum KnownKey {
+    /// One exact tool build suffix.
+    Build,
     /// The Cargo target name.
     CargoTarget,
     /// One contract class.
@@ -123,12 +125,16 @@ pub(super) enum KnownKey {
     Event,
     /// One child exit status.
     Exit,
+    /// Whether one tool identity came from an exact probe.
+    Exact,
     /// Whether scheduling stops after one decisive failure.
     FailFast,
     /// One source file.
     File,
     /// The nested failure object.
     Failure,
+    /// One broad task failure class.
+    FailureClass,
     /// One function kind.
     FunctionKind,
     /// The recorded head commit.
@@ -151,6 +157,8 @@ pub(super) enum KnownKey {
     Prefix,
     /// One retained stream prefix.
     Retained,
+    /// One exact tool's reported executable name.
+    ReportedName,
     /// The deterministic run identity.
     RunId,
     /// The evidence schema version.
@@ -203,6 +211,7 @@ impl From<KnownKey> for Key {
     #[inline]
     fn from(known: KnownKey) -> Self {
         let text = match known {
+            KnownKey::Build => "build",
             KnownKey::CargoTarget => "cargo_target",
             KnownKey::Class => "class",
             KnownKey::Checkout => "checkout",
@@ -211,9 +220,11 @@ impl From<KnownKey> for Key {
             KnownKey::Detail => "detail",
             KnownKey::Event => "event",
             KnownKey::Exit => "exit",
+            KnownKey::Exact => "exact",
             KnownKey::FailFast => "fail_fast",
             KnownKey::File => "file",
             KnownKey::Failure => "failure",
+            KnownKey::FailureClass => "failure_class",
             KnownKey::FunctionKind => "function_kind",
             KnownKey::Head => "head",
             KnownKey::Jobs => "jobs",
@@ -225,6 +236,7 @@ impl From<KnownKey> for Key {
             KnownKey::Package => "package",
             KnownKey::Prefix => "prefix",
             KnownKey::Retained => "retained",
+            KnownKey::ReportedName => "reported_name",
             KnownKey::RunId => "run_id",
             KnownKey::SchemaVersion => "schema_version",
             KnownKey::Selector => "selector",

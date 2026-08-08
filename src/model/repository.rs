@@ -887,6 +887,13 @@ impl ToolProbe {
         self.tool
     }
 
+    /// The canonical name validated against the raw report.
+    #[inline]
+    #[must_use]
+    pub const fn reported_name(&self) -> &'static str {
+        self.tool.reported_name()
+    }
+
     /// The semantic version carried by the report.
     #[inline]
     #[must_use]

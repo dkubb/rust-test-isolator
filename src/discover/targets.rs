@@ -719,10 +719,9 @@ mod tests {
             };
             let configuration =
                 Configuration::new(&["unix"], &[], &["extra"]).expect("the set must build");
-            ModuleIndex::from_sources(vec![target], source, source, |_package| {
-                Some(&configuration)
-            })
-            .expect("the graph must resolve")
+            let configured = |_package: &PackageName| Some(&configuration);
+            ModuleIndex::from_sources(vec![target], &source, &source, &configured)
+                .expect("the graph must resolve")
         }
 
         /// One standalone target rooted at `root`.
