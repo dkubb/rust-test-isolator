@@ -17,6 +17,14 @@
 //! terminal state: the diagnosis becomes a runner-failure refusal
 //! with a blank observation, because a task that could not run has not
 //! passed.
+//!
+//! With fail-fast, the first decisive failure closes admission and
+//! requests cancellation, and the two withheld outcomes stay distinct
+//! (IDEA Section 5.7): a task that was never admitted is `unstarted`,
+//! while a task that was admitted and observed the cancellation before
+//! starting its child is `cancelled`. Neither is a failure, so neither
+//! re-triggers cancellation, and every planned task still reaches a
+//! terminal state — total accounting does not weaken under fail-fast.
 
 #![expect(
     clippy::implicit_return,
@@ -28,8 +36,11 @@
 )]
 
 use crate::failure::FailureClass;
-use crate::model::task::{Diagnostic, Observation, Task, TaskFailure, TaskOutcome, TerminalState};
+use crate::model::task::{
+    Diagnostic, Observation, Task, TaskFailure, TaskOutcome, TerminalState, Withheld,
+};
 use crate::plan::Plan;
+use crate::process::Cancellation;
 use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -77,7 +88,8 @@ pub trait TaskRunner: Sync + fmt::Debug {
     ///
     /// Returns a classified bounded diagnosis when the task could
     /// not reach an observation.
-    fn run(&self, task: &Task) -> Result<TerminalState, RunnerFailure>;
+    fn run(&self, task: &Task, cancellation: &Cancellation)
+    -> Result<TerminalState, RunnerFailure>;
 }
 
 /// Runs every planned task to a terminal state.
@@ -89,6 +101,7 @@ pub trait TaskRunner: Sync + fmt::Debug {
 pub fn run_all(plan: &Plan, runner: &dyn TaskRunner) -> Vec<TaskOutcome> {
     let tasks = plan.tasks();
     let cursor = AtomicUsize::new(0);
+    let cancellation = Cancellation::new();
     let collected: Mutex<Vec<TaskOutcome>> = Mutex::new(Vec::with_capacity(tasks.len()));
     let workers = usize::from(plan.jobs().get()).min(tasks.len().max(1));
     thread::scope(|scope| {
@@ -99,9 +112,19 @@ pub fn run_all(plan: &Plan, runner: &dyn TaskRunner) -> Vec<TaskOutcome> {
                     let Some(task) = tasks.get(index) else {
                         break;
                     };
+                    let state = if plan.fail_fast() && cancellation.requested() {
+                        TerminalState::Withheld {
+                            reason: Withheld::Unstarted,
+                        }
+                    } else {
+                        observed(runner, task, &cancellation)
+                    };
+                    if plan.fail_fast() && decisive(&state) {
+                        cancellation.request();
+                    }
                     let outcome = TaskOutcome {
                         task: task.clone(),
-                        state: observed(runner, task),
+                        state,
                     };
                     collect(&collected, outcome);
                 }
@@ -122,11 +145,19 @@ fn collect(collected: &Mutex<Vec<TaskOutcome>>, outcome: TaskOutcome) {
 
 /// The terminal state one task reached, turning a runner diagnosis
 /// into a typed failure.
-fn observed(runner: &dyn TaskRunner, task: &Task) -> TerminalState {
-    match runner.run(task) {
+fn observed(runner: &dyn TaskRunner, task: &Task, cancellation: &Cancellation) -> TerminalState {
+    match runner.run(task, cancellation) {
         Ok(state) => state,
         Err(failure) => diagnosed(failure),
     }
+}
+
+/// Whether one terminal state closes admission under fail-fast.
+///
+/// Only a task that produced a verdict is decisive: a withheld task
+/// never ran, so it can neither pass nor cause further cancellation.
+const fn decisive(state: &TerminalState) -> bool {
+    matches!(*state, TerminalState::Failed { .. })
 }
 
 /// The terminal state of a task that never reached an observation.
@@ -166,8 +197,9 @@ mod tests {
         PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
     };
     use crate::model::repository::{RepositoryPath, ToolName, ToolVersions, Version};
-    use crate::model::task::{JobLimit, Observation, Task, TerminalState};
+    use crate::model::task::{JobLimit, Observation, Task, TerminalState, Withheld};
     use crate::plan::{Plan, plan_default};
+    use crate::process::Cancellation;
     use core::num::NonZeroUsize;
     use core::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
@@ -220,7 +252,11 @@ mod tests {
     }
 
     impl TaskRunner for Fixed {
-        fn run(&self, _task: &Task) -> Result<TerminalState, RunnerFailure> {
+        fn run(
+            &self,
+            _task: &Task,
+            _cancellation: &Cancellation,
+        ) -> Result<TerminalState, RunnerFailure> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.passes {
                 return Ok(TerminalState::Passed {
@@ -231,6 +267,22 @@ mod tests {
                 self.class,
                 "the runner could not observe the task",
             ))
+        }
+    }
+
+    /// A runner that reports every task cancelled without running it.
+    #[derive(Debug)]
+    struct Withholding;
+
+    impl TaskRunner for Withholding {
+        fn run(
+            &self,
+            _task: &Task,
+            _cancellation: &Cancellation,
+        ) -> Result<TerminalState, RunnerFailure> {
+            Ok(TerminalState::Withheld {
+                reason: Withheld::Cancelled,
+            })
         }
     }
 
@@ -263,6 +315,12 @@ mod tests {
 
     /// A plan over the named packages with the given job limit.
     fn plan(packages: &[&str], jobs: usize) -> Plan {
+        planned(packages, jobs, false)
+    }
+
+    /// A plan over the named packages with the given job limit and
+    /// fail-fast policy.
+    fn planned(packages: &[&str], jobs: usize, fail_fast: bool) -> Plan {
         let targets: Vec<TargetFunction> = packages.iter().map(|name| target(name)).collect();
         let module: Vec<(FunctionKey, Visibility)> = targets
             .iter()
@@ -282,11 +340,11 @@ mod tests {
         .expect("the table must build");
         let limit = JobLimit::new(NonZeroUsize::new(jobs).expect("the limit is non-zero"))
             .expect("the limit is valid");
-        plan_default(&targets, &mapped, &versions, limit, false).expect("the plan must build")
+        plan_default(&targets, &mapped, &versions, limit, fail_fast).expect("the plan must build")
     }
 
     mod run_all {
-        use super::{Fixed, Mutex, Ordering, collect, plan, run_all};
+        use super::{Fixed, Mutex, Ordering, Withholding, collect, plan, planned, run_all};
         use crate::failure::FailureClass;
         use crate::model::task::{Observation, TaskFailure, TaskOutcome, TerminalState};
         use std::thread;
@@ -436,6 +494,70 @@ mod tests {
                 outcomes.iter().all(|outcome| !outcome.state.is_passed()),
                 "every task must report its own failure"
             );
+        }
+
+        #[test]
+        fn withholds_unadmitted_tasks_after_the_first_decisive_failure() {
+            let plan = planned(&["alpha", "beta"], 1, true);
+            let runner = Fixed::new(false);
+
+            let outcomes = run_all(&plan, &runner);
+
+            let states: Vec<&str> = outcomes
+                .iter()
+                .map(|outcome| outcome.state.name())
+                .collect();
+            assert_eq!(states, vec!["failed", "unstarted"]);
+        }
+
+        #[test]
+        fn admits_only_one_task_before_cancelling() {
+            let plan = planned(&["alpha", "beta"], 1, true);
+            let runner = Fixed::new(false);
+
+            let outcomes = run_all(&plan, &runner);
+
+            assert_eq!(
+                (runner.calls.load(Ordering::SeqCst), outcomes.len()),
+                (1, 2)
+            );
+        }
+
+        #[test]
+        fn still_reaches_a_terminal_state_for_every_planned_task() {
+            let plan = planned(&["alpha", "beta"], 1, true);
+            let runner = Fixed::new(false);
+
+            let outcomes = run_all(&plan, &runner);
+
+            assert_eq!(outcomes.len(), plan.len());
+        }
+
+        #[test]
+        fn runs_every_task_without_fail_fast() {
+            let plan = planned(&["alpha", "beta"], 1, false);
+            let runner = Fixed::new(false);
+
+            let outcomes = run_all(&plan, &runner);
+
+            assert_eq!(
+                (runner.calls.load(Ordering::SeqCst), outcomes.len()),
+                (2, 2)
+            );
+        }
+
+        #[test]
+        fn keeps_a_cancelled_task_distinct_from_an_unstarted_one() {
+            let plan = planned(&["alpha", "beta"], 1, true);
+            let runner = Withholding;
+
+            let outcomes = run_all(&plan, &runner);
+
+            let states: Vec<&str> = outcomes
+                .iter()
+                .map(|outcome| outcome.state.name())
+                .collect();
+            assert_eq!(states, vec!["cancelled", "cancelled"]);
         }
 
         #[test]

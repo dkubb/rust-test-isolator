@@ -49,10 +49,11 @@ use crate::failure::FailureClass;
 use crate::model::contract::TestId;
 use crate::model::repository::Version;
 use crate::model::task::{
-    FailedExit, MAX_STRUCTURED_CAPTURE_BYTES, Task, TaskFailure, TaskScope, TerminalState,
+    FailedExit, MAX_STRUCTURED_CAPTURE_BYTES, Task, TaskFailure, TaskScope, TerminalState, Withheld,
 };
 use crate::process::{
-    self, ChildRequest, ChildResult, Completion, Executor, StdoutCapture, cargo_environment,
+    self, Cancellation, ChildRequest, ChildResult, Completion, Executor, StdoutCapture,
+    cargo_environment,
 };
 use core::error;
 use core::fmt;
@@ -292,8 +293,9 @@ pub fn verified_run(
     executor: &dyn Executor,
     context: &Context,
     task: &Task,
+    cancellation: &Cancellation,
 ) -> Result<TerminalState, Error> {
-    verified_run_with(executor, context, task, &mut render)
+    verified_run_with(executor, context, task, cancellation, &mut render)
 }
 
 /// Runs one task with an injectable exact-selection renderer.
@@ -301,6 +303,7 @@ fn verified_run_with(
     executor: &dyn Executor,
     context: &Context,
     task: &Task,
+    cancellation: &Cancellation,
     project: &mut SelectionRenderer<'_>,
 ) -> Result<TerminalState, Error> {
     let TaskScope::Test { unit, property } = task.scope() else {
@@ -308,12 +311,25 @@ fn verified_run_with(
             mode: task.mode().name(),
         });
     };
+    if cancellation.requested() {
+        return Ok(cancelled());
+    }
     let intended: Vec<&TestId> = union(unit, property);
     let filterset = project(&intended)?;
     let listed = list(executor, context, &filterset)?;
     verify(&intended, &listed)?;
+    if cancellation.requested() {
+        return Ok(cancelled());
+    }
     let result = executor.execute(&context.request(run_arguments(&filterset)))?;
     Ok(terminal_state(result))
+}
+
+/// The terminal state of a task cancelled before it started a child.
+const fn cancelled() -> TerminalState {
+    TerminalState::Withheld {
+        reason: Withheld::Cancelled,
+    }
 }
 
 /// The terminal state one completed run reports.
@@ -613,9 +629,30 @@ mod tests {
         use super::{Replay, context, matching_list, result, task};
         use crate::contracts::selection;
         use crate::model::contract::TestId;
-        use crate::model::task::{FailedExit, Task, TaskFailure, TaskScope, TerminalState};
-        use crate::process::{Completion, Error as ProcessError};
+        use crate::model::task::{
+            FailedExit, Task, TaskFailure, TaskScope, TerminalState, Withheld,
+        };
+        use crate::process::{
+            Cancellation, ChildRequest, ChildResult, Completion, Error as ProcessError, Executor,
+        };
         use core::num::NonZeroU8;
+
+        /// A replay that requests cancellation after its first child.
+        #[derive(Debug)]
+        struct CancelsAfterChild<'cancellation> {
+            /// The underlying deterministic child replay.
+            replay: Replay,
+            /// The cancellation shared with the adapter.
+            cancellation: &'cancellation Cancellation,
+        }
+
+        impl Executor for CancelsAfterChild<'_> {
+            fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                let result = self.replay.execute(request);
+                self.cancellation.request();
+                result
+            }
+        }
 
         #[test]
         fn passes_when_the_selection_round_trips_and_the_run_succeeds() {
@@ -624,12 +661,51 @@ mod tests {
                 Ok(result("", Completion::Succeeded)),
             ]);
 
-            let state = verified_run(&executor, &context(), &task()).expect("the task must run");
+            let state = verified_run(&executor, &context(), &task(), &Cancellation::new())
+                .expect("the task must run");
 
             assert!(
                 matches!(state, TerminalState::Passed { .. }),
                 "unexpected state: {state:?}"
             );
+        }
+
+        #[test]
+        fn cancels_before_starting_the_list_child() {
+            let cancellation = Cancellation::new();
+            cancellation.request();
+            let executor = Replay::new(Vec::new());
+
+            let state = verified_run(&executor, &context(), &task(), &cancellation)
+                .expect("cancellation must be a terminal state");
+
+            assert!(matches!(
+                state,
+                TerminalState::Withheld {
+                    reason: Withheld::Cancelled
+                }
+            ));
+            assert!(executor.requests.borrow().is_empty());
+        }
+
+        #[test]
+        fn cancels_after_listing_without_starting_the_run_child() {
+            let cancellation = Cancellation::new();
+            let executor = CancelsAfterChild {
+                replay: Replay::new(vec![Ok(result(&matching_list(), Completion::Succeeded))]),
+                cancellation: &cancellation,
+            };
+
+            let state = verified_run(&executor, &context(), &task(), &cancellation)
+                .expect("cancellation must be a terminal state");
+
+            assert!(matches!(
+                state,
+                TerminalState::Withheld {
+                    reason: Withheld::Cancelled
+                }
+            ));
+            assert_eq!(executor.replay.requests.borrow().len(), 1);
         }
 
         #[test]
@@ -639,7 +715,8 @@ mod tests {
                 Ok(result("", Completion::Succeeded)),
             ]);
 
-            verified_run(&executor, &context(), &task()).expect("the task must run");
+            verified_run(&executor, &context(), &task(), &Cancellation::new())
+                .expect("the task must run");
 
             let issued: Vec<String> = executor
                 .requests
@@ -660,7 +737,8 @@ mod tests {
                 Ok(result("", Completion::Succeeded)),
             ]);
 
-            verified_run(&executor, &context(), &task()).expect("the task must run");
+            verified_run(&executor, &context(), &task(), &Cancellation::new())
+                .expect("the task must run");
 
             assert!(
                 executor.requests.borrow().iter().all(|request| request
@@ -678,7 +756,8 @@ mod tests {
                 Ok(result("", Completion::Succeeded)),
             ]);
 
-            verified_run(&executor, &context(), &task()).expect("the task must run");
+            verified_run(&executor, &context(), &task(), &Cancellation::new())
+                .expect("the task must run");
 
             assert!(
                 executor.requests.borrow().iter().all(|request| request
@@ -711,7 +790,8 @@ mod tests {
                 )),
             ]);
 
-            let state = verified_run(&executor, &context(), &task()).expect("the task must run");
+            let state = verified_run(&executor, &context(), &task(), &Cancellation::new())
+                .expect("the task must run");
 
             assert!(
                 matches!(
@@ -739,7 +819,8 @@ mod tests {
                 )),
             ]);
 
-            let state = verified_run(&executor, &context(), &task()).expect("the task must run");
+            let state = verified_run(&executor, &context(), &task(), &Cancellation::new())
+                .expect("the task must run");
 
             assert!(
                 matches!(
@@ -761,7 +842,7 @@ mod tests {
             "filter-match":{"status":"matches"}}}}}}"#;
             let executor = Replay::new(vec![Ok(result(narrowed, Completion::Succeeded))]);
 
-            let error = verified_run(&executor, &context(), &task())
+            let error = verified_run(&executor, &context(), &task(), &Cancellation::new())
                 .expect_err("a narrowed selection must refuse");
 
             assert!(
@@ -781,7 +862,7 @@ mod tests {
                 },
             ))]);
 
-            let error = verified_run(&executor, &context(), &task())
+            let error = verified_run(&executor, &context(), &task(), &Cancellation::new())
                 .expect_err("a failing list must refuse");
 
             assert!(
@@ -801,7 +882,8 @@ mod tests {
                 },
             ))]);
 
-            verified_run(&executor, &context(), &task()).expect_err("a failing list must refuse");
+            verified_run(&executor, &context(), &task(), &Cancellation::new())
+                .expect_err("a failing list must refuse");
 
             assert_eq!(
                 executor.requests.borrow().len(),
@@ -823,8 +905,13 @@ mod tests {
             let foreign = Task::new(default.target().clone(), TaskScope::CoverageUnit { unit })
                 .expect("the coverage task must build");
 
-            let error = verified_run(&Replay::new(Vec::new()), &context(), &foreign)
-                .expect_err("a foreign scope must refuse");
+            let error = verified_run(
+                &Replay::new(Vec::new()),
+                &context(),
+                &foreign,
+                &Cancellation::new(),
+            )
+            .expect_err("a foreign scope must refuse");
 
             assert!(matches!(error, Error::ForeignScope { .. }));
         }
@@ -839,7 +926,7 @@ mod tests {
                 }),
             ]);
 
-            let error = verified_run(&executor, &context(), &task())
+            let error = verified_run(&executor, &context(), &task(), &Cancellation::new())
                 .expect_err("a run child failure must propagate");
 
             assert!(matches!(error, Error::Child { .. }));
@@ -848,9 +935,14 @@ mod tests {
         #[test]
         fn retains_a_selection_rendering_failure() {
             let mut refuse = |_tests: &[&TestId]| Err(selection::Error::EmptySelection);
-            let error =
-                verified_run_with(&Replay::new(Vec::new()), &context(), &task(), &mut refuse)
-                    .expect_err("a rendering failure must propagate");
+            let error = verified_run_with(
+                &Replay::new(Vec::new()),
+                &context(),
+                &task(),
+                &Cancellation::new(),
+                &mut refuse,
+            )
+            .expect_err("a rendering failure must propagate");
 
             assert!(matches!(error, Error::Selection { .. }));
         }

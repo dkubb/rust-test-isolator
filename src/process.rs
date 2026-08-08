@@ -48,6 +48,7 @@ use crate::model::task::{
 use core::error;
 use core::fmt;
 use core::num::NonZeroU8;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
@@ -84,6 +85,37 @@ pub(crate) fn cargo_environment(target_directory: &Path) -> Vec<(String, String)
                 .into_owned(),
         ),
     ]
+}
+
+/// The shared request to stop starting new children.
+///
+/// Fail-fast cancellation is cooperative and explicit: the scheduler
+/// requests it once, and every adapter checks it before it starts the
+/// next child. A task that observes the request before spawning is
+/// cancelled rather than failed, because it never produced a verdict.
+#[derive(Debug, Default)]
+pub struct Cancellation(AtomicBool);
+
+impl Cancellation {
+    /// A cancellation nobody has requested yet.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    /// Requests that no further child start.
+    #[inline]
+    pub fn request(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether cancellation has been requested.
+    #[inline]
+    #[must_use]
+    pub fn requested(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 /// One failure while running a child process.
