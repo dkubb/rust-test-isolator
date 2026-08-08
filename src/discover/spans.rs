@@ -39,13 +39,14 @@
 )]
 
 use crate::cargo::Location;
+use crate::discover::activity::{self, cfg_activity};
 use crate::failure::FailureClass;
 use crate::model::function::{
-    self, CargoTarget, FunctionId, FunctionKey, Identifier, ModulePath, Owner, SourceRange,
-    TypePath, Visibility,
+    self, CargoTarget, CfgActivity, FunctionId, FunctionKey, Identifier, ModulePath, Owner,
+    SourceRange, TypePath, Visibility,
 };
 use crate::model::repository::RepositoryPath;
-use crate::source::config::{Activity, Configuration};
+use crate::source::config::Configuration;
 use crate::source::index::{self, Exposure, Function, Index, Owner as IndexOwner};
 use core::error;
 use core::fmt;
@@ -87,6 +88,13 @@ pub enum Error {
         /// The reported span.
         span: Range<usize>,
     },
+    /// A configuration outcome could not be explained.
+    Activity {
+        /// The file that reported it.
+        file: RepositoryPath,
+        /// The underlying evidence failure.
+        source: activity::Error,
+    },
 }
 
 impl Error {
@@ -113,6 +121,7 @@ impl fmt::Display for Error {
                 "{file} reports the unusable owned span {}..{}",
                 span.start, span.end
             ),
+            Self::Activity { file, source } => write!(f, "{file}: {source}"),
         }
     }
 }
@@ -127,6 +136,7 @@ impl error::Error for Error {
         match self {
             Self::Index { source, .. } => Some(source),
             Self::Identity { source, .. } => Some(source.as_ref()),
+            Self::Activity { source, .. } => Some(source),
             Self::Span { .. } => None,
         }
     }
@@ -145,8 +155,8 @@ pub struct IndexedFunction {
     /// Whether the function is a public contract or a private detail.
     pub visibility: Visibility,
     /// The configuration activity of the function's own and ancestor
-    /// gates.
-    pub activity: Activity,
+    /// gates, with the predicate that explains a refusal.
+    pub activity: CfgActivity,
     /// The owned byte span, as the raw range hunk intersection reads.
     pub span: Range<usize>,
     /// The one-based declaration line; corroborating evidence only.
@@ -187,7 +197,7 @@ impl FileIndex {
         })?;
         let mut functions = Vec::new();
         for function in raw.functions() {
-            functions.push(lift(function, &file, &location)?);
+            functions.push(lift(function, source, &file, &location)?);
         }
         Ok(Self {
             file,
@@ -239,6 +249,7 @@ impl FileIndex {
 /// Lifts one raw indexed function into model identity.
 fn lift(
     function: &Function,
+    source: &str,
     file: &RepositoryPath,
     location: &Location,
 ) -> Result<IndexedFunction, Error> {
@@ -248,6 +259,16 @@ fn lift(
         owner: owner(&function.identity.owner, file)?,
         name: identifier(&function.identity.name, "function name", file)?,
     };
+    let activity = cfg_activity(
+        function.activity,
+        function.evidence.as_ref(),
+        source,
+        &key.qualified(),
+    )
+    .map_err(|failure| Error::Activity {
+        file: file.clone(),
+        source: failure,
+    })?;
     Ok(IndexedFunction {
         id: FunctionId {
             key,
@@ -255,7 +276,7 @@ fn lift(
             span: source_range(&function.span, file)?,
         },
         visibility: visibility(function.exposure),
-        activity: function.activity,
+        activity,
         span: function.span.clone(),
         line: function.line,
     })
@@ -353,6 +374,10 @@ pub const fn target(location: &Location) -> &CargoTarget {
     clippy::arbitrary_source_item_ordering,
     reason = "tests group by contract function in the order the module documents them"
 )]
+#[expect(
+    clippy::panic,
+    reason = "let-else destructuring in tests refuses with a panic by design"
+)]
 mod tests {
     use super::{FileIndex, lift};
     use crate::cargo::Location;
@@ -407,6 +432,7 @@ mod tests {
             span,
             line: 1,
             activity: Activity::Active,
+            evidence: None,
             exposure: Exposure::Exported,
         }
     }
@@ -429,8 +455,10 @@ mod tests {
     mod boundary_contract {
         use super::super::{Error, module_path, owner, source_range, target};
         use super::{Function, Owner, file, function, identity, lift, location};
+        use crate::discover::activity;
         use crate::failure::FailureClass;
         use crate::model::function::{Identifier, MAX_PATH_COMPONENTS, ModulePath};
+        use crate::source::config::Activity;
         use crate::source::index;
         use core::error::Error as _;
         use core::ops::Range;
@@ -454,10 +482,18 @@ mod tests {
                     file: file(),
                     span: Range { start: 2, end: 1 },
                 },
+                Error::Activity {
+                    file: file(),
+                    source: activity::Error::MissingEvidence {
+                        qualified: "model::run".to_owned(),
+                        outcome: "inactive",
+                    },
+                },
             ];
-            for (position, error) in errors.into_iter().enumerate() {
+            for error in errors {
+                let sourced = !matches!(error, Error::Span { .. });
                 assert_eq!(error.class(), FailureClass::Discovery);
-                assert_eq!(error.source().is_some(), position != 2);
+                assert_eq!(error.source().is_some(), sourced);
                 assert!(!error.to_string().is_empty());
             }
         }
@@ -491,7 +527,7 @@ mod tests {
             ];
             for raw in cases {
                 assert!(matches!(
-                    lift(&raw, &file(), &location()),
+                    lift(&raw, "", &file(), &location()),
                     Err(Error::Identity { .. })
                 ));
             }
@@ -500,8 +536,18 @@ mod tests {
         #[test]
         fn lift_rejects_an_invalid_raw_span() {
             assert!(matches!(
-                lift(&function(identity(), 1..1), &file(), &location()),
+                lift(&function(identity(), 1..1), "", &file(), &location()),
                 Err(Error::Span { .. })
+            ));
+        }
+
+        #[test]
+        fn lift_rejects_an_unexplained_non_active_function() {
+            let mut raw = function(identity(), 0..1);
+            raw.activity = Activity::Inactive;
+            assert!(matches!(
+                lift(&raw, "x", &file(), &location()),
+                Err(Error::Activity { .. })
             ));
         }
 
@@ -679,6 +725,48 @@ mod tests {
             )
             .expect_err("a raw identifier must refuse model lifting");
             assert!(error.to_string().contains("unusable function name"));
+        }
+    }
+
+    mod activity {
+        use super::{Assembly, indexed};
+        use crate::model::function::CfgActivity;
+        use fixture_harness::source::{CFG_CUSTOM_MODULE, CFG_UNIX_FUNCTION, CFG_WINDOWS_FUNCTION};
+
+        /// The activity of the only function in one assembly.
+        fn only(assembly: &Assembly) -> CfgActivity {
+            indexed(assembly)
+                .functions()
+                .first()
+                .expect("one function must index")
+                .activity
+                .clone()
+        }
+
+        #[test]
+        fn reports_a_satisfied_gate_as_active() {
+            assert_eq!(
+                only(&Assembly::new().with(CFG_UNIX_FUNCTION)),
+                CfgActivity::Active
+            );
+        }
+
+        #[test]
+        fn explains_an_inactive_function_with_its_own_gate() {
+            let activity = only(&Assembly::new().with(CFG_WINDOWS_FUNCTION));
+            let CfgActivity::Inactive { predicate } = activity else {
+                panic!("a false gate must be inactive");
+            };
+            assert_eq!(predicate.text(), "#[cfg(windows)]");
+        }
+
+        #[test]
+        fn explains_an_undecidable_function_with_its_inherited_gate() {
+            let activity = only(&Assembly::new().with(CFG_CUSTOM_MODULE));
+            let CfgActivity::Unsupported { predicate } = activity else {
+                panic!("a custom gate must be undecidable");
+            };
+            assert_eq!(predicate.text(), "#[cfg(has_vendored_ssl)]");
         }
     }
 

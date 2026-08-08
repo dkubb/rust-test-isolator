@@ -12,6 +12,11 @@
 //! discovery lifecycle, so the error-per-module convention gives each
 //! phase its own refusal set.
 
+/// Configuration activity with predicate evidence (ARCHITECTURE
+/// Section 7.2).
+#[path = "discover/activity.rs"]
+pub mod activity;
+
 /// Model-typed function spans for one located source file
 /// (ARCHITECTURE Section 7.3).
 #[path = "discover/spans.rs"]

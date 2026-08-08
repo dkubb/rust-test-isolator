@@ -38,7 +38,7 @@
     reason = "the walker factors one helper per classification concern for readability"
 )]
 
-use crate::source::config::{self, Activity, Configuration, attributes_activity};
+use crate::source::config::{self, Activity, Configuration, attribute_activity};
 use core::error;
 use core::fmt;
 use core::ops::Range;
@@ -127,6 +127,88 @@ pub enum Owner {
     },
 }
 
+/// The combined configuration gate of one item, with the byte span of
+/// the attribute that would decide a non-active outcome.
+///
+/// Both candidate spans are carried, because the deciding attribute
+/// depends on the combined result: an item gated both false and
+/// undecidably is inactive, and its inactive gate is the honest
+/// evidence, while an item that is merely undecidable is explained by
+/// its undecidable gate.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a gate is exactly its outcome and the two candidate evidence spans: a new field must break every constructor"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gate {
+    /// The combined three-valued outcome.
+    pub activity: Activity,
+    /// The first gate proven false.
+    pub inactive: Option<Range<usize>>,
+    /// The first gate that could not be decided.
+    pub unknown: Option<Range<usize>>,
+}
+
+impl Gate {
+    /// The gate of an item that carries no configuration attribute.
+    #[inline]
+    #[must_use]
+    pub const fn active() -> Self {
+        Self {
+            activity: Activity::Active,
+            inactive: None,
+            unknown: None,
+        }
+    }
+
+    /// The combination of an ancestor gate with an item's own gate.
+    #[inline]
+    #[must_use]
+    pub fn and(self, other: Self) -> Self {
+        Self {
+            activity: self.activity.and(other.activity),
+            inactive: self.inactive.or(other.inactive),
+            unknown: self.unknown.or(other.unknown),
+        }
+    }
+
+    /// The byte span of the attribute that decided a non-active
+    /// outcome, or `None` when the item is active.
+    #[inline]
+    #[must_use]
+    pub const fn evidence(&self) -> Option<&Range<usize>> {
+        match self.activity {
+            Activity::Active => None,
+            Activity::Inactive => self.inactive.as_ref(),
+            Activity::Unknown => self.unknown.as_ref(),
+        }
+    }
+}
+
+/// The combined gate of one item's attribute list.
+///
+/// # Errors
+///
+/// Returns an error when a gate's tokens do not parse or its predicate
+/// shape is outside the supported matrix.
+#[inline]
+pub fn attributes_gate(
+    attributes: &[syn::Attribute],
+    configuration: &Configuration,
+) -> Result<Gate, Error> {
+    let mut combined = Gate::active();
+    for attribute in attributes {
+        let activity = attribute_activity(attribute, configuration)?;
+        let span = attribute.span().byte_range();
+        combined = combined.and(Gate {
+            activity,
+            inactive: matches!(activity, Activity::Inactive).then(|| span.clone()),
+            unknown: matches!(activity, Activity::Unknown).then_some(span),
+        });
+    }
+    Ok(combined)
+}
+
 /// Whether one item's own visibility qualifier exposes it beyond the
 /// module that declares it.
 ///
@@ -204,6 +286,9 @@ pub struct Function {
     /// The configuration activity combined over the function's own
     /// and ancestor gates.
     pub activity: Activity,
+    /// The byte span of the attribute that decided a non-active
+    /// outcome, for refusal evidence.
+    pub evidence: Option<Range<usize>>,
     /// Whether the item's own qualifier exposes it beyond its module.
     pub exposure: Exposure,
 }
@@ -271,7 +356,7 @@ impl Index {
         walk_items(
             &file.items,
             &[],
-            Activity::Active,
+            &Gate::active(),
             configuration,
             &mut entries,
         )?;
@@ -303,7 +388,7 @@ impl Index {
 fn walk_items(
     items: &[Item],
     module_path: &[String],
-    ancestors: Activity,
+    ancestors: &Gate,
     configuration: &Configuration,
     entries: &mut Vec<Entry>,
 ) -> Result<(), Error> {
@@ -317,13 +402,15 @@ fn walk_items(
 fn walk_item(
     item: &Item,
     module_path: &[String],
-    ancestors: Activity,
+    ancestors: &Gate,
     configuration: &Configuration,
     entries: &mut Vec<Entry>,
 ) -> Result<(), Error> {
     match item {
         Item::Fn(function) => {
-            let activity = ancestors.and(attributes_activity(&function.attrs, configuration)?);
+            let gate = ancestors
+                .clone()
+                .and(attributes_gate(&function.attrs, configuration)?);
             let span: Span = function.span();
             entries.push(Entry::Function(Function {
                 identity: Identity {
@@ -333,7 +420,8 @@ fn walk_item(
                 },
                 span: span.byte_range(),
                 line: span.start().line,
-                activity,
+                activity: gate.activity,
+                evidence: gate.evidence().cloned(),
                 exposure: exposure_of(&function.vis),
             }));
             Ok(())
@@ -362,7 +450,7 @@ fn walk_item(
 fn walk_module(
     module: &ItemMod,
     module_path: &[String],
-    ancestors: Activity,
+    ancestors: &Gate,
     configuration: &Configuration,
     entries: &mut Vec<Entry>,
 ) -> Result<(), Error> {
@@ -373,10 +461,12 @@ fn walk_module(
         return Ok(());
     }
     if let Some((_, items)) = &module.content {
-        let activity = ancestors.and(attributes_activity(&module.attrs, configuration)?);
+        let gate = ancestors
+            .clone()
+            .and(attributes_gate(&module.attrs, configuration)?);
         let mut extended = module_path.to_vec();
         extended.push(module.ident.to_string());
-        walk_items(items, &extended, activity, configuration, entries)
+        walk_items(items, &extended, &gate, configuration, entries)
     } else {
         entries.push(Entry::ModuleLevel {
             span: module.span().byte_range(),
@@ -392,7 +482,7 @@ fn walk_module(
 fn walk_impl(
     block: &ItemImpl,
     module_path: &[String],
-    ancestors: Activity,
+    ancestors: &Gate,
     configuration: &Configuration,
     entries: &mut Vec<Entry>,
 ) -> Result<(), Error> {
@@ -417,12 +507,15 @@ fn walk_impl(
             type_name,
         },
     };
-    let block_activity = ancestors.and(attributes_activity(&block.attrs, configuration)?);
+    let block_gate = ancestors
+        .clone()
+        .and(attributes_gate(&block.attrs, configuration)?);
     for associated in &block.items {
         match associated {
             ImplItem::Fn(method) => {
-                let activity =
-                    block_activity.and(attributes_activity(&method.attrs, configuration)?);
+                let gate = block_gate
+                    .clone()
+                    .and(attributes_gate(&method.attrs, configuration)?);
                 let span = method.span();
                 entries.push(Entry::Function(Function {
                     identity: Identity {
@@ -432,7 +525,8 @@ fn walk_impl(
                     },
                     span: span.byte_range(),
                     line: span.start().line,
-                    activity,
+                    activity: gate.activity,
+                    evidence: gate.evidence().cloned(),
                     exposure: if block.trait_.is_some() {
                         Exposure::Exported
                     } else {
