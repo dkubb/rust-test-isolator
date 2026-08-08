@@ -43,7 +43,8 @@ The architecture prioritizes five properties:
 
 1. A narrow success has a precise meaning. It is never widened by an
    incidental test, merged coverage profile, or unrelated mutant kill.
-2. Unsupported or ambiguous source shapes fail before expensive commands run.
+2. Invalid or ambiguous source shapes fail before expensive commands run;
+   recognized valid shapes outside function targeting are skipped explicitly.
 3. Every decision has structured input and output that can be replayed in a
    unit test.
 4. External tools perform compilation, test execution, instrumentation, and
@@ -61,6 +62,7 @@ result, but the command's plan and verdict are mechanical.
 | One effective Cargo configuration | validated `BuildConfiguration` shared by every phase |
 | One selector anchored at `HEAD` | `GitAdapter` produces one normalized `ChangeSet` |
 | Changed functions | syntax trees plus source-range intersection |
+| Non-targeting Rust changes | canonical skipped-construct records retained by discovery |
 | Stable identity | structured `FunctionId`, never an external display name |
 | Exact contract tests | nextest inventory plus convention validator |
 | Separate coverage classes | independent `CoverageTask` artifacts and reports |
@@ -75,7 +77,8 @@ result, but the command's plan and verdict are mechanical.
 The proposed initial command is:
 
 ```text
-rust-test-isolator [--coverage | --mutate] [--jobs N] [--fail-fast] SELECTOR
+rust-test-isolator [--coverage | --mutate] [--jobs N] [--fail-fast]
+                   [--verbose] SELECTOR
 ```
 
 `SELECTOR` is one positional value and is required. Its initial forms are
@@ -88,6 +91,8 @@ resolves to the current `HEAD` commit.
 `test`. `--jobs` is a non-zero integer and defaults to the platform's available
 CPU count. `--jobs 1` is the supported serial form. `--fail-fast` changes task
 scheduling and cancellation, not the definition of a passing task.
+`--verbose` renders deterministically ordered skipped-construct diagnostics to
+standard error; without it, those diagnostics are silent.
 
 The first release has no implicit configuration file and accepts no Cargo
 feature, target-triple, profile, or package-selection overrides. Tool paths and
@@ -100,6 +105,7 @@ remove an IDEA-required test.
 Standard output is reserved for JSONL. Standard error carries progress and a
 human summary. A future `--output-format` may add another structured format,
 but plain prose must not become the default data interface.
+Verbosity never changes the JSONL document or verdict.
 
 ## 4. Domain Model
 
@@ -132,6 +138,8 @@ API.
   configuration, with the evaluated predicate evidence.
 - `FunctionChange`: current identity, contributing hunks, and
   historical-to-current mapping evidence.
+- `SkippedConstruct`: source path, construct description, owned byte range,
+  and current or historical side.
 
 The file and span contribute to disambiguation and diagnostics but are not
 alone sufficient identity. Owner identity distinguishes same-named methods.
@@ -169,12 +177,13 @@ preflight -> resolve -> discover -> inventory -> map -> plan
 Preflight records the repository, current checkout inputs, effective Cargo
 configuration, and toolchain. Resolve converts the selector to one normalized
 change set. Discover attributes production hunks to current functions under
-that same configuration. Inventory obtains exact runnable tests. Map constructs
+that same configuration and retains recognized non-targeting constructs as
+skipped evidence. Inventory obtains exact runnable tests. Map constructs
 required unit and property contract sets. Plan expands each function into
 mode-specific tasks. Execute runs bounded child processes. Parse translates
 tool output into domain observations. Judge applies absolute pass criteria.
-Render emits JSONL. Postflight proves that `HEAD` and recorded inputs still
-match preflight.
+Render emits JSONL and, only when requested, skipped diagnostics. Postflight
+proves that `HEAD` and recorded inputs still match preflight.
 
 Every phase takes immutable input and returns either validated output or a
 typed failure. Planning completes before the first verification task starts, so
@@ -303,22 +312,23 @@ span heuristics.
 Discovery evaluates every candidate function's own and ancestor `cfg` and
 `cfg_attr` attributes against the validated `BuildConfiguration`. The
 evaluation set combines the pinned compiler's target configuration with the
-owning package's Cargo-resolved default features. A false predicate produces an
-inactive-function discovery refusal. An unknown predicate, custom build-script
-configuration, or attribute shape that the adapter cannot evaluate completely
-is unsupported and also refuses; it never degrades into an active assumption.
+owning package's Cargo-resolved default features. A false predicate makes the
+function a recognized non-targeting skip. An unknown predicate, custom
+build-script configuration, or attribute shape that the adapter cannot
+evaluate completely is also skipped; it never degrades into an active
+assumption.
 
 `syn` supplies attribute syntax but not compiler semantics; the ratified
 evaluator (Stage 0.4 spike) is a Kleene three-valued interpretation over the
 built-in predicate universes: a predicate whose result is decided by proven
 operands evaluates definitively even beside an unknown atom (`all` with a
 false operand is inactive; `any` with a true operand is active), and an
-unknown atom refuses exactly when the result genuinely depends on it — so
-unknown never degrades into a wrong definite answer. Predicate heads outside
+unknown atom stays unknown exactly when the result genuinely depends on it —
+so unknown never degrades into a wrong definite answer. Predicate heads outside
 `all`/`any`/`not`, non-string values, multi-segment paths, atoms outside the
 built-in universes (every custom or build-script cfg), and any applied-position
 meta whose head is `cfg` or `cfg_attr` but whose shape is not a plain
-evaluable `cfg` list — including nested `cfg_attr` — refuse fail-closed.
+evaluable `cfg` list — including nested `cfg_attr` — classify as unknown.
 Production populates the universes from `rustc --print cfg` validated against
 the built-in tables; that acquisition step is what `syn` cannot supply.
 
@@ -332,17 +342,24 @@ The discovery index classifies, rather than discards:
 
 - production function-owned ranges;
 - test-module ranges;
-- module-level production ranges;
-- unsupported macro or generated ranges; and
+- recognized non-targeting production ranges, including module-level items,
+  fields, macros, generated ranges, and inactive or unknown functions; and
 - parser-confirmed semantically inert whitespace or non-documentation comments.
 
-Only the first category becomes targets automatically. Test-only changes and
-semantically inert comments or whitespace are explicitly ignorable;
-documentation comments and attributes are not inert. If all hunks are
-ignorable, the run emits the IDEA-defined `empty_selection` outcome and states
-that it performed no function verification. Module-level production changes,
-unsupported macros, and uncertain ownership fail closed until a later design
-defines their dependency impact.
+Only active, uniquely identified functions become targets. Test-only changes
+and semantically inert comments or whitespace are explicitly ignorable.
+Recognized non-targeting intersections become canonical `SkippedConstruct`
+records; documentation comments and attributes are not inert. A mixed diff
+still selects every supported function while retaining the skipped records. If
+all hunks are ignorable or skipped, the run emits the IDEA-defined
+`empty_selection` outcome and states that it performed no function
+verification.
+
+Every syntactically valid selected Rust change is therefore admissible without
+guessing its dependency impact. Discovery does not ask rust-analyzer to expand
+dependencies and does not widen a skipped construct to the whole crate. A
+source read or parse failure, an impossible hunk-to-source range, or ambiguous
+function identity remains a typed discovery failure.
 
 ### 7.4. Historical-to-Current Mapping
 
@@ -353,10 +370,10 @@ are related to current functions by structured module, owner, and item identity,
 with Git rename information retained. Line-number proximity is corroborating
 evidence only.
 
-Deletes, moves with competing candidates, renames not expressible by the
-supported identity, and functions absent from the current checkout fail with
-all candidate evidence. The tool does not verify a nearby function as a
-fallback.
+A deleted function has no current target and is retained as a skipped
+historical construct. Moves with competing candidates, renames not expressible
+by a unique supported identity, and other ambiguous mappings fail with all
+candidate evidence. The tool does not verify a nearby function as a fallback.
 
 ## 8. Test Inventory and Contract Mapping
 
@@ -398,15 +415,17 @@ private naming extension silently.
 ### 8.3. Private Functions
 
 A private function does not map to `tests::<private_name>`. The mapper finds
-all public contract modules in the same production source module. Default and
-coverage tasks use their unit and property sets. Mutation tasks use their unit
-sets. Empty public scope is a contract failure.
+all public contract modules in the same production source module. Default
+tasks use their unit and property sets together. Coverage and mutation modes
+use separate tasks for the public unit and property sets. Empty public scope is
+a contract failure.
 
 The mapping alone proves only convention scope, not dynamic reachability.
 Coverage and mutation observations supply that proof: the private function must
 have zero uncovered items in each coverage class, and its mutants must satisfy
-the adopted mutation policy through the public unit contracts. Default mode
-makes no dynamic-reachability claim.
+the adopted mutation policy independently through the public unit contracts
+and the public property contracts. Default mode makes no dynamic-reachability
+claim.
 
 ## 9. Task Planning and Scheduling
 
@@ -416,7 +435,7 @@ For every deduplicated target:
 
 - test mode creates one task containing the unit and property contract sets;
 - coverage mode creates one unit task and one property task; and
-- mutation mode creates one task containing the permitted unit scope.
+- mutation mode creates one unit task and one property task.
 
 The planner sorts by package, target, module, owner, function, mode, and test
 class. Task IDs and the final summary therefore remain stable across scheduler
@@ -432,7 +451,8 @@ starts.
 The scheduler maintains a bounded queue and owns every child handle. A task
 receives a unique, permission-restricted temporary root and bounded output
 buffers. Coverage tasks also receive distinct LLVM profile, target, and report
-paths. Mutation may delegate inner parallelism to cargo-mutants; outer and
+paths. Mutation tasks receive distinct build, output, and report paths for each
+test class. Mutation may delegate inner parallelism to cargo-mutants; outer and
 inner limits must be made explicit so the effective process count is
 understandable.
 
@@ -505,8 +525,9 @@ escaping breaks selection because the engine reads sequences such as `\<` as
 word-boundary assertions. The mandatory second list operation then proves the
 projection selects exactly the intended set; this round-trip is what caught
 the escaping hazard and it stays a hard requirement.
-For a public function, its unit contract set is the test filter. For a private
-function, all public unit contracts in the containing module are the filter.
+For a public function, the task's matching unit or property contract set is the
+test filter. For a private function, all public contracts of the task's test
+class in the containing module are the filter.
 
 The result parser accounts for every planned mutant from
 `mutants.out/outcomes.json` under an invocation-owned `--output` directory —
@@ -514,6 +535,12 @@ exit codes are lossy (3 with timeouts present, 2 missed-only, 0 clean) and
 never decide verdicts. The outcome vocabulary is closed (`Success` baseline,
 `CaughtMutant`, `MissedMutant`, `Timeout`, `Unviable`); anything else fails
 closed. Test filters forward via `--test-tool nextest -- -E <filterset>`.
+The unit and property tasks run the same planned mutant set, but their build
+artifacts, output directories, reports, and verdicts remain isolated. Each
+class independently requires zero missed mutants and zero unaccounted planned
+mutants; one class cannot borrow the other's result, and no merged mutation
+verdict exists.
+
 The ratified policy: unviable mutants are accounted, non-gating, and
 mandatorily reported (they measure the type's constructibility, not test
 strength); timed-out mutants are a distinct outcome and FAIL (the verdict is
@@ -552,6 +579,13 @@ Child stdout and stderr are never copied unbounded into events. The observation
 records an explicit truncation marker and a retained-artifact path when
 diagnostic retention is enabled.
 
+Skipped constructs are not JSONL events and do not change the run verdict.
+Without `--verbose`, they add nothing to standard error. With `--verbose`, the
+renderer emits one diagnostic per canonical `SkippedConstruct`, ordered by
+path, side, byte range, and description. Each line identifies that path,
+description, range, and current or historical side. The ordinary human summary
+remains unchanged.
+
 ### 11.2. Failure Taxonomy
 
 Failures are classified at minimum as:
@@ -559,7 +593,8 @@ Failures are classified at minimum as:
 - `usage`: invalid CLI combination or value;
 - `repository`: missing repository, invalid `HEAD`, or input-state drift;
 - `selector`: invalid, empty, or unsupported Git meaning;
-- `discovery`: unowned hunk, unsupported syntax, or ambiguous function;
+- `discovery`: source read or parse failure, impossible hunk range, or
+  ambiguous function mapping;
 - `contract`: missing or colliding test scope;
 - `verification`: failing test, uncovered item, or disallowed mutant outcome;
 - `tooling`: missing tool, unsupported version/schema, spawn failure, or
@@ -636,7 +671,11 @@ present and omitted ends; end aliases; invalid, equal, and non-ancestor starts;
 non-`HEAD` ends; renames; deletes; moves; and input drift. Rust fixtures include
 free functions, inherent methods, trait implementations, generics, attributes,
 nested modules, same-named methods, private helpers, macros, test-only hunks,
-and module-level constants or types.
+structs and fields, and other module-level constants or types. A struct-only
+diff proves successful `empty_selection`; a mixed struct-and-function diff
+proves that only the supported function becomes a target. The same fixtures
+prove default skipped-diagnostic silence, deterministic verbose diagnostics,
+parse refusal, and ambiguous-mapping refusal.
 
 The fixture workspace adopts the exact `tests`/`proptests` convention. It
 contains deliberate missing modules, empty modules, collisions, ignored tests,
@@ -690,15 +729,18 @@ The following are blockers, ordered before broad implementation:
    quoted-path output, binary hunks, and a rename-with-modification fixture.
 2. **Source-adapter sufficiency.** RATIFIED by the Stage 0.4 spike:
    `syn` 3.0.3 plus Kleene cfg evaluation yields byte-exact owned spans,
-   structured module/owner identity, and fail-closed
-   active/inactive/unknown results (Sections 7.1-7.2); no compiler-derived
-   source map is required for the default mode.
-3. **Unowned production changes.** RATIFIED as enumerated refusals by the
-   Stage 0.4 spike: macro definitions, invocations, and expansion-only items;
-   module-level consts, statics, type aliases, types, trait definitions
-   (default bodies included), trait aliases, uses, extern crates, foreign
-   mods, inner attributes, and out-of-file module declarations; non-path impl
-   self types; negative impls — each with a fixture proving the refusal.
+   structured module/owner identity, and active/inactive/unknown results
+   (Sections 7.1-7.2); no compiler-derived source map is required for the
+   default mode.
+3. **Non-targeting production changes.** RATIFIED as enumerated skips by the
+   Stage 0.4 spike: structs and fields; macro definitions, invocations, and
+   expansion-only items; module-level consts, statics, type aliases, types,
+   trait definitions (default bodies included), trait aliases, uses, extern
+   crates, foreign mods, inner attributes, and out-of-file module declarations;
+   non-path impl self types; negative impls; and inactive or unknown functions.
+   Each has a fixture proving the skip. Mixed diffs still target supported
+   functions; all-skipped diffs produce `empty_selection`; neither dependency
+   expansion nor a whole-crate fallback is permitted.
    Zero-width deletion points select any span whose boundary contains them
    (fail-safe over-selection); test-module detection is the exact
    `#[cfg(test)]` gate only.
