@@ -546,28 +546,20 @@ fn contracts(scope: &TaskScope) -> Value {
     let mut sets: Vec<Value> = Vec::new();
     match scope {
         TaskScope::Test { unit, property } => {
-            sets.push(contract(
-                unit.class().name(),
-                &unit.prefix().to_string(),
-                unit.count(),
-            ));
+            sets.push(contract(unit.class().name(), &unit.scope(), unit.count()));
             sets.push(contract(
                 property.class().name(),
-                &property.prefix().to_string(),
+                &property.scope(),
                 property.count(),
             ));
         }
         TaskScope::CoverageUnit { unit } | TaskScope::Mutation { unit } => {
-            sets.push(contract(
-                unit.class().name(),
-                &unit.prefix().to_string(),
-                unit.count(),
-            ));
+            sets.push(contract(unit.class().name(), &unit.scope(), unit.count()));
         }
         TaskScope::CoverageProperty { property } => {
             sets.push(contract(
                 property.class().name(),
-                &property.prefix().to_string(),
+                &property.scope(),
                 property.count(),
             ));
         }

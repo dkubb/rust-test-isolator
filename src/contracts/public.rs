@@ -33,6 +33,10 @@
     reason = "enum patterns bind by reference; the paired ref-patterns lint forbids the alternative"
 )]
 #![expect(
+    clippy::single_call_fn,
+    reason = "the prefix rendering is a named single-call helper so the refusal stays reviewable"
+)]
+#![expect(
     clippy::module_name_repetitions,
     reason = "ARCHITECTURE Section 8.2 names the public mapping; the mapper keeps the documented spelling"
 )]
@@ -66,6 +70,14 @@ pub enum Error {
         /// The prefix that selected nothing.
         prefix: String,
     },
+    /// A private target's module exposes no public contract, so no
+    /// convention scope can reach it.
+    EmptyPublicScope {
+        /// The target's owner-qualified rendering.
+        qualified: String,
+        /// The module that exposes nothing, rendered.
+        module: String,
+    },
     /// A required test is listed as ignored, so it would not run.
     IgnoredRequired {
         /// The target's owner-qualified rendering.
@@ -94,6 +106,9 @@ impl Error {
     pub const fn remedy(&self) -> &'static str {
         match *self {
             Self::MissingClass { .. } => "add at least one test below the reported contract prefix",
+            Self::EmptyPublicScope { .. } => {
+                "expose a public contract in the module, or delete the unreachable private function"
+            }
             Self::IgnoredRequired { .. } => {
                 "remove the ignore attribute from the required contract test"
             }
@@ -114,6 +129,10 @@ impl fmt::Display for Error {
                 f,
                 "{qualified} has no {class} contract: no test lies below {prefix}"
             ),
+            Self::EmptyPublicScope { qualified, module } => write!(
+                f,
+                "{qualified} is private and its module {module} exposes no public contract"
+            ),
             Self::IgnoredRequired { qualified, test } => write!(
                 f,
                 "the required contract test {test} of {qualified} is ignored and would not run"
@@ -132,7 +151,9 @@ impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Model { source } => Some(source),
-            Self::MissingClass { .. } | Self::IgnoredRequired { .. } => None,
+            Self::MissingClass { .. }
+            | Self::EmptyPublicScope { .. }
+            | Self::IgnoredRequired { .. } => None,
         }
     }
 }
@@ -180,28 +201,29 @@ pub fn map_public(
     inventory: &TestInventory,
 ) -> Result<ContractPair, Error> {
     Ok(ContractPair {
-        unit: class_set::<Unit>(target.key(), prefix_of(target.key()), inventory)?,
-        property: class_set::<Property>(target.key(), prefix_of(target.key()), inventory)?,
+        unit: class_set::<Unit>(target.key(), &[prefix_of(target.key())], inventory)?,
+        property: class_set::<Property>(target.key(), &[prefix_of(target.key())], inventory)?,
     })
 }
 
 /// The contract set one target carries in one class, selected by the
-/// given prefix.
+/// given prefixes: one for a public target, and one per public
+/// contract in the module for a private target.
 ///
 /// # Errors
 ///
-/// Returns a refusal when no test lies below the prefix, a selected
+/// Returns a refusal when no test lies below any prefix, a selected
 /// test is ignored, or the set contradicts the validated model.
 #[inline]
 pub fn class_set<Class>(
     key: &FunctionKey,
-    prefix: ContractPrefix<Class>,
+    prefixes: &[ContractPrefix<Class>],
     inventory: &TestInventory,
 ) -> Result<ContractSet<Class>, Error>
 where
     Class: ClassTag,
 {
-    class_set_with(key, prefix, inventory, ContractSet::new)
+    class_set_with(key, prefixes, inventory, ContractSet::union)
 }
 
 /// Selects one class with an injectable set constructor for
@@ -215,7 +237,7 @@ where
 )]
 fn class_set_with<Class, Build>(
     key: &FunctionKey,
-    prefix: ContractPrefix<Class>,
+    prefixes: &[ContractPrefix<Class>],
     inventory: &TestInventory,
     build: Build,
 ) -> Result<ContractSet<Class>, Error>
@@ -223,7 +245,7 @@ where
     Class: ClassTag,
     Build: FnOnce(
         FunctionKey,
-        ContractPrefix<Class>,
+        Vec<ContractPrefix<Class>>,
         Vec<TestId>,
     ) -> Result<ContractSet<Class>, contract::Error>,
 {
@@ -234,7 +256,7 @@ where
         {
             continue;
         }
-        if !prefix.covers(&entry.id.name) {
+        if !prefixes.iter().any(|prefix| prefix.covers(&entry.id.name)) {
             continue;
         }
         if entry.ignored {
@@ -249,10 +271,22 @@ where
         return Err(Error::MissingClass {
             qualified: key.qualified(),
             class: Class::CLASS,
-            prefix: prefix.to_string(),
+            prefix: rendered(prefixes),
         });
     }
-    build(key.clone(), prefix, selected).map_err(Error::from)
+    build(key.clone(), prefixes.to_vec(), selected).map_err(Error::from)
+}
+
+/// The rendered list of one class's prefixes.
+fn rendered<Class>(prefixes: &[ContractPrefix<Class>]) -> String
+where
+    Class: ClassTag,
+{
+    prefixes
+        .iter()
+        .map(ContractPrefix::to_string)
+        .collect::<Vec<String>>()
+        .join(", ")
 }
 
 #[cfg(test)]
@@ -278,6 +312,10 @@ mod tests {
                     class: TestClass::Unit,
                     prefix: "tests::run".to_owned(),
                 },
+                Error::EmptyPublicScope {
+                    qualified: "model::private".to_owned(),
+                    module: "model".to_owned(),
+                },
                 Error::IgnoredRequired {
                     qualified: "model::run".to_owned(),
                     test: "alpha::tests::run::works".to_owned(),
@@ -288,12 +326,13 @@ mod tests {
             ];
             let remedies = [
                 "add at least one test below the reported contract prefix",
+                "expose a public contract in the module, or delete the unreachable private function",
                 "remove the ignore attribute from the required contract test",
                 "correct the test convention the reported contract violates",
             ];
             for (position, (error, remedy)) in errors.into_iter().zip(remedies).enumerate() {
                 assert_eq!(error.class(), FailureClass::Contract);
-                assert_eq!(error.source().is_some(), position == 2);
+                assert_eq!(error.source().is_some(), position == 3);
                 assert_eq!(error.remedy(), remedy);
                 assert!(!error.to_string().is_empty());
             }
@@ -454,7 +493,7 @@ mod tests {
                 })
             };
 
-            let error = class_set_with(target.key(), prefix, &inventory, refuse)
+            let error = class_set_with(target.key(), &[prefix], &inventory, refuse)
                 .expect_err("a set-construction failure must propagate");
 
             assert!(matches!(error, Error::Model { .. }));

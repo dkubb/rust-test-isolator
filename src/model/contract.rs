@@ -536,12 +536,18 @@ impl<Class: ClassTag> fmt::Display for ContractPrefix<Class> {
 /// IDEA Section 5.3 makes a missing class a hard contract error, so
 /// the set is non-empty; the keyed carrier makes duplicates
 /// unrepresentable and fixes the canonical selection order.
+///
+/// A public target is scoped by exactly one contract prefix — its own
+/// name. A private target is scoped by every public contract prefix in
+/// its module (ARCHITECTURE Section 8.3), so the scope is a non-empty
+/// ordered set of prefixes rather than a single one, and a test must
+/// lie below at least one of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContractSet<Class: ClassTag> {
     /// The target function this contract scopes.
     target: FunctionKey,
-    /// The module prefix the tests live below.
-    prefix: ContractPrefix<Class>,
+    /// The module prefixes the tests live below, in canonical order.
+    prefixes: BTreeSet<ContractPrefix<Class>>,
     /// The exact tests, in canonical order.
     tests: BTreeSet<TestId>,
 }
@@ -561,10 +567,37 @@ impl<Class: ClassTag> ContractSet<Class> {
         prefix: ContractPrefix<Class>,
         tests: Vec<TestId>,
     ) -> Result<Self, Error> {
-        if *prefix.module_path() != target.module_path {
-            return Err(Error::ForeignModule {
-                target_module: target.module_path.to_string(),
-                prefix_module: prefix.module_path().to_string(),
+        Self::union(target, vec![prefix], tests)
+    }
+
+    /// Builds one contract set scoped by several prefixes, which is
+    /// what a private target's public-contract scope needs
+    /// (ARCHITECTURE Section 8.3).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the prefix set is empty, the test set is
+    /// empty or holds more than [`MAX_CONTRACT_TESTS`] tests, a test
+    /// lies below no prefix, or a prefix names a module other than the
+    /// target's own source module.
+    #[inline]
+    pub fn union(
+        target: FunctionKey,
+        prefixes: Vec<ContractPrefix<Class>>,
+        tests: Vec<TestId>,
+    ) -> Result<Self, Error> {
+        for prefix in &prefixes {
+            if *prefix.module_path() != target.module_path {
+                return Err(Error::ForeignModule {
+                    target_module: target.module_path.to_string(),
+                    prefix_module: prefix.module_path().to_string(),
+                });
+            }
+        }
+        let scope: BTreeSet<ContractPrefix<Class>> = prefixes.into_iter().collect();
+        if scope.is_empty() {
+            return Err(Error::Empty {
+                domain: "contract scope",
             });
         }
         if tests.len() > MAX_CONTRACT_TESTS {
@@ -575,9 +608,9 @@ impl<Class: ClassTag> ContractSet<Class> {
             });
         }
         for test in &tests {
-            if !prefix.covers(&test.name) {
+            if !scope.iter().any(|prefix| prefix.covers(&test.name)) {
                 return Err(Error::OutsidePrefix {
-                    prefix: prefix.to_string(),
+                    prefix: rendered_scope(&scope),
                     test: test.to_string(),
                 });
             }
@@ -590,7 +623,7 @@ impl<Class: ClassTag> ContractSet<Class> {
         }
         Ok(Self {
             target,
-            prefix,
+            prefixes: scope,
             tests: ordered,
         })
     }
@@ -602,11 +635,18 @@ impl<Class: ClassTag> ContractSet<Class> {
         &self.target
     }
 
-    /// The module prefix the tests live below.
+    /// The rendered scope: every prefix the tests live below, in
+    /// canonical order.
     #[inline]
     #[must_use]
-    pub const fn prefix(&self) -> &ContractPrefix<Class> {
-        &self.prefix
+    pub fn scope(&self) -> String {
+        rendered_scope(&self.prefixes)
+    }
+
+    /// Every module prefix the tests live below, in canonical order.
+    #[inline]
+    pub fn prefixes(&self) -> impl Iterator<Item = &ContractPrefix<Class>> {
+        self.prefixes.iter()
     }
 
     /// The class this contract belongs to.
@@ -629,6 +669,18 @@ impl<Class: ClassTag> ContractSet<Class> {
     pub fn count(&self) -> usize {
         self.tests.len()
     }
+}
+
+/// The rendered list of one contract scope's prefixes.
+fn rendered_scope<Class>(scope: &BTreeSet<ContractPrefix<Class>>) -> String
+where
+    Class: ClassTag,
+{
+    scope
+        .iter()
+        .map(ContractPrefix::to_string)
+        .collect::<Vec<String>>()
+        .join(", ")
 }
 
 /// Contract-identity tests grouped by contract function.
@@ -978,6 +1030,14 @@ mod tests {
                 [TestClass::Unit, TestClass::Property]
             );
         }
+
+        #[test]
+        fn reports_the_public_contract_name() {
+            assert_eq!(
+                prefix::<Unit>("model", "try_new").contract().text(),
+                "try_new"
+            );
+        }
     }
 
     /// The `TestName::parse` contract.
@@ -1193,6 +1253,44 @@ mod tests {
         }
 
         #[test]
+        fn reports_its_prefixes_in_canonical_order() {
+            let set = ContractSet::union(
+                key("model", "private"),
+                vec![
+                    prefix::<Unit>("model", "zeta"),
+                    prefix::<Unit>("model", "alpha"),
+                ],
+                vec![
+                    test("model::tests::zeta::works"),
+                    test("model::tests::alpha::works"),
+                ],
+            )
+            .expect("the union must build");
+
+            assert_eq!(
+                set.prefixes().map(ToString::to_string).collect::<Vec<_>>(),
+                vec![
+                    "model::tests::alpha".to_owned(),
+                    "model::tests::zeta".to_owned()
+                ]
+            );
+        }
+
+        #[test]
+        fn rejects_an_empty_contract_scope() {
+            assert_eq!(
+                ContractSet::<Unit>::union(
+                    key("model", "private"),
+                    Vec::new(),
+                    vec![test("model::tests::try_new::works")],
+                ),
+                Err(Error::Empty {
+                    domain: "contract scope"
+                })
+            );
+        }
+
+        #[test]
         fn orders_tests_canonically_regardless_of_input_order() {
             let build = |tests: Vec<TestId>| {
                 ContractSet::new(
@@ -1312,7 +1410,7 @@ mod tests {
                 vec![test("model::tests::try_new::rejects_empty")],
             )
             .expect("a same-module public contract scopes a private target");
-            assert_eq!(set.prefix().contract().text(), "try_new");
+            assert_eq!(set.scope(), "model::tests::try_new");
         }
     }
 }

@@ -9,6 +9,10 @@
 //! mapping lifecycle, so the error-per-module convention gives each
 //! phase its own refusal set.
 
+/// Private contract mapping (ARCHITECTURE Section 8.3).
+#[path = "contracts/private.rs"]
+pub mod private;
+
 /// Public contract mapping (ARCHITECTURE Section 8.2).
 #[path = "contracts/public.rs"]
 pub mod public;
