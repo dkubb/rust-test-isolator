@@ -24,8 +24,10 @@ Every implementation commit MUST:
 - update these documents when it ratifies or changes a decision; and
 - pass the repository's complete current gate before the next commit begins.
 
-Unknown or ambiguous behavior is represented as a typed refusal first. A later
-commit may replace that refusal only with a proved mapping and regression test.
+Invalid or ambiguous evidence is represented as a typed refusal first. A
+recognized valid construct outside function targeting is represented as an
+explicit skip. A later commit may replace either outcome only with a proved
+mapping and regression test.
 
 Each stage ends in an executable acceptance witness. A passing unit test for an
 adapter parser is not a substitute for a real-tool contract test, and a real-
@@ -38,12 +40,7 @@ ratified decisions before building the product around them.
 
 ### 0.1. Establish the Documentation Baseline
 
-Delivered commits:
-
-1. `Add Rust test isolator idea`
-2. `Add Rust test isolator architecture`
-3. `Add Rust test isolator implementation plan`
-4. `Add Rust test isolator overview`
+Proposed commit: `Document the Rust Test Isolator design`
 
 - Add `README.md` and the three-document authority hierarchy.
 - Record every user decision from the design conversation.
@@ -134,8 +131,8 @@ Acceptance:
 
 - supported syntax has exact owned byte spans including attributes and body;
 - active, inactive, and unknown configuration states are distinguished and the
-  latter two refuse;
-- unsupported and unowned production ranges are enumerated;
+  latter two are recognized skips;
+- non-targeting production ranges are enumerated as skips;
 - method owner identity is unambiguous or refused;
 - moves, deletes, and renames have explicit outcomes; and
 - architecture either ratifies `syn` or names and proves a replacement.
@@ -182,11 +179,11 @@ subprocess behavior.
 
 Proposed commits:
 
-1. `Add repository and selector identity types`
-2. `Add Rust function and contract identity types`
-3. `Add verification task and terminal state types`
-4. `Add the versioned JSONL evidence schema`
-5. `Add stable failure classes and exit codes`
+1. `Model repository and selector identity`
+2. `Model Rust function and contract identity`
+3. `Model verification tasks and terminal states`
+4. `Define versioned JSONL evidence`
+5. `Define stable failure classes and exits`
 
 Implement private constructors or validated wrappers for paths, object IDs,
 source ranges, effective build configuration, cfg activity, functions,
@@ -210,10 +207,10 @@ Goal: produce one deterministic, provenance-carrying set of Git hunks.
 
 Proposed commits:
 
-1. `Add verified repository snapshot reads`
-2. `Add Git selector resolution`
-3. `Add diff path and hunk normalization`
-4. `Add postflight input drift rejection`
+1. `Read and verify repository snapshots`
+2. `Resolve one Git selector`
+3. `Normalize diff paths and hunks`
+4. `Reject input drift at postflight`
 
 Implement the ratified Stage 0 semantics with an argument-vector Git adapter.
 Preserve rename metadata and original selector evidence. Keep snapshot choice,
@@ -233,29 +230,38 @@ Acceptance:
 
 ## Stage 3: Discover Changed Rust Functions
 
-Goal: map every selected production Rust hunk to a unique current
-`FunctionId`, or refuse before verification.
+Goal: classify every selected production Rust hunk as one or more unique
+current `FunctionId` targets, a recognized non-targeting skip, or a typed
+failure for invalid or ambiguous evidence before verification.
 
 Proposed commits:
 
-1. `Add Cargo package and source module indexing`
-2. `Add supported Rust function span indexing`
-3. `Add cfg activity evaluation for indexed functions`
-4. `Add changed Rust hunk classification`
-5. `Add historical function mapping into current source`
-6. `Add changed function target deduplication`
+1. `Index Cargo packages and source modules`
+2. `Index supported Rust function spans`
+3. `Evaluate Rust configuration activity`
+4. `Classify changed Rust hunks`
+5. `Map historical functions into current source`
+6. `Deduplicate changed function targets`
 
 Acceptance:
 
 - every supported free function and method fixture maps to its exact current
   identity and owned span;
 - attributes, signatures, and bodies all select the function;
-- inactive and unknown cfg-gated functions refuse before test inventory;
-- one hunk may select several functions without loss;
+- inactive and unknown cfg-gated functions are skipped before test inventory;
+- one hunk may select several functions without loss, and a mixed
+  struct-and-function diff selects only the supported function;
 - test-only, non-Rust, and semantically inert Rust changes have explicit
-  classifications, including an honest empty-selection result;
-- deleted, macro-generated, unowned, moved-ambiguous, and owner-ambiguous items
-  fail closed; and
+  ignored classifications;
+- structs and fields, macros, other recognized non-targeting items, and deleted
+  functions are skipped, with an all-skipped diff producing the honest
+  `empty_selection` result;
+- source read and parse failures, impossible hunk ranges, moved-ambiguous
+  functions, and owner-ambiguous functions have typed failures;
+- skipped diagnostics are silent by default and deterministic on standard
+  error under `--verbose`, without changing JSONL or verdicts;
+- discovery neither expands dependencies through rust-analyzer nor falls back
+  to whole-crate verification; and
 - several hunks touching one function produce one target with full provenance.
 
 ## Stage 4: Inventory and Map Test Contracts
@@ -265,11 +271,11 @@ every target before tests run.
 
 Proposed commits:
 
-1. `Add the pinned nextest inventory parser`
-2. `Add public function contract module mapping`
-3. `Add private function mapping through public contracts`
-4. `Add exact nextest selection projection checks`
-5. `Add missing and colliding contract reporting`
+1. `Parse the pinned nextest inventory`
+2. `Map public function contract modules`
+3. `Map private functions through public contracts`
+4. `Validate exact nextest selection projections`
+5. `Report missing and colliding contracts`
 
 Acceptance:
 
@@ -288,11 +294,11 @@ unit and property results.
 
 Proposed commits:
 
-1. `Add default verification task planning`
-2. `Add the bounded nextest task runner`
-3. `Add default-mode failure aggregation`
-4. `Add fail-fast cancellation of owned tasks`
-5. `Add default-mode JSONL evidence emission`
+1. `Plan default verification tasks`
+2. `Run bounded nextest tasks`
+3. `Aggregate all default-mode failures`
+4. `Cancel owned tasks on fail-fast`
+5. `Emit the default-mode JSONL contract`
 
 Implement a bounded scheduler with owned child handles, unique
 permission-restricted temporary roots outside the repository, bounded capture,
@@ -322,12 +328,12 @@ tests with zero uncovered target items.
 
 Proposed commits:
 
-1. `Add separate coverage-class task planning`
-2. `Add isolated LLVM coverage profile runs`
-3. `Add the pinned LLVM coverage JSON parser`
-4. `Add target function coverage item intersection`
-5. `Add the zero uncovered coverage item gate`
-6. `Add source-level union reporting for generics`
+1. `Plan separate coverage-class tasks`
+2. `Run isolated LLVM coverage profiles`
+3. `Parse pinned LLVM coverage JSON`
+4. `Intersect target functions with coverage items`
+5. `Enforce zero uncovered coverage items`
+6. `Report source-level generic coverage honestly`
 
 Acceptance:
 
@@ -343,26 +349,32 @@ Acceptance:
 
 ## Stage 7: Add Function-Scoped Mutation
 
-Goal: account for every mutant attributed to a changed function using only its
-permitted public unit-contract scope.
+Goal: account for every mutant attributed to a changed function independently
+under its permitted public unit-contract and property-contract scopes.
 
 Proposed commits:
 
 1. `Add cargo-mutants candidate attribution`
 2. `Add exact mutant selection projection`
-3. `Add isolated unit contract filter forwarding`
-4. `Add mutation outcome accounting`
-5. `Add the ratified mutation policy gate`
+3. `Add separate mutation-class tasks`
+4. `Add isolated mutation contract filters`
+5. `Add mutation outcome accounting`
+6. `Add independent mutation-class verdicts`
 
 Acceptance:
 
 - list mode maps every candidate to one structured target or refuses it;
-- the execution projection round-trips to exactly the planned mutant set;
-- public targets use only their own unit contracts;
-- private targets use same-module public unit contracts;
-- every planned mutant has exactly one terminal outcome;
-- survivors and unaccounted mutants fail;
-- timeout and unviable outcomes follow the documented Stage 0 policy; and
+- exactly two mutation tasks exist per target with the same planned mutant set;
+- unit and property build artifacts, output directories, reports, and verdicts
+  never merge;
+- each execution projection round-trips to exactly the planned mutant set;
+- public targets use only their own matching unit or property contracts;
+- private targets use same-module public contracts of the matching test class;
+- every planned mutant has exactly one terminal outcome in each test class;
+- both test classes independently have zero survivors and zero unaccounted
+  mutants;
+- timeout and unviable outcomes follow the documented Stage 0 policy in each
+  class; and
 - mutation success makes no coverage claim.
 
 ## Stage 8: Harden and Dogfood
@@ -372,12 +384,12 @@ verification workflow without weakening its claim.
 
 Proposed commits:
 
-1. `Add bounded typed results at hostile boundaries`
-2. `Add installation and supported version docs`
-3. `Add the git-precommit isolated test comparison`
-4. `Add the git-precommit isolated coverage comparison`
-5. `Add the git-precommit isolated mutation comparison`
-6. `Add the initial compatibility contract`
+1. `Harden hostile input and output boundaries`
+2. `Document installation and supported versions`
+3. `Dogfood isolated tests in git-precommit`
+4. `Dogfood isolated coverage in git-precommit`
+5. `Dogfood isolated mutation in git-precommit`
+6. `Publish the initial compatibility contract`
 
 Dogfood begins read-only: compare plans and verdicts with manually scoped
 commands. Adoption into another repository's gate is a separate reviewed
