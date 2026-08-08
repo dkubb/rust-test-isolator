@@ -50,6 +50,10 @@
     reason = "each location step is one named single-call helper so the rules stay reviewable"
 )]
 
+/// Cargo metadata acquisition (ARCHITECTURE Section 7.1).
+#[path = "cargo/metadata.rs"]
+pub mod metadata;
+
 use crate::failure::FailureClass;
 use crate::model::function::{CargoTarget, Identifier, ModulePath, PackageName};
 use crate::model::repository::{PathSegment, RepositoryPath};
