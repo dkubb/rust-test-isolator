@@ -375,6 +375,13 @@ impl RepositoryPath {
         iter::once(&self.head).chain(self.tail.iter())
     }
 
+    /// The final path component.
+    #[inline]
+    #[must_use]
+    pub(crate) fn last_segment(&self) -> &PathSegment {
+        self.tail.last().unwrap_or(&self.head)
+    }
+
     /// Whether every component of `prefix` starts this path.
     #[inline]
     #[must_use]

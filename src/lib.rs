@@ -11,6 +11,9 @@
 /// The command-line surface of ARCHITECTURE Section 3.
 pub mod cli;
 
+/// The workspace and module context of ARCHITECTURE Section 7.1.
+pub mod cargo;
+
 /// The versioned JSONL evidence of ARCHITECTURE Section 11.1.
 pub mod evidence;
 
