@@ -32,6 +32,9 @@ pub mod git;
 /// The validated domain types of ARCHITECTURE Section 4.
 pub mod model;
 
+/// Pure task planning and ordering of ARCHITECTURE Section 9.1.
+pub mod plan;
+
 /// The Rust source discovery probe of ARCHITECTURE Section 7 (PLAN
 /// Stage 0.4).
 pub mod source;
