@@ -244,6 +244,14 @@ impl FileIndex {
             .iter()
             .find(|function| function.span == raw.span)
     }
+
+    /// Removes the lifted side of the raw-to-model correspondence for
+    /// fail-closed invariant testing.
+    #[cfg(test)]
+    pub(crate) fn without_lifted_functions(mut self) -> Self {
+        self.functions.clear();
+        self
+    }
 }
 
 /// Lifts one raw indexed function into model identity.

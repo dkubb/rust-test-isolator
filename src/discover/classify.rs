@@ -1,0 +1,1069 @@
+//! Changed-hunk classification (ARCHITECTURE Section 7.3).
+//!
+//! Every changed file gets an explicit outcome rather than a silent
+//! skip. A path no enabled target compiles is unowned, which covers
+//! every non-Rust path; a Rust path whose changed ranges touch only a
+//! gated test module or parser-confirmed trivia is ignorable; a Rust
+//! path whose ranges touch owned active function spans selects those
+//! functions; and recognized non-targeting constructs are retained as
+//! skipped evidence.
+//!
+//! One hunk may select several functions and is never reduced to one:
+//! a range that spans two adjacent functions selects both.
+//!
+//! Git attributes no line range to a mode-only modification. A valid
+//! current Rust file that carries no hunk is therefore ignorable after
+//! parsing proves its syntax; missing or non-text source still fails
+//! closed. An exact rename carrying no hunk is ignorable without
+//! another read because its content provably did not change.
+//!
+//! Classification is pure: it reads the after-side source text it is
+//! given and never a file or a Git object. Supplying that text is the
+//! impure shell's job (ARCHITECTURE Section 5).
+
+#![expect(
+    clippy::implicit_return,
+    reason = "the classifier uses expression tails for readability"
+)]
+#![expect(
+    clippy::question_mark_used,
+    reason = "fallible classification is intentionally expressed with `?` for readability"
+)]
+#![expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "items follow the classification pipeline from change to outcome"
+)]
+#![expect(
+    clippy::pattern_type_mismatch,
+    reason = "enum patterns bind by reference; the paired ref-patterns lint forbids the alternative"
+)]
+#![expect(
+    clippy::single_call_fn,
+    reason = "each classification step is one named single-call helper so the rules stay reviewable"
+)]
+
+use crate::cargo::{self, Location, ModuleIndex};
+use crate::discover::spans::{self, FileIndex, IndexedFunction};
+use crate::failure::FailureClass;
+use crate::model::function::CfgActivity;
+use crate::model::repository::RepositoryPath;
+use crate::model::selector::{ChangeKind, FileChange, Hunk, LineSpan};
+use crate::source::config::Configuration;
+use crate::source::index::Entry;
+use crate::source::intersect::{self, Lines, selects};
+use core::error;
+use core::fmt;
+use core::ops::Range;
+
+/// One failure while classifying a changed file.
+#[expect(
+    clippy::error_impl_error,
+    reason = "the repository convention is one error enum named Error per module"
+)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the classification refusal set is closed by this module's contract: adding a refusal must break every match"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The workspace context could not place the path.
+    Location {
+        /// The underlying workspace failure.
+        source: cargo::Error,
+    },
+    /// The file did not lift into model identity.
+    Spans {
+        /// The underlying lifting failure.
+        source: spans::Error,
+    },
+    /// A hunk names lines the source does not have.
+    Lines {
+        /// The file that carries the hunk.
+        file: RepositoryPath,
+        /// The underlying conversion failure.
+        source: intersect::Error,
+    },
+    /// A changed range touches a construct discovery does not support.
+    Unsupported {
+        /// The file that carries the construct.
+        file: RepositoryPath,
+        /// The construct's rendered description.
+        description: String,
+        /// The construct's owned byte span.
+        span: Range<usize>,
+    },
+    /// The after-side source of a change that has one was not
+    /// supplied.
+    MissingSource {
+        /// The file whose source is missing.
+        file: RepositoryPath,
+    },
+}
+
+impl Error {
+    /// The broad failure class this refusal belongs to.
+    #[inline]
+    #[must_use]
+    pub const fn class(&self) -> FailureClass {
+        match self {
+            Self::Location { source } => source.class(),
+            Self::Spans { source } => source.class(),
+            Self::Lines { .. } | Self::Unsupported { .. } | Self::MissingSource { .. } => {
+                FailureClass::Discovery
+            }
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Location { source } => write!(f, "{source}"),
+            Self::Spans { source } => write!(f, "{source}"),
+            Self::Lines { file, source } => write!(f, "{file}: {source}"),
+            Self::Unsupported {
+                file,
+                description,
+                span,
+            } => write!(
+                f,
+                "{file} changes bytes {}..{}, which touch an unsupported construct: {description}",
+                span.start, span.end
+            ),
+            Self::MissingSource { file } => {
+                write!(f, "the current source of {file} was not supplied")
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the provided defaults for the remaining methods are correct for this error"
+)]
+impl error::Error for Error {
+    #[inline]
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::Location { source } => Some(source),
+            Self::Spans { source } => Some(source),
+            Self::Lines { source, .. } => Some(source),
+            Self::Unsupported { .. } | Self::MissingSource { .. } => None,
+        }
+    }
+}
+
+impl From<cargo::Error> for Error {
+    #[inline]
+    fn from(source: cargo::Error) -> Self {
+        Self::Location { source }
+    }
+}
+
+impl From<spans::Error> for Error {
+    #[inline]
+    fn from(source: spans::Error) -> Self {
+        Self::Spans { source }
+    }
+}
+
+/// One recognized construct that changed without selecting a current
+/// verification target.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a skipped construct is exactly its description and owned range"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    /// The stable source-index description.
+    pub description: String,
+    /// The construct's owned byte range.
+    pub span: Range<usize>,
+}
+
+/// The explicit classification of one changed file's current side.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the classification set is closed by ARCHITECTURE Section 7.3: adding one must break every match"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// No enabled target compiles the path, so it selects nothing.
+    Unowned,
+    /// The path exists only on the before side, so only the
+    /// historical pass can say anything about it.
+    Historical,
+    /// Every changed range was explicitly ignorable: a gated test
+    /// module, parser-confirmed trivia, or provably unchanged content.
+    Ignorable,
+    /// The changed ranges selected no function but touched recognized
+    /// non-targeting constructs.
+    Skipped {
+        /// The parsed and lifted current file.
+        index: FileIndex,
+        /// The skipped constructs, in discovery order.
+        constructs: Vec<Skipped>,
+    },
+    /// The changed ranges select these current functions, in
+    /// discovery order, while retaining any non-targeting constructs
+    /// touched by the same change.
+    Selected {
+        /// The parsed and lifted current file.
+        index: FileIndex,
+        /// The selected functions, in discovery order.
+        functions: Vec<IndexedFunction>,
+        /// The skipped constructs, in discovery order.
+        skipped: Vec<Skipped>,
+    },
+}
+
+impl Outcome {
+    /// The stable name used in diagnostics and evidence.
+    #[inline]
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Unowned => "unowned",
+            Self::Historical => "historical",
+            Self::Ignorable => "ignorable",
+            Self::Skipped { .. } => "skipped",
+            Self::Selected { .. } => "selected",
+        }
+    }
+}
+
+/// Classifies the current side of one normalized file change.
+///
+/// `source` is the after-side text of the path, or `None` when the
+/// change has no after side.
+///
+/// # Errors
+///
+/// Returns a refusal when the path cannot be placed, the file does not
+/// index, a hunk names lines the source does not have, a changed range
+/// cannot be mapped to a usable identity, or a content-carrying Rust
+/// change attributes no line range.
+#[inline]
+pub fn classify(
+    change: &FileChange,
+    index: &ModuleIndex,
+    source: Option<&str>,
+    configuration: &Configuration,
+) -> Result<Outcome, Error> {
+    let path = change.kind().key();
+    if matches!(change.kind(), ChangeKind::Deleted(_)) {
+        return Ok(Outcome::Historical);
+    }
+    let Some(location) = index.locate(path)? else {
+        return Ok(Outcome::Unowned);
+    };
+    if change.hunks().is_empty() {
+        return unchanged(change, path, source, location, configuration);
+    }
+    let text = source.ok_or_else(|| Error::MissingSource { file: path.clone() })?;
+    let parsed = FileIndex::parse(text, path.clone(), location, configuration)?;
+    classify_hunks(parsed, change.hunks(), text, path)
+}
+
+/// Classifies the changed ranges of one already parsed current file.
+fn classify_hunks(
+    parsed: FileIndex,
+    hunks: &[Hunk],
+    text: &str,
+    path: &RepositoryPath,
+) -> Result<Outcome, Error> {
+    let lines = Lines::new(text);
+    let mut selected: Vec<IndexedFunction> = Vec::new();
+    let mut skipped: Vec<Skipped> = Vec::new();
+    for hunk in hunks {
+        let range = byte_range(&lines, hunk.after(), path)?;
+        let (functions, constructs) = touched(&parsed, &range)?;
+        for function in functions {
+            if !selected
+                .iter()
+                .any(|chosen| chosen.id.key == function.id.key)
+            {
+                selected.push(function);
+            }
+        }
+        for construct in constructs {
+            if !skipped.contains(&construct) {
+                skipped.push(construct);
+            }
+        }
+    }
+    if selected.is_empty() {
+        if !skipped.is_empty() {
+            return Ok(Outcome::Skipped {
+                index: parsed,
+                constructs: skipped,
+            });
+        }
+        return Ok(Outcome::Ignorable);
+    }
+    Ok(Outcome::Selected {
+        index: parsed,
+        functions: selected,
+        skipped,
+    })
+}
+
+/// The outcome of a Rust change Git attributed no line range to.
+///
+/// An exact rename provably did not change content. Every other
+/// current-side shape must carry valid Rust text before a zero-hunk
+/// change can be ignored.
+fn unchanged(
+    change: &FileChange,
+    path: &RepositoryPath,
+    source: Option<&str>,
+    location: Location,
+    configuration: &Configuration,
+) -> Result<Outcome, Error> {
+    match change.kind() {
+        ChangeKind::Renamed(rename) if rename.score().is_exact() => Ok(Outcome::Ignorable),
+        ChangeKind::Added(_) | ChangeKind::Modified(_) | ChangeKind::Renamed(_) => {
+            let text = source.ok_or_else(|| Error::MissingSource { file: path.clone() })?;
+            FileIndex::parse(text, path.clone(), location, configuration)?;
+            Ok(Outcome::Ignorable)
+        }
+        ChangeKind::Deleted(_) => Ok(Outcome::Historical),
+    }
+}
+
+/// The functions and recognized non-targeting constructs one changed
+/// byte range selects.
+fn touched(
+    parsed: &FileIndex,
+    range: &Range<usize>,
+) -> Result<(Vec<IndexedFunction>, Vec<Skipped>), Error> {
+    let mut selected = Vec::new();
+    let mut skipped = Vec::new();
+    for entry in parsed.raw().entries() {
+        match entry {
+            Entry::Function(function) => {
+                if selects(&function.span, range) {
+                    let lifted =
+                        require_lifted(parsed.lifted(function), parsed.file(), &function.span)?;
+                    match lifted.activity {
+                        CfgActivity::Active => selected.push(lifted.clone()),
+                        CfgActivity::Inactive { .. } | CfgActivity::Unsupported { .. } => {
+                            skipped.push(Skipped {
+                                description: format!(
+                                    "function {} is {}",
+                                    lifted.id.key.qualified(),
+                                    lifted.activity.describe()
+                                ),
+                                span: function.span.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            Entry::TestModule { .. } => {}
+            Entry::ModuleLevel { span, description } => {
+                if selects(span, range) {
+                    skipped.push(Skipped {
+                        description: description.clone(),
+                        span: span.clone(),
+                    });
+                }
+            }
+            Entry::Macro { span } => {
+                if selects(span, range) {
+                    skipped.push(Skipped {
+                        description: "macro definition or invocation".to_owned(),
+                        span: span.clone(),
+                    });
+                }
+            }
+        }
+    }
+    Ok((selected, skipped))
+}
+
+/// Requires the one-to-one raw-to-lifted index correspondence.
+fn require_lifted<'index>(
+    lifted: Option<&'index IndexedFunction>,
+    file: &RepositoryPath,
+    span: &Range<usize>,
+) -> Result<&'index IndexedFunction, Error> {
+    lifted.ok_or_else(|| Error::Unsupported {
+        file: file.clone(),
+        description: "function without a lifted identity".to_owned(),
+        span: span.clone(),
+    })
+}
+
+/// The byte range one hunk side names.
+///
+/// An absent side is a pure deletion point attached after the reported
+/// line, so it converts to the zero-width point at the start of the
+/// following line; the intersection arithmetic then selects any span
+/// it touches, which over-selects rather than under-selects.
+fn byte_range(lines: &Lines, side: LineSpan, file: &RepositoryPath) -> Result<Range<usize>, Error> {
+    byte_range_with(lines, side, file, &mut |value| usize::try_from(value).ok())
+}
+
+/// Converts one hunk side with an injectable address-width boundary.
+fn byte_range_with(
+    lines: &Lines,
+    side: LineSpan,
+    file: &RepositoryPath,
+    convert: &mut dyn FnMut(u32) -> Option<usize>,
+) -> Result<Range<usize>, Error> {
+    /// The number of lines a deletion point sits past its reported
+    /// attachment line.
+    const FOLLOWING: usize = 1;
+
+    let unusable = |source| Error::Lines {
+        file: file.clone(),
+        source,
+    };
+    match side {
+        LineSpan::Absent { after } => {
+            let attachment = convert(after)
+                .and_then(|line| line.checked_add(FOLLOWING))
+                .ok_or_else(|| unusable(intersect::Error::OutOfBounds { line: 0 }))?;
+            lines.byte_range(attachment, 0).map_err(unusable)
+        }
+        LineSpan::Present { start, count } => {
+            let first = convert(start.get())
+                .ok_or_else(|| unusable(intersect::Error::OutOfBounds { line: 0 }))?;
+            let span = convert(count.get())
+                .ok_or_else(|| unusable(intersect::Error::OutOfBounds { line: first }))?;
+            lines.byte_range(first, span).map_err(unusable)
+        }
+    }
+}
+
+/// Whether one hunk names any line on the current side.
+#[inline]
+#[must_use]
+pub const fn touches_current(hunk: Hunk) -> bool {
+    matches!(hunk.after(), LineSpan::Present { .. })
+}
+
+#[cfg(test)]
+/// Classification tests: the explicit outcome every changed shape
+/// produces and the constructs that fail closed, grouped by contract
+/// function.
+#[expect(
+    clippy::expect_used,
+    reason = "tests fail by panicking; the harness reports the message"
+)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "tests group by contract function in the order the module documents them"
+)]
+mod tests {
+    use super::{Outcome, Skipped, classify};
+    use crate::cargo::{ModuleIndex, SourceTarget};
+    use crate::model::function::{CargoTarget, PackageName, TargetKind, TargetName};
+    use crate::model::repository::RepositoryPath;
+    use crate::model::selector::{ChangeKind, FileChange, Hunk, LineSpan};
+    use crate::source::config::Configuration;
+    use core::num::NonZeroU32;
+    use core::ops::Range;
+    use fixture_harness::source::Assembly;
+
+    /// The library target every fixture file belongs to.
+    fn targets() -> ModuleIndex {
+        let target = SourceTarget {
+            target: CargoTarget {
+                package: PackageName::parse("alpha").expect("the package must parse"),
+                name: TargetName::parse("alpha").expect("the target must parse"),
+                kind: TargetKind::Library,
+            },
+            root: path("src/lib.rs"),
+        };
+        let source = |file: &RepositoryPath| match file.to_string().as_str() {
+            "src/lib.rs" => Some("mod model; mod old;".to_owned()),
+            "src/model.rs" | "src/old.rs" => Some(String::new()),
+            _ => None,
+        };
+        let configuration = configuration();
+        ModuleIndex::from_sources(vec![target], source, source, |_package| {
+            Some(&configuration)
+        })
+        .expect("the graph must resolve")
+    }
+
+    /// The evaluation set every test classifies under.
+    fn configuration() -> Configuration {
+        Configuration::new(&["unix"], &[], &[]).expect("the configuration must build")
+    }
+
+    /// One canonical repository path.
+    fn path(text: &str) -> RepositoryPath {
+        RepositoryPath::parse(text).expect("the path must parse")
+    }
+
+    /// One hunk that changes `count` lines starting at `start` on both
+    /// sides.
+    fn hunk(start: u32, count: u32) -> Hunk {
+        let side = LineSpan::Present {
+            start: NonZeroU32::new(start).expect("a hunk starts at a positive line"),
+            count: NonZeroU32::new(count).expect("a hunk names at least one line"),
+        };
+        Hunk::new(side, side).expect("the hunk must build")
+    }
+
+    /// One modification of `src/model.rs` carrying the given hunks.
+    fn modified(hunks: Vec<Hunk>) -> FileChange {
+        FileChange::new(ChangeKind::Modified(path("src/model.rs")), hunks)
+            .expect("the change must build")
+    }
+
+    /// The one-based line the given snippet starts on inside the
+    /// assembled text.
+    fn line_of(text: &str, snippet: &str) -> u32 {
+        let offset = text.find(snippet).expect("the snippet must appear");
+        let before = text.get(..offset).expect("the prefix must slice");
+        let counted = before
+            .matches('\n')
+            .count()
+            .checked_add(1)
+            .expect("the line count must not overflow");
+        u32::try_from(counted).expect("the line must convert")
+    }
+
+    /// The exact byte range of one fixture snippet.
+    fn span_of(text: &str, snippet: &str) -> Range<usize> {
+        let start = text.find(snippet).expect("the snippet must appear");
+        let end = start
+            .checked_add(snippet.len())
+            .expect("the snippet end must not overflow");
+        start..end
+    }
+
+    /// The classification of one change against the assembled source.
+    fn outcome(change: &FileChange, assembly: &Assembly) -> Outcome {
+        let text = assembly.text();
+        classify(change, &targets(), Some(&text), &configuration())
+            .expect("the change must classify")
+    }
+
+    /// The selected functions' qualified renderings.
+    fn selected(outcome: &Outcome) -> Vec<String> {
+        match outcome {
+            Outcome::Selected { functions, .. } => functions
+                .iter()
+                .map(|function| function.id.key.qualified())
+                .collect(),
+            Outcome::Unowned
+            | Outcome::Historical
+            | Outcome::Ignorable
+            | Outcome::Skipped { .. } => Vec::new(),
+        }
+    }
+
+    /// The skipped constructs carried by a skipped classification.
+    fn skipped(outcome: Outcome) -> Vec<Skipped> {
+        match outcome {
+            Outcome::Skipped { constructs, .. } => constructs,
+            other @ (Outcome::Unowned
+            | Outcome::Historical
+            | Outcome::Ignorable
+            | Outcome::Selected { .. }) => {
+                assert_eq!(other.name(), "skipped");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Error taxonomy and invariant-boundary tests.
+    mod boundary_contract {
+        use super::super::{
+            Error, byte_range_with, classify_hunks, require_lifted, touches_current, unchanged,
+        };
+        use super::{Assembly, configuration, hunk, line_of, path, targets};
+        use crate::cargo;
+        use crate::discover::spans::{self, FileIndex};
+        use crate::failure::FailureClass;
+        use crate::model::selector::{ChangeKind, FileChange, Hunk, LineSpan};
+        use crate::source::index;
+        use crate::source::intersect::{self, Lines};
+        use core::error::Error as _;
+        use core::num::NonZeroU32;
+        use fixture_harness::source::FREE_FUNCTION;
+
+        #[test]
+        fn error_variants_retain_their_classes_sources_and_renderings() {
+            let errors = [
+                Error::from(cargo::Error::DuplicateTarget {
+                    target: "alpha".to_owned(),
+                }),
+                Error::from(spans::Error::Index {
+                    file: path("src/model.rs"),
+                    source: index::Error::Parse {
+                        message: "broken".to_owned(),
+                    },
+                }),
+                Error::Lines {
+                    file: path("src/model.rs"),
+                    source: intersect::Error::OutOfBounds { line: 99 },
+                },
+                Error::Unsupported {
+                    file: path("src/model.rs"),
+                    description: "unsupported".to_owned(),
+                    span: 0..1,
+                },
+                Error::MissingSource {
+                    file: path("src/model.rs"),
+                },
+            ];
+            for (position, error) in errors.into_iter().enumerate() {
+                assert_eq!(error.class(), FailureClass::Discovery);
+                assert_eq!(error.source().is_some(), position < 3);
+                assert!(!error.to_string().is_empty());
+            }
+        }
+
+        #[test]
+        fn refuses_a_raw_function_without_a_lifted_identity() {
+            let error = require_lifted(None, &path("src/model.rs"), &(0..1))
+                .expect_err("a missing lifted identity must refuse");
+            assert!(matches!(error, Error::Unsupported { .. }));
+        }
+
+        #[test]
+        fn classification_refuses_a_broken_raw_to_lifted_correspondence() {
+            let assembly = Assembly::new().with(FREE_FUNCTION);
+            let text = assembly.text();
+            let file = path("src/model.rs");
+            let location = targets()
+                .locate(&file)
+                .expect("the path must locate")
+                .expect("the target must own the path");
+            let parsed = FileIndex::parse(&text, file.clone(), location, &configuration())
+                .expect("the file must parse")
+                .without_lifted_functions();
+            let hunks = [hunk(line_of(&text, "    value * 2"), 1)];
+            let error = classify_hunks(parsed, &hunks, &text, &file)
+                .expect_err("a broken index correspondence must refuse");
+            assert!(matches!(error, Error::Unsupported { .. }));
+        }
+
+        #[test]
+        fn converts_absent_and_present_hunk_sides() {
+            let lines = Lines::new("one\ntwo\n");
+            let file = path("src/model.rs");
+            let mut convert = |value| usize::try_from(value).ok();
+            let absent =
+                byte_range_with(&lines, LineSpan::Absent { after: 0 }, &file, &mut convert)
+                    .expect("an attachment point must convert");
+            assert_eq!(absent, 0..0);
+            let present = byte_range_with(
+                &lines,
+                LineSpan::Present {
+                    start: NonZeroU32::MIN,
+                    count: NonZeroU32::MIN,
+                },
+                &file,
+                &mut convert,
+            )
+            .expect("a present line must convert");
+            assert_eq!(present, 0..4);
+        }
+
+        #[test]
+        fn refuses_each_address_conversion_failure() {
+            let lines = Lines::new("one\n");
+            let file = path("src/model.rs");
+            let present = LineSpan::Present {
+                start: NonZeroU32::MIN,
+                count: NonZeroU32::MIN,
+            };
+            let mut never = |_value| None;
+            byte_range_with(&lines, LineSpan::Absent { after: 0 }, &file, &mut never)
+                .expect_err("an unaddressable attachment must refuse");
+            byte_range_with(&lines, present, &file, &mut never)
+                .expect_err("an unaddressable start must refuse");
+            let mut calls: u8 = 0;
+            let mut second_fails = |_value| {
+                calls = calls.wrapping_add(1);
+                (calls == 1).then_some(1)
+            };
+            byte_range_with(&lines, present, &file, &mut second_fails)
+                .expect_err("an unaddressable count must refuse");
+            let mut overflow = |_value| Some(usize::MAX);
+            byte_range_with(&lines, LineSpan::Absent { after: 0 }, &file, &mut overflow)
+                .expect_err("an overflowing attachment must refuse");
+        }
+
+        #[test]
+        fn reports_whether_a_hunk_touches_current_source() {
+            assert!(touches_current(hunk(1, 1)));
+            let before = LineSpan::Present {
+                start: NonZeroU32::MIN,
+                count: NonZeroU32::MIN,
+            };
+            let deletion = Hunk::new(before, LineSpan::Absent { after: 0 })
+                .expect("the deletion hunk must build");
+            assert!(!touches_current(deletion));
+        }
+
+        #[test]
+        fn unchanged_retains_the_historical_deletion_rule() {
+            let file = path("src/model.rs");
+            let location = targets()
+                .locate(&file)
+                .expect("the path must locate")
+                .expect("the target must own the path");
+            let change = FileChange::new(ChangeKind::Deleted(file.clone()), Vec::new())
+                .expect("the deletion must build");
+            let outcome = unchanged(&change, &file, None, location, &configuration())
+                .expect("the deletion must remain historical");
+            assert_eq!(outcome.name(), "historical");
+        }
+    }
+
+    mod classify {
+        use super::super::{Error, classify};
+        use super::{
+            Assembly, Outcome, Skipped, configuration, hunk, line_of, modified, outcome, path,
+            selected, skipped, span_of, targets,
+        };
+        use crate::model::selector::{ChangeKind, FileChange, Rename, SimilarityScore};
+        use fixture_harness::source::{
+            ALPHA_IMPL, CFG_CUSTOM_FUNCTION, CFG_WINDOWS_FUNCTION, FREE_FUNCTION, LINE_COMMENT,
+            MACRO_DEFINITION, MODULE_ITEMS, TEST_MODULE, TYPE_ITEMS,
+        };
+
+        #[test]
+        fn selects_the_function_whose_body_changed() {
+            let assembly = Assembly::new().with(FREE_FUNCTION).with(TEST_MODULE);
+            let text = assembly.text();
+            let line = line_of(&text, "    value * 2");
+            let change = modified(vec![hunk(line, 1)]);
+            let classification = outcome(&change, &assembly);
+            assert_eq!(classification.name(), "selected");
+            assert_eq!(selected(&classification), vec!["model::double"]);
+        }
+
+        #[test]
+        fn selects_the_function_whose_attribute_changed() {
+            let assembly = Assembly::new().with(FREE_FUNCTION);
+            let text = assembly.text();
+            let line = line_of(&text, "#[must_use]");
+            let change = modified(vec![hunk(line, 1)]);
+            assert_eq!(
+                selected(&outcome(&change, &assembly)),
+                vec!["model::double"]
+            );
+        }
+
+        #[test]
+        fn selects_the_function_whose_documentation_changed() {
+            let assembly = Assembly::new().with(FREE_FUNCTION);
+            let text = assembly.text();
+            let line = line_of(&text, "/// Doubles the value.");
+            let change = modified(vec![hunk(line, 1)]);
+            assert_eq!(
+                selected(&outcome(&change, &assembly)),
+                vec!["model::double"]
+            );
+        }
+
+        #[test]
+        fn selects_every_function_one_hunk_spans() {
+            let assembly = Assembly::new().with(TYPE_ITEMS).with(ALPHA_IMPL);
+            let text = assembly.text();
+            let first = line_of(&text, "    pub fn name(&self) -> &'static str {");
+            let last = line_of(&text, "    fn helper(&self) -> u8 {");
+            let span = last
+                .checked_sub(first)
+                .and_then(|difference| difference.checked_add(1))
+                .expect("the snippets must be ordered");
+            let change = modified(vec![hunk(first, span)]);
+            assert_eq!(
+                selected(&outcome(&change, &assembly)),
+                vec![
+                    "model::Alpha::name".to_owned(),
+                    "model::Alpha::helper".to_owned()
+                ]
+            );
+        }
+
+        #[test]
+        fn selects_one_function_touched_by_several_hunks() {
+            let assembly = Assembly::new().with(FREE_FUNCTION);
+            let text = assembly.text();
+            let attribute = line_of(&text, "#[must_use]");
+            let body = line_of(&text, "    value * 2");
+            let change = modified(vec![hunk(attribute, 1), hunk(body, 1)]);
+            assert_eq!(
+                selected(&outcome(&change, &assembly)),
+                vec!["model::double"]
+            );
+        }
+
+        #[test]
+        fn ignores_a_change_inside_a_gated_test_module() {
+            let assembly = Assembly::new().with(FREE_FUNCTION).with(TEST_MODULE);
+            let text = assembly.text();
+            let line = line_of(&text, "        assert_eq!(super::double(2), 4);");
+            let change = modified(vec![hunk(line, 1)]);
+            assert_eq!(outcome(&change, &assembly).name(), "ignorable");
+        }
+
+        #[test]
+        fn ignores_a_change_to_an_inert_comment() {
+            let assembly = Assembly::new().with(LINE_COMMENT).with(FREE_FUNCTION);
+            let text = assembly.text();
+            let line = line_of(&text, LINE_COMMENT);
+            let change = modified(vec![hunk(line, 1)]);
+            assert_eq!(outcome(&change, &assembly).name(), "ignorable");
+        }
+
+        #[test]
+        fn reports_a_path_no_target_compiles_as_unowned() {
+            let change = FileChange::new(ChangeKind::Modified(path("docs/PLAN.md")), Vec::new())
+                .expect("the change must build");
+            let classification = classify(&change, &targets(), None, &configuration())
+                .expect("a non-Rust path must classify");
+            assert_eq!(classification, Outcome::Unowned);
+            assert_eq!(classification.name(), "unowned");
+        }
+
+        #[test]
+        fn reports_a_deletion_as_historical() {
+            let change = FileChange::new(ChangeKind::Deleted(path("src/model.rs")), Vec::new())
+                .expect("the change must build");
+            let classification = classify(&change, &targets(), None, &configuration())
+                .expect("a deletion must classify");
+            assert_eq!(classification, Outcome::Historical);
+            assert_eq!(classification.name(), "historical");
+        }
+
+        #[test]
+        fn ignores_an_exact_rename_that_changed_no_content() {
+            let rename = Rename::new(
+                path("src/old.rs"),
+                path("src/model.rs"),
+                SimilarityScore::new(100).expect("the score must build"),
+            )
+            .expect("the rename must build");
+            let change = FileChange::new(ChangeKind::Renamed(rename), Vec::new())
+                .expect("the change must build");
+            let classification = classify(&change, &targets(), None, &configuration())
+                .expect("an exact rename must classify");
+            assert_eq!(classification, Outcome::Ignorable);
+        }
+
+        #[test]
+        fn ignores_a_valid_rust_modification_with_no_changed_range() {
+            let assembly = Assembly::new().with(FREE_FUNCTION);
+            let text = assembly.text();
+            let change = modified(Vec::new());
+
+            let classification = classify(&change, &targets(), Some(&text), &configuration())
+                .expect("a valid mode-only Rust change must be admissible");
+
+            assert_eq!(classification, Outcome::Ignorable);
+        }
+
+        #[test]
+        fn refuses_invalid_rust_with_no_changed_range() {
+            let change = modified(Vec::new());
+
+            let error = classify(&change, &targets(), Some("pub fn {"), &configuration())
+                .expect_err("invalid mode-only Rust source must fail closed");
+
+            assert!(matches!(error, Error::Spans { .. }));
+        }
+
+        #[test]
+        fn refuses_invalid_rust_with_a_changed_range() {
+            let change = modified(vec![hunk(1, 1)]);
+            let error = classify(&change, &targets(), Some("pub fn {"), &configuration())
+                .expect_err("invalid changed Rust source must fail closed");
+            assert!(matches!(error, Error::Spans { .. }));
+        }
+
+        #[test]
+        fn retains_an_ambiguous_path_location_failure() {
+            use crate::cargo::{ModuleIndex, SourceTarget};
+            use crate::model::function::{CargoTarget, PackageName, TargetKind, TargetName};
+
+            let target = |name: &str| SourceTarget {
+                target: CargoTarget {
+                    package: PackageName::parse("alpha").expect("the package must parse"),
+                    name: TargetName::parse(name).expect("the target must parse"),
+                    kind: TargetKind::Binary,
+                },
+                root: path("src/model.rs"),
+            };
+            let index = ModuleIndex::new(vec![target("first"), target("second")])
+                .expect("distinct targets must index");
+            let error = classify(&modified(Vec::new()), &index, None, &configuration())
+                .expect_err("an ambiguous path must refuse");
+            assert!(matches!(error, Error::Location { .. }));
+        }
+
+        #[test]
+        fn refuses_a_zero_hunk_rust_change_whose_source_is_missing() {
+            let change = modified(Vec::new());
+
+            let error = classify(&change, &targets(), None, &configuration())
+                .expect_err("missing Rust source must fail closed");
+
+            assert!(
+                error.to_string().contains("was not supplied"),
+                "unexpected rendering: {error}"
+            );
+        }
+
+        #[test]
+        fn skips_a_change_to_a_module_level_item() {
+            let assembly = Assembly::new().with(MODULE_ITEMS);
+            let text = assembly.text();
+            let line = line_of(&text, "pub const LIMIT: u8 = 8;");
+            let change = modified(vec![hunk(line, 1)]);
+
+            let classification = classify(&change, &targets(), Some(&text), &configuration())
+                .expect("a module-level change must be admissible");
+
+            assert_eq!(classification.name(), "skipped");
+            let constructs = skipped(classification);
+            assert_eq!(
+                constructs,
+                vec![Skipped {
+                    description: "constant".to_owned(),
+                    span: span_of(&text, "pub const LIMIT: u8 = 8;"),
+                }]
+            );
+        }
+
+        #[test]
+        fn deduplicates_a_macro_touched_by_several_hunks() {
+            let assembly = Assembly::new().with(MACRO_DEFINITION);
+            let text = assembly.text();
+            let change = modified(vec![
+                hunk(line_of(&text, "        fn answer() -> u8 {"), 1),
+                hunk(line_of(&text, "            42"), 1),
+            ]);
+
+            let classification = classify(&change, &targets(), Some(&text), &configuration())
+                .expect("a macro change must be admissible");
+
+            assert_eq!(
+                skipped(classification),
+                vec![Skipped {
+                    description: "macro definition or invocation".to_owned(),
+                    span: span_of(&text, MACRO_DEFINITION),
+                }]
+            );
+        }
+
+        #[test]
+        fn ignores_an_untouched_macro_while_selecting_a_function() {
+            let assembly = Assembly::new().with(MACRO_DEFINITION).with(FREE_FUNCTION);
+            let text = assembly.text();
+            let change = modified(vec![hunk(line_of(&text, "    value * 2"), 1)]);
+            let classification = outcome(&change, &assembly);
+            match classification {
+                Outcome::Selected {
+                    functions, skipped, ..
+                } => {
+                    assert_eq!(functions.len(), 1);
+                    assert!(skipped.is_empty());
+                }
+                other @ (Outcome::Unowned
+                | Outcome::Historical
+                | Outcome::Ignorable
+                | Outcome::Skipped { .. }) => assert_eq!(other.name(), "selected"),
+            }
+        }
+
+        #[test]
+        fn skips_a_change_to_a_macro_definition() {
+            let assembly = Assembly::new().with(MACRO_DEFINITION);
+            let text = assembly.text();
+            let line = line_of(&text, "        fn answer() -> u8 {");
+            let change = modified(vec![hunk(line, 1)]);
+
+            let classification = classify(&change, &targets(), Some(&text), &configuration())
+                .expect("a macro change must be admissible");
+
+            let constructs = skipped(classification);
+            assert_eq!(
+                constructs,
+                vec![Skipped {
+                    description: "macro definition or invocation".to_owned(),
+                    span: span_of(&text, MACRO_DEFINITION),
+                }]
+            );
+        }
+
+        #[test]
+        fn skips_a_change_to_an_inactive_function() {
+            let assembly = Assembly::new().with(CFG_WINDOWS_FUNCTION);
+            let text = assembly.text();
+            let line = line_of(&text, "fn when_windows() -> u8 {");
+            let change = modified(vec![hunk(line, 1)]);
+
+            let classification = classify(&change, &targets(), Some(&text), &configuration())
+                .expect("an inactive function must be admissible");
+
+            let constructs = skipped(classification);
+            assert_eq!(
+                constructs,
+                vec![Skipped {
+                    description: "function model::when_windows is inactive".to_owned(),
+                    span: span_of(&text, CFG_WINDOWS_FUNCTION),
+                }]
+            );
+        }
+
+        #[test]
+        fn skips_a_change_to_an_undecidable_function() {
+            let assembly = Assembly::new().with(CFG_CUSTOM_FUNCTION);
+            let text = assembly.text();
+            let line = line_of(&text, "fn when_custom() -> u8 {");
+            let change = modified(vec![hunk(line, 1)]);
+
+            let classification = classify(&change, &targets(), Some(&text), &configuration())
+                .expect("an undecidable function must be admissible");
+
+            let constructs = skipped(classification);
+            assert_eq!(
+                constructs,
+                vec![Skipped {
+                    description: "function model::when_custom is of undecidable activity"
+                        .to_owned(),
+                    span: span_of(&text, CFG_CUSTOM_FUNCTION),
+                }]
+            );
+        }
+
+        #[test]
+        fn refuses_a_hunk_naming_lines_the_source_does_not_have() {
+            let assembly = Assembly::new().with(FREE_FUNCTION);
+            let text = assembly.text();
+            let change = modified(vec![hunk(999, 1)]);
+            let error = classify(&change, &targets(), Some(&text), &configuration())
+                .expect_err("an out-of-bounds hunk must fail closed");
+            assert!(
+                error.to_string().contains("outside the indexed text"),
+                "unexpected rendering: {error}"
+            );
+        }
+
+        #[test]
+        fn refuses_a_change_whose_current_source_is_missing() {
+            let assembly = Assembly::new().with(FREE_FUNCTION);
+            let text = assembly.text();
+            let line = line_of(&text, "    value * 2");
+            let change = modified(vec![hunk(line, 1)]);
+            let error = classify(&change, &targets(), None, &configuration())
+                .expect_err("a missing current source must fail closed");
+            assert!(
+                error.to_string().contains("was not supplied"),
+                "unexpected rendering: {error}"
+            );
+        }
+    }
+}

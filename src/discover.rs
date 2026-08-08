@@ -17,6 +17,10 @@
 #[path = "discover/activity.rs"]
 pub mod activity;
 
+/// Changed-hunk classification (ARCHITECTURE Section 7.3).
+#[path = "discover/classify.rs"]
+pub mod classify;
+
 /// Model-typed function spans for one located source file
 /// (ARCHITECTURE Section 7.3).
 #[path = "discover/spans.rs"]

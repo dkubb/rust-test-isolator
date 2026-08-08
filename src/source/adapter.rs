@@ -1,10 +1,11 @@
-//! The ratified Rust source adapter (PLAN Stage 0.4 verdict).
+//! The historical Rust source adapter proof (PLAN Stage 0.4 verdict).
 //!
-//! Verdict: `syn` with span locations plus the validated Kleene
-//! configuration evaluator is ratified as the source adapter for the
-//! supported matrix (ARCHITECTURE Section 15, blocker 2). The probe
-//! showed exact owned byte spans for every supported function shape,
-//! stable module and owner identity, and complete
+//! Production changed-function discovery lives in [`crate::discover`]. This
+//! test-only module retains the original executable proof and its verdict:
+//! `syn` with span locations plus the validated Kleene configuration evaluator
+//! is sufficient for the supported matrix (ARCHITECTURE Section 15, blocker
+//! 2). The probe showed exact owned byte spans for every supported function
+//! shape, stable module and owner identity, and complete
 //! active/inactive/unknown outcomes, so no compiler-derived source
 //! map is required for the default mode.
 //!
