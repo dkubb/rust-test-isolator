@@ -174,6 +174,20 @@ impl error::Error for Error {}
 pub struct ObjectId([u8; OBJECT_ID_BYTES]);
 
 impl ObjectId {
+    /// Builds an object ID from its decoded digest bytes.
+    ///
+    /// Every twenty-byte digest is a valid SHA-1 object ID; only its
+    /// textual rendering needs boundary validation.
+    #[expect(
+        clippy::single_call_fn,
+        reason = "the trusted-byte seam keeps the private carrier closed while one pinned Git constant uses it"
+    )]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_bytes(bytes: [u8; OBJECT_ID_BYTES]) -> Self {
+        Self(bytes)
+    }
+
     /// Parses the canonical rendering: exactly forty lowercase
     /// hexadecimal digits.
     ///

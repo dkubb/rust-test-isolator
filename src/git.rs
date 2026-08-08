@@ -15,6 +15,11 @@
 #[path = "git/command.rs"]
 pub mod command;
 
+/// Selector dispatch and range validation (ARCHITECTURE
+/// Section 6.2).
+#[path = "git/resolve.rs"]
+pub mod resolve;
+
 /// Repository, `HEAD`, and checkout-snapshot capture (ARCHITECTURE
 /// Section 6.1).
 #[path = "git/snapshot.rs"]
