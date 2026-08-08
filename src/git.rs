@@ -19,6 +19,10 @@ pub mod command;
 #[path = "git/normalize.rs"]
 pub mod normalize;
 
+/// Postflight input-drift detection (ARCHITECTURE Section 6.1).
+#[path = "git/postflight.rs"]
+pub mod postflight;
+
 /// Selector dispatch and range validation (ARCHITECTURE
 /// Section 6.2).
 #[path = "git/resolve.rs"]
