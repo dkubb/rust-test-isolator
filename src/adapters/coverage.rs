@@ -1,0 +1,1165 @@
+//! The isolated coverage adapter (ARCHITECTURE Section 10.2).
+//!
+//! One coverage task runs exactly one function's one test class, so
+//! nothing another class or another target executed can contribute to
+//! its profile. Isolation is structural rather than negotiated: each
+//! task owns three disjoint paths — its `CARGO_TARGET_DIR`, which is
+//! where the raw profiles live, its report path, and the selection it
+//! runs — so concurrent tasks share no artifact state and no profile
+//! variable has to be juggled.
+//!
+//! Branch coverage needs the unstable `-Z coverage-options=branch`
+//! interface, so `--branch` is passed together with the pinned nightly
+//! toolchain. That pin is load-bearing rather than cosmetic: without
+//! it every branch array comes back empty and the branch summary reads
+//! zero, which is indistinguishable from branch-free code, so a run
+//! that could not prove its toolchain must not be read as a branch
+//! verdict at all.
+//!
+//! The selection reaching the runner is the same prevalidated exact
+//! filterset the default adapter uses, forwarded through
+//! cargo-llvm-cov to nextest, with `--ignore-default-filter` so a
+//! repository default filter cannot silently empty the profile.
+
+#![expect(
+    clippy::implicit_return,
+    reason = "the adapter uses expression tails for readability"
+)]
+#![expect(
+    clippy::question_mark_used,
+    reason = "fallible running is intentionally expressed with `?` for readability"
+)]
+#![expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "items follow the adapter lifecycle from paths to completed run"
+)]
+#![expect(
+    clippy::pattern_type_mismatch,
+    reason = "enum patterns bind by reference; the paired ref-patterns lint forbids the alternative"
+)]
+
+use crate::contracts::selection::{self, IGNORE_DEFAULT_FILTER, render};
+use crate::failure::FailureClass;
+use crate::model::contract::TestId;
+use crate::model::repository::AbsolutePath;
+use crate::model::task::{FailedExit, Observation, Task, TaskScope, Withheld};
+use crate::process::{
+    self, Cancellation, ChildRequest, ChildResult, Completion, Executor, StdoutCapture,
+    cargo_environment,
+};
+use core::error;
+use core::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// The program every coverage invocation runs through.
+pub const PROGRAM: &str = "cargo";
+
+/// The pinned toolchain branch coverage was proven on; the stable
+/// fallback reports zero branches and must never be trusted.
+pub const BRANCH_TOOLCHAIN: &str = "nightly-2026-06-01";
+
+/// The environment variable that pins one child's toolchain.
+pub const TOOLCHAIN_VARIABLE: &str = "RUSTUP_TOOLCHAIN";
+
+/// The task-root child where Cargo writes artifacts and raw profiles.
+const TARGET_DIRECTORY: &str = "target";
+
+/// The task-root child where cargo-llvm-cov writes its export.
+const REPORT_DIRECTORY: &str = "report";
+
+/// The file name every task's export is written to inside its own
+/// report directory.
+pub const REPORT_FILE: &str = "coverage.json";
+
+/// One failure while running a coverage task.
+#[expect(
+    clippy::error_impl_error,
+    reason = "the repository convention is one error enum named Error per module"
+)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the coverage-adapter refusal set is closed by this module's contract: adding a refusal must break every match"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// A child could not run.
+    Child {
+        /// The underlying process failure.
+        source: process::Error,
+    },
+    /// The selection could not be projected.
+    Selection {
+        /// The underlying projection failure.
+        source: selection::Error,
+    },
+    /// The workspace and task root overlap.
+    InvalidTopology {
+        /// The exact overlap that was refused.
+        detail: &'static str,
+    },
+    /// One task-owned directory could not be created.
+    Directory {
+        /// The directory the adapter tried to create.
+        directory: PathBuf,
+        /// The rendered filesystem failure.
+        detail: String,
+    },
+    /// The coverage run exited unsuccessfully, so no export exists.
+    RunFailed {
+        /// The rendered command.
+        command: String,
+        /// The child's unsuccessful exit.
+        exit: FailedExit,
+        /// The failed child's complete bounded output.
+        observation: Box<Observation>,
+    },
+    /// A successful child did not leave a readable export.
+    Report {
+        /// The rendered command that claimed success.
+        command: String,
+        /// The expected export path.
+        report: PathBuf,
+        /// The rendered filesystem failure.
+        detail: String,
+        /// The successful child's complete bounded output.
+        observation: Box<Observation>,
+    },
+    /// The task's scope is not a coverage scope.
+    ForeignScope {
+        /// The scope's mode name.
+        mode: &'static str,
+    },
+}
+
+impl Error {
+    /// The broad failure class this refusal belongs to.
+    #[inline]
+    #[must_use]
+    pub const fn class(&self) -> FailureClass {
+        match self {
+            Self::Child { source } => source.class(),
+            Self::Selection { source } => source.class(),
+            Self::Directory { .. } | Self::Report { .. } | Self::RunFailed { .. } => {
+                FailureClass::Tooling
+            }
+            Self::ForeignScope { .. } | Self::InvalidTopology { .. } => FailureClass::Internal,
+        }
+    }
+
+    /// Recovers the completed child result from an error that owns one.
+    ///
+    /// Consuming the error keeps observation transfer under the
+    /// adapter owner's control. Refusals raised before child completion
+    /// carry no observation and return `None`.
+    #[inline]
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the unpublished C0 pipeline will consume adapter observations"
+        )
+    )]
+    pub(crate) fn into_child_result(self) -> Option<ChildResult> {
+        match self {
+            Self::Report { observation, .. } => Some(ChildResult {
+                completion: Completion::Succeeded,
+                observation: *observation,
+            }),
+            Self::RunFailed {
+                exit, observation, ..
+            } => Some(ChildResult {
+                completion: Completion::Failed { exit },
+                observation: *observation,
+            }),
+            Self::Child { .. }
+            | Self::Directory { .. }
+            | Self::ForeignScope { .. }
+            | Self::InvalidTopology { .. }
+            | Self::Selection { .. } => None,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Child { source } => write!(f, "{source}"),
+            Self::Selection { source } => write!(f, "{source}"),
+            Self::InvalidTopology { detail } => {
+                write!(f, "the coverage context has invalid topology: {detail}")
+            }
+            Self::Directory { directory, detail } => write!(
+                f,
+                "the coverage directory {} could not be created: {detail}",
+                directory.display()
+            ),
+            Self::RunFailed {
+                command,
+                exit,
+                observation,
+            } => {
+                write!(
+                    f,
+                    "{command} exited with {exit} without producing a coverage export: {}",
+                    observation.stderr.retained()
+                )
+            }
+            Self::Report {
+                command,
+                report,
+                detail,
+                ..
+            } => {
+                write!(
+                    f,
+                    "{command} reported success but its export {} could not be read: {detail}",
+                    report.display()
+                )
+            }
+            Self::ForeignScope { mode } => {
+                write!(f, "the coverage adapter cannot run a {mode} task")
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the provided defaults for the remaining methods are correct for this error"
+)]
+impl error::Error for Error {
+    #[inline]
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::Child { source } => Some(source),
+            Self::Selection { source } => Some(source),
+            Self::Directory { .. }
+            | Self::ForeignScope { .. }
+            | Self::InvalidTopology { .. }
+            | Self::Report { .. }
+            | Self::RunFailed { .. } => None,
+        }
+    }
+}
+
+impl From<process::Error> for Error {
+    #[inline]
+    fn from(source: process::Error) -> Self {
+        Self::Child { source }
+    }
+}
+
+impl From<selection::Error> for Error {
+    #[inline]
+    fn from(source: selection::Error) -> Self {
+        Self::Selection { source }
+    }
+}
+
+/// One coverage task's validated execution topology.
+///
+/// The task root is the sole artifact-path determinant. Its target and
+/// report directories are distinct named children, so callers cannot
+/// construct equal or nested artifact paths by assigning fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Context {
+    /// The workspace directory the run is invoked from.
+    workspace: PathBuf,
+    /// The invocation-owned root for this task and no other.
+    task_root: PathBuf,
+}
+
+impl Context {
+    /// Builds one context whose artifact root is disjoint from the
+    /// repository.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the workspace and task root are equal or
+    /// nested in either direction.
+    #[inline]
+    pub fn new(workspace: &AbsolutePath, task_root: &AbsolutePath) -> Result<Self, Error> {
+        let overlap = if workspace == task_root {
+            Some("the workspace and task root are equal")
+        } else if task_root.starts_with(workspace) {
+            Some("the task root lies inside the repository")
+        } else if workspace.starts_with(task_root) {
+            Some("the task root contains the repository")
+        } else {
+            None
+        };
+        if let Some(detail) = overlap {
+            return Err(Error::InvalidTopology { detail });
+        }
+        Ok(Self {
+            workspace: PathBuf::from(workspace.to_string()),
+            task_root: PathBuf::from(task_root.to_string()),
+        })
+    }
+
+    /// The task-owned Cargo target directory, where raw profiles live.
+    #[inline]
+    #[must_use]
+    pub fn target_directory(&self) -> PathBuf {
+        self.task_root.join(TARGET_DIRECTORY)
+    }
+
+    /// The task-owned report directory.
+    #[inline]
+    #[must_use]
+    pub fn report_directory(&self) -> PathBuf {
+        self.task_root.join(REPORT_DIRECTORY)
+    }
+
+    /// The export path this task writes.
+    #[inline]
+    #[must_use]
+    pub fn report_path(&self) -> PathBuf {
+        self.report_directory().join(REPORT_FILE)
+    }
+
+    /// The environment every child receives: its own target directory
+    /// and the pinned branch-coverage toolchain.
+    #[inline]
+    #[must_use]
+    pub fn environment(&self) -> Vec<(String, String)> {
+        let mut environment = cargo_environment(&self.target_directory());
+        environment.push((TOOLCHAIN_VARIABLE.to_owned(), BRANCH_TOOLCHAIN.to_owned()));
+        environment
+    }
+
+    /// Whether this task's owned paths are disjoint from another's.
+    #[inline]
+    #[must_use]
+    pub fn is_disjoint_from(&self, other: &Self) -> bool {
+        !self.task_root.starts_with(&other.task_root)
+            && !other.task_root.starts_with(&self.task_root)
+    }
+
+    /// Creates both artifact directories before a child receives them.
+    fn prepare(&self) -> Result<(), Error> {
+        for directory in [self.target_directory(), self.report_directory()] {
+            fs::create_dir_all(&directory).map_err(|source| Error::Directory {
+                directory,
+                detail: source.to_string(),
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// The argument vector that runs one class's coverage.
+#[inline]
+#[must_use]
+pub fn run_arguments(filterset: &str, report: &Path) -> Vec<String> {
+    vec![
+        "llvm-cov".to_owned(),
+        "--branch".to_owned(),
+        "--json".to_owned(),
+        "--output-path".to_owned(),
+        report.to_string_lossy().into_owned(),
+        "nextest".to_owned(),
+        IGNORE_DEFAULT_FILTER.to_owned(),
+        "--no-fail-fast".to_owned(),
+        "-E".to_owned(),
+        filterset.to_owned(),
+    ]
+}
+
+/// The exact tests one coverage task runs, which is one class and
+/// never both.
+///
+/// # Errors
+///
+/// Returns an error when the task is not a coverage task.
+#[inline]
+pub fn class_tests(task: &Task) -> Result<Vec<&TestId>, Error> {
+    match task.scope() {
+        TaskScope::CoverageUnit { unit } => Ok(unit.tests().collect()),
+        TaskScope::CoverageProperty { property } => Ok(property.tests().collect()),
+        TaskScope::Test { .. } | TaskScope::Mutation { .. } => Err(Error::ForeignScope {
+            mode: task.mode().name(),
+        }),
+    }
+}
+
+/// Renders tests whose validated contract set already proves a
+/// non-empty, single-package, safe-name selection.
+#[expect(
+    clippy::expect_used,
+    clippy::single_call_fn,
+    reason = "validated contract sets make the exact filterset projection infallible"
+)]
+fn exact_filterset(tests: &[&TestId]) -> String {
+    render(tests).expect("validated contract sets project to one exact filterset")
+}
+
+/// One completed coverage run: the export the tool wrote, or the
+/// cancellation that stopped it.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a coverage run either produced an export or was cancelled: a third case must break every match"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Run {
+    /// The run finished and its export was read from the reported path.
+    Exported {
+        /// The exact child command that produced the export.
+        command: String,
+        /// The child's bounded output.
+        observation: Observation,
+        /// The path the export was written to.
+        report: PathBuf,
+        /// The export payload read from that path.
+        export: String,
+    },
+    /// The run was cancelled before it started a child.
+    Withheld {
+        /// Why the run never produced a verdict.
+        reason: Withheld,
+    },
+}
+
+/// Runs one coverage task's class in complete isolation.
+///
+/// # Errors
+///
+/// Returns an error when the task is not a coverage task, the
+/// selection cannot be projected, a child cannot run, or the run
+/// exits without writing an export.
+#[inline]
+pub fn run(
+    executor: &dyn Executor,
+    context: &Context,
+    task: &Task,
+    cancellation: &Cancellation,
+) -> Result<Run, Error> {
+    let tests = class_tests(task)?;
+    if cancellation.requested() {
+        return Ok(Run::Withheld {
+            reason: Withheld::Cancelled,
+        });
+    }
+    let filterset = exact_filterset(&tests);
+    context.prepare()?;
+    let report = context.report_path();
+    let request = ChildRequest {
+        program: PROGRAM.to_owned(),
+        arguments: run_arguments(&filterset, &report),
+        directory: context.workspace.clone(),
+        environment: context.environment(),
+        stdout_capture: StdoutCapture::Diagnostic,
+    };
+    let command = request.rendered();
+    let result = executor.execute(&request)?;
+    match result.completion {
+        Completion::Succeeded => match fs::read_to_string(&report) {
+            Ok(export) => Ok(Run::Exported {
+                command,
+                observation: result.observation,
+                report,
+                export,
+            }),
+            Err(source) => Err(Error::Report {
+                command,
+                report,
+                detail: source.to_string(),
+                observation: Box::new(result.observation),
+            }),
+        },
+        Completion::Failed { exit } => Err(Error::RunFailed {
+            command,
+            exit,
+            observation: Box::new(result.observation),
+        }),
+    }
+}
+
+#[cfg(test)]
+/// Coverage-adapter tests: the pinned toolchain, the isolated paths,
+/// and the one-class selection, grouped by contract function.
+#[expect(
+    clippy::expect_used,
+    reason = "tests fail by panicking; the harness reports the message"
+)]
+mod tests {
+    use super::{BRANCH_TOOLCHAIN, Context, IGNORE_DEFAULT_FILTER, PROGRAM, TOOLCHAIN_VARIABLE};
+    use crate::model::contract::{
+        BinaryKind, ContractPrefix, ContractSet, Property, RunnerBinaryId, TestBinaryId, TestId,
+        TestName, Unit,
+    };
+    use crate::model::function::{
+        CargoTarget, CfgActivity, FunctionId, FunctionKey, Identifier, ModulePath, Owner,
+        PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
+    };
+    use crate::model::repository::{AbsolutePath, RepositoryPath};
+    use crate::model::task::{Capture, Observation, Task, TaskScope};
+    use crate::process::{
+        ChildRequest, ChildResult, Completion, Error as ProcessError, Executor, StdoutCapture,
+    };
+    use core::cell::RefCell;
+    use core::fmt;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    /// A normalized absolute path fixture.
+    fn absolute(path: impl AsRef<Path>) -> AbsolutePath {
+        AbsolutePath::parse(&path.as_ref().to_string_lossy()).expect("the absolute path must parse")
+    }
+
+    /// A context rooted at the given owned directory.
+    fn context(owned: impl Into<PathBuf>) -> Context {
+        Context::new(&absolute("/workspace"), &absolute(owned.into()))
+            .expect("the coverage context must build")
+    }
+
+    /// The exact request expected for one class's selected test.
+    fn expected_request(owned: &Context, test_name: &str) -> ChildRequest {
+        ChildRequest {
+            program: PROGRAM.to_owned(),
+            arguments: vec![
+                "llvm-cov".to_owned(),
+                "--branch".to_owned(),
+                "--json".to_owned(),
+                "--output-path".to_owned(),
+                owned.report_path().to_string_lossy().into_owned(),
+                "nextest".to_owned(),
+                IGNORE_DEFAULT_FILTER.to_owned(),
+                "--no-fail-fast".to_owned(),
+                "-E".to_owned(),
+                format!("package(=alpha) & (test(={test_name}))"),
+            ],
+            directory: PathBuf::from("/workspace"),
+            environment: vec![
+                (
+                    "CARGO_TARGET_DIR".to_owned(),
+                    owned.target_directory().to_string_lossy().into_owned(),
+                ),
+                (
+                    "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
+                    owned
+                        .target_directory()
+                        .join("Cargo.lock")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                (TOOLCHAIN_VARIABLE.to_owned(), BRANCH_TOOLCHAIN.to_owned()),
+            ],
+            stdout_capture: StdoutCapture::Diagnostic,
+        }
+    }
+
+    /// An executor recording its requests and replaying one result.
+    struct Fixed {
+        /// The result every child reports.
+        result: ChildResult,
+        /// The export written before one successful result returns.
+        export: Option<(PathBuf, String)>,
+        /// Every request the adapter issued.
+        requests: RefCell<Vec<ChildRequest>>,
+    }
+
+    impl fmt::Debug for Fixed {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("Fixed")
+        }
+    }
+
+    impl Executor for Fixed {
+        #[expect(
+            clippy::unwrap_in_result,
+            reason = "the fake executor must fail immediately when its arranged report cannot be written"
+        )]
+        fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+            self.requests.borrow_mut().push(request.clone());
+            if let Some((report, export)) = &self.export {
+                fs::write(report, export).expect("the fake coverage export must be writable");
+            }
+            Ok(self.result.clone())
+        }
+    }
+
+    /// An executor that refuses before a child starts.
+    #[derive(Debug)]
+    struct Failing;
+
+    impl Executor for Failing {
+        fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+            Err(ProcessError::Spawn {
+                command: request.rendered(),
+                detail: "injected child refusal".to_owned(),
+            })
+        }
+    }
+
+    /// One bounded observation returned by the recording executor.
+    fn observation() -> Observation {
+        let stdout = "coverage stdout\n";
+        let stderr = "coverage stderr\n";
+        Observation {
+            stdout: Capture::new(
+                stdout,
+                stdout.len().try_into().expect("the length must fit"),
+            )
+            .expect("the stdout capture must build"),
+            stderr: Capture::new(
+                stderr,
+                stderr.len().try_into().expect("the length must fit"),
+            )
+            .expect("the stderr capture must build"),
+        }
+    }
+
+    /// A recording executor whose child writes the expected export.
+    fn succeeding(owned: &Context, export: &str) -> Fixed {
+        Fixed {
+            result: ChildResult {
+                completion: Completion::Succeeded,
+                observation: observation(),
+            },
+            export: Some((owned.report_path(), export.to_owned())),
+            requests: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// One test identity in the `alpha` package.
+    fn test_id(name: &str) -> TestId {
+        TestId {
+            binary: TestBinaryId {
+                package: PackageName::parse("alpha").expect("the package must parse"),
+                target: TargetName::parse("alpha").expect("the target must parse"),
+                kind: BinaryKind::Library,
+                runner_id: RunnerBinaryId::parse("alpha").expect("the binary ID must parse"),
+            },
+            name: TestName::parse(name).expect("the name must parse"),
+        }
+    }
+
+    /// One coverage task in the given class.
+    fn task(unit: bool) -> Task {
+        let key = FunctionKey {
+            target: CargoTarget {
+                package: PackageName::parse("alpha").expect("the package must parse"),
+                name: TargetName::parse("alpha").expect("the target must parse"),
+                kind: TargetKind::Library,
+            },
+            module_path: ModulePath::default(),
+            owner: Owner::Free,
+            name: Identifier::parse("double").expect("the name must parse"),
+        };
+        let id = FunctionId {
+            key: key.clone(),
+            file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
+            span: SourceRange::new(0, 32).expect("the span must build"),
+        };
+        let target = TargetFunction::new(id, Visibility::PublicContract, &CfgActivity::Active)
+            .expect("an active function must become a target");
+        let contract = key.name.clone();
+        let scope = if unit {
+            TaskScope::CoverageUnit {
+                unit: ContractSet::<Unit>::new(
+                    key,
+                    ContractPrefix::new(ModulePath::default(), contract),
+                    vec![test_id("tests::double::doubles_two")],
+                )
+                .expect("the unit contract must build"),
+            }
+        } else {
+            TaskScope::CoverageProperty {
+                property: ContractSet::<Property>::new(
+                    key,
+                    ContractPrefix::new(ModulePath::default(), contract),
+                    vec![test_id("proptests::double::holds")],
+                )
+                .expect("the property contract must build"),
+            }
+        };
+        Task::new(target, scope).expect("the task must build")
+    }
+
+    /// One non-coverage task carrying a valid unit contract.
+    #[expect(
+        clippy::single_call_fn,
+        clippy::unreachable,
+        reason = "the focused fixture converts its known unit-coverage scope into a mutation scope"
+    )]
+    fn foreign_task() -> Task {
+        let coverage = task(true);
+        let TaskScope::CoverageUnit { unit } = coverage.scope() else {
+            unreachable!("the fixture is a unit coverage task")
+        };
+        Task::new(
+            coverage.target().clone(),
+            TaskScope::Mutation { unit: unit.clone() },
+        )
+        .expect("the mutation task must build")
+    }
+
+    mod boundary_contract {
+        use super::super::Error;
+        use super::observation;
+        use crate::contracts::selection;
+        use crate::failure::FailureClass;
+        use crate::model::task::FailedExit;
+        use crate::process::Error as ProcessError;
+        use core::error::Error as _;
+        use core::num::NonZeroU8;
+        use std::path::PathBuf;
+
+        #[test]
+        fn errors_retain_their_classes_sources_and_renderings() {
+            let errors = [
+                Error::from(ProcessError::Spawn {
+                    command: "cargo llvm-cov".to_owned(),
+                    detail: "injected".to_owned(),
+                }),
+                Error::from(selection::Error::EmptySelection),
+                Error::InvalidTopology { detail: "overlap" },
+                Error::Directory {
+                    directory: PathBuf::from("/owned/target"),
+                    detail: "read only".to_owned(),
+                },
+                Error::RunFailed {
+                    command: "cargo llvm-cov".to_owned(),
+                    exit: FailedExit::Code {
+                        code: NonZeroU8::MIN,
+                    },
+                    observation: Box::new(observation()),
+                },
+                Error::Report {
+                    command: "cargo llvm-cov".to_owned(),
+                    report: PathBuf::from("/owned/report/coverage.json"),
+                    detail: "missing".to_owned(),
+                    observation: Box::new(observation()),
+                },
+                Error::ForeignScope { mode: "test" },
+            ];
+            let classes = [
+                FailureClass::Tooling,
+                FailureClass::Contract,
+                FailureClass::Internal,
+                FailureClass::Tooling,
+                FailureClass::Tooling,
+                FailureClass::Tooling,
+                FailureClass::Internal,
+            ];
+
+            for (position, (error, class)) in errors.into_iter().zip(classes).enumerate() {
+                assert_eq!(error.class(), class);
+                assert_eq!(error.source().is_some(), matches!(position, 0 | 1));
+                assert!(!error.to_string().is_empty());
+            }
+        }
+    }
+
+    mod run {
+        use super::super::{Error, Run, run};
+        use super::{
+            Failing, Fixed, context, expected_request, foreign_task, observation, succeeding, task,
+        };
+        use crate::model::task::{FailedExit, Withheld};
+        use crate::process::{Cancellation, ChildResult, Completion};
+        use core::cell::RefCell;
+        use core::num::NonZeroU8;
+        use std::fs;
+        use tempfile::tempdir;
+
+        #[test]
+        fn preserves_the_exact_unit_command_observation_and_export() {
+            let root = tempdir().expect("the temporary root must build");
+            let owned = context(root.path().join("unit"));
+            let export = r#"{"data":["unit"]}"#;
+            let executor = succeeding(&owned, export);
+            let expected_request = expected_request(&owned, "tests::double::doubles_two");
+            let expected = Run::Exported {
+                command: expected_request.rendered(),
+                observation: observation(),
+                report: owned.report_path(),
+                export: export.to_owned(),
+            };
+
+            let outcome = run(&executor, &owned, &task(true), &Cancellation::new())
+                .expect("the coverage run must complete");
+
+            assert_eq!(executor.requests.borrow().as_slice(), [expected_request]);
+            assert_eq!(outcome, expected);
+            assert!(
+                owned.target_directory().is_dir() && owned.report_directory().is_dir(),
+                "the adapter must deliberately create both task-owned directories"
+            );
+        }
+
+        #[test]
+        fn preserves_the_exact_property_command_observation_and_export() {
+            let root = tempdir().expect("the temporary root must build");
+            let owned = context(root.path().join("property"));
+            let export = r#"{"data":["property"]}"#;
+            let executor = succeeding(&owned, export);
+            let expected_request = expected_request(&owned, "proptests::double::holds");
+            let expected = Run::Exported {
+                command: expected_request.rendered(),
+                observation: observation(),
+                report: owned.report_path(),
+                export: export.to_owned(),
+            };
+
+            let outcome = run(&executor, &owned, &task(false), &Cancellation::new())
+                .expect("the coverage run must complete");
+
+            assert_eq!(executor.requests.borrow().as_slice(), [expected_request]);
+            assert_eq!(outcome, expected);
+        }
+
+        #[test]
+        fn refuses_success_without_the_expected_report() {
+            let root = tempdir().expect("the temporary root must build");
+            let owned = context(root.path().join("unit"));
+            let executor = Fixed {
+                result: ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: observation(),
+                },
+                export: None,
+                requests: RefCell::new(Vec::new()),
+            };
+            let report = owned.report_path();
+
+            let error = run(&executor, &owned, &task(true), &Cancellation::new())
+                .expect_err("a missing report must refuse the run");
+            let detail = fs::read_to_string(&report)
+                .expect_err("the report must still be absent")
+                .to_string();
+            let request = executor
+                .requests
+                .borrow()
+                .first()
+                .cloned()
+                .expect("one request must be issued");
+            let expected = Error::Report {
+                command: request.rendered(),
+                report,
+                detail,
+                observation: Box::new(observation()),
+            };
+
+            assert_eq!(error, expected);
+        }
+
+        #[test]
+        fn preserves_failed_child_command_and_diagnostics() {
+            let root = tempdir().expect("the temporary root must build");
+            let owned = context(root.path().join("unit"));
+            let executor = Fixed {
+                result: ChildResult {
+                    completion: Completion::Failed {
+                        exit: FailedExit::Code {
+                            code: NonZeroU8::MIN,
+                        },
+                    },
+                    observation: observation(),
+                },
+                export: None,
+                requests: RefCell::new(Vec::new()),
+            };
+
+            let expected_request = expected_request(&owned, "tests::double::doubles_two");
+            let expected = Error::RunFailed {
+                command: expected_request.rendered(),
+                exit: FailedExit::Code {
+                    code: NonZeroU8::MIN,
+                },
+                observation: Box::new(observation()),
+            };
+
+            let error = run(&executor, &owned, &task(true), &Cancellation::new())
+                .expect_err("a failed child must refuse the run");
+
+            assert_eq!(executor.requests.borrow().as_slice(), [expected_request]);
+            assert_eq!(error, expected);
+        }
+
+        #[test]
+        fn withholds_a_cancelled_run_before_starting_a_child() {
+            let root = tempdir().expect("the temporary root must build");
+            let owned = context(root.path().join("unit"));
+            let executor = succeeding(&owned, "{}");
+            let cancellation = Cancellation::new();
+            cancellation.request();
+
+            let outcome = run(&executor, &owned, &task(true), &cancellation)
+                .expect("a cancelled run reports itself");
+
+            assert_eq!(executor.requests.borrow().len(), 0);
+            assert_eq!(
+                outcome,
+                Run::Withheld {
+                    reason: Withheld::Cancelled
+                }
+            );
+            assert!(
+                !owned.target_directory().exists() && !owned.report_directory().exists(),
+                "a withheld run must not create task artifacts"
+            );
+        }
+
+        #[test]
+        fn refuses_a_non_coverage_task_before_artifact_creation() {
+            let root = tempdir().expect("the temporary root must build");
+            let owned = context(root.path().join("foreign"));
+
+            let error = run(&Failing, &owned, &foreign_task(), &Cancellation::new())
+                .expect_err("a non-coverage task must refuse");
+
+            assert!(matches!(error, Error::ForeignScope { .. }));
+            assert!(!owned.target_directory().exists());
+        }
+
+        #[test]
+        fn refuses_an_uncreatable_artifact_directory() {
+            let root = tempdir().expect("the temporary root must build");
+            let blocked = root.path().join("blocked");
+            fs::write(&blocked, "not a directory").expect("the blocking file must be written");
+            let owned = context(blocked);
+
+            let error = run(&Failing, &owned, &task(true), &Cancellation::new())
+                .expect_err("an uncreatable artifact directory must refuse");
+
+            assert!(matches!(error, Error::Directory { .. }));
+        }
+
+        #[test]
+        fn retains_a_child_execution_refusal() {
+            let root = tempdir().expect("the temporary root must build");
+            let owned = context(root.path().join("child"));
+
+            let error = run(&Failing, &owned, &task(true), &Cancellation::new())
+                .expect_err("a child execution refusal must propagate");
+
+            assert!(matches!(error, Error::Child { .. }));
+        }
+    }
+
+    mod into_child_result {
+        use super::super::Error;
+        use super::observation;
+        use crate::model::task::FailedExit;
+        use crate::process::{ChildResult, Completion};
+        use core::num::NonZeroU8;
+        use std::path::PathBuf;
+
+        #[test]
+        fn preserves_a_failed_completion_and_observation() {
+            let exit = FailedExit::Code {
+                code: NonZeroU8::MIN,
+            };
+            let error = Error::RunFailed {
+                command: "cargo llvm-cov".to_owned(),
+                exit,
+                observation: Box::new(observation()),
+            };
+            let expected = Some(ChildResult {
+                completion: Completion::Failed { exit },
+                observation: observation(),
+            });
+
+            let result = error.into_child_result();
+
+            assert_eq!(result, expected);
+        }
+
+        #[test]
+        fn preserves_a_successful_completion_and_observation() {
+            let error = Error::Report {
+                command: "cargo llvm-cov".to_owned(),
+                report: PathBuf::from("/owned/report/coverage.json"),
+                detail: "missing report".to_owned(),
+                observation: Box::new(observation()),
+            };
+            let expected = Some(ChildResult {
+                completion: Completion::Succeeded,
+                observation: observation(),
+            });
+
+            let result = error.into_child_result();
+
+            assert_eq!(result, expected);
+        }
+
+        #[test]
+        fn refuses_an_error_raised_before_child_completion() {
+            let error = Error::ForeignScope { mode: "test" };
+
+            let result = error.into_child_result();
+
+            assert_eq!(result, None);
+        }
+    }
+
+    mod display {
+        use super::super::Error;
+        use super::observation;
+        use crate::model::task::FailedExit;
+        use core::num::NonZeroU8;
+        use std::path::PathBuf;
+
+        #[test]
+        fn renders_a_failed_child_with_its_exact_exit_and_diagnostic() {
+            let error = Error::RunFailed {
+                command: "cargo llvm-cov".to_owned(),
+                exit: FailedExit::Code {
+                    code: NonZeroU8::MIN,
+                },
+                observation: Box::new(observation()),
+            };
+
+            let rendered = error.to_string();
+
+            assert_eq!(
+                rendered,
+                "cargo llvm-cov exited with exit code 1 without producing a coverage export: \
+                 coverage stderr\n"
+            );
+        }
+
+        #[test]
+        fn renders_a_missing_report_with_its_exact_path_and_diagnostic() {
+            let error = Error::Report {
+                command: "cargo llvm-cov".to_owned(),
+                report: PathBuf::from("/owned/report/coverage.json"),
+                detail: "missing report".to_owned(),
+                observation: Box::new(observation()),
+            };
+
+            let rendered = error.to_string();
+
+            assert_eq!(
+                rendered,
+                "cargo llvm-cov reported success but its export \
+                 /owned/report/coverage.json could not be read: missing report"
+            );
+        }
+    }
+
+    mod new {
+        use super::super::{Context, Error};
+        use super::absolute;
+        use std::path::PathBuf;
+
+        #[test]
+        fn derives_sibling_artifacts_from_one_valid_task_root() {
+            let workspace = PathBuf::from("/workspace");
+            let task_root = PathBuf::from("/owned/task");
+
+            let context = Context::new(&absolute(workspace), &absolute(&task_root))
+                .expect("the disjoint context must build");
+            let expected = (
+                task_root.join("target"),
+                task_root.join("report"),
+                task_root.join("report/coverage.json"),
+            );
+            let actual = (
+                context.target_directory(),
+                context.report_directory(),
+                context.report_path(),
+            );
+
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        fn refuses_an_equal_workspace_and_task_root() {
+            let workspace = PathBuf::from("/workspace");
+            let task_root = workspace.clone();
+            let expected = Error::InvalidTopology {
+                detail: "the workspace and task root are equal",
+            };
+
+            let error = Context::new(&absolute(workspace), &absolute(task_root))
+                .expect_err("equal repository and artifact roots must be refused");
+
+            assert_eq!(error, expected);
+        }
+
+        #[test]
+        fn refuses_a_repository_internal_task_root() {
+            let workspace = PathBuf::from("/workspace");
+            let task_root = workspace.join(".rust-test-isolator/task");
+            let expected = Error::InvalidTopology {
+                detail: "the task root lies inside the repository",
+            };
+
+            let error = Context::new(&absolute(workspace), &absolute(task_root))
+                .expect_err("a repository-internal task root must be refused");
+
+            assert_eq!(error, expected);
+        }
+
+        #[test]
+        fn refuses_a_task_root_containing_the_repository() {
+            let task_root = PathBuf::from("/owned");
+            let workspace = task_root.join("repository");
+            let expected = Error::InvalidTopology {
+                detail: "the task root contains the repository",
+            };
+
+            let error = Context::new(&absolute(workspace), &absolute(task_root))
+                .expect_err("a task root containing the repository must be refused");
+
+            assert_eq!(error, expected);
+        }
+    }
+
+    mod is_disjoint_from {
+        use super::context;
+
+        #[test]
+        fn accepts_two_tasks_with_separate_owned_roots() {
+            let unit = context("/owned/unit");
+            let property = context("/owned/property");
+
+            let disjoint = unit.is_disjoint_from(&property);
+
+            assert!(disjoint, "two class tasks must share no artifact state");
+        }
+
+        #[test]
+        fn refuses_two_tasks_sharing_one_owned_root() {
+            let unit = context("/owned/shared");
+            let property = context("/owned/shared");
+
+            let disjoint = unit.is_disjoint_from(&property);
+
+            assert!(!disjoint, "a shared root would merge two profiles");
+        }
+
+        #[test]
+        fn refuses_two_tasks_with_nested_owned_roots() {
+            let unit = context("/owned/unit");
+            let property = context("/owned/unit/property");
+
+            let disjoint = unit.is_disjoint_from(&property);
+
+            assert!(!disjoint, "a nested root would share profile state");
+        }
+    }
+
+    mod class_tests {
+        use super::super::class_tests;
+        use super::task;
+        use crate::model::contract::TestId;
+
+        #[test]
+        fn selects_the_property_class_of_a_property_task() {
+            let property = task(false);
+
+            let selected = class_tests(&property).expect("a coverage task selects one class");
+
+            let names: Vec<String> = selected.into_iter().map(TestId::to_string).collect();
+
+            assert_eq!(names, vec!["alpha::proptests::double::holds".to_owned()]);
+        }
+    }
+}
