@@ -21,6 +21,11 @@ pub mod activity;
 #[path = "discover/classify.rs"]
 pub mod classify;
 
+/// Historical-to-current function mapping (ARCHITECTURE
+/// Section 7.4).
+#[path = "discover/history.rs"]
+pub mod history;
+
 /// Model-typed function spans for one located source file
 /// (ARCHITECTURE Section 7.3).
 #[path = "discover/spans.rs"]

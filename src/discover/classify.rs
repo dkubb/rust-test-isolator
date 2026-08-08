@@ -402,7 +402,16 @@ fn require_lifted<'index>(
 /// line, so it converts to the zero-width point at the start of the
 /// following line; the intersection arithmetic then selects any span
 /// it touches, which over-selects rather than under-selects.
-fn byte_range(lines: &Lines, side: LineSpan, file: &RepositoryPath) -> Result<Range<usize>, Error> {
+///
+/// # Errors
+///
+/// Returns an error when the side names lines the text does not have.
+#[inline]
+pub fn byte_range(
+    lines: &Lines,
+    side: LineSpan,
+    file: &RepositoryPath,
+) -> Result<Range<usize>, Error> {
     byte_range_with(lines, side, file, &mut |value| usize::try_from(value).ok())
 }
 
