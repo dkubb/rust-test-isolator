@@ -12,9 +12,18 @@
 //! the final summary are therefore stable across scheduler completion
 //! orders without any sorting step at the end.
 //!
+//! Coverage mode expands the same target into exactly two tasks, one
+//! per class, because a unit test must never supply incidental
+//! coverage for a property claim or the reverse (IDEA Section 5.5).
+//! The two tasks differ by discriminator, so they own distinct output
+//! roots by construction and no profile state can be shared.
+//!
 //! Planning also validates what execution assumes: every target has
 //! contracts, the runner is the pinned version, and every task owns a
-//! distinct output root. An invalid plan never starts.
+//! distinct output root. Coverage additionally requires the pinned
+//! branch-coverage toolchain, because the stable fallback silently
+//! reports zero branches — indistinguishable from branch-free code —
+//! so a plan that could not trust the branch dimension never starts.
 
 #![expect(
     clippy::implicit_return,
@@ -52,7 +61,7 @@ use crate::contracts::{inventory, selection};
 use crate::evidence::digest::Encoder;
 use crate::failure::FailureClass;
 use crate::model::function::TargetFunction;
-use crate::model::repository::{ToolName, ToolVersions};
+use crate::model::repository::{ToolName, ToolProbe, ToolVersions};
 use crate::model::task::{self, JobLimit, Task, TaskId, TaskScope};
 use core::error;
 use core::fmt;
@@ -60,6 +69,20 @@ use std::collections::BTreeSet;
 
 /// The domain separator of one task's invocation-owned output root.
 pub const TASK_ROOT_DOMAIN: &str = "rust-test-isolator/task-root";
+
+/// The exact coverage-driver report proven by Stage 0.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "C0 pipeline wiring will probe this exact tool")
+)]
+const SUPPORTED_COVERAGE_DRIVER: &str = "cargo-llvm-cov 0.8.7";
+
+/// The exact branch-coverage compiler report proven by Stage 0.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "C0 pipeline wiring will probe this exact tool")
+)]
+const SUPPORTED_BRANCH_COMPILER: &str = "rustc 1.98.0-nightly (14210df0e 2026-05-31)";
 
 /// One failure while planning an invocation.
 #[expect(
@@ -222,6 +245,54 @@ impl Plan {
     }
 }
 
+/// Proof that coverage planning accepted the exact Stage 0 tool probes.
+///
+/// The type has no public constructor and intentionally implements none of
+/// `Clone`, `Copy`, or `Default`: downstream coverage claims must borrow the
+/// one proof minted for this invocation rather than manufacture or duplicate
+/// one independently.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CoverageCapability {
+    /// Keeps construction private without adding runtime payload.
+    _seal: (),
+}
+
+/// One coverage plan paired with proof of its exact Stage 0 tool policy.
+///
+/// Both fields are private so the capability can only enter the process by
+/// successfully calling [`plan_coverage`]. The scheduler and coverage judge
+/// borrow their respective views from the same invocation-owned carrier.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CoveragePlan {
+    /// The validated tasks and scheduling policy.
+    plan: Plan,
+    /// Proof that the exact coverage probes passed policy.
+    capability: CoverageCapability,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "C0 pipeline wiring will consume both borrowed views; exposing them now keeps the carrier API final"
+    )
+)]
+impl CoveragePlan {
+    /// The validated plan the scheduler consumes.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    /// Proof the coverage attribution and judgment boundaries consume.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn capability(&self) -> &CoverageCapability {
+        &self.capability
+    }
+}
+
 /// The invocation-owned output root name one task owns.
 ///
 /// The name is a digest of the task identity, so it is stable across
@@ -313,6 +384,139 @@ fn plan_default_with(
         tasks,
         jobs,
         fail_fast,
+    })
+}
+
+/// Expands every target into its two coverage-class tasks.
+///
+/// # Errors
+///
+/// Returns a refusal when a target has no mapped contracts, the pinned
+/// runner or coverage tools are absent or unsupported, a task
+/// contradicts the validated model, a planned selection cannot be
+/// projected, or two tasks would own one output root.
+#[inline]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "C0 pipeline wiring will call coverage planning")
+)]
+pub(crate) fn plan_coverage(
+    targets: &[TargetFunction],
+    contracts: &ContractMap,
+    versions: &ToolVersions,
+    jobs: JobLimit,
+    fail_fast: bool,
+) -> Result<CoveragePlan, Error> {
+    let mut validate = |pair: &ContractPair| {
+        selection::render(&pair.unit.tests().collect::<Vec<_>>())
+            .and_then(|_unit| selection::render(&pair.property.tests().collect::<Vec<_>>()))
+            .map(drop)
+            .map_err(Error::from)
+    };
+    let mut build = |target, scope| Task::new(target, scope).map_err(Error::from);
+    plan_coverage_with(
+        targets,
+        contracts,
+        versions,
+        jobs,
+        fail_fast,
+        &mut validate,
+        &mut build,
+    )
+}
+
+/// Coverage planning with injectable invariant boundaries.
+fn plan_coverage_with(
+    targets: &[TargetFunction],
+    contracts: &ContractMap,
+    versions: &ToolVersions,
+    jobs: JobLimit,
+    fail_fast: bool,
+    validate: &mut SelectionValidator<'_>,
+    build: &mut TaskBuilder<'_>,
+) -> Result<CoveragePlan, Error> {
+    require_runner(versions)?;
+    let capability = require_coverage_tools(versions)?;
+    let mut tasks: Vec<Task> = Vec::new();
+    for target in targets {
+        let pair = contracts
+            .get(target.key())
+            .ok_or_else(|| Error::MissingContracts {
+                qualified: target.key().qualified(),
+            })?;
+        validate(pair)?;
+        for scope in [
+            TaskScope::CoverageUnit {
+                unit: pair.unit.clone(),
+            },
+            TaskScope::CoverageProperty {
+                property: pair.property.clone(),
+            },
+        ] {
+            tasks.push(build(target.clone(), scope)?);
+        }
+    }
+    tasks.sort_by(|left, right| left.id().cmp(right.id()));
+    require_owned_roots(&tasks)?;
+    Ok(CoveragePlan {
+        plan: Plan {
+            tasks,
+            jobs,
+            fail_fast,
+        },
+        capability,
+    })
+}
+
+/// Refuses a tool table that cannot support a trustworthy coverage
+/// verdict.
+///
+/// Both the coverage driver and the pinned branch-coverage toolchain
+/// are required: without the second, every branch array is empty and
+/// the branch dimension would silently pass.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "C0 pipeline wiring will call coverage planning")
+)]
+fn require_coverage_tools(versions: &ToolVersions) -> Result<CoverageCapability, Error> {
+    require_exact_probe(versions, ToolName::CargoLlvmCov, SUPPORTED_COVERAGE_DRIVER)?;
+    require_exact_probe(
+        versions,
+        ToolName::RustcBranchCoverage,
+        SUPPORTED_BRANCH_COMPILER,
+    )?;
+    Ok(CoverageCapability { _seal: () })
+}
+
+/// Refuses an absent, semver-only, or drifted exact tool probe.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "C0 pipeline wiring will call coverage planning")
+)]
+fn require_exact_probe(
+    versions: &ToolVersions,
+    tool: ToolName,
+    supported: &'static str,
+) -> Result<(), Error> {
+    let expected = ToolProbe::parse(tool, supported).map_err(|source| Error::Runner {
+        detail: format!("the supported {tool} probe is unusable: {source}"),
+    })?;
+    let Some(found) = versions.exact(tool) else {
+        return Err(Error::Runner {
+            detail: format!(
+                "{tool} has no exact probe; expected {supported:?}, so coverage mode cannot trust its verdict"
+            ),
+        });
+    };
+    if found == &expected {
+        return Ok(());
+    }
+    Err(Error::Runner {
+        detail: format!(
+            "{tool} reported version {} with build {}; expected {supported:?}, so coverage mode cannot trust its verdict",
+            found.version(),
+            found.build().unwrap_or("(no build metadata)")
+        ),
     })
 }
 
@@ -674,6 +878,310 @@ mod tests {
                 .expect_err("an unmapped target must refuse");
 
             assert_eq!(error.class(), FailureClass::Internal);
+        }
+    }
+
+    mod plan_coverage {
+        use super::super::{Error, plan_coverage, plan_coverage_with, require_exact_probe};
+        use super::{contracts, jobs, target, versions};
+        use crate::cli::Mode;
+        use crate::contracts::selection;
+        use crate::failure::FailureClass;
+        use crate::model::repository::{ToolName, ToolProbe, ToolVersions, Version};
+        use crate::model::task;
+
+        /// Parses one exact fixture report.
+        fn probe(tool: ToolName, report: &str) -> ToolProbe {
+            ToolProbe::parse(tool, report).expect("the fixture report must parse")
+        }
+
+        /// A tool table carrying the given coverage reports.
+        fn covered_with(driver: &str, compiler: &str) -> ToolVersions {
+            ToolVersions::from_probes(vec![
+                probe(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)"),
+                probe(
+                    ToolName::CargoNextest,
+                    "cargo-nextest 0.9.122 (14513ce84 2026-01-14)",
+                ),
+                probe(ToolName::CargoLlvmCov, driver),
+                probe(ToolName::RustcBranchCoverage, compiler),
+            ])
+            .expect("the table must build")
+        }
+
+        /// The exact Stage 0 coverage tool table.
+        fn covered() -> ToolVersions {
+            covered_with(
+                super::super::SUPPORTED_COVERAGE_DRIVER,
+                super::super::SUPPORTED_BRANCH_COMPILER,
+            )
+        }
+
+        /// Plans with the given coverage reports and returns the refusal.
+        fn refusal(driver: &str, compiler: &str) -> super::super::Error {
+            let targets = vec![target("beta", "describe")];
+            let mapped = contracts(&targets);
+            plan_coverage(
+                &targets,
+                &mapped,
+                &covered_with(driver, compiler),
+                jobs(),
+                false,
+            )
+            .expect_err("a drifted coverage probe must refuse")
+        }
+
+        #[test]
+        fn accepts_exact_stage_zero_probes_for_two_tasks_per_target() {
+            let targets = vec![target("beta", "describe")];
+            let mapped = contracts(&targets);
+
+            let plan = plan_coverage(&targets, &mapped, &covered(), jobs(), false)
+                .expect("the plan must build");
+
+            assert_eq!(plan.plan().len(), 2);
+            let _capability = plan.capability();
+        }
+
+        #[test]
+        fn refuses_an_unpinned_runner_before_coverage_capability() {
+            let targets = vec![target("beta", "describe")];
+            let mapped = contracts(&targets);
+            let compiler_only = ToolVersions::new(vec![(
+                ToolName::Rustc,
+                Version::parse("1.97.0").expect("the version must parse"),
+            )])
+            .expect("the table must build");
+
+            let error = plan_coverage(&targets, &mapped, &compiler_only, jobs(), false)
+                .expect_err("an unpinned runner must refuse");
+
+            assert!(error.to_string().contains("cargo-nextest is not pinned"));
+        }
+
+        #[test]
+        fn refuses_a_target_without_mapped_contracts() {
+            let targets = vec![target("beta", "describe")];
+
+            let error = plan_coverage(&targets, &contracts(&[]), &covered(), jobs(), false)
+                .expect_err("an unmapped coverage target must refuse");
+
+            assert!(matches!(error, Error::MissingContracts { .. }));
+        }
+
+        #[test]
+        fn retains_injected_selection_and_task_failures() {
+            let targets = vec![target("beta", "describe")];
+            let mapped = contracts(&targets);
+            let mut refuse_selection = |_pair: &_| {
+                Err(Error::Selection {
+                    source: selection::Error::EmptySelection,
+                })
+            };
+            let mut unused_builder = |_target, _scope| {
+                Err(Error::Model {
+                    source: task::Error::Empty { domain: "unused" },
+                })
+            };
+            let selection = plan_coverage_with(
+                &targets,
+                &mapped,
+                &covered(),
+                jobs(),
+                false,
+                &mut refuse_selection,
+                &mut unused_builder,
+            )
+            .expect_err("a selection refusal must propagate");
+            assert!(matches!(selection, Error::Selection { .. }));
+
+            let mut validate = |_pair: &_| Ok(());
+            let mut refuse_task = |_target, _scope| {
+                Err(Error::Model {
+                    source: task::Error::Empty { domain: "injected" },
+                })
+            };
+            let task = plan_coverage_with(
+                &targets,
+                &mapped,
+                &covered(),
+                jobs(),
+                false,
+                &mut validate,
+                &mut refuse_task,
+            )
+            .expect_err("a task refusal must propagate");
+            assert!(matches!(task, Error::Model { .. }));
+        }
+
+        #[test]
+        fn refuses_coverage_tasks_that_share_an_output_root() {
+            let repeated = target("beta", "describe");
+            let targets = vec![repeated.clone(), repeated];
+            let mapped = contracts(&targets);
+
+            let error = plan_coverage(&targets, &mapped, &covered(), jobs(), false)
+                .expect_err("repeated coverage tasks must not share roots");
+
+            assert!(matches!(error, Error::SharedOutputRoot { .. }));
+        }
+
+        #[test]
+        fn refuses_an_unusable_supported_probe_declaration() {
+            let error = require_exact_probe(&covered(), ToolName::CargoLlvmCov, "not a tool probe")
+                .expect_err("an unusable supported probe must refuse");
+
+            assert!(matches!(error, Error::Runner { .. }));
+        }
+
+        #[test]
+        fn separates_the_two_classes_into_distinct_tasks() {
+            let targets = vec![target("beta", "describe")];
+            let mapped = contracts(&targets);
+
+            let plan = plan_coverage(&targets, &mapped, &covered(), jobs(), false)
+                .expect("the plan must build");
+
+            let kinds: Vec<&str> = plan
+                .plan()
+                .tasks()
+                .iter()
+                .map(|task| task.id().discriminator.name())
+                .collect();
+            assert_eq!(kinds, vec!["coverage-unit", "coverage-property"]);
+        }
+
+        #[test]
+        fn plans_every_coverage_task_under_the_coverage_mode() {
+            let targets = vec![target("beta", "describe")];
+            let mapped = contracts(&targets);
+
+            let plan = plan_coverage(&targets, &mapped, &covered(), jobs(), false)
+                .expect("the plan must build");
+
+            assert!(
+                plan.plan()
+                    .tasks()
+                    .iter()
+                    .all(|task| task.mode() == Mode::Coverage),
+                "every task belongs to coverage mode"
+            );
+        }
+
+        #[test]
+        fn gives_the_two_class_tasks_distinct_output_roots() {
+            let targets = vec![target("beta", "describe")];
+            let mapped = contracts(&targets);
+
+            let plan = plan_coverage(&targets, &mapped, &covered(), jobs(), false)
+                .expect("the plan must build");
+
+            let roots: Vec<String> = plan
+                .plan()
+                .tasks()
+                .iter()
+                .map(|task| super::super::task_root_name(task.id()))
+                .collect();
+            assert_ne!(
+                roots.first(),
+                roots.get(1),
+                "no profile state may be shared between classes"
+            );
+        }
+
+        #[test]
+        fn refuses_a_plan_that_cannot_trust_the_branch_dimension() {
+            let targets = vec![target("beta", "describe")];
+            let mapped = contracts(&targets);
+
+            let error = plan_coverage(&targets, &mapped, &versions(), jobs(), false)
+                .expect_err("an unpinned branch toolchain must refuse");
+
+            assert!(
+                error.to_string().contains("cannot trust its verdict"),
+                "unexpected rendering: {error}"
+            );
+        }
+
+        #[test]
+        fn refuses_matching_semvers_without_exact_probe_evidence() {
+            let targets = vec![target("beta", "describe")];
+            let mapped = contracts(&targets);
+            let declared = ToolVersions::new(vec![
+                (
+                    ToolName::Rustc,
+                    Version::parse("1.97.0").expect("the version must parse"),
+                ),
+                (
+                    ToolName::CargoNextest,
+                    Version::parse(super::super::SUPPORTED_RUNNER).expect("the version must parse"),
+                ),
+                (
+                    ToolName::CargoLlvmCov,
+                    Version::parse("0.8.7").expect("the version must parse"),
+                ),
+                (
+                    ToolName::RustcBranchCoverage,
+                    Version::parse("1.98.0-nightly").expect("the version must parse"),
+                ),
+            ])
+            .expect("the declared table must build");
+
+            let error = plan_coverage(&targets, &mapped, &declared, jobs(), false)
+                .expect_err("semver equality alone must refuse");
+
+            assert_eq!(error.class(), FailureClass::Tooling);
+            assert!(error.to_string().contains("no exact probe"));
+        }
+
+        #[test]
+        fn refuses_a_different_coverage_driver_version() {
+            let error = refusal(
+                "cargo-llvm-cov 0.8.8",
+                super::super::SUPPORTED_BRANCH_COMPILER,
+            );
+
+            assert!(error.to_string().contains("cargo-llvm-cov 0.8.7"));
+        }
+
+        #[test]
+        fn refuses_unexpected_coverage_driver_build_metadata() {
+            let error = refusal(
+                "cargo-llvm-cov 0.8.7 (deadbeef)",
+                super::super::SUPPORTED_BRANCH_COMPILER,
+            );
+
+            assert!(error.to_string().contains("cargo-llvm-cov 0.8.7"));
+        }
+
+        #[test]
+        fn refuses_a_different_branch_compiler_version() {
+            let error = refusal(
+                super::super::SUPPORTED_COVERAGE_DRIVER,
+                "rustc 1.99.0-nightly (14210df0e 2026-05-31)",
+            );
+
+            assert!(error.to_string().contains("1.98.0-nightly"));
+        }
+
+        #[test]
+        fn refuses_missing_branch_compiler_build_metadata() {
+            let error = refusal(
+                super::super::SUPPORTED_COVERAGE_DRIVER,
+                "rustc 1.98.0-nightly",
+            );
+
+            assert!(error.to_string().contains("14210df0e 2026-05-31"));
+        }
+
+        #[test]
+        fn refuses_drifted_build_metadata_at_the_same_nightly_semver() {
+            let error = refusal(
+                super::super::SUPPORTED_COVERAGE_DRIVER,
+                "rustc 1.98.0-nightly (aaaaaaaaa 2026-05-01)",
+            );
+
+            assert!(error.to_string().contains("14210df0e 2026-05-31"));
         }
     }
 
