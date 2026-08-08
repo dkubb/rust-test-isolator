@@ -1,0 +1,1870 @@
+//! Verification tasks, terminal states, and the aggregate verdict
+//! (ARCHITECTURE Section 4.4).
+//!
+//! The mode-to-scope rules of IDEA Sections 5.4 through 5.6 are
+//! carried by the shape of [`crate::model::task::TaskScope`]. Default mode runs both
+//! classes in one task, coverage mode runs exactly one class per
+//! task, and mutation mode is gated by unit contracts alone; each is
+//! its own variant holding exactly the class-tagged contract sets its
+//! rule permits. A coverage task that mixes classes, a mutation task
+//! gated by property tests, and a default task missing a class are
+//! therefore compile errors rather than runtime checks, and the mode
+//! is read off the scope instead of stored beside it.
+//!
+//! Task identity is the structured pair of the target's identity and
+//! the scope's discriminator. It contains no selector, no inventory,
+//! and no timing, so it is stable under equivalent selector spellings
+//! and inventory permutations by construction rather than by
+//! canonicalization.
+//!
+//! A terminal state that passed carries no exit status at all, so a
+//! passing task whose child failed cannot be spelled; a terminal
+//! state that failed carries a typed reason whose counted evidence is
+//! non-zero, so a failure that counts nothing cannot be spelled
+//! either. A run summary holds terminal states only, keyed by task
+//! identity, so a summary containing a still-running task, a planned
+//! task with no outcome, or an outcome with no planned task are all
+//! unrepresentable — total accounting is the carrier, not a check.
+//! The aggregate verdict is computed from those states rather than
+//! stored, so the summary cannot disagree with its own verdict.
+
+#![expect(
+    clippy::implicit_return,
+    reason = "the model uses expression tails for readability"
+)]
+#![expect(
+    clippy::question_mark_used,
+    reason = "fallible construction is intentionally expressed with `?` for readability"
+)]
+#![expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "items follow the composition order from job limit to run summary"
+)]
+#![expect(
+    clippy::pattern_type_mismatch,
+    reason = "enum patterns bind by reference; the paired ref-patterns lint forbids the alternative"
+)]
+#![expect(
+    clippy::module_name_repetitions,
+    reason = "ARCHITECTURE Section 4.4 names these types; the model keeps the documented spelling"
+)]
+#![expect(
+    clippy::std_instead_of_alloc,
+    reason = "the crate always links std; declaring an alloc dependency for one import adds no value"
+)]
+
+use crate::cli::Mode;
+use crate::model::contract::{ContractSet, Property, TestClass, Unit};
+use crate::model::function::{FunctionKey, TargetFunction};
+use crate::model::repository::RepositorySnapshot;
+use core::error;
+use core::fmt;
+use core::num::{NonZeroU8, NonZeroU16, NonZeroU32, NonZeroUsize};
+use std::collections::BTreeMap;
+
+/// The greatest accepted job limit. Estimated: a limit above this
+/// bounds nothing on any machine the tool supports, and an unbounded
+/// limit would let one invocation exhaust the process table.
+pub const MAX_JOBS: u16 = 1024;
+
+/// The greatest number of bytes one capture retains. Estimated: IDEA
+/// Section 7 requires bounded child output, and this holds a full
+/// runner failure report without letting a runaway child fill memory.
+pub const MAX_CAPTURE_BYTES: usize = 0x0001_0000;
+
+/// The greatest number of bytes retained for a complete structured
+/// child document. Machine-readable inventories can be materially
+/// larger than diagnostics, but remain bounded before parsing.
+pub const MAX_STRUCTURED_CAPTURE_BYTES: usize = 0x0100_0000;
+
+/// The greatest accepted length of one diagnostic rendering, in
+/// bytes.
+pub const MAX_DIAGNOSTIC_BYTES: usize = 1024;
+
+/// One failure while composing a task, a terminal state, or a run
+/// summary.
+#[expect(
+    clippy::error_impl_error,
+    reason = "the repository convention is one error enum named Error per module"
+)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the task-composition refusal set is closed by this module's contract: adding a refusal must break every match"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// A job limit lies outside one through [`MAX_JOBS`].
+    JobLimit {
+        /// The refused limit.
+        limit: usize,
+    },
+    /// A value exceeded its recorded upper bound.
+    TooLong {
+        /// The domain that carries the bound.
+        domain: &'static str,
+        /// The bound.
+        limit: usize,
+        /// The rejected size.
+        length: usize,
+    },
+    /// A value was empty where the domain requires content.
+    Empty {
+        /// The domain that requires content.
+        domain: &'static str,
+    },
+    /// A capture claims to have seen fewer bytes than it retained.
+    CaptureShrank {
+        /// The number of bytes retained.
+        retained: usize,
+        /// The claimed total.
+        total: u64,
+    },
+    /// A contract set in a task's scope names a function other than
+    /// the task's target.
+    ForeignContract {
+        /// The task's target, rendered.
+        target: String,
+        /// The contract set's target, rendered.
+        contract: String,
+        /// The class whose contract set disagrees.
+        class: TestClass,
+    },
+    /// A run summary holds two outcomes for one task identity.
+    DuplicateTask {
+        /// The repeated task identity, rendered.
+        task: String,
+    },
+    /// A run summary holds a task planned under another mode.
+    ForeignMode {
+        /// The summary's mode.
+        summary: Mode,
+        /// The task's mode.
+        task: Mode,
+    },
+}
+
+impl fmt::Display for Error {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::JobLimit { limit } => {
+                write!(f, "job limit {limit} is outside 1 through {MAX_JOBS}")
+            }
+            Self::TooLong {
+                domain,
+                limit,
+                length,
+            } => write!(f, "{domain} is {length}, above the limit of {limit}"),
+            Self::Empty { domain } => write!(f, "{domain} must not be empty"),
+            Self::CaptureShrank { retained, total } => write!(
+                f,
+                "a capture retained {retained} bytes but claims a total of {total}"
+            ),
+            Self::ForeignContract {
+                target,
+                contract,
+                class,
+            } => write!(
+                f,
+                "the {class} contract set for {contract} cannot scope a task targeting {target}"
+            ),
+            Self::DuplicateTask { task } => {
+                write!(f, "two outcomes claim the task {task}")
+            }
+            Self::ForeignMode { summary, task } => write!(
+                f,
+                "a {} task cannot appear in a {} run summary",
+                task.name(),
+                summary.name()
+            ),
+        }
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the provided defaults for the remaining methods are correct for this error"
+)]
+impl error::Error for Error {}
+
+/// The maximum number of outer tasks in flight (IDEA Section 5.7).
+///
+/// The carrier already excludes zero, so the constructor only refuses
+/// limits above the operational ceiling. A limit of one is serial
+/// execution, which is a valid inhabitant rather than a special case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct JobLimit(NonZeroU16);
+
+impl JobLimit {
+    /// Builds one job limit from a validated non-zero count.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the count is above [`MAX_JOBS`].
+    #[inline]
+    pub fn new(jobs: NonZeroUsize) -> Result<Self, Error> {
+        let refused = Error::JobLimit { limit: jobs.get() };
+        let narrowed = u16::try_from(jobs.get()).map_err(|_ignored| refused.clone())?;
+        if narrowed > MAX_JOBS {
+            return Err(refused);
+        }
+        NonZeroU16::new(narrowed).map(Self).ok_or(refused)
+    }
+
+    /// The limit value.
+    #[inline]
+    #[must_use]
+    pub const fn get(self) -> u16 {
+        self.0.get()
+    }
+
+    /// Whether this limit makes execution serial.
+    #[inline]
+    #[must_use]
+    pub const fn is_serial(self) -> bool {
+        self.0.get() == 1
+    }
+}
+
+impl fmt::Display for JobLimit {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// The contract scope one task runs, which determines its mode.
+///
+/// Each variant holds exactly the class-tagged contract sets its mode
+/// permits, so no combination outside IDEA Sections 5.4 through 5.6
+/// can be spelled.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the mode-to-scope rules of IDEA Sections 5.4 through 5.6 are closed: adding a scope must break every match"
+)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the default-mode variant holds both classes by design; boxing would add indirection without removing any state"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskScope {
+    /// Default mode: both classes run together, because the task
+    /// makes no coverage or mutation claim.
+    Test {
+        /// The target's unit contracts.
+        unit: ContractSet<Unit>,
+        /// The target's property contracts.
+        property: ContractSet<Property>,
+    },
+    /// Coverage mode, unit class: no property test can supply
+    /// incidental coverage.
+    CoverageUnit {
+        /// The target's unit contracts.
+        unit: ContractSet<Unit>,
+    },
+    /// Coverage mode, property class: no unit test can supply
+    /// incidental coverage.
+    CoverageProperty {
+        /// The target's property contracts.
+        property: ContractSet<Property>,
+    },
+    /// Mutation mode: unit contracts alone gate the target's mutants.
+    Mutation {
+        /// The target's unit contracts.
+        unit: ContractSet<Unit>,
+    },
+}
+
+impl TaskScope {
+    /// The verification mode this scope belongs to.
+    #[inline]
+    #[must_use]
+    pub const fn mode(&self) -> Mode {
+        match *self {
+            Self::Test { .. } => Mode::Test,
+            Self::CoverageUnit { .. } | Self::CoverageProperty { .. } => Mode::Coverage,
+            Self::Mutation { .. } => Mode::Mutation,
+        }
+    }
+
+    /// The discriminator that distinguishes this scope's task from
+    /// the other tasks of one target.
+    #[inline]
+    #[must_use]
+    pub const fn discriminator(&self) -> TaskDiscriminator {
+        match *self {
+            Self::Test { .. } => TaskDiscriminator::Test,
+            Self::CoverageUnit { .. } => TaskDiscriminator::CoverageUnit,
+            Self::CoverageProperty { .. } => TaskDiscriminator::CoverageProperty,
+            Self::Mutation { .. } => TaskDiscriminator::Mutation,
+        }
+    }
+
+    /// The target every contract set in this scope must name.
+    fn contract_targets(&self) -> Vec<(TestClass, &FunctionKey)> {
+        match self {
+            Self::Test { unit, property } => vec![
+                (TestClass::Unit, unit.target()),
+                (TestClass::Property, property.target()),
+            ],
+            Self::CoverageUnit { unit } | Self::Mutation { unit } => {
+                vec![(TestClass::Unit, unit.target())]
+            }
+            Self::CoverageProperty { property } => {
+                vec![(TestClass::Property, property.target())]
+            }
+        }
+    }
+}
+
+/// What distinguishes the tasks of one target from each other.
+///
+/// Coverage mode's two tasks are separate discriminators rather than
+/// one discriminator carrying a class, so the exactly-two rule of
+/// IDEA Section 5.5 is a property of the identity type.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the discriminator set follows the scope set: adding one must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TaskDiscriminator {
+    /// The single default-mode task.
+    Test,
+    /// The unit-class coverage task.
+    CoverageUnit,
+    /// The property-class coverage task.
+    CoverageProperty,
+    /// The mutation task.
+    Mutation,
+}
+
+impl TaskDiscriminator {
+    /// The stable name used in diagnostics and evidence.
+    #[inline]
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Test => "test",
+            Self::CoverageUnit => "coverage-unit",
+            Self::CoverageProperty => "coverage-property",
+            Self::Mutation => "mutation",
+        }
+    }
+}
+
+/// One task's stable identity (ARCHITECTURE Section 4.4).
+///
+/// The identity is the target's structured key plus the scope's
+/// discriminator and nothing else. Selector spelling, inventory
+/// order, file spans, and timing are all absent, so equivalent
+/// invocations produce equal identities without any canonicalization
+/// step that could be forgotten.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a task identity is exactly its target and discriminator: a new component must break every constructor"
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TaskId {
+    /// The target function's canonical identity.
+    pub target: FunctionKey,
+    /// What distinguishes this task from the target's other tasks.
+    pub discriminator: TaskDiscriminator,
+}
+
+impl fmt::Display for TaskId {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            target,
+            discriminator,
+        } = self;
+        write!(f, "{}#{}", target.qualified(), discriminator.name())
+    }
+}
+
+/// One fully validated execution request (ARCHITECTURE Section 4.4).
+///
+/// Nothing about a task remains to be discovered: the target is
+/// already proven active, the contract sets are already non-empty and
+/// prefix-checked, and the identity is derived at construction so it
+/// cannot disagree with the target or the scope it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Task {
+    /// The task's stable identity.
+    id: TaskId,
+    /// The target function.
+    target: TargetFunction,
+    /// The contract scope, which determines the mode.
+    scope: TaskScope,
+}
+
+impl Task {
+    /// Builds one fully validated execution request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a contract set in the scope names a
+    /// function other than the target.
+    #[inline]
+    pub fn new(target: TargetFunction, scope: TaskScope) -> Result<Self, Error> {
+        for (class, contract) in scope.contract_targets() {
+            if contract != target.key() {
+                return Err(Error::ForeignContract {
+                    target: target.key().qualified(),
+                    contract: contract.qualified(),
+                    class,
+                });
+            }
+        }
+        let id = TaskId {
+            target: target.key().clone(),
+            discriminator: scope.discriminator(),
+        };
+        Ok(Self { id, target, scope })
+    }
+
+    /// The task's stable identity.
+    #[inline]
+    #[must_use]
+    pub const fn id(&self) -> &TaskId {
+        &self.id
+    }
+
+    /// The target function.
+    #[inline]
+    #[must_use]
+    pub const fn target(&self) -> &TargetFunction {
+        &self.target
+    }
+
+    /// The contract scope.
+    #[inline]
+    #[must_use]
+    pub const fn scope(&self) -> &TaskScope {
+        &self.scope
+    }
+
+    /// The verification mode this task belongs to.
+    #[inline]
+    #[must_use]
+    pub const fn mode(&self) -> Mode {
+        self.scope.mode()
+    }
+}
+
+/// One bounded capture of a child stream (IDEA Section 7).
+///
+/// The retained bytes and the total the child produced are one fact
+/// each; truncation is derived from their difference rather than
+/// stored, so a capture that claims to be complete while retaining
+/// less than it saw cannot exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capture {
+    /// The retained prefix of the stream.
+    retained: String,
+    /// The total number of bytes the child produced.
+    total_bytes: u64,
+}
+
+impl Capture {
+    /// Records one bounded capture.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the retained text is longer than
+    /// [`MAX_CAPTURE_BYTES`] or the claimed total is below what was
+    /// retained.
+    #[inline]
+    pub fn new(retained: &str, total_bytes: u64) -> Result<Self, Error> {
+        Self::with_limit(retained, total_bytes, MAX_CAPTURE_BYTES)
+    }
+
+    /// Records one bounded structured-document capture.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the retained text is longer than
+    /// [`MAX_STRUCTURED_CAPTURE_BYTES`] or the claimed total is below
+    /// what was retained.
+    #[inline]
+    pub fn structured(retained: &str, total_bytes: u64) -> Result<Self, Error> {
+        Self::with_limit(retained, total_bytes, MAX_STRUCTURED_CAPTURE_BYTES)
+    }
+
+    /// Records one capture under the named process-owned bound.
+    fn with_limit(retained: &str, total_bytes: u64, limit: usize) -> Result<Self, Error> {
+        if retained.len() > limit {
+            return Err(Error::TooLong {
+                domain: "capture length",
+                limit,
+                length: retained.len(),
+            });
+        }
+        if u64::try_from(retained.len()).is_ok_and(|length| length > total_bytes) {
+            return Err(Error::CaptureShrank {
+                retained: retained.len(),
+                total: total_bytes,
+            });
+        }
+        Ok(Self {
+            retained: retained.to_owned(),
+            total_bytes,
+        })
+    }
+
+    /// The retained prefix of the stream.
+    #[inline]
+    #[must_use]
+    pub fn retained(&self) -> &str {
+        &self.retained
+    }
+
+    /// The total number of bytes the child produced.
+    #[inline]
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// Whether the capture dropped bytes the child produced.
+    #[inline]
+    #[must_use]
+    pub fn is_truncated(&self) -> bool {
+        u64::try_from(self.retained.len()).is_ok_and(|length| length < self.total_bytes)
+    }
+}
+
+/// One bounded structured child result (ARCHITECTURE Section 4.4).
+///
+/// The observation carries no exit status: a child that exited
+/// unsuccessfully is recorded by the terminal state's typed failure,
+/// so a passing task cannot carry a failing exit.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "an observation is exactly its two bounded captures: a new component must break every constructor"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Observation {
+    /// The bounded capture of the child's standard output.
+    pub stdout: Capture,
+    /// The bounded capture of the child's standard error.
+    pub stderr: Capture,
+}
+
+/// One child exit that is not success.
+///
+/// Both carriers exclude zero, so a "failed" exit that actually
+/// succeeded is unrepresentable.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a child either exits with a code or dies on a signal: a third case must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FailedExit {
+    /// The child exited with a non-zero status code.
+    Code {
+        /// The status code.
+        code: NonZeroU8,
+    },
+    /// The child died on a signal.
+    Signal {
+        /// The signal number.
+        signal: NonZeroU8,
+    },
+}
+
+impl fmt::Display for FailedExit {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Code { code } => write!(f, "exit code {code}"),
+            Self::Signal { signal } => write!(f, "signal {signal}"),
+        }
+    }
+}
+
+/// One bounded diagnostic rendering kept as failure evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic(String);
+
+impl Diagnostic {
+    /// Records one diagnostic.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the rendering is empty or longer than
+    /// [`MAX_DIAGNOSTIC_BYTES`].
+    #[inline]
+    pub fn new(text: &str) -> Result<Self, Error> {
+        if text.is_empty() {
+            return Err(Error::Empty {
+                domain: "diagnostic",
+            });
+        }
+        if text.len() > MAX_DIAGNOSTIC_BYTES {
+            return Err(Error::TooLong {
+                domain: "diagnostic length",
+                limit: MAX_DIAGNOSTIC_BYTES,
+                length: text.len(),
+            });
+        }
+        Ok(Self(text.to_owned()))
+    }
+
+    /// The diagnostic text.
+    #[inline]
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Diagnostic {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Why one task failed (IDEA Sections 5.4 through 5.6).
+///
+/// Every counted reason carries a non-zero count, so a failure that
+/// counts nothing cannot be spelled and a caller never has to guard
+/// against a zero-survivor mutation failure or a zero-item coverage
+/// failure.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the per-task failure set is closed by IDEA Sections 5.4 through 5.6: adding one must break every match"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskFailure {
+    /// The child exited unsuccessfully.
+    ChildExit {
+        /// The child's unsuccessful exit.
+        exit: FailedExit,
+    },
+    /// The task selected no tests, so it proved nothing.
+    ZeroTestsSelected,
+    /// Required tests were skipped rather than run.
+    SkippedRequiredTests {
+        /// The number of skipped tests.
+        count: NonZeroU32,
+    },
+    /// The runner's result could not be parsed.
+    UnparseableResult {
+        /// The parser's rendered reason.
+        detail: Diagnostic,
+    },
+    /// Coverage items in the target's span were left uncovered.
+    UncoveredItems {
+        /// The number of uncovered items.
+        count: NonZeroU32,
+    },
+    /// Mutants attributed to the target survived.
+    SurvivingMutants {
+        /// The number of surviving mutants.
+        count: NonZeroU32,
+    },
+    /// Planned mutants reached no terminal outcome.
+    UnaccountedMutants {
+        /// The number of unaccounted mutants.
+        count: NonZeroU32,
+    },
+}
+
+impl TaskFailure {
+    /// The stable name used in diagnostics and evidence.
+    #[inline]
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match *self {
+            Self::ChildExit { .. } => "child-exit",
+            Self::ZeroTestsSelected => "zero-tests-selected",
+            Self::SkippedRequiredTests { .. } => "skipped-required-tests",
+            Self::UnparseableResult { .. } => "unparseable-result",
+            Self::UncoveredItems { .. } => "uncovered-items",
+            Self::SurvivingMutants { .. } => "surviving-mutants",
+            Self::UnaccountedMutants { .. } => "unaccounted-mutants",
+        }
+    }
+}
+
+/// Why one task never reached an observation (IDEA Section 5.7).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "fail-fast distinguishes cancelled from unstarted work: a third case must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Withheld {
+    /// The task was in flight and was cancelled after the first
+    /// decisive failure.
+    Cancelled,
+    /// The task was never admitted after the first decisive failure.
+    Unstarted,
+}
+
+impl Withheld {
+    /// The stable name used in diagnostics and evidence.
+    #[inline]
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::Unstarted => "unstarted",
+        }
+    }
+}
+
+/// One task's terminal state (ARCHITECTURE Section 4.4).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the terminal state set is closed by ARCHITECTURE Section 4.4: adding one must break every match"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalState {
+    /// Every selected test passed.
+    Passed {
+        /// The bounded child result.
+        observation: Observation,
+    },
+    /// The task failed for a typed reason.
+    Failed {
+        /// The bounded child result.
+        observation: Observation,
+        /// Why the task failed.
+        failure: TaskFailure,
+    },
+    /// The task reached no observation because fail-fast stopped it.
+    Withheld {
+        /// Whether the task was cancelled or never started.
+        reason: Withheld,
+    },
+}
+
+impl TerminalState {
+    /// Whether this state satisfies the task's requirement.
+    #[inline]
+    #[must_use]
+    pub const fn is_passed(&self) -> bool {
+        matches!(*self, Self::Passed { .. })
+    }
+
+    /// The stable name used in diagnostics and evidence.
+    #[inline]
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match *self {
+            Self::Passed { .. } => "passed",
+            Self::Failed { .. } => "failed",
+            Self::Withheld { reason } => reason.name(),
+        }
+    }
+}
+
+/// One task's state before it terminates.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a task is planned or running before it terminates: a third case must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PendingState {
+    /// The task is planned but not admitted.
+    Planned,
+    /// The task is admitted and in flight.
+    Running,
+}
+
+impl PendingState {
+    /// The stable name used in diagnostics and evidence.
+    #[inline]
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::Running => "running",
+        }
+    }
+}
+
+/// One task's state (ARCHITECTURE Section 4.4).
+///
+/// Terminal states are their own type, so a run summary can accept
+/// them and nothing else.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a task is either pending or terminal: a third case must break every match"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskState {
+    /// The task has not terminated.
+    Pending(PendingState),
+    /// The task has terminated.
+    Terminal(TerminalState),
+}
+
+impl TaskState {
+    /// The stable name used in diagnostics and evidence.
+    #[inline]
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Pending(pending) => pending.name(),
+            Self::Terminal(terminal) => terminal.name(),
+        }
+    }
+}
+
+/// One planned task together with the state it reached.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "an outcome is exactly a task and its terminal state: a new component must break every constructor"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskOutcome {
+    /// The planned task.
+    pub task: Task,
+    /// The state the task reached.
+    pub state: TerminalState,
+}
+
+/// The aggregate verdict of one invocation (ARCHITECTURE
+/// Section 4.4).
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the aggregate verdicts are closed by IDEA Sections 5.4 and 5.8: adding one must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AggregateVerdict {
+    /// No production function was targeted, so no function
+    /// verification was performed (IDEA Section 5.4).
+    EmptySelection,
+    /// Every planned task passed.
+    Passed,
+    /// At least one planned task did not pass.
+    Failed,
+}
+
+impl AggregateVerdict {
+    /// The stable name used in diagnostics and evidence.
+    #[inline]
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::EmptySelection => "empty_selection",
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// The canonical record of one invocation (ARCHITECTURE
+/// Section 4.4).
+///
+/// The plan and the observations are one keyed collection rather than
+/// two, so every planned task has exactly one terminal state by
+/// construction: there is no way to record an outcome for a task that
+/// was not planned, and no way to plan a task without recording its
+/// outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSummary {
+    /// The repository state the invocation read and verified.
+    snapshot: RepositorySnapshot,
+    /// The verification mode every task belongs to.
+    mode: Mode,
+    /// Every planned task and its terminal state, in canonical order.
+    outcomes: BTreeMap<TaskId, TaskOutcome>,
+}
+
+impl RunSummary {
+    /// Records one invocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when two outcomes claim one task identity or
+    /// a task was planned under a mode other than the summary's.
+    #[inline]
+    pub fn new(
+        snapshot: RepositorySnapshot,
+        mode: Mode,
+        outcomes: Vec<TaskOutcome>,
+    ) -> Result<Self, Error> {
+        let mut keyed: BTreeMap<TaskId, TaskOutcome> = BTreeMap::new();
+        for outcome in outcomes {
+            if outcome.task.mode() != mode {
+                return Err(Error::ForeignMode {
+                    summary: mode,
+                    task: outcome.task.mode(),
+                });
+            }
+            let key = outcome.task.id().clone();
+            if keyed.insert(key.clone(), outcome).is_some() {
+                return Err(Error::DuplicateTask {
+                    task: key.to_string(),
+                });
+            }
+        }
+        Ok(Self {
+            snapshot,
+            mode,
+            outcomes: keyed,
+        })
+    }
+
+    /// The repository state the invocation read and verified.
+    #[inline]
+    #[must_use]
+    pub const fn snapshot(&self) -> &RepositorySnapshot {
+        &self.snapshot
+    }
+
+    /// The verification mode every task belongs to.
+    #[inline]
+    #[must_use]
+    pub const fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// Every planned task and its terminal state, in canonical order.
+    #[inline]
+    pub fn outcomes(&self) -> impl Iterator<Item = &TaskOutcome> {
+        self.outcomes.values()
+    }
+
+    /// The number of planned tasks.
+    #[inline]
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.outcomes.len()
+    }
+
+    /// The aggregate verdict, computed from the terminal states.
+    ///
+    /// The verdict is derived rather than stored, so the summary
+    /// cannot disagree with itself and the summary alone determines
+    /// the verdict, as IDEA Section 5.8 requires.
+    #[inline]
+    #[must_use]
+    pub fn verdict(&self) -> AggregateVerdict {
+        if self.outcomes.is_empty() {
+            return AggregateVerdict::EmptySelection;
+        }
+        if self
+            .outcomes
+            .values()
+            .all(|outcome| outcome.state.is_passed())
+        {
+            AggregateVerdict::Passed
+        } else {
+            AggregateVerdict::Failed
+        }
+    }
+}
+
+/// Task and terminal-state tests grouped by contract function.
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "tests fail by panicking; the harness reports the message"
+)]
+#[expect(
+    clippy::single_call_fn,
+    reason = "each fixture helper names one plan component so the group bodies read as their contract"
+)]
+mod tests {
+    use crate::model::contract::{
+        BinaryKind, ClassTag, ContractPrefix, ContractSet, Property, RunnerBinaryId, TestBinaryId,
+        TestId, TestName, Unit,
+    };
+    use crate::model::function::{
+        CargoTarget, CfgActivity, FunctionId, FunctionKey, Identifier, ModulePath, Owner,
+        PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
+    };
+    use crate::model::repository::{
+        AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile, RepositoryPath,
+        RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolVersions, Version,
+    };
+    use crate::model::task::{Capture, Observation, Task, TaskScope, TerminalState};
+    use std::collections::BTreeSet;
+
+    /// The fixture Cargo target.
+    fn cargo_target() -> CargoTarget {
+        CargoTarget {
+            package: PackageName::parse("rust-test-isolator")
+                .expect("the fixture package must parse"),
+            name: TargetName::parse("rust-test-isolator").expect("the fixture target parses"),
+            kind: TargetKind::Library,
+        }
+    }
+
+    /// A function key in the `model` module with the given name.
+    fn key(name: &str) -> FunctionKey {
+        FunctionKey {
+            target: cargo_target(),
+            module_path: ModulePath::parse("model").expect("the fixture module must parse"),
+            owner: Owner::Free,
+            name: Identifier::parse(name).expect("the fixture name must parse"),
+        }
+    }
+
+    /// An active public target for the given key.
+    fn target(function: FunctionKey) -> TargetFunction {
+        TargetFunction::new(
+            FunctionId {
+                key: function,
+                file: RepositoryPath::parse("src/lib.rs").expect("the fixture path must parse"),
+                span: SourceRange::new(0, 32).expect("the fixture span must build"),
+            },
+            Visibility::PublicContract,
+            &CfgActivity::Active,
+        )
+        .expect("an active function is a valid target")
+    }
+
+    /// A contract set of one covered test for the given key.
+    fn contracts<Class>(function: &FunctionKey) -> ContractSet<Class>
+    where
+        Class: ClassTag,
+    {
+        let contract = Identifier::parse(function.name.text()).expect("the fixture name parses");
+        let name = format!(
+            "model::{}::{}::covers_the_contract",
+            Class::CLASS.module_name(),
+            function.name
+        );
+        ContractSet::new(
+            function.clone(),
+            ContractPrefix::<Class>::new(
+                ModulePath::parse("model").expect("the fixture module must parse"),
+                contract,
+            ),
+            vec![TestId {
+                binary: TestBinaryId {
+                    package: PackageName::parse("rust-test-isolator")
+                        .expect("the fixture package must parse"),
+                    target: TargetName::parse("rust-test-isolator")
+                        .expect("the fixture target parses"),
+                    kind: BinaryKind::Library,
+                    runner_id: RunnerBinaryId::parse("rust-test-isolator")
+                        .expect("the fixture binary ID parses"),
+                },
+                name: TestName::parse(&name).expect("the fixture test name must parse"),
+            }],
+        )
+        .expect("one covered test builds a contract set")
+    }
+
+    /// A default-mode scope for the given key.
+    fn test_scope(function: &FunctionKey) -> TaskScope {
+        TaskScope::Test {
+            unit: contracts::<Unit>(function),
+            property: contracts::<Property>(function),
+        }
+    }
+
+    /// A default-mode task for the given name.
+    fn task(name: &str) -> Task {
+        let function = key(name);
+        Task::new(target(function.clone()), test_scope(&function))
+            .expect("a scope naming its own target builds a task")
+    }
+
+    /// An empty bounded observation.
+    fn observation() -> Observation {
+        Observation {
+            stdout: Capture::new("", 0).expect("an empty capture records"),
+            stderr: Capture::new("", 0).expect("an empty capture records"),
+        }
+    }
+
+    /// A passing terminal state.
+    fn passed() -> TerminalState {
+        TerminalState::Passed {
+            observation: observation(),
+        }
+    }
+
+    /// The fixture repository snapshot.
+    fn snapshot() -> RepositorySnapshot {
+        let object_id = ObjectId::parse("0123456789abcdef0123456789abcdef01234567")
+            .expect("the fixture ID must parse");
+        RepositorySnapshot::new(
+            AbsolutePath::parse("/home/user/repo").expect("the fixture path must parse"),
+            object_id,
+            object_id,
+            Subdirectory::Root,
+            BuildConfiguration {
+                target: TargetTriple::parse("aarch64-apple-darwin")
+                    .expect("the fixture triple must parse"),
+                profile: Profile::Test,
+                features: FeatureSelection::Default,
+            },
+            BTreeSet::new(),
+            ToolVersions::new(vec![(
+                ToolName::Rustc,
+                Version::parse("1.97.0").expect("the fixture version must parse"),
+            )])
+            .expect("the fixture pins must build"),
+        )
+        .expect("the fixture snapshot must record")
+    }
+
+    /// The `Error` rendering contract.
+    mod error_display {
+        use crate::cli::Mode;
+        use crate::model::contract::TestClass;
+        use crate::model::task::Error;
+
+        #[test]
+        fn renders_a_job_limit_outside_the_ceiling() {
+            assert_eq!(
+                Error::JobLimit { limit: 2048 }.to_string(),
+                "job limit 2048 is outside 1 through 1024"
+            );
+        }
+
+        #[test]
+        fn renders_a_value_above_its_bound() {
+            assert_eq!(
+                Error::TooLong {
+                    domain: "diagnostic length",
+                    limit: 1024,
+                    length: 1025,
+                }
+                .to_string(),
+                "diagnostic length is 1025, above the limit of 1024"
+            );
+        }
+
+        #[test]
+        fn renders_an_empty_value() {
+            assert_eq!(
+                Error::Empty {
+                    domain: "diagnostic",
+                }
+                .to_string(),
+                "diagnostic must not be empty"
+            );
+        }
+
+        #[test]
+        fn renders_a_capture_that_claims_fewer_bytes_than_it_kept() {
+            assert_eq!(
+                Error::CaptureShrank {
+                    retained: 64,
+                    total: 32,
+                }
+                .to_string(),
+                "a capture retained 64 bytes but claims a total of 32"
+            );
+        }
+
+        #[test]
+        fn renders_a_contract_set_that_names_another_target() {
+            assert_eq!(
+                Error::ForeignContract {
+                    target: "model::double".to_owned(),
+                    contract: "model::triple".to_owned(),
+                    class: TestClass::Unit,
+                }
+                .to_string(),
+                "the unit contract set for model::triple cannot scope a task \
+                 targeting model::double"
+            );
+        }
+
+        #[test]
+        fn renders_a_repeated_task_identity() {
+            assert_eq!(
+                Error::DuplicateTask {
+                    task: "model::double#test".to_owned(),
+                }
+                .to_string(),
+                "two outcomes claim the task model::double#test"
+            );
+        }
+
+        #[test]
+        fn renders_a_task_planned_under_another_mode() {
+            assert_eq!(
+                Error::ForeignMode {
+                    summary: Mode::Coverage,
+                    task: Mode::Mutation,
+                }
+                .to_string(),
+                "a mutation task cannot appear in a coverage run summary"
+            );
+        }
+    }
+
+    /// The `JobLimit` rendering contract.
+    mod job_limit_display {
+        use crate::model::task::JobLimit;
+        use core::num::NonZeroUsize;
+
+        #[test]
+        fn renders_the_limit_as_its_number() {
+            let limit = JobLimit::new(NonZeroUsize::new(8).expect("eight is positive"))
+                .expect("a parallel limit builds");
+            assert_eq!(limit.to_string(), "8");
+        }
+    }
+
+    /// The `TaskDiscriminator::name` contract.
+    mod task_discriminator_name {
+        use crate::model::task::TaskDiscriminator;
+
+        #[test]
+        fn names_every_discriminator() {
+            assert_eq!(
+                [
+                    TaskDiscriminator::Test,
+                    TaskDiscriminator::CoverageUnit,
+                    TaskDiscriminator::CoverageProperty,
+                    TaskDiscriminator::Mutation,
+                ]
+                .map(TaskDiscriminator::name),
+                ["test", "coverage-unit", "coverage-property", "mutation"]
+            );
+        }
+    }
+
+    /// The `FailedExit` rendering contract.
+    mod failed_exit_display {
+        use crate::model::task::FailedExit;
+        use core::num::NonZeroU8;
+
+        #[test]
+        fn renders_a_non_zero_status_code() {
+            let exit = FailedExit::Code {
+                code: NonZeroU8::new(101).expect("one hundred one is positive"),
+            };
+            assert_eq!(exit.to_string(), "exit code 101");
+        }
+
+        #[test]
+        fn renders_a_terminating_signal() {
+            let exit = FailedExit::Signal {
+                signal: NonZeroU8::new(9).expect("nine is positive"),
+            };
+            assert_eq!(exit.to_string(), "signal 9");
+        }
+    }
+
+    /// The `Diagnostic::new` contract.
+    mod diagnostic_new {
+        use crate::model::task::{Diagnostic, Error, MAX_DIAGNOSTIC_BYTES};
+
+        #[test]
+        fn records_a_rendered_diagnostic() {
+            let diagnostic =
+                Diagnostic::new("unexpected end of JSON").expect("a diagnostic records");
+            assert_eq!(diagnostic.text(), "unexpected end of JSON");
+        }
+
+        #[test]
+        fn renders_back_to_the_recorded_text() {
+            let diagnostic =
+                Diagnostic::new("unexpected end of JSON").expect("a diagnostic records");
+            assert_eq!(diagnostic.to_string(), "unexpected end of JSON");
+        }
+
+        #[test]
+        fn records_the_longest_diagnostic() {
+            let longest = "a".repeat(MAX_DIAGNOSTIC_BYTES);
+            let diagnostic = Diagnostic::new(&longest).expect("the longest records");
+            assert_eq!(diagnostic.text(), longest);
+        }
+
+        #[test]
+        fn rejects_one_byte_past_the_longest_diagnostic() {
+            let length = MAX_DIAGNOSTIC_BYTES.wrapping_add(1);
+            assert_eq!(
+                Diagnostic::new(&"a".repeat(length)),
+                Err(Error::TooLong {
+                    domain: "diagnostic length",
+                    limit: MAX_DIAGNOSTIC_BYTES,
+                    length,
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_an_empty_diagnostic() {
+            assert_eq!(
+                Diagnostic::new(""),
+                Err(Error::Empty {
+                    domain: "diagnostic"
+                })
+            );
+        }
+    }
+
+    /// The `TaskFailure::name` contract.
+    mod task_failure_name {
+        use crate::model::task::{Diagnostic, FailedExit, TaskFailure};
+        use core::num::{NonZeroU8, NonZeroU32};
+
+        /// A positive count the fixtures require to be valid.
+        fn count() -> NonZeroU32 {
+            NonZeroU32::new(3).expect("three is positive")
+        }
+
+        #[test]
+        fn names_every_task_failure() {
+            let child_exit = TaskFailure::ChildExit {
+                exit: FailedExit::Code {
+                    code: NonZeroU8::new(101).expect("one hundred one is positive"),
+                },
+            };
+            let unparseable = TaskFailure::UnparseableResult {
+                detail: Diagnostic::new("unexpected end of JSON")
+                    .expect("the fixture diagnostic records"),
+            };
+            assert_eq!(
+                [
+                    child_exit.name(),
+                    TaskFailure::ZeroTestsSelected.name(),
+                    TaskFailure::SkippedRequiredTests { count: count() }.name(),
+                    unparseable.name(),
+                    TaskFailure::UncoveredItems { count: count() }.name(),
+                    TaskFailure::SurvivingMutants { count: count() }.name(),
+                    TaskFailure::UnaccountedMutants { count: count() }.name(),
+                ],
+                [
+                    "child-exit",
+                    "zero-tests-selected",
+                    "skipped-required-tests",
+                    "unparseable-result",
+                    "uncovered-items",
+                    "surviving-mutants",
+                    "unaccounted-mutants",
+                ]
+            );
+        }
+    }
+
+    /// The `Withheld::name` contract.
+    mod withheld_name {
+        use crate::model::task::Withheld;
+
+        #[test]
+        fn names_every_withholding_reason() {
+            assert_eq!(
+                [Withheld::Cancelled, Withheld::Unstarted].map(Withheld::name),
+                ["cancelled", "unstarted"]
+            );
+        }
+    }
+
+    /// The `TerminalState::name` contract.
+    mod terminal_state_name {
+        use super::{observation, passed};
+        use crate::model::task::{TaskFailure, TerminalState, Withheld};
+
+        #[test]
+        fn names_every_terminal_state() {
+            let failed = TerminalState::Failed {
+                observation: observation(),
+                failure: TaskFailure::ZeroTestsSelected,
+            };
+            let withheld = TerminalState::Withheld {
+                reason: Withheld::Cancelled,
+            };
+            assert_eq!(
+                [passed().name(), failed.name(), withheld.name()],
+                ["passed", "failed", "cancelled"]
+            );
+        }
+    }
+
+    /// The `PendingState::name` contract.
+    mod pending_state_name {
+        use crate::model::task::PendingState;
+
+        #[test]
+        fn names_every_pending_state() {
+            assert_eq!(
+                [PendingState::Planned, PendingState::Running].map(PendingState::name),
+                ["planned", "running"]
+            );
+        }
+    }
+
+    /// The `TaskState::name` contract.
+    mod task_state_name {
+        use super::passed;
+        use crate::model::task::{PendingState, TaskState};
+
+        #[test]
+        fn names_a_pending_state_through_its_pending_reason() {
+            assert_eq!(TaskState::Pending(PendingState::Running).name(), "running");
+        }
+
+        #[test]
+        fn names_a_terminal_state_through_its_terminal_reason() {
+            assert_eq!(TaskState::Terminal(passed()).name(), "passed");
+        }
+    }
+
+    /// The `AggregateVerdict::name` contract.
+    mod aggregate_verdict_name {
+        use crate::model::task::AggregateVerdict;
+
+        #[test]
+        fn names_every_aggregate_verdict() {
+            assert_eq!(
+                [
+                    AggregateVerdict::EmptySelection,
+                    AggregateVerdict::Passed,
+                    AggregateVerdict::Failed,
+                ]
+                .map(AggregateVerdict::name),
+                ["empty_selection", "passed", "failed"]
+            );
+        }
+    }
+
+    /// The `JobLimit::new` contract.
+    mod job_limit_new {
+        use crate::model::task::{Error, JobLimit, MAX_JOBS};
+        use core::num::NonZeroUsize;
+
+        /// A non-zero count the fixtures require to be valid.
+        fn jobs(count: usize) -> NonZeroUsize {
+            NonZeroUsize::new(count).expect("the fixture count must be positive")
+        }
+
+        #[test]
+        fn accepts_the_serial_limit() {
+            let limit = JobLimit::new(jobs(1)).expect("a serial limit builds");
+            assert!(limit.is_serial());
+        }
+
+        #[test]
+        fn reports_a_higher_limit_as_parallel() {
+            let limit = JobLimit::new(jobs(8)).expect("a parallel limit builds");
+            assert!(!limit.is_serial());
+        }
+
+        #[test]
+        fn accepts_the_greatest_limit() {
+            let limit = JobLimit::new(jobs(usize::from(MAX_JOBS))).expect("the ceiling builds");
+            assert_eq!(limit.get(), MAX_JOBS);
+        }
+
+        #[test]
+        fn rejects_one_past_the_greatest_limit() {
+            let over = usize::from(MAX_JOBS).wrapping_add(1);
+            assert_eq!(
+                JobLimit::new(jobs(over)),
+                Err(Error::JobLimit { limit: over })
+            );
+        }
+
+        #[test]
+        fn rejects_a_limit_above_the_narrow_carrier() {
+            let over = usize::from(u16::MAX).wrapping_add(1);
+            assert_eq!(
+                JobLimit::new(jobs(over)),
+                Err(Error::JobLimit { limit: over })
+            );
+        }
+    }
+
+    /// The `TaskScope::mode` and `TaskScope::discriminator` contracts.
+    mod task_scope_mode {
+        use super::{contracts, key, test_scope};
+        use crate::cli::Mode;
+        use crate::model::contract::{Property, Unit};
+        use crate::model::task::{TaskDiscriminator, TaskScope};
+
+        #[test]
+        fn a_default_scope_is_the_test_mode() {
+            let scope = test_scope(&key("double"));
+            assert_eq!(scope.mode(), Mode::Test);
+            assert_eq!(scope.discriminator(), TaskDiscriminator::Test);
+        }
+
+        #[test]
+        fn a_unit_coverage_scope_is_the_coverage_mode() {
+            let scope = TaskScope::CoverageUnit {
+                unit: contracts::<Unit>(&key("double")),
+            };
+            assert_eq!(scope.mode(), Mode::Coverage);
+            assert_eq!(scope.discriminator(), TaskDiscriminator::CoverageUnit);
+        }
+
+        #[test]
+        fn a_property_coverage_scope_is_the_coverage_mode() {
+            let scope = TaskScope::CoverageProperty {
+                property: contracts::<Property>(&key("double")),
+            };
+            assert_eq!(scope.mode(), Mode::Coverage);
+            assert_eq!(scope.discriminator(), TaskDiscriminator::CoverageProperty);
+        }
+
+        #[test]
+        fn the_two_coverage_scopes_of_one_target_have_distinct_discriminators() {
+            let function = key("double");
+            let unit = TaskScope::CoverageUnit {
+                unit: contracts::<Unit>(&function),
+            };
+            let property = TaskScope::CoverageProperty {
+                property: contracts::<Property>(&function),
+            };
+            assert_ne!(unit.discriminator(), property.discriminator());
+        }
+
+        #[test]
+        fn a_mutation_scope_is_the_mutation_mode() {
+            let scope = TaskScope::Mutation {
+                unit: contracts::<Unit>(&key("double")),
+            };
+            assert_eq!(scope.mode(), Mode::Mutation);
+            assert_eq!(scope.discriminator(), TaskDiscriminator::Mutation);
+        }
+    }
+
+    /// The `Task::new` contract.
+    mod task_new {
+        use super::{contracts, key, target, test_scope};
+        use crate::model::contract::{Property, TestClass, Unit};
+        use crate::model::task::{Error, Task, TaskDiscriminator, TaskScope};
+
+        #[test]
+        fn derives_the_identity_from_the_target_and_the_scope() {
+            let function = key("double");
+            let built = Task::new(target(function.clone()), test_scope(&function))
+                .expect("a scope naming its own target builds a task");
+            assert_eq!(built.id().target, function);
+            assert_eq!(built.id().discriminator, TaskDiscriminator::Test);
+            assert_eq!(built.target().key(), &function);
+            assert_eq!(built.scope().discriminator(), TaskDiscriminator::Test);
+        }
+
+        #[test]
+        fn accepts_a_unit_coverage_contract_for_its_target() {
+            let function = key("double");
+            let scope = TaskScope::CoverageUnit {
+                unit: contracts::<Unit>(&function),
+            };
+
+            let built = Task::new(target(function), scope)
+                .expect("a unit coverage contract naming its target must build");
+            assert_eq!(built.id().discriminator, TaskDiscriminator::CoverageUnit);
+        }
+
+        #[test]
+        fn accepts_a_property_coverage_contract_for_its_target() {
+            let function = key("double");
+            let scope = TaskScope::CoverageProperty {
+                property: contracts::<Property>(&function),
+            };
+
+            let built = Task::new(target(function), scope)
+                .expect("a property coverage contract naming its target must build");
+            assert_eq!(
+                built.id().discriminator,
+                TaskDiscriminator::CoverageProperty
+            );
+        }
+
+        #[test]
+        fn renders_the_identity_with_its_discriminator() {
+            let function = key("double");
+            let built = Task::new(target(function.clone()), test_scope(&function))
+                .expect("a scope naming its own target builds a task");
+            assert_eq!(built.id().to_string(), "model::double#test");
+        }
+
+        #[test]
+        fn rejects_a_unit_contract_naming_another_function() {
+            let function = key("double");
+            let scope = TaskScope::Test {
+                unit: contracts::<Unit>(&key("triple")),
+                property: contracts::<Property>(&function),
+            };
+            assert_eq!(
+                Task::new(target(function), scope),
+                Err(Error::ForeignContract {
+                    target: "model::double".to_owned(),
+                    contract: "model::triple".to_owned(),
+                    class: TestClass::Unit,
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_property_contract_naming_another_function() {
+            let function = key("double");
+            let scope = TaskScope::Test {
+                unit: contracts::<Unit>(&function),
+                property: contracts::<Property>(&key("triple")),
+            };
+            assert_eq!(
+                Task::new(target(function), scope),
+                Err(Error::ForeignContract {
+                    target: "model::double".to_owned(),
+                    contract: "model::triple".to_owned(),
+                    class: TestClass::Property,
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_mutation_contract_naming_another_function() {
+            let function = key("double");
+            let scope = TaskScope::Mutation {
+                unit: contracts::<Unit>(&key("triple")),
+            };
+            assert_eq!(
+                Task::new(target(function), scope),
+                Err(Error::ForeignContract {
+                    target: "model::double".to_owned(),
+                    contract: "model::triple".to_owned(),
+                    class: TestClass::Unit,
+                })
+            );
+        }
+    }
+
+    /// The `Capture::new` contract.
+    mod capture_new {
+        use crate::model::task::{Capture, Error, MAX_CAPTURE_BYTES};
+
+        #[test]
+        fn records_a_complete_capture_as_untruncated() {
+            let capture = Capture::new("output", 6).expect("a complete capture records");
+            assert!(!capture.is_truncated());
+            assert_eq!(capture.retained(), "output");
+        }
+
+        #[test]
+        fn records_a_dropped_tail_as_truncated() {
+            let capture = Capture::new("out", 4096).expect("a truncated capture records");
+            assert!(capture.is_truncated());
+            assert_eq!(capture.total_bytes(), 4096);
+        }
+
+        #[test]
+        fn records_an_empty_stream() {
+            let capture = Capture::new("", 0).expect("an empty capture records");
+            assert!(!capture.is_truncated());
+        }
+
+        #[test]
+        fn rejects_a_total_below_what_was_retained() {
+            assert_eq!(
+                Capture::new("output", 3),
+                Err(Error::CaptureShrank {
+                    retained: 6,
+                    total: 3
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_one_byte_past_the_retention_bound() {
+            let length = MAX_CAPTURE_BYTES.wrapping_add(1);
+            let over = "a".repeat(length);
+            assert_eq!(
+                Capture::new(&over, u64::MAX),
+                Err(Error::TooLong {
+                    domain: "capture length",
+                    limit: MAX_CAPTURE_BYTES,
+                    length,
+                })
+            );
+        }
+
+        #[test]
+        fn gives_structured_documents_a_separate_larger_bound() {
+            let length = MAX_CAPTURE_BYTES.wrapping_add(1);
+            let document = "a".repeat(length);
+            let total = u64::try_from(length).expect("the length must convert");
+
+            let capture = Capture::structured(&document, total)
+                .expect("the document fits the structured bound");
+
+            assert_eq!(capture.retained().len(), length);
+        }
+    }
+
+    /// The `RunSummary::new` and `RunSummary::verdict` contracts.
+    mod run_summary_new {
+        use super::{contracts, key, observation, passed, snapshot, target, task};
+        use crate::cli::Mode;
+        use crate::model::contract::Unit;
+        use crate::model::task::{
+            AggregateVerdict, Error, FailedExit, RunSummary, Task, TaskFailure, TaskOutcome,
+            TaskScope, TerminalState, Withheld,
+        };
+        use core::num::{NonZeroU8, NonZeroU32};
+
+        /// A failing terminal state carrying a non-zero count.
+        fn failed() -> TerminalState {
+            TerminalState::Failed {
+                observation: observation(),
+                failure: TaskFailure::SurvivingMutants {
+                    count: NonZeroU32::new(1).expect("one is positive"),
+                },
+            }
+        }
+
+        #[test]
+        fn an_empty_plan_reports_an_empty_selection() {
+            let summary =
+                RunSummary::new(snapshot(), Mode::Test, Vec::new()).expect("an empty plan records");
+            assert_eq!(summary.verdict(), AggregateVerdict::EmptySelection);
+        }
+
+        #[test]
+        fn a_plan_whose_tasks_all_passed_reports_a_pass() {
+            let summary = RunSummary::new(
+                snapshot(),
+                Mode::Test,
+                vec![TaskOutcome {
+                    task: task("double"),
+                    state: passed(),
+                }],
+            )
+            .expect("one passing task records");
+            assert_eq!(summary.snapshot().root().to_string(), "/home/user/repo");
+            assert_eq!(summary.mode(), Mode::Test);
+            assert_eq!(summary.count(), 1);
+            assert_eq!(summary.verdict(), AggregateVerdict::Passed);
+        }
+
+        #[test]
+        fn one_failing_task_fails_the_aggregate() {
+            let summary = RunSummary::new(
+                snapshot(),
+                Mode::Test,
+                vec![
+                    TaskOutcome {
+                        task: task("double"),
+                        state: passed(),
+                    },
+                    TaskOutcome {
+                        task: task("triple"),
+                        state: failed(),
+                    },
+                ],
+            )
+            .expect("two tasks record");
+            assert_eq!(summary.verdict(), AggregateVerdict::Failed);
+        }
+
+        #[test]
+        fn a_cancelled_task_fails_the_aggregate() {
+            let summary = RunSummary::new(
+                snapshot(),
+                Mode::Test,
+                vec![TaskOutcome {
+                    task: task("double"),
+                    state: TerminalState::Withheld {
+                        reason: Withheld::Cancelled,
+                    },
+                }],
+            )
+            .expect("one withheld task records");
+            assert_eq!(summary.verdict(), AggregateVerdict::Failed);
+        }
+
+        #[test]
+        fn an_unstarted_task_fails_the_aggregate() {
+            let summary = RunSummary::new(
+                snapshot(),
+                Mode::Test,
+                vec![TaskOutcome {
+                    task: task("double"),
+                    state: TerminalState::Withheld {
+                        reason: Withheld::Unstarted,
+                    },
+                }],
+            )
+            .expect("one withheld task records");
+            assert_eq!(summary.verdict(), AggregateVerdict::Failed);
+        }
+
+        #[test]
+        fn orders_outcomes_canonically_regardless_of_input_order() {
+            let build = |outcomes: Vec<TaskOutcome>| {
+                RunSummary::new(snapshot(), Mode::Test, outcomes).expect("two tasks record")
+            };
+            let first = TaskOutcome {
+                task: task("alpha"),
+                state: passed(),
+            };
+            let second = TaskOutcome {
+                task: task("beta"),
+                state: passed(),
+            };
+            let forward = build(vec![first.clone(), second.clone()]);
+            let reversed = build(vec![second, first]);
+            assert_eq!(
+                forward.outcomes().collect::<Vec<&TaskOutcome>>(),
+                reversed.outcomes().collect::<Vec<&TaskOutcome>>()
+            );
+        }
+
+        #[test]
+        fn rejects_two_outcomes_for_one_task() {
+            assert_eq!(
+                RunSummary::new(
+                    snapshot(),
+                    Mode::Test,
+                    vec![
+                        TaskOutcome {
+                            task: task("double"),
+                            state: passed(),
+                        },
+                        TaskOutcome {
+                            task: task("double"),
+                            state: failed(),
+                        },
+                    ],
+                ),
+                Err(Error::DuplicateTask {
+                    task: "model::double#test".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_task_planned_under_another_mode() {
+            let function = key("double");
+            let mutation = Task::new(
+                target(function.clone()),
+                TaskScope::Mutation {
+                    unit: contracts::<Unit>(&function),
+                },
+            )
+            .expect("a scope naming its own target builds a task");
+            assert_eq!(
+                RunSummary::new(
+                    snapshot(),
+                    Mode::Test,
+                    vec![TaskOutcome {
+                        task: mutation,
+                        state: passed(),
+                    }],
+                ),
+                Err(Error::ForeignMode {
+                    summary: Mode::Test,
+                    task: Mode::Mutation,
+                })
+            );
+        }
+
+        #[test]
+        fn a_child_exit_failure_carries_a_non_zero_status() {
+            let failure = TaskFailure::ChildExit {
+                exit: FailedExit::Code {
+                    code: NonZeroU8::new(101).expect("one hundred and one is positive"),
+                },
+            };
+            assert_eq!(failure.name(), "child-exit");
+        }
+    }
+}

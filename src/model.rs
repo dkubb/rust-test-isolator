@@ -33,3 +33,8 @@ pub mod function;
 /// Section 4.3).
 #[path = "model/contract.rs"]
 pub mod contract;
+
+/// Verification tasks, terminal states, and the aggregate verdict
+/// (ARCHITECTURE Section 4.4).
+#[path = "model/task.rs"]
+pub mod task;
