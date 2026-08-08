@@ -17,6 +17,9 @@ pub mod evidence;
 /// The failure taxonomy of ARCHITECTURE Section 11.2.
 pub mod failure;
 
+/// The repository and selector adapter of ARCHITECTURE Section 6.
+pub mod git;
+
 /// The validated domain types of ARCHITECTURE Section 4.
 pub mod model;
 

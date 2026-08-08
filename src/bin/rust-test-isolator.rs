@@ -27,6 +27,7 @@ use proc_macro2 as _;
 #[cfg(test)]
 use proptest as _;
 use syn as _;
+use tempfile as _;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
