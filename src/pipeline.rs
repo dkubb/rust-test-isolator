@@ -66,8 +66,8 @@ use crate::git::resolve::{after_tree, snapshot_tree};
 use crate::git::snapshot::{self, RecordedInputs};
 use crate::model::function::{PackageName, TargetFunction};
 use crate::model::repository::{
-    AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile, RepositoryPath,
-    RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolVersions, Version,
+    AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile, RepositorySnapshot,
+    Subdirectory, TargetTriple, ToolName, ToolVersions, Version,
 };
 use crate::model::selector::{self, ResolvedChange, Selector};
 use crate::model::task::{JobLimit, RunSummary, Task, TaskId, TaskOutcome, TerminalState};
@@ -417,32 +417,29 @@ pub fn run(request: &Request, directory: &Path) -> Result<Report, Error> {
         )
         .and_then(
             |(executor, git, owned, selector, root, inputs, versions, snapshot, change)| {
-                discovered(&git, &executor, directory, &root, &change).map(|discovery| {
-                    (
-                        executor, git, owned, selector, inputs, versions, snapshot, discovery,
+                discovered(&git, &executor, directory, &root, &change).and_then(|discovery| {
+                    verified(
+                        executor,
+                        directory,
+                        owned.path(),
+                        discovery.discovery(),
+                        &versions,
+                        request,
                     )
-                })
-            },
-        )
-        .and_then(
-            |(executor, git, owned, selector, inputs, versions, snapshot, discovery)| {
-                verified(
-                    executor,
-                    directory,
-                    owned.path(),
-                    &discovery,
-                    &versions,
-                    request,
-                )
-                .map(|outcomes| (git, owned, selector, inputs, snapshot, discovery, outcomes))
-            },
-        )
-        .and_then(
-            |(git, owned, selector, inputs, snapshot, discovery, outcomes)| {
-                let summary = summary(snapshot, request.mode, outcomes);
-                stability(&git, inputs).and_then(|stability| {
-                    finalize_owned(owned).map(|removed| {
-                        render(&selector, request, &discovery, summary, stability, &removed)
+                    .and_then(|outcomes| {
+                        let summary = summary(snapshot, request.mode, outcomes);
+                        stability(&git, inputs).and_then(|stability| {
+                            finalize_owned(owned).map(|removed| {
+                                render(
+                                    &selector,
+                                    request,
+                                    discovery.discovery(),
+                                    summary,
+                                    stability,
+                                    &removed,
+                                )
+                            })
+                        })
                     })
                 })
             },
@@ -506,38 +503,59 @@ fn finalize_owned_with(
     Ok(path)
 }
 
-/// The discovered targets of one resolved change.
+/// One discovery result and the exact after snapshot it read.
+#[derive(Debug)]
+struct CapturedDiscovery<'runner> {
+    /// The pure target and module-function model.
+    discovery: Discovery,
+    /// The same identity-coupled source reader used by discovery.
+    #[expect(dead_code, reason = "the next C0 atom dispatches coverage mode")]
+    snapshot: TreeSources<'runner>,
+}
+
+impl CapturedDiscovery<'_> {
+    /// The pure discovered model.
+    #[inline]
+    #[must_use]
+    const fn discovery(&self) -> &Discovery {
+        &self.discovery
+    }
+}
+
+/// The discovered targets and captured sources of one resolved change.
 #[expect(
     clippy::return_and_then,
     reason = "the success closure is the observable configuration-stage transition"
 )]
-fn discovered(
-    git: &dyn Runner,
+fn discovered<'runner>(
+    git: &'runner dyn Runner,
     executor: &dyn Executor,
     directory: &Path,
     root: &AbsolutePath,
     change: &ResolvedChange,
-) -> Result<Discovery, Error> {
+) -> Result<CapturedDiscovery<'runner>, Error> {
     let context = metadata::acquire(executor, directory, Path::new(&root.to_string()))
         .map_err(|source| Error::Workspace { source })?;
     let dispatch = change.dispatch();
     let before = snapshot_tree(dispatch.before());
     let after = after_tree(dispatch.after());
-    let sources = TreeSources::new(git, before, after);
+    let snapshot = TreeSources::new(git, before, after);
     configurations(executor, directory, &context.features).and_then(|configurations| {
-        let before_source = |path: &RepositoryPath| sources.before(path);
-        let after_source = |path: &RepositoryPath| sources.after(path);
-        let configured = |package: &PackageName| configurations.get(package);
         let index = ModuleIndex::from_sources(
             context.index.targets().cloned().collect(),
-            &before_source,
-            &after_source,
-            &configured,
+            &|path| snapshot.before(path),
+            &|path| snapshot.after(path),
+            &|package| configurations.get(package),
         )
         .map_err(|source| Error::Workspace {
             source: metadata::Error::Index { source },
         })?;
-        discover(change.changes(), &index, &sources, &configurations).map_err(discovery_error)
+        discover(change.changes(), &index, &snapshot, &configurations)
+            .map_err(discovery_error)
+            .map(|discovery| CapturedDiscovery {
+                discovery,
+                snapshot,
+            })
     })
 }
 
