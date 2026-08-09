@@ -70,6 +70,13 @@ pub enum Error {
         /// The typed process-boundary failure.
         source: process::Error,
     },
+    /// A second listing did not reproduce the intended candidate set.
+    Projection {
+        /// The attributed candidates intended for execution.
+        intended: Box<AttributedListing>,
+        /// The complete second listing and child provenance.
+        proof: Box<Listing>,
+    },
     /// The captured after tree has no UTF-8 source for a target.
     Source {
         /// The missing repository-relative path.
@@ -111,6 +118,12 @@ impl fmt::Display for Error {
             }
             Self::Parse { detail } => write!(f, "cargo-mutants listing is invalid: {detail}"),
             Self::Process { source } => write!(f, "cargo-mutants listing could not run: {source}"),
+            Self::Projection { intended, proof } => write!(
+                f,
+                "mutation selection projected {} intended candidates to {} listed candidates",
+                intended.candidates().len(),
+                proof.candidates().len()
+            ),
             Self::Source { path } => {
                 write!(f, "captured after tree has no UTF-8 source for {path}")
             }
@@ -143,6 +156,7 @@ impl error::Error for Error {
             | Self::EmptySelection
             | Self::Failed { .. }
             | Self::Parse { .. }
+            | Self::Projection { .. }
             | Self::Source { .. }
             | Self::Target { .. }
             | Self::Unattributed { .. } => None,
@@ -337,6 +351,37 @@ impl AttributedListing {
     }
 }
 
+/// One attributed candidate set proven exact by a second listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selection {
+    attributed: AttributedListing,
+    proof: Listing,
+    regex: String,
+}
+
+impl Selection {
+    /// The captured attribution and original listing provenance.
+    #[inline]
+    #[must_use]
+    pub const fn attributed(&self) -> &AttributedListing {
+        &self.attributed
+    }
+
+    /// The second listing that proved the selection exact.
+    #[inline]
+    #[must_use]
+    pub const fn proof(&self) -> &Listing {
+        &self.proof
+    }
+
+    /// The anchored expression accepted by the second listing.
+    #[inline]
+    #[must_use]
+    pub fn regex(&self) -> &str {
+        &self.regex
+    }
+}
+
 /// Attributes every listed candidate to exactly one captured target.
 ///
 /// # Errors
@@ -395,6 +440,64 @@ pub fn attribute(
     })
 }
 
+/// Proves an attributed candidate selection with a second exact list.
+///
+/// # Errors
+///
+/// Returns an error when selection rendering or the second child
+/// fails, or when the full candidate sets differ in any field.
+#[inline]
+pub fn prove_selection(
+    executor: &dyn Executor,
+    directory: &Path,
+    attributed: AttributedListing,
+) -> Result<Selection, Error> {
+    let names = attributed
+        .candidates()
+        .map(|(_target, candidate)| candidate.name())
+        .collect::<Vec<_>>();
+    let regex = exact_regex(&names)?;
+    let proof = acquire(
+        executor,
+        ChildRequest {
+            program: "cargo".to_owned(),
+            arguments: vec![
+                "mutants".to_owned(),
+                "--list".to_owned(),
+                "--json".to_owned(),
+                "--re".to_owned(),
+                regex.clone(),
+            ],
+            directory: directory.to_path_buf(),
+            environment: Vec::new(),
+            stdout_capture: StdoutCapture::Diagnostic,
+        },
+    )?;
+    let intended = attributed
+        .candidates()
+        .map(|(_target, candidate)| (candidate.name(), candidate))
+        .collect::<BTreeMap<_, _>>();
+    let projected = proof
+        .candidates()
+        .iter()
+        .map(|candidate| (candidate.name(), candidate))
+        .collect::<BTreeMap<_, _>>();
+    if intended.len() != attributed.candidates().len()
+        || projected.len() != proof.candidates().len()
+        || intended != projected
+    {
+        return Err(Error::Projection {
+            intended: Box::new(attributed),
+            proof: Box::new(proof),
+        });
+    }
+    Ok(Selection {
+        attributed,
+        proof,
+        regex,
+    })
+}
+
 /// Runs the pinned machine-readable cargo-mutants listing command.
 ///
 /// # Errors
@@ -403,17 +506,24 @@ pub fn attribute(
 /// or reports a listing outside the pinned schema.
 #[inline]
 pub fn list(executor: &dyn Executor, directory: &Path) -> Result<Listing, Error> {
-    let request = ChildRequest {
-        program: "cargo".to_owned(),
-        arguments: vec![
-            "mutants".to_owned(),
-            "--list".to_owned(),
-            "--json".to_owned(),
-        ],
-        directory: directory.to_path_buf(),
-        environment: Vec::new(),
-        stdout_capture: StdoutCapture::Diagnostic,
-    };
+    acquire(
+        executor,
+        ChildRequest {
+            program: "cargo".to_owned(),
+            arguments: vec![
+                "mutants".to_owned(),
+                "--list".to_owned(),
+                "--json".to_owned(),
+            ],
+            directory: directory.to_path_buf(),
+            environment: Vec::new(),
+            stdout_capture: StdoutCapture::Diagnostic,
+        },
+    )
+}
+
+/// Executes and projects one exact listing request.
+fn acquire(executor: &dyn Executor, request: ChildRequest) -> Result<Listing, Error> {
     let result = executor
         .execute(&request)
         .map_err(|source| Error::Process { source })?;
@@ -538,8 +648,8 @@ struct RawPosition {
 )]
 mod tests {
     use super::{
-        Candidate, Error as MutationError, RawCandidate, RawFunction, RawPosition, RawSpan,
-        attribute, exact_regex, list, parse,
+        AttributedListing, Candidate, Error as MutationError, RawCandidate, RawFunction,
+        RawPosition, RawSpan, attribute, exact_regex, list, parse, prove_selection,
     };
     use crate::git::command::{Completion as GitCompletion, Error as GitError, Runner};
     use crate::model::function::{
@@ -587,12 +697,13 @@ mod tests {
     }
 
     mod error_display {
-        use super::MutationError;
+        use super::{Fake, MutationError, attributed, list};
         use crate::model::repository::RepositoryPath;
         use crate::model::task::{FailedExit, Observation};
         use crate::process::{ChildRequest, Error as ProcessError, StdoutCapture};
+        use core::cell::RefCell;
         use core::num::NonZeroU8;
-        use std::path::PathBuf;
+        use std::path::{Path, PathBuf};
 
         #[test]
         fn renders_an_invalid_candidate() {
@@ -733,6 +844,29 @@ mod tests {
             assert_eq!(
                 rendered,
                 "cargo-mutants candidate `candidate` maps to no target"
+            );
+        }
+
+        #[test]
+        fn renders_a_selection_projection_failure() {
+            let proof = list(
+                &Fake {
+                    output: "[]",
+                    requests: RefCell::new(Vec::new()),
+                },
+                Path::new("/workspace"),
+            )
+            .expect("the empty proof listing must build");
+            let error = MutationError::Projection {
+                intended: Box::new(attributed()),
+                proof: Box::new(proof),
+            };
+
+            let rendered = error.to_string();
+
+            assert_eq!(
+                rendered,
+                "mutation selection projected 1 intended candidates to 0 listed candidates"
             );
         }
     }
@@ -1208,6 +1342,31 @@ mod tests {
         ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").expect("the tree must parse")
     }
 
+    fn attributed() -> AttributedListing {
+        use crate::git::blob::TreeSources;
+        use core::slice::from_ref;
+
+        let git = Captured;
+        let snapshot = TreeSources::new(&git, tree(), tree());
+        attribute(listed(), from_ref(&target("double_until")), &snapshot)
+            .expect("the exact candidate must attribute")
+    }
+
+    fn empty_attributed() -> AttributedListing {
+        use crate::git::blob::TreeSources;
+
+        let git = Captured;
+        let snapshot = TreeSources::new(&git, tree(), tree());
+        let listing = list(
+            &Fake {
+                output: "[]",
+                requests: RefCell::new(Vec::new()),
+            },
+            Path::new("/workspace"),
+        )
+        .expect("the empty listing must build");
+        attribute(listing, &[], &snapshot).expect("the empty attribution must build")
+    }
     mod attribute {
         use super::{
             ATTRIBUTION_JSON, Captured, Missing, MutationError, SOURCE, attribute, listed, target,
@@ -1311,6 +1470,77 @@ mod tests {
                     ),
                 })
             );
+        }
+    }
+
+    mod prove_selection {
+        use super::{
+            ATTRIBUTION_JSON, Fake, JSON, MutationError, RefusingFake, attributed,
+            empty_attributed, prove_selection,
+        };
+        use crate::process::Error as ProcessError;
+        use core::cell::RefCell;
+        use std::path::Path;
+
+        #[test]
+        fn proves_the_exact_selection_with_a_second_listing() {
+            let executor = Fake {
+                output: ATTRIBUTION_JSON,
+                requests: RefCell::new(Vec::new()),
+            };
+
+            let selection = prove_selection(&executor, Path::new("/workspace"), attributed())
+                .expect("the second listing must prove the selection");
+
+            assert_eq!(
+                selection.regex(),
+                "^(?:alpha/src/lib\\.rs:2:5: replace double_until \\-> u64 with 0)$"
+            );
+            assert_eq!(
+                selection.proof().request().rendered(),
+                format!("cargo mutants --list --json --re {}", selection.regex())
+            );
+            assert_eq!(selection.attributed().candidates().len(), 1);
+            assert_eq!(selection.proof().candidates().len(), 1);
+        }
+
+        #[test]
+        fn refuses_a_second_listing_with_different_candidates() {
+            let executor = Fake {
+                output: JSON,
+                requests: RefCell::new(Vec::new()),
+            };
+
+            let result = prove_selection(&executor, Path::new("/workspace"), attributed());
+
+            assert!(matches!(result, Err(MutationError::Projection { .. })));
+        }
+
+        #[test]
+        fn refuses_an_empty_global_selection() {
+            let executor = Fake {
+                output: "[]",
+                requests: RefCell::new(Vec::new()),
+            };
+
+            let result = prove_selection(&executor, Path::new("/workspace"), empty_attributed());
+
+            assert_eq!(result, Err(MutationError::EmptySelection));
+        }
+
+        #[test]
+        fn retains_a_global_proof_process_failure() {
+            let source = ProcessError::Spawn {
+                command: "cargo mutants --list --json --re candidate".to_owned(),
+                detail: "missing".to_owned(),
+            };
+            let executor = RefusingFake {
+                result: Err(source.clone()),
+            };
+
+            let result = prove_selection(&executor, Path::new("/workspace"), attributed());
+
+            assert_eq!(result, Err(MutationError::Process { source }));
         }
     }
 }
