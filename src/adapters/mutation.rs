@@ -49,6 +49,11 @@ pub enum Error {
         /// The duplicated exact cargo-mutants identity.
         candidate: String,
     },
+    /// One target appeared twice in a projection request.
+    DuplicateTarget {
+        /// The repeated structured target.
+        qualified: String,
+    },
     /// An empty exact regular expression would select all candidates.
     EmptySelection,
     /// The listing child exited unsuccessfully.
@@ -89,10 +94,24 @@ pub enum Error {
         /// The exact conversion refusal.
         detail: String,
     },
+    /// A target-specific second listing differed from its intended set.
+    TargetProjection {
+        /// The names intended for this target.
+        intended: Box<[String]>,
+        /// The complete second listing and child provenance.
+        proof: Box<Listing>,
+        /// The structured target being projected.
+        target: Box<FunctionKey>,
+    },
     /// One listed candidate mapped to no target.
     Unattributed {
         /// The candidate's exact cargo-mutants identity.
         candidate: String,
+    },
+    /// A proven candidate names a target outside the request.
+    UnrequestedTarget {
+        /// The foreign structured target.
+        qualified: String,
     },
 }
 
@@ -111,6 +130,9 @@ impl fmt::Display for Error {
             }
             Self::DuplicateSelection { candidate } => {
                 write!(f, "cargo-mutants candidate `{candidate}` is selected twice")
+            }
+            Self::DuplicateTarget { qualified } => {
+                write!(f, "mutation target {qualified} was requested twice")
             }
             Self::EmptySelection => write!(f, "an exact mutation selection cannot be empty"),
             Self::Failed { exit, request, .. } => {
@@ -134,8 +156,22 @@ impl fmt::Display for Error {
                     function.qualified()
                 )
             }
+            Self::TargetProjection {
+                intended,
+                proof,
+                target,
+            } => write!(
+                f,
+                "mutation target {} projected {} candidates to {} listed candidates",
+                target.qualified(),
+                intended.len(),
+                proof.candidates().len()
+            ),
             Self::Unattributed { candidate } => {
                 write!(f, "cargo-mutants candidate `{candidate}` maps to no target")
+            }
+            Self::UnrequestedTarget { qualified } => {
+                write!(f, "mutation candidate target {qualified} was not requested")
             }
         }
     }
@@ -153,13 +189,16 @@ impl error::Error for Error {
             Self::Ambiguous { .. }
             | Self::Candidate { .. }
             | Self::DuplicateSelection { .. }
+            | Self::DuplicateTarget { .. }
             | Self::EmptySelection
             | Self::Failed { .. }
             | Self::Parse { .. }
             | Self::Projection { .. }
             | Self::Source { .. }
             | Self::Target { .. }
-            | Self::Unattributed { .. } => None,
+            | Self::TargetProjection { .. }
+            | Self::Unattributed { .. }
+            | Self::UnrequestedTarget { .. } => None,
         }
     }
 }
@@ -379,6 +418,96 @@ impl Selection {
     #[must_use]
     pub fn regex(&self) -> &str {
         &self.regex
+    }
+}
+
+/// One target's explicit empty or independently proven candidate set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetSelection {
+    names: Vec<String>,
+    proof: TargetProof,
+    target: FunctionKey,
+}
+
+/// Evidence behind one target-specific candidate set.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the next proof atom constructs both states")
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TargetProof {
+    /// This target has no candidates and therefore no selection child.
+    Empty,
+    /// This target's exact regex reproduced every intended candidate.
+    Exact {
+        listing: Box<Listing>,
+        regex: String,
+    },
+}
+
+impl TargetSelection {
+    /// The exact candidate names in this target-specific set.
+    #[inline]
+    #[must_use]
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// The second listing, absent only for an explicit empty set.
+    #[inline]
+    #[must_use]
+    pub const fn proof(&self) -> Option<&Listing> {
+        match &self.proof {
+            TargetProof::Empty => None,
+            TargetProof::Exact { listing, .. } => Some(listing),
+        }
+    }
+
+    /// The proven regex, absent only for an explicit empty set.
+    #[inline]
+    #[must_use]
+    pub fn regex(&self) -> Option<&str> {
+        match &self.proof {
+            TargetProof::Empty => None,
+            TargetProof::Exact { regex, .. } => Some(regex),
+        }
+    }
+
+    /// The structured target this set belongs to.
+    #[inline]
+    #[must_use]
+    pub const fn target(&self) -> &FunctionKey {
+        &self.target
+    }
+}
+
+/// Every requested target paired with its own candidate proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetSelections {
+    source: Selection,
+    targets: Vec<TargetSelection>,
+}
+
+impl TargetSelections {
+    /// Finds one target's explicit candidate set.
+    #[inline]
+    #[must_use]
+    pub fn get(&self, target: &FunctionKey) -> Option<&TargetSelection> {
+        self.targets.iter().find(|found| found.target() == target)
+    }
+
+    /// The global listing proof these target projections partition.
+    #[inline]
+    #[must_use]
+    pub const fn source(&self) -> &Selection {
+        &self.source
+    }
+
+    /// Every target set in request order, including empty sets.
+    #[inline]
+    #[must_use]
+    pub fn targets(&self) -> &[TargetSelection] {
+        &self.targets
     }
 }
 
@@ -867,6 +996,55 @@ mod tests {
             assert_eq!(
                 rendered,
                 "mutation selection projected 1 intended candidates to 0 listed candidates"
+            );
+        }
+
+        #[test]
+        fn renders_a_duplicate_target() {
+            let error = MutationError::DuplicateTarget {
+                qualified: "double_until".to_owned(),
+            };
+
+            let rendered = error.to_string();
+
+            assert_eq!(rendered, "mutation target double_until was requested twice");
+        }
+
+        #[test]
+        fn renders_a_target_projection_failure() {
+            let proof = list(
+                &Fake {
+                    output: "[]",
+                    requests: RefCell::new(Vec::new()),
+                },
+                Path::new("/workspace"),
+            )
+            .expect("the empty proof listing must build");
+            let error = MutationError::TargetProjection {
+                intended: vec!["candidate".to_owned()].into_boxed_slice(),
+                proof: Box::new(proof),
+                target: Box::new(super::target("double_until").key().clone()),
+            };
+
+            let rendered = error.to_string();
+
+            assert_eq!(
+                rendered,
+                "mutation target double_until projected 1 candidates to 0 listed candidates"
+            );
+        }
+
+        #[test]
+        fn renders_an_unrequested_target() {
+            let error = MutationError::UnrequestedTarget {
+                qualified: "double_until".to_owned(),
+            };
+
+            let rendered = error.to_string();
+
+            assert_eq!(
+                rendered,
+                "mutation candidate target double_until was not requested"
             );
         }
     }
@@ -1367,6 +1545,70 @@ mod tests {
         .expect("the empty listing must build");
         attribute(listing, &[], &snapshot).expect("the empty attribution must build")
     }
+
+    mod target_selections {
+        use super::super::{TargetProof, TargetSelection, TargetSelections, prove_selection};
+        use super::{ATTRIBUTION_JSON, Fake, attributed, target};
+        use core::cell::RefCell;
+        use std::path::Path;
+
+        #[test]
+        fn retains_explicit_empty_and_exact_target_proofs() {
+            let source = prove_selection(
+                &Fake {
+                    output: ATTRIBUTION_JSON,
+                    requests: RefCell::new(Vec::new()),
+                },
+                Path::new("/workspace"),
+                attributed(),
+            )
+            .expect("the global selection must build");
+            let exact_target = target("double_until").key().clone();
+            let empty_target = target("triple_until").key().clone();
+            let names = source
+                .attributed()
+                .candidates()
+                .map(|(_target, candidate)| candidate.name().to_owned())
+                .collect::<Vec<_>>();
+            let empty = TargetSelection {
+                names: Vec::new(),
+                proof: TargetProof::Empty,
+                target: empty_target.clone(),
+            };
+            let exact = TargetSelection {
+                names: names.clone(),
+                proof: TargetProof::Exact {
+                    listing: Box::new(source.proof().clone()),
+                    regex: source.regex().to_owned(),
+                },
+                target: exact_target.clone(),
+            };
+
+            assert!(empty.names().is_empty());
+            assert!(empty.proof().is_none());
+            assert!(empty.regex().is_none());
+            assert_eq!(empty.target(), &empty_target);
+            assert_eq!(exact.names(), names);
+            assert_eq!(exact.proof(), Some(source.proof()));
+            assert_eq!(exact.regex(), Some(source.regex()));
+            assert_eq!(exact.target(), &exact_target);
+
+            let expected_source = source.clone();
+            let selections = TargetSelections {
+                source,
+                targets: vec![empty, exact],
+            };
+
+            assert_eq!(selections.source(), &expected_source);
+            assert_eq!(selections.targets().len(), 2);
+            assert_eq!(
+                selections.get(&exact_target).map(TargetSelection::names),
+                Some(names.as_slice())
+            );
+            assert!(selections.get(target("absent").key()).is_none());
+        }
+    }
+
     mod attribute {
         use super::{
             ATTRIBUTION_JSON, Captured, Missing, MutationError, SOURCE, attribute, listed, target,
