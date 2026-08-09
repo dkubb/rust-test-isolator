@@ -69,6 +69,20 @@ impl<'runner> TreeSources<'runner> {
             after,
         }
     }
+
+    /// The exact captured after-tree identity.
+    #[inline]
+    #[must_use]
+    pub const fn after_tree(&self) -> ObjectId {
+        self.after
+    }
+
+    /// The UTF-8 source at one path in that exact after tree.
+    #[inline]
+    #[must_use]
+    pub fn after_source(&self, path: &RepositoryPath) -> Option<String> {
+        read(self.runner, self.after, path)
+    }
 }
 
 impl Sources for TreeSources<'_> {
@@ -117,15 +131,15 @@ mod tests {
         fn reads_a_paths_text_from_the_after_tree() {
             let linear = Linear::build().expect("the scenario must build");
             let runner = ProcessRunner::new(linear.repo.path().to_path_buf());
-            let sources = TreeSources::new(
-                &runner,
-                tree(&linear.repo, "HEAD^1"),
-                tree(&linear.repo, "HEAD"),
+            let after = tree(&linear.repo, "HEAD");
+            let sources = TreeSources::new(&runner, tree(&linear.repo, "HEAD^1"), after);
+
+            let captured = (
+                sources.after_tree(),
+                sources.after_source(&path("alpha.txt")),
             );
 
-            let text = sources.after(&path("alpha.txt"));
-
-            assert_eq!(text.as_deref(), Some(ALPHA_CHANGED));
+            assert_eq!(captured, (after, Some(ALPHA_CHANGED.to_owned())));
         }
 
         #[test]
