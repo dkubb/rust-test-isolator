@@ -10,6 +10,10 @@
 #[path = "adapters/coverage.rs"]
 pub mod coverage;
 
+/// The cargo-mutants adapter (ARCHITECTURE Section 10.3).
+#[path = "adapters/mutation.rs"]
+pub mod mutation;
+
 /// The default test adapter (ARCHITECTURE Section 10.1).
 #[path = "adapters/nextest.rs"]
 pub mod nextest;
