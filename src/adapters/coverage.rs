@@ -45,13 +45,14 @@
 use crate::contracts::selection::{self, IGNORE_DEFAULT_FILTER, render};
 use crate::coverage::{self as coverage_model, TargetSpan};
 use crate::failure::FailureClass;
+use crate::git::blob::TreeSources;
 use crate::model::contract::TestId;
-use crate::model::repository::{AbsolutePath, ObjectId};
+use crate::model::repository::{AbsolutePath, ObjectId, RepositoryPath};
 use crate::model::task::{
     Diagnostic, FailedExit, Observation, Task, TaskFailure, TaskId, TaskOutcome, TaskScope,
     TerminalState, Withheld,
 };
-use crate::plan::CoveragePlan;
+use crate::plan::{CoveragePlan, task_root_name};
 use crate::process::{
     self, Cancellation, ChildRequest, ChildResult, Completion, Executor, StdoutCapture,
     cargo_environment,
@@ -60,6 +61,7 @@ use crate::scheduler::{RunnerFailure, TaskRunner, run_all};
 use core::error;
 use core::fmt;
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -109,6 +111,23 @@ pub enum Error {
     InvalidTopology {
         /// The exact overlap that was refused.
         detail: &'static str,
+    },
+    /// The captured after tree has no UTF-8 source for a target.
+    CapturedSource {
+        /// The target path missing from the exact snapshot.
+        path: RepositoryPath,
+    },
+    /// A derived absolute input path cannot enter the path model.
+    InputPath {
+        /// The exact derived path that was refused.
+        path: String,
+        /// The underlying path-model refusal.
+        detail: String,
+    },
+    /// A target's owned span does not address its captured source.
+    TargetSpan {
+        /// The exact span conversion refusal.
+        source: coverage_model::Error,
     },
     /// One task-owned directory could not be created.
     Directory {
@@ -160,11 +179,14 @@ impl Error {
         match self {
             Self::Child { source } => source.class(),
             Self::Selection { source } => source.class(),
+            Self::CapturedSource { .. } | Self::TargetSpan { .. } => FailureClass::Repository,
             Self::Coverage { .. }
             | Self::Directory { .. }
             | Self::Report { .. }
             | Self::RunFailed { .. } => FailureClass::Tooling,
-            Self::ForeignScope { .. } | Self::InvalidTopology { .. } => FailureClass::Internal,
+            Self::ForeignScope { .. } | Self::InputPath { .. } | Self::InvalidTopology { .. } => {
+                FailureClass::Internal
+            }
         }
     }
 
@@ -197,10 +219,13 @@ impl Error {
                 observation: *observation,
             }),
             Self::Child { .. }
+            | Self::CapturedSource { .. }
             | Self::Directory { .. }
             | Self::ForeignScope { .. }
+            | Self::InputPath { .. }
             | Self::InvalidTopology { .. }
-            | Self::Selection { .. } => None,
+            | Self::Selection { .. }
+            | Self::TargetSpan { .. } => None,
         }
     }
 }
@@ -214,6 +239,14 @@ impl fmt::Display for Error {
             Self::InvalidTopology { detail } => {
                 write!(f, "the coverage context has invalid topology: {detail}")
             }
+            Self::CapturedSource { path } => write!(
+                f,
+                "the captured after tree has no UTF-8 source for coverage target {path}"
+            ),
+            Self::InputPath { path, detail } => {
+                write!(f, "coverage input path {path} is unusable: {detail}")
+            }
+            Self::TargetSpan { source } | Self::Coverage { source, .. } => write!(f, "{source}"),
             Self::Directory { directory, detail } => write!(
                 f,
                 "the coverage directory {} could not be created: {detail}",
@@ -230,7 +263,6 @@ impl fmt::Display for Error {
                     observation.stderr().retained()
                 )
             }
-            Self::Coverage { source, .. } => write!(f, "{source}"),
             Self::Report {
                 command,
                 report,
@@ -260,9 +292,11 @@ impl error::Error for Error {
         match self {
             Self::Child { source } => Some(source),
             Self::Selection { source } => Some(source),
-            Self::Coverage { source, .. } => Some(source),
-            Self::Directory { .. }
+            Self::Coverage { source, .. } | Self::TargetSpan { source } => Some(source),
+            Self::CapturedSource { .. }
+            | Self::Directory { .. }
             | Self::ForeignScope { .. }
+            | Self::InputPath { .. }
             | Self::InvalidTopology { .. }
             | Self::Report { .. }
             | Self::RunFailed { .. } => None,
@@ -522,6 +556,42 @@ impl<E: Executor + Sync> TaskRunner for CoverageRunner<E> {
     expect(dead_code, reason = "the next C0 atom schedules this sealed execution")
 )]
 impl CoverageExecution {
+    /// Derives every task input from one exact captured after tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a target source is absent, its span does
+    /// not address those captured bytes, or derived roots overlap.
+    #[inline]
+    pub(crate) fn from_snapshot(
+        plan: CoveragePlan,
+        snapshot: &TreeSources<'_>,
+        workspace: &AbsolutePath,
+        owned: &AbsolutePath,
+    ) -> Result<Self, Error> {
+        let mut sources: BTreeMap<RepositoryPath, String> = BTreeMap::new();
+        let mut entries = Vec::with_capacity(plan.plan().len());
+        for task in plan.plan().tasks() {
+            let path = &task.target().id().file;
+            let text = match sources.entry(path.clone()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let source = snapshot
+                        .after_source(path)
+                        .ok_or_else(|| Error::CapturedSource { path: path.clone() })?;
+                    entry.insert(source)
+                }
+            };
+            let file = input_path(workspace, &path.to_string())?;
+            let root = input_path(owned, &task_root_name(task.id()))?;
+            let context = Context::new(workspace, &root)?;
+            let target = TargetSpan::of(file, text, task.target().id().span)
+                .map_err(|cause| Error::TargetSpan { source: cause })?;
+            entries.push((task.id().clone(), context, target));
+        }
+        Self::new(snapshot.after_tree(), plan, entries)
+    }
+
     /// Pairs every planned task with one disjoint execution input.
     ///
     /// # Errors
@@ -529,6 +599,13 @@ impl CoverageExecution {
     /// Returns an error when the input identities differ from the
     /// plan or any two tasks share an artifact root.
     #[inline]
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::single_call_fn,
+            reason = "captured construction delegates topology sealing once"
+        )
+    )]
     fn new(
         after_tree: ObjectId,
         plan: CoveragePlan,
@@ -590,6 +667,16 @@ impl CoverageExecution {
     pub(crate) fn input(&self, id: &TaskId) -> Option<&(Context, TargetSpan)> {
         self.inputs.get(id)
     }
+}
+
+/// Appends one validated relative rendering to a validated absolute
+/// root without consulting mutable filesystem state.
+fn input_path(root: &AbsolutePath, suffix: &str) -> Result<AbsolutePath, Error> {
+    let path = format!("{root}/{suffix}");
+    AbsolutePath::parse(&path).map_err(|source| Error::InputPath {
+        path,
+        detail: source.to_string(),
+    })
 }
 
 impl From<process::Error> for Error {
@@ -1449,6 +1536,8 @@ mod tests {
     mod display {
         use super::super::Error;
         use super::observation;
+        use crate::coverage::Error as CoverageError;
+        use crate::model::repository::RepositoryPath;
         use crate::model::task::FailedExit;
         use core::num::NonZeroU8;
         use std::path::PathBuf;
@@ -1487,6 +1576,129 @@ mod tests {
                 rendered,
                 "cargo llvm-cov reported success but its export \
                  /owned/report/coverage.json could not be read: missing report"
+            );
+        }
+
+        #[test]
+        fn renders_missing_captured_source() {
+            let error = Error::CapturedSource {
+                path: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
+            };
+
+            let rendered = error.to_string();
+
+            assert_eq!(
+                rendered,
+                "the captured after tree has no UTF-8 source for coverage target src/lib.rs"
+            );
+        }
+
+        #[test]
+        fn renders_an_unusable_input_path() {
+            let error = Error::InputPath {
+                path: "/workspace/..".to_owned(),
+                detail: "noncanonical".to_owned(),
+            };
+
+            let rendered = error.to_string();
+
+            assert_eq!(
+                rendered,
+                "coverage input path /workspace/.. is unusable: noncanonical"
+            );
+        }
+
+        #[test]
+        fn renders_an_invalid_target_span() {
+            let error = Error::TargetSpan {
+                source: CoverageError::Span {
+                    file: "/workspace/src/lib.rs".to_owned(),
+                    start: 0,
+                    end: 2,
+                },
+            };
+
+            let rendered = error.to_string();
+
+            assert_eq!(
+                rendered,
+                "the owned span 0..2 does not address the current /workspace/src/lib.rs"
+            );
+        }
+    }
+
+    mod class {
+        use super::super::Error;
+        use crate::coverage::Error as CoverageError;
+        use crate::failure::FailureClass;
+
+        #[test]
+        fn classifies_a_target_span_as_repository() {
+            let error = Error::TargetSpan {
+                source: CoverageError::Span {
+                    file: "/workspace/src/lib.rs".to_owned(),
+                    start: 0,
+                    end: 2,
+                },
+            };
+
+            let class = error.class();
+
+            assert_eq!(class, FailureClass::Repository);
+        }
+
+        #[test]
+        fn classifies_an_input_path_as_internal() {
+            let error = Error::InputPath {
+                path: "/workspace/..".to_owned(),
+                detail: "noncanonical".to_owned(),
+            };
+
+            let class = error.class();
+
+            assert_eq!(class, FailureClass::Internal);
+        }
+    }
+
+    mod source {
+        use super::super::Error;
+        use super::observation;
+        use crate::coverage::Error as CoverageError;
+        use core::error::Error as _;
+
+        #[test]
+        fn exposes_a_target_span_failure() {
+            let error = Error::TargetSpan {
+                source: CoverageError::Span {
+                    file: "/workspace/src/lib.rs".to_owned(),
+                    start: 0,
+                    end: 2,
+                },
+            };
+
+            let source = error.source().map(ToString::to_string);
+
+            assert_eq!(
+                source,
+                Some(
+                    "the owned span 0..2 does not address the current /workspace/src/lib.rs"
+                        .to_owned()
+                )
+            );
+        }
+
+        #[test]
+        fn exposes_a_coverage_failure() {
+            let error = Error::Coverage {
+                source: CoverageError::ExecutionCountOverflow,
+                observation: Box::new(observation()),
+            };
+
+            let source = error.source().map(ToString::to_string);
+
+            assert_eq!(
+                source,
+                Some("generated-function execution counts exceed u64::MAX".to_owned())
             );
         }
     }
@@ -1801,6 +2013,25 @@ mod tests {
         }
     }
 
+    mod input_path {
+        use super::super::{Error, input_path};
+        use super::absolute;
+
+        #[test]
+        fn refuses_a_noncanonical_suffix() {
+            let root = absolute("/workspace");
+            let expected = Error::InputPath {
+                path: "/workspace/..".to_owned(),
+                detail: "path segment is malformed: traversal components are not part of a canonical path"
+                    .to_owned(),
+            };
+
+            let result = input_path(&root, "..");
+
+            assert_eq!(result, Err(expected));
+        }
+    }
+
     mod coverage_execution {
         use super::super::{
             Context, CoverageExecution, CoverageFixtureExecutor, CoverageRunner, Error,
@@ -1808,20 +2039,23 @@ mod tests {
         use super::{absolute, context, expected_request, foreign_task, observation, plan, task};
         use crate::coverage::TargetSpan;
         use crate::failure::FailureClass;
-        use crate::model::repository::ObjectId;
+        use crate::git::blob::TreeSources;
+        use crate::git::command::{Completion as GitCompletion, Error as GitError, Runner};
+        use crate::model::repository::{AbsolutePath, MAX_PATH_BYTES, ObjectId, RepositoryPath};
         use crate::model::task::{
             Diagnostic, FailedExit, Task, TaskFailure, TaskId, TerminalState, Withheld,
         };
-        use crate::plan::CoveragePlan;
+        use crate::plan::{CoveragePlan, task_root_name};
         use crate::process::{
             Cancellation, ChildRequest, ChildResult, Completion, Error as ProcessError, Executor,
         };
         use crate::scheduler::{RunnerFailure, TaskRunner};
         use core::fmt;
+        use core::num::NonZeroI32;
         use core::num::NonZeroU8;
         use std::collections::BTreeSet;
         use std::fs;
-        use std::path::PathBuf;
+        use std::path::{Path, PathBuf};
         use std::sync::Mutex;
         use std::thread;
         use tempfile::{TempDir, tempdir};
@@ -1845,6 +2079,44 @@ mod tests {
         fn after_tree() -> ObjectId {
             ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
                 .expect("the after tree must parse")
+        }
+
+        /// A Git seam returning one optional captured source.
+        #[derive(Debug)]
+        struct Captured {
+            /// The source returned for every after-tree blob read.
+            source: Option<String>,
+        }
+
+        impl Runner for Captured {
+            fn run(&self, _arguments: &[&str]) -> Result<GitCompletion, GitError> {
+                self.source.as_ref().map_or_else(
+                    || {
+                        Ok(GitCompletion::Refused {
+                            code: NonZeroI32::MIN,
+                            stderr: "the captured source is absent".to_owned(),
+                        })
+                    },
+                    |source| {
+                        Ok(GitCompletion::Succeeded {
+                            stdout: source.clone(),
+                        })
+                    },
+                )
+            }
+
+            fn run_with_index(
+                &self,
+                _index_file: &Path,
+                arguments: &[&str],
+            ) -> Result<GitCompletion, GitError> {
+                self.run(arguments)
+            }
+        }
+
+        /// One concrete source carrier over the recording Git seam.
+        fn snapshot(runner: &Captured) -> TreeSources<'_> {
+            TreeSources::new(runner, after_tree(), after_tree())
         }
 
         /// A thread-safe executor writing one covered export per request.
@@ -1942,6 +2214,12 @@ mod tests {
                 .expect("the execution must build");
             let runner = CoverageRunner::new(execution, CoverageFixtureExecutor { result, export });
             (root, runner, task(true))
+        }
+
+        /// One valid absolute root that leaves no room for a derived suffix.
+        fn long_root() -> AbsolutePath {
+            let relative = "a/".repeat(2045);
+            absolute(format!("/{}", relative.trim_end_matches('/')))
         }
 
         #[test]
@@ -2158,6 +2436,135 @@ mod tests {
             let result = CoverageExecution::new(after_tree(), plan, entries);
 
             assert_eq!(result, Err(expected));
+        }
+
+        #[test]
+        fn derives_every_input_from_one_captured_after_snapshot() {
+            let owned_root = tempdir().expect("the owned root must build");
+            let owned = absolute(owned_root.path());
+            let workspace = absolute("/workspace");
+            let source = "x".repeat(32);
+            let git = Captured {
+                source: Some(source.clone()),
+            };
+            let captured = snapshot(&git);
+            let plan = plan();
+
+            let execution = CoverageExecution::from_snapshot(plan, &captured, &workspace, &owned)
+                .expect("captured sources must become isolated inputs");
+
+            assert_eq!(execution.after_tree(), captured.after_tree());
+            for task in execution.plan().plan().tasks() {
+                let (context, target) = execution
+                    .input(task.id())
+                    .expect("every planned task must retain one input");
+                let expected_target = TargetSpan::of(
+                    absolute("/workspace/src/lib.rs"),
+                    &source,
+                    task.target().id().span,
+                )
+                .expect("the expected target must build");
+                let expected_root = PathBuf::from(format!("{owned}/{}", task_root_name(task.id())));
+                assert_eq!(target, &expected_target);
+                assert_eq!(context.task_root, expected_root);
+            }
+        }
+
+        #[test]
+        fn refuses_a_target_absent_from_the_captured_after_snapshot() {
+            let owned = absolute("/owned");
+            let workspace = absolute("/workspace");
+            let path = RepositoryPath::parse("src/lib.rs").expect("the path must parse");
+            let expected = Error::CapturedSource { path };
+            let git = Captured { source: None };
+            let captured = snapshot(&git);
+
+            let error = CoverageExecution::from_snapshot(plan(), &captured, &workspace, &owned)
+                .expect_err("an absent captured target must refuse execution");
+
+            assert_eq!(error, expected);
+        }
+
+        #[test]
+        fn refuses_a_workspace_root_too_long_for_the_target_path() {
+            let workspace = long_root();
+            let owned = absolute("/owned");
+            let git = Captured {
+                source: Some("x".repeat(32)),
+            };
+            let captured = snapshot(&git);
+            let path = format!("{workspace}/src/lib.rs");
+            let expected = Error::InputPath {
+                detail: format!(
+                    "path is {} bytes, above the {MAX_PATH_BYTES}-byte limit",
+                    path.len().wrapping_sub(1)
+                ),
+                path,
+            };
+
+            let result = CoverageExecution::from_snapshot(plan(), &captured, &workspace, &owned);
+
+            assert_eq!(result, Err(expected));
+        }
+
+        #[test]
+        fn refuses_an_owned_root_too_long_for_the_task_path() {
+            let workspace = absolute("/workspace");
+            let owned = long_root();
+            let git = Captured {
+                source: Some("x".repeat(32)),
+            };
+            let captured = snapshot(&git);
+            let task = plan()
+                .plan()
+                .tasks()
+                .first()
+                .expect("the plan must contain a task")
+                .clone();
+            let path = format!("{owned}/{}", task_root_name(task.id()));
+            let expected = Error::InputPath {
+                detail: format!(
+                    "path is {} bytes, above the {MAX_PATH_BYTES}-byte limit",
+                    path.len().wrapping_sub(1)
+                ),
+                path,
+            };
+
+            let result = CoverageExecution::from_snapshot(plan(), &captured, &workspace, &owned);
+
+            assert_eq!(result, Err(expected));
+        }
+
+        #[test]
+        fn refuses_an_owned_root_inside_the_workspace() {
+            let workspace = absolute("/workspace");
+            let git = Captured {
+                source: Some("x".repeat(32)),
+            };
+            let captured = snapshot(&git);
+            let expected = Error::InvalidTopology {
+                detail: "the task root lies inside the repository",
+            };
+
+            let result =
+                CoverageExecution::from_snapshot(plan(), &captured, &workspace, &workspace);
+
+            assert_eq!(result, Err(expected));
+        }
+
+        #[test]
+        fn refuses_a_target_span_outside_its_captured_bytes() {
+            let owned = absolute("/owned");
+            let workspace = absolute("/workspace");
+            let git = Captured {
+                source: Some("x".to_owned()),
+            };
+            let captured = snapshot(&git);
+
+            let error = CoverageExecution::from_snapshot(plan(), &captured, &workspace, &owned)
+                .expect_err("a stale target span must refuse execution");
+
+            assert!(matches!(error, Error::TargetSpan { .. }));
         }
 
         #[test]
