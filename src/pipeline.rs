@@ -3734,7 +3734,71 @@ mod tests {
                     .get(2)
                     .is_some_and(|line| line.contains("\"event\":\"run_summary\""))
             );
+            assert_eq!(report.events.matches("\"state\":\"failed\"").count(), 4);
+            assert_eq!(
+                report
+                    .events
+                    .matches("\"kind\":\"uncovered-items\"")
+                    .count(),
+                2
+            );
+            assert_eq!(
+                report.events.matches("\"execution_count\":0").count(),
+                6,
+                "{}",
+                report.events
+            );
+            assert_eq!(
+                report
+                    .events
+                    .matches("\"dimension\":{\"kind\":\"line\"}")
+                    .count(),
+                2
+            );
+            assert_eq!(
+                report
+                    .events
+                    .matches("\"dimension\":{\"kind\":\"region\"}")
+                    .count(),
+                2
+            );
+            assert_eq!(
+                report
+                    .events
+                    .matches("\"dimension\":{\"kind\":\"branch\",\"side\":\"taken\"}")
+                    .count(),
+                2
+            );
+            assert!(
+                report.events.contains("\"verdict\":\"failed\"")
+                    && report.events.matches("\"observation\":").count() == 2
+                    && report.events.matches("\"stdout\":").count() == 2
+                    && report.events.matches("\"stderr\":").count() == 2,
+                "structured failure must retain both child observations: {}",
+                report.events
+            );
+            assert!(
+                report.events.contains("tests::double::doubles_two")
+                    && report
+                        .events
+                        .contains("proptests::double::doubles_every_small_value"),
+                "child evidence must retain both exact filters: {}",
+                report.events
+            );
             assert_eq!(report.summary.matches("coverage report").count(), 2);
+            assert_eq!(
+                report.summary.matches("count=0").count(),
+                6,
+                "{}",
+                report.summary
+            );
+            for finding in [
+                ":7:9-7:14 uncovered line count=0",
+                ":7:9-7:14 uncovered region count=0",
+                ":6:8-6:25 uncovered branch taken count=0",
+            ] {
+                assert_eq!(report.summary.matches(finding).count(), 2);
+            }
             assert_eq!(report_paths.len(), 2);
             assert_ne!(report_paths.first(), report_paths.get(1));
             assert_eq!(requests.len(), 2);
