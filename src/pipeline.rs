@@ -764,7 +764,7 @@ where
     not(test),
     expect(dead_code, reason = "the next C0 atom renders mode outcomes")
 )]
-fn verified_mode(
+fn dispatch_mode(
     executor: ProcessExecutor,
     captured: &CapturedDiscovery<'_>,
     inventory: &TestInventory,
@@ -790,6 +790,44 @@ fn verified_mode(
         .map(ModeDispatch::Coverage),
         Mode::Mutation => Err(Error::Unimplemented { mode: request.mode }),
     }
+}
+
+/// Prepares one mode summary from captured and preflighted inputs.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the next C0 atom wires the public pipeline")
+)]
+fn mode_summary(
+    executor: ProcessExecutor,
+    captured: &CapturedDiscovery<'_>,
+    versions: &ToolVersions,
+    workspace: &AbsolutePath,
+    owned: &AbsolutePath,
+    snapshot: RepositorySnapshot,
+    request: &Request,
+) -> Result<ModeSummary, Error> {
+    let workspace_path = workspace.to_string();
+    let workspace_directory = Path::new(&workspace_path);
+    let owned_path = owned.to_string();
+    let owned_directory = Path::new(&owned_path);
+    let dispatch = match request.mode {
+        Mode::Test => ModeDispatch::Test(verified(
+            executor,
+            workspace_directory,
+            owned_directory,
+            captured.discovery(),
+            versions,
+            request,
+        )?),
+        Mode::Coverage => {
+            let inventory = inventory(&executor, workspace_directory, owned_directory, versions)?;
+            dispatch_mode(
+                executor, captured, &inventory, versions, workspace, owned, request,
+            )?
+        }
+        Mode::Mutation => return Err(Error::Unimplemented { mode: request.mode }),
+    };
+    ModeSummary::new(snapshot, dispatch)
 }
 
 /// The terminal states of every planned task.
@@ -1707,8 +1745,8 @@ mod tests {
 
     mod verified_coverage {
         use super::super::{
-            CapturedDiscovery, Error, ModeDispatch, ModeSummary, Request, discovered, verified,
-            verified_coverage, verified_mode,
+            CapturedDiscovery, Error, ModeDispatch, Request, discovered, dispatch_mode,
+            mode_summary, verified, verified_coverage,
         };
         use super::coverage_dispatch::versions;
         use super::{CORRECT_CHANGE, LIBRARY, MANIFEST, ORIGINAL_BODY};
@@ -1730,6 +1768,7 @@ mod tests {
         use fixture_harness::scratch::Repo;
         use std::collections::BTreeSet;
         use std::path::PathBuf;
+        use tempfile::tempdir;
 
         /// Runs one assertion against a real empty discovery and its
         /// exact captured after snapshot.
@@ -1946,7 +1985,7 @@ mod tests {
             with_empty_discovery(|captured, root| {
                 let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
 
-                let dispatch = verified_mode(
+                let dispatch = dispatch_mode(
                     ProcessExecutor,
                     captured,
                     &inventory(),
@@ -1959,15 +1998,38 @@ mod tests {
 
                 assert_eq!(dispatch, ModeDispatch::Test(Vec::new()));
                 assert!(dispatch.outcomes().is_empty());
+
+                let summarized = mode_summary(
+                    ProcessExecutor,
+                    captured,
+                    &versions(),
+                    root,
+                    &owned,
+                    summary_snapshot(root, captured.snapshot().after_tree(), &owned),
+                    &request(Mode::Test),
+                )
+                .expect("the empty test summary must prepare");
+                let (summary, human) = summarized.into_render_parts();
+
+                assert_eq!(summary.mode(), Mode::Test);
+                assert_eq!(summary.count(), 0);
+                assert!(human.is_empty());
             });
         }
 
         #[test]
         fn dispatches_coverage_from_the_exact_captured_inputs() {
             with_empty_discovery(|captured, root| {
-                let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+                let owned_directory = tempdir().expect("the owned root must build");
+                let owned = AbsolutePath::parse(
+                    owned_directory
+                        .path()
+                        .to_str()
+                        .expect("the owned root must be UTF-8"),
+                )
+                .expect("the owned root must parse");
 
-                let dispatch = verified_mode(
+                let dispatch = dispatch_mode(
                     ProcessExecutor,
                     captured,
                     &inventory(),
@@ -1987,9 +2049,14 @@ mod tests {
                 assert_eq!(dispatch, expected);
                 assert!(dispatch.outcomes().is_empty());
 
-                let summarized = ModeSummary::new(
+                let summarized = mode_summary(
+                    ProcessExecutor,
+                    captured,
+                    &versions(),
+                    root,
+                    &owned,
                     summary_snapshot(root, captured.snapshot().after_tree(), &owned),
-                    dispatch,
+                    &request(Mode::Coverage),
                 )
                 .expect("the coverage summary must retain its reports");
                 let (summary, human) = summarized.into_render_parts();
@@ -2002,6 +2069,81 @@ mod tests {
                 assert_eq!(summary.mode(), Mode::Coverage);
                 assert_eq!(summary.count(), 0);
                 assert_eq!(human, expected_human);
+            });
+        }
+
+        #[test]
+        fn preserves_a_coverage_inventory_refusal_while_summarizing() {
+            with_empty_discovery(|captured, root| {
+                let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+                let missing_path = format!("{root}/missing");
+                let missing = AbsolutePath::parse(&missing_path)
+                    .expect("the missing workspace path must parse");
+
+                let summary_error = mode_summary(
+                    ProcessExecutor,
+                    captured,
+                    &versions(),
+                    &missing,
+                    &owned,
+                    summary_snapshot(root, captured.snapshot().after_tree(), &owned),
+                    &request(Mode::Coverage),
+                )
+                .expect_err("an inventory child refusal must stop summarization");
+
+                assert!(matches!(summary_error, Error::Tooling { .. }));
+            });
+        }
+
+        #[test]
+        fn preserves_a_coverage_dispatch_refusal_while_summarizing() {
+            with_empty_discovery(|captured, root| {
+                let owned_directory = tempdir().expect("the owned root must build");
+                let owned = AbsolutePath::parse(
+                    owned_directory
+                        .path()
+                        .to_str()
+                        .expect("the owned root must be UTF-8"),
+                )
+                .expect("the owned root must parse");
+
+                let error = mode_summary(
+                    ProcessExecutor,
+                    captured,
+                    &incomplete_versions(),
+                    root,
+                    &owned,
+                    summary_snapshot(root, captured.snapshot().after_tree(), &owned),
+                    &request(Mode::Coverage),
+                )
+                .expect_err("incomplete coverage probes must stop dispatch");
+
+                assert!(matches!(error, Error::Plan { .. }));
+            });
+        }
+
+        #[test]
+        fn refuses_mutation_before_summarizing() {
+            with_empty_discovery(|captured, root| {
+                let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+
+                let error = mode_summary(
+                    ProcessExecutor,
+                    captured,
+                    &versions(),
+                    root,
+                    &owned,
+                    summary_snapshot(root, captured.snapshot().after_tree(), &owned),
+                    &request(Mode::Mutation),
+                )
+                .expect_err("unimplemented mutation must stop summarization");
+
+                assert_eq!(
+                    error,
+                    Error::Unimplemented {
+                        mode: Mode::Mutation
+                    }
+                );
             });
         }
 
@@ -2022,6 +2164,31 @@ mod tests {
                 .expect_err("an inventory child refusal must stop verification");
 
                 assert!(matches!(error, Error::Tooling { .. }));
+
+                let missing_workspace = AbsolutePath::parse(
+                    missing
+                        .to_str()
+                        .expect("the fixture path must remain valid UTF-8"),
+                )
+                .expect("the missing workspace path must parse");
+                let owned_root = AbsolutePath::parse(
+                    owned
+                        .to_str()
+                        .expect("the owned fixture path must remain valid UTF-8"),
+                )
+                .expect("the owned root must parse");
+                let summary_error = mode_summary(
+                    ProcessExecutor,
+                    captured,
+                    &versions(),
+                    &missing_workspace,
+                    &owned_root,
+                    summary_snapshot(root, captured.snapshot().after_tree(), &owned_root),
+                    &request(Mode::Test),
+                )
+                .expect_err("an inventory refusal must stop test summary preparation");
+
+                assert!(matches!(summary_error, Error::Tooling { .. }));
             });
         }
 
@@ -2030,7 +2197,7 @@ mod tests {
             with_empty_discovery(|captured, root| {
                 let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
 
-                let error = verified_mode(
+                let error = dispatch_mode(
                     ProcessExecutor,
                     captured,
                     &inventory(),
