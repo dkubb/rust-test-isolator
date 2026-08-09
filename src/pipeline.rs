@@ -1095,6 +1095,23 @@ fn exact_tool_versions(probes: Vec<ToolProbe>, mode: &str) -> Result<ToolVersion
     })
 }
 
+/// Selects the complete tool preflight for one verification mode.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the next C0 atom dispatches preflight by mode")
+)]
+fn preflight_tool_versions(
+    mode: Mode,
+    executor: &dyn Executor,
+    directory: &Path,
+) -> Result<ToolVersions, Error> {
+    match mode {
+        Mode::Test => tool_versions(executor, directory),
+        Mode::Coverage => coverage_tool_versions(executor, directory),
+        Mode::Mutation => Err(Error::Unimplemented { mode }),
+    }
+}
+
 /// One exact first-line tool identity from one successful probe.
 fn exact_tool_probe(
     executor: &dyn Executor,
@@ -1232,7 +1249,10 @@ mod tests {
         reason = "the strict fake refuses every unarranged probe"
     )]
     mod coverage_tool_versions {
-        use super::super::{Error, coverage_tool_versions, exact_tool_versions};
+        use super::super::{
+            Error, coverage_tool_versions, exact_tool_versions, preflight_tool_versions,
+        };
+        use crate::cli::Mode;
         use crate::model::repository::{ToolName, ToolProbe};
         use crate::model::task::{Capture, Observation};
         use crate::process::{
@@ -1330,7 +1350,7 @@ mod tests {
                 },
             ];
 
-            let versions = coverage_tool_versions(&executor, &directory)
+            let versions = preflight_tool_versions(Mode::Coverage, &executor, &directory)
                 .expect("the exact probes must build a table");
 
             assert_eq!(executor.requests.into_inner(), expected_requests);
@@ -1405,6 +1425,61 @@ mod tests {
                 assert!(matches!(error, Error::Tooling { .. }));
                 assert_eq!(executor.requests.into_inner().len(), index + 1);
             }
+        }
+
+        #[test]
+        fn keeps_existing_pins_for_test_mode() {
+            let directory = PathBuf::from("/workspace");
+            let executor = Probes {
+                requests: RefCell::new(Vec::new()),
+                rustc: "rustc 1.97.0 (2d8144b78 2026-07-07)\n",
+                refuses: None,
+            };
+            let expected_requests = vec![
+                ChildRequest {
+                    program: "rustc".to_owned(),
+                    arguments: vec!["--version".to_owned()],
+                    directory: directory.clone(),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                },
+                ChildRequest {
+                    program: "cargo".to_owned(),
+                    arguments: vec!["nextest".to_owned(), "--version".to_owned()],
+                    directory: directory.clone(),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                },
+            ];
+
+            let versions = preflight_tool_versions(Mode::Test, &executor, &directory)
+                .expect("the existing test probes must build a table");
+
+            assert_eq!(executor.requests.into_inner(), expected_requests);
+            assert!(versions.version(ToolName::Rustc).is_some());
+            assert!(versions.version(ToolName::CargoNextest).is_some());
+            assert!(versions.exact(ToolName::Rustc).is_none());
+            assert!(versions.exact(ToolName::CargoNextest).is_none());
+        }
+
+        #[test]
+        fn refuses_mutation_without_running_a_probe() {
+            let directory = PathBuf::from("/workspace");
+            let executor = Probes {
+                requests: RefCell::new(Vec::new()),
+                rustc: "rustc 1.97.0 (2d8144b78 2026-07-07)\n",
+                refuses: None,
+            };
+
+            let result = preflight_tool_versions(Mode::Mutation, &executor, &directory);
+
+            assert_eq!(
+                result,
+                Err(Error::Unimplemented {
+                    mode: Mode::Mutation
+                })
+            );
+            assert!(executor.requests.into_inner().is_empty());
         }
     }
 
