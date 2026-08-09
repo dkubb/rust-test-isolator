@@ -323,6 +323,33 @@ pub(crate) struct TaskReport {
     summary: String,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the next C0 atom renders coverage task reports")
+)]
+impl TaskReport {
+    /// The exact child command that produced this report.
+    #[inline]
+    #[must_use]
+    pub(crate) fn command(&self) -> &str {
+        &self.command
+    }
+
+    /// The task-owned export path.
+    #[inline]
+    #[must_use]
+    pub(crate) fn path(&self) -> &Path {
+        &self.report
+    }
+
+    /// The source-level human rendering.
+    #[inline]
+    #[must_use]
+    pub(crate) fn summary(&self) -> &str {
+        &self.summary
+    }
+}
+
 /// Schedules one sealed coverage execution and retains every report.
 #[derive(Debug)]
 #[cfg_attr(
@@ -1787,6 +1814,12 @@ mod tests {
             "type":"llvm.coverage.json.export","version":"3.1.0",
             "cargo_llvm_cov":{}}"#;
 
+        /// The exact truthful report for the fully covered export.
+        const COVERED_SUMMARY: &str = "the coverage verdict is a source-level union over 1 \
+            generated function; it does not establish an individual verdict for any generated \
+            function, monomorphization, or instance\n\
+            every enforced coverage item in the target's span executed\n";
+
         /// A thread-safe executor writing one covered export per request.
         struct Concurrent {
             /// The exact export every request writes.
@@ -2148,6 +2181,34 @@ mod tests {
 
             let outcomes = runner.run_all();
             let reports = runner.reports().expect("the reports must remain readable");
+            let expected_reports: BTreeSet<_> = runner
+                .executor
+                .requests
+                .lock()
+                .expect("the request lock must remain readable")
+                .iter()
+                .map(|request| {
+                    let path = request
+                        .arguments
+                        .get(4)
+                        .expect("the report argument must exist");
+                    (
+                        request.rendered(),
+                        PathBuf::from(path),
+                        COVERED_SUMMARY.to_owned(),
+                    )
+                })
+                .collect();
+            let actual_reports: BTreeSet<_> = reports
+                .iter()
+                .map(|(_task, report)| {
+                    (
+                        report.command().to_owned(),
+                        report.path().to_path_buf(),
+                        report.summary().to_owned(),
+                    )
+                })
+                .collect();
 
             assert_eq!(outcomes.len(), 2);
             assert!(outcomes.iter().all(|outcome| outcome.state.is_passed()));
@@ -2158,15 +2219,7 @@ mod tests {
                 "every passing coverage observation must retain its claim"
             );
             assert_eq!(reports.len(), 2);
-            assert_eq!(
-                reports
-                    .iter()
-                    .map(|(_task, report)| report.report.clone())
-                    .collect::<BTreeSet<_>>()
-                    .len(),
-                2,
-                "each task must retain a different report path"
-            );
+            assert_eq!(actual_reports, expected_reports);
         }
 
         #[test]
