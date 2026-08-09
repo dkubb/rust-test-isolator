@@ -21,8 +21,10 @@
 //! each zero side is one enforceable finding. Without the pinned
 //! nightly the arrays are empty and every count reads zero, which is
 //! indistinguishable from branch-free code — so this module records
-//! what the document says and leaves trusting it to the caller that
-//! knows which toolchain ran.
+//! what the document says and only attributes or judges it while
+//! borrowing the capability minted after the exact Stage 0 probes.
+//! That capability proves passage through the in-process policy; it
+//! does not authenticate the provenance of a child-process export.
 
 #![expect(
     clippy::implicit_return,
@@ -51,10 +53,14 @@
 use crate::failure::FailureClass;
 use crate::model::function::SourceRange;
 use crate::model::repository::AbsolutePath;
-use crate::model::task::{Error as TaskError, SourceLocation, SourcePosition};
+use crate::model::task::{
+    BranchSide, CoverageDimension, Error as TaskError, Observation, SourceLocation, SourcePosition,
+    TaskFailure, TerminalState, UncoveredItem, UncoveredItems,
+};
+use crate::plan::CoverageCapability;
 use core::error;
 use core::fmt;
-use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use core::num::{NonZeroU32, NonZeroUsize};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use std::collections::{BTreeMap, BTreeSet};
@@ -165,7 +171,7 @@ pub enum Error {
         /// The exact branch condition whose union overflowed.
         location: SourceLocation,
         /// The branch side whose count overflowed.
-        side: &'static str,
+        side: BranchSide,
     },
 }
 
@@ -833,7 +839,13 @@ fn source_location(
     clippy::inline_modules,
     reason = "unit tests live inline with the code under test"
 )]
+#[expect(
+    clippy::panic,
+    reason = "let-else destructuring in tests refuses with a panic by design"
+)]
 mod tests {
+    use crate::plan::CoveragePlan;
+
     /// The checked-in export captured on the pinned nightly with
     /// branch instrumentation.
     const BRANCH_NIGHTLY: &str =
@@ -848,7 +860,7 @@ mod tests {
         use crate::coverage::{Branch, BranchKind, Error, Region, RegionKind};
         use crate::failure::FailureClass;
         use crate::model::repository::AbsolutePath;
-        use crate::model::task::{SourceLocation, SourcePosition};
+        use crate::model::task::{BranchSide, SourceLocation, SourcePosition};
 
         fn location() -> SourceLocation {
             SourceLocation::new(
@@ -913,7 +925,7 @@ mod tests {
                 Error::RegionCountOverflow { location },
                 Error::BranchCountOverflow {
                     location,
-                    side: "taken",
+                    side: BranchSide::Taken,
                 },
             ];
 
@@ -952,9 +964,42 @@ mod tests {
         }
     }
 
+    /// A coverage plan minted through the exact production policy.
+    fn coverage_plan() -> CoveragePlan {
+        use crate::contracts::inventory::{SUPPORTED_RUNNER, parse as parse_inventory};
+        use crate::contracts::map::map_all;
+        use crate::model::repository::{ToolName, ToolProbe, ToolVersions, Version};
+        use crate::model::task::JobLimit;
+        use crate::plan::plan_coverage;
+        use core::num::NonZeroUsize;
+
+        let runner = Version::parse(SUPPORTED_RUNNER).expect("the runner version must parse");
+        let inventory = parse_inventory(r#"{"test-count":0,"rust-suites":{}}"#, &runner)
+            .expect("the empty inventory must parse");
+        let contracts = map_all(&[], &[], &inventory).expect("the empty map must build");
+        let versions = ToolVersions::from_probes(vec![
+            ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                .expect("the compiler probe must parse"),
+            ToolProbe::parse(ToolName::CargoNextest, "cargo-nextest 0.9.122")
+                .expect("the runner probe must parse"),
+            ToolProbe::parse(ToolName::CargoLlvmCov, "cargo-llvm-cov 0.8.7")
+                .expect("the coverage-driver probe must parse"),
+            ToolProbe::parse(
+                ToolName::RustcBranchCoverage,
+                "rustc 1.98.0-nightly (14210df0e 2026-05-31)",
+            )
+            .expect("the branch-compiler probe must parse"),
+        ])
+        .expect("the tool table must build");
+        let jobs = JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid");
+
+        plan_coverage(&[], &contracts, &versions, jobs, false)
+            .expect("the exact coverage plan must build")
+    }
+
     mod display {
         use crate::coverage::Error;
-        use crate::model::task::{SourceLocation, SourcePosition};
+        use crate::model::task::{BranchSide, SourceLocation, SourcePosition};
 
         #[test]
         fn renders_a_branch_count_overflow() {
@@ -965,7 +1010,7 @@ mod tests {
             .expect("the location must build");
             let error = Error::BranchCountOverflow {
                 location,
-                side: "taken",
+                side: BranchSide::Taken,
             };
 
             let rendered = error.to_string();
@@ -1334,13 +1379,14 @@ mod tests {
     }
 
     mod uncovered {
-        use crate::coverage::{
-            BranchTrust, CoverageAnalysis, Dimension, Error, TargetSpan, UncoveredItem, analyze,
-            intersects, parse,
-        };
+        use super::coverage_plan;
+        use crate::coverage::{CoverageAnalysis, Error, TargetSpan, analyze, intersects, parse};
         use crate::model::function::SourceRange;
         use crate::model::repository::AbsolutePath;
-        use crate::model::task::{Error as TaskError, SourceLocation, SourcePosition};
+        use crate::model::task::{
+            BranchSide, CoverageDimension, Error as TaskError, SourceLocation, SourcePosition,
+            UncoveredItem,
+        };
         use core::iter::once;
 
         /// A synthetic export naming one file and one function whose
@@ -1463,20 +1509,21 @@ eight
             let file = AbsolutePath::parse("/repo/src/lib.rs").expect("the path must parse");
             let target = TargetSpan::of(file, source, span).expect("the target must build");
             let export = parse(document).expect("the export must parse");
-            analyze(&export, &target, BranchTrust::Measured).expect("the target must map")
+            let plan = coverage_plan();
+            analyze(plan.capability(), &export, &target).expect("the target must map")
         }
 
         /// One exact fixture location.
         fn location(start: (u64, u64), end: (u64, u64)) -> SourceLocation {
             SourceLocation::new(
-                SourcePosition::new(start.0, start.1).expect("the start must build"),
-                SourcePosition::new(end.0, end.1).expect("the end must build"),
+                SourcePosition::new(start.0, start.1).expect("the fixture start must build"),
+                SourcePosition::new(end.0, end.1).expect("the fixture end must build"),
             )
-            .expect("the location must build")
+            .expect("the fixture location must build")
         }
 
         #[test]
-        fn converts_an_owned_byte_span_into_its_line_range() {
+        fn converts_an_owned_byte_span_into_its_exact_location() {
             let span = target();
 
             assert_eq!(
@@ -1542,28 +1589,25 @@ eight
         #[test]
         fn renders_every_coverage_identity() {
             let dimensions = [
-                Dimension::Function,
-                Dimension::Line,
-                Dimension::Region,
-                Dimension::Branch,
+                CoverageDimension::Function,
+                CoverageDimension::Line,
+                CoverageDimension::Region,
+                CoverageDimension::Branch {
+                    side: BranchSide::Taken,
+                },
             ];
 
             assert_eq!(
-                dimensions.map(Dimension::name),
-                ["function", "line", "region", "branch"]
-            );
-            assert_eq!(
                 dimensions.map(|dimension| dimension.to_string()),
-                ["function", "line", "region", "branch"]
+                ["function", "line", "region", "branch taken"]
             );
             assert_eq!(
                 UncoveredItem {
-                    dimension: Dimension::Region,
-                    file: "/repo/src/lib.rs".to_owned(),
-                    line: 7,
+                    dimension: CoverageDimension::Region,
+                    location: location((7, 1), (7, 2)),
                 }
                 .to_string(),
-                "/repo/src/lib.rs:7 uncovered region"
+                "7:1-7:2 uncovered region"
             );
         }
 
@@ -1593,33 +1637,33 @@ eight
         }
 
         #[test]
-        fn reports_a_region_inside_the_span_that_never_executed() {
+        fn reports_each_uncovered_segment_line_and_region() {
             let export = parse(EXPORT).expect("the export must parse");
-            let analysis =
-                analyze(&export, &target(), BranchTrust::Measured).expect("the target must map");
-            let regions: Vec<u64> = analysis
-                .findings()
-                .iter()
-                .filter(|item| item.dimension == Dimension::Region)
-                .map(|item| item.line)
-                .collect();
-            assert_eq!(regions, vec![6]);
-        }
-
-        #[test]
-        fn reports_the_line_of_every_uncovered_region() {
-            let export = parse(EXPORT).expect("the export must parse");
+            let plan = coverage_plan();
 
             let analysis =
-                analyze(&export, &target(), BranchTrust::Measured).expect("the target must map");
+                analyze(plan.capability(), &export, &target()).expect("the target must map");
 
-            let lines: Vec<u64> = analysis
+            let observed: Vec<(CoverageDimension, SourceLocation)> = analysis
                 .findings()
                 .iter()
-                .filter(|item| item.dimension == Dimension::Line)
-                .map(|item| item.line)
+                .filter(|item| {
+                    matches!(
+                        item.dimension,
+                        CoverageDimension::Line | CoverageDimension::Region
+                    )
+                })
+                .map(|item| (item.dimension, item.location))
                 .collect();
-            assert_eq!(lines, vec![6, 7]);
+            assert_eq!(
+                observed,
+                vec![
+                    (CoverageDimension::Line, location((6, 1), (7, 1))),
+                    (CoverageDimension::Line, location((7, 1), (7, 2))),
+                    (CoverageDimension::Region, location((6, 1), (7, 2))),
+                ],
+                "line findings must follow LLVM segments inside the exact code window"
+            );
         }
 
         #[test]
@@ -1635,7 +1679,7 @@ eight
                 analysis
                     .findings()
                     .iter()
-                    .all(|item| item.dimension != Dimension::Line),
+                    .all(|item| item.dimension != CoverageDimension::Line),
                 "a positive LLVM line count must win: {:?}",
                 analysis.findings()
             );
@@ -1663,15 +1707,14 @@ eight
             let lines: Vec<UncoveredItem> = analysis
                 .findings()
                 .iter()
-                .filter(|item| item.dimension == Dimension::Line)
-                .cloned()
+                .filter(|item| item.dimension == CoverageDimension::Line)
+                .copied()
                 .collect();
             assert_eq!(
                 lines,
                 vec![UncoveredItem {
-                    dimension: Dimension::Line,
-                    file: "/repo/src/lib.rs".to_owned(),
-                    line: 1,
+                    dimension: CoverageDimension::Line,
+                    location: location((1, 1), (1, 3)),
                 }]
             );
         }
@@ -1679,17 +1722,17 @@ eight
         #[test]
         fn maps_a_counted_gap_without_treating_it_as_a_counted_region() {
             let export = parse(COUNTED_GAP).expect("the export must parse");
+            let plan = coverage_plan();
             let file = AbsolutePath::parse("/repo/src/lib.rs").expect("the path must parse");
             let span = SourceRange::new(0, 4).expect("the span must build");
             let target = TargetSpan::of(file, "abcd", span).expect("the target must build");
             let expected = [UncoveredItem {
-                dimension: Dimension::Line,
-                file: "/repo/src/lib.rs".to_owned(),
-                line: 1,
+                dimension: CoverageDimension::Line,
+                location: location((1, 1), (1, 5)),
             }];
 
             let analysis =
-                analyze(&export, &target, BranchTrust::Measured).expect("the target must map");
+                analyze(plan.capability(), &export, &target).expect("the target must map");
 
             assert_eq!(analysis.findings(), expected);
         }
@@ -1724,16 +1767,15 @@ eight
             let lines: Vec<UncoveredItem> = analysis
                 .findings()
                 .iter()
-                .filter(|item| item.dimension == Dimension::Line)
-                .cloned()
+                .filter(|item| item.dimension == CoverageDimension::Line)
+                .copied()
                 .collect();
 
             assert_eq!(
                 lines,
                 [UncoveredItem {
-                    dimension: Dimension::Line,
-                    file: "/repo/src/lib.rs".to_owned(),
-                    line: 1,
+                    dimension: CoverageDimension::Line,
+                    location: location((1, 1), (2, 1)),
                 }]
             );
         }
@@ -1741,12 +1783,13 @@ eight
         #[test]
         fn uses_the_maximum_count_across_same_line_code_windows() {
             let export = parse(SAME_LINE_WINDOWS).expect("the export must parse");
+            let plan = coverage_plan();
             let file = AbsolutePath::parse("/repo/src/lib.rs").expect("the path must parse");
             let span = SourceRange::new(0, 4).expect("the span must build");
             let target = TargetSpan::of(file, "abcd", span).expect("the target must build");
 
             let analysis =
-                analyze(&export, &target, BranchTrust::Measured).expect("the target must map");
+                analyze(plan.capability(), &export, &target).expect("the target must map");
 
             assert_eq!(analysis.findings(), []);
         }
@@ -1755,11 +1798,12 @@ eight
         fn refuses_an_invalid_segment_position() {
             let document = COUNTED_GAP.replace("[1,1,0,true,true,true]", "[0,1,0,true,true,true]");
             let export = parse(&document).expect("the export must parse");
+            let plan = coverage_plan();
             let file = AbsolutePath::parse("/repo/src/lib.rs").expect("the path must parse");
             let span = SourceRange::new(0, 4).expect("the span must build");
             let target = TargetSpan::of(file, "abcd", span).expect("the target must build");
 
-            let error = analyze(&export, &target, BranchTrust::Measured)
+            let error = analyze(plan.capability(), &export, &target)
                 .expect_err("an invalid segment position must fail closed");
             let expected = Error::Location {
                 record: "segment",
@@ -1770,19 +1814,31 @@ eight
         }
 
         #[test]
-        fn reports_an_uncovered_branch_side_inside_the_span() {
+        fn reports_each_uncovered_branch_side_inside_the_span() {
             let export = parse(EXPORT).expect("the export must parse");
+            let plan = coverage_plan();
 
             let analysis =
-                analyze(&export, &target(), BranchTrust::Measured).expect("the target must map");
+                analyze(plan.capability(), &export, &target()).expect("the target must map");
 
-            let branches: Vec<u64> = analysis
+            let branches: Vec<(SourceLocation, BranchSide)> = analysis
                 .findings()
                 .iter()
-                .filter(|item| item.dimension == Dimension::Branch)
-                .map(|item| item.line)
+                .filter_map(|item| match item.dimension {
+                    CoverageDimension::Branch { side } => Some((item.location, side)),
+                    CoverageDimension::Function
+                    | CoverageDimension::Line
+                    | CoverageDimension::Region => None,
+                })
                 .collect();
-            assert_eq!(branches, vec![4], "the branch outside the span is not ours");
+            assert_eq!(
+                branches,
+                vec![
+                    (location((4, 1), (4, 9)), BranchSide::Taken),
+                    (location((4, 1), (4, 9)), BranchSide::NotTaken),
+                ],
+                "the branch outside the span is not ours"
+            );
         }
 
         #[test]
@@ -1793,13 +1849,20 @@ eight
                 SourceRange::new(9, 22).expect("the span must build"),
             );
 
-            let branches: Vec<u64> = analysis
+            let branches: Vec<(SourceLocation, BranchSide)> = analysis
                 .findings()
                 .iter()
-                .filter(|item| item.dimension == Dimension::Branch)
-                .map(|item| item.line)
+                .filter_map(|item| match item.dimension {
+                    CoverageDimension::Branch { side } => Some((item.location, side)),
+                    CoverageDimension::Function
+                    | CoverageDimension::Line
+                    | CoverageDimension::Region => None,
+                })
                 .collect();
-            assert_eq!(branches, vec![5]);
+            assert_eq!(
+                branches,
+                vec![(location((5, 1), (5, 9)), BranchSide::Taken)]
+            );
         }
 
         #[test]
@@ -1809,12 +1872,13 @@ eight
                 "[4,1,4,9,18446744073709551615,1,0,0,4]",
             );
             let export = parse(&document).expect("the export must parse");
+            let plan = coverage_plan();
 
             assert_eq!(
-                analyze(&export, &target(), BranchTrust::Measured),
+                analyze(plan.capability(), &export, &target()),
                 Err(Error::BranchCountOverflow {
                     location: location((4, 1), (4, 9)),
-                    side: "taken",
+                    side: BranchSide::Taken,
                 })
             );
         }
@@ -1826,36 +1890,21 @@ eight
                 "[5,1,5,9,0,18446744073709551615,0,0,6]",
             );
             let export = parse(&document).expect("the export must parse");
+            let plan = coverage_plan();
 
             assert_eq!(
-                analyze(&export, &target(), BranchTrust::Measured),
+                analyze(plan.capability(), &export, &target()),
                 Err(Error::BranchCountOverflow {
                     location: location((5, 1), (5, 9)),
-                    side: "not-taken",
+                    side: BranchSide::NotTaken,
                 })
-            );
-        }
-
-        #[test]
-        fn never_reads_the_branch_dimension_from_an_unmeasured_export() {
-            let export = parse(EXPORT).expect("the export must parse");
-
-            let analysis =
-                analyze(&export, &target(), BranchTrust::Unmeasured).expect("the target must map");
-
-            assert!(
-                analysis
-                    .findings()
-                    .iter()
-                    .all(|item| item.dimension != Dimension::Branch),
-                "an unmeasured branch dimension carries no information: {:?}",
-                analysis.findings()
             );
         }
 
         #[test]
         fn ignores_coverage_outside_the_targets_own_span() {
             let export = parse(EXPORT).expect("the export must parse");
+            let plan = coverage_plan();
             let file = AbsolutePath::parse("/repo/src/lib.rs").expect("the path must parse");
             let narrow = TargetSpan::of(
                 file,
@@ -1865,10 +1914,13 @@ eight
             .expect("the span must convert");
 
             let analysis =
-                analyze(&export, &narrow, BranchTrust::Measured).expect("the target must map");
+                analyze(plan.capability(), &export, &narrow).expect("the target must map");
 
             assert!(
-                analysis.findings().iter().all(|item| item.line == 4),
+                analysis
+                    .findings()
+                    .iter()
+                    .all(|item| item.location.start().line().get() == 4),
                 "only the target's own lines are findings: {:?}",
                 analysis.findings()
             );
@@ -1877,6 +1929,7 @@ eight
         #[test]
         fn refuses_a_file_the_export_does_not_name() {
             let export = parse(EXPORT).expect("the export must parse");
+            let plan = coverage_plan();
             let file = AbsolutePath::parse("/repo/src/other.rs").expect("the path must parse");
             let elsewhere = TargetSpan::of(
                 file,
@@ -1885,7 +1938,7 @@ eight
             )
             .expect("the span must convert");
 
-            let error = analyze(&export, &elsewhere, BranchTrust::Measured)
+            let error = analyze(plan.capability(), &export, &elsewhere)
                 .expect_err("another file must not map");
 
             assert!(matches!(error, Error::NoGeneratedFunction { .. }));
@@ -1894,6 +1947,7 @@ eight
         #[test]
         fn never_aliases_the_same_suffix_under_another_root() {
             let export = parse(EXPORT).expect("the export must parse");
+            let plan = coverage_plan();
             let file = AbsolutePath::parse("/other/src/lib.rs").expect("the path must parse");
             let elsewhere = TargetSpan::of(
                 file,
@@ -1902,7 +1956,7 @@ eight
             )
             .expect("the span must convert");
 
-            let error = analyze(&export, &elsewhere, BranchTrust::Measured)
+            let error = analyze(plan.capability(), &export, &elsewhere)
                 .expect_err("another root must not map");
 
             assert!(matches!(error, Error::NoGeneratedFunction { .. }));
@@ -1915,15 +1969,16 @@ eight
                 "\"filename\":\"/repo/src/other.rs\"",
             );
             let export = parse(&document).expect("the export must parse");
+            let plan = coverage_plan();
 
             let analysis =
-                analyze(&export, &target(), BranchTrust::Measured).expect("the target must map");
+                analyze(plan.capability(), &export, &target()).expect("the target must map");
 
             assert!(
                 analysis
                     .findings()
                     .iter()
-                    .all(|item| item.dimension != Dimension::Line),
+                    .all(|item| item.dimension != CoverageDimension::Line),
                 "another file's line coverage must not be attributed: {:?}",
                 analysis.findings()
             );
@@ -1941,10 +1996,11 @@ eight
         #[test]
         fn selects_only_exact_file_regions_from_a_multi_file_function() {
             let export = parse(MULTI_FILE).expect("the export must parse");
+            let plan = coverage_plan();
             let target = target();
 
             let analysis =
-                analyze(&export, &target, BranchTrust::Measured).expect("the target must map");
+                analyze(plan.capability(), &export, &target).expect("the target must map");
 
             assert_eq!(analysis.target_file(), &target.file);
             assert_eq!(analysis.target_location(), target.location);
@@ -1965,6 +2021,7 @@ eight
                 .replace("\"count\":4", "\"count\":0")
                 .replace("[3,1,5,2,0", "[3,1,5,2,18446744073709551615")
                 .replace("[3,1,5,2,4", "[3,1,5,2,1");
+            let plan = coverage_plan();
 
             for (document, expected) in [
                 (execution, Error::ExecutionCountOverflow),
@@ -1978,10 +2035,81 @@ eight
                 let export = parse(&document).expect("the export must parse");
 
                 assert_eq!(
-                    analyze(&export, &target(), BranchTrust::Measured),
+                    analyze(plan.capability(), &export, &target()),
                     Err(expected)
                 );
             }
+        }
+    }
+
+    mod judge {
+        use super::coverage_plan;
+        use crate::coverage::judge;
+        use crate::model::task::{
+            CoverageDimension, Observation, SourceLocation, SourcePosition, TaskFailure,
+            TerminalState, UncoveredItem, UncoveredItems,
+        };
+
+        /// One finding at the given line.
+        fn finding(line: u64) -> UncoveredItem {
+            UncoveredItem {
+                dimension: CoverageDimension::Region,
+                location: SourceLocation::new(
+                    SourcePosition::new(line, 1).expect("the fixture start must build"),
+                    SourcePosition::new(line, 2).expect("the fixture end must build"),
+                )
+                .expect("the fixture location must build"),
+            }
+        }
+
+        #[test]
+        fn passes_a_span_with_no_uncovered_item_after_exact_policy() {
+            let plan = coverage_plan();
+
+            let state = judge(plan.capability(), &[], Observation::blank());
+
+            assert!(
+                matches!(state, TerminalState::Passed { .. }),
+                "unexpected state: {state:?}"
+            );
+        }
+
+        #[test]
+        fn fails_a_span_carrying_one_uncovered_item() {
+            let plan = coverage_plan();
+
+            let state = judge(plan.capability(), &[finding(6)], Observation::blank());
+
+            let TerminalState::Failed { failure, .. } = state else {
+                panic!("an uncovered item must fail the task");
+            };
+            assert_eq!(
+                failure,
+                TaskFailure::UncoveredItems {
+                    findings: UncoveredItems::new(finding(6), Vec::new())
+                }
+            );
+        }
+
+        #[test]
+        fn counts_every_uncovered_item_rather_than_a_proportion() {
+            let plan = coverage_plan();
+
+            let state = judge(
+                plan.capability(),
+                &[finding(6), finding(9)],
+                Observation::blank(),
+            );
+
+            let TerminalState::Failed { failure, .. } = state else {
+                panic!("uncovered items must fail the task");
+            };
+            assert_eq!(
+                failure,
+                TaskFailure::UncoveredItems {
+                    findings: UncoveredItems::new(finding(6), vec![finding(9)])
+                }
+            );
         }
     }
 
@@ -2382,8 +2510,8 @@ mod proptests {
     }
 }
 
-/// One target function's source location, in the line coordinates the
-/// export speaks.
+/// One target function's exact source location, in the coordinates
+/// the export speaks.
 ///
 /// The model records an owned span in bytes, because bytes are what
 /// the parser and the diff agree on; LLVM records lines. The
@@ -2397,7 +2525,7 @@ mod proptests {
 pub struct TargetSpan {
     /// The target's canonical absolute file path.
     pub file: AbsolutePath,
-    /// The target's exact half-open source location.
+    /// The target's exact half-open line-and-column location.
     pub location: SourceLocation,
     /// The first line the owned span covers.
     pub first_line: u32,
@@ -2486,98 +2614,7 @@ fn position_at(source: &str, offset: usize) -> Option<SourcePosition> {
     SourcePosition::new(line, column).ok()
 }
 
-/// One coverage dimension a verdict enforces (IDEA Section 5.5).
-#[expect(
-    clippy::exhaustive_enums,
-    reason = "the enforced dimensions are closed by IDEA Section 5.5: adding one must break every match"
-)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Dimension {
-    /// A source function that never executed.
-    Function,
-    /// A source line no executed region covers.
-    Line,
-    /// A source region that never executed.
-    Region,
-    /// One side of a branch condition that never executed.
-    Branch,
-}
-
-impl Dimension {
-    /// The stable name used in diagnostics and evidence.
-    #[inline]
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Function => "function",
-            Self::Line => "line",
-            Self::Region => "region",
-            Self::Branch => "branch",
-        }
-    }
-}
-
-impl fmt::Display for Dimension {
-    #[inline]
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
-/// One coverage item inside a target's owned span that never
-/// executed.
-///
-/// Every finding carries its file, its location, and the dimension it
-/// belongs to, because IDEA Section 5.8 requires a coverage failure to
-/// identify every uncovered dimension and location. No count and no
-/// percentage appears: an item is either covered or it is a finding.
-#[expect(
-    clippy::exhaustive_structs,
-    reason = "a finding is exactly its dimension, file, and line: a new component must break every constructor"
-)]
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct UncoveredItem {
-    /// The dimension the finding belongs to.
-    pub dimension: Dimension,
-    /// The target's file.
-    pub file: String,
-    /// The line the finding sits on.
-    pub line: u64,
-}
-
-impl fmt::Display for UncoveredItem {
-    #[inline]
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            dimension,
-            file,
-            line,
-        } = self;
-        write!(f, "{file}:{line} uncovered {dimension}")
-    }
-}
-
-/// Whether the branch dimension may be read at all.
-///
-/// Without the pinned nightly, cargo-llvm-cov emits empty branch
-/// arrays and a zero branch summary, which is indistinguishable from
-/// branch-free code. Reading that as "no uncovered branches" would
-/// turn a missing measurement into a passing verdict, so the caller
-/// that knows which toolchain ran must say so explicitly.
-#[expect(
-    clippy::exhaustive_enums,
-    reason = "the branch dimension is either measured or not: a third case must break every match"
-)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum BranchTrust {
-    /// The pinned branch-coverage toolchain produced the export.
-    Measured,
-    /// The export came from a toolchain without branch
-    /// instrumentation, so the dimension carries no information.
-    Unmeasured,
-}
-
-/// One attribution of an export to an exact target.
+/// One capability-gated attribution of an export to an exact target.
 ///
 /// The fields are private and the carrier is neither cloneable nor
 /// constructible outside this module, so findings and their source
@@ -2644,16 +2681,16 @@ impl CoverageAnalysis {
     not(test),
     expect(
         dead_code,
-        reason = "later coverage stages consume this analysis boundary"
+        reason = "later coverage stages consume this capability-gated analysis boundary"
     )
 )]
 pub(crate) fn analyze(
+    _capability: &CoverageCapability,
     export: &Export,
     target: &TargetSpan,
-    branches: BranchTrust,
 ) -> Result<CoverageAnalysis, Error> {
     let source = source_function(export, target)?;
-    let findings = uncovered(export, target, branches, &source)?;
+    let findings = uncovered(export, target, &source)?;
     Ok(CoverageAnalysis {
         target: target.clone(),
         source,
@@ -2669,42 +2706,39 @@ pub(crate) fn analyze(
 fn uncovered(
     export: &Export,
     target: &TargetSpan,
-    branches: BranchTrust,
     source: &SourceFunction,
 ) -> Result<Vec<UncoveredItem>, Error> {
-    let rendered = target.file.to_string();
     let mut findings: BTreeSet<UncoveredItem> = BTreeSet::new();
     if source.executions == 0 {
         findings.insert(UncoveredItem {
-            dimension: Dimension::Function,
-            file: rendered.clone(),
-            line: u64::from(target.first_line),
+            dimension: CoverageDimension::Function,
+            location: target.location,
         });
     }
     for (location, count) in &source.regions {
         if *count > 0 {
             continue;
         }
-        let line = NonZeroU64::from(location.start().line()).get();
         findings.insert(UncoveredItem {
-            dimension: Dimension::Region,
-            file: rendered.clone(),
-            line,
+            dimension: CoverageDimension::Region,
+            location: *location,
         });
     }
     for file in export.files() {
         if target.file != file.filename {
             continue;
         }
-        findings.extend(uncovered_lines(&file.segments, target, source, &rendered)?);
+        findings.extend(uncovered_lines(&file.segments, target, source)?);
     }
-    if matches!(branches, BranchTrust::Measured) {
-        for ((location, _kind), (taken, not_taken)) in &source.branches {
-            if *taken == 0 || *not_taken == 0 {
+    for ((location, _kind), (taken, not_taken)) in &source.branches {
+        for (side, count) in [
+            (BranchSide::Taken, taken),
+            (BranchSide::NotTaken, not_taken),
+        ] {
+            if *count == 0 {
                 findings.insert(UncoveredItem {
-                    dimension: Dimension::Branch,
-                    file: rendered.clone(),
-                    line: NonZeroU64::from(location.start().line()).get(),
+                    dimension: CoverageDimension::Branch { side },
+                    location: *location,
                 });
             }
         }
@@ -2721,7 +2755,6 @@ fn uncovered_lines(
     segments: &[Segment],
     target: &TargetSpan,
     source: &SourceFunction,
-    rendered: &str,
 ) -> Result<Vec<UncoveredItem>, Error> {
     let mut findings = Vec::new();
     let line_start_position = |line: u32| {
@@ -2754,9 +2787,8 @@ fn uncovered_lines(
         }
         if let (Some(0), Some(location)) = (count, owned) {
             findings.push(UncoveredItem {
-                dimension: Dimension::Line,
-                file: rendered.to_owned(),
-                line: NonZeroU64::from(location.start().line()).get(),
+                dimension: CoverageDimension::Line,
+                location,
             });
         }
     }
@@ -2921,7 +2953,7 @@ fn source_function(export: &Export, target: &TargetSpan) -> Result<SourceFunctio
                 .checked_add(branch.taken)
                 .ok_or(Error::BranchCountOverflow {
                     location: branch.location,
-                    side: "taken",
+                    side: BranchSide::Taken,
                 })?;
             counts.1 =
                 counts
@@ -2929,7 +2961,7 @@ fn source_function(export: &Export, target: &TargetSpan) -> Result<SourceFunctio
                     .checked_add(branch.not_taken)
                     .ok_or(Error::BranchCountOverflow {
                         location: branch.location,
-                        side: "not-taken",
+                        side: BranchSide::NotTaken,
                     })?;
         }
     }
@@ -2944,4 +2976,34 @@ fn source_function(export: &Export, target: &TargetSpan) -> Result<SourceFunctio
 /// Whether two exact half-open source locations share a position.
 fn intersects(left: SourceLocation, right: SourceLocation) -> bool {
     left.start() < right.end() && right.start() < left.end()
+}
+
+/// The verdict one coverage task's export produces (IDEA
+/// Section 5.5).
+///
+/// The rule is absolute rather than proportional: a target passes its
+/// coverage class when its owned span carries no uncovered item in any
+/// enforced dimension, and fails otherwise. No percentage participates
+/// in the decision or in the report, because a percentage cannot say
+/// which line a developer must go and cover.
+#[inline]
+#[must_use]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "C0 will judge exports through this boundary")
+)]
+pub(crate) fn judge(
+    _capability: &CoverageCapability,
+    findings: &[UncoveredItem],
+    observation: Observation,
+) -> TerminalState {
+    let Some((first, rest)) = findings.split_first() else {
+        return TerminalState::Passed { observation };
+    };
+    TerminalState::Failed {
+        observation,
+        failure: TaskFailure::UncoveredItems {
+            findings: UncoveredItems::new(*first, rest.to_vec()),
+        },
+    }
 }

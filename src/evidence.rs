@@ -56,10 +56,12 @@ use crate::model::function::TargetFunction;
 use crate::model::repository::RepositorySnapshot;
 use crate::model::selector::{Selector, SelectorKind};
 use crate::model::task::{
-    Capture, JobLimit, Observation, RunSummary, TaskFailure, TaskOutcome, TaskScope, TerminalState,
+    Capture, CoverageDimension, JobLimit, Observation, RunSummary, SourceLocation, SourcePosition,
+    TaskFailure, TaskOutcome, TaskScope, TerminalState, UncoveredItem, UncoveredItems,
 };
 use core::error;
 use core::fmt;
+use core::num::NonZeroU64;
 
 /// The domain tag every run digest starts from, so a digest of this
 /// product's inputs can never coincide with one taken elsewhere.
@@ -655,13 +657,19 @@ fn failed(failure: &TaskFailure) -> Value {
             entries.push((KnownKey::Exit.into(), Value::Text(exit.to_string())));
         }
         TaskFailure::SkippedRequiredTests { count }
-        | TaskFailure::UncoveredItems { count }
         | TaskFailure::SurvivingMutants { count }
         | TaskFailure::UnaccountedMutants { count } => {
             entries.push((
                 KnownKey::Count.into(),
                 Value::Number(u64::from(count.get())),
             ));
+        }
+        TaskFailure::UncoveredItems { findings } => {
+            entries.push((
+                KnownKey::Count.into(),
+                Value::Number(u64::try_from(findings.iter().count()).unwrap_or(u64::MAX)),
+            ));
+            entries.push((KnownKey::Items.into(), uncovered_items(findings)));
         }
         TaskFailure::RunnerFailure { detail, .. } => {
             entries.push((
@@ -672,6 +680,63 @@ fn failed(failure: &TaskFailure) -> Value {
         TaskFailure::ZeroTestsSelected => {}
     }
     Value::Object(Object::from_known(entries))
+}
+
+/// Every exact uncovered item's structured evidence.
+fn uncovered_items(findings: &UncoveredItems) -> Value {
+    Value::Array(findings.iter().map(uncovered_item).collect())
+}
+
+/// One exact uncovered item's structured evidence.
+fn uncovered_item(finding: &UncoveredItem) -> Value {
+    Value::Object(Object::from_known(vec![
+        (
+            KnownKey::Dimension.into(),
+            coverage_dimension(finding.dimension),
+        ),
+        (KnownKey::ExecutionCount.into(), Value::Number(0)),
+        (KnownKey::Location.into(), source_location(finding.location)),
+    ]))
+}
+
+/// One coverage dimension's closed structured evidence.
+fn coverage_dimension(dimension: CoverageDimension) -> Value {
+    let (kind, side_option) = match dimension {
+        CoverageDimension::Function => ("function", None),
+        CoverageDimension::Line => ("line", None),
+        CoverageDimension::Region => ("region", None),
+        CoverageDimension::Branch { side } => ("branch", Some(side)),
+    };
+    let mut entries = vec![(KnownKey::Kind.into(), Value::Text(kind.to_owned()))];
+    if let Some(found_side) = side_option {
+        entries.push((KnownKey::Side.into(), Value::Text(found_side.to_string())));
+    }
+    Value::Object(Object::from_known(entries))
+}
+
+/// One exact half-open source location's structured evidence.
+fn source_location(location: SourceLocation) -> Value {
+    Value::Object(Object::from_known(vec![
+        (KnownKey::Start.into(), source_position(location.start())),
+        (
+            KnownKey::EndExclusive.into(),
+            source_position(location.end()),
+        ),
+    ]))
+}
+
+/// One exact one-based source position's structured evidence.
+fn source_position(position: SourcePosition) -> Value {
+    Value::Object(Object::from_known(vec![
+        (
+            KnownKey::Line.into(),
+            Value::Number(NonZeroU64::from(position.line()).get()),
+        ),
+        (
+            KnownKey::Column.into(),
+            Value::Number(NonZeroU64::from(position.column()).get()),
+        ),
+    ]))
 }
 
 /// Evidence tests grouped by contract function.
@@ -1107,9 +1172,9 @@ mod tests {
 
     /// The closed `TaskFailure` evidence projection.
     mod failure_evidence {
-        use super::super::failed;
+        use super::super::{coverage_dimension, failed};
         use crate::failure::FailureClass;
-        use crate::model::task::{Diagnostic, FailedExit, TaskFailure};
+        use crate::model::task::{CoverageDimension, Diagnostic, FailedExit, TaskFailure};
         use core::num::{NonZeroU8, NonZeroU32};
 
         /// Renders one failure object.
@@ -1134,7 +1199,6 @@ mod tests {
             let count = NonZeroU32::new(2).expect("two is positive");
             for failure in [
                 TaskFailure::SkippedRequiredTests { count },
-                TaskFailure::UncoveredItems { count },
                 TaskFailure::SurvivingMutants { count },
                 TaskFailure::UnaccountedMutants { count },
             ] {
@@ -1161,18 +1225,31 @@ mod tests {
                 "{\"class\":\"verification\",\"kind\":\"zero-tests-selected\"}"
             );
         }
+
+        #[test]
+        fn renders_each_plain_coverage_dimension() {
+            assert_eq!(
+                [CoverageDimension::Line, CoverageDimension::Region]
+                    .map(|dimension| coverage_dimension(dimension).render()),
+                ["{\"kind\":\"line\"}", "{\"kind\":\"region\"}"]
+            );
+        }
     }
 
     /// The `Run::render` contract.
     mod run_render {
+        use super::super::failed;
         use super::{contracts, key, options, run, snapshot, target};
         use crate::cli::Mode;
-        use crate::evidence::{Run, SchemaVersion};
+        use crate::evidence::json::{Key, Value};
+        use crate::evidence::{Event, Run, SchemaVersion};
+        use crate::failure::FailureClass;
         use crate::model::contract::{Property, Unit};
         use crate::model::selector::Selector;
         use crate::model::task::{
-            Capture, Observation, RunSummary, Task, TaskFailure, TaskOutcome, TaskScope,
-            TerminalState, Withheld,
+            BranchSide, Capture, CoverageDimension, Diagnostic, Observation, RunSummary,
+            SourceLocation, SourcePosition, Task, TaskFailure, TaskOutcome, TaskScope,
+            TerminalState, UncoveredItem, UncoveredItems, Withheld,
         };
 
         /// Renders one task with the given mode, scope, and state.
@@ -1195,6 +1272,61 @@ mod tests {
                 stdout: Capture::new("", 0).expect("an empty capture records"),
                 stderr: Capture::new("", 0).expect("an empty capture records"),
             }
+        }
+
+        /// One valid fixture location.
+        fn location(start: (u64, u64), end: (u64, u64)) -> SourceLocation {
+            SourceLocation::new(
+                SourcePosition::new(start.0, start.1).expect("the fixture start must build"),
+                SourcePosition::new(end.0, end.1).expect("the fixture end must build"),
+            )
+            .expect("the fixture location must build")
+        }
+
+        /// One failed coverage-unit run with two exact findings.
+        fn coverage_failure() -> Run {
+            let function = key("double");
+            let task = Task::new(
+                target("double"),
+                TaskScope::CoverageUnit {
+                    unit: contracts::<Unit>(&function),
+                },
+            )
+            .expect("the coverage task must build");
+            let first = UncoveredItem {
+                dimension: CoverageDimension::Function,
+                location: location((3, 2), (7, 4)),
+            };
+            let branch = UncoveredItem {
+                dimension: CoverageDimension::Branch {
+                    side: BranchSide::NotTaken,
+                },
+                location: location((4, 1), (4, 9)),
+            };
+            let outcome = TaskOutcome {
+                task,
+                state: TerminalState::Failed {
+                    observation: Observation::blank(),
+                    failure: TaskFailure::UncoveredItems {
+                        findings: UncoveredItems::new(first, vec![branch]),
+                    },
+                },
+            };
+            Run::new(
+                Selector::parse("HEAD").expect("the fixture selector must parse"),
+                options(),
+                RunSummary::new(snapshot('a'), Mode::Coverage, vec![outcome])
+                    .expect("the fixture outcome must record"),
+            )
+        }
+
+        /// One rendered event field.
+        fn field(event: &Event, name: &str) -> String {
+            event
+                .object()
+                .get(&Key::parse(name).expect("the fixture key must parse"))
+                .map(Value::render)
+                .expect("the fixture event must carry the field")
         }
 
         /// The rendered lines of one run.
@@ -1360,6 +1492,62 @@ mod tests {
             let rendered = lines("HEAD", 'a', &["double"]);
             let last = rendered.last().expect("a run renders at least one line");
             assert!(last.contains("\"verdict\":\"passed\""));
+        }
+        #[test]
+        fn a_pre_observation_refusal_is_named_as_a_runner_failure() {
+            let failure = TaskFailure::RunnerFailure {
+                class: FailureClass::Tooling,
+                detail: Diagnostic::bounded("cargo-nextest could not start"),
+            };
+
+            let rendered = failed(&failure).render();
+
+            assert_eq!(
+                rendered,
+                "{\"class\":\"tooling\",\"detail\":\"cargo-nextest could not start\",\
+                 \"kind\":\"runner-failure\"}"
+            );
+        }
+
+        #[test]
+        fn a_coverage_failure_retains_each_item_and_its_task_provenance() {
+            let events = coverage_failure()
+                .events()
+                .expect("the fixture evidence must compose");
+            let event = events.first().expect("the task event must exist");
+
+            let observed = [
+                "target",
+                "task_kind",
+                "target_detail",
+                "contracts",
+                "failure",
+            ]
+            .map(|name| field(event, name));
+
+            assert_eq!(
+                observed,
+                [
+                    "\"model::double\"".to_owned(),
+                    "\"coverage-unit\"".to_owned(),
+                    "{\"cargo_target\":\"rust-test-isolator\",\"file\":\"src/lib.rs\",\
+                     \"function_kind\":\"free-function\",\"module_path\":\"model\",\
+                     \"package\":\"rust-test-isolator\",\"span_end\":32,\"span_start\":0,\
+                     \"target_kind\":\"lib\",\"visibility\":\"public\"}"
+                        .to_owned(),
+                    "[{\"class\":\"unit\",\"prefix\":\"model::tests::double\",\
+                     \"test_count\":1}]"
+                        .to_owned(),
+                    "{\"class\":\"verification\",\"count\":2,\"items\":[{\"dimension\":{\"kind\":\"function\"},\
+                     \"execution_count\":0,\"location\":{\"end_exclusive\":{\"column\":4,\
+                     \"line\":7},\"start\":{\"column\":2,\"line\":3}}},{\"dimension\":{\
+                     \"kind\":\"branch\",\"side\":\"not-taken\"},\"execution_count\":0,\
+                     \"location\":{\"end_exclusive\":{\"column\":9,\"line\":4},\"start\":{\
+                     \"column\":1,\"line\":4}}}],\"kind\":\"uncovered-items\"}"
+                        .to_owned(),
+                ],
+                "one self-contained event must bind exact findings to their function and class"
+            );
         }
     }
 }

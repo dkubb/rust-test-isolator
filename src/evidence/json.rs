@@ -121,8 +121,14 @@ pub(super) enum KnownKey {
     Contracts,
     /// One bounded failure detail.
     Detail,
+    /// One coverage dimension.
+    Dimension,
+    /// The first excluded source position.
+    EndExclusive,
     /// The event discriminator.
     Event,
+    /// The known zero execution count of an uncovered item.
+    ExecutionCount,
     /// One child exit status.
     Exit,
     /// Whether one tool identity came from an exact probe.
@@ -143,6 +149,10 @@ pub(super) enum KnownKey {
     Jobs,
     /// One failure or state kind.
     Kind,
+    /// One one-based source line.
+    Line,
+    /// One exact source location.
+    Location,
     /// The verification mode.
     Mode,
     /// One module path.
@@ -151,6 +161,8 @@ pub(super) enum KnownKey {
     Name,
     /// One task observation.
     Observation,
+    /// Every exact uncovered item.
+    Items,
     /// One package name.
     Package,
     /// One contract prefix.
@@ -171,6 +183,10 @@ pub(super) enum KnownKey {
     SpanEnd,
     /// One source span start.
     SpanStart,
+    /// One branch side.
+    Side,
+    /// The first included source position.
+    Start,
     /// The task state.
     State,
     /// The retained standard error.
@@ -205,6 +221,8 @@ pub(super) enum KnownKey {
     Version,
     /// One function visibility.
     Visibility,
+    /// One one-based source column.
+    Column,
 }
 
 impl From<KnownKey> for Key {
@@ -218,7 +236,10 @@ impl From<KnownKey> for Key {
             KnownKey::Count => "count",
             KnownKey::Contracts => "contracts",
             KnownKey::Detail => "detail",
+            KnownKey::Dimension => "dimension",
+            KnownKey::EndExclusive => "end_exclusive",
             KnownKey::Event => "event",
+            KnownKey::ExecutionCount => "execution_count",
             KnownKey::Exit => "exit",
             KnownKey::Exact => "exact",
             KnownKey::FailFast => "fail_fast",
@@ -229,10 +250,13 @@ impl From<KnownKey> for Key {
             KnownKey::Head => "head",
             KnownKey::Jobs => "jobs",
             KnownKey::Kind => "kind",
+            KnownKey::Line => "line",
+            KnownKey::Location => "location",
             KnownKey::Mode => "mode",
             KnownKey::ModulePath => "module_path",
             KnownKey::Name => "name",
             KnownKey::Observation => "observation",
+            KnownKey::Items => "items",
             KnownKey::Package => "package",
             KnownKey::Prefix => "prefix",
             KnownKey::Retained => "retained",
@@ -241,8 +265,10 @@ impl From<KnownKey> for Key {
             KnownKey::SchemaVersion => "schema_version",
             KnownKey::Selector => "selector",
             KnownKey::SelectorKind => "selector_kind",
+            KnownKey::Side => "side",
             KnownKey::SpanEnd => "span_end",
             KnownKey::SpanStart => "span_start",
+            KnownKey::Start => "start",
             KnownKey::State => "state",
             KnownKey::Stderr => "stderr",
             KnownKey::Stdout => "stdout",
@@ -260,6 +286,7 @@ impl From<KnownKey> for Key {
             KnownKey::Verdict => "verdict",
             KnownKey::Version => "version",
             KnownKey::Visibility => "visibility",
+            KnownKey::Column => "column",
         };
         Self(text.to_owned())
     }

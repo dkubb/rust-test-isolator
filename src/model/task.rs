@@ -20,8 +20,9 @@
 //! A terminal state that passed carries no exit status at all, so a
 //! passing task whose child failed cannot be spelled; a terminal
 //! state that failed carries a typed reason whose counted evidence is
-//! non-zero, so a failure that counts nothing cannot be spelled
-//! either. A run summary holds terminal states only, keyed by task
+//! non-zero or whose coverage evidence is structurally non-empty, so
+//! a failure that proves nothing cannot be spelled either. A run
+//! summary holds terminal states only, keyed by task
 //! identity, so a summary containing a still-running task, a planned
 //! task with no outcome, or an outcome with no planned task are all
 //! unrepresentable — total accounting is the carrier, not a check.
@@ -60,6 +61,7 @@ use crate::model::function::{FunctionKey, TargetFunction};
 use crate::model::repository::RepositorySnapshot;
 use core::error;
 use core::fmt;
+use core::iter::once;
 use core::num::{NonZeroU8, NonZeroU16, NonZeroU32, NonZeroUsize};
 use std::collections::BTreeMap;
 
@@ -868,12 +870,132 @@ impl fmt::Display for SourceLocation {
     }
 }
 
+/// One side of a branch condition.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a branch has exactly a taken and a not-taken side: adding one must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BranchSide {
+    /// The condition evaluated true and the branch was taken.
+    Taken,
+    /// The condition evaluated false and the branch was not taken.
+    NotTaken,
+}
+
+impl BranchSide {
+    /// The stable name used in diagnostics and evidence.
+    #[inline]
+    #[must_use]
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Taken => "taken",
+            Self::NotTaken => "not-taken",
+        }
+    }
+}
+
+impl fmt::Display for BranchSide {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// One coverage dimension a verdict enforces (IDEA Section 5.5).
+///
+/// Only the branch variant carries a side, so a function, line, or
+/// region finding paired with a branch side is unrepresentable.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the enforced dimensions are closed by IDEA Section 5.5: adding one must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CoverageDimension {
+    /// A source function that never executed.
+    Function,
+    /// A source line no executed region covers.
+    Line,
+    /// A source region that never executed.
+    Region,
+    /// One side of a branch condition that never executed.
+    Branch {
+        /// The uncovered side.
+        side: BranchSide,
+    },
+}
+
+impl fmt::Display for CoverageDimension {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Function => f.write_str("function"),
+            Self::Line => f.write_str("line"),
+            Self::Region => f.write_str("region"),
+            Self::Branch { side } => write!(f, "branch {side}"),
+        }
+    }
+}
+
+/// One exact source item that did not execute.
+///
+/// Being an inhabitant of this type is the zero-execution claim. No
+/// numeric count is stored because every non-zero count would be an
+/// invalid state for an uncovered item. Target identity and test
+/// class remain on the owning [`Task`] and [`TaskId`].
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "an uncovered item is exactly its dimension and source location: adding one must break every constructor"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UncoveredItem {
+    /// The dimension the finding belongs to.
+    pub dimension: CoverageDimension,
+    /// The exact source location that did not execute.
+    pub location: SourceLocation,
+}
+
+impl fmt::Display for UncoveredItem {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} uncovered {}", self.location, self.dimension)
+    }
+}
+
+/// A constructively non-empty collection of uncovered items.
+///
+/// A required head plus a possibly-empty tail has no empty
+/// inhabitant, so [`TaskFailure::UncoveredItems`] cannot claim a
+/// coverage failure without identifying at least one exact finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UncoveredItems {
+    /// The required first item.
+    first: UncoveredItem,
+    /// Any remaining items.
+    rest: Vec<UncoveredItem>,
+}
+
+impl UncoveredItems {
+    /// Builds one non-empty collection from a required first item and
+    /// any remaining items.
+    #[inline]
+    #[must_use]
+    pub const fn new(first: UncoveredItem, rest: Vec<UncoveredItem>) -> Self {
+        Self { first, rest }
+    }
+
+    /// Every item, beginning with the required first item.
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = &UncoveredItem> {
+        once(&self.first).chain(&self.rest)
+    }
+}
+
 /// Why one task failed (IDEA Sections 5.4 through 5.6).
 ///
-/// Every counted reason carries a non-zero count, so a failure that
-/// counts nothing cannot be spelled and a caller never has to guard
-/// against a zero-survivor mutation failure or a zero-item coverage
-/// failure.
+/// Every counted reason carries a non-zero count, and coverage holds
+/// a constructively non-empty collection, so a failure that proves
+/// nothing cannot be spelled.
 #[expect(
     clippy::exhaustive_enums,
     reason = "the per-task failure set is closed by IDEA Sections 5.4 through 5.6: adding one must break every match"
@@ -901,8 +1023,8 @@ pub enum TaskFailure {
     },
     /// Coverage items in the target's span were left uncovered.
     UncoveredItems {
-        /// The number of uncovered items.
-        count: NonZeroU32,
+        /// Every exact item that did not execute.
+        findings: UncoveredItems,
     },
     /// Mutants attributed to the target survived.
     SurvivingMutants {
@@ -1638,7 +1760,10 @@ mod tests {
     /// The `TaskFailure::name` contract.
     mod task_failure_name {
         use crate::failure::FailureClass;
-        use crate::model::task::{Diagnostic, FailedExit, TaskFailure};
+        use crate::model::task::{
+            CoverageDimension, Diagnostic, FailedExit, SourceLocation, SourcePosition, TaskFailure,
+            UncoveredItem, UncoveredItems,
+        };
         use core::num::{NonZeroU8, NonZeroU32};
 
         /// A positive count the fixtures require to be valid.
@@ -1658,13 +1783,24 @@ mod tests {
                 detail: Diagnostic::new("unexpected end of JSON")
                     .expect("the fixture diagnostic records"),
             };
+            let start = SourcePosition::new(3, 1).expect("the fixture start must build");
+            let end = SourcePosition::new(4, 1).expect("the fixture end must build");
+            let location =
+                SourceLocation::new(start, end).expect("the fixture location must build");
+            let findings = UncoveredItems::new(
+                UncoveredItem {
+                    dimension: CoverageDimension::Function,
+                    location,
+                },
+                Vec::new(),
+            );
             assert_eq!(
                 [
                     child_exit.name(),
                     TaskFailure::ZeroTestsSelected.name(),
                     TaskFailure::SkippedRequiredTests { count: count() }.name(),
                     runner.name(),
-                    TaskFailure::UncoveredItems { count: count() }.name(),
+                    TaskFailure::UncoveredItems { findings }.name(),
                     TaskFailure::SurvivingMutants { count: count() }.name(),
                     TaskFailure::UnaccountedMutants { count: count() }.name(),
                 ],
@@ -2052,6 +2188,105 @@ mod tests {
         }
     }
 
+    /// The `SourcePosition::new` contract.
+    mod source_position_new {
+        use crate::model::task::{Error, SourcePosition};
+
+        #[test]
+        fn accepts_and_retains_both_coordinate_bounds() {
+            let greatest = u64::from(u32::MAX);
+            let inputs = [(1, 1), (greatest, greatest)];
+
+            let observed = inputs.map(|(line, column)| {
+                SourcePosition::new(line, column)
+                    .map(|position| (position.line().get(), position.column().get()))
+            });
+
+            assert_eq!(
+                observed,
+                [Ok((1, 1)), Ok((u32::MAX, u32::MAX))],
+                "the position must retain both accepted boundary coordinates"
+            );
+        }
+
+        #[test]
+        fn rejects_and_retains_every_coordinate_boundary_violation() {
+            let over = u64::from(u32::MAX).wrapping_add(1);
+            let inputs = [(0, 1), (1, 0), (over, 1), (1, over)];
+
+            let observed = inputs.map(|(line, column)| SourcePosition::new(line, column));
+
+            assert_eq!(
+                observed,
+                [
+                    Err(Error::InvalidSourcePosition { line: 0, column: 1 }),
+                    Err(Error::InvalidSourcePosition { line: 1, column: 0 }),
+                    Err(Error::InvalidSourcePosition {
+                        line: over,
+                        column: 1,
+                    }),
+                    Err(Error::InvalidSourcePosition {
+                        line: 1,
+                        column: over,
+                    }),
+                ],
+                "each refusal must retain its exact invalid coordinates"
+            );
+        }
+    }
+
+    /// The `SourceLocation::new` contract.
+    mod source_location_new {
+        use crate::model::task::{Error, SourceLocation, SourcePosition};
+
+        /// One valid fixture position.
+        fn position(line: u64, column: u64) -> SourcePosition {
+            SourcePosition::new(line, column).expect("the fixture position must build")
+        }
+
+        #[test]
+        fn accepts_and_retains_same_line_and_multiple_line_locations() {
+            let same_line = (position(7, 3), position(7, 9));
+            let multiple_line = (position(7, 9), position(8, 1));
+            let inputs = [same_line, multiple_line];
+
+            let observed = inputs.map(|(start, end)| {
+                SourceLocation::new(start, end).map(|location| (location.start(), location.end()))
+            });
+
+            assert_eq!(
+                observed,
+                [Ok(same_line), Ok(multiple_line)],
+                "each location must retain both exact positions"
+            );
+        }
+
+        #[test]
+        fn rejects_and_retains_empty_and_reversed_locations() {
+            let point = position(7, 3);
+            let empty = (point, point);
+            let reversed = (position(8, 1), position(7, 9));
+            let inputs = [empty, reversed];
+
+            let observed = inputs.map(|(start, end)| SourceLocation::new(start, end));
+
+            assert_eq!(
+                observed,
+                [
+                    Err(Error::InvalidSourceLocation {
+                        start: empty.0,
+                        end: empty.1,
+                    }),
+                    Err(Error::InvalidSourceLocation {
+                        start: reversed.0,
+                        end: reversed.1,
+                    }),
+                ],
+                "each refusal must retain its exact invalid bounds"
+            );
+        }
+    }
+
     /// The `SourceLocation::clipped` contract.
     mod source_location_clipped {
         use crate::model::task::{SourceLocation, SourcePosition};
@@ -2102,7 +2337,7 @@ mod tests {
                 SourcePosition::new(start.0, start.1).expect("the start must build"),
                 SourcePosition::new(end.0, end.1).expect("the end must build"),
             )
-            .expect("the location must build")
+            .expect("the fixture location must build")
         }
 
         #[test]
@@ -2123,6 +2358,63 @@ mod tests {
             let spanning = first.spanning(second);
 
             assert_eq!(spanning, first);
+        }
+    }
+
+    /// The `CoverageDimension` branch-side contract.
+    mod coverage_dimension {
+        use crate::model::task::{BranchSide, CoverageDimension};
+
+        #[test]
+        fn renders_each_branch_side_exactly() {
+            let taken = CoverageDimension::Branch {
+                side: BranchSide::Taken,
+            };
+            let not_taken = CoverageDimension::Branch {
+                side: BranchSide::NotTaken,
+            };
+
+            let rendered = (taken.to_string(), not_taken.to_string());
+
+            assert_eq!(
+                rendered,
+                ("branch taken".to_owned(), "branch not-taken".to_owned()),
+                "each branch finding must name its exact side"
+            );
+        }
+    }
+
+    /// The `UncoveredItems::new` contract.
+    mod uncovered_items_new {
+        use crate::model::task::{
+            CoverageDimension, SourceLocation, SourcePosition, UncoveredItem, UncoveredItems,
+        };
+
+        /// One uncovered line fixture.
+        fn item(line: u64) -> UncoveredItem {
+            let start = SourcePosition::new(line, 1).expect("the fixture start must build");
+            let end = SourcePosition::new(line, 2).expect("the fixture end must build");
+            UncoveredItem {
+                dimension: CoverageDimension::Line,
+                location: SourceLocation::new(start, end).expect("the fixture location must build"),
+            }
+        }
+
+        #[test]
+        fn retains_the_required_first_item_and_every_remaining_item() {
+            let first = item(7);
+            let rest = vec![item(8), item(9)];
+
+            let findings = UncoveredItems::new(first, rest.clone());
+
+            assert_eq!(
+                (
+                    findings.iter().count(),
+                    findings.iter().copied().collect::<Vec<_>>()
+                ),
+                (3, [vec![first], rest].concat()),
+                "the collection must retain every exact finding"
+            );
         }
     }
 
@@ -2369,6 +2661,136 @@ mod tests {
                 },
             };
             assert_eq!(failure.name(), "child-exit");
+        }
+    }
+}
+
+/// Property tests for the coverage-evidence constructors, grouped by
+/// contract function.
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "generated fixture values are valid by construction; a panic reports generator drift"
+)]
+mod proptests {
+    /// The `SourcePosition::new` contract.
+    mod source_position_new {
+        use crate::model::task::{Error, SourcePosition};
+        use proptest::prelude::{prop_assert_eq, prop_oneof, proptest};
+
+        proptest! {
+            #[test]
+            fn preserves_every_positive_coordinate(line in 1..=u32::MAX, column in 1..=u32::MAX) {
+                let position = SourcePosition::new(u64::from(line), u64::from(column))
+                    .expect("every positive u32 coordinate must build");
+
+                let observed = (position.line().get(), position.column().get());
+
+                prop_assert_eq!(observed, (line, column));
+            }
+
+            #[test]
+            fn rejects_every_coordinate_outside_the_carrier(
+                (line, column) in prop_oneof![
+                    (u64::MIN..=u64::MIN, 1..=u64::from(u32::MAX)),
+                    (1..=u64::from(u32::MAX), u64::MIN..=u64::MIN),
+                    ((u64::from(u32::MAX) + 1)..=u64::MAX, 1..=u64::from(u32::MAX)),
+                    (1..=u64::from(u32::MAX), (u64::from(u32::MAX) + 1)..=u64::MAX),
+                ]
+            ) {
+                let error = SourcePosition::new(line, column)
+                    .expect_err("every coordinate outside non-zero u32 must be refused");
+
+                prop_assert_eq!(error, Error::InvalidSourcePosition { line, column });
+            }
+        }
+    }
+
+    /// The `SourceLocation::new` contract.
+    mod source_location_new {
+        use crate::model::task::{Error, SourceLocation, SourcePosition};
+        use proptest::prelude::{prop_assert_eq, proptest};
+
+        proptest! {
+            #[test]
+            fn accepts_every_generated_forward_location(
+                line in 1..=u32::from(u16::MAX),
+                start_column in 1..=u32::from(u16::MAX),
+                width in 1..=u32::from(u16::MAX),
+            ) {
+                let start = SourcePosition::new(u64::from(line), u64::from(start_column))
+                    .expect("the generated start must build");
+                let end_column = start_column.wrapping_add(width);
+                let end = SourcePosition::new(u64::from(line), u64::from(end_column))
+                    .expect("the generated end must build");
+
+                let location = SourceLocation::new(start, end)
+                    .expect("every generated forward location must build");
+
+                prop_assert_eq!((location.start(), location.end()), (start, end));
+            }
+
+            #[test]
+            fn rejects_every_generated_non_forward_location(
+                line in 1..=u32::from(u16::MAX),
+                end_column in 1..=u32::from(u16::MAX),
+                width in 0..=u32::from(u16::MAX),
+            ) {
+                let start_column = end_column.wrapping_add(width);
+                let start = SourcePosition::new(u64::from(line), u64::from(start_column))
+                    .expect("the generated start must build");
+                let end = SourcePosition::new(u64::from(line), u64::from(end_column))
+                    .expect("the generated end must build");
+
+                let error = SourceLocation::new(start, end)
+                    .expect_err("every generated non-forward location must be refused");
+
+                prop_assert_eq!(error, Error::InvalidSourceLocation { start, end });
+            }
+        }
+    }
+
+    /// The `UncoveredItems::new` contract.
+    mod uncovered_items_new {
+        use crate::model::task::{
+            CoverageDimension, SourceLocation, SourcePosition, UncoveredItem, UncoveredItems,
+        };
+        use proptest::collection::vec;
+        use proptest::prelude::{prop_assert_eq, proptest};
+
+        /// One uncovered line fixture.
+        fn item(line: u32) -> UncoveredItem {
+            let start =
+                SourcePosition::new(u64::from(line), 1).expect("the generated start must build");
+            let end =
+                SourcePosition::new(u64::from(line), 2).expect("the generated end must build");
+            UncoveredItem {
+                dimension: CoverageDimension::Line,
+                location: SourceLocation::new(start, end)
+                    .expect("the generated location must build"),
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn always_contains_the_required_head_and_every_tail_item(
+                lines in vec(1..=u32::MAX, 0..16)
+            ) {
+                let first = item(1);
+                let rest: Vec<UncoveredItem> = lines.into_iter().map(item).collect();
+
+                let findings = UncoveredItems::new(first, rest.clone());
+
+                let expected = [vec![first], rest].concat();
+
+                prop_assert_eq!(
+                    (
+                        findings.iter().count(),
+                        findings.iter().copied().collect::<Vec<_>>()
+                    ),
+                    (expected.len(), expected),
+                );
+            }
         }
     }
 }
