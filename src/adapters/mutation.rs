@@ -7,6 +7,7 @@
 #![expect(
     clippy::arbitrary_source_item_ordering,
     clippy::pattern_type_mismatch,
+    clippy::single_call_fn,
     reason = "items follow the pinned schema; private raw names are self-describing"
 )]
 
@@ -19,8 +20,8 @@ use crate::process::{self, ChildRequest, ChildResult, Completion, Executor, Stdo
 use core::error;
 use core::fmt;
 use serde::Deserialize;
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// One refusal while projecting a machine-readable mutant list.
@@ -43,6 +44,13 @@ pub enum Error {
         /// The violated model invariant.
         detail: String,
     },
+    /// One candidate name appeared twice in a proposed selection.
+    DuplicateSelection {
+        /// The duplicated exact cargo-mutants identity.
+        candidate: String,
+    },
+    /// An empty exact regular expression would select all candidates.
+    EmptySelection,
     /// The listing child exited unsuccessfully.
     Failed {
         /// The unsuccessful exit.
@@ -94,6 +102,10 @@ impl fmt::Display for Error {
             Self::Candidate { name, detail } => {
                 write!(f, "cargo-mutants candidate `{name}` is invalid: {detail}")
             }
+            Self::DuplicateSelection { candidate } => {
+                write!(f, "cargo-mutants candidate `{candidate}` is selected twice")
+            }
+            Self::EmptySelection => write!(f, "an exact mutation selection cannot be empty"),
             Self::Failed { exit, request, .. } => {
                 write!(f, "{} exited with {exit}", request.rendered())
             }
@@ -127,6 +139,8 @@ impl error::Error for Error {
             Self::Process { source } => Some(source),
             Self::Ambiguous { .. }
             | Self::Candidate { .. }
+            | Self::DuplicateSelection { .. }
+            | Self::EmptySelection
             | Self::Failed { .. }
             | Self::Parse { .. }
             | Self::Source { .. }
@@ -201,6 +215,64 @@ impl Candidate {
             && self.function == target.key().name
             && self.function_span == location
     }
+}
+
+/// Renders exact candidate names as one anchored cargo-mutants regex.
+///
+/// This remains a projection until a second machine-readable listing
+/// proves it selects exactly the intended candidate set.
+///
+/// # Errors
+///
+/// Returns an error for an empty selection or a duplicate name.
+#[inline]
+pub fn exact_regex(names: &[&str]) -> Result<String, Error> {
+    if names.is_empty() {
+        return Err(Error::EmptySelection);
+    }
+    let mut seen = BTreeSet::new();
+    let mut escaped = Vec::with_capacity(names.len());
+    for name in names {
+        if !seen.insert(*name) {
+            return Err(Error::DuplicateSelection {
+                candidate: (*name).to_owned(),
+            });
+        }
+        escaped.push(escape(name));
+    }
+    Ok(format!("^(?:{})$", escaped.join("|")))
+}
+
+/// Escapes only regular-expression metacharacters cargo-mutants
+/// 27.1.0 interprets; escaping `<` or `>` would change their meaning.
+fn escape(name: &str) -> String {
+    let mut escaped = String::new();
+    for character in name.chars() {
+        if matches!(
+            character,
+            '\\' | '.'
+                | '+'
+                | '*'
+                | '?'
+                | '('
+                | ')'
+                | '|'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '^'
+                | '$'
+                | '#'
+                | '&'
+                | '-'
+                | '~'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
 }
 
 /// One successful exact listing with its complete child evidence.
@@ -467,7 +539,7 @@ struct RawPosition {
 mod tests {
     use super::{
         Candidate, Error as MutationError, RawCandidate, RawFunction, RawPosition, RawSpan,
-        attribute, list, parse,
+        attribute, exact_regex, list, parse,
     };
     use crate::git::command::{Completion as GitCompletion, Error as GitError, Runner};
     use crate::model::function::{
@@ -546,6 +618,29 @@ mod tests {
             let rendered = error.to_string();
 
             assert_eq!(rendered, "cargo-mutants listing is invalid: reason");
+        }
+
+        #[test]
+        fn renders_a_duplicate_selection() {
+            let error = MutationError::DuplicateSelection {
+                candidate: "candidate".to_owned(),
+            };
+
+            let rendered = error.to_string();
+
+            assert_eq!(
+                rendered,
+                "cargo-mutants candidate `candidate` is selected twice"
+            );
+        }
+
+        #[test]
+        fn renders_an_empty_selection() {
+            let error = MutationError::EmptySelection;
+
+            let rendered = error.to_string();
+
+            assert_eq!(rendered, "an exact mutation selection cannot be empty");
         }
 
         #[test]
@@ -673,6 +768,35 @@ mod tests {
             let source = error.source();
 
             assert!(source.is_none());
+        }
+    }
+
+    mod exact_regex {
+        use super::{MutationError, exact_regex};
+
+        #[test]
+        fn anchors_names_and_escapes_only_metacharacters() {
+            let regex = exact_regex(&["a/b.rs:1:2: replace * with -> in f"])
+                .expect("the exact name must render");
+
+            assert_eq!(regex, "^(?:a/b\\.rs:1:2: replace \\* with \\-> in f)$");
+        }
+
+        #[test]
+        fn refuses_an_empty_selection() {
+            let result = exact_regex(&[]);
+
+            assert_eq!(result, Err(MutationError::EmptySelection));
+        }
+
+        #[test]
+        fn refuses_a_duplicate_selection() {
+            let result = exact_regex(&["candidate", "candidate"]);
+
+            assert!(matches!(
+                result,
+                Err(MutationError::DuplicateSelection { .. })
+            ));
         }
     }
 
