@@ -315,10 +315,10 @@ fn execute_with(
         command: request.rendered(),
         detail: source.to_string(),
     })?;
-    let observation = Observation {
-        stdout: capture(&output.stdout, request, request.stdout_capture.limit())?,
-        stderr: capture(&output.stderr, request, MAX_CAPTURE_BYTES)?,
-    };
+    let observation = Observation::captured(
+        capture(&output.stdout, request, request.stdout_capture.limit())?,
+        capture(&output.stderr, request, MAX_CAPTURE_BYTES)?,
+    );
     Ok(ChildResult {
         completion: completion_of(output.status.code(), signal_of(output.status)),
         observation,
@@ -583,7 +583,7 @@ mod tests {
                 .expect("the child must run");
 
             assert_eq!(result.completion, Completion::Succeeded);
-            assert_eq!(result.observation.stdout.retained().trim_end(), "hello");
+            assert_eq!(result.observation.stdout().retained().trim_end(), "hello");
         }
 
         #[test]
@@ -603,12 +603,9 @@ mod tests {
                 .execute(&structured)
                 .expect("the structured child must run");
 
-            assert_eq!(result.observation.stdout.retained().len(), total_bytes);
-            assert!(!result.observation.stdout.is_truncated());
-            assert_eq!(
-                result.observation.stderr,
-                Capture::new("", 0).expect("the empty capture must build")
-            );
+            assert_eq!(result.observation.stdout().retained().len(), total_bytes);
+            assert!(!result.observation.stdout().is_truncated());
+            assert_eq!(result.observation.stderr(), &Capture::empty());
         }
 
         #[test]
@@ -655,7 +652,7 @@ mod tests {
             assert!(
                 result
                     .observation
-                    .stdout
+                    .stdout()
                     .retained()
                     .contains("RUST_TEST_ISOLATOR_PROBE=present"),
                 "the requested variable must reach the child"
@@ -671,7 +668,7 @@ mod tests {
             let result = executor.execute(&probe).expect("the child must run");
 
             assert!(
-                !result.observation.stdout.retained().is_empty(),
+                !result.observation.stdout().retained().is_empty(),
                 "the child must report a directory"
             );
         }
@@ -691,11 +688,11 @@ mod tests {
                 .expect("the child must run");
 
             assert!(
-                !result.observation.stdout.is_truncated(),
+                !result.observation.stdout().is_truncated(),
                 "a small capture is complete"
             );
             assert!(
-                result.observation.stdout.retained().len() <= MAX_CAPTURE_BYTES,
+                result.observation.stdout().retained().len() <= MAX_CAPTURE_BYTES,
                 "the bound always holds"
             );
         }

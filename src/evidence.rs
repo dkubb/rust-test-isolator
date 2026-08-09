@@ -25,6 +25,10 @@
     reason = "the renderer uses expression tails for readability"
 )]
 #![expect(
+    clippy::question_mark_used,
+    reason = "fallible composition is intentionally expressed with `?` for readability"
+)]
+#![expect(
     clippy::arbitrary_source_item_ordering,
     reason = "items follow the composition order from schema version to rendered document"
 )]
@@ -56,8 +60,9 @@ use crate::model::function::TargetFunction;
 use crate::model::repository::RepositorySnapshot;
 use crate::model::selector::{Selector, SelectorKind};
 use crate::model::task::{
-    Capture, CoverageDimension, JobLimit, Observation, RunSummary, SourceLocation, SourcePosition,
-    TaskFailure, TaskOutcome, TaskScope, TerminalState, UncoveredItem, UncoveredItems,
+    Capture, CoverageClaim, CoverageDimension, JobLimit, Observation, RunSummary, SourceLocation,
+    SourcePosition, TaskFailure, TaskOutcome, TaskScope, TerminalState, UncoveredItem,
+    UncoveredItems,
 };
 use core::error;
 use core::fmt;
@@ -89,6 +94,13 @@ pub enum Error {
         /// The refused version text.
         version: String,
     },
+    /// A model count cannot fit the JSON integer carrier.
+    IntegerOutOfRange {
+        /// The count's semantic domain.
+        domain: &'static str,
+        /// The refused platform-sized count.
+        value: usize,
+    },
 }
 
 impl fmt::Display for Error {
@@ -104,6 +116,12 @@ impl fmt::Display for Error {
                 f,
                 "evidence schema version {version:?} is not supported by this build"
             ),
+            Self::IntegerOutOfRange { domain, value } => {
+                write!(
+                    f,
+                    "{domain} {value} cannot fit the evidence integer carrier"
+                )
+            }
         }
     }
 }
@@ -117,7 +135,7 @@ impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Json { source } => Some(source),
-            Self::UnsupportedSchemaVersion { .. } => None,
+            Self::UnsupportedSchemaVersion { .. } | Self::IntegerOutOfRange { .. } => None,
         }
     }
 }
@@ -320,6 +338,9 @@ pub struct Run {
     summary: RunSummary,
 }
 
+/// One injectable coverage-claim evidence boundary.
+type ClaimComposer<'composer> = dyn FnMut(CoverageClaim) -> Result<Value, Error> + 'composer;
+
 impl Run {
     /// Composes one invocation's evidence.
     #[inline]
@@ -358,17 +379,17 @@ impl Run {
     /// composed.
     #[inline]
     pub fn events(&self) -> Result<Vec<Event>, Error> {
-        Ok(self.composed_events())
+        self.composed_events(&mut coverage_claim)
     }
 
     /// Every event after the fixed schema has composed its known keys.
-    fn composed_events(&self) -> Vec<Event> {
+    fn composed_events(&self, compose_claim: &mut ClaimComposer<'_>) -> Result<Vec<Event>, Error> {
         let mut events: Vec<Event> = Vec::new();
         for outcome in self.summary.outcomes() {
-            events.push(self.task_event(outcome));
+            events.push(self.task_event(outcome, compose_claim)?);
         }
-        events.push(self.summary_event());
-        events
+        events.push(self.summary_event(compose_claim)?);
+        Ok(events)
     }
 
     /// The complete JSONL document, one event per line.
@@ -379,8 +400,13 @@ impl Run {
     /// composed.
     #[inline]
     pub fn render(&self) -> Result<String, Error> {
+        self.render_with(&mut coverage_claim)
+    }
+
+    /// Renders with an injectable claim composer for refusal testing.
+    fn render_with(&self, compose_claim: &mut ClaimComposer<'_>) -> Result<String, Error> {
         let mut rendered = String::new();
-        for event in self.composed_events() {
+        for event in self.composed_events(compose_claim)? {
             rendered.push_str(&event.render());
             rendered.push('\n');
         }
@@ -430,7 +456,11 @@ impl Run {
     }
 
     /// One task observation event.
-    fn task_event(&self, outcome: &TaskOutcome) -> Event {
+    fn task_event(
+        &self,
+        outcome: &TaskOutcome,
+        compose_claim: &mut ClaimComposer<'_>,
+    ) -> Result<Event, Error> {
         let mut entries = self.common("task_observation");
         entries.push((
             KnownKey::TaskId.into(),
@@ -466,11 +496,14 @@ impl Run {
             }
             TerminalState::Withheld { .. } => {}
         }
-        Event(Object::from_known(entries))
+        if let Some(claim) = outcome.state.coverage_claim() {
+            entries.push((KnownKey::CoverageClaim.into(), compose_claim(*claim)?));
+        }
+        Ok(Event(Object::from_known(entries)))
     }
 
     /// The run summary event.
-    fn summary_event(&self) -> Event {
+    fn summary_event(&self, compose_claim: &mut ClaimComposer<'_>) -> Result<Event, Error> {
         let mut entries = self.common("run_summary");
         entries.push((
             KnownKey::Verdict.into(),
@@ -502,10 +535,13 @@ impl Run {
                     Value::Text(failure.class().name().to_owned()),
                 ));
             }
+            if let Some(claim) = outcome.state.coverage_claim() {
+                task.push((KnownKey::CoverageClaim.into(), compose_claim(*claim)?));
+            }
             tasks.push(Value::Object(Object::from_known(task)));
         }
         entries.push((KnownKey::Tasks.into(), Value::Array(tasks)));
-        Event(Object::from_known(entries))
+        Ok(Event(Object::from_known(entries)))
     }
 }
 
@@ -617,9 +653,59 @@ fn contract(class: &str, prefix: &str, count: usize) -> Value {
 /// One bounded child result's evidence.
 fn observed(observation: &Observation) -> Value {
     Value::Object(Object::from_known(vec![
-        (KnownKey::Stdout.into(), captured(&observation.stdout)),
-        (KnownKey::Stderr.into(), captured(&observation.stderr)),
+        (KnownKey::Stdout.into(), captured(observation.stdout())),
+        (KnownKey::Stderr.into(), captured(observation.stderr())),
     ]))
+}
+
+/// One coverage verdict's exact claim boundary.
+fn coverage_claim(claim: CoverageClaim) -> Result<Value, Error> {
+    coverage_claim_with(claim, |count| evidence_integer(count, count))
+}
+
+/// Composes one claim with an injectable integer boundary.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "tests also call the isolated integer-conversion boundary"
+    )
+)]
+fn coverage_claim_with(
+    claim: CoverageClaim,
+    convert: fn(usize) -> Result<u64, Error>,
+) -> Result<Value, Error> {
+    let count = claim.generated_function_count().get();
+    let generated_function_count = convert(count)?;
+    Ok(Value::Object(Object::from_known(vec![
+        (KnownKey::Kind.into(), Value::Text(claim.kind().to_owned())),
+        (
+            KnownKey::Boundary.into(),
+            Value::Text(claim.boundary().to_owned()),
+        ),
+        (
+            KnownKey::GeneratedFunctionCount.into(),
+            Value::Number(generated_function_count),
+        ),
+    ])))
+}
+
+/// Converts one count into the evidence carrier without truncation.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "tests instantiate the conversion with a wider refusal carrier"
+    )
+)]
+fn evidence_integer<Count>(count: Count, value: usize) -> Result<u64, Error>
+where
+    Count: TryInto<u64>,
+{
+    count.try_into().map_err(|_error| Error::IntegerOutOfRange {
+        domain: "generated function count",
+        value,
+    })
 }
 
 /// One bounded capture's evidence.
@@ -909,10 +995,10 @@ mod tests {
     /// A passing terminal state.
     fn passed() -> TerminalState {
         TerminalState::Passed {
-            observation: Observation {
-                stdout: Capture::new("", 0).expect("an empty capture records"),
-                stderr: Capture::new("", 0).expect("an empty capture records"),
-            },
+            observation: Observation::captured(
+                Capture::new("", 0).expect("an empty capture records"),
+                Capture::new("", 0).expect("an empty capture records"),
+            ),
         }
     }
 
@@ -944,9 +1030,12 @@ mod tests {
 
     /// The `Error` rendering and source contracts.
     mod error_contract {
+        use super::super::{coverage_claim_with, evidence_integer};
         use crate::evidence::json;
         use crate::evidence::{Error, SchemaVersion};
+        use crate::model::task::CoverageClaim;
         use core::error::Error as _;
+        use core::num::NonZeroUsize;
 
         #[test]
         fn a_json_error_retains_and_renders_its_source() {
@@ -966,6 +1055,37 @@ mod tests {
                 "evidence schema version \"2\" is not supported by this build"
             );
             assert!(error.source().is_none());
+        }
+
+        #[test]
+        fn an_out_of_range_integer_has_no_source() {
+            let error = evidence_integer(u128::MAX, usize::MAX)
+                .expect_err("a wider integer must fail closed");
+
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "generated function count {} cannot fit the evidence integer carrier",
+                    usize::MAX
+                )
+            );
+            assert!(error.source().is_none());
+        }
+
+        #[test]
+        fn claim_composition_propagates_an_integer_refusal() {
+            let claim = CoverageClaim::source_level_union(NonZeroUsize::MIN);
+            let refuse = |_count| {
+                Err(Error::IntegerOutOfRange {
+                    domain: "generated function count",
+                    value: 1,
+                })
+            };
+
+            let error = coverage_claim_with(claim, refuse)
+                .expect_err("the injected integer refusal must propagate");
+
+            assert!(matches!(error, Error::IntegerOutOfRange { value: 1, .. }));
         }
     }
 
@@ -1238,19 +1358,27 @@ mod tests {
 
     /// The `Run::render` contract.
     mod run_render {
-        use super::super::failed;
-        use super::{contracts, key, options, run, snapshot, target};
+        use super::super::{coverage_claim, failed};
+        use super::{
+            ToolProbe, contracts, key, options, run, snapshot, snapshot_with_tools, target,
+        };
         use crate::cli::Mode;
         use crate::evidence::json::{Key, Value};
-        use crate::evidence::{Event, Run, SchemaVersion};
+        use crate::evidence::{Error, Event, Run, SchemaVersion};
         use crate::failure::FailureClass;
         use crate::model::contract::{Property, Unit};
+        use crate::model::repository::{RepositorySnapshot, ToolName, ToolVersions};
         use crate::model::selector::Selector;
         use crate::model::task::{
-            BranchSide, Capture, CoverageDimension, Diagnostic, Observation, RunSummary,
-            SourceLocation, SourcePosition, Task, TaskFailure, TaskOutcome, TaskScope,
+            BranchSide, Capture, CoverageClaim, CoverageDimension, Diagnostic, Observation,
+            RunSummary, SourceLocation, SourcePosition, Task, TaskFailure, TaskOutcome, TaskScope,
             TerminalState, UncoveredItem, UncoveredItems, Withheld,
         };
+        use core::num::NonZeroUsize;
+
+        /// Canonical JSON for the source-level union boundary.
+        const CLAIM_JSON: &str = "{\"boundary\":\"task-target-owned-source-span\",\
+             \"generated_function_count\":2,\"kind\":\"source-level-union\"}";
 
         /// Renders one task with the given mode, scope, and state.
         fn rendered_task(mode: Mode, scope: TaskScope, state: TerminalState) -> String {
@@ -1268,10 +1396,10 @@ mod tests {
 
         /// An empty observation.
         fn observation() -> Observation {
-            Observation {
-                stdout: Capture::new("", 0).expect("an empty capture records"),
-                stderr: Capture::new("", 0).expect("an empty capture records"),
-            }
+            Observation::captured(
+                Capture::new("", 0).expect("an empty capture records"),
+                Capture::new("", 0).expect("an empty capture records"),
+            )
         }
 
         /// One valid fixture location.
@@ -1283,16 +1411,73 @@ mod tests {
             .expect("the fixture location must build")
         }
 
-        /// One failed coverage-unit run with two exact findings.
-        fn coverage_failure() -> Run {
+        /// One coverage snapshot carrying exact stable and nightly probes.
+        fn coverage_snapshot() -> RepositorySnapshot {
+            let stable =
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (stable-a1b2c3 2026-07-15)")
+                    .expect("the stable fixture probe must parse");
+            let nightly = ToolProbe::parse(
+                ToolName::RustcBranchCoverage,
+                "rustc 1.98.0-nightly (nightly-d4e5f6 2026-08-01)",
+            )
+            .expect("the nightly fixture probe must parse");
+            let tools = ToolVersions::from_probes(vec![stable, nightly])
+                .expect("the coverage fixture pins must build");
+            snapshot_with_tools('a', tools)
+        }
+
+        /// The canonical evidence for the exact coverage probes.
+        fn coverage_tools() -> String {
+            "[{\"build\":\"(stable-a1b2c3 2026-07-15)\",\"exact\":true,\
+             \"name\":\"rustc\",\"reported_name\":\"rustc\",\"version\":\"1.97.0\"},\
+             {\"build\":\"(nightly-d4e5f6 2026-08-01)\",\"exact\":true,\
+             \"name\":\"rustc-branch-coverage\",\"reported_name\":\"rustc\",\
+             \"version\":\"1.98.0-nightly\"}]"
+                .to_owned()
+        }
+
+        /// One two-generated-function source-level union.
+        fn claim() -> CoverageClaim {
+            CoverageClaim::source_level_union(
+                NonZeroUsize::new(2).expect("two generated functions is positive"),
+            )
+        }
+
+        /// The coverage task shared by passing and failing fixtures.
+        fn coverage_task() -> Task {
             let function = key("double");
-            let task = Task::new(
+            Task::new(
                 target("double"),
                 TaskScope::CoverageUnit {
                     unit: contracts::<Unit>(&function),
                 },
             )
-            .expect("the coverage task must build");
+            .expect("the coverage task must build")
+        }
+
+        /// One run carrying the given coverage terminal state.
+        fn coverage_run(state: TerminalState) -> Run {
+            let outcome = TaskOutcome {
+                task: coverage_task(),
+                state,
+            };
+            Run::new(
+                Selector::parse("HEAD").expect("the fixture selector must parse"),
+                options(),
+                RunSummary::new(coverage_snapshot(), Mode::Coverage, vec![outcome])
+                    .expect("the fixture outcome must record"),
+            )
+        }
+
+        /// One passing coverage-unit run.
+        fn coverage_pass() -> Run {
+            coverage_run(TerminalState::Passed {
+                observation: Observation::blank().with_coverage_claim(claim()),
+            })
+        }
+
+        /// One failed coverage-unit run with two exact findings.
+        fn coverage_failure() -> Run {
             let first = UncoveredItem {
                 dimension: CoverageDimension::Function,
                 location: location((3, 2), (7, 4)),
@@ -1303,21 +1488,12 @@ mod tests {
                 },
                 location: location((4, 1), (4, 9)),
             };
-            let outcome = TaskOutcome {
-                task,
-                state: TerminalState::Failed {
-                    observation: Observation::blank(),
-                    failure: TaskFailure::UncoveredItems {
-                        findings: UncoveredItems::new(first, vec![branch]),
-                    },
+            coverage_run(TerminalState::Failed {
+                observation: Observation::blank().with_coverage_claim(claim()),
+                failure: TaskFailure::UncoveredItems {
+                    findings: UncoveredItems::new(first, vec![branch]),
                 },
-            };
-            Run::new(
-                Selector::parse("HEAD").expect("the fixture selector must parse"),
-                options(),
-                RunSummary::new(snapshot('a'), Mode::Coverage, vec![outcome])
-                    .expect("the fixture outcome must record"),
-            )
+            })
         }
 
         /// One rendered event field.
@@ -1389,7 +1565,14 @@ mod tests {
                 ),
             ];
             for (mode, scope) in cases {
-                assert!(rendered_task(mode, scope, super::passed()).contains("\"contracts\""));
+                let state = if mode == Mode::Coverage {
+                    TerminalState::Passed {
+                        observation: Observation::blank().with_coverage_claim(claim()),
+                    }
+                } else {
+                    super::passed()
+                };
+                assert!(rendered_task(mode, scope, state).contains("\"contracts\""));
             }
         }
 
@@ -1510,6 +1693,77 @@ mod tests {
         }
 
         #[test]
+        fn default_mode_omits_the_coverage_claim() {
+            let events = run("HEAD", 'a', &["double"])
+                .events()
+                .expect("the fixture evidence must compose");
+            let task = events.first().expect("the task event must exist");
+            let summary = events.last().expect("the summary event must exist");
+            let claim = Key::parse("coverage_claim").expect("the claim key must parse");
+
+            assert_eq!(task.object().get(&claim), None);
+            assert_eq!(
+                field(summary, "tasks"),
+                "[{\"state\":\"passed\",\"task_id\":\"model::double#test\",\
+                 \"task_kind\":\"test\"}]"
+            );
+        }
+
+        #[test]
+        fn propagates_a_task_claim_composition_refusal() {
+            let mut refuse = |_claim| {
+                Err(Error::IntegerOutOfRange {
+                    domain: "generated function count",
+                    value: 2,
+                })
+            };
+
+            let error = coverage_pass()
+                .composed_events(&mut refuse)
+                .expect_err("a task claim refusal must propagate");
+
+            assert!(matches!(error, Error::IntegerOutOfRange { .. }));
+        }
+
+        #[test]
+        fn propagates_a_summary_claim_composition_refusal() {
+            let mut calls: u8 = 0;
+            let mut refuse_second = |claim| {
+                calls = calls.wrapping_add(1);
+                if calls == 1 {
+                    coverage_claim(claim)
+                } else {
+                    Err(Error::IntegerOutOfRange {
+                        domain: "generated function count",
+                        value: 2,
+                    })
+                }
+            };
+
+            let error = coverage_pass()
+                .composed_events(&mut refuse_second)
+                .expect_err("a summary claim refusal must propagate");
+
+            assert!(matches!(error, Error::IntegerOutOfRange { .. }));
+        }
+
+        #[test]
+        fn rendering_propagates_a_claim_composition_refusal() {
+            let mut refuse = |_claim| {
+                Err(Error::IntegerOutOfRange {
+                    domain: "generated function count",
+                    value: 2,
+                })
+            };
+
+            let error = coverage_pass()
+                .render_with(&mut refuse)
+                .expect_err("a rendering refusal must propagate");
+
+            assert!(matches!(error, Error::IntegerOutOfRange { .. }));
+        }
+
+        #[test]
         fn a_coverage_failure_retains_each_item_and_its_task_provenance() {
             let events = coverage_failure()
                 .events()
@@ -1521,6 +1775,8 @@ mod tests {
                 "task_kind",
                 "target_detail",
                 "contracts",
+                "tools",
+                "coverage_claim",
                 "failure",
             ]
             .map(|name| field(event, name));
@@ -1538,7 +1794,10 @@ mod tests {
                     "[{\"class\":\"unit\",\"prefix\":\"model::tests::double\",\
                      \"test_count\":1}]"
                         .to_owned(),
-                    "{\"class\":\"verification\",\"count\":2,\"items\":[{\"dimension\":{\"kind\":\"function\"},\
+                    coverage_tools(),
+                    CLAIM_JSON.to_owned(),
+                    "{\"class\":\"verification\",\"count\":2,\"items\":[{\"dimension\":{\
+                     \"kind\":\"function\"},\
                      \"execution_count\":0,\"location\":{\"end_exclusive\":{\"column\":4,\
                      \"line\":7},\"start\":{\"column\":2,\"line\":3}}},{\"dimension\":{\
                      \"kind\":\"branch\",\"side\":\"not-taken\"},\"execution_count\":0,\
@@ -1547,6 +1806,52 @@ mod tests {
                         .to_owned(),
                 ],
                 "one self-contained event must bind exact findings to their function and class"
+            );
+        }
+
+        #[test]
+        fn a_passing_coverage_task_and_summary_retain_the_same_claim() {
+            let events = coverage_pass()
+                .events()
+                .expect("the fixture evidence must compose");
+            let task = events.first().expect("the task event must exist");
+            let summary = events.last().expect("the summary event must exist");
+
+            assert_eq!(field(task, "coverage_claim"), CLAIM_JSON);
+            assert_eq!(
+                field(summary, "tasks"),
+                "[{\"coverage_claim\":{\"boundary\":\
+                 \"task-target-owned-source-span\",\"generated_function_count\":2,\
+                 \"kind\":\"source-level-union\"},\"state\":\"passed\",\
+                 \"task_id\":\"model::double#coverage-unit\",\
+                 \"task_kind\":\"coverage-unit\"}]"
+            );
+        }
+
+        #[test]
+        fn every_event_retains_the_exact_coverage_probe_identity() {
+            let events = coverage_failure()
+                .events()
+                .expect("the fixture evidence must compose");
+            let expected = coverage_tools();
+
+            assert!(events.iter().all(|event| field(event, "tools") == expected));
+        }
+
+        #[test]
+        fn the_summary_retains_each_actual_failure_class() {
+            let events = coverage_failure()
+                .events()
+                .expect("the fixture evidence must compose");
+            let summary = events.last().expect("the summary event must exist");
+
+            assert_eq!(
+                field(summary, "tasks"),
+                "[{\"coverage_claim\":{\"boundary\":\"task-target-owned-source-span\",\
+                 \"generated_function_count\":2,\"kind\":\"source-level-union\"},\
+                 \"failure_class\":\"verification\",\"state\":\"failed\",\
+                 \"task_id\":\"model::double#coverage-unit\",\
+                 \"task_kind\":\"coverage-unit\"}]"
             );
         }
     }

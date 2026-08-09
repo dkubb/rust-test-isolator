@@ -109,6 +109,8 @@ pub struct Key(String);
 pub(super) enum KnownKey {
     /// One exact tool build suffix.
     Build,
+    /// The exact source-level coverage boundary.
+    Boundary,
     /// The Cargo target name.
     CargoTarget,
     /// One contract class.
@@ -117,6 +119,8 @@ pub(super) enum KnownKey {
     Checkout,
     /// One count.
     Count,
+    /// One source-level coverage claim.
+    CoverageClaim,
     /// The task contract sets.
     Contracts,
     /// One bounded failure detail.
@@ -143,6 +147,8 @@ pub(super) enum KnownKey {
     FailureClass,
     /// One function kind.
     FunctionKind,
+    /// The number of generated functions unioned into a claim.
+    GeneratedFunctionCount,
     /// The recorded head commit.
     Head,
     /// The requested concurrency.
@@ -230,10 +236,12 @@ impl From<KnownKey> for Key {
     fn from(known: KnownKey) -> Self {
         let text = match known {
             KnownKey::Build => "build",
+            KnownKey::Boundary => "boundary",
             KnownKey::CargoTarget => "cargo_target",
             KnownKey::Class => "class",
             KnownKey::Checkout => "checkout",
             KnownKey::Count => "count",
+            KnownKey::CoverageClaim => "coverage_claim",
             KnownKey::Contracts => "contracts",
             KnownKey::Detail => "detail",
             KnownKey::Dimension => "dimension",
@@ -247,6 +255,7 @@ impl From<KnownKey> for Key {
             KnownKey::Failure => "failure",
             KnownKey::FailureClass => "failure_class",
             KnownKey::FunctionKind => "function_kind",
+            KnownKey::GeneratedFunctionCount => "generated_function_count",
             KnownKey::Head => "head",
             KnownKey::Jobs => "jobs",
             KnownKey::Kind => "kind",

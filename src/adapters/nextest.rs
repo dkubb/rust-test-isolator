@@ -265,7 +265,7 @@ pub fn list(
     let result = executor.execute(&request)?;
     match result.completion {
         Completion::Succeeded => {
-            let document = &result.observation.stdout;
+            let document = result.observation.stdout();
             if document.is_truncated() {
                 return Err(Error::InventoryTruncated {
                     limit: MAX_STRUCTURED_CAPTURE_BYTES,
@@ -276,7 +276,7 @@ pub fn list(
         }
         Completion::Failed { .. } => Err(Error::ListFailed {
             command: request.rendered(),
-            detail: result.observation.stderr.retained().to_owned(),
+            detail: result.observation.stderr().retained().to_owned(),
         }),
     }
 }
@@ -441,10 +441,10 @@ mod tests {
         let total = u64::try_from(stdout.len()).expect("the length must convert");
         ChildResult {
             completion,
-            observation: Observation {
-                stdout: Capture::new(stdout, total).expect("the capture must build"),
-                stderr: Capture::new("", 0).expect("the capture must build"),
-            },
+            observation: Observation::captured(
+                Capture::new(stdout, total).expect("the capture must build"),
+                Capture::new("", 0).expect("the capture must build"),
+            ),
         }
     }
 
@@ -561,10 +561,10 @@ mod tests {
         fn reports_a_truncated_inventory_before_parsing_it() {
             let result = ChildResult {
                 completion: Completion::Succeeded,
-                observation: Observation {
-                    stdout: Capture::new("{}", 70_000).expect("the truncated capture must build"),
-                    stderr: Capture::new("", 0).expect("the empty capture must build"),
-                },
+                observation: Observation::captured(
+                    Capture::new("{}", 70_000).expect("the truncated capture must build"),
+                    Capture::empty(),
+                ),
             };
             let executor = Replay::new(vec![Ok(result)]);
 
@@ -586,11 +586,11 @@ mod tests {
             let total = u64::try_from(document.len()).expect("the length must convert");
             let result = ChildResult {
                 completion: Completion::Succeeded,
-                observation: Observation {
-                    stdout: Capture::structured(&document, total)
+                observation: Observation::captured(
+                    Capture::structured(&document, total)
                         .expect("the structured capture must build"),
-                    stderr: Capture::new("", 0).expect("the empty capture must build"),
-                },
+                    Capture::empty(),
+                ),
             };
             let executor = Replay::new(vec![Ok(result)]);
 

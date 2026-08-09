@@ -936,7 +936,7 @@ fn probe_with_capture_environment(
         })?;
     match result.completion {
         Completion::Succeeded => {
-            let stdout = &result.observation.stdout;
+            let stdout = result.observation.stdout();
             if stdout.is_truncated() {
                 return Err(Error::Tooling {
                     detail: format!(
@@ -953,7 +953,7 @@ fn probe_with_capture_environment(
             detail: format!(
                 "{} exited with {exit}: {}",
                 request.rendered(),
-                result.observation.stderr.retained()
+                result.observation.stderr().retained()
             ),
         }),
     }
@@ -1345,12 +1345,11 @@ mod tests {
             let stderr_total = u64::try_from(stderr.len()).unwrap_or(u64::MAX);
             ChildResult {
                 completion,
-                observation: Observation {
-                    stdout: Capture::new(stdout, stdout_total)
-                        .expect("the fixture output must record"),
-                    stderr: Capture::new(stderr, stderr_total)
+                observation: Observation::captured(
+                    Capture::new(stdout, stdout_total).expect("the fixture output must record"),
+                    Capture::new(stderr, stderr_total)
                         .expect("the fixture diagnostics must record"),
-                },
+                ),
             }
         }
 

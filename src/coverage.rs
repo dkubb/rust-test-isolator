@@ -54,12 +54,13 @@ use crate::failure::FailureClass;
 use crate::model::function::SourceRange;
 use crate::model::repository::AbsolutePath;
 use crate::model::task::{
-    BranchSide, CoverageDimension, Error as TaskError, Observation, SourceLocation, SourcePosition,
-    TaskFailure, TerminalState, UncoveredItem, UncoveredItems,
+    BranchSide, CoverageClaim, CoverageDimension, Error as TaskError, Observation, SourceLocation,
+    SourcePosition, TaskFailure, TerminalState, UncoveredItem, UncoveredItems,
 };
 use crate::plan::CoverageCapability;
 use core::error;
 use core::fmt;
+use core::fmt::Write as _;
 use core::num::{NonZeroU32, NonZeroUsize};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -1380,14 +1381,13 @@ mod tests {
 
     mod uncovered {
         use super::coverage_plan;
-        use crate::coverage::{CoverageAnalysis, Error, TargetSpan, analyze, intersects, parse};
+        use crate::coverage::{CoverageAnalysis, Error, TargetSpan, analyze, parse};
         use crate::model::function::SourceRange;
         use crate::model::repository::AbsolutePath;
         use crate::model::task::{
             BranchSide, CoverageDimension, Error as TaskError, SourceLocation, SourcePosition,
             UncoveredItem,
         };
-        use core::iter::once;
 
         /// A synthetic export naming one file and one function whose
         /// second region never executed.
@@ -1459,29 +1459,6 @@ mod tests {
             "summary":{}}],"functions":[{"branches":[],"mcdc_records":[],
             "count":1,"filenames":["/repo/src/lib.rs"],"name":"target",
             "regions":[[1,1,1,3,1,0,0,0],[1,3,1,5,2,0,0,0]]}],
-            "totals":{}}],"type":"llvm.coverage.json.export","version":"3.1.0",
-            "cargo_llvm_cov":{}}"#;
-
-        /// An export in which one generic source function compiled to
-        /// two instantiations: the first left a region uncovered that
-        /// the second executed.
-        const GENERIC: &str = r#"{"data":[{"files":[{"branches":[],
-            "mcdc_records":[],"expansions":[],"filename":"/repo/src/lib.rs",
-            "segments":[],"summary":{}}],"functions":[
-            {"branches":[],"mcdc_records":[],"count":0,
-             "filenames":["/repo/src/lib.rs"],"name":"target.i32",
-             "regions":[[3,1,5,2,0,0,0,0],[6,1,7,2,0,0,0,0]]},
-            {"branches":[],"mcdc_records":[],"count":4,
-             "filenames":["/repo/src/lib.rs"],"name":"target.u32",
-             "regions":[[3,1,5,2,4,0,0,0],[6,1,7,2,2,0,0,0]]}],
-            "totals":{}}],"type":"llvm.coverage.json.export","version":"3.1.0",
-            "cargo_llvm_cov":{}}"#;
-
-        /// A function whose regions name two distinct files.
-        const MULTI_FILE: &str = r#"{"data":[{"files":[],"functions":[{
-            "branches":[],"mcdc_records":[],"count":3,
-            "filenames":["/repo/src/other.rs","/repo/src/lib.rs"],"name":"target",
-            "regions":[[3,1,5,2,9,0,0,0],[3,2,5,2,3,1,0,0]]}],
             "totals":{}}],"type":"llvm.coverage.json.export","version":"3.1.0",
             "cargo_llvm_cov":{}}"#;
 
@@ -1961,10 +1938,292 @@ eight
 
             assert!(matches!(error, Error::NoGeneratedFunction { .. }));
         }
+    }
+
+    mod report {
+        use super::coverage_plan;
+        use crate::coverage::{CoverageAnalysis, TargetSpan, analyze, claim, judge, parse, report};
+        use crate::model::function::SourceRange;
+        use crate::model::repository::AbsolutePath;
+        use crate::model::task::{Observation, TaskFailure, TerminalState, UncoveredItems};
+
+        /// A fully covered function whose export carries no branch records.
+        const BRANCH_FREE: &str = r#"{"data":[{"files":[{"branches":[],
+            "mcdc_records":[],"expansions":[],"filename":"/repo/src/lib.rs",
+            "segments":[[1,1,1,true,true,false]],"summary":{}}],
+            "functions":[{"branches":[],
+            "mcdc_records":[],"count":1,"filenames":["/repo/src/lib.rs"],
+            "name":"target","regions":[[1,1,1,2,1,0,0,0]]}],"totals":{}}],
+            "type":"llvm.coverage.json.export","version":"3.1.0",
+            "cargo_llvm_cov":{}}"#;
+
+        /// Analyzes one exact single-byte target under proven policy.
+        fn analysis(document: &str) -> CoverageAnalysis {
+            let file = AbsolutePath::parse("/repo/src/lib.rs").expect("the path must parse");
+            let target = TargetSpan::of(
+                file,
+                "x",
+                SourceRange::new(0, 1).expect("the span must build"),
+            )
+            .expect("the target must build");
+            let export = parse(document).expect("the export must parse");
+            let plan = coverage_plan();
+            analyze(plan.capability(), &export, &target).expect("the target must map")
+        }
+
+        #[test]
+        fn passes_a_branch_free_export_after_exact_policy() {
+            let plan = coverage_plan();
+            let analysis = analysis(BRANCH_FREE);
+
+            let state = judge(plan.capability(), analysis.findings(), Observation::blank());
+
+            assert!(
+                matches!(state, TerminalState::Passed { .. }),
+                "unexpected state: {state:?}"
+            );
+        }
+
+        #[test]
+        fn fails_with_every_attributed_item() {
+            let document = BRANCH_FREE
+                .replace("[1,1,1,2,1,0,0,0]", "[1,1,1,2,0,0,0,0]")
+                .replace("[1,1,1,true,true,false]", "[1,1,0,true,true,false]");
+            let analysis = analysis(&document);
+            let plan = coverage_plan();
+
+            let state = judge(plan.capability(), analysis.findings(), Observation::blank());
+
+            let TerminalState::Failed { failure, .. } = state else {
+                panic!("an uncovered item must fail the task");
+            };
+            let (first, rest) = analysis.findings().split_first().expect("findings");
+            assert_eq!(
+                failure,
+                TaskFailure::UncoveredItems {
+                    findings: UncoveredItems::new(*first, rest.to_vec())
+                }
+            );
+        }
+
+        #[test]
+        fn derives_the_same_truthful_claim_for_passing_and_uncovered_analyses() {
+            let document = BRANCH_FREE
+                .replace("[1,1,1,2,1,0,0,0]", "[1,1,1,2,0,0,0,0]")
+                .replace("[1,1,1,true,true,false]", "[1,1,0,true,true,false]");
+            let passing = analysis(BRANCH_FREE);
+            let uncovered = analysis(&document);
+            let plan = coverage_plan();
+
+            let passing_claim = claim(plan.capability(), &passing);
+            let uncovered_claim = claim(plan.capability(), &uncovered);
+
+            assert_eq!(passing_claim, uncovered_claim);
+            assert_eq!(passing_claim.kind(), "source-level-union");
+            assert_eq!(passing_claim.boundary(), "task-target-owned-source-span");
+            assert_eq!(passing_claim.generated_function_count().get(), 1);
+        }
+
+        #[test]
+        fn reports_a_branch_free_verdict_as_a_source_level_union() {
+            let analysis = analysis(BRANCH_FREE);
+            let plan = coverage_plan();
+
+            let rendered = report(plan.capability(), &analysis);
+
+            assert_eq!(
+                rendered,
+                "the coverage verdict is a source-level union over 1 generated function; \
+                 it does not establish an individual verdict for any generated function, \
+                 monomorphization, or instance\n\
+                 every enforced coverage item in the target's span executed\n"
+            );
+        }
+
+        #[test]
+        fn reports_every_location_without_a_percentage() {
+            let document = BRANCH_FREE
+                .replace("[1,1,1,2,1,0,0,0]", "[1,1,1,2,0,0,0,0]")
+                .replace("[1,1,1,true,true,false]", "[1,1,0,true,true,false]");
+            let analysis = analysis(&document);
+            let plan = coverage_plan();
+
+            let rendered = report(plan.capability(), &analysis);
+
+            assert_eq!(
+                rendered,
+                "the coverage verdict is a source-level union over 1 generated function; \
+                 it does not establish an individual verdict for any generated function, \
+                 monomorphization, or instance\n\
+                 /repo/src/lib.rs:1:1-1:2 uncovered line\n\
+                 /repo/src/lib.rs:1:1-1:2 uncovered region\n",
+                "the report must render every exact location"
+            );
+            assert!(
+                !rendered.contains('%'),
+                "percentages describe no verdict: {rendered}"
+            );
+        }
+    }
+
+    mod source_function {
+        use super::coverage_plan;
+        use crate::coverage::{Error, TargetSpan, analyze, intersects, parse, report};
+        use crate::model::function::SourceRange;
+        use crate::model::repository::AbsolutePath;
+        use crate::model::task::{CoverageDimension, SourceLocation, SourcePosition};
+        use core::iter::once;
+
+        /// An export in which one generic source function compiled to
+        /// two instantiations: the first left a region uncovered that
+        /// the second executed.
+        const GENERIC: &str = r#"{"data":[{"files":[{"branches":[],
+            "mcdc_records":[],"expansions":[],"filename":"/repo/src/lib.rs",
+            "segments":[],"summary":{}}],"functions":[
+            {"branches":[],"mcdc_records":[],"count":0,
+             "filenames":["/repo/src/lib.rs"],"name":"target.i32",
+             "regions":[[3,1,5,2,0,0,0,0],[6,1,7,2,0,0,0,0]]},
+            {"branches":[],"mcdc_records":[],"count":4,
+             "filenames":["/repo/src/lib.rs"],"name":"target.u32",
+             "regions":[[3,1,5,2,4,0,0,0],[6,1,7,2,2,0,0,0]]}],
+            "totals":{}}],"type":"llvm.coverage.json.export","version":"3.1.0",
+            "cargo_llvm_cov":{}}"#;
+
+        /// An export whose only instantiation never executed.
+        const NEVER_RUN: &str = r#"{"data":[{"files":[{"branches":[],
+            "mcdc_records":[],"expansions":[],"filename":"/repo/src/lib.rs",
+            "segments":[],"summary":{}}],"functions":[{"branches":[],
+            "mcdc_records":[],"count":0,"filenames":["/repo/src/lib.rs"],
+            "name":"target","regions":[[3,1,5,2,0,0,0,0]]}],"totals":{}}],
+            "type":"llvm.coverage.json.export","version":"3.1.0",
+            "cargo_llvm_cov":{}}"#;
+
+        /// A function whose regions name two distinct files.
+        const MULTI_FILE: &str = r#"{"data":[{"files":[],"functions":[{
+            "branches":[],"mcdc_records":[],"count":3,
+            "filenames":["/repo/src/other.rs","/repo/src/lib.rs"],"name":"target",
+            "regions":[[3,1,5,2,9,0,0,0],[3,2,5,2,3,1,0,0]]}],
+            "totals":{}}],"type":"llvm.coverage.json.export","version":"3.1.0",
+            "cargo_llvm_cov":{}}"#;
+
+        /// A source whose target span covers lines three through
+        /// seven.
+        const SOURCE: &str = "one
+two
+three
+four
+five
+six
+seven
+eight
+";
+
+        /// The target span covering lines three through seven.
+        fn target() -> TargetSpan {
+            let file = AbsolutePath::parse("/repo/src/lib.rs").expect("the path must parse");
+            let span = SourceRange::new(9, 22).expect("the span must build");
+            TargetSpan::of(file, SOURCE, span).expect("the span must convert")
+        }
+
+        /// One exact fixture location.
+        fn location(start: (u64, u64), end: (u64, u64)) -> SourceLocation {
+            SourceLocation::new(
+                SourcePosition::new(start.0, start.1).expect("the start must build"),
+                SourcePosition::new(end.0, end.1).expect("the end must build"),
+            )
+            .expect("the location must build")
+        }
+
+        #[test]
+        fn unions_every_instantiation_of_one_source_function() {
+            let export = parse(GENERIC).expect("the export must parse");
+            let plan = coverage_plan();
+
+            let analysis =
+                analyze(plan.capability(), &export, &target()).expect("the target must map");
+
+            assert_eq!(
+                (
+                    analysis.generated_function_count().get(),
+                    analysis.source().executions()
+                ),
+                (2, 4)
+            );
+        }
+
+        #[test]
+        fn covers_a_region_any_instantiation_executed() {
+            let export = parse(GENERIC).expect("the export must parse");
+            let plan = coverage_plan();
+
+            let analysis =
+                analyze(plan.capability(), &export, &target()).expect("the target must map");
+
+            assert!(
+                analysis.findings().is_empty(),
+                "an instantiation that ran covers the source region: {:?}",
+                analysis.findings()
+            );
+        }
+
+        #[test]
+        fn reports_a_source_function_no_instantiation_executed() {
+            let export = parse(NEVER_RUN).expect("the export must parse");
+            let plan = coverage_plan();
+
+            let analysis =
+                analyze(plan.capability(), &export, &target()).expect("the target must map");
+
+            assert!(
+                analysis
+                    .findings()
+                    .iter()
+                    .any(|item| item.dimension == CoverageDimension::Function),
+                "a function no instantiation ran is uncovered: {:?}",
+                analysis.findings()
+            );
+        }
+
+        #[test]
+        fn states_that_a_generic_claim_is_a_source_level_union() {
+            let export = parse(GENERIC).expect("the export must parse");
+            let plan = coverage_plan();
+            let analysis =
+                analyze(plan.capability(), &export, &target()).expect("the target must map");
+
+            let rendered = report(plan.capability(), &analysis);
+
+            assert_eq!(
+                rendered,
+                "the coverage verdict is a source-level union over 2 generated functions; \
+                 it does not establish an individual verdict for any generated function, \
+                 monomorphization, or instance\n\
+                 every enforced coverage item in the target's span executed\n"
+            );
+        }
+
+        #[test]
+        fn states_that_a_single_generated_function_is_a_source_level_union() {
+            let export = parse(NEVER_RUN).expect("the export must parse");
+            let plan = coverage_plan();
+            let analysis =
+                analyze(plan.capability(), &export, &target()).expect("the target must map");
+
+            let rendered = report(plan.capability(), &analysis);
+
+            assert_eq!(
+                rendered,
+                "the coverage verdict is a source-level union over 1 generated function; \
+                 it does not establish an individual verdict for any generated function, \
+                 monomorphization, or instance\n\
+                 /repo/src/lib.rs:3:2-7:4 uncovered function\n\
+                 /repo/src/lib.rs:3:1-5:2 uncovered region\n"
+            );
+        }
 
         #[test]
         fn ignores_file_level_coverage_for_another_exact_path() {
-            let document = EXPORT.replace(
+            let document = NEVER_RUN.replace(
                 "\"filename\":\"/repo/src/lib.rs\"",
                 "\"filename\":\"/repo/src/other.rs\"",
             );
@@ -3006,4 +3265,69 @@ pub(crate) fn judge(
             findings: UncoveredItems::new(*first, rest.to_vec()),
         },
     }
+}
+
+/// The truthful source-level claim derived from one exact analysis.
+///
+/// Passing and uncovered verdicts carry the same claim boundary. The
+/// claim records only the generated-function union and never asserts
+/// that one monomorphization or instance passed independently.
+#[inline]
+#[must_use]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "C0 will attach this claim to coverage observations"
+    )
+)]
+pub(crate) const fn claim(
+    _capability: &CoverageCapability,
+    analysis: &CoverageAnalysis,
+) -> CoverageClaim {
+    CoverageClaim::source_level_union(analysis.generated_function_count())
+}
+
+/// The rendered report of one coverage class's findings.
+///
+/// The rendering names every uncovered dimension and location. It
+/// requires the same policy capability as attribution and judgment,
+/// so a clean report cannot be produced from an unproven invocation.
+#[inline]
+#[must_use]
+#[expect(
+    clippy::expect_used,
+    reason = "writing through core::fmt::Write to a String cannot fail"
+)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "later coverage execution consumes this report boundary"
+    )
+)]
+pub(crate) fn report(_capability: &CoverageCapability, analysis: &CoverageAnalysis) -> String {
+    let mut rendered = String::new();
+    let generated_function_count = analysis.generated_function_count();
+    let generated_function = if generated_function_count.get() == 1 {
+        "function"
+    } else {
+        "functions"
+    };
+    writeln!(
+        &mut rendered,
+        "the coverage verdict is a source-level union over {generated_function_count} generated \
+         {generated_function}; it does not establish an individual verdict for any generated \
+         function, monomorphization, or instance"
+    )
+    .expect("writing to a String cannot fail");
+    if analysis.findings.is_empty() {
+        rendered.push_str("every enforced coverage item in the target's span executed\n");
+        return rendered;
+    }
+    for item in &analysis.findings {
+        writeln!(&mut rendered, "{}:{item}", analysis.target.file)
+            .expect("writing to a String cannot fail");
+    }
+    rendered
 }

@@ -84,6 +84,26 @@ pub const MAX_STRUCTURED_CAPTURE_BYTES: usize = 0x0100_0000;
 /// bytes.
 pub const MAX_DIAGNOSTIC_BYTES: usize = 1024;
 
+/// Why a task outcome cannot carry truthful coverage evidence.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the coverage-claim mismatch set is closed by the task-state matrix: adding one must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverageClaimMismatch {
+    /// A task outside coverage mode carried a coverage claim.
+    NonCoverageTask {
+        /// The mode that cannot own the claim.
+        mode: Mode,
+    },
+    /// A passing coverage verdict omitted its claim.
+    MissingFromPassed,
+    /// An uncovered-items verdict omitted its claim.
+    MissingFromUncoveredItems,
+    /// A coverage refusal carried a claim despite reaching no verdict.
+    UnexpectedForRefusal,
+}
+
 /// One failure while composing a task, a terminal state, or a run
 /// summary.
 #[expect(
@@ -158,6 +178,14 @@ pub enum Error {
         /// The task's mode.
         task: Mode,
     },
+    /// A task outcome's coverage claim disagrees with its mode or
+    /// terminal meaning.
+    CoverageClaim {
+        /// The task whose claim disagrees.
+        task: String,
+        /// The precise mismatch.
+        mismatch: CoverageClaimMismatch,
+    },
 }
 
 impl fmt::Display for Error {
@@ -203,6 +231,24 @@ impl fmt::Display for Error {
                 task.name(),
                 summary.name()
             ),
+            Self::CoverageClaim { task, mismatch } => match mismatch {
+                CoverageClaimMismatch::NonCoverageTask { mode } => write!(
+                    f,
+                    "the {} task {task} cannot carry a coverage claim",
+                    mode.name()
+                ),
+                CoverageClaimMismatch::MissingFromPassed => {
+                    write!(f, "the passing coverage task {task} has no coverage claim")
+                }
+                CoverageClaimMismatch::MissingFromUncoveredItems => write!(
+                    f,
+                    "the uncovered coverage task {task} has no coverage claim"
+                ),
+                CoverageClaimMismatch::UnexpectedForRefusal => write!(
+                    f,
+                    "the coverage task {task} carried a claim without a coverage verdict"
+                ),
+            },
         }
     }
 }
@@ -574,33 +620,127 @@ impl Capture {
     }
 }
 
+/// A coverage verdict's exact source-level claim.
+///
+/// The owning task supplies the exact function, file, owned source
+/// span, and test class. This carrier records only that LLVM's
+/// generated functions were unioned over that boundary; it exposes no
+/// per-generated-function or per-monomorphization claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoverageClaim {
+    /// The non-zero number of generated functions in the union.
+    generated_function_count: NonZeroUsize,
+}
+
+impl CoverageClaim {
+    /// Records one source-level union proven by coverage judgment.
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::single_call_fn,
+            reason = "coverage judgment is the sole source-level claim producer"
+        )
+    )]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn source_level_union(generated_function_count: NonZeroUsize) -> Self {
+        Self {
+            generated_function_count,
+        }
+    }
+
+    /// The stable claim kind used in evidence.
+    #[inline]
+    #[must_use]
+    pub const fn kind(self) -> &'static str {
+        "source-level-union"
+    }
+
+    /// The exact task-owned boundary used in evidence.
+    #[inline]
+    #[must_use]
+    pub const fn boundary(self) -> &'static str {
+        "task-target-owned-source-span"
+    }
+
+    /// The number of generated functions unioned into the claim.
+    #[inline]
+    #[must_use]
+    pub const fn generated_function_count(self) -> NonZeroUsize {
+        self.generated_function_count
+    }
+}
+
 /// One bounded structured child result (ARCHITECTURE Section 4.4).
 ///
 /// The observation carries no exit status: a child that exited
 /// unsuccessfully is recorded by the terminal state's typed failure,
 /// so a passing task cannot carry a failing exit.
-#[expect(
-    clippy::exhaustive_structs,
-    reason = "an observation is exactly its two bounded captures: a new component must break every constructor"
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Observation {
     /// The bounded capture of the child's standard output.
-    pub stdout: Capture,
+    stdout: Capture,
     /// The bounded capture of the child's standard error.
-    pub stderr: Capture,
+    stderr: Capture,
+    /// The derived claim, hidden so crate coverage-judgment policy
+    /// controls durable evidence attachment.
+    coverage_claim: Option<CoverageClaim>,
 }
 
 impl Observation {
+    /// Records bounded captures without a coverage verdict.
+    #[inline]
+    #[must_use]
+    pub const fn captured(stdout: Capture, stderr: Capture) -> Self {
+        Self {
+            stdout,
+            stderr,
+            coverage_claim: None,
+        }
+    }
+
     /// The observation of a task whose child never produced output,
     /// which is what a failure before execution records.
     #[inline]
     #[must_use]
     pub const fn blank() -> Self {
-        Self {
-            stdout: Capture::empty(),
-            stderr: Capture::empty(),
-        }
+        Self::captured(Capture::empty(), Capture::empty())
+    }
+
+    /// The bounded capture of the child's standard output.
+    #[inline]
+    #[must_use]
+    pub const fn stdout(&self) -> &Capture {
+        &self.stdout
+    }
+
+    /// The bounded capture of the child's standard error.
+    #[inline]
+    #[must_use]
+    pub const fn stderr(&self) -> &Capture {
+        &self.stderr
+    }
+
+    /// Attaches a source-level claim accepted by coverage judgment.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "A later atom attaches claims from the coverage judge"
+        )
+    )]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn with_coverage_claim(mut self, claim: CoverageClaim) -> Self {
+        self.coverage_claim = Some(claim);
+        self
+    }
+
+    /// The source-level coverage claim, when this child produced one.
+    #[inline]
+    #[must_use]
+    pub const fn coverage_claim(&self) -> Option<&CoverageClaim> {
+        self.coverage_claim.as_ref()
     }
 }
 
@@ -1140,6 +1280,18 @@ impl TerminalState {
             Self::Withheld { reason } => reason.name(),
         }
     }
+
+    /// The coverage claim carried by an observed terminal state.
+    #[inline]
+    #[must_use]
+    pub const fn coverage_claim(&self) -> Option<&CoverageClaim> {
+        match self {
+            Self::Passed { observation } | Self::Failed { observation, .. } => {
+                observation.coverage_claim()
+            }
+            Self::Withheld { .. } => None,
+        }
+    }
 }
 
 /// One task's state before it terminates.
@@ -1261,8 +1413,9 @@ impl RunSummary {
     ///
     /// # Errors
     ///
-    /// Returns an error when two outcomes claim one task identity or
-    /// a task was planned under a mode other than the summary's.
+    /// Returns an error when two outcomes claim one task identity, a
+    /// task was planned under another mode, or a coverage claim
+    /// disagrees with its task or terminal meaning.
     #[inline]
     pub fn new(
         snapshot: RepositorySnapshot,
@@ -1278,6 +1431,37 @@ impl RunSummary {
                 });
             }
             let key = outcome.task.id().clone();
+            let claim_mismatch = if outcome.task.mode() == Mode::Coverage {
+                match &outcome.state {
+                    TerminalState::Passed { observation } => observation
+                        .coverage_claim()
+                        .is_none()
+                        .then_some(CoverageClaimMismatch::MissingFromPassed),
+                    TerminalState::Failed {
+                        observation,
+                        failure: TaskFailure::UncoveredItems { .. },
+                    } => observation
+                        .coverage_claim()
+                        .is_none()
+                        .then_some(CoverageClaimMismatch::MissingFromUncoveredItems),
+                    TerminalState::Failed { observation, .. } => observation
+                        .coverage_claim()
+                        .map(|_claim| CoverageClaimMismatch::UnexpectedForRefusal),
+                    TerminalState::Withheld { .. } => None,
+                }
+            } else {
+                outcome.state.coverage_claim().map(|_claim| {
+                    CoverageClaimMismatch::NonCoverageTask {
+                        mode: outcome.task.mode(),
+                    }
+                })
+            };
+            if let Some(found) = claim_mismatch {
+                return Err(Error::CoverageClaim {
+                    task: key.to_string(),
+                    mismatch: found,
+                });
+            }
             if keyed.insert(key.clone(), outcome).is_some() {
                 return Err(Error::DuplicateTask {
                     task: key.to_string(),
@@ -1381,7 +1565,8 @@ mod tests {
         AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile, RepositoryPath,
         RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolVersions, Version,
     };
-    use crate::model::task::{Capture, Observation, Task, TaskScope, TerminalState};
+    use crate::model::task::{Capture, CoverageClaim, Observation, Task, TaskScope, TerminalState};
+    use core::num::NonZeroUsize;
     use std::collections::BTreeSet;
 
     /// The fixture Cargo target.
@@ -1468,10 +1653,17 @@ mod tests {
 
     /// An empty bounded observation.
     fn observation() -> Observation {
-        Observation {
-            stdout: Capture::new("", 0).expect("an empty capture records"),
-            stderr: Capture::new("", 0).expect("an empty capture records"),
-        }
+        Observation::captured(
+            Capture::new("", 0).expect("an empty capture records"),
+            Capture::new("", 0).expect("an empty capture records"),
+        )
+    }
+
+    /// One two-generated-function source-level union.
+    fn claim() -> CoverageClaim {
+        CoverageClaim::source_level_union(
+            NonZeroUsize::new(2).expect("two generated functions is positive"),
+        )
     }
 
     /// A passing terminal state.
@@ -1479,6 +1671,19 @@ mod tests {
         TerminalState::Passed {
             observation: observation(),
         }
+    }
+
+    #[test]
+    fn a_coverage_claim_retains_its_exact_source_level_boundary() {
+        let claim = claim();
+        let state = TerminalState::Passed {
+            observation: observation().with_coverage_claim(claim),
+        };
+
+        assert_eq!(state.coverage_claim(), Some(&claim));
+        assert_eq!(claim.kind(), "source-level-union");
+        assert_eq!(claim.boundary(), "task-target-owned-source-span");
+        assert_eq!(claim.generated_function_count().get(), 2);
     }
 
     /// The fixture repository snapshot.
@@ -1510,7 +1715,7 @@ mod tests {
     mod error_display {
         use crate::cli::Mode;
         use crate::model::contract::TestClass;
-        use crate::model::task::{Error, SourceLocation, SourcePosition};
+        use crate::model::task::{CoverageClaimMismatch, Error, SourceLocation, SourcePosition};
 
         #[test]
         fn renders_a_job_limit_outside_the_ceiling() {
@@ -1559,6 +1764,39 @@ mod tests {
                     .to_string(),
                 "source location 2:1-1:1 must have its start before its end"
             );
+        }
+
+        #[test]
+        fn renders_each_coverage_claim_mismatch() {
+            let cases = [
+                (
+                    CoverageClaimMismatch::NonCoverageTask { mode: Mode::Test },
+                    "the test task model::double#test cannot carry a coverage claim",
+                ),
+                (
+                    CoverageClaimMismatch::MissingFromPassed,
+                    "the passing coverage task model::double#test has no coverage claim",
+                ),
+                (
+                    CoverageClaimMismatch::MissingFromUncoveredItems,
+                    "the uncovered coverage task model::double#test has no coverage claim",
+                ),
+                (
+                    CoverageClaimMismatch::UnexpectedForRefusal,
+                    "the coverage task model::double#test carried a claim without a coverage verdict",
+                ),
+            ];
+
+            for (mismatch, expected) in cases {
+                assert_eq!(
+                    Error::CoverageClaim {
+                        task: "model::double#test".to_owned(),
+                        mismatch,
+                    }
+                    .to_string(),
+                    expected
+                );
+            }
         }
 
         #[test]
@@ -2420,13 +2658,14 @@ mod tests {
 
     /// The `RunSummary::new` and `RunSummary::verdict` contracts.
     mod run_summary_new {
-        use super::{contracts, key, observation, passed, snapshot, target, task};
+        use super::{claim, contracts, key, observation, passed, snapshot, target, task};
         use crate::cli::Mode;
         use crate::failure::{ExitStatus, FailureClass, InputStability};
         use crate::model::contract::Unit;
         use crate::model::task::{
-            AggregateVerdict, Diagnostic, Error, FailedExit, RunSummary, Task, TaskFailure,
-            TaskOutcome, TaskScope, TerminalState, Withheld,
+            AggregateVerdict, CoverageClaimMismatch, CoverageDimension, Diagnostic, Error,
+            FailedExit, Observation, RunSummary, SourceLocation, SourcePosition, Task, TaskFailure,
+            TaskOutcome, TaskScope, TerminalState, UncoveredItem, UncoveredItems, Withheld,
         };
         use core::num::{NonZeroU8, NonZeroU32};
 
@@ -2448,6 +2687,114 @@ mod tests {
                     class,
                     detail: Diagnostic::bounded("the fixture runner refused"),
                 },
+            }
+        }
+
+        /// A unit-class coverage task for the given name.
+        fn coverage_task(name: &str) -> Task {
+            let function = key(name);
+            Task::new(
+                target(function.clone()),
+                TaskScope::CoverageUnit {
+                    unit: contracts::<Unit>(&function),
+                },
+            )
+            .expect("a coverage scope naming its own target builds a task")
+        }
+
+        /// One observation carrying the canonical source-level union.
+        fn claimed() -> Observation {
+            observation().with_coverage_claim(claim())
+        }
+
+        /// One uncovered-items verdict with the given observation.
+        fn uncovered(observation: Observation) -> TerminalState {
+            let start = SourcePosition::new(3, 1).expect("the start must build");
+            let end = SourcePosition::new(4, 1).expect("the end must build");
+            TerminalState::Failed {
+                observation,
+                failure: TaskFailure::UncoveredItems {
+                    findings: UncoveredItems::new(
+                        UncoveredItem {
+                            dimension: CoverageDimension::Function,
+                            location: SourceLocation::new(start, end)
+                                .expect("the location must build"),
+                        },
+                        Vec::new(),
+                    ),
+                },
+            }
+        }
+
+        #[test]
+        fn accepts_exactly_the_truthful_coverage_states() {
+            let states = [
+                TerminalState::Passed {
+                    observation: claimed(),
+                },
+                uncovered(claimed()),
+                runner_failed(FailureClass::Tooling),
+                TerminalState::Withheld {
+                    reason: Withheld::Unstarted,
+                },
+            ];
+            for (index, state) in states.into_iter().enumerate() {
+                let task = coverage_task(&format!("coverage{index}"));
+                RunSummary::new(
+                    snapshot(),
+                    Mode::Coverage,
+                    vec![TaskOutcome { task, state }],
+                )
+                .expect("a truthful coverage state must record");
+            }
+        }
+
+        #[test]
+        fn rejects_every_coverage_claim_mismatch() {
+            let cases = [
+                (
+                    task("noncoverage"),
+                    TerminalState::Passed {
+                        observation: claimed(),
+                    },
+                    Mode::Test,
+                    CoverageClaimMismatch::NonCoverageTask { mode: Mode::Test },
+                ),
+                (
+                    coverage_task("passed"),
+                    passed(),
+                    Mode::Coverage,
+                    CoverageClaimMismatch::MissingFromPassed,
+                ),
+                (
+                    coverage_task("uncovered"),
+                    uncovered(observation()),
+                    Mode::Coverage,
+                    CoverageClaimMismatch::MissingFromUncoveredItems,
+                ),
+                (
+                    coverage_task("refused"),
+                    TerminalState::Failed {
+                        observation: claimed(),
+                        failure: TaskFailure::RunnerFailure {
+                            class: FailureClass::Tooling,
+                            detail: Diagnostic::bounded("the fixture runner refused"),
+                        },
+                    },
+                    Mode::Coverage,
+                    CoverageClaimMismatch::UnexpectedForRefusal,
+                ),
+            ];
+
+            for (task, state, mode, mismatch) in cases {
+                let name = task.id().to_string();
+                assert_eq!(
+                    RunSummary::new(snapshot(), mode, vec![TaskOutcome { task, state }]),
+                    Err(Error::CoverageClaim {
+                        task: name,
+                        mismatch,
+                    })
+                );
             }
         }
 

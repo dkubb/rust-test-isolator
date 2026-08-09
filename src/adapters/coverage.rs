@@ -204,7 +204,7 @@ impl fmt::Display for Error {
                 write!(
                     f,
                     "{command} exited with {exit} without producing a coverage export: {}",
-                    observation.stderr.retained()
+                    observation.stderr().retained()
                 )
             }
             Self::Report {
@@ -599,18 +599,18 @@ mod tests {
     fn observation() -> Observation {
         let stdout = "coverage stdout\n";
         let stderr = "coverage stderr\n";
-        Observation {
-            stdout: Capture::new(
+        Observation::captured(
+            Capture::new(
                 stdout,
                 stdout.len().try_into().expect("the length must fit"),
             )
             .expect("the stdout capture must build"),
-            stderr: Capture::new(
+            Capture::new(
                 stderr,
                 stderr.len().try_into().expect("the length must fit"),
             )
             .expect("the stderr capture must build"),
-        }
+        )
     }
 
     /// A recording executor whose child writes the expected export.

@@ -301,10 +301,10 @@ pub fn acquire(
     let result = executor.execute(&request)?;
     if matches!(result.completion, Completion::Failed { .. }) {
         return Err(Error::Failed {
-            detail: result.observation.stderr.retained().to_owned(),
+            detail: result.observation.stderr().retained().to_owned(),
         });
     }
-    let document = result.observation.stdout.retained();
+    let document = result.observation.stdout().retained();
     Ok(WorkspaceContext {
         index: ModuleIndex::new(parse(document, root)?)?,
         features: features(document)?,
@@ -779,12 +779,11 @@ mod tests {
             let stderr_total = u64::try_from(stderr.len()).unwrap_or(u64::MAX);
             ChildResult {
                 completion,
-                observation: Observation {
-                    stdout: Capture::new(stdout, stdout_total)
-                        .expect("the fixture output must record"),
-                    stderr: Capture::new(stderr, stderr_total)
+                observation: Observation::captured(
+                    Capture::new(stdout, stdout_total).expect("the fixture output must record"),
+                    Capture::new(stderr, stderr_total)
                         .expect("the fixture diagnostics must record"),
-                },
+                ),
             }
         }
 
