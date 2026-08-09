@@ -11,10 +11,12 @@
 
 use crate::model::function::{Identifier, PackageName};
 use crate::model::repository::RepositoryPath;
-use crate::model::task::{SourceLocation, SourcePosition};
+use crate::model::task::{FailedExit, Observation, SourceLocation, SourcePosition};
+use crate::process::{self, ChildRequest, ChildResult, Completion, Executor, StdoutCapture};
 use core::error;
 use core::fmt;
 use serde::Deserialize;
+use std::path::Path;
 
 /// One refusal while projecting a machine-readable mutant list.
 #[expect(
@@ -31,10 +33,24 @@ pub enum Error {
         /// The violated model invariant.
         detail: String,
     },
+    /// The listing child exited unsuccessfully.
+    Failed {
+        /// The unsuccessful exit.
+        exit: FailedExit,
+        /// Both bounded child streams.
+        observation: Box<Observation>,
+        /// The exact listing request.
+        request: Box<ChildRequest>,
+    },
     /// Standard output did not match the pinned listing schema.
     Parse {
         /// The rendered schema failure.
         detail: String,
+    },
+    /// The listing child could not run.
+    Process {
+        /// The typed process-boundary failure.
+        source: process::Error,
     },
 }
 
@@ -45,7 +61,11 @@ impl fmt::Display for Error {
             Self::Candidate { name, detail } => {
                 write!(f, "cargo-mutants candidate `{name}` is invalid: {detail}")
             }
+            Self::Failed { exit, request, .. } => {
+                write!(f, "{} exited with {exit}", request.rendered())
+            }
             Self::Parse { detail } => write!(f, "cargo-mutants listing is invalid: {detail}"),
+            Self::Process { source } => write!(f, "cargo-mutants listing could not run: {source}"),
         }
     }
 }
@@ -54,7 +74,15 @@ impl fmt::Display for Error {
     clippy::missing_trait_methods,
     reason = "the provided defaults for the remaining methods are correct for this error"
 )]
-impl error::Error for Error {}
+impl error::Error for Error {
+    #[inline]
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::Process { source } => Some(source),
+            Self::Candidate { .. } | Self::Failed { .. } | Self::Parse { .. } => None,
+        }
+    }
+}
 
 /// One validated candidate reported by cargo-mutants 27.1.0.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +139,74 @@ impl Candidate {
     pub fn name(&self) -> &str {
         &self.name
     }
+}
+
+/// One successful exact listing with its complete child evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    candidates: Vec<Candidate>,
+    request: ChildRequest,
+    result: ChildResult,
+}
+
+impl Listing {
+    /// Candidates in cargo-mutants' reported order.
+    #[inline]
+    #[must_use]
+    pub fn candidates(&self) -> &[Candidate] {
+        &self.candidates
+    }
+
+    /// The exact listing request.
+    #[inline]
+    #[must_use]
+    pub const fn request(&self) -> &ChildRequest {
+        &self.request
+    }
+
+    /// The complete successful child result.
+    #[inline]
+    #[must_use]
+    pub const fn result(&self) -> &ChildResult {
+        &self.result
+    }
+}
+
+/// Runs the pinned machine-readable cargo-mutants listing command.
+///
+/// # Errors
+///
+/// Returns an error when the child cannot run, exits unsuccessfully,
+/// or reports a listing outside the pinned schema.
+#[inline]
+pub fn list(executor: &dyn Executor, directory: &Path) -> Result<Listing, Error> {
+    let request = ChildRequest {
+        program: "cargo".to_owned(),
+        arguments: vec![
+            "mutants".to_owned(),
+            "--list".to_owned(),
+            "--json".to_owned(),
+        ],
+        directory: directory.to_path_buf(),
+        environment: Vec::new(),
+        stdout_capture: StdoutCapture::Diagnostic,
+    };
+    let result = executor
+        .execute(&request)
+        .map_err(|source| Error::Process { source })?;
+    if let Completion::Failed { exit } = result.completion {
+        return Err(Error::Failed {
+            exit,
+            observation: Box::new(result.observation),
+            request: Box::new(request),
+        });
+    }
+    let candidates = parse(result.observation.stdout().retained())?;
+    Ok(Listing {
+        candidates,
+        request,
+        result,
+    })
 }
 
 /// Parses one complete cargo-mutants 27.1.0 list document.
@@ -214,12 +310,17 @@ struct RawPosition {
 #[cfg(test)]
 #[expect(
     clippy::expect_used,
+    clippy::unwrap_in_result,
     reason = "tests fail by panicking; the harness reports the message"
 )]
 mod tests {
     use super::{
-        Candidate, Error as MutationError, RawCandidate, RawFunction, RawPosition, RawSpan, parse,
+        Candidate, Error as MutationError, RawCandidate, RawFunction, RawPosition, RawSpan, list,
+        parse,
     };
+    use crate::model::task::{Capture, Observation};
+    use crate::process::{ChildRequest, ChildResult, Completion, Error, Executor};
+    use core::cell::RefCell;
 
     const JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":4,"column":1},"end":{"line":10,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:6:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":6,"column":5},"end":{"line":9,"column":10}}}]"#;
 
@@ -254,6 +355,10 @@ mod tests {
 
     mod error_display {
         use super::MutationError;
+        use crate::model::task::{FailedExit, Observation};
+        use crate::process::{ChildRequest, Error as ProcessError, StdoutCapture};
+        use core::num::NonZeroU8;
+        use std::path::PathBuf;
 
         #[test]
         fn renders_an_invalid_candidate() {
@@ -279,6 +384,225 @@ mod tests {
             let rendered = error.to_string();
 
             assert_eq!(rendered, "cargo-mutants listing is invalid: reason");
+        }
+
+        #[test]
+        fn renders_an_unsuccessful_listing() {
+            let error = MutationError::Failed {
+                exit: FailedExit::Code {
+                    code: NonZeroU8::new(2).expect("the exit must be non-zero"),
+                },
+                observation: Box::new(Observation::blank()),
+                request: Box::new(ChildRequest {
+                    program: "cargo".to_owned(),
+                    arguments: vec!["mutants".to_owned(), "--list".to_owned()],
+                    directory: PathBuf::from("/workspace"),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                }),
+            };
+
+            let rendered = error.to_string();
+
+            assert_eq!(rendered, "cargo mutants --list exited with exit code 2");
+        }
+
+        #[test]
+        fn renders_a_process_failure() {
+            let error = MutationError::Process {
+                source: ProcessError::Spawn {
+                    command: "cargo mutants --list --json".to_owned(),
+                    detail: "missing".to_owned(),
+                },
+            };
+
+            let rendered = error.to_string();
+
+            assert_eq!(
+                rendered,
+                "cargo-mutants listing could not run: cargo mutants --list --json could not run: missing"
+            );
+        }
+    }
+
+    mod error_source {
+        use super::MutationError;
+        use crate::process::Error as ProcessError;
+        use core::error::Error as _;
+
+        #[test]
+        fn exposes_the_process_failure() {
+            let error = MutationError::Process {
+                source: ProcessError::Spawn {
+                    command: "cargo mutants --list --json".to_owned(),
+                    detail: "missing".to_owned(),
+                },
+            };
+
+            let source = error.source().map(ToString::to_string);
+
+            assert_eq!(
+                source,
+                Some("cargo mutants --list --json could not run: missing".to_owned())
+            );
+        }
+
+        #[test]
+        fn rejects_a_non_source_variant() {
+            let error = MutationError::Parse {
+                detail: "invalid".to_owned(),
+            };
+
+            let source = error.source();
+
+            assert!(source.is_none());
+        }
+    }
+
+    #[derive(Debug)]
+    struct Fake {
+        output: &'static str,
+        requests: RefCell<Vec<ChildRequest>>,
+    }
+
+    impl Executor for Fake {
+        fn execute(&self, request: &ChildRequest) -> Result<ChildResult, Error> {
+            self.requests.borrow_mut().push(request.clone());
+            let total = self
+                .output
+                .len()
+                .try_into()
+                .expect("the fixture length must fit");
+            Ok(ChildResult {
+                completion: Completion::Succeeded,
+                observation: Observation::captured(
+                    Capture::new(self.output, total).expect("the fixture capture must build"),
+                    Capture::empty(),
+                ),
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct RefusingFake {
+        result: Result<ChildResult, Error>,
+    }
+
+    impl Executor for RefusingFake {
+        fn execute(&self, _request: &ChildRequest) -> Result<ChildResult, Error> {
+            self.result.clone()
+        }
+    }
+
+    mod list {
+        use super::{Fake, JSON, MutationError, RefusingFake, list};
+        use crate::model::task::{Capture, FailedExit, Observation};
+        use crate::process::{
+            ChildRequest, ChildResult, Completion, Error as ProcessError, StdoutCapture,
+        };
+        use core::cell::RefCell;
+        use core::num::NonZeroU8;
+        use std::path::PathBuf;
+
+        #[test]
+        fn retains_the_exact_listing_request_and_child_result() {
+            let directory = PathBuf::from("/workspace");
+            let executor = Fake {
+                output: JSON,
+                requests: RefCell::new(Vec::new()),
+            };
+            let expected = ChildRequest {
+                program: "cargo".to_owned(),
+                arguments: vec![
+                    "mutants".to_owned(),
+                    "--list".to_owned(),
+                    "--json".to_owned(),
+                ],
+                directory,
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Diagnostic,
+            };
+
+            let listing =
+                list(&executor, &expected.directory).expect("the pinned document must list");
+
+            assert_eq!(listing.request().rendered(), "cargo mutants --list --json");
+            assert_eq!(executor.requests.into_inner(), vec![expected.clone()]);
+            assert_eq!(listing.request(), &expected);
+            assert_eq!(listing.result().observation.stdout().retained(), JSON);
+            assert_eq!(listing.candidates().len(), 1);
+        }
+
+        #[test]
+        fn retains_an_unsuccessful_exit_and_both_streams() {
+            let exit = FailedExit::Code {
+                code: NonZeroU8::new(2).expect("the exit must be non-zero"),
+            };
+            let observation = Observation::captured(
+                Capture::new("out", 3).expect("stdout must build"),
+                Capture::new("err", 3).expect("stderr must build"),
+            );
+            let executor = RefusingFake {
+                result: Ok(ChildResult {
+                    completion: Completion::Failed { exit },
+                    observation: observation.clone(),
+                }),
+            };
+            let directory = PathBuf::from("/workspace");
+            let request = ChildRequest {
+                program: "cargo".to_owned(),
+                arguments: vec![
+                    "mutants".to_owned(),
+                    "--list".to_owned(),
+                    "--json".to_owned(),
+                ],
+                directory: directory.clone(),
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Diagnostic,
+            };
+
+            let result = list(&executor, &directory);
+
+            assert_eq!(
+                result,
+                Err(MutationError::Failed {
+                    exit,
+                    observation: Box::new(observation),
+                    request: Box::new(request),
+                })
+            );
+        }
+
+        #[test]
+        fn retains_a_process_failure() {
+            let source = ProcessError::Spawn {
+                command: "cargo mutants --list --json".to_owned(),
+                detail: "missing".to_owned(),
+            };
+            let executor = RefusingFake {
+                result: Err(source.clone()),
+            };
+
+            let result = list(&executor, PathBuf::from("/workspace").as_path());
+
+            assert_eq!(result, Err(MutationError::Process { source }));
+        }
+
+        #[test]
+        fn refuses_invalid_successful_output() {
+            let executor = Fake {
+                output: "{",
+                requests: RefCell::new(Vec::new()),
+            };
+
+            let result = list(&executor, PathBuf::from("/workspace").as_path());
+
+            assert_eq!(
+                result,
+                Err(MutationError::Parse {
+                    detail: "invalid type: map, expected a sequence at line 1 column 0".to_owned(),
+                })
+            );
         }
     }
 
