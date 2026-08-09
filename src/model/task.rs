@@ -340,10 +340,15 @@ pub enum TaskScope {
         /// The target's property contracts.
         property: ContractSet<Property>,
     },
-    /// Mutation mode: unit contracts alone gate the target's mutants.
-    Mutation {
+    /// Mutation mode, unit class: property kills cannot contribute.
+    MutationUnit {
         /// The target's unit contracts.
         unit: ContractSet<Unit>,
+    },
+    /// Mutation mode, property class: unit kills cannot contribute.
+    MutationProperty {
+        /// The target's property contracts.
+        property: ContractSet<Property>,
     },
 }
 
@@ -355,7 +360,7 @@ impl TaskScope {
         match *self {
             Self::Test { .. } => Mode::Test,
             Self::CoverageUnit { .. } | Self::CoverageProperty { .. } => Mode::Coverage,
-            Self::Mutation { .. } => Mode::Mutation,
+            Self::MutationUnit { .. } | Self::MutationProperty { .. } => Mode::Mutation,
         }
     }
 
@@ -368,7 +373,8 @@ impl TaskScope {
             Self::Test { .. } => TaskDiscriminator::Test,
             Self::CoverageUnit { .. } => TaskDiscriminator::CoverageUnit,
             Self::CoverageProperty { .. } => TaskDiscriminator::CoverageProperty,
-            Self::Mutation { .. } => TaskDiscriminator::Mutation,
+            Self::MutationUnit { .. } => TaskDiscriminator::MutationUnit,
+            Self::MutationProperty { .. } => TaskDiscriminator::MutationProperty,
         }
     }
 
@@ -379,10 +385,10 @@ impl TaskScope {
                 (TestClass::Unit, unit.target()),
                 (TestClass::Property, property.target()),
             ],
-            Self::CoverageUnit { unit } | Self::Mutation { unit } => {
+            Self::CoverageUnit { unit } | Self::MutationUnit { unit } => {
                 vec![(TestClass::Unit, unit.target())]
             }
-            Self::CoverageProperty { property } => {
+            Self::CoverageProperty { property } | Self::MutationProperty { property } => {
                 vec![(TestClass::Property, property.target())]
             }
         }
@@ -406,8 +412,10 @@ pub enum TaskDiscriminator {
     CoverageUnit,
     /// The property-class coverage task.
     CoverageProperty,
-    /// The mutation task.
-    Mutation,
+    /// The unit-class mutation task.
+    MutationUnit,
+    /// The property-class mutation task.
+    MutationProperty,
 }
 
 impl TaskDiscriminator {
@@ -419,7 +427,8 @@ impl TaskDiscriminator {
             Self::Test => "test",
             Self::CoverageUnit => "coverage-unit",
             Self::CoverageProperty => "coverage-property",
-            Self::Mutation => "mutation",
+            Self::MutationUnit => "mutation-unit",
+            Self::MutationProperty => "mutation-property",
         }
     }
 }
@@ -1909,10 +1918,17 @@ mod tests {
                     TaskDiscriminator::Test,
                     TaskDiscriminator::CoverageUnit,
                     TaskDiscriminator::CoverageProperty,
-                    TaskDiscriminator::Mutation,
+                    TaskDiscriminator::MutationUnit,
+                    TaskDiscriminator::MutationProperty,
                 ]
                 .map(TaskDiscriminator::name),
-                ["test", "coverage-unit", "coverage-property", "mutation"]
+                [
+                    "test",
+                    "coverage-unit",
+                    "coverage-property",
+                    "mutation-unit",
+                    "mutation-property",
+                ]
             );
         }
     }
@@ -2223,12 +2239,33 @@ mod tests {
         }
 
         #[test]
-        fn a_mutation_scope_is_the_mutation_mode() {
-            let scope = TaskScope::Mutation {
+        fn a_unit_mutation_scope_is_the_mutation_mode() {
+            let scope = TaskScope::MutationUnit {
                 unit: contracts::<Unit>(&key("double")),
             };
             assert_eq!(scope.mode(), Mode::Mutation);
-            assert_eq!(scope.discriminator(), TaskDiscriminator::Mutation);
+            assert_eq!(scope.discriminator(), TaskDiscriminator::MutationUnit);
+        }
+
+        #[test]
+        fn a_property_mutation_scope_is_the_mutation_mode() {
+            let scope = TaskScope::MutationProperty {
+                property: contracts::<Property>(&key("double")),
+            };
+            assert_eq!(scope.mode(), Mode::Mutation);
+            assert_eq!(scope.discriminator(), TaskDiscriminator::MutationProperty);
+        }
+
+        #[test]
+        fn the_two_mutation_classes_have_distinct_discriminators() {
+            let function = key("double");
+            let unit = TaskScope::MutationUnit {
+                unit: contracts::<Unit>(&function),
+            };
+            let property = TaskScope::MutationProperty {
+                property: contracts::<Property>(&function),
+            };
+            assert_ne!(unit.discriminator(), property.discriminator());
         }
     }
 
@@ -2321,7 +2358,7 @@ mod tests {
         #[test]
         fn rejects_a_mutation_contract_naming_another_function() {
             let function = key("double");
-            let scope = TaskScope::Mutation {
+            let scope = TaskScope::MutationUnit {
                 unit: contracts::<Unit>(&key("triple")),
             };
             assert_eq!(
@@ -2972,7 +3009,7 @@ mod tests {
             let function = key("double");
             let mutation = Task::new(
                 target(function.clone()),
-                TaskScope::Mutation {
+                TaskScope::MutationUnit {
                     unit: contracts::<Unit>(&function),
                 },
             )

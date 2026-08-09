@@ -624,10 +624,10 @@ fn contracts(scope: &TaskScope) -> Value {
                 property.count(),
             ));
         }
-        TaskScope::CoverageUnit { unit } | TaskScope::Mutation { unit } => {
+        TaskScope::CoverageUnit { unit } | TaskScope::MutationUnit { unit } => {
             sets.push(contract(unit.class().name(), &unit.scope(), unit.count()));
         }
-        TaskScope::CoverageProperty { property } => {
+        TaskScope::CoverageProperty { property } | TaskScope::MutationProperty { property } => {
             sets.push(contract(
                 property.class().name(),
                 &property.scope(),
@@ -1559,8 +1559,14 @@ mod tests {
                 ),
                 (
                     Mode::Mutation,
-                    TaskScope::Mutation {
+                    TaskScope::MutationUnit {
                         unit: contracts::<Unit>(&function),
+                    },
+                ),
+                (
+                    Mode::Mutation,
+                    TaskScope::MutationProperty {
+                        property: contracts::<Property>(&function),
                     },
                 ),
             ];
@@ -1761,6 +1767,31 @@ mod tests {
                 .expect_err("a rendering refusal must propagate");
 
             assert!(matches!(error, Error::IntegerOutOfRange { .. }));
+        }
+
+        #[test]
+        fn mutation_scopes_render_their_exact_contract_class() {
+            let function = key("double");
+            let unit = super::super::contracts(&TaskScope::MutationUnit {
+                unit: contracts::<Unit>(&function),
+            })
+            .render();
+            let property = super::super::contracts(&TaskScope::MutationProperty {
+                property: contracts::<Property>(&function),
+            })
+            .render();
+
+            assert_eq!(
+                (unit, property),
+                (
+                    "[{\"class\":\"unit\",\"prefix\":\"model::tests::double\",\
+                     \"test_count\":1}]"
+                        .to_owned(),
+                    "[{\"class\":\"property\",\"prefix\":\"model::proptests::double\",\
+                     \"test_count\":1}]"
+                        .to_owned(),
+                )
+            );
         }
 
         #[test]

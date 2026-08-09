@@ -816,7 +816,9 @@ pub fn class_tests(task: &Task) -> Result<Vec<&TestId>, Error> {
     match task.scope() {
         TaskScope::CoverageUnit { unit } => Ok(unit.tests().collect()),
         TaskScope::CoverageProperty { property } => Ok(property.tests().collect()),
-        TaskScope::Test { .. } | TaskScope::Mutation { .. } => Err(Error::ForeignScope {
+        TaskScope::Test { .. }
+        | TaskScope::MutationUnit { .. }
+        | TaskScope::MutationProperty { .. } => Err(Error::ForeignScope {
             mode: task.mode().name(),
         }),
     }
@@ -1139,6 +1141,16 @@ mod tests {
 
     /// One coverage task in the given class.
     fn task(unit: bool) -> Task {
+        task_for_class(unit, false)
+    }
+
+    /// One mutation task in the given class.
+    fn mutation_task(unit: bool) -> Task {
+        task_for_class(unit, true)
+    }
+
+    /// One task in the requested class and mode.
+    fn task_for_class(unit_class: bool, mutation: bool) -> Task {
         let key = FunctionKey {
             target: CargoTarget {
                 package: PackageName::parse("alpha").expect("the package must parse"),
@@ -1157,23 +1169,29 @@ mod tests {
         let target = TargetFunction::new(id, Visibility::PublicContract, &CfgActivity::Active)
             .expect("an active function must become a target");
         let contract = key.name.clone();
-        let scope = if unit {
-            TaskScope::CoverageUnit {
-                unit: ContractSet::<Unit>::new(
-                    key,
-                    ContractPrefix::new(ModulePath::default(), contract),
-                    vec![test_id("tests::double::doubles_two")],
-                )
-                .expect("the unit contract must build"),
+        let scope = if unit_class {
+            let unit = ContractSet::<Unit>::new(
+                key,
+                ContractPrefix::new(ModulePath::default(), contract),
+                vec![test_id("tests::double::doubles_two")],
+            )
+            .expect("the unit contract must build");
+            if mutation {
+                TaskScope::MutationUnit { unit }
+            } else {
+                TaskScope::CoverageUnit { unit }
             }
         } else {
-            TaskScope::CoverageProperty {
-                property: ContractSet::<Property>::new(
-                    key,
-                    ContractPrefix::new(ModulePath::default(), contract),
-                    vec![test_id("proptests::double::holds")],
-                )
-                .expect("the property contract must build"),
+            let property = ContractSet::<Property>::new(
+                key,
+                ContractPrefix::new(ModulePath::default(), contract),
+                vec![test_id("proptests::double::holds")],
+            )
+            .expect("the property contract must build");
+            if mutation {
+                TaskScope::MutationProperty { property }
+            } else {
+                TaskScope::CoverageProperty { property }
             }
         };
         Task::new(target, scope).expect("the task must build")
@@ -1191,7 +1209,7 @@ mod tests {
         };
         Task::new(
             coverage.target().clone(),
-            TaskScope::Mutation { unit: unit.clone() },
+            TaskScope::MutationUnit { unit: unit.clone() },
         )
         .expect("the mutation task must build")
     }
@@ -2923,8 +2941,8 @@ mod tests {
     }
 
     mod class_tests {
-        use super::super::class_tests;
-        use super::task;
+        use super::super::{Error, class_tests};
+        use super::{mutation_task, task};
         use crate::model::contract::TestId;
 
         #[test]
@@ -2936,6 +2954,24 @@ mod tests {
             let names: Vec<String> = selected.into_iter().map(TestId::to_string).collect();
 
             assert_eq!(names, vec!["alpha::proptests::double::holds".to_owned()]);
+        }
+
+        #[test]
+        fn refuses_a_unit_mutation_task() {
+            let mutation = mutation_task(true);
+
+            let result = class_tests(&mutation);
+
+            assert_eq!(result, Err(Error::ForeignScope { mode: "mutation" }));
+        }
+
+        #[test]
+        fn refuses_a_property_mutation_task() {
+            let mutation = mutation_task(false);
+
+            let result = class_tests(&mutation);
+
+            assert_eq!(result, Err(Error::ForeignScope { mode: "mutation" }));
         }
     }
 }

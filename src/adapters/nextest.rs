@@ -899,7 +899,8 @@ mod tests {
                 TaskScope::Test { unit, .. } => Some(unit.clone()),
                 TaskScope::CoverageUnit { .. }
                 | TaskScope::CoverageProperty { .. }
-                | TaskScope::Mutation { .. } => None,
+                | TaskScope::MutationUnit { .. }
+                | TaskScope::MutationProperty { .. } => None,
             }
             .expect("the fixture must be a test task");
             let foreign = Task::new(default.target().clone(), TaskScope::CoverageUnit { unit })
