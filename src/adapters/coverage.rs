@@ -37,13 +37,19 @@
     clippy::pattern_type_mismatch,
     reason = "enum patterns bind by reference; the paired ref-patterns lint forbids the alternative"
 )]
+#![expect(
+    clippy::std_instead_of_alloc,
+    reason = "the crate always links std; declaring alloc for one collection adds no value"
+)]
 
 use crate::contracts::selection::{self, IGNORE_DEFAULT_FILTER, render};
 use crate::coverage::{self as coverage_model, TargetSpan};
 use crate::failure::FailureClass;
 use crate::model::contract::TestId;
 use crate::model::repository::AbsolutePath;
-use crate::model::task::{FailedExit, Observation, Task, TaskScope, TerminalState, Withheld};
+use crate::model::task::{
+    FailedExit, Observation, Task, TaskId, TaskScope, TerminalState, Withheld,
+};
 use crate::plan::CoveragePlan;
 use crate::process::{
     self, Cancellation, ChildRequest, ChildResult, Completion, Executor, StdoutCapture,
@@ -51,6 +57,7 @@ use crate::process::{
 };
 use core::error;
 use core::fmt;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -283,6 +290,79 @@ pub(crate) enum TaskResult {
         /// Why the task produced no observation or verdict.
         reason: Withheld,
     },
+}
+
+/// One sealed coverage plan paired with every task's execution input.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the next C0 atom schedules this sealed execution")
+)]
+pub(crate) struct CoverageExecution {
+    /// The sole plan and capability this execution borrows.
+    plan: CoveragePlan,
+    /// One isolated context and exact target span per planned task.
+    inputs: BTreeMap<TaskId, (Context, TargetSpan)>,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the next C0 atom schedules this sealed execution")
+)]
+impl CoverageExecution {
+    /// Pairs every planned task with one disjoint execution input.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the input identities differ from the
+    /// plan or any two tasks share an artifact root.
+    #[inline]
+    fn new(plan: CoveragePlan, entries: Vec<(TaskId, Context, TargetSpan)>) -> Result<Self, Error> {
+        let expected = plan.plan().tasks();
+        if entries.len() != expected.len() {
+            return Err(Error::InvalidTopology {
+                detail: "the execution inputs do not match the coverage plan",
+            });
+        }
+        let inputs: BTreeMap<TaskId, (Context, TargetSpan)> = entries
+            .into_iter()
+            .map(|(task, context, target)| (task, (context, target)))
+            .collect();
+        if inputs.len() != expected.len()
+            || !expected.iter().all(|task| inputs.contains_key(task.id()))
+        {
+            return Err(Error::InvalidTopology {
+                detail: "the execution inputs do not match the coverage plan",
+            });
+        }
+        let contexts: Vec<&Context> = inputs.values().map(|(context, _target)| context).collect();
+        for (index, context) in contexts.iter().enumerate() {
+            if contexts
+                .iter()
+                .skip(index.wrapping_add(1))
+                .any(|other| !context.is_disjoint_from(other))
+            {
+                return Err(Error::InvalidTopology {
+                    detail: "two coverage tasks share an artifact root",
+                });
+            }
+        }
+        Ok(Self { plan, inputs })
+    }
+
+    /// The sole sealed coverage plan for this execution.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn plan(&self) -> &CoveragePlan {
+        &self.plan
+    }
+
+    /// One planned task's exact isolated input.
+    #[inline]
+    #[must_use]
+    pub(crate) fn input(&self, id: &TaskId) -> Option<&(Context, TargetSpan)> {
+        self.inputs.get(id)
+    }
 }
 
 impl From<process::Error> for Error {
@@ -1426,6 +1506,109 @@ mod tests {
 
             let error = Context::new(&absolute(workspace), &absolute(task_root))
                 .expect_err("a task root containing the repository must be refused");
+
+            assert_eq!(error, expected);
+        }
+    }
+
+    mod coverage_execution {
+        use super::super::{Context, CoverageExecution, Error};
+        use super::{absolute, context, plan};
+        use crate::coverage::TargetSpan;
+        use crate::model::task::TaskId;
+        use crate::plan::CoveragePlan;
+        use std::path::PathBuf;
+        use tempfile::tempdir;
+
+        /// One exact input for each planned task, rooted as requested.
+        fn inputs(plan: &CoveragePlan, roots: &[PathBuf]) -> Vec<(TaskId, Context, TargetSpan)> {
+            plan.plan()
+                .tasks()
+                .iter()
+                .zip(roots)
+                .map(|(task, root)| {
+                    let file = absolute("/workspace/src/lib.rs");
+                    let target = TargetSpan::of(file, &"x".repeat(32), task.target().id().span)
+                        .expect("the target span must build");
+                    (task.id().clone(), context(root.clone()), target)
+                })
+                .collect()
+        }
+
+        #[test]
+        fn pairs_every_task_with_one_disjoint_input() {
+            let root = tempdir().expect("the temporary root must build");
+            let plan = plan();
+            let roots = [root.path().join("property"), root.path().join("unit")];
+            let task_ids: Vec<_> = plan
+                .plan()
+                .tasks()
+                .iter()
+                .map(|task| task.id().clone())
+                .collect();
+            let entries = inputs(&plan, &roots);
+
+            let execution =
+                CoverageExecution::new(plan, entries).expect("disjoint planned inputs must build");
+
+            assert_eq!(execution.plan().plan().len(), 2);
+            assert!(
+                task_ids.iter().all(|task| execution.input(task).is_some()),
+                "every planned task must retain its exact input"
+            );
+        }
+
+        #[test]
+        fn refuses_a_missing_execution_input() {
+            let root = tempdir().expect("the temporary root must build");
+            let plan = plan();
+            let roots = [root.path().join("property"), root.path().join("unit")];
+            let mut entries = inputs(&plan, &roots);
+            entries
+                .pop()
+                .expect("the fixture must start with two inputs");
+            let expected = Error::InvalidTopology {
+                detail: "the execution inputs do not match the coverage plan",
+            };
+
+            let result = CoverageExecution::new(plan, entries);
+
+            assert_eq!(result, Err(expected));
+        }
+
+        #[test]
+        fn refuses_a_duplicate_execution_identity() {
+            let root = tempdir().expect("the temporary root must build");
+            let plan = plan();
+            let roots = [root.path().join("property"), root.path().join("unit")];
+            let mut entries = inputs(&plan, &roots);
+            let duplicate = entries
+                .first()
+                .expect("the first input must exist")
+                .0
+                .clone();
+            entries.get_mut(1).expect("the second input must exist").0 = duplicate;
+            let expected = Error::InvalidTopology {
+                detail: "the execution inputs do not match the coverage plan",
+            };
+
+            let result = CoverageExecution::new(plan, entries);
+
+            assert_eq!(result, Err(expected));
+        }
+
+        #[test]
+        fn refuses_a_shared_artifact_root_before_execution() {
+            let root = tempdir().expect("the temporary root must build");
+            let plan = plan();
+            let shared = root.path().join("shared");
+            let entries = inputs(&plan, &[shared.clone(), shared]);
+            let expected = Error::InvalidTopology {
+                detail: "two coverage tasks share an artifact root",
+            };
+
+            let error = CoverageExecution::new(plan, entries)
+                .expect_err("shared artifacts must fail before execution");
 
             assert_eq!(error, expected);
         }
