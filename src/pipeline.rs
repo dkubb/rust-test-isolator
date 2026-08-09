@@ -156,6 +156,13 @@ pub enum Error {
         /// The rendered filesystem failure.
         detail: String,
     },
+    /// The invocation-owned output root could not be removed.
+    Cleanup {
+        /// The exact path that cleanup refused.
+        path: PathBuf,
+        /// The rendered filesystem failure.
+        detail: String,
+    },
     /// The invocation ran in a directory the model cannot name.
     Directory {
         /// The refused directory.
@@ -184,7 +191,9 @@ impl Error {
             Self::Plan { source } => source.class(),
             Self::Postflight { source } => source.class(),
             Self::Tooling { .. } | Self::Evidence { .. } => FailureClass::Tooling,
-            Self::OwnedRoot { .. } | Self::Directory { .. } => FailureClass::Repository,
+            Self::OwnedRoot { .. } | Self::Cleanup { .. } | Self::Directory { .. } => {
+                FailureClass::Repository
+            }
             Self::Unimplemented { .. } => FailureClass::Internal,
         }
     }
@@ -215,6 +224,11 @@ impl fmt::Display for Error {
             Self::OwnedRoot { detail } => write!(
                 f,
                 "the invocation-owned output root could not be created: {detail}"
+            ),
+            Self::Cleanup { path, detail } => write!(
+                f,
+                "the invocation-owned output root {} could not be removed: {detail}",
+                path.display()
             ),
             Self::Directory { directory } => {
                 write!(f, "the directory {directory} is not a usable absolute path")
@@ -394,15 +408,10 @@ pub fn run(request: &Request, directory: &Path) -> Result<Report, Error> {
         .and_then(
             |(git, owned, selector, inputs, snapshot, discovery, outcomes)| {
                 let summary = summary(snapshot, request.mode, outcomes);
-                stability(&git, inputs).map(|stability| {
-                    render(
-                        &selector,
-                        request,
-                        &discovery,
-                        summary,
-                        stability,
-                        owned.path(),
-                    )
+                stability(&git, inputs).and_then(|stability| {
+                    finalize_owned(owned).map(|removed| {
+                        render(&selector, request, &discovery, summary, stability, &removed)
+                    })
                 })
             },
         )
@@ -443,6 +452,26 @@ const fn resolve_error(source: normalize::Error) -> Error {
 fn summary(snapshot: RepositorySnapshot, mode: Mode, outcomes: Vec<TaskOutcome>) -> RunSummary {
     RunSummary::new(snapshot, mode, outcomes)
         .expect("the validated plan and scheduler construct only same-mode outcomes")
+}
+
+/// Explicitly removes one invocation-owned root and returns its exact
+/// former path only after cleanup succeeds.
+fn finalize_owned(owned: TempDir) -> Result<PathBuf, Error> {
+    finalize_owned_with(owned, TempDir::close)
+}
+
+/// Applies the owned-root cleanup operation through a deterministic
+/// refusal seam.
+fn finalize_owned_with(
+    owned: TempDir,
+    cleanup: fn(TempDir) -> io::Result<()>,
+) -> Result<PathBuf, Error> {
+    let path = owned.path().to_path_buf();
+    cleanup(owned).map_err(|source| Error::Cleanup {
+        path: path.clone(),
+        detail: source.to_string(),
+    })?;
+    Ok(path)
 }
 
 /// The discovered targets of one resolved change.
@@ -688,7 +717,7 @@ fn render(
     discovery: &Discovery,
     summary: RunSummary,
     stability: InputStability,
-    owned: &Path,
+    removed: &Path,
 ) -> Report {
     let verdict = summary.verdict();
     let count = summary.count();
@@ -706,10 +735,10 @@ fn render(
         .expect("known evidence keys compose an infallible JSON document");
     let mut human = format!(
         "rust-test-isolator: selector {} resolved to {count} task(s); verdict {}\n\
-         rust-test-isolator: invocation-owned artifacts remain at {}\n",
+         rust-test-isolator: invocation-owned artifacts removed from {}\n",
         selector.original(),
         verdict.name(),
-        owned.display()
+        removed.display()
     );
     if request.verbose {
         for construct in discovery.skipped() {
@@ -1046,6 +1075,10 @@ mod tests {
                 Error::OwnedRoot {
                     detail: "read only".to_owned(),
                 },
+                Error::Cleanup {
+                    path: "/owned/refused".into(),
+                    detail: "read only".to_owned(),
+                },
                 Error::Directory {
                     directory: "relative".to_owned(),
                 },
@@ -1065,6 +1098,7 @@ mod tests {
                 FailureClass::Repository,
                 FailureClass::Tooling,
                 FailureClass::Tooling,
+                FailureClass::Repository,
                 FailureClass::Repository,
                 FailureClass::Repository,
                 FailureClass::Internal,
@@ -1616,6 +1650,28 @@ mod tests {
         }
 
         #[test]
+        fn removes_invocation_owned_artifacts_before_returning() {
+            let repo = witness();
+
+            let report = changed(&repo, CORRECT_CHANGE);
+
+            let removed = report
+                .summary
+                .lines()
+                .nth(1)
+                .and_then(|line| {
+                    line.strip_prefix(
+                        "rust-test-isolator: invocation-owned artifacts removed from ",
+                    )
+                })
+                .expect("the summary must report successful cleanup");
+            assert!(
+                !Path::new(removed).exists(),
+                "the returned report must name an absent owned root: {removed}"
+            );
+        }
+
+        #[test]
         fn refuses_an_unimplemented_mode_before_touching_the_repository() {
             let mut unsupported = request();
             unsupported.mode = Mode::Coverage;
@@ -1897,6 +1953,46 @@ mod tests {
                 !report.events.contains("skipped"),
                 "JSONL must remain unpolluted: {}",
                 report.events
+            );
+        }
+    }
+
+    mod finalize_owned_with {
+        use crate::pipeline::{Error, finalize_owned_with};
+        use std::io;
+        use tempfile::{Builder, TempDir};
+
+        /// A deterministic cleanup refusal after relinquishing the
+        /// owned fixture directory.
+        fn refuse_cleanup(owned: TempDir) -> io::Result<()> {
+            drop(owned.keep());
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the cleanup witness refused removal",
+            ))
+        }
+
+        #[test]
+        fn reports_the_exact_refused_path_and_detail() {
+            let parent = tempfile::tempdir().expect("the fixture parent must exist");
+            let owned = Builder::new()
+                .tempdir_in(parent.path())
+                .expect("the owned root must exist");
+            let path = owned.path().to_path_buf();
+
+            let error = finalize_owned_with(owned, refuse_cleanup)
+                .expect_err("a refused cleanup must fail the invocation");
+
+            assert_eq!(
+                error,
+                Error::Cleanup {
+                    path: path.clone(),
+                    detail: "the cleanup witness refused removal".to_owned(),
+                }
+            );
+            assert!(
+                path.exists(),
+                "a refused cleanup must leave the exact reported path"
             );
         }
     }
