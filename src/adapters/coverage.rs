@@ -1255,6 +1255,11 @@ mod tests {
 
     /// One exact coverage plan containing both tasks for the fixture target.
     fn plan() -> CoveragePlan {
+        plan_with_jobs(NonZeroUsize::MIN)
+    }
+
+    /// One exact coverage plan with the requested outer concurrency.
+    fn plan_with_jobs(concurrency: NonZeroUsize) -> CoveragePlan {
         use crate::contracts::inventory::{SUPPORTED_RUNNER, parse};
         use crate::contracts::map::map_all;
 
@@ -1285,7 +1290,7 @@ mod tests {
             .expect("the branch compiler probe must parse"),
         ])
         .expect("the tool table must build");
-        let jobs = JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid");
+        let jobs = JobLimit::new(concurrency).expect("the job limit must be valid");
 
         plan_coverage(&[target], &contracts, &versions, jobs, false)
             .expect("the coverage plan must build")
@@ -2070,7 +2075,10 @@ mod tests {
         use super::super::{
             Context, CoverageExecution, CoverageFixtureExecutor, CoverageRunner, Error, TaskReport,
         };
-        use super::{absolute, context, expected_request, foreign_task, observation, plan, task};
+        use super::{
+            absolute, context, expected_request, foreign_task, observation, plan, plan_with_jobs,
+            task,
+        };
         use crate::coverage::TargetSpan;
         use crate::failure::FailureClass;
         use crate::git::blob::TreeSources;
@@ -2085,12 +2093,11 @@ mod tests {
         };
         use crate::scheduler::{RunnerFailure, TaskRunner};
         use core::fmt;
-        use core::num::NonZeroI32;
-        use core::num::NonZeroU8;
+        use core::num::{NonZeroI32, NonZeroU8, NonZeroUsize};
         use std::collections::BTreeSet;
         use std::fs;
         use std::path::{Path, PathBuf};
-        use std::sync::Mutex;
+        use std::sync::{Barrier, Mutex};
         use std::thread;
         use tempfile::{TempDir, tempdir};
 
@@ -2159,6 +2166,8 @@ mod tests {
             export: &'static str,
             /// Every exact request received across scheduler workers.
             requests: Mutex<Vec<ChildRequest>>,
+            /// Optional rendezvous proving both workers are in flight.
+            overlap: Option<Barrier>,
         }
 
         impl fmt::Debug for Concurrent {
@@ -2177,6 +2186,9 @@ mod tests {
                     .lock()
                     .expect("the request lock must remain usable")
                     .push(request.clone());
+                if let Some(overlap) = &self.overlap {
+                    overlap.wait();
+                }
                 let report = request
                     .arguments
                     .get(4)
@@ -2665,6 +2677,7 @@ mod tests {
                 Concurrent {
                     export: COVERED,
                     requests: Mutex::new(Vec::new()),
+                    overlap: None,
                 },
             );
 
@@ -2773,6 +2786,7 @@ mod tests {
                 Concurrent {
                     export: "{}",
                     requests: Mutex::new(Vec::new()),
+                    overlap: None,
                 },
             );
             let task = task(true);
@@ -2809,6 +2823,68 @@ mod tests {
                 runner.reports().expect("the reports must remain readable"),
                 []
             );
+        }
+
+        #[test]
+        fn overlaps_two_tasks_without_losing_canonical_evidence() {
+            let root = tempdir().expect("the temporary root must build");
+            let jobs = NonZeroUsize::new(2).expect("two jobs must be valid");
+            let plan = plan_with_jobs(jobs);
+            let expected: Vec<_> = plan
+                .plan()
+                .tasks()
+                .iter()
+                .map(|task| task.id().clone())
+                .collect();
+            let roots = [root.path().join("property"), root.path().join("unit")];
+            let entries = inputs(&plan, &roots);
+            let execution =
+                CoverageExecution::new(after_tree(), plan, entries).expect("execution must build");
+            let runner = CoverageRunner::new(
+                execution,
+                Concurrent {
+                    export: COVERED,
+                    requests: Mutex::new(Vec::new()),
+                    overlap: Some(Barrier::new(2)),
+                },
+            );
+
+            let outcomes = runner.run_all();
+
+            let reports = runner.reports().expect("the reports must remain readable");
+            let outcome_ids: Vec<_> = outcomes
+                .iter()
+                .map(|outcome| outcome.task.id().clone())
+                .collect();
+            let report_ids: Vec<_> = reports.iter().map(|(task, _report)| task.clone()).collect();
+            let (request_count, targets) = {
+                let requests = runner
+                    .executor
+                    .requests
+                    .lock()
+                    .expect("the request lock must remain readable");
+                let targets: BTreeSet<_> = requests
+                    .iter()
+                    .filter_map(|request| {
+                        request
+                            .environment
+                            .iter()
+                            .find(|(name, _value)| name == "CARGO_TARGET_DIR")
+                            .map(|(_name, value)| value.clone())
+                    })
+                    .collect();
+                (requests.len(), targets)
+            };
+            let report_paths: BTreeSet<_> = reports
+                .iter()
+                .map(|(_task, report)| report.path().to_path_buf())
+                .collect();
+
+            assert_eq!(outcome_ids, expected);
+            assert_eq!(report_ids, expected);
+            assert_eq!(request_count, 2);
+            assert_eq!(targets.len(), 2);
+            assert_eq!(report_paths.len(), 2);
         }
     }
 

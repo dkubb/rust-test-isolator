@@ -3298,6 +3298,8 @@ mod tests {
         fn coverage_request() -> Request {
             Request {
                 mode: Mode::Coverage,
+                jobs: JobLimit::new(NonZeroUsize::new(2).expect("two coverage jobs must be valid"))
+                    .expect("two coverage jobs must fit the scheduler"),
                 ..request()
             }
         }
@@ -3684,7 +3686,8 @@ mod tests {
                 2
             );
             assert!(
-                report.events.contains("\"task_kind\":\"coverage-unit\"")
+                report.events.contains("\"jobs\":2")
+                    && report.events.contains("\"task_kind\":\"coverage-unit\"")
                     && report
                         .events
                         .contains("\"task_kind\":\"coverage-property\"")
