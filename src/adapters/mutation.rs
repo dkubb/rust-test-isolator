@@ -881,6 +881,7 @@ mod tests {
     };
     use crate::contracts::inventory::{SUPPORTED_RUNNER, parse as parse_inventory};
     use crate::contracts::map::{ContractMap, map_all};
+    use crate::git::blob::TreeSources;
     use crate::git::command::{Completion as GitCompletion, Error as GitError, Runner};
     use crate::model::function::{
         CargoTarget, CfgActivity, FunctionId, FunctionKey, Identifier, ModulePath, Owner,
@@ -894,6 +895,7 @@ mod tests {
     use crate::process::{ChildRequest, ChildResult, Completion, Error, Executor};
     use core::cell::RefCell;
     use core::num::NonZeroI32;
+    use core::slice::from_ref;
     use std::path::Path;
 
     const ATTRIBUTION_JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":1,"column":1},"end":{"line":3,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:2:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":2,"column":5},"end":{"line":2,"column":6}}}]"#;
@@ -1626,9 +1628,6 @@ mod tests {
     }
 
     fn attributed() -> AttributedListing {
-        use crate::git::blob::TreeSources;
-        use core::slice::from_ref;
-
         let git = Captured;
         let snapshot = TreeSources::new(&git, tree(), tree());
         attribute(listed(), from_ref(&target("double_until")), &snapshot)
@@ -1636,8 +1635,6 @@ mod tests {
     }
 
     fn empty_attributed() -> AttributedListing {
-        use crate::git::blob::TreeSources;
-
         let git = Captured;
         let snapshot = TreeSources::new(&git, tree(), tree());
         let listing = list(
