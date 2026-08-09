@@ -284,16 +284,21 @@ pub fn exact_regex(names: &[&str]) -> Result<String, Error> {
         return Err(Error::EmptySelection);
     }
     let mut seen = BTreeSet::new();
-    let mut escaped = Vec::with_capacity(names.len());
     for name in names {
         if !seen.insert(*name) {
             return Err(Error::DuplicateSelection {
                 candidate: (*name).to_owned(),
             });
         }
-        escaped.push(escape(name));
     }
-    Ok(format!("^(?:{})$", escaped.join("|")))
+    Ok(render_exact_regex(names))
+}
+
+/// Renders a non-empty set of distinct candidate names after its
+/// carrier established both preconditions.
+fn render_exact_regex(names: &[&str]) -> String {
+    let escaped = names.iter().map(|name| escape(name)).collect::<Vec<_>>();
+    format!("^(?:{})$", escaped.join("|"))
 }
 
 /// Escapes only regular-expression metacharacters cargo-mutants
@@ -430,10 +435,6 @@ pub struct TargetSelection {
 }
 
 /// Evidence behind one target-specific candidate set.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the next proof atom constructs both states")
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TargetProof {
     /// This target has no candidates and therefore no selection child.
@@ -627,6 +628,103 @@ pub fn prove_selection(
     })
 }
 
+/// Proves every requested target's own candidate projection.
+///
+/// Empty target sets are explicit and start no child. Every non-empty
+/// set runs its own second listing; a global proof cannot authorize a
+/// narrower task regex.
+///
+/// # Errors
+///
+/// Returns an error for duplicate or foreign targets, a failed child,
+/// or any target-specific candidate mismatch.
+#[inline]
+pub fn prove_targets(
+    executor: &dyn Executor,
+    directory: &Path,
+    source: Selection,
+    targets: &[TargetFunction],
+) -> Result<TargetSelections, Error> {
+    let mut requested = BTreeSet::new();
+    for target in targets {
+        if !requested.insert(target.key()) {
+            return Err(Error::DuplicateTarget {
+                qualified: target.key().qualified(),
+            });
+        }
+    }
+    for (target, _candidate) in source.attributed().candidates() {
+        if !requested.contains(target) {
+            return Err(Error::UnrequestedTarget {
+                qualified: target.qualified(),
+            });
+        }
+    }
+    let mut proven = Vec::with_capacity(targets.len());
+    for target in targets {
+        let intended = source
+            .attributed()
+            .candidates()
+            .filter(|(found, _candidate)| *found == target.key())
+            .map(|(_found, candidate)| (candidate.name(), candidate))
+            .collect::<BTreeMap<_, _>>();
+        let names = intended
+            .keys()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>();
+        if names.is_empty() {
+            proven.push(TargetSelection {
+                names,
+                proof: TargetProof::Empty,
+                target: target.key().clone(),
+            });
+            continue;
+        }
+        let name_refs = names.iter().map(String::as_str).collect::<Vec<_>>();
+        let regex = render_exact_regex(&name_refs);
+        let proof = acquire(
+            executor,
+            ChildRequest {
+                program: "cargo".to_owned(),
+                arguments: vec![
+                    "mutants".to_owned(),
+                    "--list".to_owned(),
+                    "--json".to_owned(),
+                    "--re".to_owned(),
+                    regex.clone(),
+                ],
+                directory: directory.to_path_buf(),
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Diagnostic,
+            },
+        )?;
+        let projected = proof
+            .candidates()
+            .iter()
+            .map(|candidate| (candidate.name(), candidate))
+            .collect::<BTreeMap<_, _>>();
+        if projected.len() != proof.candidates().len() || intended != projected {
+            return Err(Error::TargetProjection {
+                intended: names.into_boxed_slice(),
+                proof: Box::new(proof),
+                target: Box::new(target.key().clone()),
+            });
+        }
+        proven.push(TargetSelection {
+            names,
+            proof: TargetProof::Exact {
+                listing: Box::new(proof),
+                regex,
+            },
+            target: target.key().clone(),
+        });
+    }
+    Ok(TargetSelections {
+        source,
+        targets: proven,
+    })
+}
+
 /// Runs the pinned machine-readable cargo-mutants listing command.
 ///
 /// # Errors
@@ -778,7 +876,7 @@ struct RawPosition {
 mod tests {
     use super::{
         AttributedListing, Candidate, Error as MutationError, RawCandidate, RawFunction,
-        RawPosition, RawSpan, attribute, exact_regex, list, parse, prove_selection,
+        RawPosition, RawSpan, attribute, exact_regex, list, parse, prove_selection, prove_targets,
     };
     use crate::git::command::{Completion as GitCompletion, Error as GitError, Runner};
     use crate::model::function::{
@@ -1546,67 +1644,16 @@ mod tests {
         attribute(listing, &[], &snapshot).expect("the empty attribution must build")
     }
 
-    mod target_selections {
-        use super::super::{TargetProof, TargetSelection, TargetSelections, prove_selection};
-        use super::{ATTRIBUTION_JSON, Fake, attributed, target};
-        use core::cell::RefCell;
-        use std::path::Path;
-
-        #[test]
-        fn retains_explicit_empty_and_exact_target_proofs() {
-            let source = prove_selection(
-                &Fake {
-                    output: ATTRIBUTION_JSON,
-                    requests: RefCell::new(Vec::new()),
-                },
-                Path::new("/workspace"),
-                attributed(),
-            )
-            .expect("the global selection must build");
-            let exact_target = target("double_until").key().clone();
-            let empty_target = target("triple_until").key().clone();
-            let names = source
-                .attributed()
-                .candidates()
-                .map(|(_target, candidate)| candidate.name().to_owned())
-                .collect::<Vec<_>>();
-            let empty = TargetSelection {
-                names: Vec::new(),
-                proof: TargetProof::Empty,
-                target: empty_target.clone(),
-            };
-            let exact = TargetSelection {
-                names: names.clone(),
-                proof: TargetProof::Exact {
-                    listing: Box::new(source.proof().clone()),
-                    regex: source.regex().to_owned(),
-                },
-                target: exact_target.clone(),
-            };
-
-            assert!(empty.names().is_empty());
-            assert!(empty.proof().is_none());
-            assert!(empty.regex().is_none());
-            assert_eq!(empty.target(), &empty_target);
-            assert_eq!(exact.names(), names);
-            assert_eq!(exact.proof(), Some(source.proof()));
-            assert_eq!(exact.regex(), Some(source.regex()));
-            assert_eq!(exact.target(), &exact_target);
-
-            let expected_source = source.clone();
-            let selections = TargetSelections {
-                source,
-                targets: vec![empty, exact],
-            };
-
-            assert_eq!(selections.source(), &expected_source);
-            assert_eq!(selections.targets().len(), 2);
-            assert_eq!(
-                selections.get(&exact_target).map(TargetSelection::names),
-                Some(names.as_slice())
-            );
-            assert!(selections.get(target("absent").key()).is_none());
-        }
+    fn selection() -> super::Selection {
+        prove_selection(
+            &Fake {
+                output: ATTRIBUTION_JSON,
+                requests: RefCell::new(Vec::new()),
+            },
+            Path::new("/workspace"),
+            attributed(),
+        )
+        .expect("the global selection must prove")
     }
 
     mod attribute {
@@ -1781,6 +1828,136 @@ mod tests {
             };
 
             let result = prove_selection(&executor, Path::new("/workspace"), attributed());
+
+            assert_eq!(result, Err(MutationError::Process { source }));
+        }
+    }
+
+    mod prove_targets {
+        use super::{
+            ATTRIBUTION_JSON, Fake, JSON, MutationError, RefusingFake, prove_targets, selection,
+            target, tree,
+        };
+        use crate::process::Error as ProcessError;
+        use core::cell::RefCell;
+        use std::path::Path;
+
+        #[test]
+        fn proves_each_nonempty_target_and_retains_explicit_empty_sets() {
+            let executor = Fake {
+                output: ATTRIBUTION_JSON,
+                requests: RefCell::new(Vec::new()),
+            };
+            let targets = vec![target("double_until"), target("untouched")];
+
+            let proven = prove_targets(&executor, Path::new("/workspace"), selection(), &targets)
+                .expect("each target projection must prove");
+
+            let selected = proven
+                .get(targets.first().expect("the selected target").key())
+                .expect("the selected set must exist");
+            let empty = proven
+                .get(targets.get(1).expect("the empty target").key())
+                .expect("the empty set must exist");
+            assert_eq!(executor.requests.borrow().len(), 1);
+            assert_eq!(selected.names().len(), 1);
+            assert!(selected.proof().is_some() && selected.regex().is_some());
+            assert!(empty.names().is_empty());
+            assert!(empty.proof().is_none() && empty.regex().is_none());
+            assert_eq!(proven.targets().len(), 2);
+            assert_eq!(proven.source().attributed().after_tree(), tree());
+        }
+
+        #[test]
+        fn refuses_a_duplicate_target() {
+            let executor = Fake {
+                output: ATTRIBUTION_JSON,
+                requests: RefCell::new(Vec::new()),
+            };
+            let duplicate = target("double_until");
+
+            let result = prove_targets(
+                &executor,
+                Path::new("/workspace"),
+                selection(),
+                &[duplicate.clone(), duplicate],
+            );
+
+            assert_eq!(
+                result,
+                Err(MutationError::DuplicateTarget {
+                    qualified: "double_until".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn refuses_a_candidate_outside_the_requested_targets() {
+            let executor = Fake {
+                output: ATTRIBUTION_JSON,
+                requests: RefCell::new(Vec::new()),
+            };
+            let requested = target("untouched");
+
+            let result = prove_targets(
+                &executor,
+                Path::new("/workspace"),
+                selection(),
+                &[requested],
+            );
+
+            assert_eq!(
+                result,
+                Err(MutationError::UnrequestedTarget {
+                    qualified: "double_until".to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn refuses_a_target_specific_listing_with_different_candidates() {
+            let executor = Fake {
+                output: JSON,
+                requests: RefCell::new(Vec::new()),
+            };
+            let requested = target("double_until");
+
+            let result = prove_targets(
+                &executor,
+                Path::new("/workspace"),
+                selection(),
+                &[requested],
+            );
+
+            assert!(matches!(
+                result,
+                Err(MutationError::TargetProjection {
+                    intended,
+                    target,
+                    ..
+                }) if intended.as_ref()
+                    == ["alpha/src/lib.rs:2:5: replace double_until -> u64 with 0"]
+                    && target.qualified() == "double_until"
+            ));
+        }
+
+        #[test]
+        fn retains_a_target_proof_process_failure() {
+            let source = ProcessError::Spawn {
+                command: "cargo mutants --list --json --re candidate".to_owned(),
+                detail: "missing".to_owned(),
+            };
+            let executor = RefusingFake {
+                result: Err(source.clone()),
+            };
+            let requested = target("double_until");
+
+            let result = prove_targets(
+                &executor,
+                Path::new("/workspace"),
+                selection(),
+                &[requested],
+            );
 
             assert_eq!(result, Err(MutationError::Process { source }));
         }
