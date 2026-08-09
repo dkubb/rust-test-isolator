@@ -289,6 +289,8 @@ pub struct Report {
 struct CoverageDispatch {
     /// The exact after tree every target span addressed.
     after_tree: ObjectId,
+    /// The exact canonical task identities from the sealed plan.
+    tasks: Vec<TaskId>,
     /// Every terminal task in canonical plan order.
     outcomes: Vec<TaskOutcome>,
     /// Completed human reports in canonical task order.
@@ -509,7 +511,6 @@ struct CapturedDiscovery<'runner> {
     /// The pure target and module-function model.
     discovery: Discovery,
     /// The same identity-coupled source reader used by discovery.
-    #[expect(dead_code, reason = "the next C0 atom dispatches coverage mode")]
     snapshot: TreeSources<'runner>,
 }
 
@@ -519,6 +520,13 @@ impl CapturedDiscovery<'_> {
     #[must_use]
     const fn discovery(&self) -> &Discovery {
         &self.discovery
+    }
+
+    /// The exact after snapshot whose bytes produced the model.
+    #[inline]
+    #[must_use]
+    const fn snapshot(&self) -> &TreeSources<'_> {
+        &self.snapshot
     }
 }
 
@@ -587,8 +595,15 @@ fn coverage_dispatch<E>(
 where
     E: Executor + Sync,
 {
+    let tasks = plan
+        .plan()
+        .tasks()
+        .iter()
+        .map(|task| task.id().clone())
+        .collect();
     prepared_coverage_dispatch(
         executor,
+        tasks,
         CoverageExecution::from_snapshot(plan, snapshot, workspace, owned),
     )
 }
@@ -596,6 +611,7 @@ where
 /// Dispatches one already-attempted coverage-input preparation.
 fn prepared_coverage_dispatch<E>(
     executor: E,
+    tasks: Vec<TaskId>,
     prepared: Result<CoverageExecution, coverage_adapter::Error>,
 ) -> Result<CoverageDispatch, Error>
 where
@@ -605,21 +621,55 @@ where
     let after_tree = execution.after_tree();
     let runner = CoverageRunner::new(execution, executor);
     let outcomes = runner.run_all();
-    finish_coverage_dispatch(after_tree, outcomes, runner.reports())
+    finish_coverage_dispatch(after_tree, tasks, outcomes, runner.reports())
 }
 
 /// Completes one coverage dispatch only when its report collection is usable.
 fn finish_coverage_dispatch(
     after_tree: ObjectId,
+    tasks: Vec<TaskId>,
     outcomes: Vec<TaskOutcome>,
     collected: Result<Vec<(TaskId, TaskReport)>, RunnerFailure>,
 ) -> Result<CoverageDispatch, Error> {
     let reports = collected.map_err(|source| Error::CoverageReports { source })?;
     Ok(CoverageDispatch {
         after_tree,
+        tasks,
         outcomes,
         reports,
     })
+}
+
+/// Maps contracts, seals one coverage plan from pre-probed versions,
+/// and dispatches it against the exact snapshot used by discovery.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the next C0 atom dispatches coverage mode")
+)]
+fn verified_coverage<E>(
+    executor: E,
+    captured: &CapturedDiscovery<'_>,
+    inventory: &TestInventory,
+    versions: &ToolVersions,
+    workspace: &AbsolutePath,
+    owned: &AbsolutePath,
+    request: &Request,
+) -> Result<CoverageDispatch, Error>
+where
+    E: Executor + Sync,
+{
+    let targets: Vec<TargetFunction> = captured.discovery().targets().targets().cloned().collect();
+    let contracts = map_all(&targets, captured.discovery().module_functions(), inventory)
+        .map_err(|source| Error::Contracts { source })?;
+    let plan = plan::plan_coverage(
+        &targets,
+        &contracts,
+        versions,
+        request.jobs,
+        request.fail_fast,
+    )
+    .map_err(|source| Error::Plan { source })?;
+    coverage_dispatch(executor, captured.snapshot(), workspace, owned, plan)
 }
 
 /// The terminal states of every planned task.
@@ -1131,7 +1181,7 @@ mod tests {
         use std::path::PathBuf;
 
         /// The exact pinned tool evidence coverage planning requires.
-        fn versions() -> ToolVersions {
+        pub(super) fn versions() -> ToolVersions {
             ToolVersions::from_probes(vec![
                 ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
                     .expect("the compiler probe must parse"),
@@ -1166,6 +1216,7 @@ mod tests {
             let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
             let expected = CoverageDispatch {
                 after_tree: tree,
+                tasks: Vec::new(),
                 outcomes: Vec::new(),
                 reports: Vec::new(),
             };
@@ -1182,7 +1233,7 @@ mod tests {
                 .expect("the after tree must parse");
             let failure = RunnerFailure::new(FailureClass::Internal, "poisoned reports");
 
-            let error = finish_coverage_dispatch(tree, Vec::new(), Err(failure))
+            let error = finish_coverage_dispatch(tree, Vec::new(), Vec::new(), Err(failure))
                 .expect_err("an unusable report collection must refuse dispatch");
 
             assert!(matches!(error, Error::CoverageReports { .. }));
@@ -1195,10 +1246,215 @@ mod tests {
                 detail: "not absolute".to_owned(),
             });
 
-            let error = prepared_coverage_dispatch(ProcessExecutor, preparation)
+            let error = prepared_coverage_dispatch(ProcessExecutor, Vec::new(), preparation)
                 .expect_err("unprepared coverage inputs must refuse dispatch");
 
             assert!(matches!(error, Error::Coverage { .. }));
+        }
+    }
+
+    mod verified_coverage {
+        use super::super::{CapturedDiscovery, Error, Request, discovered, verified_coverage};
+        use super::coverage_dispatch::versions;
+        use super::{CORRECT_CHANGE, LIBRARY, MANIFEST, ORIGINAL_BODY};
+        use crate::cli::Mode;
+        use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
+        use crate::git::command::ProcessRunner;
+        use crate::git::normalize::resolved_change;
+        use crate::git::snapshot;
+        use crate::model::repository::{AbsolutePath, ToolName, ToolProbe, ToolVersions, Version};
+        use crate::model::selector::Selector;
+        use crate::model::task::JobLimit;
+        use crate::plan;
+        use crate::process::ProcessExecutor;
+        use core::num::NonZeroUsize;
+        use fixture_harness::scratch::Repo;
+
+        /// Runs one assertion against a real empty discovery and its
+        /// exact captured after snapshot.
+        fn with_empty_discovery<T>(
+            assertion: impl FnOnce(&CapturedDiscovery<'_>, &AbsolutePath) -> T,
+        ) -> T {
+            let repo = Repo::init().expect("the repository must initialize");
+            repo.write_file("Cargo.toml", MANIFEST)
+                .expect("the manifest must be written");
+            repo.write_file("src/lib.rs", LIBRARY)
+                .expect("the library must be written");
+            repo.commit_all("Add the witness package")
+                .expect("the commit must apply");
+            repo.write_file("README.md", "changed documentation\n")
+                .expect("the non-Rust change must be written");
+            let executor = ProcessExecutor;
+            let git = ProcessRunner::new(repo.path().to_path_buf());
+            let selector = Selector::parse("HEAD").expect("the selector must parse");
+            let root = snapshot::root(&git).expect("the repository root must resolve");
+            let inputs = snapshot::read(&git).expect("the repository inputs must read");
+            let change =
+                resolved_change(&git, &selector, inputs).expect("the non-Rust change must resolve");
+            let captured = discovered(&git, &executor, repo.path(), &root, &change)
+                .expect("the empty discovery must complete");
+            assertion(&captured, &root)
+        }
+
+        /// Runs one assertion against a real changed function and its
+        /// exact captured after snapshot.
+        fn with_changed_discovery<T>(
+            assertion: impl FnOnce(&CapturedDiscovery<'_>, &AbsolutePath) -> T,
+        ) -> T {
+            let repo = Repo::init().expect("the repository must initialize");
+            repo.write_file("Cargo.toml", MANIFEST)
+                .expect("the manifest must be written");
+            repo.write_file("src/lib.rs", LIBRARY)
+                .expect("the library must be written");
+            repo.commit_all("Add the witness package")
+                .expect("the commit must apply");
+            repo.write_file(
+                "src/lib.rs",
+                &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE),
+            )
+            .expect("the Rust change must be written");
+            let executor = ProcessExecutor;
+            let git = ProcessRunner::new(repo.path().to_path_buf());
+            let selector = Selector::parse("HEAD").expect("the selector must parse");
+            let root = snapshot::root(&git).expect("the repository root must resolve");
+            let inputs = snapshot::read(&git).expect("the repository inputs must read");
+            let change =
+                resolved_change(&git, &selector, inputs).expect("the Rust change must resolve");
+            let captured = discovered(&git, &executor, repo.path(), &root, &change)
+                .expect("the changed discovery must complete");
+            assertion(&captured, &root)
+        }
+
+        /// An empty inventory for an empty target selection.
+        fn inventory() -> TestInventory {
+            let runner = Version::parse(SUPPORTED_RUNNER).expect("the runner version must parse");
+            parse(r#"{"test-count":0,"rust-suites":{}}"#, &runner)
+                .expect("the empty inventory must parse")
+        }
+
+        /// The complete contracts for the changed witness function.
+        fn contract_inventory() -> TestInventory {
+            let runner = Version::parse(SUPPORTED_RUNNER).expect("the runner version must parse");
+            parse(
+                r#"{"test-count":2,"rust-suites":{"witness":{
+                    "package-name":"witness","binary-id":"witness",
+                    "binary-name":"witness","kind":"lib","status":"listed",
+                    "testcases":{
+                    "tests::double::doubles_two":{"ignored":false,
+                      "filter-match":{"status":"matches"}},
+                    "proptests::double::doubles_every_small_value":{"ignored":false,
+                      "filter-match":{"status":"matches"}}}}}}"#,
+                &runner,
+            )
+            .expect("the contract inventory must parse")
+        }
+
+        /// A tool table deliberately missing both coverage probes.
+        fn incomplete_versions() -> ToolVersions {
+            ToolVersions::from_probes(vec![
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                    .expect("the compiler probe must parse"),
+                ToolProbe::parse(ToolName::CargoNextest, "cargo-nextest 0.9.122")
+                    .expect("the runner probe must parse"),
+            ])
+            .expect("the incomplete tool table must build")
+        }
+
+        /// Coverage planning options independent of probing or output.
+        fn request() -> Request {
+            Request {
+                selector: "HEAD".to_owned(),
+                mode: Mode::Coverage,
+                jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                fail_fast: false,
+                verbose: false,
+            }
+        }
+
+        #[test]
+        fn preserves_the_captured_tree_and_exact_empty_plan() {
+            with_empty_discovery(|captured, root| {
+                let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+
+                let dispatch = verified_coverage(
+                    ProcessExecutor,
+                    captured,
+                    &inventory(),
+                    &versions(),
+                    root,
+                    &owned,
+                    &request(),
+                )
+                .expect("exact pre-probed inputs must dispatch");
+
+                assert_eq!(dispatch.after_tree, captured.snapshot().after_tree());
+                assert!(dispatch.tasks.is_empty());
+                assert!(dispatch.outcomes.is_empty());
+                assert!(dispatch.reports.is_empty());
+            });
+        }
+
+        #[test]
+        fn preserves_a_typed_planning_refusal() {
+            with_empty_discovery(|captured, root| {
+                let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+
+                let error = verified_coverage(
+                    ProcessExecutor,
+                    captured,
+                    &inventory(),
+                    &incomplete_versions(),
+                    root,
+                    &owned,
+                    &request(),
+                )
+                .expect_err("missing coverage probes must refuse planning");
+
+                assert!(matches!(
+                    error,
+                    Error::Plan {
+                        source: plan::Error::Runner { .. }
+                    }
+                ));
+            });
+        }
+
+        #[test]
+        fn refuses_an_unmapped_target_before_planning() {
+            with_changed_discovery(|captured, root| {
+                let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+
+                let error = verified_coverage(
+                    ProcessExecutor,
+                    captured,
+                    &inventory(),
+                    &versions(),
+                    root,
+                    &owned,
+                    &request(),
+                )
+                .expect_err("an unmapped target must refuse coverage planning");
+
+                assert!(matches!(error, Error::Contracts { .. }));
+            });
+        }
+
+        #[test]
+        fn refuses_invalid_execution_topology_before_starting_a_child() {
+            with_changed_discovery(|captured, root| {
+                let error = verified_coverage(
+                    ProcessExecutor,
+                    captured,
+                    &contract_inventory(),
+                    &versions(),
+                    root,
+                    root,
+                    &request(),
+                )
+                .expect_err("repository-internal artifacts must refuse dispatch");
+
+                assert!(matches!(error, Error::Coverage { .. }));
+            });
         }
     }
 
