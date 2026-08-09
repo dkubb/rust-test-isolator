@@ -49,8 +49,11 @@ use core::error;
 use core::fmt;
 use core::num::NonZeroU8;
 use core::sync::atomic::{AtomicBool, Ordering};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::thread;
 
 /// The exit code of a child that succeeded.
 const SUCCESS_CODE: i32 = 0;
@@ -144,6 +147,30 @@ pub enum Error {
         /// The underlying model failure.
         source: task::Error,
     },
+    /// Standard output could not be drained.
+    ReadStdout {
+        /// The rendered command.
+        command: String,
+        /// The rendered input/output failure.
+        detail: String,
+    },
+    /// Standard error could not be drained.
+    ReadStderr {
+        /// The rendered command.
+        command: String,
+        /// The rendered input/output failure.
+        detail: String,
+    },
+    /// An already-started child could not be stopped, reaped, or
+    /// joined safely.
+    Lifecycle {
+        /// The rendered command.
+        command: String,
+        /// The refused lifecycle operation.
+        operation: &'static str,
+        /// The rendered operating-system or thread failure.
+        detail: String,
+    },
 }
 
 impl Error {
@@ -165,6 +192,17 @@ impl fmt::Display for Error {
             Self::Capture { command, source } => {
                 write!(f, "{command} produced unrecordable output: {source}")
             }
+            Self::ReadStdout { command, detail } => {
+                write!(f, "{command} stdout could not be read: {detail}")
+            }
+            Self::ReadStderr { command, detail } => {
+                write!(f, "{command} stderr could not be read: {detail}")
+            }
+            Self::Lifecycle {
+                command,
+                operation,
+                detail,
+            } => write!(f, "{command} could not {operation}: {detail}"),
         }
     }
 }
@@ -178,7 +216,10 @@ impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Capture { source, .. } => Some(source),
-            Self::Spawn { .. } => None,
+            Self::Spawn { .. }
+            | Self::ReadStdout { .. }
+            | Self::ReadStderr { .. }
+            | Self::Lifecycle { .. } => None,
         }
     }
 }
@@ -285,21 +326,18 @@ pub trait Executor: fmt::Debug {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ProcessExecutor;
 
-/// An injectable constructor for one bounded process stream.
-type StreamCapture<'capture> =
-    dyn FnMut(&[u8], &ChildRequest, usize) -> Result<Capture, Error> + 'capture;
-
 impl Executor for ProcessExecutor {
     #[inline]
     fn execute(&self, request: &ChildRequest) -> Result<ChildResult, Error> {
-        execute_with(request, &mut bounded)
+        execute_with_stdout_limit(request, request.stdout_capture.limit())
     }
 }
 
-/// Runs one child with an injectable stream-capture boundary.
-fn execute_with(
+/// Runs one real child with an explicit standard-output retention
+/// bound and the ordinary diagnostic bound on standard error.
+fn execute_with_stdout_limit(
     request: &ChildRequest,
-    capture: &mut StreamCapture<'_>,
+    stdout_limit: usize,
 ) -> Result<ChildResult, Error> {
     let mut command = Command::new(&request.program);
     command
@@ -311,55 +349,369 @@ fn execute_with(
     for (name, value) in &request.environment {
         command.env(name, value);
     }
-    let output = command.output().map_err(|source| Error::Spawn {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|source| Error::Spawn {
         command: request.rendered(),
         detail: source.to_string(),
     })?;
-    let observation = Observation::captured(
-        capture(&output.stdout, request, request.stdout_capture.limit())?,
-        capture(&output.stderr, request, MAX_CAPTURE_BYTES)?,
-    );
-    Ok(ChildResult {
-        completion: completion_of(output.status.code(), signal_of(output.status)),
-        observation,
-    })
+    drain_started_child(&mut child, request, stdout_limit)
 }
 
-/// The bounded capture of one child stream.
-fn bounded(bytes: &[u8], request: &ChildRequest, limit: usize) -> Result<Capture, Error> {
-    bounded_with(bytes, request, limit, &mut |text, total, structured| {
-        if structured {
-            Capture::structured(text, total)
-        } else {
-            Capture::new(text, total)
+/// Drains and reaps one already-started child through its required pipes.
+fn drain_started_child(
+    child: &mut Child,
+    request: &ChildRequest,
+    stdout_limit: usize,
+) -> Result<ChildResult, Error> {
+    let (stdout, stderr) = take_pipes(child, request)?;
+    finish_child(request, drain_child(child, stdout, stderr, stdout_limit))
+}
+
+/// Takes the two handles promised by one piped command while retaining
+/// ownership long enough to stop and reap a broken child invariant.
+fn take_pipes(
+    child: &mut Child,
+    request: &ChildRequest,
+) -> Result<(ChildStdout, ChildStderr), Error> {
+    let Some(stdout) = child.stdout.take() else {
+        return Err(fail_started_child(
+            child,
+            request,
+            "open stdout pipe",
+            "the piped child returned no standard output handle".to_owned(),
+        ));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        return Err(fail_started_child(
+            child,
+            request,
+            "open stderr pipe",
+            "the piped child returned no standard error handle".to_owned(),
+        ));
+    };
+    Ok((stdout, stderr))
+}
+
+/// One completed bounded drain reported by its owning thread.
+#[derive(Debug)]
+enum DrainMessage {
+    /// Standard output completed.
+    Stdout {
+        /// Whether the drain refused its stream.
+        failed: bool,
+    },
+    /// Standard error completed.
+    Stderr {
+        /// Whether the drain refused its stream.
+        failed: bool,
+    },
+}
+
+/// One stream refusal before a bounded capture could be built.
+#[derive(Debug)]
+enum DrainFailure {
+    /// Reading or counting the stream failed.
+    Read(String),
+}
+
+/// Both joined drains plus the reaped child state.
+#[derive(Debug)]
+struct DrainedChild {
+    /// The standard-output drain.
+    stdout: Result<Result<Capture, DrainFailure>, LifecycleFailure>,
+    /// The standard-error drain.
+    stderr: Result<Result<Capture, DrainFailure>, LifecycleFailure>,
+    /// The reaped status or the exact wait refusal.
+    status: Result<ExitStatus, LifecycleFailure>,
+    /// The first lifecycle refusal outside either stream.
+    lifecycle: Option<LifecycleFailure>,
+}
+
+/// One refusal while stopping, reaping, or joining the owned child.
+#[derive(Debug)]
+struct LifecycleFailure {
+    /// The refused operation.
+    operation: &'static str,
+    /// The rendered failure.
+    detail: String,
+}
+
+/// Drains both child pipes concurrently, then reaps and joins before
+/// returning any evidence.
+fn drain_child(
+    child: &mut Child,
+    mut stdout: impl Read + Send,
+    mut stderr: impl Read + Send,
+    stdout_limit: usize,
+) -> DrainedChild {
+    thread::scope(|scope| {
+        let (sender, receiver) = mpsc::channel::<DrainMessage>();
+        let stdout_sender = sender.clone();
+        let stdout_thread = scope.spawn(move || {
+            let result = drain_capture_with_limit(&mut stdout, stdout_limit);
+            drop(stdout_sender.send(DrainMessage::Stdout {
+                failed: result.is_err(),
+            }));
+            result
+        });
+        let stderr_thread = scope.spawn(move || {
+            let result = drain_capture(&mut stderr);
+            drop(sender.send(DrainMessage::Stderr {
+                failed: result.is_err(),
+            }));
+            result
+        });
+
+        let lifecycle = receive_drains(child, &receiver);
+        let status = wait_result(child.wait(), "reap child");
+        let joined_stdout =
+            join_result(stdout_thread.join(), "join stdout drain", "standard-output");
+        let joined_stderr =
+            join_result(stderr_thread.join(), "join stderr drain", "standard-error");
+        DrainedChild {
+            stdout: joined_stdout,
+            stderr: joined_stderr,
+            status,
+            lifecycle,
         }
     })
 }
 
-/// Bounds one stream with an injectable capture constructor.
-fn bounded_with(
-    bytes: &[u8],
+/// Receives both drains and requests termination on the first stream
+/// refusal without choosing a race-dependent primary cause.
+fn receive_drains(
+    child: &mut Child,
+    receiver: &mpsc::Receiver<DrainMessage>,
+) -> Option<LifecycleFailure> {
+    let mut lifecycle = None;
+    for () in [(); 2] {
+        let message = match receiver.recv() {
+            Ok(message) => message,
+            Err(source) => {
+                record_lifecycle(
+                    &mut lifecycle,
+                    LifecycleFailure {
+                        operation: "receive output drain",
+                        detail: source.to_string(),
+                    },
+                );
+                request_child_stop(child.kill(), &mut lifecycle);
+                break;
+            }
+        };
+        let failed = match message {
+            DrainMessage::Stdout { failed } | DrainMessage::Stderr { failed } => failed,
+        };
+        if failed {
+            request_child_stop(child.kill(), &mut lifecycle);
+        }
+    }
+    lifecycle
+}
+
+/// Requests owned-child termination while retaining the first
+/// lifecycle refusal.
+fn request_child_stop(result: io::Result<()>, lifecycle: &mut Option<LifecycleFailure>) {
+    if let Some(failure) = stop_failure(result, "kill child") {
+        record_lifecycle(lifecycle, failure);
+    }
+}
+
+/// Converts one stop result into a refusal, ignoring an already-dead
+/// child exactly as [`Child::kill`] documents.
+fn stop_failure(result: io::Result<()>, operation: &'static str) -> Option<LifecycleFailure> {
+    match result {
+        Ok(()) => None,
+        Err(source) if source.kind() == io::ErrorKind::InvalidInput => None,
+        Err(source) => Some(LifecycleFailure {
+            operation,
+            detail: source.to_string(),
+        }),
+    }
+}
+
+/// Converts one wait result into its typed lifecycle state.
+fn wait_result(
+    result: io::Result<ExitStatus>,
+    operation: &'static str,
+) -> Result<ExitStatus, LifecycleFailure> {
+    result.map_err(|source| LifecycleFailure {
+        operation,
+        detail: source.to_string(),
+    })
+}
+
+/// Converts one scoped drain join into a typed stream state.
+fn join_result(
+    result: thread::Result<Result<Capture, DrainFailure>>,
+    operation: &'static str,
+    stream: &'static str,
+) -> Result<Result<Capture, DrainFailure>, LifecycleFailure> {
+    result.map_err(|_panic| LifecycleFailure {
+        operation,
+        detail: format!("the {stream} drain panicked"),
+    })
+}
+
+/// Records the first lifecycle refusal deterministically.
+fn record_lifecycle(slot: &mut Option<LifecycleFailure>, failure: LifecycleFailure) {
+    if slot.is_none() {
+        *slot = Some(failure);
+    }
+}
+
+/// Finishes one already-started child when a pipe invariant fails.
+fn fail_started_child(
+    child: &mut Child,
     request: &ChildRequest,
+    operation: &'static str,
+    detail: String,
+) -> Error {
+    let stopped = stop_failure(child.kill(), "kill unpiped child");
+    let reaped = wait_result(child.wait(), "reap unpiped child").err();
+    let final_failure = reaped
+        .or(stopped)
+        .unwrap_or(LifecycleFailure { operation, detail });
+    lifecycle_error(request, final_failure)
+}
+
+/// Converts joined stream evidence into the sole child result or
+/// typed refusal.
+fn finish_child(request: &ChildRequest, drained: DrainedChild) -> Result<ChildResult, Error> {
+    let DrainedChild {
+        stdout,
+        stderr,
+        status,
+        lifecycle,
+    } = drained;
+    let stdout_result = stdout.map_err(|failure| lifecycle_error(request, failure))?;
+    let stderr_result = stderr.map_err(|failure| lifecycle_error(request, failure))?;
+    let stdout_capture = stdout_result.map_err(|failure| drain_error(request, failure, true))?;
+    let stderr_capture = stderr_result.map_err(|failure| drain_error(request, failure, false))?;
+    if let Some(failure) = lifecycle {
+        return Err(lifecycle_error(request, failure));
+    }
+    let reaped_status = status.map_err(|failure| lifecycle_error(request, failure))?;
+    Ok(ChildResult {
+        completion: completion_of(reaped_status.code(), signal_of(reaped_status)),
+        observation: Observation::captured(stdout_capture, stderr_capture),
+    })
+}
+
+/// Converts one stream-specific refusal into the public child error.
+fn drain_error(request: &ChildRequest, failure: DrainFailure, stdout: bool) -> Error {
+    match failure {
+        DrainFailure::Read(detail) if stdout => Error::ReadStdout {
+            command: request.rendered(),
+            detail,
+        },
+        DrainFailure::Read(detail) => Error::ReadStderr {
+            command: request.rendered(),
+            detail,
+        },
+    }
+}
+
+/// Converts one lifecycle refusal into the public child error.
+fn lifecycle_error(request: &ChildRequest, failure: LifecycleFailure) -> Error {
+    Error::Lifecycle {
+        command: request.rendered(),
+        operation: failure.operation,
+        detail: failure.detail,
+    }
+}
+
+/// Drains one child stream with a fixed read buffer and bounded
+/// retained prefix.
+fn drain_capture(reader: &mut dyn Read) -> Result<Capture, DrainFailure> {
+    drain_capture_from(reader, Vec::with_capacity(MAX_CAPTURE_BYTES), 0)
+}
+
+/// Drains one stream while retaining at most the explicit bound.
+fn drain_capture_with_limit(reader: &mut dyn Read, limit: usize) -> Result<Capture, DrainFailure> {
+    drain_capture_with_limit_from(
+        reader,
+        Vec::with_capacity(limit.min(MAX_CAPTURE_BYTES)),
+        0,
+        limit,
+    )
+}
+
+/// Continues a bounded drain from one explicit state so every refusal
+/// can be proved without requiring an impossibly large real stream.
+fn drain_capture_from(
+    reader: &mut dyn Read,
+    retained: Vec<u8>,
+    total_bytes: u64,
+) -> Result<Capture, DrainFailure> {
+    drain_capture_with_limit_from(reader, retained, total_bytes, MAX_CAPTURE_BYTES)
+}
+
+/// Continues a bounded drain under one explicit retention limit.
+fn drain_capture_with_limit_from(
+    reader: &mut dyn Read,
+    mut retained: Vec<u8>,
+    mut total_bytes: u64,
     limit: usize,
-    build: &mut dyn FnMut(&str, u64, bool) -> Result<Capture, task::Error>,
-) -> Result<Capture, Error> {
+) -> Result<Capture, DrainFailure> {
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        let length = read_length(reader.read(&mut buffer))?;
+        if length == 0 {
+            break;
+        }
+        let bytes = u64::try_from(length).unwrap_or(u64::MAX);
+        total_bytes = total_bytes.checked_add(bytes).ok_or_else(|| {
+            DrainFailure::Read("the stream byte count exceeded u64::MAX".to_owned())
+        })?;
+        let available = limit.checked_sub(retained.len()).ok_or_else(|| {
+            DrainFailure::Read("the retained prefix exceeded its configured bound".to_owned())
+        })?;
+        let keep = available.min(length);
+        let chunk = retained_chunk(&buffer, keep)?;
+        retained.extend_from_slice(chunk);
+    }
+    Ok(capture_bytes(&retained, total_bytes, limit))
+}
+
+/// Converts one reader result into the typed drain refusal.
+fn read_length(result: io::Result<usize>) -> Result<usize, DrainFailure> {
+    result.map_err(|source| DrainFailure::Read(source.to_string()))
+}
+
+/// Retains only a prefix that the fixed read buffer actually holds.
+fn retained_chunk(buffer: &[u8], keep: usize) -> Result<&[u8], DrainFailure> {
+    buffer.get(..keep).ok_or_else(|| {
+        DrainFailure::Read("the reader returned more bytes than its buffer holds".to_owned())
+    })
+}
+
+/// Converts one bounded byte prefix into the model's UTF-8 capture.
+#[expect(
+    clippy::expect_used,
+    reason = "the retained text is trimmed to both the byte limit and exact stream total"
+)]
+fn capture_bytes(bytes: &[u8], total_bytes: u64, limit: usize) -> Capture {
     let text = String::from_utf8_lossy(bytes);
-    let total = u64::try_from(text.len()).unwrap_or(u64::MAX);
-    let retained = if text.len() <= limit {
+    let total_limit = usize::try_from(total_bytes).unwrap_or(usize::MAX);
+    let retained_limit = limit.min(total_limit);
+    let retained = if text.len() <= retained_limit {
         text.as_ref()
     } else {
         let end = text
             .char_indices()
             .map(|(offset, _character)| offset)
-            .take_while(|offset| *offset <= limit)
+            .take_while(|offset| *offset <= retained_limit)
             .last()
             .unwrap_or_default();
         text.get(..end).unwrap_or_default()
     };
-    build(retained, total, limit != MAX_CAPTURE_BYTES).map_err(|source| Error::Capture {
-        command: request.rendered(),
-        source,
-    })
+    let capture = if limit == MAX_CAPTURE_BYTES {
+        Capture::new(retained, total_bytes)
+    } else {
+        Capture::structured(retained, total_bytes)
+    };
+    capture.expect("the bounded prefix must satisfy Capture")
 }
 
 /// The completion one exit code and signal number describe.
@@ -446,133 +798,219 @@ mod tests {
     }
 
     mod boundary_contract {
-        use super::super::{
-            ChildRequest, Completion, Error, StdoutCapture, bounded, bounded_with, completion_of,
-            execute_with, owned_directory,
-        };
-        use super::request;
-        use crate::failure::FailureClass;
-        use crate::model::task::{self, MAX_CAPTURE_BYTES, MAX_STRUCTURED_CAPTURE_BYTES};
-        use core::error::Error as _;
+        use crate::process::{Completion, completion_of, owned_directory};
         use std::path::Path;
 
         #[test]
-        fn errors_retain_their_class_sources_and_renderings() {
-            let errors = [
-                Error::Spawn {
-                    command: "missing".to_owned(),
-                    detail: "absent".to_owned(),
-                },
-                Error::Capture {
-                    command: "cargo".to_owned(),
-                    source: task::Error::Empty { domain: "capture" },
-                },
-            ];
-            for (position, error) in errors.into_iter().enumerate() {
-                assert_eq!(error.class(), FailureClass::Tooling);
-                assert_eq!(error.source().is_some(), position == 1);
-                assert!(!error.to_string().is_empty());
-            }
-        }
-
-        #[test]
-        fn request_and_capture_policies_report_their_values() {
-            let request = request("cargo", &["test", "--all"]);
-            assert_eq!(request.rendered(), "cargo test --all");
-            assert_eq!(StdoutCapture::Diagnostic.limit(), MAX_CAPTURE_BYTES);
-            assert_eq!(
-                StdoutCapture::Structured.limit(),
-                MAX_STRUCTURED_CAPTURE_BYTES
-            );
-            assert_eq!(
-                owned_directory(Path::new("/tmp/root"), "task-a"),
-                Path::new("/tmp/root/task-a")
-            );
-        }
-
-        #[test]
-        fn bounds_multibyte_text_without_splitting_a_character() {
-            let request = request("probe", &[]);
-            let mut build = |text: &str, total, _structured| task::Capture::new(text, total);
-            let capture = bounded_with("\u{e9}\u{e9}".as_bytes(), &request, 3, &mut build)
-                .expect("the capture must remain valid UTF-8");
-            assert_eq!(capture.retained(), "\u{e9}");
-        }
-
-        #[test]
-        fn retains_a_capture_constructor_failure() {
-            let request = request("probe", &[]);
-            let mut refuse =
-                |_text: &str, _total, _structured| Err(task::Error::Empty { domain: "injected" });
-            let error = bounded_with(b"text", &request, MAX_CAPTURE_BYTES, &mut refuse)
-                .expect_err("a capture failure must propagate");
-            assert!(matches!(error, Error::Capture { .. }));
-        }
-
-        #[test]
-        fn retains_each_stream_capture_failure() {
-            let request = request("echo", &["text"]);
-            let injected = || Error::Capture {
-                command: "echo text".to_owned(),
-                source: task::Error::Empty { domain: "injected" },
-            };
-            let mut stdout = |_bytes: &[u8], _request: &ChildRequest, _limit| Err(injected());
-            let stdout_error = execute_with(&request, &mut stdout)
-                .expect_err("a standard-output capture failure must propagate");
-            assert!(matches!(stdout_error, Error::Capture { .. }));
-
-            let mut first = true;
-            let mut stderr = |bytes: &[u8], capture_request: &ChildRequest, limit| {
-                if first {
-                    first = false;
-                    bounded(bytes, capture_request, limit)
-                } else {
-                    Err(injected())
-                }
-            };
-            let stderr_error = execute_with(&request, &mut stderr)
-                .expect_err("a standard-error capture failure must propagate");
-            assert!(matches!(stderr_error, Error::Capture { .. }));
-        }
-
-        #[test]
-        fn classifies_every_exit_shape() {
-            let success: i32 = 0;
-            let failure: i32 = 1;
-            let invalid_code: i32 = -1;
-            let signal: i32 = 9;
-
-            assert_eq!(completion_of(Some(success), None), Completion::Succeeded);
-            assert!(matches!(
-                completion_of(Some(failure), None),
-                Completion::Failed { .. }
-            ));
+        fn classifies_each_unreported_or_invalid_exit_shape() {
+            let invalid: i32 = -1;
             assert!(matches!(
                 completion_of(None, None),
                 Completion::Failed { .. }
             ));
             assert!(matches!(
-                completion_of(Some(invalid_code), None),
+                completion_of(Some(invalid), None),
                 Completion::Failed { .. }
             ));
-            assert!(matches!(
-                completion_of(None, Some(signal)),
-                Completion::Failed { .. }
-            ));
-            assert!(matches!(
-                completion_of(None, Some(success)),
-                Completion::Failed { .. }
-            ));
+        }
+
+        #[test]
+        fn derives_an_owned_child_directory() {
+            assert_eq!(
+                owned_directory(Path::new("/tmp/root"), "task-a"),
+                Path::new("/tmp/root/task-a")
+            );
+        }
+    }
+
+    mod class {
+        use crate::failure::FailureClass;
+        use crate::process::Error;
+
+        #[test]
+        fn reports_every_child_refusal_as_an_external_tool_failure() {
+            let error = Error::ReadStdout {
+                command: "probe".to_owned(),
+                detail: "refused".to_owned(),
+            };
+
+            assert_eq!(error.class(), FailureClass::Tooling);
+        }
+    }
+
+    mod error_source {
+        use crate::model::task;
+        use crate::process::Error;
+        use core::error::Error as _;
+
+        #[test]
+        fn exposes_the_typed_capture_refusal() {
+            let error = Error::Capture {
+                command: "probe".to_owned(),
+                source: task::Error::CaptureShrank {
+                    retained: 1,
+                    total: 0,
+                },
+            };
+
+            assert!(
+                error.source().is_some(),
+                "the typed source must remain available"
+            );
+        }
+
+        #[test]
+        fn leaves_a_rendered_operating_system_refusal_without_a_source() {
+            let error = Error::ReadStderr {
+                command: "probe".to_owned(),
+                detail: "refused".to_owned(),
+            };
+
+            assert!(
+                error.source().is_none(),
+                "a rendered detail has no typed source"
+            );
+        }
+    }
+
+    mod error_display {
+        use crate::model::task;
+        use crate::process::Error;
+
+        #[test]
+        fn renders_a_capture_refusal() {
+            let error = Error::Capture {
+                command: "probe".to_owned(),
+                source: task::Error::CaptureShrank {
+                    retained: 1,
+                    total: 0,
+                },
+            };
+
+            assert_eq!(
+                error.to_string(),
+                "probe produced unrecordable output: a capture retained 1 bytes but claims a total of 0"
+            );
+        }
+
+        #[test]
+        fn renders_a_standard_output_read_refusal() {
+            let error = Error::ReadStdout {
+                command: "probe".to_owned(),
+                detail: "refused".to_owned(),
+            };
+
+            assert_eq!(error.to_string(), "probe stdout could not be read: refused");
+        }
+
+        #[test]
+        fn renders_a_standard_error_read_refusal() {
+            let error = Error::ReadStderr {
+                command: "probe".to_owned(),
+                detail: "refused".to_owned(),
+            };
+
+            assert_eq!(error.to_string(), "probe stderr could not be read: refused");
+        }
+
+        #[test]
+        fn renders_a_lifecycle_refusal() {
+            let error = Error::Lifecycle {
+                command: "probe".to_owned(),
+                operation: "reap child",
+                detail: "refused".to_owned(),
+            };
+
+            assert_eq!(error.to_string(), "probe could not reap child: refused");
         }
     }
 
     mod execute {
+        #![expect(
+            clippy::missing_trait_methods,
+            reason = "the reader witnesses override only the operation exercised by the drain"
+        )]
+        #![expect(
+            clippy::panic_in_result_fn,
+            reason = "the panic witness proves scoped drain joining after a worker panic"
+        )]
+
         use super::request;
-        use crate::model::task::{Capture, FailedExit, MAX_CAPTURE_BYTES};
+        use crate::model::task::{Capture, FailedExit, MAX_CAPTURE_BYTES, Observation};
         use crate::process::{
-            ChildRequest, Completion, Executor as _, ProcessExecutor, StdoutCapture,
+            ChildRequest, ChildResult, Completion, DrainFailure, DrainedChild, Error,
+            Executor as _, LifecycleFailure, ProcessExecutor, StdoutCapture, drain_capture,
+            drain_capture_from, drain_child, drain_started_child, finish_child, record_lifecycle,
+            request_child_stop, wait_result,
         };
+        use core::num::NonZeroU8;
         use std::env;
+        use std::io::{self, Read};
+        use std::process::{Command, ExitStatus, Stdio};
+
+        /// A reader that deterministically refuses its first read.
+        struct RefusingReader;
+
+        impl Read for RefusingReader {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "the read witness refused",
+                ))
+            }
+        }
+
+        /// A reader whose owned drain deterministically panics.
+        struct PanickingReader;
+
+        impl Read for PanickingReader {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                panic!("the read witness panicked")
+            }
+        }
+
+        /// A reader that violates [`Read`]'s returned-length contract.
+        struct OversizedReader;
+
+        impl Read for OversizedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                Ok(buf.len().wrapping_add(1))
+            }
+        }
+
+        /// A reader that splits one payload into fixed maximum chunks.
+        struct ChunkedReader {
+            /// The unread payload.
+            inner: io::Cursor<Vec<u8>>,
+            /// The greatest returned chunk.
+            limit: usize,
+        }
+
+        impl Read for ChunkedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let end = self.limit.min(buf.len());
+                let chunk = buf.get_mut(..end).expect("the limited chunk must fit");
+                self.inner.read(chunk)
+            }
+        }
+
+        /// One successful real exit status.
+        fn success_status() -> ExitStatus {
+            Command::new("true")
+                .status()
+                .expect("the status witness must run")
+        }
+
+        /// One fully successful drained child for refusal substitution.
+        fn successful_drained_child() -> DrainedChild {
+            let capture = Capture::new("", 0).expect("an empty capture must build");
+            DrainedChild {
+                stdout: Ok(Ok(capture.clone())),
+                stderr: Ok(Ok(capture)),
+                status: Ok(success_status()),
+                lifecycle: None,
+            }
+        }
 
         #[test]
         fn records_a_successful_child_with_its_output() {
@@ -584,6 +1022,368 @@ mod tests {
 
             assert_eq!(result.completion, Completion::Succeeded);
             assert_eq!(result.observation.stdout().retained().trim_end(), "hello");
+        }
+
+        #[test]
+        fn refuses_a_started_child_missing_its_stdout_pipe() {
+            let probe = request("true", &[]);
+            let mut child = Command::new("true")
+                .spawn()
+                .expect("the child witness must start");
+
+            let error = drain_started_child(&mut child, &probe, MAX_CAPTURE_BYTES)
+                .expect_err("a missing stdout pipe must refuse");
+
+            assert!(
+                matches!(
+                    error,
+                    Error::Lifecycle {
+                        operation: "open stdout pipe",
+                        ..
+                    }
+                ),
+                "unexpected refusal: {error}"
+            );
+        }
+
+        #[test]
+        fn refuses_a_started_child_missing_its_stderr_pipe() {
+            let probe = request("true", &[]);
+            let mut child = Command::new("true")
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("the child witness must start");
+
+            let error = drain_started_child(&mut child, &probe, MAX_CAPTURE_BYTES)
+                .expect_err("a missing stderr pipe must refuse");
+
+            assert!(
+                matches!(
+                    error,
+                    Error::Lifecycle {
+                        operation: "open stderr pipe",
+                        ..
+                    }
+                ),
+                "unexpected refusal: {error}"
+            );
+        }
+
+        #[test]
+        fn stops_and_reaps_after_a_stream_read_refusal() {
+            let probe = request("sleep", &["5"]);
+            let mut child = Command::new("sleep")
+                .arg("5")
+                .spawn()
+                .expect("the child witness must start");
+
+            let drained = drain_child(
+                &mut child,
+                RefusingReader,
+                io::Cursor::new(Vec::new()),
+                MAX_CAPTURE_BYTES,
+            );
+            let error = finish_child(&probe, drained).expect_err("the read refusal must propagate");
+
+            assert!(
+                matches!(error, Error::ReadStdout { .. }),
+                "unexpected refusal: {error}"
+            );
+        }
+
+        #[test]
+        fn stops_reaps_and_joins_after_a_drain_panic() {
+            let probe = request("sleep", &["5"]);
+            let mut child = Command::new("sleep")
+                .arg("5")
+                .spawn()
+                .expect("the child witness must start");
+
+            let drained = drain_child(
+                &mut child,
+                PanickingReader,
+                io::Cursor::new(Vec::new()),
+                MAX_CAPTURE_BYTES,
+            );
+            let error = finish_child(&probe, drained).expect_err("the join refusal must propagate");
+
+            assert!(
+                matches!(
+                    error,
+                    Error::Lifecycle {
+                        operation: "join stdout drain",
+                        ..
+                    }
+                ),
+                "unexpected refusal: {error}"
+            );
+        }
+
+        #[test]
+        fn ignores_an_already_dead_child_stop_result() {
+            let mut lifecycle = None;
+
+            request_child_stop(
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the child already exited",
+                )),
+                &mut lifecycle,
+            );
+
+            assert!(
+                lifecycle.is_none(),
+                "an already-dead child needs no second stop"
+            );
+        }
+
+        #[test]
+        fn records_a_non_terminal_child_stop_refusal() {
+            let mut lifecycle = None;
+
+            request_child_stop(
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "the stop witness refused",
+                )),
+                &mut lifecycle,
+            );
+
+            let failure = lifecycle.expect("a non-terminal stop refusal must remain");
+            assert_eq!(failure.operation, "kill child");
+            assert_eq!(failure.detail, "the stop witness refused");
+        }
+
+        #[test]
+        fn records_a_wait_refusal() {
+            let failure = wait_result(
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "the wait witness refused",
+                )),
+                "reap child",
+            )
+            .expect_err("a wait refusal must remain");
+
+            assert_eq!(failure.operation, "reap child");
+            assert_eq!(failure.detail, "the wait witness refused");
+        }
+
+        #[test]
+        fn retains_the_first_lifecycle_refusal() {
+            let mut slot = Some(LifecycleFailure {
+                operation: "first",
+                detail: "first refusal".to_owned(),
+            });
+
+            record_lifecycle(
+                &mut slot,
+                LifecycleFailure {
+                    operation: "second",
+                    detail: "second refusal".to_owned(),
+                },
+            );
+
+            let retained = slot.expect("the first refusal must remain");
+            assert_eq!(retained.operation, "first");
+            assert_eq!(retained.detail, "first refusal");
+        }
+
+        #[test]
+        fn reports_a_stdout_join_refusal() {
+            let mut drained = successful_drained_child();
+            drained.stdout = Err(LifecycleFailure {
+                operation: "join stdout drain",
+                detail: "the stdout witness refused".to_owned(),
+            });
+
+            let error = finish_child(&request("probe", &[]), drained)
+                .expect_err("the stdout join refusal must propagate");
+
+            assert!(
+                matches!(
+                    error,
+                    Error::Lifecycle {
+                        operation: "join stdout drain",
+                        ..
+                    }
+                ),
+                "unexpected refusal: {error}"
+            );
+        }
+
+        #[test]
+        fn reports_a_stderr_join_refusal() {
+            let mut drained = successful_drained_child();
+            drained.stderr = Err(LifecycleFailure {
+                operation: "join stderr drain",
+                detail: "the stderr witness refused".to_owned(),
+            });
+
+            let error = finish_child(&request("probe", &[]), drained)
+                .expect_err("the stderr join refusal must propagate");
+
+            assert!(
+                matches!(
+                    error,
+                    Error::Lifecycle {
+                        operation: "join stderr drain",
+                        ..
+                    }
+                ),
+                "unexpected refusal: {error}"
+            );
+        }
+
+        #[test]
+        fn reports_a_stdout_read_refusal() {
+            let mut drained = successful_drained_child();
+            drained.stdout = Ok(Err(DrainFailure::Read("stdout refused".to_owned())));
+
+            let error = finish_child(&request("probe", &[]), drained)
+                .expect_err("the stdout read refusal must propagate");
+
+            assert!(
+                matches!(error, Error::ReadStdout { .. }),
+                "unexpected refusal: {error}"
+            );
+        }
+
+        #[test]
+        fn reports_a_stderr_read_refusal() {
+            let mut drained = successful_drained_child();
+            drained.stderr = Ok(Err(DrainFailure::Read("stderr refused".to_owned())));
+
+            let error = finish_child(&request("probe", &[]), drained)
+                .expect_err("the stderr read refusal must propagate");
+
+            assert!(
+                matches!(error, Error::ReadStderr { .. }),
+                "unexpected refusal: {error}"
+            );
+        }
+
+        #[test]
+        fn reports_a_recorded_lifecycle_refusal() {
+            let mut drained = successful_drained_child();
+            drained.lifecycle = Some(LifecycleFailure {
+                operation: "receive output drain",
+                detail: "the receive witness refused".to_owned(),
+            });
+
+            let error = finish_child(&request("probe", &[]), drained)
+                .expect_err("the lifecycle refusal must propagate");
+
+            assert!(
+                matches!(
+                    error,
+                    Error::Lifecycle {
+                        operation: "receive output drain",
+                        ..
+                    }
+                ),
+                "unexpected refusal: {error}"
+            );
+        }
+
+        #[test]
+        fn reports_a_reap_refusal() {
+            let mut drained = successful_drained_child();
+            drained.status = Err(LifecycleFailure {
+                operation: "reap child",
+                detail: "the reap witness refused".to_owned(),
+            });
+
+            let error = finish_child(&request("probe", &[]), drained)
+                .expect_err("the reap refusal must propagate");
+
+            assert!(
+                matches!(
+                    error,
+                    Error::Lifecycle {
+                        operation: "reap child",
+                        ..
+                    }
+                ),
+                "unexpected refusal: {error}"
+            );
+        }
+
+        #[test]
+        fn records_a_stream_read_refusal() {
+            let error = drain_capture(&mut RefusingReader)
+                .expect_err("the read refusal must stop the drain");
+
+            assert!(matches!(error, DrainFailure::Read(_)));
+        }
+
+        #[test]
+        fn refuses_a_stream_total_above_u64() {
+            let error = drain_capture_from(&mut io::Cursor::new(b"x"), Vec::new(), u64::MAX)
+                .expect_err("an overflowing total must refuse");
+
+            assert!(matches!(error, DrainFailure::Read(_)));
+        }
+
+        #[test]
+        fn refuses_a_retained_prefix_above_its_bound() {
+            let retained = vec![b'x'; MAX_CAPTURE_BYTES.wrapping_add(1)];
+            let total = u64::try_from(retained.len()).expect("the retained size must fit u64");
+
+            let error = drain_capture_from(&mut io::Cursor::new(b"x"), retained, total)
+                .expect_err("an oversized retained prefix must refuse");
+
+            assert!(matches!(error, DrainFailure::Read(_)));
+        }
+
+        #[test]
+        fn refuses_a_reader_length_above_its_buffer() {
+            let error = drain_capture(&mut OversizedReader)
+                .expect_err("a contract-breaking reader must refuse");
+
+            assert!(matches!(error, DrainFailure::Read(_)));
+        }
+
+        #[test]
+        fn keeps_capture_evidence_invariant_across_read_chunking() {
+            let payload = vec![b'x'; MAX_CAPTURE_BYTES.wrapping_add(8192)];
+            let mut contiguous = io::Cursor::new(payload.clone());
+            let mut chunked = ChunkedReader {
+                inner: io::Cursor::new(payload),
+                limit: 1039,
+            };
+
+            let contiguous_capture =
+                drain_capture(&mut contiguous).expect("the contiguous capture must build");
+            let chunked_capture =
+                drain_capture(&mut chunked).expect("the chunked capture must build");
+
+            assert_eq!(contiguous_capture, chunked_capture);
+        }
+
+        #[test]
+        fn bounds_both_streams_while_recording_exact_totals() {
+            let total_bytes = MAX_CAPTURE_BYTES.wrapping_add(8192);
+            let total_argument = total_bytes.to_string();
+            let script = "import os,sys;size=int(sys.argv[1]);chunk=8192;\
+                      [(os.write(1,b'o'*chunk),os.write(2,b'e'*chunk)) \
+                       for _ in range(size//chunk)]";
+            let executor = ProcessExecutor;
+            let request = request("python3", &["-c", script, &total_argument]);
+
+            let result = executor.execute(&request).expect("the child must run");
+            let exact_total = u64::try_from(total_bytes).expect("the capture size must fit u64");
+            let expected = ChildResult {
+                completion: Completion::Succeeded,
+                observation: Observation::captured(
+                    Capture::new(&"o".repeat(MAX_CAPTURE_BYTES), exact_total)
+                        .expect("the stdout capture must build"),
+                    Capture::new(&"e".repeat(MAX_CAPTURE_BYTES), exact_total)
+                        .expect("the stderr capture must build"),
+                ),
+            };
+
+            assert_eq!(result, expected);
         }
 
         #[test]
@@ -622,6 +1422,46 @@ mod tests {
             assert!(
                 matches!(exit, FailedExit::Code { .. }),
                 "unexpected exit: {exit:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn records_a_signal_terminated_child() {
+            let executor = ProcessExecutor;
+
+            let result = executor
+                .execute(&request("sh", &["-c", "kill -TERM $$"]))
+                .expect("the child must run");
+
+            assert_eq!(
+                result.completion,
+                Completion::Failed {
+                    exit: FailedExit::Signal {
+                        signal: NonZeroU8::new(15).expect("SIGTERM must be non-zero"),
+                    },
+                }
+            );
+        }
+
+        #[test]
+        fn drops_an_incomplete_multibyte_character_at_the_capture_bound() {
+            let prefix_bytes = MAX_CAPTURE_BYTES.wrapping_sub(1);
+            let prefix_argument = prefix_bytes.to_string();
+            let script = "import os,sys;size=int(sys.argv[1]);\
+                          os.write(1,b'a'*size+b'\\xc3\\xa9')";
+            let executor = ProcessExecutor;
+            let request = request("python3", &["-c", script, &prefix_argument]);
+
+            let result = executor.execute(&request).expect("the child must run");
+
+            assert_eq!(
+                result.observation.stdout().retained(),
+                "a".repeat(prefix_bytes)
+            );
+            assert_eq!(
+                result.observation.stdout().total_bytes(),
+                u64::try_from(prefix_bytes.wrapping_add(2)).expect("the capture size must fit u64")
             );
         }
 
