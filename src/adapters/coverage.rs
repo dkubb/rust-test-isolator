@@ -439,6 +439,13 @@ impl<E> CoverageRunner<E> {
     /// Builds one runner over a complete sealed execution.
     #[inline]
     #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::single_call_fn,
+            reason = "the pipeline is the sole coverage-runner owner"
+        )
+    )]
     pub(crate) const fn new(execution: CoverageExecution, executor: E) -> Self {
         Self {
             execution,
@@ -563,6 +570,13 @@ impl CoverageExecution {
     /// Returns an error when a target source is absent, its span does
     /// not address those captured bytes, or derived roots overlap.
     #[inline]
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::single_call_fn,
+            reason = "the pipeline is the sole captured-input owner"
+        )
+    )]
     pub(crate) fn from_snapshot(
         plan: CoveragePlan,
         snapshot: &TreeSources<'_>,
@@ -1709,6 +1723,7 @@ mod tests {
         use crate::coverage::TargetSpan;
         use crate::failure::FailureClass;
         use crate::model::repository::ObjectId;
+        use crate::process::ProcessExecutor;
         use crate::scheduler::RunnerFailure;
         use std::thread;
         use tempfile::tempdir;
@@ -1737,7 +1752,7 @@ mod tests {
                 .expect("the after tree must parse");
             let execution = CoverageExecution::new(after_tree, plan, entries)
                 .expect("the execution must build");
-            let runner = CoverageRunner::new(execution, ());
+            let runner = CoverageRunner::new(execution, ProcessExecutor);
             thread::scope(|scope| {
                 scope
                     .spawn(|| {
@@ -1758,6 +1773,38 @@ mod tests {
             let error = runner
                 .reports()
                 .expect_err("a poisoned report collection must be refused");
+
+            assert_eq!(error, expected);
+        }
+    }
+
+    mod task_runner_run {
+        use super::super::{CoverageExecution, CoverageRunner};
+        use super::{plan, task};
+        use crate::failure::FailureClass;
+        use crate::model::repository::ObjectId;
+        use crate::process::{Cancellation, ProcessExecutor};
+        use crate::scheduler::{RunnerFailure, TaskRunner};
+        use std::collections::BTreeMap;
+
+        #[test]
+        fn refuses_a_task_without_an_execution_input() {
+            let after_tree = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .expect("the after tree must parse");
+            let execution = CoverageExecution {
+                after_tree,
+                plan: plan(),
+                inputs: BTreeMap::new(),
+            };
+            let runner = CoverageRunner::new(execution, ProcessExecutor);
+            let task = task(true);
+            let expected = RunnerFailure::new(
+                FailureClass::Internal,
+                "a coverage task owns no execution input",
+            );
+
+            let error = TaskRunner::run(&runner, &task, &Cancellation::new())
+                .expect_err("a missing execution input must refuse the task");
 
             assert_eq!(error, expected);
         }

@@ -47,6 +47,9 @@
     reason = "the crate always links std; declaring an alloc dependency for two imports adds no value"
 )]
 
+use crate::adapters::coverage::{
+    self as coverage_adapter, CoverageExecution, CoverageRunner, TaskReport,
+};
 use crate::adapters::nextest::{self, Context};
 use crate::cargo::{ModuleIndex, metadata};
 use crate::cli::Mode;
@@ -63,12 +66,12 @@ use crate::git::resolve::{after_tree, snapshot_tree};
 use crate::git::snapshot::{self, RecordedInputs};
 use crate::model::function::{PackageName, TargetFunction};
 use crate::model::repository::{
-    AbsolutePath, BuildConfiguration, FeatureSelection, Profile, RepositoryPath,
+    AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile, RepositoryPath,
     RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolVersions, Version,
 };
 use crate::model::selector::{self, ResolvedChange, Selector};
-use crate::model::task::{JobLimit, RunSummary, Task, TaskOutcome, TerminalState};
-use crate::plan::{self, Plan, plan_default, task_root_name};
+use crate::model::task::{JobLimit, RunSummary, Task, TaskId, TaskOutcome, TerminalState};
+use crate::plan::{self, CoveragePlan, Plan, plan_default, task_root_name};
 use crate::process::{
     Cancellation, ChildRequest, Completion, Executor, ProcessExecutor, StdoutCapture,
     cargo_environment,
@@ -136,6 +139,16 @@ pub enum Error {
         /// The underlying planning failure.
         source: plan::Error,
     },
+    /// Coverage inputs or execution could not be prepared.
+    Coverage {
+        /// The underlying coverage-adapter refusal.
+        source: coverage_adapter::Error,
+    },
+    /// Completed coverage reports could not be recovered.
+    CoverageReports {
+        /// The exact bounded runner refusal.
+        source: RunnerFailure,
+    },
     /// The recorded inputs changed during the invocation.
     Postflight {
         /// The underlying drift failure.
@@ -189,6 +202,8 @@ impl Error {
             Self::Inventory { source } => source.class(),
             Self::Contracts { source } => source.class(),
             Self::Plan { source } => source.class(),
+            Self::Coverage { source } => source.class(),
+            Self::CoverageReports { source } => source.class,
             Self::Postflight { source } => source.class(),
             Self::Tooling { .. } | Self::Evidence { .. } => FailureClass::Tooling,
             Self::OwnedRoot { .. } | Self::Cleanup { .. } | Self::Directory { .. } => {
@@ -218,6 +233,8 @@ impl fmt::Display for Error {
             Self::Inventory { source } => write!(f, "{source}"),
             Self::Contracts { source } => write!(f, "{source}"),
             Self::Plan { source } => write!(f, "{source}"),
+            Self::Coverage { source } => write!(f, "{source}"),
+            Self::CoverageReports { source } => write!(f, "{}", source.detail),
             Self::Postflight { source } => write!(f, "{source}"),
             Self::Tooling { detail } => write!(f, "{detail}"),
             Self::Evidence { source } => write!(f, "{source}"),
@@ -261,6 +278,21 @@ pub struct Report {
     pub summary: String,
     /// The process exit status.
     pub status: ExitStatus,
+}
+
+/// Coverage outcomes and human reports tied to one captured tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the next C0 atom dispatches coverage mode")
+)]
+struct CoverageDispatch {
+    /// The exact after tree every target span addressed.
+    after_tree: ObjectId,
+    /// Every terminal task in canonical plan order.
+    outcomes: Vec<TaskOutcome>,
+    /// Completed human reports in canonical task order.
+    reports: Vec<(TaskId, TaskReport)>,
 }
 
 /// The command-line inputs one invocation runs under.
@@ -514,6 +546,62 @@ fn discovery_error(source: targets::Error) -> Error {
     Error::Discovery {
         source: Box::new(source),
     }
+}
+
+/// Adapts one coverage-input preparation refusal.
+const fn coverage_error(source: coverage_adapter::Error) -> Error {
+    Error::Coverage { source }
+}
+
+/// Executes one pre-probed coverage plan against its captured after
+/// snapshot without probing tools or rendering evidence.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the next C0 atom dispatches coverage mode")
+)]
+fn coverage_dispatch<E>(
+    executor: E,
+    snapshot: &TreeSources<'_>,
+    workspace: &AbsolutePath,
+    owned: &AbsolutePath,
+    plan: CoveragePlan,
+) -> Result<CoverageDispatch, Error>
+where
+    E: Executor + Sync,
+{
+    prepared_coverage_dispatch(
+        executor,
+        CoverageExecution::from_snapshot(plan, snapshot, workspace, owned),
+    )
+}
+
+/// Dispatches one already-attempted coverage-input preparation.
+fn prepared_coverage_dispatch<E>(
+    executor: E,
+    prepared: Result<CoverageExecution, coverage_adapter::Error>,
+) -> Result<CoverageDispatch, Error>
+where
+    E: Executor + Sync,
+{
+    let execution = prepared.map_err(coverage_error)?;
+    let after_tree = execution.after_tree();
+    let runner = CoverageRunner::new(execution, executor);
+    let outcomes = runner.run_all();
+    finish_coverage_dispatch(after_tree, outcomes, runner.reports())
+}
+
+/// Completes one coverage dispatch only when its report collection is usable.
+fn finish_coverage_dispatch(
+    after_tree: ObjectId,
+    outcomes: Vec<TaskOutcome>,
+    collected: Result<Vec<(TaskId, TaskReport)>, RunnerFailure>,
+) -> Result<CoverageDispatch, Error> {
+    let reports = collected.map_err(|source| Error::CoverageReports { source })?;
+    Ok(CoverageDispatch {
+        after_tree,
+        outcomes,
+        reports,
+    })
 }
 
 /// The terminal states of every planned task.
@@ -1003,11 +1091,105 @@ fn probe_with_capture_environment(
     reason = "unit tests live inline with the code under test"
 )]
 mod tests {
+    mod coverage_dispatch {
+        use super::super::{
+            CoverageDispatch, Error, coverage_dispatch, finish_coverage_dispatch,
+            prepared_coverage_dispatch,
+        };
+        use crate::adapters::coverage;
+        use crate::contracts::inventory::{SUPPORTED_RUNNER, parse};
+        use crate::contracts::map::map_all;
+        use crate::failure::FailureClass;
+        use crate::git::blob::TreeSources;
+        use crate::git::command::ProcessRunner;
+        use crate::model::repository::{
+            AbsolutePath, ObjectId, ToolName, ToolProbe, ToolVersions, Version,
+        };
+        use crate::model::task::JobLimit;
+        use crate::plan::plan_coverage;
+        use crate::process::ProcessExecutor;
+        use crate::scheduler::RunnerFailure;
+        use core::num::NonZeroUsize;
+        use std::path::PathBuf;
+
+        /// The exact pinned tool evidence coverage planning requires.
+        fn versions() -> ToolVersions {
+            ToolVersions::from_probes(vec![
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                    .expect("the compiler probe must parse"),
+                ToolProbe::parse(ToolName::CargoNextest, "cargo-nextest 0.9.122")
+                    .expect("the runner probe must parse"),
+                ToolProbe::parse(ToolName::CargoLlvmCov, "cargo-llvm-cov 0.8.7")
+                    .expect("the coverage probe must parse"),
+                ToolProbe::parse(
+                    ToolName::RustcBranchCoverage,
+                    "rustc 1.98.0-nightly (14210df0e 2026-05-31)",
+                )
+                .expect("the branch compiler probe must parse"),
+            ])
+            .expect("the tool table must build")
+        }
+
+        #[test]
+        fn carries_an_empty_preprobed_plan_without_touching_tools() {
+            let runner = Version::parse(SUPPORTED_RUNNER).expect("the runner version must parse");
+            let inventory = parse(r#"{"test-count":0,"rust-suites":{}}"#, &runner)
+                .expect("the empty inventory must parse");
+            let contracts =
+                map_all(&[], &[], &inventory).expect("empty targets must map no contracts");
+            let jobs = JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid");
+            let plan = plan_coverage(&[], &contracts, &versions(), jobs, false)
+                .expect("exact probes must seal the empty plan");
+            let tree = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .expect("the after tree must parse");
+            let git = ProcessRunner::new(PathBuf::from("/unread-empty-plan"));
+            let snapshot = TreeSources::new(&git, tree, tree);
+            let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
+            let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+            let expected = CoverageDispatch {
+                after_tree: tree,
+                outcomes: Vec::new(),
+                reports: Vec::new(),
+            };
+
+            let dispatch = coverage_dispatch(ProcessExecutor, &snapshot, &workspace, &owned, plan)
+                .expect("an empty coverage plan must dispatch without child work");
+
+            assert_eq!(dispatch, expected);
+        }
+
+        #[test]
+        fn refuses_an_unusable_completed_report_collection() {
+            let tree = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .expect("the after tree must parse");
+            let failure = RunnerFailure::new(FailureClass::Internal, "poisoned reports");
+
+            let error = finish_coverage_dispatch(tree, Vec::new(), Err(failure))
+                .expect_err("an unusable report collection must refuse dispatch");
+
+            assert!(matches!(error, Error::CoverageReports { .. }));
+        }
+
+        #[test]
+        fn refuses_unprepared_coverage_inputs() {
+            let preparation = Err(coverage::Error::InputPath {
+                path: "relative".to_owned(),
+                detail: "not absolute".to_owned(),
+            });
+
+            let error = prepared_coverage_dispatch(ProcessExecutor, preparation)
+                .expect_err("unprepared coverage inputs must refuse dispatch");
+
+            assert!(matches!(error, Error::Coverage { .. }));
+        }
+    }
+
     mod boundary_contract {
         use super::super::{
-            discovery_error, nextest_runner_failure, owned_root_error, postflight_error, task_root,
+            coverage_error, discovery_error, nextest_runner_failure, owned_root_error,
+            postflight_error, task_root,
         };
-        use crate::adapters::nextest;
+        use crate::adapters::{coverage, nextest};
         use crate::cargo::metadata;
         use crate::cli::Mode;
         use crate::contracts::{inventory, map};
@@ -1018,6 +1200,7 @@ mod tests {
         use crate::model::selector;
         use crate::pipeline::Error;
         use crate::plan;
+        use crate::scheduler::RunnerFailure;
         use std::io;
 
         #[test]
@@ -1059,6 +1242,15 @@ mod tests {
                         detail: "runner absent".to_owned(),
                     },
                 },
+                Error::Coverage {
+                    source: coverage::Error::InputPath {
+                        path: "relative".to_owned(),
+                        detail: "not absolute".to_owned(),
+                    },
+                },
+                Error::CoverageReports {
+                    source: RunnerFailure::new(FailureClass::Internal, "poisoned reports"),
+                },
                 Error::Postflight {
                     source: postflight::Error::Snapshot {
                         source: snapshot::Error::Unresolvable { expression: "HEAD" },
@@ -1095,6 +1287,8 @@ mod tests {
                 FailureClass::Tooling,
                 FailureClass::Contract,
                 FailureClass::Tooling,
+                FailureClass::Internal,
+                FailureClass::Internal,
                 FailureClass::Repository,
                 FailureClass::Tooling,
                 FailureClass::Tooling,
@@ -1119,6 +1313,12 @@ mod tests {
                 package: "alpha".to_owned(),
             });
             assert!(matches!(discovery, Error::Discovery { .. }));
+
+            let coverage = coverage_error(coverage::Error::InputPath {
+                path: "relative".to_owned(),
+                detail: "not absolute".to_owned(),
+            });
+            assert!(matches!(coverage, Error::Coverage { .. }));
 
             let runner = nextest_runner_failure(nextest::Error::ForeignScope { mode: "coverage" });
             assert_eq!(runner.class, FailureClass::Internal);
