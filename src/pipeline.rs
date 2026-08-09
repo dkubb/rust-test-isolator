@@ -67,7 +67,7 @@ use crate::git::snapshot::{self, RecordedInputs};
 use crate::model::function::{PackageName, TargetFunction};
 use crate::model::repository::{
     AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile, RepositorySnapshot,
-    Subdirectory, TargetTriple, ToolName, ToolVersions, Version,
+    Subdirectory, TargetTriple, ToolName, ToolProbe, ToolVersions, Version,
 };
 use crate::model::selector::{self, ResolvedChange, Selector};
 use crate::model::task::{JobLimit, RunSummary, Task, TaskId, TaskOutcome, TerminalState};
@@ -1041,6 +1041,74 @@ fn pinned_versions(compiler: Version, runner: Version) -> ToolVersions {
     .expect("the fixed tool table names rustc and cargo-nextest exactly once")
 }
 
+/// The exact raw tool evidence coverage planning requires.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the next C0 atom dispatches coverage mode")
+)]
+fn coverage_tool_versions(
+    executor: &dyn Executor,
+    directory: &Path,
+) -> Result<ToolVersions, Error> {
+    let probes = vec![
+        exact_tool_probe(
+            executor,
+            directory,
+            "rustc",
+            vec!["--version".to_owned()],
+            ToolName::Rustc,
+        )?,
+        exact_tool_probe(
+            executor,
+            directory,
+            "cargo",
+            vec!["nextest".to_owned(), "--version".to_owned()],
+            ToolName::CargoNextest,
+        )?,
+        exact_tool_probe(
+            executor,
+            directory,
+            "cargo",
+            vec!["llvm-cov".to_owned(), "--version".to_owned()],
+            ToolName::CargoLlvmCov,
+        )?,
+        exact_tool_probe(
+            executor,
+            directory,
+            "rustup",
+            vec![
+                "run".to_owned(),
+                coverage_adapter::BRANCH_TOOLCHAIN.to_owned(),
+                "rustc".to_owned(),
+                "--version".to_owned(),
+            ],
+            ToolName::RustcBranchCoverage,
+        )?,
+    ];
+    exact_tool_versions(probes, "coverage")
+}
+
+/// Builds one exact tool table while retaining its verification mode.
+fn exact_tool_versions(probes: Vec<ToolProbe>, mode: &str) -> Result<ToolVersions, Error> {
+    ToolVersions::from_probes(probes).map_err(|source| Error::Tooling {
+        detail: format!("the exact {mode} tool table is unusable: {source}"),
+    })
+}
+
+/// One exact first-line tool identity from one successful probe.
+fn exact_tool_probe(
+    executor: &dyn Executor,
+    directory: &Path,
+    program: &str,
+    arguments: Vec<String>,
+    tool: ToolName,
+) -> Result<ToolProbe, Error> {
+    let output = probe(executor, directory, program, arguments)?;
+    ToolProbe::parse(tool, &output).map_err(|source| Error::Tooling {
+        detail: format!("{tool} reported an unusable exact identity: {source}"),
+    })
+}
+
 /// The version token one tool's `--version` output reports.
 fn version_token(
     executor: &dyn Executor,
@@ -1159,6 +1227,187 @@ fn probe_with_capture_environment(
     reason = "unit tests live inline with the code under test"
 )]
 mod tests {
+    #[expect(
+        clippy::panic,
+        reason = "the strict fake refuses every unarranged probe"
+    )]
+    mod coverage_tool_versions {
+        use super::super::{Error, coverage_tool_versions, exact_tool_versions};
+        use crate::model::repository::{ToolName, ToolProbe};
+        use crate::model::task::{Capture, Observation};
+        use crate::process::{
+            ChildRequest, ChildResult, Completion, Error as ProcessError, Executor, StdoutCapture,
+        };
+        use core::cell::RefCell;
+        use std::path::PathBuf;
+
+        /// A strict probe boundary recording every exact request.
+        #[derive(Debug)]
+        struct Probes {
+            /// Requests in probe order.
+            requests: RefCell<Vec<ChildRequest>>,
+            /// The arranged compiler identity.
+            rustc: &'static str,
+            /// One exact command that must fail at the process seam.
+            refuses: Option<&'static str>,
+        }
+
+        impl Executor for Probes {
+            #[expect(
+                clippy::panic_in_result_fn,
+                clippy::unwrap_in_result,
+                reason = "the strict fake must fail immediately for an unarranged or invalid probe"
+            )]
+            fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                self.requests.borrow_mut().push(request.clone());
+                if self.refuses == Some(request.rendered().as_str()) {
+                    return Err(ProcessError::Spawn {
+                        command: request.rendered(),
+                        detail: "refused probe".to_owned(),
+                    });
+                }
+                let output = match request.rendered().as_str() {
+                    "rustc --version" => self.rustc,
+                    "cargo nextest --version" => "cargo-nextest 0.9.122\n",
+                    "cargo llvm-cov --version" => "cargo-llvm-cov 0.8.7\n",
+                    "rustup run nightly-2026-06-01 rustc --version" => {
+                        "rustc 1.98.0-nightly (14210df0e 2026-05-31)\n"
+                    }
+                    other => panic!("unexpected probe: {other}"),
+                };
+                let total = output.len().try_into().expect("the length must fit");
+                Ok(ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::captured(
+                        Capture::new(output, total).expect("the stdout capture must build"),
+                        Capture::empty(),
+                    ),
+                })
+            }
+        }
+
+        #[test]
+        fn retains_each_exact_probe_from_its_exact_command() {
+            let directory = PathBuf::from("/workspace");
+            let executor = Probes {
+                requests: RefCell::new(Vec::new()),
+                rustc: "rustc 1.97.0 (2d8144b78 2026-07-07)\n",
+                refuses: None,
+            };
+            let expected_requests = vec![
+                ChildRequest {
+                    program: "rustc".to_owned(),
+                    arguments: vec!["--version".to_owned()],
+                    directory: directory.clone(),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                },
+                ChildRequest {
+                    program: "cargo".to_owned(),
+                    arguments: vec!["nextest".to_owned(), "--version".to_owned()],
+                    directory: directory.clone(),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                },
+                ChildRequest {
+                    program: "cargo".to_owned(),
+                    arguments: vec!["llvm-cov".to_owned(), "--version".to_owned()],
+                    directory: directory.clone(),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                },
+                ChildRequest {
+                    program: "rustup".to_owned(),
+                    arguments: vec![
+                        "run".to_owned(),
+                        "nightly-2026-06-01".to_owned(),
+                        "rustc".to_owned(),
+                        "--version".to_owned(),
+                    ],
+                    directory: directory.clone(),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                },
+            ];
+
+            let versions = coverage_tool_versions(&executor, &directory)
+                .expect("the exact probes must build a table");
+
+            assert_eq!(executor.requests.into_inner(), expected_requests);
+            assert!(versions.exact(ToolName::Rustc).is_some());
+            assert!(versions.exact(ToolName::CargoNextest).is_some());
+            assert_eq!(
+                versions.exact(ToolName::CargoLlvmCov),
+                Some(
+                    &ToolProbe::parse(ToolName::CargoLlvmCov, "cargo-llvm-cov 0.8.7")
+                        .expect("the expected coverage probe must parse")
+                )
+            );
+            assert_eq!(
+                versions.exact(ToolName::RustcBranchCoverage),
+                Some(
+                    &ToolProbe::parse(
+                        ToolName::RustcBranchCoverage,
+                        "rustc 1.98.0-nightly (14210df0e 2026-05-31)",
+                    )
+                    .expect("the expected branch probe must parse")
+                )
+            );
+        }
+
+        #[test]
+        fn refuses_a_malformed_exact_tool_identity() {
+            let directory = PathBuf::from("/workspace");
+            let executor = Probes {
+                requests: RefCell::new(Vec::new()),
+                rustc: "rustc\n",
+                refuses: None,
+            };
+
+            let error = coverage_tool_versions(&executor, &directory)
+                .expect_err("a malformed exact identity must refuse the preflight");
+
+            assert!(matches!(error, Error::Tooling { .. }));
+            assert_eq!(executor.requests.into_inner().len(), 1);
+        }
+
+        #[test]
+        fn refuses_an_incoherent_exact_coverage_tool_set() {
+            let compiler = ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                .expect("the compiler probe must parse");
+
+            let error = exact_tool_versions(vec![compiler.clone(), compiler], "coverage")
+                .expect_err("duplicate exact probes must refuse");
+
+            assert!(matches!(error, Error::Tooling { .. }));
+            assert!(error.to_string().contains("exact coverage tool table"));
+        }
+
+        #[test]
+        fn preserves_each_coverage_probe_process_refusal() {
+            let commands = [
+                "rustc --version",
+                "cargo nextest --version",
+                "cargo llvm-cov --version",
+                "rustup run nightly-2026-06-01 rustc --version",
+            ];
+
+            for (index, command) in commands.into_iter().enumerate() {
+                let executor = Probes {
+                    requests: RefCell::new(Vec::new()),
+                    rustc: "rustc 1.97.0 (2d8144b78 2026-07-07)\n",
+                    refuses: Some(command),
+                };
+
+                let error = coverage_tool_versions(&executor, &PathBuf::from("/workspace"))
+                    .expect_err("the arranged process refusal must stop preflight");
+
+                assert!(matches!(error, Error::Tooling { .. }));
+                assert_eq!(executor.requests.into_inner().len(), index + 1);
+            }
+        }
+    }
+
     mod coverage_dispatch {
         use super::super::{
             CoverageDispatch, Error, coverage_dispatch, finish_coverage_dispatch,
