@@ -39,10 +39,12 @@
 )]
 
 use crate::contracts::selection::{self, IGNORE_DEFAULT_FILTER, render};
+use crate::coverage::{self as coverage_model, TargetSpan};
 use crate::failure::FailureClass;
 use crate::model::contract::TestId;
 use crate::model::repository::AbsolutePath;
-use crate::model::task::{FailedExit, Observation, Task, TaskScope, Withheld};
+use crate::model::task::{FailedExit, Observation, Task, TaskScope, TerminalState, Withheld};
+use crate::plan::CoveragePlan;
 use crate::process::{
     self, Cancellation, ChildRequest, ChildResult, Completion, Executor, StdoutCapture,
     cargo_environment,
@@ -114,6 +116,14 @@ pub enum Error {
         /// The failed child's complete bounded output.
         observation: Box<Observation>,
     },
+    /// A successful child produced coverage that could not be read or
+    /// attributed under the pinned policy.
+    Coverage {
+        /// The exact coverage-model refusal.
+        source: coverage_model::Error,
+        /// The successful child's complete bounded output.
+        observation: Box<Observation>,
+    },
     /// A successful child did not leave a readable export.
     Report {
         /// The rendered command that claimed success.
@@ -140,9 +150,10 @@ impl Error {
         match self {
             Self::Child { source } => source.class(),
             Self::Selection { source } => source.class(),
-            Self::Directory { .. } | Self::Report { .. } | Self::RunFailed { .. } => {
-                FailureClass::Tooling
-            }
+            Self::Coverage { .. }
+            | Self::Directory { .. }
+            | Self::Report { .. }
+            | Self::RunFailed { .. } => FailureClass::Tooling,
             Self::ForeignScope { .. } | Self::InvalidTopology { .. } => FailureClass::Internal,
         }
     }
@@ -163,10 +174,12 @@ impl Error {
     )]
     pub(crate) fn into_child_result(self) -> Option<ChildResult> {
         match self {
-            Self::Report { observation, .. } => Some(ChildResult {
-                completion: Completion::Succeeded,
-                observation: *observation,
-            }),
+            Self::Coverage { observation, .. } | Self::Report { observation, .. } => {
+                Some(ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: *observation,
+                })
+            }
             Self::RunFailed {
                 exit, observation, ..
             } => Some(ChildResult {
@@ -207,6 +220,7 @@ impl fmt::Display for Error {
                     observation.stderr().retained()
                 )
             }
+            Self::Coverage { source, .. } => write!(f, "{source}"),
             Self::Report {
                 command,
                 report,
@@ -236,6 +250,7 @@ impl error::Error for Error {
         match self {
             Self::Child { source } => Some(source),
             Self::Selection { source } => Some(source),
+            Self::Coverage { source, .. } => Some(source),
             Self::Directory { .. }
             | Self::ForeignScope { .. }
             | Self::InvalidTopology { .. }
@@ -243,6 +258,31 @@ impl error::Error for Error {
             | Self::RunFailed { .. } => None,
         }
     }
+}
+
+/// One isolated child paired with its source-level coverage judgment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the next C0 atom schedules these task results")
+)]
+pub(crate) enum TaskResult {
+    /// The task produced one source-level coverage verdict.
+    Observed {
+        /// The exact child command that produced the export.
+        command: String,
+        /// The task-owned export path.
+        report: PathBuf,
+        /// The judged terminal state carrying the child observation.
+        state: TerminalState,
+        /// The human coverage rendering derived from the same analysis.
+        summary: String,
+    },
+    /// The task was cancelled before its child started.
+    Withheld {
+        /// Why the task produced no observation or verdict.
+        reason: Withheld,
+    },
 }
 
 impl From<process::Error> for Error {
@@ -478,6 +518,62 @@ pub fn run(
     }
 }
 
+/// Runs one planned coverage task through one sealed coverage plan.
+///
+/// # Errors
+///
+/// Returns an error when execution refuses or when the successful
+/// child's export cannot produce a trustworthy source-level verdict.
+#[inline]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the next C0 atom schedules coverage tasks")
+)]
+pub(crate) fn verified_run(
+    executor: &dyn Executor,
+    context: &Context,
+    plan: &CoveragePlan,
+    task: &Task,
+    target: &TargetSpan,
+    cancellation: &Cancellation,
+) -> Result<TaskResult, Error> {
+    let Run::Exported {
+        command,
+        observation,
+        report,
+        export: document,
+    } = run(executor, context, task, cancellation)?
+    else {
+        return Ok(TaskResult::Withheld {
+            reason: Withheld::Cancelled,
+        });
+    };
+    let export = coverage_model::parse(&document).map_err(|source| Error::Coverage {
+        source,
+        observation: Box::new(observation.clone()),
+    })?;
+    let analysis =
+        coverage_model::analyze(plan.capability(), &export, target).map_err(|source| {
+            Error::Coverage {
+                source,
+                observation: Box::new(observation.clone()),
+            }
+        })?;
+    let claim = coverage_model::claim(plan.capability(), &analysis);
+    let summary = coverage_model::report(plan.capability(), &analysis);
+    let state = coverage_model::judge(
+        plan.capability(),
+        &analysis,
+        observation.with_coverage_claim(claim),
+    );
+    Ok(TaskResult::Observed {
+        command,
+        report,
+        state,
+        summary,
+    })
+}
+
 #[cfg(test)]
 /// Coverage-adapter tests: the pinned toolchain, the isolated paths,
 /// and the one-class selection, grouped by contract function.
@@ -496,12 +592,16 @@ mod tests {
         PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
     };
     use crate::model::repository::{AbsolutePath, RepositoryPath};
-    use crate::model::task::{Capture, Observation, Task, TaskScope};
+    use crate::model::repository::{ToolName, ToolProbe, ToolVersions, Version};
+    use crate::model::task::{Capture, JobLimit, Observation, Task, TaskScope};
+    use crate::plan::{CoveragePlan, plan_coverage};
     use crate::process::{
         ChildRequest, ChildResult, Completion, Error as ProcessError, Executor, StdoutCapture,
     };
     use core::cell::RefCell;
     use core::fmt;
+    use core::num::NonZeroUsize;
+    use core::slice::from_ref;
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -753,6 +853,44 @@ mod tests {
                 assert!(!error.to_string().is_empty());
             }
         }
+    }
+
+    /// One exact coverage plan containing both tasks for the fixture target.
+    fn plan() -> CoveragePlan {
+        use crate::contracts::inventory::{SUPPORTED_RUNNER, parse};
+        use crate::contracts::map::map_all;
+
+        let target = task(true).target().clone();
+        let runner = Version::parse(SUPPORTED_RUNNER).expect("the runner version must parse");
+        let inventory = parse(
+            r#"{"test-count":2,"rust-suites":{"alpha":{"package-name":"alpha",
+            "binary-id":"alpha","binary-name":"alpha","kind":"lib","status":"listed",
+            "testcases":{"tests::double::doubles_two":{"ignored":false,
+            "filter-match":{"status":"matches"}},"proptests::double::holds":{"ignored":false,
+            "filter-match":{"status":"matches"}}}}}}"#,
+            &runner,
+        )
+        .expect("the inventory must parse");
+        let contracts =
+            map_all(from_ref(&target), &[], &inventory).expect("the target contracts must map");
+        let versions = ToolVersions::from_probes(vec![
+            ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                .expect("the compiler probe must parse"),
+            ToolProbe::parse(ToolName::CargoNextest, "cargo-nextest 0.9.122")
+                .expect("the runner probe must parse"),
+            ToolProbe::parse(ToolName::CargoLlvmCov, "cargo-llvm-cov 0.8.7")
+                .expect("the coverage probe must parse"),
+            ToolProbe::parse(
+                ToolName::RustcBranchCoverage,
+                "rustc 1.98.0-nightly (14210df0e 2026-05-31)",
+            )
+            .expect("the branch compiler probe must parse"),
+        ])
+        .expect("the tool table must build");
+        let jobs = JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid");
+
+        plan_coverage(&[target], &contracts, &versions, jobs, false)
+            .expect("the coverage plan must build")
     }
 
     mod run {
@@ -1039,6 +1177,187 @@ mod tests {
                 rendered,
                 "cargo llvm-cov reported success but its export \
                  /owned/report/coverage.json could not be read: missing report"
+            );
+        }
+    }
+
+    #[expect(
+        clippy::panic,
+        reason = "let-else destructuring in tests refuses with a panic by design"
+    )]
+    mod verified_run {
+        use super::super::{Error, TaskResult, verified_run};
+        use super::{Failing, context, observation, plan, succeeding};
+        use crate::coverage::{Error as CoverageError, TargetSpan};
+        use crate::failure::FailureClass;
+        use crate::model::repository::AbsolutePath;
+        use crate::model::task::{TerminalState, Withheld};
+        use crate::process::{Cancellation, ChildResult, Completion};
+        use core::error::Error as _;
+        use tempfile::tempdir;
+
+        const COVERED: &str = r#"{"data":[{"files":[{"branches":[],"mcdc_records":[],
+            "expansions":[],"filename":"/workspace/src/lib.rs",
+            "segments":[[1,1,1,true,true,false]],"summary":{}}],"functions":[{
+            "branches":[],"mcdc_records":[],"count":1,
+            "filenames":["/workspace/src/lib.rs"],"name":"double",
+            "regions":[[1,1,1,33,1,0,0,0]]}],"totals":{}}],
+            "type":"llvm.coverage.json.export","version":"3.1.0",
+            "cargo_llvm_cov":{}}"#;
+
+        #[test]
+        fn retains_an_execution_refusal() {
+            let root = tempdir().expect("the temporary root must build");
+            let owned = context(root.path().join("unit"));
+            let plan = plan();
+            let task = plan.plan().tasks().first().expect("one task must exist");
+            let file =
+                AbsolutePath::parse("/workspace/src/lib.rs").expect("the target path must parse");
+            let target = TargetSpan::of(file, &"x".repeat(32), task.target().id().span)
+                .expect("the target span must build");
+
+            let error = verified_run(&Failing, &owned, &plan, task, &target, &Cancellation::new())
+                .expect_err("a child execution refusal must propagate");
+
+            assert!(matches!(error, Error::Child { .. }));
+        }
+
+        #[test]
+        fn preserves_one_child_through_one_source_level_verdict() {
+            let root = tempdir().expect("the temporary root must build");
+            let owned = context(root.path().join("unit"));
+            let executor = succeeding(&owned, COVERED);
+            let plan = plan();
+            let task = plan.plan().tasks().first().expect("one task must exist");
+            let file =
+                AbsolutePath::parse("/workspace/src/lib.rs").expect("the target path must parse");
+            let target = TargetSpan::of(file, &"x".repeat(32), task.target().id().span)
+                .expect("the target span must build");
+
+            let result = verified_run(
+                &executor,
+                &owned,
+                &plan,
+                task,
+                &target,
+                &Cancellation::new(),
+            )
+            .expect("the coverage task must reach judgment");
+
+            let TaskResult::Observed { state, summary, .. } = result else {
+                panic!("the task must produce a verdict");
+            };
+            let TerminalState::Passed { observation: found } = state else {
+                panic!("the covered target must pass");
+            };
+            assert_eq!(found.stdout(), observation().stdout());
+            assert_eq!(found.stderr(), observation().stderr());
+            assert_eq!(
+                found.coverage_claim().map(|claim| claim.kind()),
+                Some("source-level-union")
+            );
+            assert_eq!(
+                summary,
+                "the coverage verdict is a source-level union over 1 generated function; \
+                 it does not establish an individual verdict for any generated function, \
+                 monomorphization, or instance\n\
+                 every enforced coverage item in the target's span executed\n"
+            );
+        }
+
+        #[test]
+        fn preserves_the_observation_when_attribution_refuses() {
+            let root = tempdir().expect("the temporary root must build");
+            let owned = context(root.path().join("unit"));
+            let executor = succeeding(&owned, COVERED);
+            let plan = plan();
+            let task = plan.plan().tasks().first().expect("one task must exist");
+            let file =
+                AbsolutePath::parse("/workspace/src/other.rs").expect("the target path must parse");
+            let target = TargetSpan::of(file, &"x".repeat(32), task.target().id().span)
+                .expect("the target span must build");
+            let expected = Error::Coverage {
+                source: CoverageError::NoGeneratedFunction {
+                    file: target.file.clone(),
+                    location: target.location,
+                },
+                observation: Box::new(observation()),
+            };
+
+            let error = verified_run(
+                &executor,
+                &owned,
+                &plan,
+                task,
+                &target,
+                &Cancellation::new(),
+            )
+            .expect_err("coverage for another file must refuse attribution");
+
+            assert_eq!(error, expected);
+            assert_eq!(error.class(), FailureClass::Tooling);
+            assert!(error.source().is_some());
+            assert!(!error.to_string().is_empty());
+            assert_eq!(
+                error.into_child_result(),
+                Some(ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: observation(),
+                })
+            );
+        }
+
+        #[test]
+        fn retains_a_parse_refusal() {
+            let root = tempdir().expect("the temporary root must build");
+            let owned = context(root.path().join("unit"));
+            let plan = plan();
+            let task = plan.plan().tasks().first().expect("one task must exist");
+            let file =
+                AbsolutePath::parse("/workspace/src/lib.rs").expect("the target path must parse");
+            let target = TargetSpan::of(file, &"x".repeat(32), task.target().id().span)
+                .expect("the target span must build");
+
+            let malformed = succeeding(&owned, "not coverage JSON");
+            let error = verified_run(
+                &malformed,
+                &owned,
+                &plan,
+                task,
+                &target,
+                &Cancellation::new(),
+            )
+            .expect_err("a malformed export must refuse");
+            assert!(matches!(error, Error::Coverage { .. }));
+        }
+
+        #[test]
+        fn retains_prestart_cancellation() {
+            let root = tempdir().expect("the temporary root must build");
+            let owned = context(root.path().join("unit"));
+            let plan = plan();
+            let task = plan.plan().tasks().first().expect("one task must exist");
+            let file =
+                AbsolutePath::parse("/workspace/src/lib.rs").expect("the target path must parse");
+            let target = TargetSpan::of(file, &"x".repeat(32), task.target().id().span)
+                .expect("the target span must build");
+
+            let cancelled = Cancellation::new();
+            cancelled.request();
+            let result = verified_run(
+                &succeeding(&owned, COVERED),
+                &owned,
+                &plan,
+                task,
+                &target,
+                &cancelled,
+            )
+            .expect("prestart cancellation must be retained");
+            assert_eq!(
+                result,
+                TaskResult::Withheld {
+                    reason: Withheld::Cancelled,
+                }
             );
         }
     }

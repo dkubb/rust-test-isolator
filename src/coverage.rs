@@ -1940,7 +1940,7 @@ eight
         }
     }
 
-    mod report {
+    mod judge {
         use super::coverage_plan;
         use crate::coverage::{CoverageAnalysis, TargetSpan, analyze, claim, judge, parse, report};
         use crate::model::function::SourceRange;
@@ -1976,7 +1976,7 @@ eight
             let plan = coverage_plan();
             let analysis = analysis(BRANCH_FREE);
 
-            let state = judge(plan.capability(), analysis.findings(), Observation::blank());
+            let state = judge(plan.capability(), &analysis, Observation::blank());
 
             assert!(
                 matches!(state, TerminalState::Passed { .. }),
@@ -1992,7 +1992,7 @@ eight
             let analysis = analysis(&document);
             let plan = coverage_plan();
 
-            let state = judge(plan.capability(), analysis.findings(), Observation::blank());
+            let state = judge(plan.capability(), &analysis, Observation::blank());
 
             let TerminalState::Failed { failure, .. } = state else {
                 panic!("an uncovered item must fail the task");
@@ -2298,77 +2298,6 @@ eight
                     Err(expected)
                 );
             }
-        }
-    }
-
-    mod judge {
-        use super::coverage_plan;
-        use crate::coverage::judge;
-        use crate::model::task::{
-            CoverageDimension, Observation, SourceLocation, SourcePosition, TaskFailure,
-            TerminalState, UncoveredItem, UncoveredItems,
-        };
-
-        /// One finding at the given line.
-        fn finding(line: u64) -> UncoveredItem {
-            UncoveredItem {
-                dimension: CoverageDimension::Region,
-                location: SourceLocation::new(
-                    SourcePosition::new(line, 1).expect("the fixture start must build"),
-                    SourcePosition::new(line, 2).expect("the fixture end must build"),
-                )
-                .expect("the fixture location must build"),
-            }
-        }
-
-        #[test]
-        fn passes_a_span_with_no_uncovered_item_after_exact_policy() {
-            let plan = coverage_plan();
-
-            let state = judge(plan.capability(), &[], Observation::blank());
-
-            assert!(
-                matches!(state, TerminalState::Passed { .. }),
-                "unexpected state: {state:?}"
-            );
-        }
-
-        #[test]
-        fn fails_a_span_carrying_one_uncovered_item() {
-            let plan = coverage_plan();
-
-            let state = judge(plan.capability(), &[finding(6)], Observation::blank());
-
-            let TerminalState::Failed { failure, .. } = state else {
-                panic!("an uncovered item must fail the task");
-            };
-            assert_eq!(
-                failure,
-                TaskFailure::UncoveredItems {
-                    findings: UncoveredItems::new(finding(6), Vec::new())
-                }
-            );
-        }
-
-        #[test]
-        fn counts_every_uncovered_item_rather_than_a_proportion() {
-            let plan = coverage_plan();
-
-            let state = judge(
-                plan.capability(),
-                &[finding(6), finding(9)],
-                Observation::blank(),
-            );
-
-            let TerminalState::Failed { failure, .. } = state else {
-                panic!("uncovered items must fail the task");
-            };
-            assert_eq!(
-                failure,
-                TaskFailure::UncoveredItems {
-                    findings: UncoveredItems::new(finding(6), vec![finding(9)])
-                }
-            );
         }
     }
 
@@ -2939,8 +2868,8 @@ impl CoverageAnalysis {
 #[cfg_attr(
     not(test),
     expect(
-        dead_code,
-        reason = "later coverage stages consume this capability-gated analysis boundary"
+        clippy::single_call_fn,
+        reason = "the coverage adapter is the sole attribution boundary"
     )
 )]
 pub(crate) fn analyze(
@@ -3249,14 +3178,17 @@ fn intersects(left: SourceLocation, right: SourceLocation) -> bool {
 #[must_use]
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "C0 will judge exports through this boundary")
+    expect(
+        clippy::single_call_fn,
+        reason = "the coverage adapter is the sole judgment boundary"
+    )
 )]
 pub(crate) fn judge(
     _capability: &CoverageCapability,
-    findings: &[UncoveredItem],
+    analysis: &CoverageAnalysis,
     observation: Observation,
 ) -> TerminalState {
-    let Some((first, rest)) = findings.split_first() else {
+    let Some((first, rest)) = analysis.findings.split_first() else {
         return TerminalState::Passed { observation };
     };
     TerminalState::Failed {
@@ -3277,8 +3209,8 @@ pub(crate) fn judge(
 #[cfg_attr(
     not(test),
     expect(
-        dead_code,
-        reason = "C0 will attach this claim to coverage observations"
+        clippy::single_call_fn,
+        reason = "the coverage adapter is the sole claim boundary"
     )
 )]
 pub(crate) const fn claim(
@@ -3302,8 +3234,8 @@ pub(crate) const fn claim(
 #[cfg_attr(
     not(test),
     expect(
-        dead_code,
-        reason = "later coverage execution consumes this report boundary"
+        clippy::single_call_fn,
+        reason = "the coverage adapter is the sole reporting boundary"
     )
 )]
 pub(crate) fn report(_capability: &CoverageCapability, analysis: &CoverageAnalysis) -> String {
