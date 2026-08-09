@@ -3,19 +3,24 @@
 #![expect(clippy::implicit_return, reason = "the adapter uses expression tails")]
 #![expect(clippy::question_mark_used, reason = "fallible model construction")]
 #![allow(clippy::missing_docs_in_private_items, reason = "raw pinned schema")]
+#![expect(clippy::std_instead_of_alloc, reason = "the crate always links std")]
 #![expect(
     clippy::arbitrary_source_item_ordering,
     clippy::pattern_type_mismatch,
     reason = "items follow the pinned schema; private raw names are self-describing"
 )]
 
-use crate::model::function::{Identifier, PackageName, TargetFunction};
-use crate::model::repository::RepositoryPath;
+use crate::coverage::TargetSpan;
+use crate::git::blob::TreeSources;
+use crate::model::function::{FunctionKey, Identifier, PackageName, TargetFunction};
+use crate::model::repository::{AbsolutePath, ObjectId, RepositoryPath};
 use crate::model::task::{FailedExit, Observation, SourceLocation, SourcePosition};
 use crate::process::{self, ChildRequest, ChildResult, Completion, Executor, StdoutCapture};
 use core::error;
 use core::fmt;
 use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::path::Path;
 
 /// One refusal while projecting a machine-readable mutant list.
@@ -26,6 +31,11 @@ use std::path::Path;
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
+    /// One candidate mapped to more than one target.
+    Ambiguous {
+        /// The candidate's exact cargo-mutants identity.
+        candidate: String,
+    },
     /// One candidate could not enter the validated model.
     Candidate {
         /// The candidate name, when the document supplied one.
@@ -52,12 +62,35 @@ pub enum Error {
         /// The typed process-boundary failure.
         source: process::Error,
     },
+    /// The captured after tree has no UTF-8 source for a target.
+    Source {
+        /// The missing repository-relative path.
+        path: RepositoryPath,
+    },
+    /// One target span could not be derived from captured bytes.
+    Target {
+        /// The target's structured identity.
+        function: Box<FunctionKey>,
+        /// The exact conversion refusal.
+        detail: String,
+    },
+    /// One listed candidate mapped to no target.
+    Unattributed {
+        /// The candidate's exact cargo-mutants identity.
+        candidate: String,
+    },
 }
 
 impl fmt::Display for Error {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Ambiguous { candidate } => {
+                write!(
+                    f,
+                    "cargo-mutants candidate `{candidate}` maps to multiple targets"
+                )
+            }
             Self::Candidate { name, detail } => {
                 write!(f, "cargo-mutants candidate `{name}` is invalid: {detail}")
             }
@@ -66,6 +99,19 @@ impl fmt::Display for Error {
             }
             Self::Parse { detail } => write!(f, "cargo-mutants listing is invalid: {detail}"),
             Self::Process { source } => write!(f, "cargo-mutants listing could not run: {source}"),
+            Self::Source { path } => {
+                write!(f, "captured after tree has no UTF-8 source for {path}")
+            }
+            Self::Target { function, detail } => {
+                write!(
+                    f,
+                    "mutation target {} is invalid: {detail}",
+                    function.qualified()
+                )
+            }
+            Self::Unattributed { candidate } => {
+                write!(f, "cargo-mutants candidate `{candidate}` maps to no target")
+            }
         }
     }
 }
@@ -79,7 +125,13 @@ impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Process { source } => Some(source),
-            Self::Candidate { .. } | Self::Failed { .. } | Self::Parse { .. } => None,
+            Self::Ambiguous { .. }
+            | Self::Candidate { .. }
+            | Self::Failed { .. }
+            | Self::Parse { .. }
+            | Self::Source { .. }
+            | Self::Target { .. }
+            | Self::Unattributed { .. } => None,
         }
     }
 }
@@ -180,6 +232,95 @@ impl Listing {
     pub const fn result(&self) -> &ChildResult {
         &self.result
     }
+}
+
+/// One listing whose candidates each map to exactly one target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributedListing {
+    after_tree: ObjectId,
+    listing: Listing,
+    targets: Vec<FunctionKey>,
+}
+
+impl AttributedListing {
+    /// The captured tree whose target bytes established attribution.
+    #[inline]
+    #[must_use]
+    pub const fn after_tree(&self) -> ObjectId {
+        self.after_tree
+    }
+
+    /// Every candidate paired with its sole structured target.
+    #[inline]
+    #[must_use]
+    pub fn candidates(&self) -> impl ExactSizeIterator<Item = (&FunctionKey, &Candidate)> + Clone {
+        self.targets.iter().zip(self.listing.candidates())
+    }
+
+    /// The exact raw listing and child provenance.
+    #[inline]
+    #[must_use]
+    pub const fn listing(&self) -> &Listing {
+        &self.listing
+    }
+}
+
+/// Attributes every listed candidate to exactly one captured target.
+///
+/// # Errors
+///
+/// Returns an error when captured source is absent, a target span is
+/// invalid, or a candidate maps to zero or multiple targets.
+#[inline]
+pub fn attribute(
+    listing: Listing,
+    targets: &[TargetFunction],
+    snapshot: &TreeSources<'_>,
+) -> Result<AttributedListing, Error> {
+    let mut sources: BTreeMap<RepositoryPath, String> = BTreeMap::new();
+    let mut prepared = Vec::with_capacity(targets.len());
+    for target in targets {
+        let path = &target.id().file;
+        let source = match sources.entry(path.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let source = snapshot
+                    .after_source(path)
+                    .ok_or_else(|| Error::Source { path: path.clone() })?;
+                entry.insert(source)
+            }
+        };
+        let file = AbsolutePath::from_relative(path.clone());
+        let location = TargetSpan::of(file, source, target.id().span)
+            .map_err(|error| Error::Target {
+                function: Box::new(target.key().clone()),
+                detail: error.to_string(),
+            })?
+            .location;
+        prepared.push((target, location));
+    }
+    let mut attributed = Vec::with_capacity(listing.candidates.len());
+    for candidate in &listing.candidates {
+        let mut matches = prepared
+            .iter()
+            .filter(|(target, location)| candidate.matches(target, *location));
+        let Some((target, _location)) = matches.next() else {
+            return Err(Error::Unattributed {
+                candidate: candidate.name.clone(),
+            });
+        };
+        if matches.next().is_some() {
+            return Err(Error::Ambiguous {
+                candidate: candidate.name.clone(),
+            });
+        }
+        attributed.push(target.key().clone());
+    }
+    Ok(AttributedListing {
+        after_tree: snapshot.after_tree(),
+        listing,
+        targets: attributed,
+    })
 }
 
 /// Runs the pinned machine-readable cargo-mutants listing command.
@@ -320,23 +461,25 @@ struct RawPosition {
 #[cfg(test)]
 #[expect(
     clippy::expect_used,
-    clippy::single_call_fn,
     clippy::unwrap_in_result,
     reason = "tests fail by panicking; the harness reports the message"
 )]
 mod tests {
     use super::{
-        Candidate, Error as MutationError, RawCandidate, RawFunction, RawPosition, RawSpan, list,
-        parse,
+        Candidate, Error as MutationError, RawCandidate, RawFunction, RawPosition, RawSpan,
+        attribute, list, parse,
     };
+    use crate::git::command::{Completion as GitCompletion, Error as GitError, Runner};
     use crate::model::function::{
         CargoTarget, CfgActivity, FunctionId, FunctionKey, Identifier, ModulePath, Owner,
         PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
     };
-    use crate::model::repository::RepositoryPath;
+    use crate::model::repository::{ObjectId, RepositoryPath};
     use crate::model::task::{Capture, Observation};
     use crate::process::{ChildRequest, ChildResult, Completion, Error, Executor};
     use core::cell::RefCell;
+    use core::num::NonZeroI32;
+    use std::path::Path;
 
     const ATTRIBUTION_JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":1,"column":1},"end":{"line":3,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:2:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":2,"column":5},"end":{"line":2,"column":6}}}]"#;
     const JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":4,"column":1},"end":{"line":10,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:6:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":6,"column":5},"end":{"line":9,"column":10}}}]"#;
@@ -373,6 +516,7 @@ mod tests {
 
     mod error_display {
         use super::MutationError;
+        use crate::model::repository::RepositoryPath;
         use crate::model::task::{FailedExit, Observation};
         use crate::process::{ChildRequest, Error as ProcessError, StdoutCapture};
         use core::num::NonZeroU8;
@@ -439,6 +583,61 @@ mod tests {
             assert_eq!(
                 rendered,
                 "cargo-mutants listing could not run: cargo mutants --list --json could not run: missing"
+            );
+        }
+
+        #[test]
+        fn renders_an_ambiguous_candidate() {
+            let error = MutationError::Ambiguous {
+                candidate: "candidate".to_owned(),
+            };
+
+            let rendered = error.to_string();
+
+            assert_eq!(
+                rendered,
+                "cargo-mutants candidate `candidate` maps to multiple targets"
+            );
+        }
+
+        #[test]
+        fn renders_missing_captured_source() {
+            let error = MutationError::Source {
+                path: RepositoryPath::parse("alpha/src/lib.rs")
+                    .expect("the repository path must parse"),
+            };
+
+            let rendered = error.to_string();
+
+            assert_eq!(
+                rendered,
+                "captured after tree has no UTF-8 source for alpha/src/lib.rs"
+            );
+        }
+
+        #[test]
+        fn renders_an_invalid_target() {
+            let error = MutationError::Target {
+                function: Box::new(super::target("double_until").key().clone()),
+                detail: "reason".to_owned(),
+            };
+
+            let rendered = error.to_string();
+
+            assert_eq!(rendered, "mutation target double_until is invalid: reason");
+        }
+
+        #[test]
+        fn renders_an_unattributed_candidate() {
+            let error = MutationError::Unattributed {
+                candidate: "candidate".to_owned(),
+            };
+
+            let rendered = error.to_string();
+
+            assert_eq!(
+                rendered,
+                "cargo-mutants candidate `candidate` maps to no target"
             );
         }
     }
@@ -781,7 +980,7 @@ mod tests {
         }
     }
 
-    fn target() -> TargetFunction {
+    fn target_with_span(name: &str, start: u32, length: u32) -> TargetFunction {
         let key = FunctionKey {
             target: CargoTarget {
                 package: PackageName::parse("alpha").expect("the package must parse"),
@@ -790,20 +989,24 @@ mod tests {
             },
             module_path: ModulePath::default(),
             owner: Owner::Free,
-            name: Identifier::parse("double_until").expect("the name must parse"),
+            name: Identifier::parse(name).expect("the name must parse"),
         };
+        let id = FunctionId {
+            key,
+            file: RepositoryPath::parse("alpha/src/lib.rs").expect("the path must parse"),
+            span: SourceRange::new(start, length).expect("the span must build"),
+        };
+        TargetFunction::new(id, Visibility::PublicContract, &CfgActivity::Active)
+            .expect("the active target must build")
+    }
+
+    fn target(name: &str) -> TargetFunction {
         let length = SOURCE
             .len()
             .wrapping_sub(1)
             .try_into()
             .expect("the source length must fit");
-        let id = FunctionId {
-            key,
-            file: RepositoryPath::parse("alpha/src/lib.rs").expect("the path must parse"),
-            span: SourceRange::new(0, length).expect("the span must build"),
-        };
-        TargetFunction::new(id, Visibility::PublicContract, &CfgActivity::Active)
-            .expect("the active target must build")
+        target_with_span(name, 0, length)
     }
 
     mod candidate_matches {
@@ -814,7 +1017,7 @@ mod tests {
         fn matches_every_structured_target_field() {
             let candidates = parse(ATTRIBUTION_JSON).expect("the attribution fixture must parse");
             let candidate = candidates.first().expect("one candidate must exist");
-            let target = target();
+            let target = target("double_until");
             let location = SourceLocation::new(
                 SourcePosition::new(1, 1).expect("the start must build"),
                 SourcePosition::new(3, 2).expect("the end must build"),
@@ -824,6 +1027,166 @@ mod tests {
             let matches = candidate.matches(&target, location);
 
             assert!(matches);
+        }
+    }
+
+    #[derive(Debug)]
+    struct Captured;
+
+    impl Runner for Captured {
+        fn run(&self, _arguments: &[&str]) -> Result<GitCompletion, GitError> {
+            Ok(GitCompletion::Succeeded {
+                stdout: SOURCE.to_owned(),
+            })
+        }
+
+        fn run_with_index(
+            &self,
+            _index_file: &Path,
+            arguments: &[&str],
+        ) -> Result<GitCompletion, GitError> {
+            self.run(arguments)
+        }
+    }
+
+    #[derive(Debug)]
+    struct Missing;
+
+    impl Runner for Missing {
+        fn run(&self, _arguments: &[&str]) -> Result<GitCompletion, GitError> {
+            Ok(GitCompletion::Refused {
+                code: NonZeroI32::new(128).expect("the exit must be non-zero"),
+                stderr: "missing".to_owned(),
+            })
+        }
+
+        fn run_with_index(
+            &self,
+            _index_file: &Path,
+            arguments: &[&str],
+        ) -> Result<GitCompletion, GitError> {
+            self.run(arguments)
+        }
+    }
+
+    fn listed() -> super::Listing {
+        list(
+            &Fake {
+                output: ATTRIBUTION_JSON,
+                requests: RefCell::new(Vec::new()),
+            },
+            Path::new("/workspace"),
+        )
+        .expect("the exact listing must build")
+    }
+
+    fn tree() -> ObjectId {
+        ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").expect("the tree must parse")
+    }
+
+    mod attribute {
+        use super::{
+            ATTRIBUTION_JSON, Captured, Missing, MutationError, SOURCE, attribute, listed, target,
+            target_with_span, tree,
+        };
+        use crate::git::blob::TreeSources;
+        use core::slice::from_ref;
+
+        #[test]
+        fn retains_one_to_one_attribution_and_provenance() {
+            let git = Captured;
+            let snapshot = TreeSources::new(&git, tree(), tree());
+            let target = target("double_until");
+
+            let attributed = attribute(listed(), from_ref(&target), &snapshot)
+                .expect("the exact candidate must attribute");
+
+            let pair = attributed.candidates().next().expect("one pair must exist");
+            assert_eq!(attributed.after_tree(), tree());
+            assert_eq!(pair.0, target.key());
+            assert_eq!(
+                attributed
+                    .listing()
+                    .result()
+                    .observation
+                    .stdout()
+                    .retained(),
+                ATTRIBUTION_JSON
+            );
+        }
+
+        #[test]
+        fn refuses_a_candidate_with_no_target() {
+            let git = Captured;
+            let snapshot = TreeSources::new(&git, tree(), tree());
+
+            let result = attribute(listed(), &[], &snapshot);
+
+            assert_eq!(
+                result,
+                Err(MutationError::Unattributed {
+                    candidate: "alpha/src/lib.rs:2:5: replace double_until -> u64 with 0"
+                        .to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn refuses_a_candidate_with_multiple_targets() {
+            let git = Captured;
+            let snapshot = TreeSources::new(&git, tree(), tree());
+            let duplicate = target("double_until");
+
+            let result = attribute(listed(), &[duplicate.clone(), duplicate], &snapshot);
+
+            assert_eq!(
+                result,
+                Err(MutationError::Ambiguous {
+                    candidate: "alpha/src/lib.rs:2:5: replace double_until -> u64 with 0"
+                        .to_owned(),
+                })
+            );
+        }
+
+        #[test]
+        fn refuses_missing_captured_source() {
+            let git = Missing;
+            let snapshot = TreeSources::new(&git, tree(), tree());
+            let target = target("double_until");
+
+            let result = attribute(listed(), from_ref(&target), &snapshot);
+
+            assert_eq!(
+                result,
+                Err(MutationError::Source {
+                    path: target.id().file.clone(),
+                })
+            );
+        }
+
+        #[test]
+        fn refuses_a_target_span_outside_captured_source() {
+            let git = Captured;
+            let snapshot = TreeSources::new(&git, tree(), tree());
+            let length = SOURCE
+                .len()
+                .wrapping_add(1)
+                .try_into()
+                .expect("the fixture length must fit");
+            let target = target_with_span("double_until", 0, length);
+
+            let result = attribute(listed(), from_ref(&target), &snapshot);
+
+            assert_eq!(
+                result,
+                Err(MutationError::Target {
+                    function: Box::new(target.key().clone()),
+                    detail: format!(
+                        "the owned span 0..{} does not address the current /alpha/src/lib.rs",
+                        SOURCE.len().wrapping_add(1)
+                    ),
+                })
+            );
         }
     }
 }

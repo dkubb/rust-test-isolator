@@ -416,6 +416,13 @@ impl fmt::Display for RepositoryPath {
 pub struct AbsolutePath(RepositoryPath);
 
 impl AbsolutePath {
+    /// Roots an already validated relative path at the filesystem root.
+    #[inline]
+    #[must_use]
+    pub const fn from_relative(relative: RepositoryPath) -> Self {
+        Self(relative)
+    }
+
     /// Parses a separator-joined absolute path.
     ///
     /// # Errors
@@ -1722,6 +1729,21 @@ mod tests {
         #[test]
         fn a_longer_prefix_never_matches() {
             assert!(!path("src").starts_with(&path("src/lib.rs")));
+        }
+    }
+
+    /// The `AbsolutePath::from_relative` contract.
+    mod absolute_path_from_relative {
+        use crate::model::repository::{AbsolutePath, RepositoryPath};
+
+        #[test]
+        fn roots_a_validated_relative_path() {
+            let relative =
+                RepositoryPath::parse("home/user/repo").expect("the relative path must parse");
+
+            let path = AbsolutePath::from_relative(relative);
+
+            assert_eq!(path.to_string(), "/home/user/repo");
         }
     }
 
