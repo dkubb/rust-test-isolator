@@ -48,14 +48,15 @@ use crate::failure::FailureClass;
 use crate::model::contract::TestId;
 use crate::model::repository::AbsolutePath;
 use crate::model::task::{
-    FailedExit, Observation, Task, TaskId, TaskScope, TerminalState, Withheld,
+    Diagnostic, FailedExit, Observation, Task, TaskFailure, TaskId, TaskOutcome, TaskScope,
+    TerminalState, Withheld,
 };
 use crate::plan::CoveragePlan;
 use crate::process::{
     self, Cancellation, ChildRequest, ChildResult, Completion, Executor, StdoutCapture,
     cargo_environment,
 };
-use crate::scheduler::RunnerFailure;
+use crate::scheduler::{RunnerFailure, TaskRunner, run_all};
 use core::error;
 use core::fmt;
 use std::collections::BTreeMap;
@@ -337,6 +338,36 @@ pub(crate) struct CoverageRunner<E> {
     reports: Mutex<BTreeMap<TaskId, TaskReport>>,
 }
 
+/// A deterministic child seam used to instantiate generic production
+/// runner code without naming a type inside the excluded test module.
+#[cfg(test)]
+#[derive(Debug)]
+struct CoverageFixtureExecutor {
+    /// The exact child result or process failure to replay.
+    result: Result<ChildResult, process::Error>,
+    /// An optional export written to the request's exact report path.
+    export: Option<&'static str>,
+}
+
+#[cfg(test)]
+impl Executor for CoverageFixtureExecutor {
+    #[expect(
+        clippy::expect_used,
+        clippy::unwrap_in_result,
+        reason = "the deterministic fake must fail immediately when its arranged report cannot be written"
+    )]
+    fn execute(&self, request: &ChildRequest) -> Result<ChildResult, process::Error> {
+        if let Some(export) = self.export {
+            let report = request
+                .arguments
+                .get(4)
+                .expect("the report argument must exist");
+            fs::write(report, export).expect("the arranged export must be writable");
+        }
+        self.result.clone()
+    }
+}
+
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "the next C0 atom wires the coverage runner")
@@ -368,6 +399,92 @@ impl<E> CoverageRunner<E> {
             )
         })?;
         Ok(reports.clone().into_iter().collect())
+    }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the next C0 atom wires the coverage runner")
+)]
+impl<E: Executor + Sync> CoverageRunner<E> {
+    /// Runs every task under the sealed plan's scheduling policy.
+    #[inline]
+    #[must_use]
+    pub(crate) fn run_all(&self) -> Vec<TaskOutcome> {
+        run_all(self.execution.plan().plan(), self)
+    }
+}
+
+impl<E: Executor + Sync> TaskRunner for CoverageRunner<E> {
+    fn run(
+        &self,
+        task: &Task,
+        cancellation: &Cancellation,
+    ) -> Result<TerminalState, RunnerFailure> {
+        let (context, target) = self.execution.input(task.id()).ok_or_else(|| {
+            RunnerFailure::new(
+                FailureClass::Internal,
+                "a coverage task owns no execution input",
+            )
+        })?;
+        match verified_run(
+            &self.executor,
+            context,
+            self.execution.plan(),
+            task,
+            target,
+            cancellation,
+        ) {
+            Ok(TaskResult::Observed {
+                command,
+                report,
+                state,
+                summary,
+            }) => {
+                self.reports
+                    .lock()
+                    .map_err(|_poisoned| {
+                        RunnerFailure::new(
+                            FailureClass::Internal,
+                            "the coverage report lock was poisoned",
+                        )
+                    })?
+                    .insert(
+                        task.id().clone(),
+                        TaskReport {
+                            command,
+                            report,
+                            summary,
+                        },
+                    );
+                Ok(state)
+            }
+            Ok(TaskResult::Withheld { reason }) => Ok(TerminalState::Withheld { reason }),
+            Err(error) => {
+                let class = error.class();
+                let detail = error.to_string();
+                match error.into_child_result() {
+                    Some(ChildResult {
+                        completion: Completion::Failed { exit },
+                        observation,
+                    }) => Ok(TerminalState::Failed {
+                        observation,
+                        failure: TaskFailure::ChildExit { exit },
+                    }),
+                    Some(ChildResult {
+                        completion: Completion::Succeeded,
+                        observation,
+                    }) => Ok(TerminalState::Failed {
+                        observation,
+                        failure: TaskFailure::RunnerFailure {
+                            class,
+                            detail: Diagnostic::bounded(&detail),
+                        },
+                    }),
+                    None => Err(RunnerFailure::new(class, &detail)),
+                }
+            }
+        }
     }
 }
 
@@ -673,7 +790,11 @@ pub fn run(
 #[inline]
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the next C0 atom schedules coverage tasks")
+    expect(
+        dead_code,
+        clippy::single_call_fn,
+        reason = "the next C0 atom wires the coverage runner"
+    )
 )]
 pub(crate) fn verified_run(
     executor: &dyn Executor,
@@ -928,7 +1049,6 @@ mod tests {
 
     /// One non-coverage task carrying a valid unit contract.
     #[expect(
-        clippy::single_call_fn,
         clippy::unreachable,
         reason = "the focused fixture converts its known unit-coverage scope into a mutation scope"
     )]
@@ -1635,13 +1755,104 @@ mod tests {
     }
 
     mod coverage_execution {
-        use super::super::{Context, CoverageExecution, CoverageRunner, Error};
-        use super::{absolute, context, plan};
+        use super::super::{
+            Context, CoverageExecution, CoverageFixtureExecutor, CoverageRunner, Error,
+        };
+        use super::{absolute, context, expected_request, foreign_task, observation, plan, task};
         use crate::coverage::TargetSpan;
-        use crate::model::task::TaskId;
+        use crate::failure::FailureClass;
+        use crate::model::task::{
+            Diagnostic, FailedExit, Task, TaskFailure, TaskId, TerminalState, Withheld,
+        };
         use crate::plan::CoveragePlan;
+        use crate::process::{
+            Cancellation, ChildRequest, ChildResult, Completion, Error as ProcessError, Executor,
+        };
+        use crate::scheduler::{RunnerFailure, TaskRunner};
+        use core::fmt;
+        use core::num::NonZeroU8;
+        use std::collections::BTreeSet;
+        use std::fs;
         use std::path::PathBuf;
-        use tempfile::tempdir;
+        use std::sync::Mutex;
+        use std::thread;
+        use tempfile::{TempDir, tempdir};
+
+        const COVERED: &str = r#"{"data":[{"files":[{"branches":[],"mcdc_records":[],
+            "expansions":[],"filename":"/workspace/src/lib.rs",
+            "segments":[[1,1,1,true,true,false]],"summary":{}}],"functions":[{
+            "branches":[],"mcdc_records":[],"count":1,
+            "filenames":["/workspace/src/lib.rs"],"name":"double",
+            "regions":[[1,1,1,33,1,0,0,0]]}],"totals":{}}],
+            "type":"llvm.coverage.json.export","version":"3.1.0",
+            "cargo_llvm_cov":{}}"#;
+
+        /// A thread-safe executor writing one covered export per request.
+        struct Concurrent {
+            /// The exact export every request writes.
+            export: &'static str,
+            /// Every exact request received across scheduler workers.
+            requests: Mutex<Vec<ChildRequest>>,
+        }
+
+        impl fmt::Debug for Concurrent {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("Concurrent")
+            }
+        }
+
+        impl Executor for Concurrent {
+            #[expect(
+                clippy::unwrap_in_result,
+                reason = "the fake executor must fail immediately when its arranged report cannot be written"
+            )]
+            fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                self.requests
+                    .lock()
+                    .expect("the request lock must remain usable")
+                    .push(request.clone());
+                let report = request
+                    .arguments
+                    .get(4)
+                    .expect("the report argument must exist");
+                fs::write(report, self.export).expect("the coverage report must be writable");
+                Ok(ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: observation(),
+                })
+            }
+        }
+
+        /// A thread-safe executor returning one exact failed child.
+        struct Failing {
+            /// The failed completion every request returns.
+            exit: FailedExit,
+            /// Every exact request received across scheduler workers.
+            requests: Mutex<Vec<ChildRequest>>,
+        }
+
+        impl fmt::Debug for Failing {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("Failing")
+            }
+        }
+
+        impl Executor for Failing {
+            #[expect(
+                clippy::unwrap_in_result,
+                reason = "the fake executor must fail immediately if its observation sink is poisoned"
+            )]
+            fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                self.requests
+                    .lock()
+                    .expect("the request lock must remain usable")
+                    .push(request.clone());
+                Ok(ChildResult {
+                    completion: Completion::Failed { exit: self.exit },
+                    observation: observation(),
+                })
+            }
+        }
 
         /// One exact input for each planned task, rooted as requested.
         fn inputs(plan: &CoveragePlan, roots: &[PathBuf]) -> Vec<(TaskId, Context, TargetSpan)> {
@@ -1656,6 +1867,174 @@ mod tests {
                     (task.id().clone(), context(root.clone()), target)
                 })
                 .collect()
+        }
+
+        /// One production-path runner over the deterministic module-level fake.
+        fn fixture_runner(
+            result: Result<ChildResult, ProcessError>,
+            export: Option<&'static str>,
+        ) -> (TempDir, CoverageRunner<CoverageFixtureExecutor>, Task) {
+            let root = tempdir().expect("the temporary root must build");
+            let plan = plan();
+            let roots = [root.path().join("property"), root.path().join("unit")];
+            let entries = inputs(&plan, &roots);
+            let execution =
+                CoverageExecution::new(plan, entries).expect("the execution must build");
+            let runner = CoverageRunner::new(execution, CoverageFixtureExecutor { result, export });
+            (root, runner, task(true))
+        }
+
+        #[test]
+        fn production_runner_retains_a_successful_report() {
+            let result = Ok(ChildResult {
+                completion: Completion::Succeeded,
+                observation: observation(),
+            });
+            let (_root, runner, task) = fixture_runner(result, Some(COVERED));
+
+            let state = TaskRunner::run(&runner, &task, &Cancellation::new())
+                .expect("the covered task must finish");
+
+            assert!(state.is_passed());
+            assert_eq!(
+                runner
+                    .reports()
+                    .expect("the reports must remain readable")
+                    .len(),
+                1
+            );
+        }
+
+        #[test]
+        fn production_runner_translates_a_failed_child() {
+            let exit = FailedExit::Code {
+                code: NonZeroU8::MIN,
+            };
+            let result = Ok(ChildResult {
+                completion: Completion::Failed { exit },
+                observation: observation(),
+            });
+            let (_root, runner, task) = fixture_runner(result, None);
+            let expected = TerminalState::Failed {
+                observation: observation(),
+                failure: TaskFailure::ChildExit { exit },
+            };
+
+            let state = TaskRunner::run(&runner, &task, &Cancellation::new())
+                .expect("the completed child must become a terminal state");
+
+            assert_eq!(state, expected);
+        }
+
+        #[test]
+        fn production_runner_translates_a_post_child_refusal() {
+            let result = Ok(ChildResult {
+                completion: Completion::Succeeded,
+                observation: observation(),
+            });
+            let (_root, runner, task) = fixture_runner(result, Some("{}"));
+            let expected = TerminalState::Failed {
+                observation: observation(),
+                failure: TaskFailure::RunnerFailure {
+                    class: FailureClass::Tooling,
+                    detail: Diagnostic::bounded(
+                        "the coverage export did not match the proven schema: missing field `data` at line 1 column 2",
+                    ),
+                },
+            };
+
+            let state = TaskRunner::run(&runner, &task, &Cancellation::new())
+                .expect("the post-child refusal must become a terminal state");
+
+            assert_eq!(state, expected);
+        }
+
+        #[test]
+        fn production_runner_retains_a_pre_child_refusal() {
+            let source = ProcessError::Spawn {
+                command: "cargo llvm-cov".to_owned(),
+                detail: "missing".to_owned(),
+            };
+            let (_root, runner, task) = fixture_runner(Err(source), None);
+            let expected = RunnerFailure::new(
+                FailureClass::Tooling,
+                "cargo llvm-cov could not run: missing",
+            );
+
+            let result = TaskRunner::run(&runner, &task, &Cancellation::new());
+
+            assert_eq!(result, Err(expected));
+        }
+
+        #[test]
+        fn production_runner_refuses_a_task_without_execution_input() {
+            let child = Ok(ChildResult {
+                completion: Completion::Succeeded,
+                observation: observation(),
+            });
+            let (_root, runner, _task) = fixture_runner(child, Some(COVERED));
+            let expected = RunnerFailure::new(
+                FailureClass::Internal,
+                "a coverage task owns no execution input",
+            );
+
+            let outcome = TaskRunner::run(&runner, &foreign_task(), &Cancellation::new());
+
+            assert_eq!(outcome, Err(expected));
+        }
+
+        #[test]
+        fn production_runner_retains_cancellation() {
+            let result = Ok(ChildResult {
+                completion: Completion::Succeeded,
+                observation: observation(),
+            });
+            let (_root, runner, task) = fixture_runner(result, Some(COVERED));
+            let cancellation = Cancellation::new();
+            cancellation.request();
+
+            let state = TaskRunner::run(&runner, &task, &cancellation)
+                .expect("cancellation must become a withheld terminal state");
+
+            assert_eq!(
+                state,
+                TerminalState::Withheld {
+                    reason: Withheld::Cancelled,
+                }
+            );
+        }
+
+        #[expect(
+            clippy::panic,
+            reason = "the test must poison the report lock to exercise the task-runner refusal"
+        )]
+        #[test]
+        fn production_runner_refuses_a_poisoned_report_lock() {
+            let child = Ok(ChildResult {
+                completion: Completion::Succeeded,
+                observation: observation(),
+            });
+            let (_root, runner, task) = fixture_runner(child, Some(COVERED));
+            thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let _guard = runner
+                            .reports
+                            .lock()
+                            .expect("the report lock must begin usable");
+                        panic!("poison the report lock");
+                    })
+                    .join()
+                    .expect_err("the arranged worker must panic");
+            });
+            let expected = RunnerFailure::new(
+                FailureClass::Internal,
+                "the coverage report lock was poisoned",
+            );
+
+            let result = TaskRunner::run(&runner, &task, &Cancellation::new());
+
+            assert_eq!(result, Err(expected));
         }
 
         #[test]
@@ -1750,6 +2129,142 @@ mod tests {
             assert_eq!(runner.execution.plan().plan().len(), 2);
             assert_eq!(runner.executor, ());
             assert!(reports.is_empty());
+        }
+
+        #[test]
+        fn schedules_every_task_without_losing_its_report_or_observation() {
+            let root = tempdir().expect("the temporary root must build");
+            let plan = plan();
+            let roots = [root.path().join("property"), root.path().join("unit")];
+            let entries = inputs(&plan, &roots);
+            let execution = CoverageExecution::new(plan, entries).expect("execution must build");
+            let runner = CoverageRunner::new(
+                execution,
+                Concurrent {
+                    export: COVERED,
+                    requests: Mutex::new(Vec::new()),
+                },
+            );
+
+            let outcomes = runner.run_all();
+            let reports = runner.reports().expect("the reports must remain readable");
+
+            assert_eq!(outcomes.len(), 2);
+            assert!(outcomes.iter().all(|outcome| outcome.state.is_passed()));
+            assert!(
+                outcomes
+                    .iter()
+                    .all(|outcome| outcome.state.coverage_claim().is_some()),
+                "every passing coverage observation must retain its claim"
+            );
+            assert_eq!(reports.len(), 2);
+            assert_eq!(
+                reports
+                    .iter()
+                    .map(|(_task, report)| report.report.clone())
+                    .collect::<BTreeSet<_>>()
+                    .len(),
+                2,
+                "each task must retain a different report path"
+            );
+        }
+
+        #[test]
+        fn translates_a_failed_child_without_losing_its_exit_or_observation() {
+            let root = tempdir().expect("the temporary root must build");
+            let plan = plan();
+            let roots = [root.path().join("property"), root.path().join("unit")];
+            let entries = inputs(&plan, &roots);
+            let execution = CoverageExecution::new(plan, entries).expect("execution must build");
+            let exit = FailedExit::Code {
+                code: NonZeroU8::MIN,
+            };
+            let runner = CoverageRunner::new(
+                execution,
+                Failing {
+                    exit,
+                    requests: Mutex::new(Vec::new()),
+                },
+            );
+            let task = task(true);
+            let context = &runner
+                .execution
+                .input(task.id())
+                .expect("the unit task input must exist")
+                .0;
+            let request = expected_request(context, "tests::double::doubles_two");
+            let expected = TerminalState::Failed {
+                observation: observation(),
+                failure: TaskFailure::ChildExit { exit },
+            };
+
+            let state = TaskRunner::run(&runner, &task, &Cancellation::new())
+                .expect("a completed child failure must produce a terminal state");
+
+            assert_eq!(state, expected);
+            assert_eq!(
+                runner
+                    .executor
+                    .requests
+                    .lock()
+                    .expect("the request lock must remain readable")
+                    .as_slice(),
+                [request]
+            );
+            assert_eq!(
+                runner.reports().expect("the reports must remain readable"),
+                []
+            );
+        }
+
+        #[test]
+        fn translates_a_post_child_refusal_without_losing_its_observation() {
+            let root = tempdir().expect("the temporary root must build");
+            let plan = plan();
+            let roots = [root.path().join("property"), root.path().join("unit")];
+            let entries = inputs(&plan, &roots);
+            let execution = CoverageExecution::new(plan, entries).expect("execution must build");
+            let runner = CoverageRunner::new(
+                execution,
+                Concurrent {
+                    export: "{}",
+                    requests: Mutex::new(Vec::new()),
+                },
+            );
+            let task = task(true);
+            let context = &runner
+                .execution
+                .input(task.id())
+                .expect("the unit task input must exist")
+                .0;
+            let request = expected_request(context, "tests::double::doubles_two");
+            let detail = "the coverage export did not match the proven schema: missing field \
+                `data` at line 1 column 2";
+            let expected = TerminalState::Failed {
+                observation: observation(),
+                failure: TaskFailure::RunnerFailure {
+                    class: FailureClass::Tooling,
+                    detail: Diagnostic::bounded(detail),
+                },
+            };
+
+            let state = TaskRunner::run(&runner, &task, &Cancellation::new())
+                .expect("a post-child refusal must produce a terminal state");
+
+            assert_eq!(state, expected);
+            assert_eq!(
+                runner
+                    .executor
+                    .requests
+                    .lock()
+                    .expect("the request lock must remain readable")
+                    .as_slice(),
+                [request]
+            );
+            assert_eq!(
+                runner.reports().expect("the reports must remain readable"),
+                []
+            );
         }
     }
 
