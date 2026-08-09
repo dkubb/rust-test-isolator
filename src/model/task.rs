@@ -113,6 +113,20 @@ pub enum Error {
         /// The domain that requires content.
         domain: &'static str,
     },
+    /// A source position lies outside the one-based `u32` carrier.
+    InvalidSourcePosition {
+        /// The refused line.
+        line: u64,
+        /// The refused column.
+        column: u64,
+    },
+    /// A half-open source location is empty or reversed.
+    InvalidSourceLocation {
+        /// The refused first position.
+        start: SourcePosition,
+        /// The refused exclusive end position.
+        end: SourcePosition,
+    },
     /// A capture claims to have seen fewer bytes than it retained.
     CaptureShrank {
         /// The number of bytes retained.
@@ -157,6 +171,15 @@ impl fmt::Display for Error {
                 length,
             } => write!(f, "{domain} is {length}, above the limit of {limit}"),
             Self::Empty { domain } => write!(f, "{domain} must not be empty"),
+            Self::InvalidSourcePosition { line, column } => write!(
+                f,
+                "source position {line}:{column} is outside one through {}",
+                u32::MAX
+            ),
+            Self::InvalidSourceLocation { start, end } => write!(
+                f,
+                "source location {start}-{end} must have its start before its end"
+            ),
             Self::CaptureShrank { retained, total } => write!(
                 f,
                 "a capture retained {retained} bytes but claims a total of {total}"
@@ -682,6 +705,169 @@ impl fmt::Display for Diagnostic {
     }
 }
 
+/// One exact one-based position in a source file.
+///
+/// LLVM coverage positions are one-based. The two non-zero carriers
+/// make line zero and column zero unrepresentable, while `u32`
+/// bounds each coordinate explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SourcePosition {
+    /// The one-based line.
+    line: NonZeroU32,
+    /// The one-based column.
+    column: NonZeroU32,
+}
+
+impl SourcePosition {
+    /// Builds the first position on an already validated source line.
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::single_call_fn,
+        reason = "the coverage line walker needs an infallible constructor for its validated bounds"
+    )]
+    pub(crate) const fn line_start(line: NonZeroU32) -> Self {
+        Self {
+            line,
+            column: NonZeroU32::MIN,
+        }
+    }
+
+    /// Builds one source position.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when either coordinate is zero or greater
+    /// than `u32::MAX`.
+    #[inline]
+    pub fn new(line: u64, column: u64) -> Result<Self, Error> {
+        let refused = Error::InvalidSourcePosition { line, column };
+        let Ok(line_u32) = u32::try_from(line) else {
+            return Err(refused);
+        };
+        let Ok(column_u32) = u32::try_from(column) else {
+            return Err(refused);
+        };
+        let Some(line_nonzero) = NonZeroU32::new(line_u32) else {
+            return Err(refused);
+        };
+        let Some(column_nonzero) = NonZeroU32::new(column_u32) else {
+            return Err(refused);
+        };
+        Ok(Self {
+            line: line_nonzero,
+            column: column_nonzero,
+        })
+    }
+
+    /// The one-based line.
+    #[inline]
+    #[must_use]
+    pub const fn line(self) -> NonZeroU32 {
+        self.line
+    }
+
+    /// The one-based column.
+    #[inline]
+    #[must_use]
+    pub const fn column(self) -> NonZeroU32 {
+        self.column
+    }
+}
+
+impl fmt::Display for SourcePosition {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.line, self.column)
+    }
+}
+
+/// One exact non-empty half-open source location.
+///
+/// The target file remains on [`Task`] through its [`TaskId`]; a
+/// coverage item carries only the location inside that target so the
+/// identity cannot disagree with a duplicated file or function name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SourceLocation {
+    /// The first included position.
+    start: SourcePosition,
+    /// The first excluded position.
+    end: SourcePosition,
+}
+
+impl SourceLocation {
+    /// Builds one non-empty half-open location.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the start does not precede the end.
+    #[inline]
+    pub fn new(start: SourcePosition, end: SourcePosition) -> Result<Self, Error> {
+        if start >= end {
+            return Err(Error::InvalidSourceLocation { start, end });
+        }
+        Ok(Self { start, end })
+    }
+
+    /// Clips this location to the requested half-open bounds.
+    #[inline]
+    #[must_use]
+    pub(crate) fn clipped(self, start: SourcePosition, end: SourcePosition) -> Option<Self> {
+        let clipped_start = if self.start > start {
+            self.start
+        } else {
+            start
+        };
+        let clipped_end = if self.end < end { self.end } else { end };
+        if clipped_start >= clipped_end {
+            None
+        } else {
+            Some(Self {
+                start: clipped_start,
+                end: clipped_end,
+            })
+        }
+    }
+
+    /// Returns the smallest location containing both valid locations.
+    #[inline]
+    #[must_use]
+    pub(crate) fn spanning(self, other: Self) -> Self {
+        let start = if self.start < other.start {
+            self.start
+        } else {
+            other.start
+        };
+        let end = if self.end > other.end {
+            self.end
+        } else {
+            other.end
+        };
+        Self { start, end }
+    }
+
+    /// The first included position.
+    #[inline]
+    #[must_use]
+    pub const fn start(self) -> SourcePosition {
+        self.start
+    }
+
+    /// The first excluded position.
+    #[inline]
+    #[must_use]
+    pub const fn end(self) -> SourcePosition {
+        self.end
+    }
+}
+
+impl fmt::Display for SourceLocation {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}-{}", self.start, self.end)
+    }
+}
+
 /// Why one task failed (IDEA Sections 5.4 through 5.6).
 ///
 /// Every counted reason carries a non-zero count, so a failure that
@@ -1202,7 +1388,7 @@ mod tests {
     mod error_display {
         use crate::cli::Mode;
         use crate::model::contract::TestClass;
-        use crate::model::task::Error;
+        use crate::model::task::{Error, SourceLocation, SourcePosition};
 
         #[test]
         fn renders_a_job_limit_outside_the_ceiling() {
@@ -1233,6 +1419,23 @@ mod tests {
                 }
                 .to_string(),
                 "diagnostic must not be empty"
+            );
+        }
+
+        #[test]
+        fn renders_invalid_source_coordinates() {
+            let start = SourcePosition::new(2, 1).expect("the start must build");
+            let end = SourcePosition::new(1, 1).expect("the end must build");
+
+            assert_eq!(
+                Error::InvalidSourcePosition { line: 0, column: 1 }.to_string(),
+                "source position 0:1 is outside one through 4294967295"
+            );
+            assert_eq!(
+                SourceLocation::new(start, end)
+                    .expect_err("a reversed location must fail")
+                    .to_string(),
+                "source location 2:1-1:1 must have its start before its end"
             );
         }
 
@@ -1283,6 +1486,49 @@ mod tests {
                 .to_string(),
                 "a mutation task cannot appear in a coverage run summary"
             );
+        }
+    }
+
+    /// The source-coordinate construction contract.
+    mod source_coordinates {
+        use crate::model::task::{Error, SourceLocation, SourcePosition};
+
+        #[test]
+        fn accepts_and_exposes_each_valid_coordinate() {
+            let position = SourcePosition::new(7, 9).expect("the position must build");
+
+            assert_eq!((position.line().get(), position.column().get()), (7, 9));
+        }
+
+        #[test]
+        fn refuses_each_invalid_coordinate_boundary() {
+            let maximum = u64::from(u32::MAX);
+            let cases = [
+                (maximum.wrapping_add(1), 1),
+                (1, maximum.wrapping_add(1)),
+                (0, 1),
+                (1, 0),
+            ];
+
+            for (line, column) in cases {
+                assert_eq!(
+                    SourcePosition::new(line, column),
+                    Err(Error::InvalidSourcePosition { line, column })
+                );
+            }
+        }
+
+        #[test]
+        fn refuses_equal_and_reversed_locations() {
+            let first = SourcePosition::new(1, 1).expect("the first must build");
+            let second = SourcePosition::new(1, 2).expect("the second must build");
+
+            for (start, end) in [(first, first), (second, first)] {
+                assert_eq!(
+                    SourceLocation::new(start, end),
+                    Err(Error::InvalidSourceLocation { start, end })
+                );
+            }
         }
     }
 
@@ -1803,6 +2049,80 @@ mod tests {
                 ("the runner returned no diagnostic", 1023, 341),
                 "every runner diagnosis must become non-empty bounded UTF-8"
             );
+        }
+    }
+
+    /// The `SourceLocation::clipped` contract.
+    mod source_location_clipped {
+        use crate::model::task::{SourceLocation, SourcePosition};
+
+        fn position(line: u64, column: u64) -> SourcePosition {
+            SourcePosition::new(line, column).expect("the fixture position must build")
+        }
+
+        fn location(start: (u64, u64), end: (u64, u64)) -> SourceLocation {
+            SourceLocation::new(position(start.0, start.1), position(end.0, end.1))
+                .expect("the fixture location must build")
+        }
+
+        #[test]
+        fn retains_the_exact_overlap() {
+            let source = location((2, 1), (5, 1));
+
+            let clipped = source.clipped(position(3, 1), position(6, 1));
+
+            assert_eq!(clipped, Some(location((3, 1), (5, 1))));
+        }
+
+        #[test]
+        fn retains_the_source_start_inside_wider_bounds() {
+            let source = location((2, 1), (5, 1));
+
+            let clipped = source.clipped(position(1, 1), position(4, 1));
+
+            assert_eq!(clipped, Some(location((2, 1), (4, 1))));
+        }
+
+        #[test]
+        fn rejects_disjoint_bounds() {
+            let source = location((2, 1), (3, 1));
+
+            let clipped = source.clipped(position(3, 1), position(4, 1));
+
+            assert_eq!(clipped, None);
+        }
+    }
+
+    /// The `SourceLocation::spanning` contract.
+    mod source_location_spanning {
+        use crate::model::task::{SourceLocation, SourcePosition};
+
+        fn location(start: (u64, u64), end: (u64, u64)) -> SourceLocation {
+            SourceLocation::new(
+                SourcePosition::new(start.0, start.1).expect("the start must build"),
+                SourcePosition::new(end.0, end.1).expect("the end must build"),
+            )
+            .expect("the location must build")
+        }
+
+        #[test]
+        fn covers_both_locations() {
+            let first = location((3, 1), (4, 1));
+            let second = location((2, 1), (5, 1));
+
+            let spanning = first.spanning(second);
+
+            assert_eq!(spanning, location((2, 1), (5, 1)));
+        }
+
+        #[test]
+        fn retains_an_outer_first_location() {
+            let first = location((2, 1), (5, 1));
+            let second = location((3, 1), (4, 1));
+
+            let spanning = first.spanning(second);
+
+            assert_eq!(spanning, first);
         }
     }
 
