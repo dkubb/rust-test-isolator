@@ -346,10 +346,6 @@ pub(crate) struct CoverageExecution {
 
 /// One task's human report and exact child/export coordinates.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the next C0 atom wires the coverage runner")
-)]
 pub(crate) struct TaskReport {
     /// The exact child command that produced the report.
     command: String,
@@ -359,11 +355,19 @@ pub(crate) struct TaskReport {
     summary: String,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the next C0 atom renders coverage task reports")
-)]
 impl TaskReport {
+    /// Records one completed task's exact child and report evidence.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(command: String, report: PathBuf, summary: String) -> Self {
+        Self {
+            command,
+            report,
+            summary,
+        }
+    }
+
     /// The exact child command that produced this report.
     #[inline]
     #[must_use]
@@ -383,6 +387,21 @@ impl TaskReport {
     #[must_use]
     pub(crate) fn summary(&self) -> &str {
         &self.summary
+    }
+
+    /// The deterministic human rendering for standard error.
+    #[inline]
+    #[must_use]
+    pub(crate) fn human(&self, task: &TaskId) -> String {
+        format!(
+            "rust-test-isolator: coverage task {task}\n\
+             rust-test-isolator: coverage command {}\n\
+             rust-test-isolator: coverage report {}\n\
+             {}",
+            self.command(),
+            self.path().display(),
+            self.summary()
+        )
     }
 }
 
@@ -2081,7 +2100,7 @@ mod tests {
 
     mod coverage_execution {
         use super::super::{
-            Context, CoverageExecution, CoverageFixtureExecutor, CoverageRunner, Error,
+            Context, CoverageExecution, CoverageFixtureExecutor, CoverageRunner, Error, TaskReport,
         };
         use super::{absolute, context, expected_request, foreign_task, observation, plan, task};
         use crate::coverage::TargetSpan;
@@ -2645,6 +2664,24 @@ mod tests {
             assert_eq!(runner.execution.plan().plan().len(), 2);
             assert_eq!(runner.executor, ());
             assert!(reports.is_empty());
+        }
+
+        #[test]
+        fn renders_one_exact_human_task_report() {
+            let task = task(true);
+            let report = TaskReport::new(
+                "cargo llvm-cov --branch".to_owned(),
+                PathBuf::from("/owned/unit/report/coverage.json"),
+                "every enforced coverage item executed\n".to_owned(),
+            );
+            let expected = "rust-test-isolator: coverage task double#coverage-unit\n\
+                rust-test-isolator: coverage command cargo llvm-cov --branch\n\
+                rust-test-isolator: coverage report /owned/unit/report/coverage.json\n\
+                every enforced coverage item executed\n";
+
+            let human = report.human(task.id());
+
+            assert_eq!(human, expected);
         }
 
         #[test]

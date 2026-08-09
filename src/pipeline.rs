@@ -282,10 +282,6 @@ pub struct Report {
 
 /// Coverage outcomes and human reports tied to one captured tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the next C0 atom dispatches coverage mode")
-)]
 struct CoverageDispatch {
     /// The exact after tree every target span addressed.
     after_tree: ObjectId,
@@ -322,6 +318,76 @@ impl ModeDispatch {
         match self {
             Self::Test(outcomes) => outcomes,
             Self::Coverage(dispatch) => &dispatch.outcomes,
+        }
+    }
+}
+
+/// A canonical run summary with any mode-specific human evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModeSummary {
+    /// Default test evidence needs no additional human report.
+    Test(RunSummary),
+    /// Coverage evidence retains its captured tree and task reports.
+    Coverage {
+        /// The canonical structured summary used for JSONL.
+        summary: RunSummary,
+        /// The exact after tree every report addressed.
+        after_tree: ObjectId,
+        /// The exact canonical task identities from the sealed plan.
+        tasks: Vec<TaskId>,
+        /// Completed human reports in canonical task order.
+        reports: Vec<(TaskId, TaskReport)>,
+    },
+}
+
+impl ModeSummary {
+    /// Composes one canonical summary without discarding human evidence.
+    fn new(snapshot: RepositorySnapshot, dispatch: ModeDispatch) -> Result<Self, Error> {
+        match dispatch {
+            ModeDispatch::Test(outcomes) => RunSummary::new(snapshot, Mode::Test, outcomes)
+                .map(Self::Test)
+                .map_err(|source| Error::Plan {
+                    source: plan::Error::Model { source },
+                }),
+            ModeDispatch::Coverage(CoverageDispatch {
+                after_tree,
+                tasks,
+                outcomes,
+                reports,
+            }) => RunSummary::new(snapshot, Mode::Coverage, outcomes)
+                .map(|summary| Self::Coverage {
+                    summary,
+                    after_tree,
+                    tasks,
+                    reports,
+                })
+                .map_err(|source| Error::Plan {
+                    source: plan::Error::Model { source },
+                }),
+        }
+    }
+
+    /// Separates deterministic JSONL input from human standard error.
+    fn into_render_parts(self) -> (RunSummary, String) {
+        match self {
+            Self::Test(summary) => (summary, String::new()),
+            Self::Coverage {
+                summary,
+                after_tree,
+                tasks,
+                reports,
+            } => {
+                let mut human = format!(
+                    "rust-test-isolator: coverage after tree {after_tree} produced {} report(s) \
+                     for {} task(s)\n",
+                    reports.len(),
+                    tasks.len()
+                );
+                for (task, report) in reports {
+                    human.push_str(&report.human(&task));
+                }
+                (summary, human)
+            }
         }
     }
 }
@@ -458,19 +524,22 @@ pub fn run(request: &Request, directory: &Path) -> Result<Report, Error> {
                         request,
                     )
                     .and_then(|outcomes| {
-                        let summary = summary(snapshot, request.mode, outcomes);
-                        stability(&git, inputs).and_then(|stability| {
-                            finalize_owned(owned).map(|removed| {
-                                render(
-                                    &selector,
-                                    request,
-                                    discovery.discovery(),
-                                    summary,
-                                    stability,
-                                    &removed,
-                                )
-                            })
-                        })
+                        ModeSummary::new(snapshot, ModeDispatch::Test(outcomes)).and_then(
+                            |summary| {
+                                stability(&git, inputs).and_then(|stability| {
+                                    finalize_owned(owned).map(|removed| {
+                                        render(
+                                            &selector,
+                                            request,
+                                            discovery.discovery(),
+                                            summary,
+                                            stability,
+                                            &removed,
+                                        )
+                                    })
+                                })
+                            },
+                        )
                     })
                 })
             },
@@ -501,17 +570,6 @@ const fn preflight_error(source: snapshot::Error) -> Error {
 /// Adapts one selector resolution refusal.
 const fn resolve_error(source: normalize::Error) -> Error {
     Error::Resolve { source }
-}
-
-/// Composes outcomes the validated plan and scheduler already bind to
-/// the requested mode.
-#[expect(
-    clippy::expect_used,
-    reason = "the validated plan and scheduler construct only same-mode outcomes"
-)]
-fn summary(snapshot: RepositorySnapshot, mode: Mode, outcomes: Vec<TaskOutcome>) -> RunSummary {
-    RunSummary::new(snapshot, mode, outcomes)
-        .expect("the validated plan and scheduler construct only same-mode outcomes")
 }
 
 /// Explicitly removes one invocation-owned root and returns its exact
@@ -940,10 +998,11 @@ fn render(
     selector: &Selector,
     request: &Request,
     discovery: &Discovery,
-    summary: RunSummary,
+    mode_summary: ModeSummary,
     stability: InputStability,
     removed: &Path,
 ) -> Report {
+    let (summary, mode_human) = mode_summary.into_render_parts();
     let verdict = summary.verdict();
     let count = summary.count();
     let status = ExitStatus::of_summary(&summary, stability);
@@ -959,7 +1018,7 @@ fn render(
         .render()
         .expect("known evidence keys compose an infallible JSON document");
     let mut human = format!(
-        "rust-test-isolator: selector {} resolved to {count} task(s); verdict {}\n\
+        "{mode_human}rust-test-isolator: selector {} resolved to {count} task(s); verdict {}\n\
          rust-test-isolator: invocation-owned artifacts removed from {}\n",
         selector.original(),
         verdict.name(),
@@ -1648,7 +1707,7 @@ mod tests {
 
     mod verified_coverage {
         use super::super::{
-            CapturedDiscovery, Error, ModeDispatch, Request, discovered, verified,
+            CapturedDiscovery, Error, ModeDispatch, ModeSummary, Request, discovered, verified,
             verified_coverage, verified_mode,
         };
         use super::coverage_dispatch::versions;
@@ -1658,13 +1717,18 @@ mod tests {
         use crate::git::command::ProcessRunner;
         use crate::git::normalize::resolved_change;
         use crate::git::snapshot;
-        use crate::model::repository::{AbsolutePath, ToolName, ToolProbe, ToolVersions, Version};
+        use crate::model::repository::{
+            AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile,
+            RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolProbe, ToolVersions,
+            Version,
+        };
         use crate::model::selector::Selector;
         use crate::model::task::JobLimit;
         use crate::plan;
         use crate::process::ProcessExecutor;
         use core::num::NonZeroUsize;
         use fixture_harness::scratch::Repo;
+        use std::collections::BTreeSet;
         use std::path::PathBuf;
 
         /// Runs one assertion against a real empty discovery and its
@@ -1766,6 +1830,29 @@ mod tests {
                 fail_fast: false,
                 verbose: false,
             }
+        }
+
+        /// One structured summary snapshot around the captured tree.
+        pub(super) fn summary_snapshot(
+            root: &AbsolutePath,
+            checkout: ObjectId,
+            owned: &AbsolutePath,
+        ) -> RepositorySnapshot {
+            RepositorySnapshot::new(
+                root.clone(),
+                checkout,
+                checkout,
+                Subdirectory::Root,
+                BuildConfiguration {
+                    target: TargetTriple::parse("aarch64-apple-darwin")
+                        .expect("the target triple must parse"),
+                    profile: Profile::Test,
+                    features: FeatureSelection::Default,
+                },
+                BTreeSet::from([owned.clone()]),
+                versions(),
+            )
+            .expect("the summary snapshot must build")
         }
 
         #[test]
@@ -1899,6 +1986,22 @@ mod tests {
                 });
                 assert_eq!(dispatch, expected);
                 assert!(dispatch.outcomes().is_empty());
+
+                let summarized = ModeSummary::new(
+                    summary_snapshot(root, captured.snapshot().after_tree(), &owned),
+                    dispatch,
+                )
+                .expect("the coverage summary must retain its reports");
+                let (summary, human) = summarized.into_render_parts();
+                let expected_human = format!(
+                    "rust-test-isolator: coverage after tree {} produced 0 report(s) for 0 \
+                     task(s)\n",
+                    captured.snapshot().after_tree()
+                );
+
+                assert_eq!(summary.mode(), Mode::Coverage);
+                assert_eq!(summary.count(), 0);
+                assert_eq!(human, expected_human);
             });
         }
 
@@ -1944,6 +2047,148 @@ mod tests {
                         mode: Mode::Mutation
                     }
                 );
+            });
+        }
+    }
+
+    mod mode_summary_new {
+        use super::super::{CoverageDispatch, Error, ModeDispatch, ModeSummary};
+        use super::coverage_dispatch::versions;
+        use super::verified_coverage::{
+            contract_inventory, summary_snapshot, with_changed_discovery,
+        };
+        use crate::adapters::coverage::TaskReport;
+        use crate::contracts::map::map_all;
+        use crate::model::repository::{AbsolutePath, RepositorySnapshot};
+        use crate::model::task::{
+            CoverageClaim, JobLimit, Observation, Task, TaskOutcome, TerminalState, Withheld,
+        };
+        use crate::plan::{self, plan_coverage, plan_default};
+        use core::num::NonZeroUsize;
+        use std::path::PathBuf;
+
+        /// Builds one task in each implemented mode from one changed
+        /// function and its complete contracts.
+        fn with_tasks<T>(assertion: impl FnOnce(Task, Task, RepositorySnapshot) -> T) -> T {
+            with_changed_discovery(|captured, root| {
+                let targets = captured
+                    .discovery()
+                    .targets()
+                    .targets()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let contracts = map_all(
+                    &targets,
+                    captured.discovery().module_functions(),
+                    &contract_inventory(),
+                )
+                .expect("the complete contracts must map");
+                let jobs = JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid");
+                let test = plan_default(&targets, &contracts, &versions(), jobs, false)
+                    .expect("the test plan must build")
+                    .tasks()
+                    .first()
+                    .expect("the changed target must produce a test task")
+                    .clone();
+                let coverage = plan_coverage(&targets, &contracts, &versions(), jobs, false)
+                    .expect("the coverage plan must build")
+                    .plan()
+                    .tasks()
+                    .first()
+                    .expect("the changed target must produce a coverage task")
+                    .clone();
+                let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+                let snapshot = summary_snapshot(root, captured.snapshot().after_tree(), &owned);
+                assertion(test, coverage, snapshot)
+            })
+        }
+
+        /// One task that reached no observation.
+        fn withheld(task: Task) -> TaskOutcome {
+            TaskOutcome {
+                task,
+                state: TerminalState::Withheld {
+                    reason: Withheld::Unstarted,
+                },
+            }
+        }
+
+        /// One coverage task with a source-level passing claim.
+        fn covered(task: Task) -> TaskOutcome {
+            let claim = CoverageClaim::source_level_union(NonZeroUsize::MIN);
+            TaskOutcome {
+                task,
+                state: TerminalState::Passed {
+                    observation: Observation::blank().with_coverage_claim(claim),
+                },
+            }
+        }
+
+        #[test]
+        fn refuses_a_coverage_task_in_a_test_summary() {
+            with_tasks(|_test, coverage, snapshot| {
+                let error =
+                    ModeSummary::new(snapshot, ModeDispatch::Test(vec![withheld(coverage)]))
+                        .expect_err("a foreign coverage task must refuse a test summary");
+
+                assert!(matches!(
+                    error,
+                    Error::Plan {
+                        source: plan::Error::Model { .. }
+                    }
+                ));
+            });
+        }
+
+        #[test]
+        fn refuses_a_test_task_in_a_coverage_summary() {
+            with_tasks(|test, _coverage, snapshot| {
+                let task = test.id().clone();
+                let after_tree = snapshot.checkout();
+                let dispatch = CoverageDispatch {
+                    after_tree,
+                    tasks: vec![task],
+                    outcomes: vec![withheld(test)],
+                    reports: Vec::new(),
+                };
+
+                let error = ModeSummary::new(snapshot, ModeDispatch::Coverage(dispatch))
+                    .expect_err("a foreign test task must refuse a coverage summary");
+
+                assert!(matches!(
+                    error,
+                    Error::Plan {
+                        source: plan::Error::Model { .. }
+                    }
+                ));
+            });
+        }
+
+        #[test]
+        fn retains_a_nonempty_coverage_report_in_the_human_rendering() {
+            with_tasks(|_test, coverage, snapshot| {
+                let task = coverage.id().clone();
+                let after_tree = snapshot.checkout();
+                let report = TaskReport::new(
+                    "cargo llvm-cov --branch".to_owned(),
+                    PathBuf::from("/owned/unit/report/coverage.json"),
+                    "every enforced coverage item executed\n".to_owned(),
+                );
+                let dispatch = CoverageDispatch {
+                    after_tree,
+                    tasks: vec![task.clone()],
+                    outcomes: vec![covered(coverage)],
+                    reports: vec![(task, report)],
+                };
+
+                let summarized = ModeSummary::new(snapshot, ModeDispatch::Coverage(dispatch))
+                    .expect("a covered task and its report must summarize");
+                let (summary, human) = summarized.into_render_parts();
+
+                assert_eq!(summary.count(), 1);
+                assert!(human.contains("produced 1 report(s) for 1 task(s)"));
+                assert!(human.contains("coverage command cargo llvm-cov --branch"));
+                assert!(human.contains("coverage report /owned/unit/report/coverage.json"));
             });
         }
     }
