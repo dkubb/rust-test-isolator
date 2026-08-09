@@ -876,15 +876,21 @@ struct RawPosition {
 mod tests {
     use super::{
         AttributedListing, Candidate, Error as MutationError, RawCandidate, RawFunction,
-        RawPosition, RawSpan, attribute, exact_regex, list, parse, prove_selection, prove_targets,
+        RawPosition, RawSpan, TargetSelections, attribute, exact_regex, list, parse,
+        prove_selection, prove_targets,
     };
+    use crate::contracts::inventory::{SUPPORTED_RUNNER, parse as parse_inventory};
+    use crate::contracts::map::{ContractMap, map_all};
     use crate::git::command::{Completion as GitCompletion, Error as GitError, Runner};
     use crate::model::function::{
         CargoTarget, CfgActivity, FunctionId, FunctionKey, Identifier, ModulePath, Owner,
         PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
     };
-    use crate::model::repository::{ObjectId, RepositoryPath};
+    use crate::model::repository::{
+        ObjectId, RepositoryPath, ToolName, ToolProbe, ToolVersions, Version,
+    };
     use crate::model::task::{Capture, Observation};
+    use crate::plan::plan_mutation;
     use crate::process::{ChildRequest, ChildResult, Completion, Error, Executor};
     use core::cell::RefCell;
     use core::num::NonZeroI32;
@@ -893,6 +899,7 @@ mod tests {
     const ATTRIBUTION_JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":1,"column":1},"end":{"line":3,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:2:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":2,"column":5},"end":{"line":2,"column":6}}}]"#;
     const JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":4,"column":1},"end":{"line":10,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:6:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":6,"column":5},"end":{"line":9,"column":10}}}]"#;
     const SOURCE: &str = "pub fn double_until() -> u64 {\n    0\n}\n";
+    const INVENTORY: &str = r#"{"test-count":4,"rust-suites":{"alpha":{"package-name":"alpha","binary-id":"alpha","binary-name":"alpha","kind":"lib","status":"listed","testcases":{"tests::double_until::example":{"ignored":false,"filter-match":{"status":"matches"}},"proptests::double_until::holds":{"ignored":false,"filter-match":{"status":"matches"}},"tests::untouched::example":{"ignored":false,"filter-match":{"status":"matches"}},"proptests::untouched::holds":{"ignored":false,"filter-match":{"status":"matches"}}}}}}"#;
 
     fn raw_candidate() -> RawCandidate {
         RawCandidate {
@@ -1656,6 +1663,44 @@ mod tests {
         .expect("the global selection must prove")
     }
 
+    fn selections(targets: &[TargetFunction]) -> TargetSelections {
+        prove_targets(
+            &Fake {
+                output: ATTRIBUTION_JSON,
+                requests: RefCell::new(Vec::new()),
+            },
+            Path::new("/workspace"),
+            selection(),
+            targets,
+        )
+        .expect("the target selections must prove")
+    }
+
+    fn contracts(targets: &[TargetFunction]) -> ContractMap {
+        let inventory = parse_inventory(
+            INVENTORY,
+            &Version::parse(SUPPORTED_RUNNER).expect("the runner version must parse"),
+        )
+        .expect("the inventory must parse");
+        let module = targets
+            .iter()
+            .map(|target| (target.key().clone(), Visibility::PublicContract))
+            .collect::<Vec<_>>();
+        map_all(targets, &module, &inventory).expect("both classes must map")
+    }
+
+    fn mutation_versions() -> ToolVersions {
+        ToolVersions::from_probes(vec![
+            ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                .expect("the compiler probe must parse"),
+            ToolProbe::parse(ToolName::CargoNextest, "cargo-nextest 0.9.122")
+                .expect("the runner probe must parse"),
+            ToolProbe::parse(ToolName::CargoMutants, "cargo-mutants 27.1.0")
+                .expect("the mutation probe must parse"),
+        ])
+        .expect("the tool table must build")
+    }
+
     mod attribute {
         use super::{
             ATTRIBUTION_JSON, Captured, Missing, MutationError, SOURCE, attribute, listed, target,
@@ -1960,6 +2005,352 @@ mod tests {
             );
 
             assert_eq!(result, Err(MutationError::Process { source }));
+        }
+    }
+
+    mod plan_mutation {
+        use super::{contracts, mutation_versions, plan_mutation, selections, target};
+        use crate::contracts::map::ContractMap;
+        use crate::contracts::public::{ContractPair, prefix_of};
+        use crate::failure::FailureClass;
+        use crate::model::contract::{
+            BinaryKind, ClassTag, ContractSet, Property, RunnerBinaryId, TestBinaryId, TestId,
+            TestName, Unit,
+        };
+        use crate::model::function::{PackageName, TargetFunction, TargetName};
+        use crate::model::repository::{ToolName, ToolProbe, ToolVersions};
+        use crate::model::task::{JobLimit, TaskDiscriminator};
+        use core::error::Error as _;
+        use core::num::NonZeroUsize;
+        use core::ptr;
+
+        fn jobs() -> JobLimit {
+            JobLimit::new(NonZeroUsize::new(2).expect("two is non-zero"))
+                .expect("the job limit must build")
+        }
+
+        fn probes(reports: &[(ToolName, &str)]) -> ToolVersions {
+            ToolVersions::from_probes(
+                reports
+                    .iter()
+                    .map(|(tool, report)| {
+                        ToolProbe::parse(*tool, report).expect("the probe must parse")
+                    })
+                    .collect(),
+            )
+            .expect("the tool table must build")
+        }
+
+        fn contract_set<Class>(target: &TargetFunction, packages: &[&str]) -> ContractSet<Class>
+        where
+            Class: ClassTag,
+        {
+            let tests = packages
+                .iter()
+                .map(|package| TestId {
+                    binary: TestBinaryId {
+                        package: PackageName::parse(package).expect("the package must parse"),
+                        target: TargetName::parse(package).expect("the target must parse"),
+                        kind: BinaryKind::Library,
+                        runner_id: RunnerBinaryId::parse(package)
+                            .expect("the runner ID must parse"),
+                    },
+                    name: TestName::parse(&format!(
+                        "{}::{}::case",
+                        Class::CLASS.module_name(),
+                        target.key().name
+                    ))
+                    .expect("the test name must parse"),
+                })
+                .collect();
+            ContractSet::new(target.key().clone(), prefix_of(target.key()), tests)
+                .expect("the contract set must build")
+        }
+
+        fn mapped_pair(
+            key_target: &TargetFunction,
+            unit_target: &TargetFunction,
+            unit_packages: &[&str],
+            property_target: &TargetFunction,
+            property_packages: &[&str],
+        ) -> ContractMap {
+            ContractMap::fixture(vec![(
+                key_target.key().clone(),
+                ContractPair {
+                    unit: contract_set::<Unit>(unit_target, unit_packages),
+                    property: contract_set::<Property>(property_target, property_packages),
+                },
+            )])
+        }
+
+        #[test]
+        fn binds_both_classes_to_the_same_target_specific_set() {
+            let targets = vec![target("double_until"), target("untouched")];
+            let contracts = contracts(&targets);
+            let selections = selections(&targets);
+
+            let plan = plan_mutation(
+                &targets,
+                &contracts,
+                &mutation_versions(),
+                selections,
+                jobs(),
+                false,
+            )
+            .expect("the mutation plan must build");
+
+            let tasks = plan.plan().tasks();
+            let selected = (
+                plan.selection(tasks.first().expect("the first task").id()),
+                plan.selection(tasks.get(1).expect("the second task").id()),
+            );
+            let empty = (
+                plan.selection(tasks.get(2).expect("the third task").id()),
+                plan.selection(tasks.get(3).expect("the fourth task").id()),
+            );
+            let mut foreign = tasks.first().expect("the first task").id().clone();
+            foreign.discriminator = TaskDiscriminator::Test;
+            assert_eq!(tasks.len(), 4);
+            assert!(plan.selection(&foreign).is_none());
+            assert!(ptr::eq(
+                selected.0.expect("unit set"),
+                selected.1.expect("property set")
+            ));
+            assert_eq!(selected.0.expect("selected set").names().len(), 1);
+            assert!(ptr::eq(
+                empty.0.expect("unit empty"),
+                empty.1.expect("property empty")
+            ));
+            assert!(empty.0.expect("empty set").names().is_empty());
+        }
+
+        #[test]
+        fn refuses_a_selection_proven_for_an_unrequested_target() {
+            let requested = vec![target("double_until")];
+            let proven = vec![target("double_until"), target("untouched")];
+
+            let error = plan_mutation(
+                &requested,
+                &contracts(&requested),
+                &mutation_versions(),
+                selections(&proven),
+                jobs(),
+                false,
+            )
+            .expect_err("a foreign target proof must refuse");
+
+            assert_eq!(error.class(), FailureClass::Internal);
+            assert!(
+                error.to_string().contains("was proven but not requested"),
+                "unexpected rendering: {error}"
+            );
+            assert!(error.source().is_none());
+        }
+
+        #[test]
+        fn refuses_a_requested_target_without_a_proof() {
+            let requested = vec![target("double_until"), target("untouched")];
+            let proven = vec![target("double_until")];
+
+            let error = plan_mutation(
+                &requested,
+                &contracts(&requested),
+                &mutation_versions(),
+                selections(&proven),
+                jobs(),
+                false,
+            )
+            .expect_err("a missing target proof must refuse");
+
+            assert!(
+                error.to_string().contains("was requested without a proof"),
+                "unexpected rendering: {error}"
+            );
+        }
+
+        #[test]
+        fn refuses_a_proven_target_without_contracts() {
+            let requested = vec![target("double_until")];
+
+            let error = plan_mutation(
+                &requested,
+                &contracts(&[]),
+                &mutation_versions(),
+                selections(&requested),
+                jobs(),
+                false,
+            )
+            .expect_err("a missing contract must refuse");
+
+            assert!(
+                error
+                    .to_string()
+                    .contains("reached planning with no mapped contracts"),
+                "unexpected rendering: {error}"
+            );
+        }
+
+        #[test]
+        fn refuses_a_tool_table_without_the_runner() {
+            let requested = vec![target("double_until")];
+            let tools = probes(&[
+                (ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)"),
+                (ToolName::CargoMutants, "cargo-mutants 27.1.0"),
+            ]);
+
+            let error = plan_mutation(
+                &requested,
+                &contracts(&requested),
+                &tools,
+                selections(&requested),
+                jobs(),
+                false,
+            )
+            .expect_err("an absent runner must refuse");
+
+            assert_eq!(error.class(), FailureClass::Tooling);
+        }
+
+        #[test]
+        fn refuses_a_tool_table_without_the_mutation_probe() {
+            let requested = vec![target("double_until")];
+            let tools = probes(&[
+                (ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)"),
+                (ToolName::CargoNextest, "cargo-nextest 0.9.122"),
+            ]);
+
+            let error = plan_mutation(
+                &requested,
+                &contracts(&requested),
+                &tools,
+                selections(&requested),
+                jobs(),
+                false,
+            )
+            .expect_err("an absent mutation probe must refuse");
+
+            assert_eq!(error.class(), FailureClass::Tooling);
+        }
+
+        #[test]
+        fn refuses_unit_contracts_spanning_packages() {
+            let requested_target = target("double_until");
+            let mapped = mapped_pair(
+                &requested_target,
+                &requested_target,
+                &["alpha", "beta"],
+                &requested_target,
+                &["alpha"],
+            );
+            let requested = vec![requested_target];
+
+            let error = plan_mutation(
+                &requested,
+                &mapped,
+                &mutation_versions(),
+                selections(&requested),
+                jobs(),
+                false,
+            )
+            .expect_err("a mixed-package unit selection must refuse");
+
+            assert_eq!(error.class(), FailureClass::Contract);
+        }
+
+        #[test]
+        fn refuses_property_contracts_spanning_packages() {
+            let requested_target = target("double_until");
+            let mapped = mapped_pair(
+                &requested_target,
+                &requested_target,
+                &["alpha"],
+                &requested_target,
+                &["alpha", "beta"],
+            );
+            let requested = vec![requested_target];
+
+            let error = plan_mutation(
+                &requested,
+                &mapped,
+                &mutation_versions(),
+                selections(&requested),
+                jobs(),
+                false,
+            )
+            .expect_err("a mixed-package property selection must refuse");
+
+            assert_eq!(error.class(), FailureClass::Contract);
+        }
+
+        #[test]
+        fn refuses_a_foreign_unit_contract() {
+            let requested_target = target("double_until");
+            let foreign = target("untouched");
+            let mapped = mapped_pair(
+                &requested_target,
+                &foreign,
+                &["alpha"],
+                &requested_target,
+                &["alpha"],
+            );
+            let requested = vec![requested_target];
+
+            let error = plan_mutation(
+                &requested,
+                &mapped,
+                &mutation_versions(),
+                selections(&requested),
+                jobs(),
+                false,
+            )
+            .expect_err("a foreign unit contract must refuse");
+
+            assert_eq!(error.class(), FailureClass::Internal);
+        }
+
+        #[test]
+        fn refuses_a_foreign_property_contract() {
+            let requested_target = target("double_until");
+            let foreign = target("untouched");
+            let mapped = mapped_pair(
+                &requested_target,
+                &requested_target,
+                &["alpha"],
+                &foreign,
+                &["alpha"],
+            );
+            let requested = vec![requested_target];
+
+            let error = plan_mutation(
+                &requested,
+                &mapped,
+                &mutation_versions(),
+                selections(&requested),
+                jobs(),
+                false,
+            )
+            .expect_err("a foreign property contract must refuse");
+
+            assert_eq!(error.class(), FailureClass::Internal);
+        }
+
+        #[test]
+        fn refuses_duplicate_targets_that_would_share_output_roots() {
+            let requested = target("double_until");
+            let targets = vec![requested.clone(), requested.clone()];
+            let proven = vec![requested];
+
+            let error = plan_mutation(
+                &targets,
+                &contracts(&targets),
+                &mutation_versions(),
+                selections(&proven),
+                jobs(),
+                false,
+            )
+            .expect_err("duplicate targets must not share roots");
+
+            assert_eq!(error.class(), FailureClass::Internal);
         }
     }
 }

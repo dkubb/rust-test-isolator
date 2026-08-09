@@ -142,6 +142,13 @@ impl error::Error for Error {}
 pub struct ContractMap(BTreeMap<FunctionKey, ContractPair>);
 
 impl ContractMap {
+    /// Builds an exact map for tests that exercise downstream trust
+    /// boundaries independently of the mapper.
+    #[cfg(test)]
+    pub(crate) fn fixture(entries: Vec<(FunctionKey, ContractPair)>) -> Self {
+        Self(entries.into_iter().collect())
+    }
+
     /// The contracts of one target.
     #[inline]
     #[must_use]

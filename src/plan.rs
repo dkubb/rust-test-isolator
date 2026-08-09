@@ -54,6 +54,7 @@
     reason = "the crate always links std; declaring an alloc dependency for one import adds no value"
 )]
 
+use crate::adapters::mutation::{TargetSelection, TargetSelections};
 use crate::contracts::inventory::{SUPPORTED_RUNNER, require_supported};
 use crate::contracts::map::ContractMap;
 use crate::contracts::public::ContractPair;
@@ -76,6 +77,10 @@ const SUPPORTED_COVERAGE_DRIVER: &str = "cargo-llvm-cov 0.8.7";
 /// The exact branch-coverage compiler report proven by Stage 0.
 const SUPPORTED_BRANCH_COMPILER: &str = "rustc 1.98.0-nightly (14210df0e 2026-05-31)";
 
+/// The exact mutation driver proven by Stage 0.
+#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+const SUPPORTED_MUTATION_DRIVER: &str = "cargo-mutants 27.1.0";
+
 /// One failure while planning an invocation.
 #[expect(
     clippy::error_impl_error,
@@ -91,6 +96,11 @@ pub enum Error {
     MissingContracts {
         /// The target's owner-qualified rendering.
         qualified: String,
+    },
+    /// Target-specific mutation proofs and requested targets differ.
+    MutationSelection {
+        /// The exact mismatch.
+        detail: String,
     },
     /// The pinned runner is absent or unsupported.
     Runner {
@@ -122,9 +132,10 @@ impl Error {
         match self {
             Self::Runner { .. } => FailureClass::Tooling,
             Self::Selection { source } => source.class(),
-            Self::MissingContracts { .. } | Self::Model { .. } | Self::SharedOutputRoot { .. } => {
-                FailureClass::Internal
-            }
+            Self::MissingContracts { .. }
+            | Self::Model { .. }
+            | Self::MutationSelection { .. }
+            | Self::SharedOutputRoot { .. } => FailureClass::Internal,
         }
     }
 }
@@ -135,6 +146,9 @@ impl fmt::Display for Error {
         match self {
             Self::MissingContracts { qualified } => {
                 write!(f, "{qualified} reached planning with no mapped contracts")
+            }
+            Self::MutationSelection { detail } => {
+                write!(f, "mutation target selection is invalid: {detail}")
             }
             Self::Runner { detail } => write!(f, "{detail}"),
             Self::Model { source } => write!(f, "the planned task is invalid: {source}"),
@@ -158,9 +172,10 @@ impl error::Error for Error {
         match self {
             Self::Model { source } => Some(source),
             Self::Selection { source } => Some(source),
-            Self::MissingContracts { .. } | Self::Runner { .. } | Self::SharedOutputRoot { .. } => {
-                None
-            }
+            Self::MissingContracts { .. }
+            | Self::MutationSelection { .. }
+            | Self::Runner { .. }
+            | Self::SharedOutputRoot { .. } => None,
         }
     }
 }
@@ -275,6 +290,38 @@ impl CoveragePlan {
     #[must_use]
     pub(crate) const fn capability(&self) -> &CoverageCapability {
         &self.capability
+    }
+}
+
+/// One mutation plan bound only to target-specific selection proofs.
+#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MutationPlan {
+    /// The independently classed tasks and scheduling policy.
+    plan: Plan,
+    /// The only target-specific proofs those exact tasks may consume.
+    selections: TargetSelections,
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+impl MutationPlan {
+    /// The validated plan the scheduler consumes.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    /// The exact target selection bound to either class's task.
+    #[inline]
+    #[must_use]
+    pub(crate) fn selection(&self, task: &TaskId) -> Option<&TargetSelection> {
+        self.plan
+            .tasks()
+            .iter()
+            .any(|planned| planned.id() == task)
+            .then(|| self.selections.get(&task.target))
+            .flatten()
     }
 }
 
@@ -449,6 +496,82 @@ fn plan_coverage_with(
     })
 }
 
+/// Expands every target into two independently selected mutation tasks.
+///
+/// # Errors
+///
+/// Returns a refusal when tools, contracts, target proofs, or task
+/// identities are unusable.
+#[inline]
+#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+pub(crate) fn plan_mutation(
+    targets: &[TargetFunction],
+    contracts: &ContractMap,
+    versions: &ToolVersions,
+    selections: TargetSelections,
+    jobs: JobLimit,
+    fail_fast: bool,
+) -> Result<MutationPlan, Error> {
+    require_runner(versions)?;
+    require_exact_probe(
+        versions,
+        ToolName::CargoMutants,
+        SUPPORTED_MUTATION_DRIVER,
+        "mutation",
+    )?;
+    let requested = targets
+        .iter()
+        .map(TargetFunction::key)
+        .collect::<BTreeSet<_>>();
+    for selection in selections.targets() {
+        if !requested.contains(selection.target()) {
+            return Err(Error::MutationSelection {
+                detail: format!(
+                    "{} was proven but not requested",
+                    selection.target().qualified()
+                ),
+            });
+        }
+    }
+    let mut tasks = Vec::new();
+    for target in targets {
+        if selections.get(target.key()).is_none() {
+            return Err(Error::MutationSelection {
+                detail: format!("{} was requested without a proof", target.key().qualified()),
+            });
+        }
+        let pair = contracts
+            .get(target.key())
+            .ok_or_else(|| Error::MissingContracts {
+                qualified: target.key().qualified(),
+            })?;
+        selection::render(&pair.unit.tests().collect::<Vec<_>>())?;
+        selection::render(&pair.property.tests().collect::<Vec<_>>())?;
+        tasks.push(Task::new(
+            target.clone(),
+            TaskScope::MutationUnit {
+                unit: pair.unit.clone(),
+            },
+        )?);
+        tasks.push(Task::new(
+            target.clone(),
+            TaskScope::MutationProperty {
+                property: pair.property.clone(),
+            },
+        )?);
+    }
+    tasks.sort_by(|left, right| left.id().cmp(right.id()));
+    require_owned_roots(&tasks)?;
+    Ok(MutationPlan {
+        plan: Plan {
+            tasks,
+            jobs,
+            fail_fast,
+        },
+        selections,
+    })
+}
+
 /// Refuses a tool table that cannot support a trustworthy coverage
 /// verdict.
 ///
@@ -456,11 +579,17 @@ fn plan_coverage_with(
 /// are required: without the second, every branch array is empty and
 /// the branch dimension would silently pass.
 fn require_coverage_tools(versions: &ToolVersions) -> Result<CoverageCapability, Error> {
-    require_exact_probe(versions, ToolName::CargoLlvmCov, SUPPORTED_COVERAGE_DRIVER)?;
+    require_exact_probe(
+        versions,
+        ToolName::CargoLlvmCov,
+        SUPPORTED_COVERAGE_DRIVER,
+        "coverage",
+    )?;
     require_exact_probe(
         versions,
         ToolName::RustcBranchCoverage,
         SUPPORTED_BRANCH_COMPILER,
+        "coverage",
     )?;
     Ok(CoverageCapability { _seal: () })
 }
@@ -470,6 +599,7 @@ fn require_exact_probe(
     versions: &ToolVersions,
     tool: ToolName,
     supported: &'static str,
+    mode: &'static str,
 ) -> Result<(), Error> {
     let expected = ToolProbe::parse(tool, supported).map_err(|source| Error::Runner {
         detail: format!("the supported {tool} probe is unusable: {source}"),
@@ -477,7 +607,7 @@ fn require_exact_probe(
     let Some(found) = versions.exact(tool) else {
         return Err(Error::Runner {
             detail: format!(
-                "{tool} has no exact probe; expected {supported:?}, so coverage mode cannot trust its verdict"
+                "{tool} has no exact probe; expected {supported:?}, so {mode} mode cannot trust its verdict"
             ),
         });
     };
@@ -486,7 +616,7 @@ fn require_exact_probe(
     }
     Err(Error::Runner {
         detail: format!(
-            "{tool} reported version {} with build {}; expected {supported:?}, so coverage mode cannot trust its verdict",
+            "{tool} reported version {} with build {}; expected {supported:?}, so {mode} mode cannot trust its verdict",
             found.version(),
             found.build().unwrap_or("(no build metadata)")
         ),
@@ -1001,8 +1131,13 @@ mod tests {
 
         #[test]
         fn refuses_an_unusable_supported_probe_declaration() {
-            let error = require_exact_probe(&covered(), ToolName::CargoLlvmCov, "not a tool probe")
-                .expect_err("an unusable supported probe must refuse");
+            let error = require_exact_probe(
+                &covered(),
+                ToolName::CargoLlvmCov,
+                "not a tool probe",
+                "coverage",
+            )
+            .expect_err("an unusable supported probe must refuse");
 
             assert!(matches!(error, Error::Runner { .. }));
         }
