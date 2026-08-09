@@ -722,13 +722,6 @@ impl Observation {
     }
 
     /// Attaches a source-level claim accepted by coverage judgment.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "A later atom attaches claims from the coverage judge"
-        )
-    )]
     #[inline]
     #[must_use]
     pub(crate) const fn with_coverage_claim(mut self, claim: CoverageClaim) -> Self {
@@ -1098,7 +1091,7 @@ pub struct UncoveredItem {
 impl fmt::Display for UncoveredItem {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} uncovered {}", self.location, self.dimension)
+        write!(f, "{} uncovered {} count=0", self.location, self.dimension)
     }
 }
 

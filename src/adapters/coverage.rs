@@ -197,13 +197,6 @@ impl Error {
     /// carry no observation and return `None`.
     #[inline]
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the unpublished C0 pipeline will consume adapter observations"
-        )
-    )]
     pub(crate) fn into_child_result(self) -> Option<ChildResult> {
         match self {
             Self::Coverage { observation, .. } | Self::Report { observation, .. } => {
@@ -306,10 +299,6 @@ impl error::Error for Error {
 
 /// One isolated child paired with its source-level coverage judgment.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the next C0 atom schedules these task results")
-)]
 pub(crate) enum TaskResult {
     /// The task produced one source-level coverage verdict.
     Observed {
@@ -331,10 +320,6 @@ pub(crate) enum TaskResult {
 
 /// One sealed coverage plan paired with every task's execution input.
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the next C0 atom schedules this sealed execution")
-)]
 pub(crate) struct CoverageExecution {
     /// The exact captured after tree every target span derives from.
     after_tree: ObjectId,
@@ -407,10 +392,6 @@ impl TaskReport {
 
 /// Schedules one sealed coverage execution and retains every report.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the next C0 atom wires the coverage runner")
-)]
 pub(crate) struct CoverageRunner<E> {
     /// The plan, capability, contexts, and target spans.
     execution: CoverageExecution,
@@ -450,10 +431,6 @@ impl Executor for CoverageFixtureExecutor {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the next C0 atom wires the coverage runner")
-)]
 impl<E> CoverageRunner<E> {
     /// Builds one runner over a complete sealed execution.
     #[inline]
@@ -491,10 +468,6 @@ impl<E> CoverageRunner<E> {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the next C0 atom wires the coverage runner")
-)]
 impl<E: Executor + Sync> CoverageRunner<E> {
     /// Runs every task under the sealed plan's scheduling policy.
     #[inline]
@@ -577,10 +550,6 @@ impl<E: Executor + Sync> TaskRunner for CoverageRunner<E> {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the next C0 atom schedules this sealed execution")
-)]
 impl CoverageExecution {
     /// Derives every task input from one exact captured after tree.
     ///
@@ -955,9 +924,8 @@ pub fn run(
 #[cfg_attr(
     not(test),
     expect(
-        dead_code,
         clippy::single_call_fn,
-        reason = "the next C0 atom wires the coverage runner"
+        reason = "the sealed coverage runner is the sole caller"
     )
 )]
 pub(crate) fn verified_run(

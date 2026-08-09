@@ -71,17 +71,9 @@ use std::collections::BTreeSet;
 pub const TASK_ROOT_DOMAIN: &str = "rust-test-isolator/task-root";
 
 /// The exact coverage-driver report proven by Stage 0.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "C0 pipeline wiring will probe this exact tool")
-)]
 const SUPPORTED_COVERAGE_DRIVER: &str = "cargo-llvm-cov 0.8.7";
 
 /// The exact branch-coverage compiler report proven by Stage 0.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "C0 pipeline wiring will probe this exact tool")
-)]
 const SUPPORTED_BRANCH_COMPILER: &str = "rustc 1.98.0-nightly (14210df0e 2026-05-31)";
 
 /// One failure while planning an invocation.
@@ -270,13 +262,6 @@ pub(crate) struct CoveragePlan {
     capability: CoverageCapability,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "C0 pipeline wiring will consume both borrowed views; exposing them now keeps the carrier API final"
-    )
-)]
 impl CoveragePlan {
     /// The validated plan the scheduler consumes.
     #[inline]
@@ -396,10 +381,6 @@ fn plan_default_with(
 /// contradicts the validated model, a planned selection cannot be
 /// projected, or two tasks would own one output root.
 #[inline]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "C0 pipeline wiring will call coverage planning")
-)]
 pub(crate) fn plan_coverage(
     targets: &[TargetFunction],
     contracts: &ContractMap,
@@ -474,10 +455,6 @@ fn plan_coverage_with(
 /// Both the coverage driver and the pinned branch-coverage toolchain
 /// are required: without the second, every branch array is empty and
 /// the branch dimension would silently pass.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "C0 pipeline wiring will call coverage planning")
-)]
 fn require_coverage_tools(versions: &ToolVersions) -> Result<CoverageCapability, Error> {
     require_exact_probe(versions, ToolName::CargoLlvmCov, SUPPORTED_COVERAGE_DRIVER)?;
     require_exact_probe(
@@ -489,10 +466,6 @@ fn require_coverage_tools(versions: &ToolVersions) -> Result<CoverageCapability,
 }
 
 /// Refuses an absent, semver-only, or drifted exact tool probe.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "C0 pipeline wiring will call coverage planning")
-)]
 fn require_exact_probe(
     versions: &ToolVersions,
     tool: ToolName,

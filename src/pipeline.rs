@@ -295,10 +295,6 @@ struct CoverageDispatch {
 
 /// The complete terminal evidence produced by one verification mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the next C0 atom renders mode outcomes")
-)]
 enum ModeDispatch {
     /// Default isolated nextest outcomes.
     Test(Vec<TaskOutcome>),
@@ -418,16 +414,20 @@ pub struct Request {
 /// Returns a typed refusal for every phase that cannot complete,
 /// including postflight input drift.
 #[inline]
+pub fn run(request: &Request, directory: &Path) -> Result<Report, Error> {
+    run_with(ProcessExecutor, request, directory)
+}
+
+/// Runs one invocation through an injected child-process boundary.
 #[expect(
     clippy::too_many_lines,
     clippy::return_and_then,
     reason = "the flat result chain makes every phase transition explicit and branch-free"
 )]
-pub fn run(request: &Request, directory: &Path) -> Result<Report, Error> {
-    if !matches!(request.mode, Mode::Test) {
-        return Err(Error::Unimplemented { mode: request.mode });
-    }
-    let initial_executor = ProcessExecutor;
+fn run_with<E>(initial_executor: E, request: &Request, directory: &Path) -> Result<Report, Error>
+where
+    E: Executor + Sync,
+{
     let initial_git = ProcessRunner::new(directory.to_path_buf());
     TempDir::with_prefix(OWNED_ROOT_PREFIX)
         .map_err(owned_root_error)
@@ -448,26 +448,19 @@ pub fn run(request: &Request, directory: &Path) -> Result<Report, Error> {
                 .map(|inputs| (executor, git, owned, selector, root, inputs))
         })
         .and_then(|(executor, git, owned, selector, root, inputs)| {
-            tool_versions(&executor, directory)
-                .map(|versions| (executor, git, owned, selector, root, inputs, versions))
-        })
-        .and_then(|(executor, git, owned, selector, root, inputs, versions)| {
-            build_configuration(&executor, directory).map(|configuration| {
+            prepared_run_inputs(
+                preflight_tool_versions(request.mode, &executor, directory),
+                absolute_directory(owned.path()),
+            )
+            .map(|(versions, owned_root)| {
                 (
-                    executor,
-                    git,
-                    owned,
-                    selector,
-                    root,
-                    inputs,
-                    versions,
-                    configuration,
+                    executor, git, owned, selector, root, inputs, versions, owned_root,
                 )
             })
         })
         .and_then(
-            |(executor, git, owned, selector, root, inputs, versions, configuration)| {
-                excluded_roots(owned.path()).map(|excluded| {
+            |(executor, git, owned, selector, root, inputs, versions, owned_root)| {
+                build_configuration(&executor, directory).map(|configuration| {
                     (
                         executor,
                         git,
@@ -476,70 +469,89 @@ pub fn run(request: &Request, directory: &Path) -> Result<Report, Error> {
                         root,
                         inputs,
                         versions,
+                        owned_root,
                         configuration,
-                        excluded,
                     )
                 })
             },
         )
         .and_then(
-            |(executor, git, owned, selector, root, inputs, versions, configuration, excluded)| {
+            |(
+                executor,
+                git,
+                owned,
+                selector,
+                root,
+                inputs,
+                versions,
+                owned_root,
+                configuration,
+            )| {
                 inputs
                     .into_snapshot(
                         root.clone(),
                         Subdirectory::Root,
                         configuration,
-                        excluded,
+                        BTreeSet::from([owned_root.clone()]),
                         versions.clone(),
                     )
                     .map_err(preflight_error)
                     .map(|snapshot| {
                         (
-                            executor, git, owned, selector, root, inputs, versions, snapshot,
+                            executor, git, owned, selector, root, inputs, versions, owned_root,
+                            snapshot,
                         )
                     })
             },
         )
         .and_then(
-            |(executor, git, owned, selector, root, inputs, versions, snapshot)| {
+            |(executor, git, owned, selector, root, inputs, versions, owned_root, snapshot)| {
                 resolved_change(&git, &selector, inputs)
                     .map_err(resolve_error)
                     .map(|change| {
                         (
-                            executor, git, owned, selector, root, inputs, versions, snapshot,
-                            change,
+                            executor, git, owned, selector, root, inputs, versions, owned_root,
+                            snapshot, change,
                         )
                     })
             },
         )
         .and_then(
-            |(executor, git, owned, selector, root, inputs, versions, snapshot, change)| {
+            |(
+                executor,
+                git,
+                owned,
+                selector,
+                root,
+                inputs,
+                versions,
+                owned_root,
+                snapshot,
+                change,
+            )| {
                 discovered(&git, &executor, directory, &root, &change).and_then(|discovery| {
-                    verified(
+                    mode_summary(
                         executor,
-                        directory,
-                        owned.path(),
-                        discovery.discovery(),
+                        &discovery,
                         &versions,
+                        &root,
+                        &owned_root,
+                        snapshot,
                         request,
                     )
-                    .and_then(|outcomes| {
-                        ModeSummary::new(snapshot, ModeDispatch::Test(outcomes)).and_then(
-                            |summary| {
-                                stability(&git, inputs).and_then(|stability| {
-                                    finalize_owned(owned).map(|removed| {
-                                        render(
-                                            &selector,
-                                            request,
-                                            discovery.discovery(),
-                                            summary,
-                                            stability,
-                                            &removed,
-                                        )
-                                    })
-                                })
-                            },
-                        )
+                    .and_then(|summary| {
+                        stability(&git, inputs).and_then(|stability| {
+                            finalize_owned(owned).map(|removed| {
+                                render(
+                                    &selector,
+                                    request,
+                                    discovery.discovery(),
+                                    summary,
+                                    stability,
+                                    &removed,
+                                )
+                            })
+                        })
                     })
                 })
             },
@@ -570,6 +582,14 @@ const fn preflight_error(source: snapshot::Error) -> Error {
 /// Adapts one selector resolution refusal.
 const fn resolve_error(source: normalize::Error) -> Error {
     Error::Resolve { source }
+}
+
+/// Preserves preflight ordering before snapshot construction.
+fn prepared_run_inputs(
+    versions: Result<ToolVersions, Error>,
+    owned_root: Result<AbsolutePath, Error>,
+) -> Result<(ToolVersions, AbsolutePath), Error> {
+    Ok((versions?, owned_root?))
 }
 
 /// Explicitly removes one invocation-owned root and returns its exact
@@ -668,10 +688,6 @@ const fn coverage_error(source: coverage_adapter::Error) -> Error {
 
 /// Executes one pre-probed coverage plan against its captured after
 /// snapshot without probing tools or rendering evidence.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the next C0 atom dispatches coverage mode")
-)]
 fn coverage_dispatch<E>(
     executor: E,
     snapshot: &TreeSources<'_>,
@@ -729,10 +745,6 @@ fn finish_coverage_dispatch(
 
 /// Maps contracts, seals one coverage plan from pre-probed versions,
 /// and dispatches it against the exact snapshot used by discovery.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the next C0 atom dispatches coverage mode")
-)]
 fn verified_coverage<E>(
     executor: E,
     captured: &CapturedDiscovery<'_>,
@@ -760,19 +772,18 @@ where
 }
 
 /// Dispatches one mode from already captured and preflighted inputs.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the next C0 atom renders mode outcomes")
-)]
-fn dispatch_mode(
-    executor: ProcessExecutor,
+fn dispatch_mode<E>(
+    executor: E,
     captured: &CapturedDiscovery<'_>,
     inventory: &TestInventory,
     versions: &ToolVersions,
     workspace: &AbsolutePath,
     owned: &AbsolutePath,
     request: &Request,
-) -> Result<ModeDispatch, Error> {
+) -> Result<ModeDispatch, Error>
+where
+    E: Executor + Sync,
+{
     match request.mode {
         Mode::Test => verified_test(
             executor,
@@ -793,19 +804,18 @@ fn dispatch_mode(
 }
 
 /// Prepares one mode summary from captured and preflighted inputs.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the next C0 atom wires the public pipeline")
-)]
-fn mode_summary(
-    executor: ProcessExecutor,
+fn mode_summary<E>(
+    executor: E,
     captured: &CapturedDiscovery<'_>,
     versions: &ToolVersions,
     workspace: &AbsolutePath,
     owned: &AbsolutePath,
     snapshot: RepositorySnapshot,
     request: &Request,
-) -> Result<ModeSummary, Error> {
+) -> Result<ModeSummary, Error>
+where
+    E: Executor + Sync,
+{
     let workspace_path = workspace.to_string();
     let workspace_directory = Path::new(&workspace_path);
     let owned_path = owned.to_string();
@@ -835,14 +845,17 @@ fn mode_summary(
     clippy::return_and_then,
     reason = "the success closure is the observable inventory-stage transition"
 )]
-fn verified(
-    executor: ProcessExecutor,
+fn verified<E>(
+    executor: E,
     directory: &Path,
     owned: &Path,
     discovery: &Discovery,
     versions: &ToolVersions,
     request: &Request,
-) -> Result<Vec<TaskOutcome>, Error> {
+) -> Result<Vec<TaskOutcome>, Error>
+where
+    E: Executor + Sync,
+{
     if discovery.targets().targets().next().is_none() {
         return Ok(Vec::new());
     }
@@ -854,15 +867,18 @@ fn verified(
 }
 
 /// The terminal states of a default test plan with captured inventory.
-fn verified_test(
-    executor: ProcessExecutor,
+fn verified_test<E>(
+    executor: E,
     directory: &Path,
     owned: &Path,
     discovery: &Discovery,
     inventory: &TestInventory,
     versions: &ToolVersions,
     request: &Request,
-) -> Result<Vec<TaskOutcome>, Error> {
+) -> Result<Vec<TaskOutcome>, Error>
+where
+    E: Executor + Sync,
+{
     let targets: Vec<TargetFunction> = discovery.targets().targets().cloned().collect();
     if targets.is_empty() {
         return Ok(Vec::new());
@@ -896,13 +912,16 @@ fn default_plan(
     clippy::expect_used,
     reason = "a validated default plan retains its pinned runner"
 )]
-fn tasks(
-    executor: ProcessExecutor,
+fn tasks<E>(
+    executor: E,
     directory: &Path,
     owned: &Path,
     plan: &Plan,
     versions: &ToolVersions,
-) -> NextestRunner {
+) -> NextestRunner<E>
+where
+    E: Executor + Sync,
+{
     let runner = versions
         .version(ToolName::CargoNextest)
         .expect("a validated default plan retains its pinned runner");
@@ -925,9 +944,9 @@ fn tasks(
 
 /// The runner that turns one planned task into verified child runs.
 #[derive(Debug)]
-struct NextestRunner {
+struct NextestRunner<E> {
     /// The child boundary every run goes through.
-    executor: ProcessExecutor,
+    executor: E,
     /// The workspace directory the runner is invoked from.
     workspace: PathBuf,
     /// The pinned runner version.
@@ -936,7 +955,7 @@ struct NextestRunner {
     roots: Vec<(String, PathBuf)>,
 }
 
-impl TaskRunner for NextestRunner {
+impl<E: Executor + Sync> TaskRunner for NextestRunner<E> {
     #[inline]
     #[expect(
         clippy::return_and_then,
@@ -1084,14 +1103,13 @@ fn render(
     }
 }
 
-/// The invocation-owned output roots, which must lie outside the
-/// repository.
-fn excluded_roots(owned: &Path) -> Result<BTreeSet<AbsolutePath>, Error> {
-    let rendered = owned.to_string_lossy().into_owned();
+/// One filesystem directory admitted into the absolute path model.
+fn absolute_directory(directory: &Path) -> Result<AbsolutePath, Error> {
+    let rendered = directory.to_string_lossy().into_owned();
     let path = AbsolutePath::parse(&rendered).map_err(|_error| Error::Directory {
         directory: rendered,
     })?;
-    Ok(BTreeSet::from([path]))
+    Ok(path)
 }
 
 /// The effective build configuration of ARCHITECTURE Section 7.2.
@@ -1208,10 +1226,6 @@ fn pinned_versions(compiler: Version, runner: Version) -> ToolVersions {
 }
 
 /// The exact raw tool evidence coverage planning requires.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the next C0 atom dispatches coverage mode")
-)]
 fn coverage_tool_versions(
     executor: &dyn Executor,
     directory: &Path,
@@ -1262,10 +1276,6 @@ fn exact_tool_versions(probes: Vec<ToolProbe>, mode: &str) -> Result<ToolVersion
 }
 
 /// Selects the complete tool preflight for one verification mode.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the next C0 atom dispatches preflight by mode")
-)]
 fn preflight_tool_versions(
     mode: Mode,
     executor: &dyn Executor,
@@ -2605,6 +2615,13 @@ mod tests {
     /// The changed library whose contract no longer holds.
     const BROKEN_CHANGE: &str = "\x20   value * 3";
 
+    /// A contract-preserving branch neither fixture class reaches.
+    const UNCOVERED_CHANGE: &str = "\x20   if value == u64::MAX {\n\
+        \x20       value\n\
+        \x20   } else {\n\
+        \x20       value.wrapping_mul(2)\n\
+        \x20   }";
+
     /// The committed body line every change replaces.
     const ORIGINAL_BODY: &str = "\x20   value * 2";
 
@@ -2740,7 +2757,7 @@ mod tests {
 
     mod helper_boundaries {
         use super::super::{
-            Error, build_configuration, configurations, excluded_roots, inventory,
+            Error, absolute_directory, build_configuration, configurations, inventory,
             probe_with_capture, tool_versions, version_token,
         };
         use crate::model::function::PackageName;
@@ -2983,8 +3000,8 @@ mod tests {
         }
 
         #[test]
-        fn excluded_roots_require_an_absolute_model_path() {
-            let error = excluded_roots(Path::new("relative"))
+        fn absolute_directories_require_an_absolute_model_path() {
+            let error = absolute_directory(Path::new("relative"))
                 .expect_err("a relative output root must refuse");
             assert!(matches!(error, Error::Directory { .. }));
         }
@@ -2994,16 +3011,225 @@ mod tests {
         use super::{
             BROKEN_CHANGE, COLLIDING_BODY, COLLIDING_CHANGE, COLLIDING_LIBRARY, CORRECT_CHANGE,
             FEATURE_LIBRARY, FEATURE_MANIFEST, LIBRARY, MANIFEST, ORIGINAL_BODY, PRIVATE_BODY,
-            PRIVATE_CHANGE, PRIVATE_LIBRARY, STRUCT_CHANGE, STRUCT_LIBRARY,
+            PRIVATE_CHANGE, PRIVATE_LIBRARY, STRUCT_CHANGE, STRUCT_LIBRARY, UNCOVERED_CHANGE,
         };
         use crate::cli::Mode;
         use crate::failure::{ExitStatus, FailureClass};
-        use crate::model::task::JobLimit;
-        use crate::pipeline::{Error, Report, Request, run};
+        use crate::model::repository::{AbsolutePath, ToolName, ToolVersions, Version};
+        use crate::model::task::{Capture, JobLimit, Observation};
+        use crate::pipeline::{Error, Report, Request, prepared_run_inputs, run, run_with};
+        use crate::process::{
+            ChildRequest, ChildResult, Completion, Error as ProcessError, Executor, ProcessExecutor,
+        };
         use core::num::NonZeroUsize;
         use fixture_harness::scratch::Repo;
+        use std::fs;
         use std::path::Path;
+        use std::sync::{Arc, Mutex};
         use tempfile::TempDir;
+
+        /// An injected boundary that strictly owns every coverage
+        /// command while preserving real execution for the rest of
+        /// the public pipeline.
+        #[derive(Debug, Clone, Default)]
+        struct PublicCoverage {
+            /// Exact coverage commands in execution order.
+            requests: Arc<Mutex<Vec<ChildRequest>>>,
+        }
+
+        impl PublicCoverage {
+            /// Returns the exact coverage commands after the run.
+            fn requests(&self) -> Vec<ChildRequest> {
+                self.requests
+                    .lock()
+                    .expect("the request lock must remain usable")
+                    .clone()
+            }
+        }
+
+        impl Executor for PublicCoverage {
+            #[expect(
+                clippy::panic,
+                clippy::panic_in_result_fn,
+                clippy::unwrap_in_result,
+                reason = "the strict fake must reject malformed coverage commands immediately"
+            )]
+            fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                if request.rendered() == "cargo llvm-cov --version" {
+                    return Ok(success("cargo-llvm-cov 0.8.7\n"));
+                }
+                if request.rendered() == "rustup run nightly-2026-06-01 rustc --version" {
+                    return Ok(success("rustc 1.98.0-nightly (14210df0e 2026-05-31)\n"));
+                }
+                if request.program != "cargo"
+                    || request.arguments.first().map(String::as_str) != Some("llvm-cov")
+                {
+                    return ProcessExecutor.execute(request);
+                }
+                let [
+                    llvm_cov,
+                    branch,
+                    json,
+                    output_path,
+                    report,
+                    nextest,
+                    ignore_filter,
+                    no_fail_fast,
+                    expression,
+                    _filter,
+                ] = request.arguments.as_slice()
+                else {
+                    panic!("unexpected coverage command: {}", request.rendered());
+                };
+                assert_eq!(
+                    [
+                        llvm_cov.as_str(),
+                        branch.as_str(),
+                        json.as_str(),
+                        output_path.as_str(),
+                        nextest.as_str(),
+                        ignore_filter.as_str(),
+                        no_fail_fast.as_str(),
+                        expression.as_str(),
+                    ],
+                    [
+                        "llvm-cov",
+                        "--branch",
+                        "--json",
+                        "--output-path",
+                        "nextest",
+                        "--ignore-default-filter",
+                        "--no-fail-fast",
+                        "-E",
+                    ]
+                );
+                self.requests
+                    .lock()
+                    .expect("the request lock must remain usable")
+                    .push(request.clone());
+                let source = request.directory.join("src/lib.rs");
+                let body = fs::read_to_string(&source)
+                    .expect("the strict coverage fixture source must be readable");
+                let export = coverage_export(&source, body.contains("u64::MAX"));
+                fs::write(report, export).expect("the arranged coverage report must be writable");
+                Ok(success(&request.rendered()))
+            }
+        }
+
+        #[derive(Debug)]
+        struct RefusingPreflight;
+
+        impl Executor for RefusingPreflight {
+            fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                if request.rendered() == "rustc --version" {
+                    return Err(ProcessError::Spawn {
+                        command: request.rendered(),
+                        detail: "refused preflight".to_owned(),
+                    });
+                }
+                ProcessExecutor.execute(request)
+            }
+        }
+
+        /// One successful child with exact bounded standard output.
+        fn success(stdout: &str) -> ChildResult {
+            let total = stdout.len().try_into().expect("the output length must fit");
+            ChildResult {
+                completion: Completion::Succeeded,
+                observation: Observation::captured(
+                    Capture::new(stdout, total).expect("the output capture must build"),
+                    Capture::empty(),
+                ),
+            }
+        }
+
+        #[test]
+        fn preserves_each_prepared_run_input_refusal() {
+            let versions = || {
+                ToolVersions::new(vec![(
+                    ToolName::Rustc,
+                    Version::parse("1.97.0").expect("the version must parse"),
+                )])
+                .expect("the tool table must build")
+            };
+            let owned = || AbsolutePath::parse("/owned").expect("the owned path must parse");
+
+            let tooling = prepared_run_inputs(
+                Err(Error::Tooling {
+                    detail: "refused tools".to_owned(),
+                }),
+                Ok(owned()),
+            )
+            .expect_err("a tool refusal must stop preparation");
+            let directory = prepared_run_inputs(
+                Ok(versions()),
+                Err(Error::Directory {
+                    directory: "relative".to_owned(),
+                }),
+            )
+            .expect_err("a directory refusal must stop preparation");
+
+            assert!(matches!(tooling, Error::Tooling { .. }));
+            assert!(matches!(directory, Error::Directory { .. }));
+        }
+
+        #[test]
+        fn preserves_a_public_coverage_preflight_refusal() {
+            let repo = witness();
+
+            let error = run_with(RefusingPreflight, &coverage_request(), repo.path())
+                .expect_err("a refused coverage preflight must stop the invocation");
+
+            assert!(matches!(error, Error::Tooling { .. }));
+        }
+
+        #[test]
+        fn refuses_public_mutation_before_snapshot_construction() {
+            let repo = witness();
+            let mutation = Request {
+                mode: Mode::Mutation,
+                ..request()
+            };
+
+            let error = run(&mutation, repo.path())
+                .expect_err("unimplemented mutation must stop the invocation");
+
+            assert_eq!(
+                error,
+                Error::Unimplemented {
+                    mode: Mode::Mutation
+                }
+            );
+        }
+
+        /// A truthful synthetic export for the exact fixture source.
+        fn coverage_export(source: &Path, uncovered: bool) -> String {
+            let (branches, segments, regions) = if uncovered {
+                (
+                    "[6,8,6,25,0,1,0,0,4]",
+                    "[5,1,1,true,true,false],[7,9,0,true,true,false],\
+                     [7,14,0,false,false,false],[11,2,0,false,false,false]",
+                    "[7,9,7,14,0,0,0,0]",
+                )
+            } else {
+                (
+                    "",
+                    "[5,1,1,true,true,false],[7,2,0,false,false,false]",
+                    "[5,1,7,2,1,0,0,0]",
+                )
+            };
+            format!(
+                r#"{{"data":[{{"files":[{{"branches":[],"mcdc_records":[],
+                "expansions":[],"filename":"{}","segments":[{segments}],
+                "summary":{{}}}}],"functions":[{{"branches":[{branches}],
+                "mcdc_records":[],"count":1,"filenames":["{}"],
+                "name":"double","regions":[{regions}]}}],"totals":{{}}}}],
+                "type":"llvm.coverage.json.export","version":"3.1.0",
+                "cargo_llvm_cov":{{}}}}"#,
+                source.display(),
+                source.display(),
+            )
+        }
 
         /// A scratch repository holding the committed fixture package.
         fn witness() -> Repo {
@@ -3034,6 +3260,15 @@ mod tests {
             rewritten(repo, LIBRARY, ORIGINAL_BODY, body).expect("the invocation must complete")
         }
 
+        /// Rewrites the fixture and runs coverage over the dirty checkout.
+        fn covered_change(repo: &Repo, body: &str) -> (Report, Vec<ChildRequest>) {
+            write(repo, &LIBRARY.replace(ORIGINAL_BODY, body));
+            let executor = PublicCoverage::default();
+            let report = run_with(executor.clone(), &coverage_request(), repo.path())
+                .expect("the coverage invocation must complete");
+            (report, executor.requests())
+        }
+
         /// Rewrites one library's body line and runs the default mode
         /// over the resulting dirty checkout.
         fn rewritten(repo: &Repo, library: &str, from: &str, to: &str) -> Result<Report, Error> {
@@ -3056,6 +3291,14 @@ mod tests {
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job is valid"),
                 fail_fast: false,
                 verbose: false,
+            }
+        }
+
+        /// The coverage-mode request used by the public wiring witness.
+        fn coverage_request() -> Request {
+            Request {
+                mode: Mode::Coverage,
+                ..request()
             }
         }
 
@@ -3096,14 +3339,14 @@ mod tests {
         }
 
         #[test]
-        fn refuses_an_unimplemented_mode_before_touching_the_repository() {
-            let mut unsupported = request();
-            unsupported.mode = Mode::Coverage;
+        fn coverage_reaches_repository_preflight() {
+            let mut coverage = request();
+            coverage.mode = Mode::Coverage;
 
-            let error = run(&unsupported, Path::new("/absent/repository"))
-                .expect_err("an unimplemented mode must refuse before preflight");
+            let error = run(&coverage, Path::new("/absent/repository"))
+                .expect_err("an absent repository must refuse coverage preflight");
 
-            assert!(matches!(error, Error::Unimplemented { .. }));
+            assert!(matches!(error, Error::Preflight { .. }));
         }
 
         #[test]
@@ -3378,6 +3621,123 @@ mod tests {
                 "JSONL must remain unpolluted: {}",
                 report.events
             );
+        }
+
+        #[test]
+        fn runs_an_empty_coverage_selection_through_the_public_pipeline() {
+            let repo = witness();
+            repo.write_file("README.md", "coverage witness\n")
+                .expect("the change must be written");
+
+            let report = run(&coverage_request(), repo.path())
+                .expect("the coverage invocation must complete");
+
+            assert_eq!(report.status, ExitStatus::Success);
+            assert!(
+                report.events.contains("\"mode\":\"coverage\"")
+                    && report.events.contains("\"verdict\":\"empty_selection\"")
+                    && report
+                        .events
+                        .lines()
+                        .all(|line| line.starts_with('{') && line.ends_with('}')),
+                "stdout must remain coverage JSONL: {}",
+                report.events
+            );
+            assert!(
+                report
+                    .summary
+                    .starts_with("rust-test-isolator: coverage after tree ")
+                    && report
+                        .summary
+                        .contains("produced 0 report(s) for 0 task(s)\n"),
+                "stderr must retain the coverage carrier: {}",
+                report.summary
+            );
+        }
+
+        #[test]
+        fn verifies_one_changed_function_in_two_coverage_tasks() {
+            let repo = witness();
+
+            let (report, requests) = covered_change(&repo, CORRECT_CHANGE);
+
+            let events: Vec<_> = report.events.lines().collect();
+            let report_paths: Vec<_> = report
+                .summary
+                .lines()
+                .filter(|line| line.starts_with("rust-test-isolator: coverage report "))
+                .collect();
+            assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+            assert_eq!(events.len(), 3, "two tasks plus one run summary");
+            assert!(
+                events
+                    .iter()
+                    .all(|line| line.starts_with('{') && line.ends_with('}')),
+                "coverage stdout must remain JSONL: {}",
+                report.events
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|line| line.contains("\"event\":\"task_observation\""))
+                    .count(),
+                2
+            );
+            assert!(
+                report.events.contains("\"task_kind\":\"coverage-unit\"")
+                    && report
+                        .events
+                        .contains("\"task_kind\":\"coverage-property\"")
+                    && report.summary.matches("coverage command").count() == 2
+                    && report.summary.matches("source-level union").count() == 2
+                    && report.summary.contains("tests::double::doubles_two")
+                    && report
+                        .summary
+                        .contains("proptests::double::doubles_every_small_value"),
+                "both isolated classes must retain reports: {}",
+                report.summary
+            );
+            assert_eq!(report_paths.len(), 2);
+            assert_ne!(report_paths.first(), report_paths.get(1));
+            assert_eq!(requests.len(), 2);
+        }
+
+        #[test]
+        fn reports_every_uncovered_branch_from_both_coverage_tasks() {
+            let repo = witness();
+
+            let (report, requests) = covered_change(&repo, UNCOVERED_CHANGE);
+
+            let events: Vec<_> = report.events.lines().collect();
+            let report_paths: Vec<_> = report
+                .summary
+                .lines()
+                .filter(|line| line.starts_with("rust-test-isolator: coverage report "))
+                .collect();
+            assert_eq!(
+                report.status,
+                ExitStatus::Failed(FailureClass::Verification)
+            );
+            assert_eq!(events.len(), 3);
+            assert!(
+                events
+                    .first()
+                    .is_some_and(|line| line.contains("\"task_kind\":\"coverage-unit\""))
+            );
+            assert!(
+                events
+                    .get(1)
+                    .is_some_and(|line| line.contains("\"task_kind\":\"coverage-property\""))
+            );
+            assert!(
+                events
+                    .get(2)
+                    .is_some_and(|line| line.contains("\"event\":\"run_summary\""))
+            );
+            assert_eq!(report.summary.matches("coverage report").count(), 2);
+            assert_eq!(report_paths.len(), 2);
+            assert_ne!(report_paths.first(), report_paths.get(1));
+            assert_eq!(requests.len(), 2);
         }
     }
 

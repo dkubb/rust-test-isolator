@@ -1584,7 +1584,7 @@ eight
                     location: location((7, 1), (7, 2)),
                 }
                 .to_string(),
-                "7:1-7:2 uncovered region"
+                "7:1-7:2 uncovered region count=0"
             );
         }
 
@@ -2055,8 +2055,8 @@ eight
                 "the coverage verdict is a source-level union over 1 generated function; \
                  it does not establish an individual verdict for any generated function, \
                  monomorphization, or instance\n\
-                 /repo/src/lib.rs:1:1-1:2 uncovered line\n\
-                 /repo/src/lib.rs:1:1-1:2 uncovered region\n",
+                 /repo/src/lib.rs:1:1-1:2 uncovered line count=0\n\
+                 /repo/src/lib.rs:1:1-1:2 uncovered region count=0\n",
                 "the report must render every exact location"
             );
             assert!(
@@ -2216,8 +2216,8 @@ eight
                 "the coverage verdict is a source-level union over 1 generated function; \
                  it does not establish an individual verdict for any generated function, \
                  monomorphization, or instance\n\
-                 /repo/src/lib.rs:3:2-7:4 uncovered function\n\
-                 /repo/src/lib.rs:3:1-5:2 uncovered region\n"
+                 /repo/src/lib.rs:3:2-7:4 uncovered function count=0\n\
+                 /repo/src/lib.rs:3:1-5:2 uncovered region count=0\n"
             );
         }
 
