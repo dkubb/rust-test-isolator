@@ -55,11 +55,13 @@ use crate::process::{
     self, Cancellation, ChildRequest, ChildResult, Completion, Executor, StdoutCapture,
     cargo_environment,
 };
+use crate::scheduler::RunnerFailure;
 use core::error;
 use core::fmt;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// The program every coverage invocation runs through.
 pub const PROGRAM: &str = "cargo";
@@ -303,6 +305,70 @@ pub(crate) struct CoverageExecution {
     plan: CoveragePlan,
     /// One isolated context and exact target span per planned task.
     inputs: BTreeMap<TaskId, (Context, TargetSpan)>,
+}
+
+/// One task's human report and exact child/export coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the next C0 atom wires the coverage runner")
+)]
+pub(crate) struct TaskReport {
+    /// The exact child command that produced the report.
+    command: String,
+    /// The task-owned export path.
+    report: PathBuf,
+    /// The source-level human rendering.
+    summary: String,
+}
+
+/// Schedules one sealed coverage execution and retains every report.
+#[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the next C0 atom wires the coverage runner")
+)]
+pub(crate) struct CoverageRunner<E> {
+    /// The plan, capability, contexts, and target spans.
+    execution: CoverageExecution,
+    /// The child boundary every task runs through.
+    executor: E,
+    /// Completed human reports keyed by canonical task identity.
+    reports: Mutex<BTreeMap<TaskId, TaskReport>>,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the next C0 atom wires the coverage runner")
+)]
+impl<E> CoverageRunner<E> {
+    /// Builds one runner over a complete sealed execution.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(execution: CoverageExecution, executor: E) -> Self {
+        Self {
+            execution,
+            executor,
+            reports: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Every completed report in canonical task order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal refusal if a panicking worker poisoned the
+    /// report collection.
+    #[inline]
+    pub(crate) fn reports(&self) -> Result<Vec<(TaskId, TaskReport)>, RunnerFailure> {
+        let reports = self.reports.lock().map_err(|_poisoned| {
+            RunnerFailure::new(
+                FailureClass::Internal,
+                "the coverage report lock was poisoned",
+            )
+        })?;
+        Ok(reports.clone().into_iter().collect())
+    }
 }
 
 #[cfg_attr(
@@ -1261,6 +1327,63 @@ mod tests {
         }
     }
 
+    mod reports {
+        use super::super::{CoverageExecution, CoverageRunner};
+        use super::{absolute, context, plan};
+        use crate::coverage::TargetSpan;
+        use crate::failure::FailureClass;
+        use crate::scheduler::RunnerFailure;
+        use std::thread;
+        use tempfile::tempdir;
+
+        #[expect(
+            clippy::panic,
+            reason = "the test must poison the report lock to exercise its refusal"
+        )]
+        #[test]
+        fn refuses_a_poisoned_collection() {
+            let root = tempdir().expect("the temporary root must build");
+            let plan = plan();
+            let entries = plan
+                .plan()
+                .tasks()
+                .iter()
+                .zip([root.path().join("property"), root.path().join("unit")])
+                .map(|(task, task_root)| {
+                    let file = absolute("/workspace/src/lib.rs");
+                    let target = TargetSpan::of(file, &"x".repeat(32), task.target().id().span)
+                        .expect("the target span must build");
+                    (task.id().clone(), context(task_root), target)
+                })
+                .collect();
+            let execution =
+                CoverageExecution::new(plan, entries).expect("the execution must build");
+            let runner = CoverageRunner::new(execution, ());
+            thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let _guard = runner
+                            .reports
+                            .lock()
+                            .expect("the report lock must begin usable");
+                        panic!("poison the report lock");
+                    })
+                    .join()
+                    .expect_err("the arranged worker must panic");
+            });
+            let expected = RunnerFailure::new(
+                FailureClass::Internal,
+                "the coverage report lock was poisoned",
+            );
+
+            let error = runner
+                .reports()
+                .expect_err("a poisoned report collection must be refused");
+
+            assert_eq!(error, expected);
+        }
+    }
+
     #[expect(
         clippy::panic,
         reason = "let-else destructuring in tests refuses with a panic by design"
@@ -1512,7 +1635,7 @@ mod tests {
     }
 
     mod coverage_execution {
-        use super::super::{Context, CoverageExecution, Error};
+        use super::super::{Context, CoverageExecution, CoverageRunner, Error};
         use super::{absolute, context, plan};
         use crate::coverage::TargetSpan;
         use crate::model::task::TaskId;
@@ -1611,6 +1734,22 @@ mod tests {
                 .expect_err("shared artifacts must fail before execution");
 
             assert_eq!(error, expected);
+        }
+
+        #[test]
+        fn starts_with_no_task_reports() {
+            let root = tempdir().expect("the temporary root must build");
+            let plan = plan();
+            let roots = [root.path().join("property"), root.path().join("unit")];
+            let entries = inputs(&plan, &roots);
+            let execution = CoverageExecution::new(plan, entries).expect("execution must build");
+            let runner = CoverageRunner::new(execution, ());
+
+            let reports = runner.reports().expect("the reports must remain readable");
+
+            assert_eq!(runner.execution.plan().plan().len(), 2);
+            assert_eq!(runner.executor, ());
+            assert!(reports.is_empty());
         }
     }
 
