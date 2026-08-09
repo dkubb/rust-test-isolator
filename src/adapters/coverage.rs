@@ -46,7 +46,7 @@ use crate::contracts::selection::{self, IGNORE_DEFAULT_FILTER, render};
 use crate::coverage::{self as coverage_model, TargetSpan};
 use crate::failure::FailureClass;
 use crate::model::contract::TestId;
-use crate::model::repository::AbsolutePath;
+use crate::model::repository::{AbsolutePath, ObjectId};
 use crate::model::task::{
     Diagnostic, FailedExit, Observation, Task, TaskFailure, TaskId, TaskOutcome, TaskScope,
     TerminalState, Withheld,
@@ -302,6 +302,8 @@ pub(crate) enum TaskResult {
     expect(dead_code, reason = "the next C0 atom schedules this sealed execution")
 )]
 pub(crate) struct CoverageExecution {
+    /// The exact captured after tree every target span derives from.
+    after_tree: ObjectId,
     /// The sole plan and capability this execution borrows.
     plan: CoveragePlan,
     /// One isolated context and exact target span per planned task.
@@ -527,7 +529,11 @@ impl CoverageExecution {
     /// Returns an error when the input identities differ from the
     /// plan or any two tasks share an artifact root.
     #[inline]
-    fn new(plan: CoveragePlan, entries: Vec<(TaskId, Context, TargetSpan)>) -> Result<Self, Error> {
+    fn new(
+        after_tree: ObjectId,
+        plan: CoveragePlan,
+        entries: Vec<(TaskId, Context, TargetSpan)>,
+    ) -> Result<Self, Error> {
         let expected = plan.plan().tasks();
         if entries.len() != expected.len() {
             return Err(Error::InvalidTopology {
@@ -557,7 +563,18 @@ impl CoverageExecution {
                 });
             }
         }
-        Ok(Self { plan, inputs })
+        Ok(Self {
+            after_tree,
+            plan,
+            inputs,
+        })
+    }
+
+    /// The exact captured after tree every target span names.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn after_tree(&self) -> ObjectId {
+        self.after_tree
     }
 
     /// The sole sealed coverage plan for this execution.
@@ -1479,6 +1496,7 @@ mod tests {
         use super::{absolute, context, plan};
         use crate::coverage::TargetSpan;
         use crate::failure::FailureClass;
+        use crate::model::repository::ObjectId;
         use crate::scheduler::RunnerFailure;
         use std::thread;
         use tempfile::tempdir;
@@ -1503,8 +1521,10 @@ mod tests {
                     (task.id().clone(), context(task_root), target)
                 })
                 .collect();
-            let execution =
-                CoverageExecution::new(plan, entries).expect("the execution must build");
+            let after_tree = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .expect("the after tree must parse");
+            let execution = CoverageExecution::new(after_tree, plan, entries)
+                .expect("the execution must build");
             let runner = CoverageRunner::new(execution, ());
             thread::scope(|scope| {
                 scope
@@ -1788,6 +1808,7 @@ mod tests {
         use super::{absolute, context, expected_request, foreign_task, observation, plan, task};
         use crate::coverage::TargetSpan;
         use crate::failure::FailureClass;
+        use crate::model::repository::ObjectId;
         use crate::model::task::{
             Diagnostic, FailedExit, Task, TaskFailure, TaskId, TerminalState, Withheld,
         };
@@ -1819,6 +1840,12 @@ mod tests {
             generated function; it does not establish an individual verdict for any generated \
             function, monomorphization, or instance\n\
             every enforced coverage item in the target's span executed\n";
+
+        /// The exact after tree all arranged sources belong to.
+        fn after_tree() -> ObjectId {
+            ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .expect("the after tree must parse")
+        }
 
         /// A thread-safe executor writing one covered export per request.
         struct Concurrent {
@@ -1911,8 +1938,8 @@ mod tests {
             let plan = plan();
             let roots = [root.path().join("property"), root.path().join("unit")];
             let entries = inputs(&plan, &roots);
-            let execution =
-                CoverageExecution::new(plan, entries).expect("the execution must build");
+            let execution = CoverageExecution::new(after_tree(), plan, entries)
+                .expect("the execution must build");
             let runner = CoverageRunner::new(execution, CoverageFixtureExecutor { result, export });
             (root, runner, task(true))
         }
@@ -2083,9 +2110,10 @@ mod tests {
                 .collect();
             let entries = inputs(&plan, &roots);
 
-            let execution =
-                CoverageExecution::new(plan, entries).expect("disjoint planned inputs must build");
+            let execution = CoverageExecution::new(after_tree(), plan, entries)
+                .expect("disjoint planned inputs must build");
 
+            assert_eq!(execution.after_tree(), after_tree());
             assert_eq!(execution.plan().plan().len(), 2);
             assert!(
                 task_ids.iter().all(|task| execution.input(task).is_some()),
@@ -2106,7 +2134,7 @@ mod tests {
                 detail: "the execution inputs do not match the coverage plan",
             };
 
-            let result = CoverageExecution::new(plan, entries);
+            let result = CoverageExecution::new(after_tree(), plan, entries);
 
             assert_eq!(result, Err(expected));
         }
@@ -2127,7 +2155,7 @@ mod tests {
                 detail: "the execution inputs do not match the coverage plan",
             };
 
-            let result = CoverageExecution::new(plan, entries);
+            let result = CoverageExecution::new(after_tree(), plan, entries);
 
             assert_eq!(result, Err(expected));
         }
@@ -2142,7 +2170,7 @@ mod tests {
                 detail: "two coverage tasks share an artifact root",
             };
 
-            let error = CoverageExecution::new(plan, entries)
+            let error = CoverageExecution::new(after_tree(), plan, entries)
                 .expect_err("shared artifacts must fail before execution");
 
             assert_eq!(error, expected);
@@ -2154,7 +2182,8 @@ mod tests {
             let plan = plan();
             let roots = [root.path().join("property"), root.path().join("unit")];
             let entries = inputs(&plan, &roots);
-            let execution = CoverageExecution::new(plan, entries).expect("execution must build");
+            let execution =
+                CoverageExecution::new(after_tree(), plan, entries).expect("execution must build");
             let runner = CoverageRunner::new(execution, ());
 
             let reports = runner.reports().expect("the reports must remain readable");
@@ -2170,7 +2199,8 @@ mod tests {
             let plan = plan();
             let roots = [root.path().join("property"), root.path().join("unit")];
             let entries = inputs(&plan, &roots);
-            let execution = CoverageExecution::new(plan, entries).expect("execution must build");
+            let execution =
+                CoverageExecution::new(after_tree(), plan, entries).expect("execution must build");
             let runner = CoverageRunner::new(
                 execution,
                 Concurrent {
@@ -2228,7 +2258,8 @@ mod tests {
             let plan = plan();
             let roots = [root.path().join("property"), root.path().join("unit")];
             let entries = inputs(&plan, &roots);
-            let execution = CoverageExecution::new(plan, entries).expect("execution must build");
+            let execution =
+                CoverageExecution::new(after_tree(), plan, entries).expect("execution must build");
             let exit = FailedExit::Code {
                 code: NonZeroU8::MIN,
             };
@@ -2276,7 +2307,8 @@ mod tests {
             let plan = plan();
             let roots = [root.path().join("property"), root.path().join("unit")];
             let entries = inputs(&plan, &roots);
-            let execution = CoverageExecution::new(plan, entries).expect("execution must build");
+            let execution =
+                CoverageExecution::new(after_tree(), plan, entries).expect("execution must build");
             let runner = CoverageRunner::new(
                 execution,
                 Concurrent {
