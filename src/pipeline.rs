@@ -1275,6 +1275,44 @@ fn exact_tool_versions(probes: Vec<ToolProbe>, mode: &str) -> Result<ToolVersion
     })
 }
 
+/// The exact raw tool evidence mutation planning will require.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "mutation remains typed unimplemented until listing attribution is sealed"
+    )
+)]
+fn mutation_tool_versions(
+    executor: &dyn Executor,
+    directory: &Path,
+) -> Result<ToolVersions, Error> {
+    let probes = vec![
+        exact_tool_probe(
+            executor,
+            directory,
+            "rustc",
+            vec!["--version".to_owned()],
+            ToolName::Rustc,
+        )?,
+        exact_tool_probe(
+            executor,
+            directory,
+            "cargo",
+            vec!["nextest".to_owned(), "--version".to_owned()],
+            ToolName::CargoNextest,
+        )?,
+        exact_tool_probe(
+            executor,
+            directory,
+            "cargo",
+            vec!["mutants".to_owned(), "--version".to_owned()],
+            ToolName::CargoMutants,
+        )?,
+    ];
+    exact_tool_versions(probes, "mutation")
+}
+
 /// Selects the complete tool preflight for one verification mode.
 fn preflight_tool_versions(
     mode: Mode,
@@ -1426,7 +1464,7 @@ mod tests {
     )]
     mod coverage_tool_versions {
         use super::super::{
-            Error, coverage_tool_versions, exact_tool_versions, preflight_tool_versions,
+            Error, exact_tool_versions, mutation_tool_versions, preflight_tool_versions,
         };
         use crate::cli::Mode;
         use crate::model::repository::{ToolName, ToolProbe};
@@ -1466,6 +1504,7 @@ mod tests {
                     "rustc --version" => self.rustc,
                     "cargo nextest --version" => "cargo-nextest 0.9.122\n",
                     "cargo llvm-cov --version" => "cargo-llvm-cov 0.8.7\n",
+                    "cargo mutants --version" => "cargo-mutants 27.1.0\n",
                     "rustup run nightly-2026-06-01 rustc --version" => {
                         "rustc 1.98.0-nightly (14210df0e 2026-05-31)\n"
                     }
@@ -1552,58 +1591,6 @@ mod tests {
         }
 
         #[test]
-        fn refuses_a_malformed_exact_tool_identity() {
-            let directory = PathBuf::from("/workspace");
-            let executor = Probes {
-                requests: RefCell::new(Vec::new()),
-                rustc: "rustc\n",
-                refuses: None,
-            };
-
-            let error = coverage_tool_versions(&executor, &directory)
-                .expect_err("a malformed exact identity must refuse the preflight");
-
-            assert!(matches!(error, Error::Tooling { .. }));
-            assert_eq!(executor.requests.into_inner().len(), 1);
-        }
-
-        #[test]
-        fn refuses_an_incoherent_exact_coverage_tool_set() {
-            let compiler = ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
-                .expect("the compiler probe must parse");
-
-            let error = exact_tool_versions(vec![compiler.clone(), compiler], "coverage")
-                .expect_err("duplicate exact probes must refuse");
-
-            assert!(matches!(error, Error::Tooling { .. }));
-            assert!(error.to_string().contains("exact coverage tool table"));
-        }
-
-        #[test]
-        fn preserves_each_coverage_probe_process_refusal() {
-            let commands = [
-                "rustc --version",
-                "cargo nextest --version",
-                "cargo llvm-cov --version",
-                "rustup run nightly-2026-06-01 rustc --version",
-            ];
-
-            for (index, command) in commands.into_iter().enumerate() {
-                let executor = Probes {
-                    requests: RefCell::new(Vec::new()),
-                    rustc: "rustc 1.97.0 (2d8144b78 2026-07-07)\n",
-                    refuses: Some(command),
-                };
-
-                let error = coverage_tool_versions(&executor, &PathBuf::from("/workspace"))
-                    .expect_err("the arranged process refusal must stop preflight");
-
-                assert!(matches!(error, Error::Tooling { .. }));
-                assert_eq!(executor.requests.into_inner().len(), index + 1);
-            }
-        }
-
-        #[test]
         fn keeps_existing_pins_for_test_mode() {
             let directory = PathBuf::from("/workspace");
             let executor = Probes {
@@ -1656,6 +1643,132 @@ mod tests {
                 })
             );
             assert!(executor.requests.into_inner().is_empty());
+        }
+
+        #[test]
+        fn refuses_a_malformed_exact_tool_identity() {
+            let directory = PathBuf::from("/workspace");
+            let executor = Probes {
+                requests: RefCell::new(Vec::new()),
+                rustc: "rustc\n",
+                refuses: None,
+            };
+
+            let error = preflight_tool_versions(Mode::Coverage, &executor, &directory)
+                .expect_err("a malformed exact identity must refuse the preflight");
+
+            assert!(matches!(error, Error::Tooling { .. }));
+            assert_eq!(executor.requests.into_inner().len(), 1);
+        }
+
+        #[test]
+        fn refuses_an_incoherent_exact_coverage_tool_set() {
+            let compiler = ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                .expect("the compiler probe must parse");
+
+            let error = exact_tool_versions(vec![compiler.clone(), compiler], "coverage")
+                .expect_err("duplicate exact probes must refuse");
+
+            assert!(matches!(error, Error::Tooling { .. }));
+            assert!(error.to_string().contains("exact coverage tool table"));
+        }
+
+        #[test]
+        fn preserves_each_coverage_probe_process_refusal() {
+            let commands = [
+                "rustc --version",
+                "cargo nextest --version",
+                "cargo llvm-cov --version",
+                "rustup run nightly-2026-06-01 rustc --version",
+            ];
+
+            for (index, command) in commands.into_iter().enumerate() {
+                let executor = Probes {
+                    requests: RefCell::new(Vec::new()),
+                    rustc: "rustc 1.97.0 (2d8144b78 2026-07-07)\n",
+                    refuses: Some(command),
+                };
+
+                let error = preflight_tool_versions(
+                    Mode::Coverage,
+                    &executor,
+                    &PathBuf::from("/workspace"),
+                )
+                .expect_err("the arranged process refusal must stop preflight");
+
+                assert!(matches!(error, Error::Tooling { .. }));
+                assert_eq!(executor.requests.into_inner().len(), index + 1);
+            }
+        }
+
+        #[test]
+        fn preserves_each_mutation_probe_process_refusal() {
+            let commands = [
+                "rustc --version",
+                "cargo nextest --version",
+                "cargo mutants --version",
+            ];
+
+            for (index, command) in commands.into_iter().enumerate() {
+                let executor = Probes {
+                    requests: RefCell::new(Vec::new()),
+                    rustc: "rustc 1.97.0 (2d8144b78 2026-07-07)\n",
+                    refuses: Some(command),
+                };
+
+                let error = mutation_tool_versions(&executor, &PathBuf::from("/workspace"))
+                    .expect_err("the arranged process refusal must stop preflight");
+
+                assert!(matches!(error, Error::Tooling { .. }));
+                assert_eq!(executor.requests.into_inner().len(), index + 1);
+            }
+        }
+
+        #[test]
+        fn retains_the_exact_mutation_tool_set_before_mode_wiring() {
+            let directory = PathBuf::from("/workspace");
+            let executor = Probes {
+                requests: RefCell::new(Vec::new()),
+                rustc: "rustc 1.97.0 (2d8144b78 2026-07-07)\n",
+                refuses: None,
+            };
+            let expected_requests = vec![
+                ChildRequest {
+                    program: "rustc".to_owned(),
+                    arguments: vec!["--version".to_owned()],
+                    directory: directory.clone(),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                },
+                ChildRequest {
+                    program: "cargo".to_owned(),
+                    arguments: vec!["nextest".to_owned(), "--version".to_owned()],
+                    directory: directory.clone(),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                },
+                ChildRequest {
+                    program: "cargo".to_owned(),
+                    arguments: vec!["mutants".to_owned(), "--version".to_owned()],
+                    directory: directory.clone(),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                },
+            ];
+
+            let versions = mutation_tool_versions(&executor, &directory)
+                .expect("the exact mutation probes must build a table");
+
+            assert_eq!(*executor.requests.borrow(), expected_requests);
+            assert!(versions.exact(ToolName::Rustc).is_some());
+            assert!(versions.exact(ToolName::CargoNextest).is_some());
+            assert_eq!(
+                versions.exact(ToolName::CargoMutants),
+                Some(
+                    &ToolProbe::parse(ToolName::CargoMutants, "cargo-mutants 27.1.0")
+                        .expect("the expected cargo-mutants probe must parse")
+                )
+            );
         }
     }
 
