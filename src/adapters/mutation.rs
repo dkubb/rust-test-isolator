@@ -9,7 +9,7 @@
     reason = "items follow the pinned schema; private raw names are self-describing"
 )]
 
-use crate::model::function::{Identifier, PackageName};
+use crate::model::function::{Identifier, PackageName, TargetFunction};
 use crate::model::repository::RepositoryPath;
 use crate::model::task::{FailedExit, Observation, SourceLocation, SourcePosition};
 use crate::process::{self, ChildRequest, ChildResult, Completion, Executor, StdoutCapture};
@@ -138,6 +138,16 @@ impl Candidate {
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Whether every structured attribution field names this target.
+    #[inline]
+    #[must_use]
+    pub fn matches(&self, target: &TargetFunction, location: SourceLocation) -> bool {
+        self.package == target.key().target.package
+            && self.file == target.id().file
+            && self.function == target.key().name
+            && self.function_span == location
     }
 }
 
@@ -310,6 +320,7 @@ struct RawPosition {
 #[cfg(test)]
 #[expect(
     clippy::expect_used,
+    clippy::single_call_fn,
     clippy::unwrap_in_result,
     reason = "tests fail by panicking; the harness reports the message"
 )]
@@ -318,11 +329,18 @@ mod tests {
         Candidate, Error as MutationError, RawCandidate, RawFunction, RawPosition, RawSpan, list,
         parse,
     };
+    use crate::model::function::{
+        CargoTarget, CfgActivity, FunctionId, FunctionKey, Identifier, ModulePath, Owner,
+        PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
+    };
+    use crate::model::repository::RepositoryPath;
     use crate::model::task::{Capture, Observation};
     use crate::process::{ChildRequest, ChildResult, Completion, Error, Executor};
     use core::cell::RefCell;
 
+    const ATTRIBUTION_JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":1,"column":1},"end":{"line":3,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:2:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":2,"column":5},"end":{"line":2,"column":6}}}]"#;
     const JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":4,"column":1},"end":{"line":10,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:6:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":6,"column":5},"end":{"line":9,"column":10}}}]"#;
+    const SOURCE: &str = "pub fn double_until() -> u64 {\n    0\n}\n";
 
     fn raw_candidate() -> RawCandidate {
         RawCandidate {
@@ -760,6 +778,52 @@ mod tests {
                         .to_owned(),
                 })
             );
+        }
+    }
+
+    fn target() -> TargetFunction {
+        let key = FunctionKey {
+            target: CargoTarget {
+                package: PackageName::parse("alpha").expect("the package must parse"),
+                name: TargetName::parse("alpha").expect("the target must parse"),
+                kind: TargetKind::Library,
+            },
+            module_path: ModulePath::default(),
+            owner: Owner::Free,
+            name: Identifier::parse("double_until").expect("the name must parse"),
+        };
+        let length = SOURCE
+            .len()
+            .wrapping_sub(1)
+            .try_into()
+            .expect("the source length must fit");
+        let id = FunctionId {
+            key,
+            file: RepositoryPath::parse("alpha/src/lib.rs").expect("the path must parse"),
+            span: SourceRange::new(0, length).expect("the span must build"),
+        };
+        TargetFunction::new(id, Visibility::PublicContract, &CfgActivity::Active)
+            .expect("the active target must build")
+    }
+
+    mod candidate_matches {
+        use super::{ATTRIBUTION_JSON, parse, target};
+        use crate::model::task::{SourceLocation, SourcePosition};
+
+        #[test]
+        fn matches_every_structured_target_field() {
+            let candidates = parse(ATTRIBUTION_JSON).expect("the attribution fixture must parse");
+            let candidate = candidates.first().expect("one candidate must exist");
+            let target = target();
+            let location = SourceLocation::new(
+                SourcePosition::new(1, 1).expect("the start must build"),
+                SourcePosition::new(3, 2).expect("the end must build"),
+            )
+            .expect("the location must build");
+
+            let matches = candidate.matches(&target, location);
+
+            assert!(matches);
         }
     }
 }
