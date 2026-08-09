@@ -297,6 +297,35 @@ struct CoverageDispatch {
     reports: Vec<(TaskId, TaskReport)>,
 }
 
+/// The complete terminal evidence produced by one verification mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the next C0 atom renders mode outcomes")
+)]
+enum ModeDispatch {
+    /// Default isolated nextest outcomes.
+    Test(Vec<TaskOutcome>),
+    /// Coverage outcomes with their exact reports and captured tree.
+    Coverage(CoverageDispatch),
+}
+
+impl ModeDispatch {
+    /// Every terminal task in canonical plan order.
+    #[inline]
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the next C0 atom renders mode outcomes")
+    )]
+    fn outcomes(&self) -> &[TaskOutcome] {
+        match self {
+            Self::Test(outcomes) => outcomes,
+            Self::Coverage(dispatch) => &dispatch.outcomes,
+        }
+    }
+}
+
 /// The command-line inputs one invocation runs under.
 #[expect(
     clippy::exhaustive_structs,
@@ -672,6 +701,39 @@ where
     coverage_dispatch(executor, captured.snapshot(), workspace, owned, plan)
 }
 
+/// Dispatches one mode from already captured and preflighted inputs.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the next C0 atom renders mode outcomes")
+)]
+fn verified_mode(
+    executor: ProcessExecutor,
+    captured: &CapturedDiscovery<'_>,
+    inventory: &TestInventory,
+    versions: &ToolVersions,
+    workspace: &AbsolutePath,
+    owned: &AbsolutePath,
+    request: &Request,
+) -> Result<ModeDispatch, Error> {
+    match request.mode {
+        Mode::Test => verified_test(
+            executor,
+            Path::new(&workspace.to_string()),
+            Path::new(&owned.to_string()),
+            captured.discovery(),
+            inventory,
+            versions,
+            request,
+        )
+        .map(ModeDispatch::Test),
+        Mode::Coverage => verified_coverage(
+            executor, captured, inventory, versions, workspace, owned, request,
+        )
+        .map(ModeDispatch::Coverage),
+        Mode::Mutation => Err(Error::Unimplemented { mode: request.mode }),
+    }
+}
+
 /// The terminal states of every planned task.
 #[expect(
     clippy::return_and_then,
@@ -685,37 +747,44 @@ fn verified(
     versions: &ToolVersions,
     request: &Request,
 ) -> Result<Vec<TaskOutcome>, Error> {
-    let targets: Vec<TargetFunction> = discovery
-        .targets()
-        .targets()
-        .map(Clone::clone)
-        .collect::<Vec<TargetFunction>>();
-    if targets.is_empty() {
+    if discovery.targets().targets().next().is_none() {
         return Ok(Vec::new());
     }
     inventory(&executor, directory, owned, versions).and_then(|inventory| {
-        let contracts: ContractMap = map_all(&targets, discovery.module_functions(), &inventory)
-            .map_err(|source| Error::Contracts { source })?;
-        let plan = default_plan(&targets, &contracts, versions, request);
-        Ok(run_all(
-            &plan,
-            &tasks(executor, directory, owned, &plan, versions),
-        ))
+        verified_test(
+            executor, directory, owned, discovery, &inventory, versions, request,
+        )
     })
+}
+
+/// The terminal states of a default test plan with captured inventory.
+fn verified_test(
+    executor: ProcessExecutor,
+    directory: &Path,
+    owned: &Path,
+    discovery: &Discovery,
+    inventory: &TestInventory,
+    versions: &ToolVersions,
+    request: &Request,
+) -> Result<Vec<TaskOutcome>, Error> {
+    let targets: Vec<TargetFunction> = discovery.targets().targets().cloned().collect();
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let contracts: ContractMap = map_all(&targets, discovery.module_functions(), inventory)
+        .map_err(|source| Error::Contracts { source })?;
+    default_plan(&targets, &contracts, versions, request)
+        .map(|plan| run_all(&plan, &tasks(executor, directory, owned, &plan, versions)))
 }
 
 /// Composes a default plan from contracts produced by the validated
 /// inventory mapping.
-#[expect(
-    clippy::expect_used,
-    reason = "mapped contracts and their inventory compose a default plan"
-)]
 fn default_plan(
     targets: &[TargetFunction],
     contracts: &ContractMap,
     versions: &ToolVersions,
     request: &Request,
-) -> Plan {
+) -> Result<Plan, Error> {
     plan_default(
         targets,
         contracts,
@@ -723,7 +792,7 @@ fn default_plan(
         request.jobs,
         request.fail_fast,
     )
-    .expect("mapped contracts and their validated inventory compose a default plan")
+    .map_err(|source| Error::Plan { source })
 }
 
 /// The task runner every planned task runs through.
@@ -1578,7 +1647,10 @@ mod tests {
     }
 
     mod verified_coverage {
-        use super::super::{CapturedDiscovery, Error, Request, discovered, verified_coverage};
+        use super::super::{
+            CapturedDiscovery, Error, ModeDispatch, Request, discovered, verified,
+            verified_coverage, verified_mode,
+        };
         use super::coverage_dispatch::versions;
         use super::{CORRECT_CHANGE, LIBRARY, MANIFEST, ORIGINAL_BODY};
         use crate::cli::Mode;
@@ -1593,6 +1665,7 @@ mod tests {
         use crate::process::ProcessExecutor;
         use core::num::NonZeroUsize;
         use fixture_harness::scratch::Repo;
+        use std::path::PathBuf;
 
         /// Runs one assertion against a real empty discovery and its
         /// exact captured after snapshot.
@@ -1622,7 +1695,7 @@ mod tests {
 
         /// Runs one assertion against a real changed function and its
         /// exact captured after snapshot.
-        fn with_changed_discovery<T>(
+        pub(super) fn with_changed_discovery<T>(
             assertion: impl FnOnce(&CapturedDiscovery<'_>, &AbsolutePath) -> T,
         ) -> T {
             let repo = Repo::init().expect("the repository must initialize");
@@ -1657,7 +1730,7 @@ mod tests {
         }
 
         /// The complete contracts for the changed witness function.
-        fn contract_inventory() -> TestInventory {
+        pub(super) fn contract_inventory() -> TestInventory {
             let runner = Version::parse(SUPPORTED_RUNNER).expect("the runner version must parse");
             parse(
                 r#"{"test-count":2,"rust-suites":{"witness":{
@@ -1685,10 +1758,10 @@ mod tests {
         }
 
         /// Coverage planning options independent of probing or output.
-        fn request() -> Request {
+        fn request(mode: Mode) -> Request {
             Request {
                 selector: "HEAD".to_owned(),
-                mode: Mode::Coverage,
+                mode,
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
                 verbose: false,
@@ -1707,7 +1780,7 @@ mod tests {
                     &versions(),
                     root,
                     &owned,
-                    &request(),
+                    &request(Mode::Coverage),
                 )
                 .expect("exact pre-probed inputs must dispatch");
 
@@ -1730,7 +1803,7 @@ mod tests {
                     &incomplete_versions(),
                     root,
                     &owned,
-                    &request(),
+                    &request(Mode::Coverage),
                 )
                 .expect_err("missing coverage probes must refuse planning");
 
@@ -1755,7 +1828,7 @@ mod tests {
                     &versions(),
                     root,
                     &owned,
-                    &request(),
+                    &request(Mode::Coverage),
                 )
                 .expect_err("an unmapped target must refuse coverage planning");
 
@@ -1773,11 +1846,152 @@ mod tests {
                     &versions(),
                     root,
                     root,
-                    &request(),
+                    &request(Mode::Coverage),
                 )
                 .expect_err("repository-internal artifacts must refuse dispatch");
 
                 assert!(matches!(error, Error::Coverage { .. }));
+            });
+        }
+
+        #[test]
+        fn dispatches_test_outcomes_from_the_captured_discovery() {
+            with_empty_discovery(|captured, root| {
+                let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+
+                let dispatch = verified_mode(
+                    ProcessExecutor,
+                    captured,
+                    &inventory(),
+                    &versions(),
+                    root,
+                    &owned,
+                    &request(Mode::Test),
+                )
+                .expect("the empty test plan must dispatch");
+
+                assert_eq!(dispatch, ModeDispatch::Test(Vec::new()));
+                assert!(dispatch.outcomes().is_empty());
+            });
+        }
+
+        #[test]
+        fn dispatches_coverage_from_the_exact_captured_inputs() {
+            with_empty_discovery(|captured, root| {
+                let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+
+                let dispatch = verified_mode(
+                    ProcessExecutor,
+                    captured,
+                    &inventory(),
+                    &versions(),
+                    root,
+                    &owned,
+                    &request(Mode::Coverage),
+                )
+                .expect("the empty coverage plan must dispatch");
+
+                let expected = ModeDispatch::Coverage(super::super::CoverageDispatch {
+                    after_tree: captured.snapshot().after_tree(),
+                    tasks: Vec::new(),
+                    outcomes: Vec::new(),
+                    reports: Vec::new(),
+                });
+                assert_eq!(dispatch, expected);
+                assert!(dispatch.outcomes().is_empty());
+            });
+        }
+
+        #[test]
+        fn preserves_a_test_inventory_refusal_for_nonempty_discovery() {
+            with_changed_discovery(|captured, root| {
+                let missing = PathBuf::from(root.to_string()).join("missing");
+                let owned = PathBuf::from("/owned");
+
+                let error = verified(
+                    ProcessExecutor,
+                    &missing,
+                    &owned,
+                    captured.discovery(),
+                    &versions(),
+                    &request(Mode::Test),
+                )
+                .expect_err("an inventory child refusal must stop verification");
+
+                assert!(matches!(error, Error::Tooling { .. }));
+            });
+        }
+
+        #[test]
+        fn refuses_mutation_before_dispatch() {
+            with_empty_discovery(|captured, root| {
+                let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+
+                let error = verified_mode(
+                    ProcessExecutor,
+                    captured,
+                    &inventory(),
+                    &versions(),
+                    root,
+                    &owned,
+                    &request(Mode::Mutation),
+                )
+                .expect_err("mutation must remain a typed refusal");
+
+                assert_eq!(
+                    error,
+                    Error::Unimplemented {
+                        mode: Mode::Mutation
+                    }
+                );
+            });
+        }
+    }
+
+    mod verified_test {
+        use super::super::{Error, Request, verified_test};
+        use super::verified_coverage::{contract_inventory, with_changed_discovery};
+        use crate::cli::Mode;
+        use crate::model::repository::{ToolName, ToolVersions, Version};
+        use crate::model::task::JobLimit;
+        use crate::plan;
+        use crate::process::ProcessExecutor;
+        use core::num::NonZeroUsize;
+        use std::path::PathBuf;
+
+        #[test]
+        fn refuses_a_plan_without_the_pinned_runner() {
+            with_changed_discovery(|captured, root| {
+                let compiler = Version::parse("1.97.0").expect("the compiler version must parse");
+                let versions = ToolVersions::new(vec![(ToolName::Rustc, compiler)])
+                    .expect("the compiler-only table must build");
+                let directory = PathBuf::from(root.to_string());
+                let owned = directory.join("owned");
+                let request = Request {
+                    selector: "HEAD".to_owned(),
+                    mode: Mode::Test,
+                    jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job is valid"),
+                    fail_fast: false,
+                    verbose: false,
+                };
+
+                let error = verified_test(
+                    ProcessExecutor,
+                    &directory,
+                    &owned,
+                    captured.discovery(),
+                    &contract_inventory(),
+                    &versions,
+                    &request,
+                )
+                .expect_err("a plan without cargo-nextest must be refused");
+
+                assert!(matches!(
+                    error,
+                    Error::Plan {
+                        source: plan::Error::Runner { .. }
+                    }
+                ));
             });
         }
     }
