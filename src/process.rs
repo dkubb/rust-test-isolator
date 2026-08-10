@@ -134,6 +134,18 @@ impl Cancellation {
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
+    /// Artifact setup failed before a child started.
+    ArtifactSetup {
+        /// The complete refused request.
+        request: Box<ArtifactRequest>,
+        /// The typed primary refusal.
+        cause: ArtifactCause,
+    },
+    /// Artifact execution failed after the child started and was reaped.
+    ArtifactExecution {
+        /// The complete request, cause, child, and partial artifact evidence.
+        failure: Box<ArtifactFailure>,
+    },
     /// Complete output could not cross the owned artifact boundary.
     ArtifactIo {
         /// The rendered child command.
@@ -219,6 +231,20 @@ impl fmt::Display for Error {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ArtifactSetup { request, cause } => write!(
+                f,
+                "{} could not prepare complete output at {}: {cause}",
+                request.child().rendered(),
+                request.stdout().path().display()
+            ),
+            Self::ArtifactExecution { failure } => write!(
+                f,
+                "{} left {} partial bytes at {}: {}",
+                failure.request().child().rendered(),
+                failure.partial().total_bytes(),
+                failure.partial().path().display(),
+                failure.cause()
+            ),
             Self::ArtifactIo {
                 command,
                 path,
@@ -279,7 +305,9 @@ impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Capture { source, .. } => Some(source),
-            Self::ArtifactAggregateLimit { .. }
+            Self::ArtifactExecution { .. }
+            | Self::ArtifactSetup { .. }
+            | Self::ArtifactAggregateLimit { .. }
             | Self::ArtifactIo { .. }
             | Self::ArtifactLimit { .. }
             | Self::Spawn { .. }
@@ -428,6 +456,99 @@ impl OwnedArtifactPath {
     }
 }
 
+/// The exact owned path and byte count of an incomplete artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartialArtifact {
+    /// The owned artifact path.
+    path: OwnedArtifactPath,
+    /// Bytes successfully written before refusal.
+    total_bytes: u64,
+}
+
+impl PartialArtifact {
+    /// Records the exact evidence left by an incomplete stream.
+    #[inline]
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "process artifact execution is the next atom")
+    )]
+    const fn new(path: OwnedArtifactPath, total_bytes: u64) -> Self {
+        Self { path, total_bytes }
+    }
+
+    /// The exact owned artifact path.
+    #[inline]
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        self.path.path()
+    }
+
+    /// Bytes successfully written before refusal.
+    #[inline]
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+}
+
+/// The typed primary cause of an artifact refusal.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the artifact refusal set is closed; new causes must break every handler"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArtifactCause {
+    /// An artifact or pipe input/output operation failed.
+    Io {
+        /// The operation that failed.
+        operation: &'static str,
+        /// The operating-system refusal.
+        detail: String,
+    },
+    /// One artifact exceeded its request-specific limit.
+    Limit {
+        /// The configured byte limit.
+        limit: u64,
+        /// The attempted total, absent only on integer overflow.
+        observed: Option<u64>,
+    },
+    /// Complete artifacts exceeded the invocation-wide limit.
+    AggregateLimit {
+        /// The configured aggregate byte limit.
+        limit: u64,
+        /// The attempted aggregate, absent only on integer overflow.
+        observed: Option<u64>,
+    },
+    /// A path component resolved to a symbolic link.
+    Symlink {
+        /// The exact refused component.
+        path: PathBuf,
+    },
+}
+
+impl fmt::Display for ArtifactCause {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { operation, detail } => write!(f, "{operation} failed: {detail}"),
+            Self::Limit { limit, observed } => write!(
+                f,
+                "artifact limit {limit} was exceeded at {}",
+                observed.map_or_else(|| "integer overflow".to_owned(), |value| value.to_string())
+            ),
+            Self::AggregateLimit { limit, observed } => write!(
+                f,
+                "aggregate limit {limit} was exceeded at {}",
+                observed.map_or_else(|| "integer overflow".to_owned(), |value| value.to_string())
+            ),
+            Self::Symlink { path } => {
+                write!(f, "path component {} is a symbolic link", path.display())
+            }
+        }
+    }
+}
+
 /// One child whose complete standard output must become an owned artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactRequest {
@@ -470,6 +591,70 @@ impl ArtifactRequest {
     #[must_use]
     pub const fn limit(&self) -> NonZeroU64 {
         self.limit
+    }
+}
+
+/// One post-spawn artifact refusal with all reaped evidence bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactFailure {
+    /// The exact request that started the child.
+    request: ArtifactRequest,
+    /// The typed primary refusal.
+    cause: ArtifactCause,
+    /// The reaped child's unchanged bounded evidence.
+    child: ChildResult,
+    /// The incomplete artifact bytes left by that child.
+    partial: PartialArtifact,
+}
+
+impl ArtifactFailure {
+    /// Binds one refusal to its exact request and reaped evidence.
+    #[inline]
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "process artifact execution is the next atom")
+    )]
+    const fn new(
+        request: ArtifactRequest,
+        cause: ArtifactCause,
+        child: ChildResult,
+        partial: PartialArtifact,
+    ) -> Self {
+        Self {
+            request,
+            cause,
+            child,
+            partial,
+        }
+    }
+
+    /// The exact request that started the child.
+    #[inline]
+    #[must_use]
+    pub const fn request(&self) -> &ArtifactRequest {
+        &self.request
+    }
+
+    /// The typed primary refusal.
+    #[inline]
+    #[must_use]
+    pub const fn cause(&self) -> &ArtifactCause {
+        &self.cause
+    }
+
+    /// The reaped child's unchanged bounded evidence.
+    #[inline]
+    #[must_use]
+    pub const fn child(&self) -> &ChildResult {
+        &self.child
+    }
+
+    /// The exact incomplete artifact evidence.
+    #[inline]
+    #[must_use]
+    pub const fn partial(&self) -> &PartialArtifact {
+        &self.partial
     }
 }
 
@@ -1233,8 +1418,9 @@ mod tests {
         use crate::model::repository::{AbsolutePath, RepositoryPath};
         use crate::model::task::Observation;
         use crate::process::{
-            ArtifactExecutor, ArtifactRequest, ArtifactResult, ChildResult, CompleteArtifact,
-            Completion, Error, Executor, OwnedArtifactPath,
+            ArtifactCause, ArtifactExecutor, ArtifactFailure, ArtifactRequest, ArtifactResult,
+            ChildResult, CompleteArtifact, Completion, Error, Executor, OwnedArtifactPath,
+            PartialArtifact,
         };
         use core::cell::RefCell;
         use core::num::NonZeroU64;
@@ -1379,6 +1565,46 @@ mod tests {
             assert_eq!(
                 fs::read(artifact.path()).expect("the replacement must be readable"),
                 b"replacement"
+            );
+        }
+
+        #[test]
+        fn binds_a_post_spawn_refusal_to_complete_reaped_evidence() {
+            let root = AbsolutePath::parse("/owned").expect("the owned root must parse");
+            let path = OwnedArtifactPath::new(
+                &root,
+                RepositoryPath::parse("list.json").expect("the artifact path must parse"),
+            );
+            let request = ArtifactRequest::new(
+                request("cargo", &["mutants", "--list", "--json"]),
+                path.clone(),
+                NonZeroU64::new(16).expect("the limit is non-zero"),
+            );
+            let child = ChildResult {
+                completion: Completion::Succeeded,
+                observation: Observation::blank(),
+            };
+
+            let failure = ArtifactFailure::new(
+                request.clone(),
+                ArtifactCause::Limit {
+                    limit: 16,
+                    observed: Some(17),
+                },
+                child.clone(),
+                PartialArtifact::new(path, 9),
+            );
+
+            assert_eq!(failure.request(), &request);
+            assert_eq!(failure.child(), &child);
+            assert_eq!(failure.partial().path(), Path::new("/owned/list.json"));
+            assert_eq!(failure.partial().total_bytes(), 9);
+            assert_eq!(
+                failure.cause(),
+                &ArtifactCause::Limit {
+                    limit: 16,
+                    observed: Some(17),
+                }
             );
         }
 
@@ -1787,9 +2013,52 @@ mod tests {
     }
 
     mod error_source {
+        use super::request;
+        use crate::model::repository::{AbsolutePath, RepositoryPath};
         use crate::model::task;
-        use crate::process::Error;
+        use crate::model::task::Observation;
+        use crate::process::{
+            ArtifactCause, ArtifactFailure, ArtifactRequest, ChildResult, Completion, Error,
+            OwnedArtifactPath, PartialArtifact,
+        };
         use core::error::Error as _;
+        use core::num::NonZeroU64;
+
+        fn artifact_errors() -> [Error; 2] {
+            let root = AbsolutePath::parse("/owned").expect("the owned root must parse");
+            let path = OwnedArtifactPath::new(
+                &root,
+                RepositoryPath::parse("list.json").expect("the artifact path must parse"),
+            );
+            let request = ArtifactRequest::new(
+                request("cargo", &["mutants", "--list", "--json"]),
+                path.clone(),
+                NonZeroU64::new(16).expect("the limit is non-zero"),
+            );
+            let cause = ArtifactCause::Io {
+                operation: "write",
+                detail: "refused".to_owned(),
+            };
+            let failure = ArtifactFailure::new(
+                request.clone(),
+                cause.clone(),
+                ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+                PartialArtifact::new(path, 9),
+            );
+
+            [
+                Error::ArtifactSetup {
+                    request: Box::new(request),
+                    cause,
+                },
+                Error::ArtifactExecution {
+                    failure: Box::new(failure),
+                },
+            ]
+        }
 
         #[test]
         fn exposes_the_typed_capture_refusal() {
@@ -1850,11 +2119,27 @@ mod tests {
 
             assert!(errors.iter().all(|error| error.source().is_none()));
         }
+
+        #[test]
+        fn leaves_typed_artifact_refusals_without_a_nested_source() {
+            assert!(
+                artifact_errors()
+                    .iter()
+                    .all(|error| error.source().is_none())
+            );
+        }
     }
 
     mod error_display {
+        use super::request;
+        use crate::model::repository::{AbsolutePath, RepositoryPath};
         use crate::model::task;
-        use crate::process::Error;
+        use crate::model::task::Observation;
+        use crate::process::{
+            ArtifactCause, ArtifactFailure, ArtifactRequest, ChildResult, Completion, Error,
+            OwnedArtifactPath, PartialArtifact,
+        };
+        use core::num::NonZeroU64;
 
         #[test]
         fn renders_a_capture_refusal() {
@@ -1962,6 +2247,99 @@ mod tests {
             for (error, expected) in cases {
                 assert_eq!(error.to_string(), expected);
             }
+        }
+
+        #[test]
+        fn renders_every_closed_artifact_cause() {
+            let cases = [
+                (
+                    ArtifactCause::Io {
+                        operation: "write",
+                        detail: "refused".to_owned(),
+                    },
+                    "write failed: refused",
+                ),
+                (
+                    ArtifactCause::Limit {
+                        limit: 16,
+                        observed: Some(17),
+                    },
+                    "artifact limit 16 was exceeded at 17",
+                ),
+                (
+                    ArtifactCause::Limit {
+                        limit: 16,
+                        observed: None,
+                    },
+                    "artifact limit 16 was exceeded at integer overflow",
+                ),
+                (
+                    ArtifactCause::AggregateLimit {
+                        limit: 32,
+                        observed: Some(33),
+                    },
+                    "aggregate limit 32 was exceeded at 33",
+                ),
+                (
+                    ArtifactCause::AggregateLimit {
+                        limit: 32,
+                        observed: None,
+                    },
+                    "aggregate limit 32 was exceeded at integer overflow",
+                ),
+                (
+                    ArtifactCause::Symlink {
+                        path: "/owned/link".into(),
+                    },
+                    "path component /owned/link is a symbolic link",
+                ),
+            ];
+
+            for (cause, expected) in cases {
+                assert_eq!(cause.to_string(), expected);
+            }
+        }
+
+        #[test]
+        fn distinguishes_setup_from_reaped_execution_refusals() {
+            let root = AbsolutePath::parse("/owned").expect("the owned root must parse");
+            let path = OwnedArtifactPath::new(
+                &root,
+                RepositoryPath::parse("list.json").expect("the artifact path must parse"),
+            );
+            let request = ArtifactRequest::new(
+                request("cargo", &["mutants", "--list", "--json"]),
+                path.clone(),
+                NonZeroU64::new(16).expect("the limit is non-zero"),
+            );
+            let cause = ArtifactCause::Io {
+                operation: "write",
+                detail: "refused".to_owned(),
+            };
+            let setup = Error::ArtifactSetup {
+                request: Box::new(request.clone()),
+                cause: cause.clone(),
+            };
+            let execution = Error::ArtifactExecution {
+                failure: Box::new(ArtifactFailure::new(
+                    request,
+                    cause,
+                    ChildResult {
+                        completion: Completion::Succeeded,
+                        observation: Observation::blank(),
+                    },
+                    PartialArtifact::new(path, 9),
+                )),
+            };
+
+            assert_eq!(
+                setup.to_string(),
+                "cargo mutants --list --json could not prepare complete output at /owned/list.json: write failed: refused"
+            );
+            assert_eq!(
+                execution.to_string(),
+                "cargo mutants --list --json left 9 partial bytes at /owned/list.json: write failed: refused"
+            );
         }
     }
 
