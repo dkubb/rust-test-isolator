@@ -42,6 +42,7 @@
 )]
 
 use crate::failure::FailureClass;
+use crate::model::repository::{AbsolutePath, RepositoryPath};
 use crate::model::task::{
     self, Capture, FailedExit, MAX_CAPTURE_BYTES, MAX_STRUCTURED_CAPTURE_BYTES, Observation,
 };
@@ -307,13 +308,64 @@ pub struct ChildResult {
     pub observation: Observation,
 }
 
+/// One artifact path constructively confined beneath an owned root.
+///
+/// The root's disjointness from the repository is validated by the
+/// adapter topology. This carrier preserves that root together with a
+/// canonical relative path, whose type excludes empty, absolute,
+/// current-directory, and parent-directory components.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedArtifactPath {
+    /// The invocation-owned output root.
+    root: AbsolutePath,
+    /// The canonical non-empty path beneath the owned root.
+    relative: RepositoryPath,
+    /// The joined filesystem path derived by the constructor.
+    path: PathBuf,
+}
+
+impl OwnedArtifactPath {
+    /// Binds one safe relative path beneath an explicit owned root.
+    #[inline]
+    #[must_use]
+    pub fn new(root: &AbsolutePath, relative: RepositoryPath) -> Self {
+        let path = PathBuf::from(root.to_string()).join(relative.to_string());
+        Self {
+            root: root.clone(),
+            relative,
+            path,
+        }
+    }
+
+    /// The invocation-owned output root.
+    #[inline]
+    #[must_use]
+    pub const fn root(&self) -> &AbsolutePath {
+        &self.root
+    }
+
+    /// The canonical relative path beneath the owned root.
+    #[inline]
+    #[must_use]
+    pub const fn relative(&self) -> &RepositoryPath {
+        &self.relative
+    }
+
+    /// The derived filesystem path beneath the owned root.
+    #[inline]
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 /// One child whose complete standard output must become an owned artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactRequest {
     /// The exact child process to run.
     child: ChildRequest,
     /// The create-new path for complete standard output.
-    stdout: PathBuf,
+    stdout: OwnedArtifactPath,
     /// The maximum complete standard-output size.
     limit: NonZeroU64,
 }
@@ -322,7 +374,7 @@ impl ArtifactRequest {
     /// Binds one child to a create-new output path and byte limit.
     #[inline]
     #[must_use]
-    pub const fn new(child: ChildRequest, stdout: PathBuf, limit: NonZeroU64) -> Self {
+    pub const fn new(child: ChildRequest, stdout: OwnedArtifactPath, limit: NonZeroU64) -> Self {
         Self {
             child,
             stdout,
@@ -340,7 +392,7 @@ impl ArtifactRequest {
     /// The create-new path that must receive complete standard output.
     #[inline]
     #[must_use]
-    pub fn stdout(&self) -> &Path {
+    pub const fn stdout(&self) -> &OwnedArtifactPath {
         &self.stdout
     }
 
@@ -356,7 +408,7 @@ impl ArtifactRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompleteArtifact {
     /// The create-new path that received every byte.
-    path: PathBuf,
+    path: OwnedArtifactPath,
     /// The complete byte count written to the artifact.
     total_bytes: u64,
 }
@@ -369,7 +421,7 @@ impl CompleteArtifact {
         not(test),
         expect(dead_code, reason = "artifact execution is the next atom")
     )]
-    const fn new(path: PathBuf, total_bytes: u64) -> Self {
+    const fn new(path: OwnedArtifactPath, total_bytes: u64) -> Self {
         Self { path, total_bytes }
     }
 
@@ -377,7 +429,7 @@ impl CompleteArtifact {
     #[inline]
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        self.path.path()
     }
 
     /// The complete artifact size in bytes.
@@ -425,7 +477,7 @@ impl ArtifactResult {
 }
 
 /// The stronger child boundary for complete bounded standard output.
-pub trait ArtifactExecutor: fmt::Debug {
+pub trait ArtifactExecutor: Executor {
     /// Streams standard output to a create-new owned artifact.
     ///
     /// # Errors
@@ -953,19 +1005,28 @@ mod tests {
 
     mod artifact_contract {
         use super::request;
+        use crate::model::repository::{AbsolutePath, RepositoryPath};
         use crate::model::task::Observation;
         use crate::process::{
             ArtifactExecutor, ArtifactRequest, ArtifactResult, ChildResult, CompleteArtifact,
-            Completion, Error,
+            Completion, Error, Executor, OwnedArtifactPath,
         };
         use core::cell::RefCell;
         use core::num::NonZeroU64;
-        use std::path::PathBuf;
+        use std::path::Path;
 
         #[derive(Debug)]
         struct ArtifactFake {
+            ordinary_requests: RefCell<Vec<super::super::ChildRequest>>,
             requests: RefCell<Vec<ArtifactRequest>>,
             result: ArtifactResult,
+        }
+
+        impl Executor for ArtifactFake {
+            fn execute(&self, request: &super::super::ChildRequest) -> Result<ChildResult, Error> {
+                self.ordinary_requests.borrow_mut().push(request.clone());
+                Ok(self.result.child().clone())
+            }
         }
 
         impl ArtifactExecutor for ArtifactFake {
@@ -975,9 +1036,22 @@ mod tests {
             }
         }
 
+        fn execute_both(
+            executor: &impl ArtifactExecutor,
+            request: &ArtifactRequest,
+        ) -> Result<(ChildResult, ArtifactResult), Error> {
+            Ok((
+                executor.execute(request.child())?,
+                executor.execute_artifact(request)?,
+            ))
+        }
+
         #[test]
         fn binds_complete_output_to_one_artifact_execution() {
-            let path = PathBuf::from("/owned/list.json");
+            let root = AbsolutePath::parse("/owned").expect("the owned root must parse");
+            let relative = RepositoryPath::parse("lists/global.json")
+                .expect("the relative artifact path must parse");
+            let path = OwnedArtifactPath::new(&root, relative.clone());
             let request = ArtifactRequest::new(
                 request("cargo", &["mutants", "--list", "--json"]),
                 path.clone(),
@@ -987,25 +1061,46 @@ mod tests {
                 completion: Completion::Succeeded,
                 observation: Observation::blank(),
             };
-            let expected =
-                ArtifactResult::new(child.clone(), CompleteArtifact::new(path.clone(), 7));
+            let expected = ArtifactResult::new(child.clone(), CompleteArtifact::new(path, 7));
             let executor = ArtifactFake {
+                ordinary_requests: RefCell::new(Vec::new()),
                 requests: RefCell::new(Vec::new()),
                 result: expected.clone(),
             };
 
-            let result = executor
-                .execute_artifact(&request)
-                .expect("the fake complete-artifact child must run");
+            let (ordinary, result) = execute_both(&executor, &request)
+                .expect("the fake child must support both execution contracts");
 
             assert_eq!(request.child().rendered(), "cargo mutants --list --json");
-            assert_eq!(request.stdout(), path);
+            assert_eq!(request.stdout().root(), &root);
+            assert_eq!(request.stdout().relative(), &relative);
+            assert_eq!(
+                request.stdout().path(),
+                Path::new("/owned/lists/global.json")
+            );
             assert_eq!(request.limit().get(), 16 * 1024 * 1024);
+            assert_eq!(ordinary, child);
             assert_eq!(result, expected);
             assert_eq!(result.child(), &child);
-            assert_eq!(result.stdout().path(), path);
+            assert_eq!(
+                result.stdout().path(),
+                Path::new("/owned/lists/global.json")
+            );
             assert_eq!(result.stdout().total_bytes(), 7);
+            assert_eq!(
+                executor.ordinary_requests.into_inner(),
+                vec![request.child().clone()]
+            );
             assert_eq!(executor.requests.into_inner(), vec![request]);
+        }
+
+        #[test]
+        fn refuses_paths_that_can_escape_or_alias_the_owned_root() {
+            let paths = ["", "/list.json", "../list.json", "./list.json"];
+
+            let results = paths.map(RepositoryPath::parse);
+
+            assert!(results.iter().all(Result::is_err));
         }
     }
 
