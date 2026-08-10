@@ -18,7 +18,8 @@ use crate::model::contract::TestId;
 use crate::model::function::{FunctionKey, Identifier, PackageName, TargetFunction};
 use crate::model::repository::{AbsolutePath, ObjectId, RepositoryPath};
 use crate::model::task::{
-    FailedExit, Observation, SourceLocation, SourcePosition, Task, TaskId, TaskScope,
+    FailedExit, MAX_STRUCTURED_CAPTURE_BYTES, Observation, SourceLocation, SourcePosition, Task,
+    TaskId, TaskScope,
 };
 use crate::plan::{MutationPlan, task_root_name};
 use crate::process::{
@@ -29,6 +30,8 @@ use core::fmt;
 use serde::Deserialize;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
 /// The program every cargo-mutants invocation runs through.
@@ -78,6 +81,13 @@ pub enum Error {
         /// The exact projection refusal.
         detail: String,
     },
+    /// One task-owned artifact directory could not be created.
+    Directory {
+        /// The directory that could not be created.
+        directory: PathBuf,
+        /// The operating-system refusal.
+        detail: String,
+    },
     /// An empty exact regular expression would select all candidates.
     EmptySelection,
     /// The invocation root and repository overlap.
@@ -99,7 +109,18 @@ pub enum Error {
         /// The rendered schema failure.
         detail: String,
     },
-    /// The listing child could not run.
+    /// A completed child did not leave a readable bounded outcome document.
+    Report {
+        /// The exact child request.
+        request: Box<ChildRequest>,
+        /// The complete child result, regardless of its exit status.
+        result: Box<ChildResult>,
+        /// The expected outcome document.
+        path: PathBuf,
+        /// The read refusal.
+        detail: String,
+    },
+    /// A cargo-mutants child could not run.
     Process {
         /// The typed process-boundary failure.
         source: process::Error,
@@ -171,6 +192,11 @@ impl fmt::Display for Error {
             Self::ContractSelection { detail } => {
                 write!(f, "mutation contract selection is invalid: {detail}")
             }
+            Self::Directory { directory, detail } => write!(
+                f,
+                "mutation artifact directory {} failed: {detail}",
+                directory.display()
+            ),
             Self::EmptySelection => write!(f, "an exact mutation selection cannot be empty"),
             Self::InvalidTopology { detail } => {
                 write!(f, "mutation artifact topology is invalid: {detail}")
@@ -179,7 +205,12 @@ impl fmt::Display for Error {
                 write!(f, "{} exited with {exit}", request.rendered())
             }
             Self::Parse { detail } => write!(f, "cargo-mutants listing is invalid: {detail}"),
-            Self::Process { source } => write!(f, "cargo-mutants listing could not run: {source}"),
+            Self::Report { path, detail, .. } => write!(
+                f,
+                "mutation outcome report {} failed: {detail}",
+                path.display()
+            ),
+            Self::Process { source } => write!(f, "cargo-mutants child could not run: {source}"),
             Self::Projection { intended, proof } => write!(
                 f,
                 "mutation selection projected {} intended candidates to {} listed candidates",
@@ -232,6 +263,7 @@ impl error::Error for Error {
             Self::Ambiguous { .. }
             | Self::Candidate { .. }
             | Self::ContractSelection { .. }
+            | Self::Directory { .. }
             | Self::DuplicateSelection { .. }
             | Self::DuplicateTarget { .. }
             | Self::EmptySelection
@@ -239,6 +271,7 @@ impl error::Error for Error {
             | Self::Failed { .. }
             | Self::Parse { .. }
             | Self::Projection { .. }
+            | Self::Report { .. }
             | Self::Source { .. }
             | Self::Target { .. }
             | Self::TargetProjection { .. }
@@ -570,6 +603,33 @@ pub struct ExecutionInput<'plan> {
     filterset: String,
 }
 
+/// The raw evidence from one planned mutation task.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "an empty set or completed child exhausts pre-judgment execution"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Execution {
+    /// A proven empty candidate set starts no child.
+    Empty {
+        /// The exact planned task that had no candidates.
+        task: TaskId,
+    },
+    /// One child completed and left an uninterpreted outcome document.
+    Completed {
+        /// The exact planned task that ran.
+        task: Box<TaskId>,
+        /// The exact request sent to the executor.
+        request: ChildRequest,
+        /// The complete child result, including non-zero exits.
+        result: ChildResult,
+        /// The task-owned outcome document path.
+        path: PathBuf,
+        /// The bounded raw outcome document, before schema parsing.
+        outcomes: Box<[u8]>,
+    },
+}
+
 impl ExecutionInput<'_> {
     /// The exact task owned by the sealed plan.
     #[inline]
@@ -605,10 +665,67 @@ impl ExecutionInput<'_> {
         workspace: &AbsolutePath,
         owned: &AbsolutePath,
     ) -> Result<Option<ChildRequest>, Error> {
-        self.selection
-            .regex()
-            .map(|regex| execution_request(self.task, regex, &self.filterset, workspace, owned))
-            .transpose()
+        self.request_with_root(workspace, owned)
+            .map(|prepared| prepared.map(|(request, _root)| request))
+    }
+
+    /// Prepares one request together with its already-proven root.
+    fn request_with_root(
+        &self,
+        workspace: &AbsolutePath,
+        owned: &AbsolutePath,
+    ) -> Result<Option<(ChildRequest, PathBuf)>, Error> {
+        let Some(regex) = self.selection.regex() else {
+            return Ok(None);
+        };
+        let root = artifact_root(self.task, workspace, owned)?;
+        let request = execution_request(self.task, regex, &self.filterset, workspace, &root);
+        Ok(Some((request, root)))
+    }
+
+    /// Executes the sealed request and retains its raw evidence.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when task directories cannot be prepared, the
+    /// child cannot run, or its bounded outcome document cannot be
+    /// read.
+    #[inline]
+    #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+    pub(crate) fn run(
+        &self,
+        executor: &dyn Executor,
+        workspace: &AbsolutePath,
+        owned: &AbsolutePath,
+    ) -> Result<Execution, Error> {
+        let Some((request, root)) = self.request_with_root(workspace, owned)? else {
+            return Ok(Execution::Empty {
+                task: self.task.id().clone(),
+            });
+        };
+        for directory in [root.join("target"), root.join("output")] {
+            fs::create_dir_all(&directory).map_err(|source| Error::Directory {
+                directory,
+                detail: source.to_string(),
+            })?;
+        }
+        let result = executor
+            .execute(&request)
+            .map_err(|source| Error::Process { source })?;
+        let path = root.join("output/mutants.out/outcomes.json");
+        let outcomes = read_outcomes(&path).map_err(|detail| Error::Report {
+            request: Box::new(request.clone()),
+            result: Box::new(result.clone()),
+            path: path.clone(),
+            detail,
+        })?;
+        Ok(Execution::Completed {
+            task: Box::new(self.task.id().clone()),
+            request,
+            result,
+            path,
+            outcomes,
+        })
     }
 }
 
@@ -672,24 +789,11 @@ fn execution_request(
     regex: &str,
     filterset: &str,
     workspace: &AbsolutePath,
-    owned: &AbsolutePath,
-) -> Result<ChildRequest, Error> {
-    let overlap = if workspace == owned {
-        Some("the repository and invocation root are equal")
-    } else if owned.starts_with(workspace) {
-        Some("the invocation root lies inside the repository")
-    } else if workspace.starts_with(owned) {
-        Some("the invocation root contains the repository")
-    } else {
-        None
-    };
-    if let Some(detail) = overlap {
-        return Err(Error::InvalidTopology { detail });
-    }
-    let root = PathBuf::from(owned.to_string()).join(task_root_name(task.id()));
+    root: &Path,
+) -> ChildRequest {
     let target = root.join("target");
     let output = root.join("output");
-    Ok(ChildRequest {
+    ChildRequest {
         program: PROGRAM.to_owned(),
         arguments: vec![
             "mutants".to_owned(),
@@ -714,7 +818,73 @@ fn execution_request(
             environment
         },
         stdout_capture: StdoutCapture::Diagnostic,
-    })
+    }
+}
+
+/// Derives one task root after proving it is outside the repository.
+fn artifact_root(
+    task: &Task,
+    workspace: &AbsolutePath,
+    owned: &AbsolutePath,
+) -> Result<PathBuf, Error> {
+    let overlap = if workspace == owned {
+        Some("the repository and invocation root are equal")
+    } else if owned.starts_with(workspace) {
+        Some("the invocation root lies inside the repository")
+    } else if workspace.starts_with(owned) {
+        Some("the invocation root contains the repository")
+    } else {
+        None
+    };
+    if let Some(detail) = overlap {
+        return Err(Error::InvalidTopology { detail });
+    }
+    Ok(PathBuf::from(owned.to_string()).join(task_root_name(task.id())))
+}
+
+/// Reads one outcome document without retaining bytes beyond the
+/// structured-document bound.
+type MetadataProbe<'probe> = dyn FnMut(&fs::File) -> io::Result<fs::Metadata> + 'probe;
+type OutcomeReader<'reader> = dyn FnMut(fs::File, u64, &mut Vec<u8>) -> io::Result<()> + 'reader;
+
+fn read_outcomes(path: &Path) -> Result<Box<[u8]>, String> {
+    let opened = fs::File::open(path).map_err(|source| source.to_string())?;
+    read_outcomes_with(
+        opened,
+        &mut fs::File::metadata,
+        &mut |report, limit, outcomes| report.take(limit).read_to_end(outcomes).map(drop),
+    )
+}
+
+/// Reads an opened outcome document through injectable I/O boundaries.
+fn read_outcomes_with(
+    file: fs::File,
+    metadata_probe: &mut MetadataProbe<'_>,
+    read: &mut OutcomeReader<'_>,
+) -> Result<Box<[u8]>, String> {
+    let report_metadata = metadata_probe(&file).map_err(|source| source.to_string())?;
+    if !report_metadata.is_file() {
+        return Err("mutation outcome report is not a regular file".to_owned());
+    }
+    let oversized = usize::try_from(report_metadata.len())
+        .map_or(true, |length| length > MAX_STRUCTURED_CAPTURE_BYTES);
+    if oversized {
+        return Err(format!(
+            "mutation outcome report exceeds the {MAX_STRUCTURED_CAPTURE_BYTES}-byte bound"
+        ));
+    }
+    let read_limit = u64::try_from(MAX_STRUCTURED_CAPTURE_BYTES)
+        .ok()
+        .and_then(|limit| limit.checked_add(1))
+        .unwrap_or(u64::MAX);
+    let mut outcomes = Vec::new();
+    read(file, read_limit, &mut outcomes).map_err(|source| source.to_string())?;
+    if outcomes.len() > MAX_STRUCTURED_CAPTURE_BYTES {
+        return Err(format!(
+            "mutation outcome report exceeds the {MAX_STRUCTURED_CAPTURE_BYTES}-byte bound"
+        ));
+    }
+    Ok(outcomes.into_boxed_slice())
 }
 
 /// Attributes every listed candidate to exactly one captured target.
@@ -1080,9 +1250,10 @@ struct RawPosition {
 )]
 mod tests {
     use super::{
-        AttributedListing, Candidate, Error as MutationError, RawCandidate, RawFunction,
+        AttributedListing, Candidate, Error as MutationError, Execution, RawCandidate, RawFunction,
         RawPosition, RawSpan, TargetSelections, attribute, bind_execution_input, exact_regex,
-        execution_input, list, parse, prove_selection, prove_targets,
+        execution_input, list, parse, prove_selection, prove_targets, read_outcomes,
+        read_outcomes_with,
     };
     use crate::contracts::inventory::{SUPPORTED_RUNNER, parse as parse_inventory};
     use crate::contracts::map::{ContractMap, map_all};
@@ -1101,7 +1272,8 @@ mod tests {
     use core::cell::RefCell;
     use core::num::NonZeroI32;
     use core::slice::from_ref;
-    use std::path::Path;
+    use std::fs;
+    use std::path::{Path, PathBuf};
 
     const ATTRIBUTION_JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":1,"column":1},"end":{"line":3,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:2:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":2,"column":5},"end":{"line":2,"column":6}}}]"#;
     const JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":4,"column":1},"end":{"line":10,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:6:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":6,"column":5},"end":{"line":9,"column":10}}}]"#;
@@ -1229,7 +1401,7 @@ mod tests {
 
             assert_eq!(
                 rendered,
-                "cargo-mutants listing could not run: cargo mutants --list --json could not run: missing"
+                "cargo-mutants child could not run: cargo mutants --list --json could not run: missing"
             );
         }
 
@@ -1445,6 +1617,44 @@ mod tests {
                     Capture::empty(),
                 ),
             })
+        }
+    }
+
+    #[derive(Debug)]
+    struct RunFake {
+        report: Option<(PathBuf, Box<[u8]>)>,
+        requests: RefCell<Vec<ChildRequest>>,
+        result: ChildResult,
+    }
+
+    impl Executor for RunFake {
+        fn execute(&self, request: &ChildRequest) -> Result<ChildResult, Error> {
+            let output = request
+                .arguments
+                .windows(2)
+                .find_map(|pair| match pair {
+                    [flag, path] if flag == "--output" => Some(Path::new(path)),
+                    _ => None,
+                })
+                .expect("the output argument must exist");
+            let target = request
+                .environment
+                .iter()
+                .find_map(|(name, value)| (name == "CARGO_TARGET_DIR").then_some(Path::new(value)))
+                .expect("the target environment must exist");
+            if !output.is_dir() || !target.is_dir() {
+                return Err(Error::Spawn {
+                    command: request.rendered(),
+                    detail: "the task directories must be prepared".to_owned(),
+                });
+            }
+            self.requests.borrow_mut().push(request.clone());
+            if let Some((path, outcomes)) = &self.report {
+                fs::create_dir_all(path.parent().expect("the report parent must exist"))
+                    .expect("the child must create its report directory");
+                fs::write(path, outcomes).expect("the child report must be writable");
+            }
+            Ok(self.result.clone())
         }
     }
 
@@ -2212,8 +2422,9 @@ mod tests {
 
     mod plan_mutation {
         use super::{
-            MutationError, bind_execution_input, contracts, execution_input, mutation_versions,
-            plan_mutation, selections, target,
+            Execution, MutationError, RefusingFake, RunFake, bind_execution_input, contracts,
+            execution_input, mutation_versions, plan_mutation, read_outcomes, read_outcomes_with,
+            selections, target,
         };
         use crate::contracts::map::ContractMap;
         use crate::contracts::public::{ContractPair, prefix_of};
@@ -2225,13 +2436,41 @@ mod tests {
         };
         use crate::model::function::{PackageName, TargetFunction, TargetName};
         use crate::model::repository::{AbsolutePath, ToolName, ToolProbe, ToolVersions};
-        use crate::model::task::{JobLimit, TaskDiscriminator};
+        use crate::model::task::{
+            Capture, FailedExit, JobLimit, MAX_STRUCTURED_CAPTURE_BYTES, Observation,
+            TaskDiscriminator, TaskId,
+        };
         use crate::plan::{MutationPlan, plan_default, task_root_name};
-        use crate::process::{ChildRequest, StdoutCapture};
+        use crate::process::{
+            ChildRequest, ChildResult, Completion, Error as ProcessError, StdoutCapture,
+        };
+        use core::cell::RefCell;
         use core::error::Error as _;
-        use core::num::NonZeroUsize;
+        use core::num::{NonZeroU8, NonZeroUsize};
         use core::ptr;
+        use std::fs;
+        use std::io;
         use std::path::PathBuf;
+        use tempfile::{TempDir, tempdir};
+
+        #[derive(Debug)]
+        enum ReportFixture {
+            Exact(Box<[u8]>),
+            Foreign(Box<[u8]>),
+            Missing,
+        }
+
+        #[derive(Debug)]
+        struct ExecutionCase {
+            execution: Result<Execution, MutationError>,
+            foreign_path: Option<PathBuf>,
+            _owned: TempDir,
+            path: PathBuf,
+            request: ChildRequest,
+            requests: Vec<ChildRequest>,
+            result: ChildResult,
+            task: TaskId,
+        }
 
         fn jobs() -> JobLimit {
             JobLimit::new(NonZeroUsize::new(2).expect("two is non-zero"))
@@ -2302,6 +2541,50 @@ mod tests {
                 false,
             )
             .expect("the mutation plan must build")
+        }
+
+        fn execution_case(report: ReportFixture, result: ChildResult) -> ExecutionCase {
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture(&targets);
+            let task = plan.plan().tasks().first().expect("the unit task");
+            let input = execution_input(&plan, task.id()).expect("the input must build");
+            let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
+            let owned = tempdir().expect("the owned root must build");
+            let owned_path =
+                AbsolutePath::parse(owned.path().to_str().expect("the root must be UTF-8"))
+                    .expect("the owned root must parse");
+            let request = input
+                .request(&workspace, &owned_path)
+                .expect("the topology must be valid")
+                .expect("the selected task must run");
+            let path = owned
+                .path()
+                .join(task_root_name(task.id()))
+                .join("output/mutants.out/outcomes.json");
+            let (written, foreign_path) = match report {
+                ReportFixture::Exact(outcomes) => (Some((path.clone(), outcomes)), None),
+                ReportFixture::Foreign(outcomes) => {
+                    let foreign = path.with_file_name("foreign.json");
+                    (Some((foreign.clone(), outcomes)), Some(foreign))
+                }
+                ReportFixture::Missing => (None, None),
+            };
+            let executor = RunFake {
+                report: written,
+                requests: RefCell::new(Vec::new()),
+                result: result.clone(),
+            };
+            let execution = input.run(&executor, &workspace, &owned_path);
+            ExecutionCase {
+                execution,
+                foreign_path,
+                _owned: owned,
+                path,
+                request,
+                requests: executor.requests.into_inner(),
+                result,
+                task: task.id().clone(),
+            }
         }
 
         #[test]
@@ -2457,6 +2740,248 @@ mod tests {
         }
 
         #[test]
+        fn retains_nonzero_child_completion_and_bounded_raw_outcomes() {
+            let outcomes: &[u8] = br#"{"outcomes":[]}"#;
+            let child_result = ChildResult {
+                completion: Completion::Failed {
+                    exit: FailedExit::Code {
+                        code: NonZeroU8::new(2).expect("two is non-zero"),
+                    },
+                },
+                observation: Observation::captured(
+                    Capture::new("stdout", 6).expect("the stdout capture must build"),
+                    Capture::new("stderr", 6).expect("the stderr capture must build"),
+                ),
+            };
+            let ExecutionCase {
+                execution,
+                path,
+                request,
+                requests,
+                result,
+                task,
+                ..
+            } = execution_case(ReportFixture::Exact(outcomes.into()), child_result);
+
+            assert_eq!(requests, vec![request.clone()]);
+            assert_eq!(
+                execution.expect("raw evidence must be retained"),
+                Execution::Completed {
+                    task: Box::new(task),
+                    request,
+                    result,
+                    path,
+                    outcomes: outcomes.into(),
+                }
+            );
+        }
+
+        #[test]
+        fn refuses_directory_and_process_boundaries() {
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture(&targets);
+            let task = plan.plan().tasks().first().expect("the unit task");
+            let input = execution_input(&plan, task.id()).expect("the input must build");
+            let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
+            let owned = tempdir().expect("the owned fixture must build");
+            let blocking = owned.path().join("blocking");
+            fs::write(&blocking, b"file").expect("the blocking file must be writable");
+            let blocking_root =
+                AbsolutePath::parse(blocking.to_str().expect("the blocking path must be UTF-8"))
+                    .expect("the blocking path must parse");
+            let executor = RunFake {
+                report: None,
+                requests: RefCell::new(Vec::new()),
+                result: ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+            };
+
+            let directory_error = input
+                .run(&executor, &workspace, &blocking_root)
+                .expect_err("a file cannot contain task directories");
+
+            assert!(matches!(directory_error, MutationError::Directory { .. }));
+            assert!(
+                directory_error
+                    .to_string()
+                    .starts_with("mutation artifact directory ")
+            );
+
+            let runnable = tempdir().expect("the runnable root must build");
+            let runnable_root =
+                AbsolutePath::parse(runnable.path().to_str().expect("the root must be UTF-8"))
+                    .expect("the runnable root must parse");
+            let source = ProcessError::Spawn {
+                command: "cargo mutants".to_owned(),
+                detail: "refused".to_owned(),
+            };
+            let refusing = RefusingFake {
+                result: Err(source.clone()),
+            };
+
+            assert_eq!(
+                input.run(&refusing, &workspace, &runnable_root),
+                Err(MutationError::Process { source })
+            );
+        }
+
+        #[test]
+        fn refuses_every_outcome_read_boundary() {
+            let root = tempdir().expect("the report root must build");
+            let path = root.path().join("outcomes.json");
+            fs::write(&path, b"{}").expect("the report must be writable");
+
+            let metadata = read_outcomes_with(
+                fs::File::open(&path).expect("the report must open"),
+                &mut |_| Err(io::Error::other("metadata refused")),
+                &mut |_file, _limit, _outcomes| Ok(()),
+            );
+            let read = read_outcomes_with(
+                fs::File::open(&path).expect("the report must open"),
+                &mut fs::File::metadata,
+                &mut |_file, _limit, _outcomes| Err(io::Error::other("read refused")),
+            );
+            let oversized = read_outcomes_with(
+                fs::File::open(&path).expect("the report must open"),
+                &mut fs::File::metadata,
+                &mut |_file, _limit, outcomes| {
+                    outcomes.resize(MAX_STRUCTURED_CAPTURE_BYTES.wrapping_add(1), b'x');
+                    Ok(())
+                },
+            );
+
+            assert_eq!(metadata, Err("metadata refused".to_owned()));
+            assert_eq!(read, Err("read refused".to_owned()));
+            assert_eq!(
+                read_outcomes(root.path()),
+                Err("mutation outcome report is not a regular file".to_owned())
+            );
+            assert_eq!(
+                oversized,
+                Err(format!(
+                    "mutation outcome report exceeds the {MAX_STRUCTURED_CAPTURE_BYTES}-byte bound"
+                ))
+            );
+        }
+
+        #[test]
+        fn refuses_an_outcome_document_above_the_structured_bound() {
+            let ExecutionCase {
+                execution,
+                path,
+                request,
+                result,
+                ..
+            } = execution_case(
+                ReportFixture::Exact(
+                    vec![b'x'; MAX_STRUCTURED_CAPTURE_BYTES.wrapping_add(1)].into_boxed_slice(),
+                ),
+                ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+            );
+            let expected_detail = format!(
+                "mutation outcome report exceeds the {MAX_STRUCTURED_CAPTURE_BYTES}-byte bound"
+            );
+
+            assert!(matches!(
+                execution,
+                Err(MutationError::Report {
+                    request: observed_request,
+                    result: observed_result,
+                    path: observed_path,
+                    detail,
+                }) if *observed_request == request
+                    && *observed_result == result
+                    && observed_path == path
+                    && detail == expected_detail
+            ));
+        }
+
+        #[test]
+        fn retains_child_evidence_when_the_outcome_document_is_missing() {
+            let ExecutionCase {
+                execution,
+                path,
+                request,
+                requests,
+                result,
+                ..
+            } = execution_case(
+                ReportFixture::Missing,
+                ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+            );
+
+            assert_eq!(requests, vec![request.clone()]);
+            let rendered = execution
+                .as_ref()
+                .expect_err("the missing report must refuse")
+                .to_string();
+            assert!(matches!(
+                execution,
+                Err(MutationError::Report {
+                    request: observed_request,
+                    result: observed_result,
+                    path: observed_path,
+                    detail,
+                }) if *observed_request == request
+                    && *observed_result == result
+                    && observed_path == path
+                    && !detail.is_empty()
+            ));
+            assert!(
+                rendered.starts_with(&format!(
+                    "mutation outcome report {} failed: ",
+                    path.display()
+                )),
+                "unexpected rendering: {rendered}"
+            );
+        }
+
+        #[test]
+        fn refuses_an_outcome_document_at_a_foreign_path() {
+            let ExecutionCase {
+                _owned,
+                execution,
+                foreign_path,
+                path,
+                request,
+                requests,
+                result,
+                ..
+            } = execution_case(
+                ReportFixture::Foreign(br#"{"outcomes":[]}"#.as_slice().into()),
+                ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+            );
+            let foreign = foreign_path.expect("the foreign path must exist");
+
+            assert!(foreign.is_file());
+            assert!(!path.exists());
+            assert_eq!(requests, vec![request.clone()]);
+            assert!(matches!(
+                execution,
+                Err(MutationError::Report {
+                    request: observed_request,
+                    result: observed_result,
+                    path: observed_path,
+                    detail,
+                }) if *observed_request == request
+                    && *observed_result == result
+                    && observed_path == path
+                    && !detail.is_empty()
+            ));
+        }
+
+        #[test]
         fn gives_each_class_disjoint_artifact_paths() {
             let targets = vec![target("double_until")];
             let plan = mutation_plan_fixture(&targets);
@@ -2491,12 +3016,26 @@ mod tests {
             let input = execution_input(&plan, task.id()).expect("the empty input must build");
             let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
             let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+            let executor = RunFake {
+                report: None,
+                requests: RefCell::new(Vec::new()),
+                result: ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+            };
 
-            let request = input
-                .request(&workspace, &owned)
-                .expect("the empty task needs no topology work");
+            let execution = input
+                .run(&executor, &workspace, &owned)
+                .expect("the empty task needs no child");
 
-            assert!(request.is_none());
+            assert_eq!(
+                execution,
+                Execution::Empty {
+                    task: task.id().clone(),
+                }
+            );
+            assert!(executor.requests.into_inner().is_empty());
         }
 
         #[test]
@@ -2538,6 +3077,22 @@ mod tests {
                     format!("mutation artifact topology is invalid: {detail}")
                 );
             }
+
+            let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
+            let executor = RunFake {
+                report: None,
+                requests: RefCell::new(Vec::new()),
+                result: ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+            };
+            assert_eq!(
+                input.run(&executor, &workspace, &workspace),
+                Err(MutationError::InvalidTopology {
+                    detail: "the repository and invocation root are equal"
+                })
+            );
         }
 
         #[test]
