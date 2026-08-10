@@ -315,6 +315,13 @@ impl MutationPlan {
         &self.plan
     }
 
+    /// The complete listing authority retained for every planned task.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn selections(&self) -> &TargetSelections {
+        &self.selections
+    }
+
     /// The exact target selection and listing authority bound to one task.
     #[inline]
     #[must_use]

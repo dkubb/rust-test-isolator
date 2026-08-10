@@ -13,21 +13,24 @@
 
 use crate::contracts::selection;
 use crate::coverage::TargetSpan;
+use crate::failure::FailureClass;
 use crate::git::blob::TreeSources;
 use crate::model::contract::TestId;
 use crate::model::function::{FunctionKey, Identifier, PackageName, TargetFunction};
 use crate::model::mutation::MutationCandidate;
 use crate::model::repository::{AbsolutePath, ObjectId, RepositoryPath};
 use crate::model::task::{
-    FailedExit, MutationFailure, MutationFailureKind, MutationFailures, Observation,
-    SourceLocation, SourcePosition, Task, TaskFailure, TaskId, TaskScope, TerminalState,
+    Diagnostic, FailedExit, MutationFailure, MutationFailureKind, MutationFailures, Observation,
+    SourceLocation, SourcePosition, Task, TaskFailure, TaskId, TaskOutcome, TaskScope,
+    TerminalState, Withheld,
 };
 use crate::plan::{MutationPlan, task_root_name};
 use crate::process::{
-    self, ArtifactExecutor, ArtifactRequest, ChildRequest, ChildResult, Completion,
+    self, ArtifactExecutor, ArtifactRequest, Cancellation, ChildRequest, ChildResult, Completion,
     GeneratedArtifactRequest, GeneratedArtifactResult, OwnedArtifactPath, ProcessArtifactExecutor,
     StdoutCapture, cargo_environment,
 };
+use crate::scheduler::{RunnerFailure, TaskRunner, run_all};
 use core::error;
 use core::fmt;
 use core::num::NonZeroU64;
@@ -36,6 +39,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// The program every cargo-mutants invocation runs through.
 pub const PROGRAM: &str = "cargo";
@@ -196,6 +200,73 @@ pub enum Error {
         /// The refused identity.
         task: Box<TaskId>,
     },
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+impl Error {
+    /// The broad failure class this exact refusal belongs to.
+    const fn class(&self) -> FailureClass {
+        match self {
+            Self::ContractSelection { .. }
+            | Self::DuplicateSelection { .. }
+            | Self::DuplicateTarget { .. }
+            | Self::EmptySelection => FailureClass::Contract,
+            Self::Ambiguous { .. }
+            | Self::Candidate { .. }
+            | Self::Source { .. }
+            | Self::Target { .. }
+            | Self::Unattributed { .. }
+            | Self::UnrequestedTarget { .. } => FailureClass::Discovery,
+            Self::ArtifactBudget { .. }
+            | Self::ArtifactPath { .. }
+            | Self::InvalidTopology { .. }
+            | Self::OutcomeTask { .. }
+            | Self::UnplannedTask { .. } => FailureClass::Internal,
+            Self::Failed { .. }
+            | Self::OutcomeAccounting { .. }
+            | Self::OutcomeParse { .. }
+            | Self::OutcomeVersion { .. }
+            | Self::Parse { .. }
+            | Self::Process { .. }
+            | Self::Projection { .. }
+            | Self::TargetProjection { .. } => FailureClass::Tooling,
+        }
+    }
+
+    /// The exact reaped child observation retained by this refusal, if any.
+    fn observation(&self) -> Option<Observation> {
+        match self {
+            Self::Failed { observation, .. } => Some((**observation).clone()),
+            Self::Process {
+                source: process::Error::ArtifactExecution { failure },
+            } => Some(failure.child().observation.clone()),
+            Self::Process {
+                source: process::Error::GeneratedArtifact { failure },
+            } => Some(failure.child().observation.clone()),
+            Self::Ambiguous { .. }
+            | Self::ArtifactBudget { .. }
+            | Self::ArtifactPath { .. }
+            | Self::Candidate { .. }
+            | Self::ContractSelection { .. }
+            | Self::DuplicateSelection { .. }
+            | Self::DuplicateTarget { .. }
+            | Self::EmptySelection
+            | Self::InvalidTopology { .. }
+            | Self::OutcomeAccounting { .. }
+            | Self::OutcomeParse { .. }
+            | Self::OutcomeTask { .. }
+            | Self::OutcomeVersion { .. }
+            | Self::Parse { .. }
+            | Self::Process { .. }
+            | Self::Projection { .. }
+            | Self::Source { .. }
+            | Self::Target { .. }
+            | Self::TargetProjection { .. }
+            | Self::Unattributed { .. }
+            | Self::UnplannedTask { .. }
+            | Self::UnrequestedTarget { .. } => None,
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -664,7 +735,7 @@ impl TargetSelections {
     }
 
     /// Requires one executor to own every retained listing artifact.
-    fn require_executor(&self, executor: &ProcessArtifactExecutor) -> Result<(), Error> {
+    pub(crate) fn require_executor(&self, executor: &ProcessArtifactExecutor) -> Result<(), Error> {
         let source = [
             self.source.attributed().listing().artifact(),
             self.source.proof().artifact(),
@@ -688,6 +759,50 @@ impl TargetSelections {
         }
         Ok(())
     }
+
+    /// Derives the sole repository proven by every retained listing child.
+    fn workspace(&self) -> Result<AbsolutePath, Error> {
+        let initial = self.source.attributed().listing();
+        let initial_directory = &initial.request().child().directory;
+        let initial_text = initial_directory
+            .to_str()
+            .ok_or_else(|| Error::ArtifactPath {
+                detail: "initial mutation listing directory is not UTF-8".to_owned(),
+            })?;
+        let workspace =
+            AbsolutePath::parse(initial_text).map_err(|source| Error::ArtifactPath {
+                detail: format!(
+                    "initial mutation listing directory {} is invalid: {source}",
+                    initial_directory.display()
+                ),
+            })?;
+        require_listing_workspace("global", self.source.proof(), initial_directory)?;
+        for (index, target) in self.targets.iter().enumerate() {
+            if let Some(proof) = target.proof() {
+                require_listing_workspace(&format!("target-{index}"), proof, initial_directory)?;
+            }
+        }
+        Ok(workspace)
+    }
+}
+
+/// Requires one retained listing child to use the initial repository.
+fn require_listing_workspace(
+    boundary: &str,
+    listing: &Listing,
+    expected: &Path,
+) -> Result<(), Error> {
+    let actual = &listing.request().child().directory;
+    if actual != expected {
+        return Err(Error::ArtifactPath {
+            detail: format!(
+                "{boundary} mutation listing directory {} differs from initial directory {}",
+                actual.display(),
+                expected.display()
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// One exact plan task paired with its class filter and mutant proof.
@@ -699,7 +814,7 @@ impl TargetSelections {
 /// outcome execution from the executor, root, and budget that proved every
 /// retained listing artifact.
 #[derive(Debug, PartialEq, Eq)]
-pub struct ExecutionInput<'plan> {
+struct ExecutionInput<'plan> {
     task: &'plan Task,
     selection: &'plan TargetSelection,
     authority: &'plan TargetSelections,
@@ -802,25 +917,235 @@ impl Analysis {
     }
 }
 
-impl ExecutionInput<'_> {
-    /// The exact task owned by the sealed plan.
+/// One complete mutation invocation before its tasks have run.
+///
+/// The runner consumes the sealed plan and the exact executor that acquired
+/// its listing proofs. It deliberately implements neither [`Clone`] nor a
+/// repeatable run method: every planned task can enter the scheduler once.
+#[derive(Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+pub(crate) struct MutationRunner {
+    /// The canonical task plan and its complete listing authority.
+    plan: MutationPlan,
+    /// The sole root and aggregate-budget authority for this invocation.
+    executor: ProcessArtifactExecutor,
+    /// The sole repository derived from every retained listing child.
+    workspace: AbsolutePath,
+    /// Completed analyses keyed by canonical task identity.
+    analyses: Mutex<BTreeMap<TaskId, Analysis>>,
+}
+
+/// One completed mutation invocation and its retained cleanup authority.
+///
+/// The exact plan and executor remain affine so a later cleanup owner can use
+/// the same descriptor root and artifact provenance. Outcomes account for
+/// every planned task; analyses exist only for tasks that reached analysis.
+#[derive(Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+pub(crate) struct MutationRun {
+    /// The sealed plan whose tasks were scheduled.
+    plan: MutationPlan,
+    /// The sole root and aggregate-budget authority used by every phase.
+    executor: ProcessArtifactExecutor,
+    /// Every planned task in canonical identity order.
+    outcomes: Vec<TaskOutcome>,
+    /// Every completed analysis in canonical identity order.
+    analyses: Vec<Analysis>,
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+impl MutationRunner {
+    /// Binds one sealed plan to the exact executor that proved its listings.
     #[inline]
-    #[must_use]
-    pub const fn task(&self) -> &Task {
-        self.task
+    pub(crate) fn new(
+        plan: MutationPlan,
+        executor: ProcessArtifactExecutor,
+    ) -> Result<Self, Error> {
+        let aggregate_limit = executor.aggregate_limit().get();
+        if aggregate_limit != LISTING_AGGREGATE_LIMIT_BYTES {
+            return Err(Error::ArtifactBudget {
+                expected: LISTING_AGGREGATE_LIMIT_BYTES,
+                found: aggregate_limit,
+            });
+        }
+        plan.selections().require_executor(&executor)?;
+        let workspace = plan.selections().workspace()?;
+        Ok(Self {
+            plan,
+            executor,
+            workspace,
+            analyses: Mutex::new(BTreeMap::new()),
+        })
     }
 
+    /// Runs every task exactly once under the sealed scheduling policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal refusal if a worker poisoned the analysis store.
+    #[inline]
+    pub(crate) fn execute(self) -> Result<MutationRun, RunnerFailure> {
+        /// The sole borrow that can admit tasks to one consuming run.
+        #[derive(Debug)]
+        struct MutationTaskAdapter<'runner> {
+            /// The invocation whose plan and authorities each task borrows.
+            runner: &'runner MutationRunner,
+        }
+
+        impl TaskRunner for MutationTaskAdapter<'_> {
+            fn run(
+                &self,
+                task: &Task,
+                cancellation: &Cancellation,
+            ) -> Result<TerminalState, RunnerFailure> {
+                run_mutation_task(self.runner, task, cancellation)
+            }
+        }
+
+        let adapter = MutationTaskAdapter { runner: &self };
+        let outcomes = run_all(self.plan.plan(), &adapter);
+        let Self {
+            plan,
+            executor,
+            workspace: _workspace,
+            analyses,
+        } = self;
+        let completed_analyses = take_analyses(analyses)?;
+        Ok(MutationRun {
+            plan,
+            executor,
+            outcomes,
+            analyses: completed_analyses,
+        })
+    }
+}
+
+/// Runs one admitted mutation task through its sealed execution input.
+fn run_mutation_task(
+    runner: &MutationRunner,
+    task: &Task,
+    cancellation: &Cancellation,
+) -> Result<TerminalState, RunnerFailure> {
+    if cancellation.requested() {
+        return Ok(TerminalState::Withheld {
+            reason: Withheld::Cancelled,
+        });
+    }
+    let input = execution_input(&runner.plan, task.id()).map_err(|error| runner_failure(&error))?;
+    let analysis = match input.run_and_analyze(&runner.executor, &runner.workspace) {
+        Ok(analysis) => analysis,
+        Err(error) => return observed_error(&error),
+    };
+    retain_analysis(&runner.analyses, task.id(), analysis)
+}
+
+/// Retains one completed analysis exactly once.
+fn retain_analysis(
+    analyses: &Mutex<BTreeMap<TaskId, Analysis>>,
+    task: &TaskId,
+    completed: Analysis,
+) -> Result<TerminalState, RunnerFailure> {
+    let terminal = completed.terminal();
+    let mut analysis_store = analyses
+        .lock()
+        .map_err(|_poisoned| analysis_store_failure())?;
+    match analysis_store.entry(task.clone()) {
+        Entry::Vacant(entry) => {
+            entry.insert(completed);
+            Ok(terminal)
+        }
+        Entry::Occupied(_) => Err(RunnerFailure::new(
+            FailureClass::Internal,
+            "a mutation task produced two analyses",
+        )),
+    }
+}
+
+/// Consumes the analysis store in canonical task order.
+fn take_analyses(
+    analyses: Mutex<BTreeMap<TaskId, Analysis>>,
+) -> Result<Vec<Analysis>, RunnerFailure> {
+    Ok(analyses
+        .into_inner()
+        .map_err(|_poisoned| analysis_store_failure())?
+        .into_values()
+        .collect())
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+impl MutationRun {
+    /// The sealed plan whose tasks were scheduled.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn plan(&self) -> &MutationPlan {
+        &self.plan
+    }
+
+    /// The exact executor retaining root and aggregate-budget authority.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn executor(&self) -> &ProcessArtifactExecutor {
+        &self.executor
+    }
+
+    /// Every planned task in canonical identity order.
+    #[inline]
+    #[must_use]
+    pub(crate) fn outcomes(&self) -> &[TaskOutcome] {
+        &self.outcomes
+    }
+
+    /// Every completed analysis in canonical identity order.
+    #[inline]
+    #[must_use]
+    pub(crate) fn analyses(&self) -> &[Analysis] {
+        &self.analyses
+    }
+}
+
+/// The one internal refusal for an inaccessible analysis store.
+fn analysis_store_failure() -> RunnerFailure {
+    RunnerFailure::new(
+        FailureClass::Internal,
+        "the mutation analysis lock was poisoned",
+    )
+}
+
+/// Converts one mutation refusal that has no complete observation.
+#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+fn runner_failure(error: &Error) -> RunnerFailure {
+    RunnerFailure::new(error.class(), &error.to_string())
+}
+
+/// Preserves exact reaped evidence when task analysis refuses.
+#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+fn observed_error(error: &Error) -> Result<TerminalState, RunnerFailure> {
+    let Some(observation) = error.observation() else {
+        return Err(runner_failure(error));
+    };
+    Ok(TerminalState::Failed {
+        observation,
+        failure: TaskFailure::RunnerFailure {
+            class: error.class(),
+            detail: Diagnostic::bounded(&error.to_string()),
+        },
+    })
+}
+
+impl ExecutionInput<'_> {
     /// The target-specific mutant proof shared by both task classes.
     #[inline]
     #[must_use]
-    pub const fn selection(&self) -> &TargetSelection {
+    #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+    const fn selection(&self) -> &TargetSelection {
         self.selection
     }
 
     /// The exact filter for only this task's contract class.
     #[inline]
     #[must_use]
-    pub fn filterset(&self) -> &str {
+    #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+    fn filterset(&self) -> &str {
         &self.filterset
     }
 
@@ -833,7 +1158,7 @@ impl ExecutionInput<'_> {
     /// repository.
     #[inline]
     #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
-    pub(crate) fn request(
+    fn request(
         &self,
         executor: &ProcessArtifactExecutor,
         workspace: &AbsolutePath,
@@ -914,7 +1239,7 @@ impl ExecutionInput<'_> {
     /// judgment cannot preserve the planned task guarantees.
     #[inline]
     #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
-    pub(crate) fn run_and_analyze(
+    fn run_and_analyze(
         &self,
         executor: &ProcessArtifactExecutor,
         workspace: &AbsolutePath,
@@ -968,7 +1293,7 @@ impl ExecutionInput<'_> {
 /// planned contract filter cannot be rendered.
 #[inline]
 #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
-pub(crate) fn execution_input<'plan>(
+fn execution_input<'plan>(
     plan: &'plan MutationPlan,
     id: &TaskId,
 ) -> Result<ExecutionInput<'plan>, Error> {
@@ -2320,6 +2645,7 @@ mod tests {
                 request: Box::new(listing.request().clone()),
             };
 
+            assert_eq!(error.observation(), Some(Observation::blank()));
             let rendered = error.to_string();
 
             assert_eq!(
@@ -3654,6 +3980,7 @@ mod tests {
             );
 
             let error = result.expect_err("the crossing listing must fail");
+            assert!(error.observation().is_some());
             assert!(matches!(
                 error,
                 MutationError::Process {
@@ -4059,7 +4386,8 @@ mod tests {
     mod plan_mutation {
         use super::super::{
             AccountedOutcome, AccountedOutcomes, AccountedSummary, AnalysisEvidence, ClassReport,
-            Outcomes, TargetProof, TargetSelection, TargetSelections, judge,
+            Listing, MutationRunner, Outcomes, TargetProof, TargetSelection, TargetSelections,
+            judge, observed_error, retain_analysis, run_mutation_task, take_analyses,
         };
         use super::{
             Execution, MutationError, ONE_OUTCOME, OUTCOMES, OutcomeSummary, account,
@@ -4081,19 +4409,23 @@ mod tests {
             AbsolutePath, RepositoryPath, ToolName, ToolProbe, ToolVersions,
         };
         use crate::model::task::{
-            Capture, FailedExit, JobLimit, MutationFailureKind, Observation, TaskDiscriminator,
-            TaskFailure, TaskId, TerminalState,
+            Capture, Diagnostic, FailedExit, JobLimit, MutationFailureKind, Observation, Task,
+            TaskDiscriminator, TaskFailure, TaskId, TerminalState, Withheld,
         };
         use crate::plan::{MutationPlan, plan_default, task_root_name};
         use crate::process::{
-            ArtifactCause, ChildRequest, ChildResult, Completion, Error as ProcessError,
-            GeneratedArtifactRequest, OwnedArtifactPath, ProcessArtifactExecutor, StdoutCapture,
+            ArtifactCause, ArtifactRequest, Cancellation, ChildRequest, ChildResult, Completion,
+            Error as ProcessError, GeneratedArtifactRequest, OwnedArtifactPath,
+            ProcessArtifactExecutor, StdoutCapture,
         };
+        use crate::scheduler::RunnerFailure;
         use core::error::Error as _;
         use core::num::{NonZeroU8, NonZeroU64, NonZeroUsize};
         use core::ptr;
         use core::slice::from_ref;
-        use std::collections::BTreeSet;
+        use std::collections::{BTreeMap, BTreeSet};
+        #[cfg(unix)]
+        use std::ffi::OsString;
         use std::fs;
         use std::io::{Read as _, Seek as _, Write as _};
         #[cfg(unix)]
@@ -4101,8 +4433,14 @@ mod tests {
         #[cfg(unix)]
         use std::os::fd::OwnedFd;
         #[cfg(unix)]
+        use std::os::unix::ffi::OsStringExt as _;
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(unix)]
         use std::os::unix::net::UnixStream;
         use std::path::{Path, PathBuf};
+        use std::sync::Mutex;
+        use std::thread;
         use tempfile::{TempDir, tempdir};
 
         #[derive(Debug)]
@@ -4125,6 +4463,62 @@ mod tests {
         }
 
         type AccountingCase = (&'static str, fn(&mut Outcomes), &'static str);
+
+        #[derive(Debug, Clone, Copy)]
+        enum ListingBoundary {
+            Initial,
+            Global,
+            Target,
+        }
+
+        fn drift_listing_directory(
+            selections: &mut TargetSelections,
+            boundary: ListingBoundary,
+            directory: &Path,
+        ) {
+            let listing = match boundary {
+                ListingBoundary::Initial => &mut selections.source.attributed.listing,
+                ListingBoundary::Global => &mut selections.source.proof,
+                ListingBoundary::Target => selections
+                    .targets
+                    .iter_mut()
+                    .find_map(|target| match &mut target.proof {
+                        TargetProof::Empty => None,
+                        TargetProof::Exact { listing, .. } => Some(listing.as_mut()),
+                    })
+                    .expect("one target listing must exist"),
+            };
+            replace_listing_directory(listing, directory);
+        }
+
+        fn replace_listing_directory(listing: &mut Listing, directory: &Path) {
+            let mut child = listing.request.child().clone();
+            child.directory = directory.to_path_buf();
+            listing.request = ArtifactRequest::new(
+                child,
+                listing.request.stdout().clone(),
+                listing.request.limit(),
+            );
+        }
+
+        fn expected_listing_workspace_error(
+            boundary: ListingBoundary,
+            proven: &Path,
+            foreign: &Path,
+        ) -> MutationError {
+            let (label, actual, expected) = match boundary {
+                ListingBoundary::Initial => ("global", proven, foreign),
+                ListingBoundary::Global => ("global", foreign, proven),
+                ListingBoundary::Target => ("target-0", foreign, proven),
+            };
+            MutationError::ArtifactPath {
+                detail: format!(
+                    "{label} mutation listing directory {} differs from initial directory {}",
+                    actual.display(),
+                    expected.display()
+                ),
+            }
+        }
 
         fn jobs() -> JobLimit {
             JobLimit::new(NonZeroUsize::new(2).expect("two is non-zero"))
@@ -4203,6 +4597,35 @@ mod tests {
             executor: &ProcessArtifactExecutor,
             workspace: &Path,
         ) -> MutationPlan {
+            mutation_plan_fixture_on_with(targets, executor, workspace, jobs(), false)
+        }
+
+        #[cfg(unix)]
+        fn mutation_plan_fixture_on_with(
+            targets: &[TargetFunction],
+            executor: &ProcessArtifactExecutor,
+            workspace: &Path,
+            jobs: JobLimit,
+            fail_fast: bool,
+        ) -> MutationPlan {
+            let selections = mutation_selections_fixture_on(targets, executor, workspace);
+            plan_mutation(
+                targets,
+                &contracts(targets),
+                &mutation_versions(),
+                selections,
+                jobs,
+                fail_fast,
+            )
+            .expect("the mutation plan must build")
+        }
+
+        #[cfg(unix)]
+        fn mutation_selections_fixture_on(
+            targets: &[TargetFunction],
+            executor: &ProcessArtifactExecutor,
+            workspace: &Path,
+        ) -> TargetSelections {
             fs::write(
                 workspace.join(".cargo/listing.json"),
                 super::ATTRIBUTION_JSON,
@@ -4210,18 +4633,724 @@ mod tests {
             .expect("the attributed listing fixture must be writable");
             let git = super::Captured;
             let snapshot = TreeSources::new(&git, super::tree(), super::tree());
-            let selections =
-                super::super::acquire_selections(executor, workspace, targets, &snapshot)
-                    .expect("the executor must acquire every listing proof");
-            plan_mutation(
-                targets,
-                &contracts(targets),
+            super::super::acquire_selections(executor, workspace, targets, &snapshot)
+                .expect("the executor must acquire every listing proof")
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn runs_every_class_with_the_listing_executor_once() {
+            let workspace = cargo_alias_workspace();
+            let (_owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture_on(&targets, &executor, workspace.path());
+            let expected = plan
+                .plan()
+                .tasks()
+                .iter()
+                .map(|task| task.id().clone())
+                .collect::<Vec<_>>();
+            let listing_bytes = executor.used_bytes();
+            let listing_path = plan
+                .selection(expected.first().expect("the first task must exist"))
+                .expect("the task must retain listing authority")
+                .1
+                .source()
+                .attributed()
+                .listing()
+                .artifact()
+                .path()
+                .clone();
+
+            let run = MutationRunner::new(plan, executor)
+                .expect("the listing executor must bind the mutation run")
+                .execute()
+                .expect("the sealed mutation run must complete");
+
+            assert_eq!(
+                run.outcomes()
+                    .iter()
+                    .map(|outcome| outcome.task.id())
+                    .collect::<Vec<_>>(),
+                expected.iter().collect::<Vec<_>>()
+            );
+            assert_eq!(
+                run.plan()
+                    .plan()
+                    .tasks()
+                    .iter()
+                    .map(Task::id)
+                    .collect::<Vec<_>>(),
+                expected.iter().collect::<Vec<_>>()
+            );
+            assert_eq!(
+                run.analyses()
+                    .iter()
+                    .map(super::super::Analysis::task)
+                    .collect::<Vec<_>>(),
+                expected.iter().collect::<Vec<_>>()
+            );
+            assert!(
+                run.outcomes()
+                    .iter()
+                    .all(|outcome| outcome.state.is_passed())
+            );
+            let child_runs = fs::read_to_string(workspace.path().join(".cargo/outcome-runs"))
+                .expect("the real child run ledger must remain readable");
+            assert_eq!(child_runs.lines().count(), 2);
+            assert!(run.executor().owns(&listing_path));
+            let outcome_bytes = run
+                .analyses()
+                .iter()
+                .map(|analysis| {
+                    match &analysis.evidence {
+                        AnalysisEvidence::Completed {
+                            execution: Execution::Completed { result, .. },
+                            ..
+                        } => {
+                            assert!(run.executor().owns(result.request().output()));
+                            assert_eq!(
+                                result
+                                    .artifact()
+                                    .reader()
+                                    .stream_position()
+                                    .expect("the retained reader position must be available"),
+                                0
+                            );
+                            Some(result.artifact().total_bytes())
+                        }
+                        AnalysisEvidence::Empty { .. }
+                        | AnalysisEvidence::Completed {
+                            execution: Execution::Empty { .. },
+                            ..
+                        } => None,
+                    }
+                    .expect("the selected tasks must retain completed artifacts")
+                })
+                .sum::<u64>();
+            assert_eq!(
+                run.executor().used_bytes(),
+                listing_bytes
+                    .checked_add(outcome_bytes)
+                    .expect("the invocation byte charge must fit")
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_listing_repository_drift_before_scheduling() {
+            for boundary in [
+                ListingBoundary::Initial,
+                ListingBoundary::Global,
+                ListingBoundary::Target,
+            ] {
+                let proven_workspace = cargo_alias_workspace();
+                let foreign_workspace = cargo_alias_workspace();
+                let sentinel = foreign_workspace.path().join("sentinel");
+                fs::write(&sentinel, b"unchanged").expect("the sentinel must be writable");
+                let (owned, executor) =
+                    super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+                let targets = vec![target("double_until")];
+                let mut selections =
+                    mutation_selections_fixture_on(&targets, &executor, proven_workspace.path());
+                let listing_bytes = executor.used_bytes();
+                let artifact_inventory = root_inventory(owned.path());
+                let foreign_inventory = root_inventory(foreign_workspace.path());
+                drift_listing_directory(&mut selections, boundary, foreign_workspace.path());
+                let expected = expected_listing_workspace_error(
+                    boundary,
+                    proven_workspace.path(),
+                    foreign_workspace.path(),
+                );
+
+                let validation = selections
+                    .workspace()
+                    .expect_err("every retained listing must prove one repository");
+
+                assert_eq!(validation, expected);
+                assert_eq!(executor.used_bytes(), listing_bytes);
+                let plan = plan_mutation(
+                    &targets,
+                    &contracts(&targets),
+                    &mutation_versions(),
+                    selections,
+                    jobs(),
+                    false,
+                )
+                .expect("the drifted plan must remain structurally sealed");
+                let error = MutationRunner::new(plan, executor)
+                    .expect_err("listing repository drift must refuse before scheduling");
+
+                assert_eq!(error, expected);
+                assert_eq!(root_inventory(owned.path()), artifact_inventory);
+                assert_eq!(root_inventory(foreign_workspace.path()), foreign_inventory);
+                assert_eq!(
+                    fs::read(sentinel).expect("the sentinel must remain readable"),
+                    b"unchanged"
+                );
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_a_symlink_spelling_for_one_listing_repository() {
+            let workspace = cargo_alias_workspace();
+            let alias_root = tempdir().expect("the alias root must build");
+            let alias = alias_root.path().join("workspace");
+            symlink(workspace.path(), &alias).expect("the workspace alias must build");
+            let (owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let targets = vec![target("double_until")];
+            let mut selections =
+                mutation_selections_fixture_on(&targets, &executor, workspace.path());
+            let listing_bytes = executor.used_bytes();
+            let artifact_inventory = root_inventory(owned.path());
+            drift_listing_directory(&mut selections, ListingBoundary::Global, &alias);
+            let expected =
+                expected_listing_workspace_error(ListingBoundary::Global, workspace.path(), &alias);
+
+            let validation = selections
+                .workspace()
+                .expect_err("one listing cannot substitute a symlink spelling");
+
+            assert_eq!(validation, expected);
+            assert_eq!(executor.used_bytes(), listing_bytes);
+            let plan = plan_mutation(
+                &targets,
+                &contracts(&targets),
                 &mutation_versions(),
                 selections,
                 jobs(),
                 false,
             )
-            .expect("the mutation plan must build")
+            .expect("the aliased plan must remain structurally sealed");
+            let error = MutationRunner::new(plan, executor)
+                .expect_err("symlink spelling drift must refuse before scheduling");
+
+            assert_eq!(error, expected);
+            assert_eq!(root_inventory(owned.path()), artifact_inventory);
+            assert!(alias.exists());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_invalid_initial_listing_repository_paths() {
+            let targets = vec![target("double_until")];
+            let workspace = cargo_alias_workspace();
+            let (_owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let mut non_utf8 =
+                mutation_selections_fixture_on(&targets, &executor, workspace.path());
+            drift_listing_directory(
+                &mut non_utf8,
+                ListingBoundary::Initial,
+                &PathBuf::from(OsString::from_vec(vec![0xff])),
+            );
+
+            let text = non_utf8
+                .workspace()
+                .expect_err("a non-UTF-8 listing repository must refuse");
+
+            assert_eq!(
+                text,
+                MutationError::ArtifactPath {
+                    detail: "initial mutation listing directory is not UTF-8".to_owned(),
+                }
+            );
+
+            let relative_workspace = cargo_alias_workspace();
+            let (_relative_owned, relative_executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let mut relative = mutation_selections_fixture_on(
+                &targets,
+                &relative_executor,
+                relative_workspace.path(),
+            );
+            drift_listing_directory(
+                &mut relative,
+                ListingBoundary::Initial,
+                Path::new("relative"),
+            );
+
+            let model = relative
+                .workspace()
+                .expect_err("a relative listing repository must refuse");
+
+            assert!(matches!(model, MutationError::ArtifactPath { detail }
+                if detail.starts_with("initial mutation listing directory relative is invalid: ")));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn task_adapter_retains_cancellation_and_internal_refusals() {
+            let targets = vec![target("double_until")];
+            let workspace = cargo_alias_workspace();
+            let (_owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let plan = mutation_plan_fixture_on(&targets, &executor, workspace.path());
+            let mut runner = MutationRunner::new(plan, executor)
+                .expect("the listing executor must bind the mutation run");
+            let task = runner
+                .plan
+                .plan()
+                .tasks()
+                .first()
+                .expect("the first task must exist");
+            let cancellation = Cancellation::new();
+            cancellation.request();
+
+            let withheld = run_mutation_task(&runner, task, &cancellation)
+                .expect("cancellation must become a withheld state");
+
+            assert_eq!(
+                withheld,
+                TerminalState::Withheld {
+                    reason: Withheld::Cancelled,
+                }
+            );
+
+            let default = plan_default(
+                &targets,
+                &contracts(&targets),
+                &mutation_versions(),
+                jobs(),
+                false,
+            )
+            .expect("the default plan must build");
+            let foreign = default
+                .tasks()
+                .first()
+                .expect("the foreign task must exist");
+            let unplanned = run_mutation_task(&runner, foreign, &Cancellation::new())
+                .expect_err("a task outside the mutation plan must refuse");
+            assert_eq!(unplanned.class, FailureClass::Internal);
+
+            let missing = workspace.path().join("missing-workspace");
+            runner.workspace =
+                AbsolutePath::parse(missing.to_str().expect("the missing path must be UTF-8"))
+                    .expect("the missing path must parse");
+            let planned = runner
+                .plan
+                .plan()
+                .tasks()
+                .first()
+                .expect("the first task must exist");
+            let execution = run_mutation_task(&runner, planned, &Cancellation::new())
+                .expect_err("a missing repository must refuse before observation");
+            assert_eq!(execution.class, FailureClass::Tooling);
+        }
+
+        #[test]
+        fn refuses_duplicate_and_poisoned_analysis_storage() {
+            let result = ChildResult {
+                completion: Completion::Succeeded,
+                observation: Observation::blank(),
+            };
+            let first = analyzed(ONE_OUTCOME, result.clone());
+            let task = first.task().clone();
+            let analyses = Mutex::new(BTreeMap::new());
+            retain_analysis(&analyses, &task, first).expect("the first analysis must be retained");
+            let duplicate = retain_analysis(&analyses, &task, analyzed(ONE_OUTCOME, result))
+                .expect_err("a second analysis for one task must refuse");
+            assert_eq!(
+                duplicate,
+                RunnerFailure::new(
+                    FailureClass::Internal,
+                    "a mutation task produced two analyses",
+                )
+            );
+
+            assert_eq!(
+                take_analyses(analyses)
+                    .expect("the usable store must be consumed")
+                    .len(),
+                1
+            );
+        }
+
+        #[expect(
+            clippy::panic,
+            reason = "the test must poison the analysis lock to exercise its refusal"
+        )]
+        #[test]
+        fn refuses_a_poisoned_analysis_storage() {
+            let analyses = Mutex::<BTreeMap<_, _>>::new(BTreeMap::new());
+            thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let _guard = analyses
+                            .lock()
+                            .expect("the analysis lock must begin usable");
+                        panic!("poison the analysis lock");
+                    })
+                    .join()
+                    .expect_err("the arranged worker must panic");
+            });
+            let completed = analyzed(
+                ONE_OUTCOME,
+                ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+            );
+            let task = completed.task().clone();
+            let expected = RunnerFailure::new(
+                FailureClass::Internal,
+                "the mutation analysis lock was poisoned",
+            );
+
+            let retained = retain_analysis(&analyses, &task, completed)
+                .expect_err("a poisoned analysis store must refuse insertion");
+
+            assert_eq!(retained, expected);
+            assert_eq!(
+                take_analyses(analyses)
+                    .expect_err("a poisoned analysis store must refuse consumption"),
+                expected
+            );
+        }
+
+        #[cfg(unix)]
+        #[expect(
+            clippy::panic,
+            reason = "the test must poison the runner store to exercise finalization refusal"
+        )]
+        #[test]
+        fn refuses_to_finalize_a_runner_with_a_poisoned_analysis_store() {
+            let workspace = cargo_alias_workspace();
+            let (_owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture_on(&targets, &executor, workspace.path());
+            let runner = MutationRunner::new(plan, executor)
+                .expect("the listing executor must bind the mutation run");
+            thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let _guard = runner
+                            .analyses
+                            .lock()
+                            .expect("the analysis lock must begin usable");
+                        panic!("poison the runner analysis lock");
+                    })
+                    .join()
+                    .expect_err("the arranged worker must panic");
+            });
+            let expected = RunnerFailure::new(
+                FailureClass::Internal,
+                "the mutation analysis lock was poisoned",
+            );
+
+            let error = runner
+                .execute()
+                .expect_err("a poisoned runner store must refuse finalization");
+
+            assert_eq!(error, expected);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn seals_empty_classes_without_minting_task_paths() {
+            let workspace = cargo_alias_workspace();
+            let (owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let targets = vec![target("double_until"), target("untouched")];
+            let plan = mutation_plan_fixture_on(&targets, &executor, workspace.path());
+            let empty = plan
+                .plan()
+                .tasks()
+                .iter()
+                .filter(|task| task.id().target.name.text() == "untouched")
+                .map(|task| task.id().clone())
+                .collect::<Vec<_>>();
+            let listing_bytes = executor.used_bytes();
+
+            let run = MutationRunner::new(plan, executor)
+                .expect("the listing executor must bind the mutation run")
+                .execute()
+                .expect("the sealed mutation run must complete");
+
+            assert_eq!(run.outcomes().len(), 4);
+            assert_eq!(run.analyses().len(), 4);
+            assert_eq!(empty.len(), 2);
+            assert!(empty.iter().all(|task| {
+                run.analyses().iter().any(|analysis| {
+                    analysis.task() == task
+                        && matches!(analysis.evidence, AnalysisEvidence::Empty { .. })
+                })
+            }));
+            assert!(
+                empty
+                    .iter()
+                    .all(|task| { !owned.path().join(task_root_name(task)).exists() })
+            );
+            let completed_bytes = run
+                .analyses()
+                .iter()
+                .filter_map(|analysis| match &analysis.evidence {
+                    AnalysisEvidence::Completed {
+                        execution: Execution::Completed { result, .. },
+                        ..
+                    } => Some(result.artifact().total_bytes()),
+                    AnalysisEvidence::Empty { .. }
+                    | AnalysisEvidence::Completed {
+                        execution: Execution::Empty { .. },
+                        ..
+                    } => None,
+                })
+                .sum::<u64>();
+            assert_eq!(
+                run.executor().used_bytes(),
+                listing_bytes
+                    .checked_add(completed_bytes)
+                    .expect("the invocation byte charge must fit")
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_a_reopened_listing_executor_before_scheduling() {
+            let workspace = cargo_alias_workspace();
+            let (owned, proving_executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let root =
+                AbsolutePath::parse(owned.path().to_str().expect("the owned root must be UTF-8"))
+                    .expect("the owned root must parse");
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture_on(&targets, &proving_executor, workspace.path());
+            let expected_inventory = listing_root_inventory();
+            let reopened = ProcessArtifactExecutor::new(
+                root,
+                NonZeroU64::new(super::super::LISTING_AGGREGATE_LIMIT_BYTES)
+                    .expect("the aggregate limit must be non-zero"),
+            )
+            .expect("the physical root must reopen independently");
+
+            let error = MutationRunner::new(plan, reopened)
+                .expect_err("a fresh executor must not acquire proven listing authority");
+
+            assert!(matches!(error, MutationError::ArtifactPath { detail }
+                if detail == "mutation listing artifact mutation/listings/initial.json belongs to another executor instance"));
+            assert_eq!(root_inventory(owned.path()), expected_inventory);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_a_split_aggregate_budget_before_scheduling() {
+            let workspace = cargo_alias_workspace();
+            let (owned, proving_executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let root =
+                AbsolutePath::parse(owned.path().to_str().expect("the owned root must be UTF-8"))
+                    .expect("the owned root must parse");
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture_on(&targets, &proving_executor, workspace.path());
+            let found = super::super::LISTING_AGGREGATE_LIMIT_BYTES - 1;
+            let split = ProcessArtifactExecutor::new(
+                root,
+                NonZeroU64::new(found).expect("the split limit must be non-zero"),
+            )
+            .expect("the physical root must reopen independently");
+
+            let error = MutationRunner::new(plan, split)
+                .expect_err("a split budget must not enter scheduling");
+
+            assert!(
+                matches!(error, MutationError::ArtifactBudget { expected, found: actual }
+                if expected == super::super::LISTING_AGGREGATE_LIMIT_BYTES
+                    && actual == found)
+            );
+            assert_eq!(root_inventory(owned.path()), listing_root_inventory());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn fail_fast_stops_after_the_first_decisive_class() {
+            let workspace = cargo_alias_workspace();
+            let missed = String::from_utf8(ONE_OUTCOME.to_vec())
+                .expect("the outcome fixture must be UTF-8")
+                .replace("\"caught\":1", "\"caught\":0")
+                .replace("\"missed\":0", "\"missed\":1")
+                .replace("CaughtMutant", "MissedMutant");
+            fs::write(workspace.path().join(".cargo/outcomes.json"), missed)
+                .expect("the missed outcome fixture must be writable");
+            let (owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture_on_with(
+                &targets,
+                &executor,
+                workspace.path(),
+                JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                true,
+            );
+            let tasks = plan
+                .plan()
+                .tasks()
+                .iter()
+                .map(|task| task.id().clone())
+                .collect::<Vec<_>>();
+
+            let run = MutationRunner::new(plan, executor)
+                .expect("the listing executor must bind the mutation run")
+                .execute()
+                .expect("the fail-fast mutation run must complete");
+
+            assert!(matches!(
+                run.outcomes().first().map(|outcome| &outcome.state),
+                Some(TerminalState::Failed {
+                    failure: TaskFailure::MutationFailures { .. },
+                    ..
+                })
+            ));
+            assert!(matches!(
+                run.outcomes().get(1).map(|outcome| &outcome.state),
+                Some(TerminalState::Withheld {
+                    reason: Withheld::Unstarted,
+                })
+            ));
+            assert_eq!(run.analyses().len(), 1);
+            assert!(
+                owned
+                    .path()
+                    .join(task_root_name(
+                        tasks.first().expect("the first task must exist")
+                    ))
+                    .exists()
+            );
+            assert!(
+                !owned
+                    .path()
+                    .join(task_root_name(
+                        tasks.get(1).expect("the second task must exist")
+                    ))
+                    .exists()
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn continue_mode_retains_every_failed_class_analysis() {
+            let workspace = cargo_alias_workspace();
+            let missed = String::from_utf8(ONE_OUTCOME.to_vec())
+                .expect("the outcome fixture must be UTF-8")
+                .replace("\"caught\":1", "\"caught\":0")
+                .replace("\"missed\":0", "\"missed\":1")
+                .replace("CaughtMutant", "MissedMutant");
+            fs::write(workspace.path().join(".cargo/outcomes.json"), missed)
+                .expect("the missed outcome fixture must be writable");
+            let (_owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture_on_with(
+                &targets,
+                &executor,
+                workspace.path(),
+                JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                false,
+            );
+            let expected = plan
+                .plan()
+                .tasks()
+                .iter()
+                .map(|task| task.id().clone())
+                .collect::<Vec<_>>();
+
+            let run = MutationRunner::new(plan, executor)
+                .expect("the listing executor must bind the mutation run")
+                .execute()
+                .expect("the continuing mutation run must complete");
+
+            assert_eq!(run.outcomes().len(), 2);
+            assert_eq!(run.analyses().len(), 2);
+            assert!(run.outcomes().iter().all(|outcome| {
+                matches!(
+                    outcome.state,
+                    TerminalState::Failed {
+                        failure: TaskFailure::MutationFailures { .. },
+                        ..
+                    }
+                )
+            }));
+            assert_eq!(
+                run.analyses()
+                    .iter()
+                    .map(super::super::Analysis::task)
+                    .collect::<Vec<_>>(),
+                expected.iter().collect::<Vec<_>>()
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn preserves_a_reaped_generated_artifact_observation() {
+            let observation = Observation::captured(
+                Capture::new("stdout evidence", 15).expect("stdout must fit"),
+                Capture::new("stderr evidence", 15).expect("stderr must fit"),
+            );
+            let case = execution_case(
+                ReportFixture::Foreign(ONE_OUTCOME.into()),
+                ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: observation.clone(),
+                },
+            );
+            let error = case
+                .execution
+                .expect_err("the foreign artifact must fail finalization");
+            assert!(matches!(&error, MutationError::Process {
+                source: ProcessError::GeneratedArtifact { failure },
+            } if failure.request() == &case.request && failure.child() == &case.result));
+            let detail = error.to_string();
+
+            let terminal = observed_error(&error)
+                .expect("the exact reaped observation must become terminal evidence");
+
+            assert_eq!(
+                terminal,
+                TerminalState::Failed {
+                    observation,
+                    failure: TaskFailure::RunnerFailure {
+                        class: FailureClass::Tooling,
+                        detail: Diagnostic::bounded(&detail),
+                    },
+                }
+            );
+        }
+
+        #[test]
+        fn does_not_fabricate_observation_for_generated_setup_refusal() {
+            let (_owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let output =
+                RepositoryPath::parse("task/output.json").expect("the generated path must parse");
+            let request = executor.generated_request(
+                ChildRequest {
+                    program: "cargo".to_owned(),
+                    arguments: vec!["mutants".to_owned()],
+                    directory: PathBuf::from("/workspace"),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                },
+                output.clone(),
+                NonZeroU64::MIN,
+            );
+            let error = MutationError::Process {
+                source: ProcessError::GeneratedArtifactSetup {
+                    request: Box::new(request),
+                    cause: ArtifactCause::Existing {
+                        path: PathBuf::from(output.to_string()),
+                    },
+                },
+            };
+            let detail = error.to_string();
+
+            let refusal = observed_error(&error)
+                .expect_err("a pre-spawn refusal has no complete child observation");
+
+            assert_eq!(refusal.class, FailureClass::Tooling);
+            assert_eq!(refusal.detail, Diagnostic::bounded(&detail));
         }
 
         #[cfg(unix)]
@@ -4423,7 +5552,7 @@ mod tests {
             assert!(plan.selection(&foreign).is_none());
             assert!(ptr::eq(selected.0.selection(), selected.1.selection()));
             assert!(ptr::eq(
-                selected.0.task(),
+                selected.0.task,
                 tasks.first().expect("the first task")
             ));
             assert_eq!(
@@ -5114,6 +6243,14 @@ fn main() {
             .expect("the listing must be writable");
         return;
     }
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(".cargo/outcome-runs")
+        .expect("the outcome run ledger must open")
+        .write_all(b"run\n")
+        .expect("the outcome run ledger must be writable");
     let output = arguments
         .windows(2)
         .find_map(|pair| (pair[0] == "--output").then_some(&pair[1]))
@@ -6091,6 +7228,21 @@ fn main() {
                 "unexpected rendering: {error}"
             );
             assert!(error.source().is_none());
+        }
+
+        #[test]
+        fn classifies_empty_and_unrequested_selections() {
+            assert_eq!(
+                MutationError::EmptySelection.class(),
+                FailureClass::Contract
+            );
+            assert_eq!(
+                MutationError::UnrequestedTarget {
+                    qualified: "foreign".to_owned(),
+                }
+                .class(),
+                FailureClass::Discovery
+            );
         }
 
         #[test]
