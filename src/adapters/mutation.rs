@@ -16,6 +16,7 @@ use crate::coverage::TargetSpan;
 use crate::git::blob::TreeSources;
 use crate::model::contract::TestId;
 use crate::model::function::{FunctionKey, Identifier, PackageName, TargetFunction};
+use crate::model::mutation::MutationCandidate;
 use crate::model::repository::{AbsolutePath, ObjectId, RepositoryPath};
 use crate::model::task::{
     FailedExit, MAX_STRUCTURED_CAPTURE_BYTES, Observation, SourceLocation, SourcePosition, Task,
@@ -326,78 +327,14 @@ impl error::Error for Error {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     diff: String,
-    projection: CandidateProjection,
-}
-
-/// Every candidate field common to list and outcome documents.
-///
-/// The exact name is retained as a checked projection, never as a
-/// substitute for the structured package, file, function, and spans.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CandidateProjection {
-    file: RepositoryPath,
-    function: Identifier,
-    function_span: SourceLocation,
-    genre: String,
-    mutation_span: SourceLocation,
-    name: String,
-    package: PackageName,
-    replacement: String,
-    return_type: String,
-}
-
-impl CandidateProjection {
-    /// The owning package, file, function, and full source span.
-    #[inline]
-    #[must_use]
-    pub const fn attribution(
-        &self,
-    ) -> (&PackageName, &RepositoryPath, &Identifier, SourceLocation) {
-        (
-            &self.package,
-            &self.file,
-            &self.function,
-            self.function_span,
-        )
-    }
-
-    /// The non-identity evidence shared by both schemas.
-    #[inline]
-    #[must_use]
-    pub fn evidence(&self) -> (&str, &str, &str) {
-        (&self.return_type, &self.replacement, &self.genre)
-    }
-
-    /// The exact mutated source span.
-    #[inline]
-    #[must_use]
-    pub const fn mutation_span(&self) -> SourceLocation {
-        self.mutation_span
-    }
-
-    /// The exact candidate name accepted by cargo-mutants selection.
-    #[inline]
-    #[must_use]
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// Whether every structured attribution field names this target.
-    #[inline]
-    #[must_use]
-    pub fn matches(&self, target: &TargetFunction, location: SourceLocation) -> bool {
-        self.package == target.key().target.package
-            && self.file == target.id().file
-            && self.function == target.key().name
-            && self.function_span == location
-    }
+    projection: MutationCandidate,
 }
 
 impl Candidate {
     /// The structured projection outcome accounting must reproduce.
     #[inline]
     #[must_use]
-    pub const fn projection(&self) -> &CandidateProjection {
+    pub const fn projection(&self) -> &MutationCandidate {
         &self.projection
     }
 
@@ -1374,7 +1311,7 @@ enum MutantSummary {
 /// One baseline or structured mutant outcome before total accounting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Outcome {
-    candidate: Option<CandidateProjection>,
+    candidate: Option<MutationCandidate>,
     summary: OutcomeSummary,
 }
 
@@ -1382,7 +1319,7 @@ impl Outcome {
     /// The structured mutant, absent only for the baseline.
     #[inline]
     #[must_use]
-    const fn candidate(&self) -> Option<&CandidateProjection> {
+    const fn candidate(&self) -> Option<&MutationCandidate> {
         self.candidate.as_ref()
     }
 
@@ -1409,7 +1346,7 @@ struct Outcomes {
 /// One explicitly identified accounted candidate and its state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AccountedOutcome {
-    candidate: CandidateProjection,
+    candidate: MutationCandidate,
     summary: MutantSummary,
 }
 
@@ -1432,7 +1369,7 @@ impl AccountedOutcome {
     /// The exact structured candidate this state accounts for.
     #[inline]
     #[must_use]
-    const fn candidate(&self) -> &CandidateProjection {
+    const fn candidate(&self) -> &MutationCandidate {
         &self.candidate
     }
 
@@ -1448,10 +1385,10 @@ impl AccountedOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(test), expect(dead_code, reason = "sealed by a later atom"))]
 struct ClassReport {
-    caught: Vec<CandidateProjection>,
-    missed: Vec<CandidateProjection>,
-    timed_out: Vec<CandidateProjection>,
-    unviable: Vec<CandidateProjection>,
+    caught: Vec<MutationCandidate>,
+    missed: Vec<MutationCandidate>,
+    timed_out: Vec<MutationCandidate>,
+    unviable: Vec<MutationCandidate>,
 }
 
 #[cfg_attr(not(test), expect(dead_code, reason = "sealed by a later atom"))]
@@ -1478,21 +1415,21 @@ impl ClassReport {
     /// Surviving mutants that fail this class.
     #[inline]
     #[must_use]
-    fn missed(&self) -> &[CandidateProjection] {
+    fn missed(&self) -> &[MutationCandidate] {
         &self.missed
     }
 
     /// Timed-out mutants that fail this class.
     #[inline]
     #[must_use]
-    fn timed_out(&self) -> &[CandidateProjection] {
+    fn timed_out(&self) -> &[MutationCandidate] {
         &self.timed_out
     }
 
     /// Non-gating unviable mutants retained for later reporting.
     #[inline]
     #[must_use]
-    fn unviable(&self) -> &[CandidateProjection] {
+    fn unviable(&self) -> &[MutationCandidate] {
         &self.unviable
     }
 }
@@ -1746,27 +1683,29 @@ impl TryFrom<RawCandidate> for Candidate {
                 "mutation span lies outside its function".to_owned(),
             ));
         }
+        let file = RepositoryPath::parse(&raw.file).map_err(|error| invalid(error.to_string()))?;
+        let function = Identifier::parse(&raw.function.function_name)
+            .map_err(|error| invalid(error.to_string()))?;
+        let package =
+            PackageName::parse(&raw.package).map_err(|error| invalid(error.to_string()))?;
         Ok(Self {
             diff: raw.diff,
-            projection: CandidateProjection {
-                file: RepositoryPath::parse(&raw.file)
-                    .map_err(|error| invalid(error.to_string()))?,
-                function: Identifier::parse(&raw.function.function_name)
-                    .map_err(|error| invalid(error.to_string()))?,
+            projection: MutationCandidate::new(
+                file,
+                function,
                 function_span,
-                genre: raw.genre,
+                raw.genre,
                 mutation_span,
-                package: PackageName::parse(&raw.package)
-                    .map_err(|error| invalid(error.to_string()))?,
-                replacement: raw.replacement,
-                return_type: raw.function.return_type,
-                name: raw.name,
-            },
+                raw.name,
+                package,
+                raw.replacement,
+                raw.function.return_type,
+            ),
         })
     }
 }
 
-impl TryFrom<RawOutcomeCandidate> for CandidateProjection {
+impl TryFrom<RawOutcomeCandidate> for MutationCandidate {
     type Error = Error;
 
     #[inline]
@@ -3131,8 +3070,7 @@ mod tests {
 
     mod plan_mutation {
         use super::super::{
-            AccountedOutcomes, AnalysisEvidence, CandidateProjection, ClassReport, Outcomes,
-            TargetSelection, judge,
+            AccountedOutcomes, AnalysisEvidence, ClassReport, Outcomes, TargetSelection, judge,
         };
         use super::{
             Execution, MutantSummary, MutationError, ONE_OUTCOME, OUTCOMES, OutcomeSummary,
@@ -3149,6 +3087,7 @@ mod tests {
             TestName, Unit,
         };
         use crate::model::function::{PackageName, TargetFunction, TargetName};
+        use crate::model::mutation::MutationCandidate;
         use crate::model::repository::{AbsolutePath, ToolName, ToolProbe, ToolVersions};
         use crate::model::task::{
             Capture, FailedExit, JobLimit, MAX_STRUCTURED_CAPTURE_BYTES, Observation,
@@ -3765,12 +3704,16 @@ mod tests {
                 (
                     "extra",
                     |outcomes| {
-                        let mut extra = outcomes.items.get(1).expect("the mutant").clone();
-                        extra
-                            .candidate
-                            .as_mut()
-                            .expect("the mutant projection")
-                            .name = "extra candidate".to_owned();
+                        let document = String::from_utf8(ONE_OUTCOME.to_vec())
+                            .expect("the fixture must be UTF-8")
+                            .replace(
+                                "alpha/src/lib.rs:2:5: replace double_until -> u64 with 0",
+                                "extra candidate",
+                            );
+                        let extra = parsed_outcomes(document.as_bytes())
+                            .items
+                            .pop()
+                            .expect("the extra mutant");
                         outcomes.items.push(extra);
                     },
                     "outcome candidate `extra candidate` differs from every selected projection",
@@ -3778,12 +3721,10 @@ mod tests {
                 (
                     "foreign",
                     |outcomes| {
-                        outcomes
-                            .items
-                            .get_mut(1)
-                            .and_then(|outcome| outcome.candidate.as_mut())
-                            .expect("the mutant projection")
-                            .replacement = "1".to_owned();
+                        let document = String::from_utf8(ONE_OUTCOME.to_vec())
+                            .expect("the fixture must be UTF-8")
+                            .replace("\"replacement\":\"0\"", "\"replacement\":\"1\"");
+                        *outcomes = parsed_outcomes(document.as_bytes());
                     },
                     "outcome candidate `alpha/src/lib.rs:2:5: replace double_until -> u64 with 0` differs from every selected projection",
                 ),
@@ -4005,7 +3946,7 @@ mod tests {
 
         #[test]
         fn derives_each_private_class_policy_from_located_candidates() {
-            type Locate = for<'report> fn(&'report ClassReport) -> &'report [CandidateProjection];
+            type Locate = for<'report> fn(&'report ClassReport) -> &'report [MutationCandidate];
             type Case = (
                 &'static str,
                 &'static str,
@@ -4060,7 +4001,7 @@ mod tests {
                 let located = locate(&report);
                 assert_eq!(located.len(), 1, "case {name}");
                 assert_eq!(
-                    located.first().map(CandidateProjection::name),
+                    located.first().map(MutationCandidate::name),
                     Some("alpha/src/lib.rs:2:5: replace double_until -> u64 with 0"),
                     "case {name}"
                 );

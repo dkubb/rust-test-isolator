@@ -34,6 +34,10 @@ pub mod function;
 #[path = "model/contract.rs"]
 pub mod contract;
 
+/// Structured mutant identity shared by planning and task evidence.
+#[path = "model/mutation.rs"]
+pub mod mutation;
+
 /// Verification tasks, terminal states, and the aggregate verdict
 /// (ARCHITECTURE Section 4.4).
 #[path = "model/task.rs"]
