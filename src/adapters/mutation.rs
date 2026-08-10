@@ -114,6 +114,11 @@ pub enum Error {
         /// The rendered schema refusal.
         detail: String,
     },
+    /// Parsed outcomes do not account for the selected candidate set.
+    OutcomeAccounting {
+        /// The exact total-accounting refusal.
+        detail: String,
+    },
     /// An outcome document names an unsupported cargo-mutants version.
     OutcomeVersion {
         /// The reported version.
@@ -225,6 +230,9 @@ impl fmt::Display for Error {
             Self::OutcomeParse { detail } => {
                 write!(f, "cargo-mutants outcomes are invalid: {detail}")
             }
+            Self::OutcomeAccounting { detail } => {
+                write!(f, "mutation outcome accounting failed: {detail}")
+            }
             Self::OutcomeVersion { found } => write!(
                 f,
                 "cargo-mutants outcomes report unsupported version {found}"
@@ -297,6 +305,7 @@ impl error::Error for Error {
             | Self::EmptySelection
             | Self::InvalidTopology { .. }
             | Self::Failed { .. }
+            | Self::OutcomeAccounting { .. }
             | Self::OutcomeParse { .. }
             | Self::OutcomeTask { .. }
             | Self::OutcomeVersion { .. }
@@ -1290,10 +1299,177 @@ impl Outcome {
 pub struct Outcomes {
     items: Vec<Outcome>,
     total_mutants: u64,
+    success: u64,
     missed: u64,
     caught: u64,
     timeout: u64,
     unviable: u64,
+}
+
+/// One explicitly identified accounted candidate and its state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountedOutcome {
+    candidate: CandidateProjection,
+    summary: OutcomeSummary,
+}
+
+/// One outcome per selected candidate in canonical name order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountedOutcomes {
+    entries: Vec<AccountedOutcome>,
+}
+
+impl AccountedOutcomes {
+    /// The identified states in canonical selected-name order.
+    #[inline]
+    #[must_use]
+    pub fn entries(&self) -> &[AccountedOutcome] {
+        &self.entries
+    }
+}
+
+impl AccountedOutcome {
+    /// The exact structured candidate this state accounts for.
+    #[inline]
+    #[must_use]
+    pub const fn candidate(&self) -> &CandidateProjection {
+        &self.candidate
+    }
+
+    /// The candidate's tool-reported state.
+    #[inline]
+    #[must_use]
+    pub const fn summary(&self) -> OutcomeSummary {
+        self.summary
+    }
+}
+
+/// Accounts every structured outcome against one target proof.
+///
+/// # Errors
+///
+/// Returns an error unless the document is a closed total partition
+/// of the selected candidate projections.
+#[inline]
+pub fn account(
+    selection: &TargetSelection,
+    outcomes: &Outcomes,
+) -> Result<AccountedOutcomes, Error> {
+    let proof = selection.proof().ok_or_else(|| Error::OutcomeAccounting {
+        detail: "an empty candidate set has no outcome document".to_owned(),
+    })?;
+    let selected = selection
+        .names()
+        .iter()
+        .map(|name| {
+            proof
+                .candidates()
+                .iter()
+                .find(|candidate| candidate.name() == name)
+                .ok_or_else(|| accounting("a selected name has no proven candidate"))
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    if selected.len() != proof.candidates().len() {
+        return Err(accounting("the target proof has an unselected candidate"));
+    }
+    let mut summaries = vec![None; selected.len()];
+    for outcome in &outcomes.items {
+        let Some(candidate) = outcome.candidate() else {
+            if outcome.summary() != OutcomeSummary::Success {
+                return Err(accounting("the baseline did not report Success"));
+            }
+            continue;
+        };
+        let Some(slot) = selected
+            .iter()
+            .zip(&mut summaries)
+            .find_map(|(expected, slot)| (expected.projection() == candidate).then_some(slot))
+        else {
+            return Err(accounting(&format!(
+                "outcome candidate `{}` differs from every selected projection",
+                candidate.name()
+            )));
+        };
+        if slot.replace(outcome.summary()).is_some() {
+            return Err(accounting(&format!(
+                "selected candidate `{}` has multiple outcomes",
+                candidate.name()
+            )));
+        }
+        match outcome.summary() {
+            OutcomeSummary::CaughtMutant
+            | OutcomeSummary::MissedMutant
+            | OutcomeSummary::Timeout
+            | OutcomeSummary::Unviable => {}
+            OutcomeSummary::Success => {
+                return Err(accounting(
+                    "a mutant reported the baseline-only Success state",
+                ));
+            }
+        }
+    }
+    let baseline = outcomes
+        .items
+        .iter()
+        .filter(|outcome| outcome.candidate().is_none())
+        .count();
+    if baseline != 1 {
+        return Err(accounting("the outcome document must contain one baseline"));
+    }
+    let missing = summaries.iter().filter(|summary| summary.is_none()).count();
+    if missing != 0 {
+        return Err(accounting(&format!(
+            "{missing} selected candidates have no outcome"
+        )));
+    }
+    let counted = count_summaries(&summaries);
+    let reported = [
+        outcomes.caught,
+        outcomes.missed,
+        outcomes.timeout,
+        outcomes.unviable,
+    ]
+    .map(|count| usize::try_from(count).ok());
+    if outcomes.success != 0
+        || usize::try_from(outcomes.total_mutants).ok() != Some(selected.len())
+        || reported != counted.map(Some)
+    {
+        return Err(accounting(
+            "reported counters differ from structured outcomes",
+        ));
+    }
+    let entries = selected
+        .into_iter()
+        .zip(summaries.into_iter().flatten())
+        .map(|(candidate, summary)| AccountedOutcome {
+            candidate: candidate.projection().clone(),
+            summary,
+        })
+        .collect();
+    Ok(AccountedOutcomes { entries })
+}
+
+/// Builds one stable accounting refusal.
+fn accounting(detail: &str) -> Error {
+    Error::OutcomeAccounting {
+        detail: detail.to_owned(),
+    }
+}
+
+/// Counts each closed mutant state in report order.
+fn count_summaries(summaries: &[Option<OutcomeSummary>]) -> [usize; 4] {
+    [
+        OutcomeSummary::CaughtMutant,
+        OutcomeSummary::MissedMutant,
+        OutcomeSummary::Timeout,
+        OutcomeSummary::Unviable,
+    ]
+    .map(|state| {
+        summaries
+            .iter()
+            .filter(|summary| **summary == Some(state))
+            .count()
+    })
 }
 
 /// Parses structured outcomes from one retained raw execution.
@@ -1348,6 +1524,7 @@ pub fn parse_outcomes(expected: &TaskId, execution: &Execution) -> Result<Option
             Ok(Some(Outcomes {
                 items,
                 total_mutants: raw.total_mutants,
+                success: raw.success,
                 missed: raw.missed,
                 caught: raw.caught,
                 timeout: raw.timeout,
@@ -1538,7 +1715,7 @@ struct RawPosition {
 mod tests {
     use super::{
         AttributedListing, Candidate, Error as MutationError, Execution, OutcomeSummary,
-        RawCandidate, RawFunction, RawPosition, RawSpan, TargetSelections, attribute,
+        RawCandidate, RawFunction, RawPosition, RawSpan, TargetSelections, account, attribute,
         bind_execution_input, exact_regex, execution_input, list, parse, parse_outcomes,
         prove_selection, prove_targets, read_outcomes, read_outcomes_with,
     };
@@ -1567,6 +1744,7 @@ mod tests {
     const SOURCE: &str = "pub fn double_until() -> u64 {\n    0\n}\n";
     const INVENTORY: &str = r#"{"test-count":4,"rust-suites":{"alpha":{"package-name":"alpha","binary-id":"alpha","binary-name":"alpha","kind":"lib","status":"listed","testcases":{"tests::double_until::example":{"ignored":false,"filter-match":{"status":"matches"}},"proptests::double_until::holds":{"ignored":false,"filter-match":{"status":"matches"}},"tests::untouched::example":{"ignored":false,"filter-match":{"status":"matches"}},"proptests::untouched::holds":{"ignored":false,"filter-match":{"status":"matches"}}}}}}"#;
     const OUTCOMES: &[u8] = include_bytes!("../../fixture-harness/fixtures/mutants/outcomes.json");
+    const ONE_OUTCOME: &[u8] = br#"{"cargo_mutants_version":"27.1.0","caught":1,"end_time":"end","missed":0,"outcomes":[{"diff_path":null,"log_path":"log/baseline.log","phase_results":[],"scenario":"Baseline","summary":"Success"},{"diff_path":"diff/mutant.diff","log_path":"log/mutant.log","phase_results":[],"scenario":{"Mutant":{"file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"end":{"column":2,"line":3},"start":{"column":1,"line":1}}},"genre":"FnValue","name":"alpha/src/lib.rs:2:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"end":{"column":6,"line":2},"start":{"column":5,"line":2}}}},"summary":"CaughtMutant"}],"start_time":"start","success":0,"timeout":0,"total_mutants":1,"unviable":0}"#;
 
     fn raw_candidate() -> RawCandidate {
         RawCandidate {
@@ -2758,10 +2936,11 @@ mod tests {
     }
 
     mod plan_mutation {
+        use super::super::{Outcomes, TargetSelection};
         use super::{
-            Execution, MutationError, OUTCOMES, OutcomeSummary, RefusingFake, RunFake,
-            bind_execution_input, contracts, execution_input, mutation_versions, parse_outcomes,
-            plan_mutation, read_outcomes, read_outcomes_with, selections, target,
+            Execution, MutationError, ONE_OUTCOME, OUTCOMES, OutcomeSummary, RefusingFake, RunFake,
+            account, bind_execution_input, contracts, execution_input, mutation_versions,
+            parse_outcomes, plan_mutation, read_outcomes, read_outcomes_with, selections, target,
         };
         use crate::contracts::map::ContractMap;
         use crate::contracts::public::{ContractPair, prefix_of};
@@ -2808,6 +2987,8 @@ mod tests {
             result: ChildResult,
             task: TaskId,
         }
+
+        type AccountingCase = (&'static str, fn(&mut Outcomes), &'static str);
 
         fn jobs() -> JobLimit {
             JobLimit::new(NonZeroUsize::new(2).expect("two is non-zero"))
@@ -2878,6 +3059,33 @@ mod tests {
                 false,
             )
             .expect("the mutation plan must build")
+        }
+
+        fn selected_candidate() -> TargetSelection {
+            let targets = vec![target("double_until")];
+            selections(&targets)
+                .targets()
+                .first()
+                .expect("the target proof")
+                .clone()
+        }
+
+        fn parsed_outcomes(document: &[u8]) -> Outcomes {
+            let case = execution_case(
+                ReportFixture::Exact(document.into()),
+                ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+            );
+            parse_outcomes(
+                &case.task,
+                case.execution
+                    .as_ref()
+                    .expect("raw execution evidence must exist"),
+            )
+            .expect("the outcome schema must parse")
+            .expect("the completed execution must have outcomes")
         }
 
         fn execution_case(report: ReportFixture, result: ChildResult) -> ExecutionCase {
@@ -3239,6 +3447,188 @@ mod tests {
                 "alpha/src/lib.rs:6:5: replace double_until -> u64 with 0"
             );
             assert_eq!(retained, &before);
+        }
+
+        #[test]
+        fn accounts_one_exact_selected_candidate() {
+            let selection = selected_candidate();
+            let outcomes = parsed_outcomes(ONE_OUTCOME);
+
+            let accounted = account(&selection, &outcomes)
+                .expect("the selected candidate must account exactly once");
+
+            let entry = accounted.entries().first().expect("the accounted mutant");
+            assert_eq!(accounted.entries().len(), 1);
+            assert_eq!(
+                Some(entry.candidate().name()),
+                selection.names().first().map(String::as_str)
+            );
+            assert_eq!(entry.summary(), OutcomeSummary::CaughtMutant);
+        }
+
+        #[test]
+        fn accounts_every_mutant_state() {
+            let selection = selected_candidate();
+            let cases = [
+                (OutcomeSummary::MissedMutant, [0, 1, 0, 0]),
+                (OutcomeSummary::Timeout, [0, 0, 1, 0]),
+                (OutcomeSummary::Unviable, [0, 0, 0, 1]),
+            ];
+
+            for (state, [caught, missed, timeout, unviable]) in cases {
+                let mut outcomes = parsed_outcomes(ONE_OUTCOME);
+                outcomes.items.get_mut(1).expect("the mutant").summary = state;
+                outcomes.caught = caught;
+                outcomes.missed = missed;
+                outcomes.timeout = timeout;
+                outcomes.unviable = unviable;
+
+                let accounted =
+                    account(&selection, &outcomes).expect("every closed mutant state must account");
+
+                assert_eq!(
+                    accounted.entries().first().expect("the outcome").summary(),
+                    state
+                );
+            }
+        }
+
+        #[test]
+        fn refuses_inconsistent_target_selection_carriers() {
+            let targets = vec![target("double_until"), target("untouched")];
+            let target_selections = selections(&targets);
+            let empty = target_selections
+                .targets()
+                .get(1)
+                .expect("the empty target");
+            let outcomes = parsed_outcomes(ONE_OUTCOME);
+            assert_eq!(
+                account(empty, &outcomes),
+                Err(MutationError::OutcomeAccounting {
+                    detail: "an empty candidate set has no outcome document".to_owned()
+                })
+            );
+
+            let mut missing = selected_candidate();
+            *missing.names.first_mut().expect("the selected name") = "foreign".to_owned();
+            assert_eq!(
+                account(&missing, &outcomes),
+                Err(MutationError::OutcomeAccounting {
+                    detail: "a selected name has no proven candidate".to_owned()
+                })
+            );
+
+            let mut extra = selected_candidate();
+            extra.names.clear();
+            assert_eq!(
+                account(&extra, &outcomes),
+                Err(MutationError::OutcomeAccounting {
+                    detail: "the target proof has an unselected candidate".to_owned()
+                })
+            );
+        }
+
+        #[test]
+        fn refuses_every_non_total_candidate_partition() {
+            let selection = selected_candidate();
+            let cases: &[AccountingCase] = &[
+                (
+                    "duplicate",
+                    |outcomes| {
+                        let duplicate = outcomes.items.get(1).expect("the mutant").clone();
+                        outcomes.items.push(duplicate);
+                    },
+                    "selected candidate `alpha/src/lib.rs:2:5: replace double_until -> u64 with 0` has multiple outcomes",
+                ),
+                (
+                    "omitted",
+                    |outcomes| {
+                        outcomes.items.pop();
+                    },
+                    "1 selected candidates have no outcome",
+                ),
+                (
+                    "extra",
+                    |outcomes| {
+                        let mut extra = outcomes.items.get(1).expect("the mutant").clone();
+                        extra
+                            .candidate
+                            .as_mut()
+                            .expect("the mutant projection")
+                            .name = "extra candidate".to_owned();
+                        outcomes.items.push(extra);
+                    },
+                    "outcome candidate `extra candidate` differs from every selected projection",
+                ),
+                (
+                    "foreign",
+                    |outcomes| {
+                        outcomes
+                            .items
+                            .get_mut(1)
+                            .and_then(|outcome| outcome.candidate.as_mut())
+                            .expect("the mutant projection")
+                            .replacement = "1".to_owned();
+                    },
+                    "outcome candidate `alpha/src/lib.rs:2:5: replace double_until -> u64 with 0` differs from every selected projection",
+                ),
+                (
+                    "missing baseline",
+                    |outcomes| {
+                        outcomes.items.remove(0);
+                    },
+                    "the outcome document must contain one baseline",
+                ),
+                (
+                    "duplicate baseline",
+                    |outcomes| {
+                        let baseline = outcomes.items.first().expect("the baseline").clone();
+                        outcomes.items.push(baseline);
+                    },
+                    "the outcome document must contain one baseline",
+                ),
+                (
+                    "invalid baseline state",
+                    |outcomes| {
+                        outcomes.items.first_mut().expect("the baseline").summary =
+                            OutcomeSummary::CaughtMutant;
+                    },
+                    "the baseline did not report Success",
+                ),
+                (
+                    "invalid mutant state",
+                    |outcomes| {
+                        outcomes.items.get_mut(1).expect("the mutant").summary =
+                            OutcomeSummary::Success;
+                    },
+                    "a mutant reported the baseline-only Success state",
+                ),
+                (
+                    "counter mismatch",
+                    |outcomes| outcomes.caught = 0,
+                    "reported counters differ from structured outcomes",
+                ),
+            ];
+
+            for (name, mutate, detail) in cases {
+                let mut outcomes = parsed_outcomes(ONE_OUTCOME);
+                mutate(&mut outcomes);
+
+                let error =
+                    account(&selection, &outcomes).expect_err("a non-total partition must refuse");
+
+                assert_eq!(
+                    error,
+                    MutationError::OutcomeAccounting {
+                        detail: (*detail).to_owned(),
+                    },
+                    "case {name}"
+                );
+                assert_eq!(
+                    error.to_string(),
+                    format!("mutation outcome accounting failed: {detail}")
+                );
+            }
         }
 
         #[test]
