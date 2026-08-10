@@ -50,6 +50,7 @@ use core::error;
 use core::fmt;
 use core::num::{NonZeroU8, NonZeroU64};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
@@ -392,7 +393,11 @@ impl OwnedArtifactPath {
     /// Binds one safe relative path beneath an explicit owned root.
     #[inline]
     #[must_use]
-    pub fn new(root: &AbsolutePath, relative: RepositoryPath) -> Self {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "mutation artifact planning is a later atom")
+    )]
+    pub(crate) fn new(root: &AbsolutePath, relative: RepositoryPath) -> Self {
         let path = PathBuf::from(root.to_string()).join(relative.to_string());
         Self {
             root: root.clone(),
@@ -469,12 +474,18 @@ impl ArtifactRequest {
 }
 
 /// One complete, bounded, invocation-owned standard-output artifact.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct CompleteArtifact {
     /// The create-new path that received every byte.
     path: OwnedArtifactPath,
     /// The complete byte count written to the artifact.
     total_bytes: u64,
+    /// The retained open handle that authorizes complete reads.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "mutation artifact parsing is a later atom")
+    )]
+    reader: File,
 }
 
 impl CompleteArtifact {
@@ -485,8 +496,12 @@ impl CompleteArtifact {
         not(test),
         expect(dead_code, reason = "artifact execution is the next atom")
     )]
-    const fn new(path: OwnedArtifactPath, total_bytes: u64) -> Self {
-        Self { path, total_bytes }
+    const fn new(path: OwnedArtifactPath, total_bytes: u64, reader: File) -> Self {
+        Self {
+            path,
+            total_bytes,
+            reader,
+        }
     }
 
     /// The exact owned artifact path.
@@ -502,10 +517,21 @@ impl CompleteArtifact {
     pub const fn total_bytes(&self) -> u64 {
         self.total_bytes
     }
+
+    /// The retained open handle for parsing complete bytes.
+    #[inline]
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "mutation artifact parsing is a later atom")
+    )]
+    pub(crate) const fn reader(&self) -> &File {
+        &self.reader
+    }
 }
 
 /// One child result plus its complete standard-output artifact.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct ArtifactResult {
     /// The unchanged bounded child evidence.
     child: ChildResult,
@@ -1212,26 +1238,40 @@ mod tests {
         };
         use core::cell::RefCell;
         use core::num::NonZeroU64;
+        use core::slice::from_ref;
+        use std::fs::{self, File};
+        use std::io::Read as _;
         use std::path::Path;
+        use tempfile::{tempdir, tempfile};
 
         #[derive(Debug)]
         struct ArtifactFake {
             ordinary_requests: RefCell<Vec<super::super::ChildRequest>>,
             requests: RefCell<Vec<ArtifactRequest>>,
-            result: ArtifactResult,
+            child: ChildResult,
+            result: RefCell<Option<ArtifactResult>>,
+        }
+
+        impl ArtifactFake {
+            fn take_result(&self) -> ArtifactResult {
+                self.result
+                    .borrow_mut()
+                    .take()
+                    .expect("the artifact result must be consumed once")
+            }
         }
 
         impl Executor for ArtifactFake {
             fn execute(&self, request: &super::super::ChildRequest) -> Result<ChildResult, Error> {
                 self.ordinary_requests.borrow_mut().push(request.clone());
-                Ok(self.result.child().clone())
+                Ok(self.child.clone())
             }
         }
 
         impl ArtifactExecutor for ArtifactFake {
             fn execute_artifact(&self, request: &ArtifactRequest) -> Result<ArtifactResult, Error> {
                 self.requests.borrow_mut().push(request.clone());
-                Ok(self.result.clone())
+                Ok(self.take_result())
             }
         }
 
@@ -1260,11 +1300,18 @@ mod tests {
                 completion: Completion::Succeeded,
                 observation: Observation::blank(),
             };
-            let expected = ArtifactResult::new(child.clone(), CompleteArtifact::new(path, 7));
+            let reader = tempfile().expect("the retained reader must open");
+            reader
+                .set_len(7)
+                .expect("the retained reader must contain seven bytes");
             let executor = ArtifactFake {
                 ordinary_requests: RefCell::new(Vec::new()),
                 requests: RefCell::new(Vec::new()),
-                result: expected.clone(),
+                child: child.clone(),
+                result: RefCell::new(Some(ArtifactResult::new(
+                    child.clone(),
+                    CompleteArtifact::new(path, 7, reader),
+                ))),
             };
 
             let (ordinary, result) = execute_both(&executor, &request)
@@ -1279,7 +1326,6 @@ mod tests {
             );
             assert_eq!(request.limit().get(), 16 * 1024 * 1024);
             assert_eq!(ordinary, child);
-            assert_eq!(result, expected);
             assert_eq!(result.child(), &child);
             assert_eq!(
                 result.stdout().path(),
@@ -1287,10 +1333,53 @@ mod tests {
             );
             assert_eq!(result.stdout().total_bytes(), 7);
             assert_eq!(
-                executor.ordinary_requests.into_inner(),
-                vec![request.child().clone()]
+                result
+                    .stdout()
+                    .reader()
+                    .metadata()
+                    .expect("the retained reader must remain open")
+                    .len(),
+                7
             );
-            assert_eq!(executor.requests.into_inner(), vec![request]);
+            assert_eq!(
+                executor.ordinary_requests.borrow().as_slice(),
+                from_ref(request.child())
+            );
+            assert_eq!(executor.requests.borrow().as_slice(), from_ref(&request));
+            assert!(executor.result.borrow().is_none());
+        }
+
+        #[test]
+        #[expect(
+            clippy::verbose_file_reads,
+            reason = "the test must read through the retained handle after path replacement"
+        )]
+        fn retains_the_open_artifact_when_its_path_is_replaced() {
+            let owned = tempdir().expect("the owned root must build");
+            let root =
+                AbsolutePath::parse(owned.path().to_str().expect("the owned root must be UTF-8"))
+                    .expect("the owned root must parse");
+            let relative = RepositoryPath::parse("result.json")
+                .expect("the relative artifact path must parse");
+            let path = OwnedArtifactPath::new(&root, relative);
+            fs::write(path.path(), b"original").expect("the original artifact must exist");
+            let reader = File::open(path.path()).expect("the original artifact must open");
+            let artifact = CompleteArtifact::new(path, 8, reader);
+            fs::remove_file(artifact.path()).expect("the original path must unlink");
+            fs::write(artifact.path(), b"replacement")
+                .expect("the replacement artifact must exist");
+            let mut retained = artifact.reader();
+            let mut bytes = Vec::new();
+
+            retained
+                .read_to_end(&mut bytes)
+                .expect("the retained artifact must remain readable");
+
+            assert_eq!(bytes, b"original");
+            assert_eq!(
+                fs::read(artifact.path()).expect("the replacement must be readable"),
+                b"replacement"
+            );
         }
 
         #[test]
