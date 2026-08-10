@@ -49,7 +49,7 @@ use crate::model::task::{
 use core::error;
 use core::fmt;
 use core::num::{NonZeroU8, NonZeroU64};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
@@ -133,6 +133,15 @@ impl Cancellation {
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
+    /// Complete artifacts exceeded the invocation-wide byte limit.
+    ArtifactAggregateLimit {
+        /// The rendered child command.
+        command: String,
+        /// The configured aggregate byte limit.
+        limit: u64,
+        /// The attempted aggregate, absent only on integer overflow.
+        observed: Option<u64>,
+    },
     /// The child could not be started.
     Spawn {
         /// The rendered command.
@@ -187,6 +196,15 @@ impl fmt::Display for Error {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ArtifactAggregateLimit {
+                command,
+                limit,
+                observed,
+            } => write!(
+                f,
+                "{command} exceeded the {limit}-byte aggregate artifact budget at {}",
+                observed.map_or_else(|| "integer overflow".to_owned(), |value| value.to_string())
+            ),
             Self::Spawn { command, detail } => {
                 write!(f, "{command} could not run: {detail}")
             }
@@ -217,7 +235,8 @@ impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Capture { source, .. } => Some(source),
-            Self::Spawn { .. }
+            Self::ArtifactAggregateLimit { .. }
+            | Self::Spawn { .. }
             | Self::ReadStdout { .. }
             | Self::ReadStderr { .. }
             | Self::Lifecycle { .. } => None,
@@ -510,6 +529,49 @@ impl Executor for ProcessExecutor {
     #[inline]
     fn execute(&self, request: &ChildRequest) -> Result<ChildResult, Error> {
         execute_with_stdout_limit(request, request.stdout_capture.limit())
+    }
+}
+
+/// The shared invocation-wide allowance for complete artifacts.
+#[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "process artifact execution is the next atom")
+)]
+struct ArtifactBudget {
+    /// The greatest aggregate byte count.
+    limit: NonZeroU64,
+    /// Bytes reserved by complete-artifact streams so far.
+    used: AtomicU64,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "process artifact execution is the next atom")
+)]
+impl ArtifactBudget {
+    /// Starts one empty aggregate budget.
+    #[inline]
+    const fn new(limit: NonZeroU64) -> Self {
+        Self {
+            limit,
+            used: AtomicU64::new(0),
+        }
+    }
+
+    /// Atomically reserves one chunk across every concurrent stream.
+    fn reserve(&self, bytes: u64, request: &ArtifactRequest) -> Result<(), Error> {
+        let limit = self.limit.get();
+        self.used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current.checked_add(bytes).filter(|next| *next <= limit)
+            })
+            .map(|_previous| ())
+            .map_err(|current| Error::ArtifactAggregateLimit {
+                command: request.child().rendered(),
+                limit,
+                observed: current.checked_add(bytes),
+            })
     }
 }
 
@@ -1104,6 +1166,103 @@ mod tests {
         }
     }
 
+    mod artifact_budget {
+        use super::request;
+        use crate::model::repository::{AbsolutePath, RepositoryPath};
+        use crate::process::{ArtifactBudget, ArtifactRequest, Error, OwnedArtifactPath};
+        use core::iter::repeat_with;
+        use core::num::NonZeroU64;
+        use core::sync::atomic::Ordering;
+        use std::thread;
+
+        fn artifact_request() -> ArtifactRequest {
+            let root = AbsolutePath::parse("/owned").expect("the owned root must parse");
+            let relative =
+                RepositoryPath::parse("list.json").expect("the artifact path must parse");
+            ArtifactRequest::new(
+                request("cargo", &["mutants", "--list", "--json"]),
+                OwnedArtifactPath::new(&root, relative),
+                NonZeroU64::new(8).expect("the artifact limit is non-zero"),
+            )
+        }
+
+        fn budget(limit: u64, used: u64) -> ArtifactBudget {
+            let budget = ArtifactBudget::new(
+                NonZeroU64::new(limit).expect("the aggregate limit is non-zero"),
+            );
+            budget.used.store(used, Ordering::Relaxed);
+            budget
+        }
+
+        #[test]
+        fn reserves_through_the_exact_shared_limit() {
+            let budget = budget(7, 4);
+
+            let result = budget.reserve(3, &artifact_request());
+
+            assert_eq!(result, Ok(()));
+            assert_eq!(budget.used.load(Ordering::Acquire), 7);
+        }
+
+        #[test]
+        fn refuses_aggregate_overrun_without_changing_the_reservation() {
+            let budget = budget(6, 4);
+
+            let error = budget
+                .reserve(3, &artifact_request())
+                .expect_err("the reservation must exceed the aggregate limit");
+
+            assert_eq!(budget.used.load(Ordering::Acquire), 4);
+            assert_eq!(
+                error,
+                Error::ArtifactAggregateLimit {
+                    command: "cargo mutants --list --json".to_owned(),
+                    limit: 6,
+                    observed: Some(7),
+                }
+            );
+        }
+
+        #[test]
+        fn refuses_integer_overflow_without_changing_the_reservation() {
+            let budget = budget(u64::MAX, u64::MAX);
+
+            let error = budget
+                .reserve(1, &artifact_request())
+                .expect_err("the reservation must overflow");
+
+            assert_eq!(budget.used.load(Ordering::Acquire), u64::MAX);
+            assert_eq!(
+                error,
+                Error::ArtifactAggregateLimit {
+                    command: "cargo mutants --list --json".to_owned(),
+                    limit: u64::MAX,
+                    observed: None,
+                }
+            );
+        }
+
+        #[test]
+        fn concurrent_reservations_cannot_overcommit_the_shared_limit() {
+            let budget = budget(8, 0);
+            let request = artifact_request();
+
+            let results = thread::scope(|scope| {
+                let handles = repeat_with(|| scope.spawn(|| budget.reserve(2, &request)))
+                    .take(8)
+                    .collect::<Vec<_>>();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("the reservation must join"))
+                    .collect::<Vec<_>>()
+            });
+
+            assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 4);
+            assert_eq!(results.iter().filter(|result| result.is_err()).count(), 4);
+            assert_eq!(budget.used.load(Ordering::Acquire), 8);
+        }
+    }
+
     mod class {
         use crate::failure::FailureClass;
         use crate::process::Error;
@@ -1151,6 +1310,17 @@ mod tests {
                 error.source().is_none(),
                 "a rendered detail has no typed source"
             );
+        }
+
+        #[test]
+        fn leaves_an_aggregate_budget_refusal_without_a_source() {
+            let error = Error::ArtifactAggregateLimit {
+                command: "cargo mutants --list --json".to_owned(),
+                limit: 6,
+                observed: Some(7),
+            };
+
+            assert!(error.source().is_none(), "a budget refusal has no source");
         }
     }
 
@@ -1203,6 +1373,30 @@ mod tests {
             };
 
             assert_eq!(error.to_string(), "probe could not reap child: refused");
+        }
+
+        #[test]
+        fn renders_aggregate_budget_boundaries() {
+            let cases = [
+                (
+                    Some(7),
+                    "cargo mutants --list --json exceeded the 6-byte aggregate artifact budget at 7",
+                ),
+                (
+                    None,
+                    "cargo mutants --list --json exceeded the 6-byte aggregate artifact budget at integer overflow",
+                ),
+            ];
+
+            for (observed, expected) in cases {
+                let error = Error::ArtifactAggregateLimit {
+                    command: "cargo mutants --list --json".to_owned(),
+                    limit: 6,
+                    observed,
+                };
+
+                assert_eq!(error.to_string(), expected);
+            }
         }
     }
 
