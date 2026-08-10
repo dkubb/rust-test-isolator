@@ -1250,6 +1250,39 @@ impl ListingExecutor for ProcessArtifactExecutor {
     }
 }
 
+/// Acquires and proves every listing for one captured target set.
+///
+/// The caller-owned executor is borrowed through the initial, global,
+/// and target-specific phases so every artifact shares one root and
+/// aggregate allowance.
+///
+/// # Errors
+///
+/// Returns the first listing, attribution, or projection error and
+/// starts no later phase.
+#[inline]
+pub fn acquire_selections(
+    executor: &ProcessArtifactExecutor,
+    directory: &Path,
+    targets: &[TargetFunction],
+    snapshot: &TreeSources<'_>,
+) -> Result<TargetSelections, Error> {
+    acquire_selections_with(executor, directory, targets, snapshot)
+}
+
+/// Generic core retained only so deterministic fakes exercise ordering.
+fn acquire_selections_with(
+    executor: &dyn ListingExecutor,
+    directory: &Path,
+    targets: &[TargetFunction],
+    snapshot: &TreeSources<'_>,
+) -> Result<TargetSelections, Error> {
+    let listing = list_with(executor, directory)?;
+    let attributed = attribute(listing, targets, snapshot)?;
+    let selection = prove_selection_with(executor, directory, attributed)?;
+    prove_targets_with(executor, directory, selection, targets)
+}
+
 /// Proves an attributed candidate selection with a second exact list.
 ///
 /// # Errors
@@ -2499,6 +2532,7 @@ mod tests {
         owned: TempDir,
         executor: ProcessArtifactExecutor,
         exit: Option<NonZeroU8>,
+        failure_ordinal: usize,
         output: &'static str,
         requests: RefCell<Vec<ArtifactRequest>>,
         source: PathBuf,
@@ -2512,6 +2546,18 @@ mod tests {
 
         fn failed(output: &'static str, stderr: &'static str, exit: NonZeroU8) -> Self {
             Self::with_completion(output, stderr, Some(exit))
+        }
+
+        fn failing_at(
+            output: &'static str,
+            stderr: &'static str,
+            exit: NonZeroU8,
+            ordinal: usize,
+        ) -> Self {
+            Self {
+                failure_ordinal: ordinal,
+                ..Self::with_completion(output, stderr, Some(exit))
+            }
         }
 
         fn with_completion(
@@ -2546,6 +2592,7 @@ mod tests {
                 owned,
                 executor,
                 exit,
+                failure_ordinal: 0,
                 output,
                 requests: RefCell::new(Vec::new()),
                 source,
@@ -2582,8 +2629,13 @@ mod tests {
     )]
     impl ArtifactExecutor for Fake {
         fn execute_artifact(&self, request: &ArtifactRequest) -> Result<ArtifactResult, Error> {
+            let ordinal = self.requests.borrow().len();
             self.requests.borrow_mut().push(request.clone());
-            let exit = self.exit.map_or(0, NonZeroU8::get).to_string();
+            let exit = self
+                .exit
+                .filter(|_exit| ordinal == self.failure_ordinal)
+                .map_or(0, NonZeroU8::get)
+                .to_string();
             let child = ChildRequest {
                 program: "sh".to_owned(),
                 arguments: vec![
@@ -3401,6 +3453,283 @@ mod tests {
             targets,
         )
         .expect("the target selections must prove")
+    }
+
+    mod acquire_selections {
+        use super::{ATTRIBUTION_JSON, Captured, Fake, MutationError, target, tree};
+        use crate::git::blob::TreeSources;
+        use crate::model::task::FailedExit;
+        use crate::process::{ArtifactCause, ChildRequest, Error as ProcessError, StdoutCapture};
+        use core::num::NonZeroU8;
+        use std::env;
+        use std::fs;
+        use std::path::Path;
+        use tempfile::tempdir;
+
+        #[test]
+        fn production_entry_refuses_the_wrong_aggregate_budget() {
+            let found = super::super::LISTING_AGGREGATE_LIMIT_BYTES
+                .checked_sub(1)
+                .expect("the wrong budget must remain non-zero");
+            let (_owned, executor) = super::artifact_executor(found);
+            let git = Captured;
+            let snapshot = TreeSources::new(&git, tree(), tree());
+            let targets = vec![target("double_until")];
+
+            let result = super::super::acquire_selections(
+                &executor,
+                Path::new("/workspace"),
+                &targets,
+                &snapshot,
+            );
+
+            assert_eq!(
+                result,
+                Err(MutationError::ArtifactBudget {
+                    expected: super::super::LISTING_AGGREGATE_LIMIT_BYTES,
+                    found,
+                })
+            );
+        }
+
+        #[test]
+        fn carries_one_executor_through_every_ordered_listing_proof() {
+            let git = Captured;
+            let snapshot = TreeSources::new(&git, tree(), tree());
+            let executor = Fake::new(ATTRIBUTION_JSON);
+            let targets = vec![target("untouched"), target("double_until")];
+
+            let selections = super::super::acquire_selections_with(
+                &executor,
+                Path::new("/workspace"),
+                &targets,
+                &snapshot,
+            )
+            .expect("the complete listing sequence must prove");
+
+            let requests = executor.requests.borrow();
+            let paths = requests
+                .iter()
+                .map(|request| request.stdout().relative().to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                paths,
+                [
+                    "mutation/listings/initial.json",
+                    "mutation/listings/global.json",
+                    "mutation/listings/target-1.json",
+                ]
+            );
+            assert!(requests.windows(2).all(|pair| matches!(pair, [left, right]
+                        if left.stdout().root() == right.stdout().root())));
+            assert_eq!(selections.targets().len(), 2);
+            let mut proven = selections.targets().iter();
+            let empty = proven.next().expect("the empty target must remain");
+            let selected = proven.next().expect("the selected target must remain");
+            let selected_target = targets.get(1).expect("the selected target must exist");
+            assert!(empty.proof().is_none());
+            assert_eq!(selected.target(), selected_target.key());
+            assert_eq!(
+                selected
+                    .proof()
+                    .expect("the selected target must retain its proof")
+                    .artifact()
+                    .path(),
+                requests
+                    .get(2)
+                    .expect("the target request must remain")
+                    .stdout()
+            );
+        }
+
+        #[test]
+        fn starts_no_projection_child_for_an_empty_listing() {
+            let git = Captured;
+            let snapshot = TreeSources::new(&git, tree(), tree());
+            let executor = Fake::new("[]");
+            let targets = vec![target("untouched")];
+
+            let result = super::super::acquire_selections_with(
+                &executor,
+                Path::new("/workspace"),
+                &targets,
+                &snapshot,
+            );
+
+            assert_eq!(result, Err(MutationError::EmptySelection));
+            let requests = executor.requests.borrow();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                requests
+                    .first()
+                    .expect("the initial request must remain")
+                    .stdout()
+                    .relative()
+                    .to_string(),
+                "mutation/listings/initial.json"
+            );
+            assert!(
+                executor
+                    .owned
+                    .path()
+                    .join("mutation/listings/initial.json")
+                    .is_file()
+            );
+            assert!(
+                !executor
+                    .owned
+                    .path()
+                    .join("mutation/listings/global.json")
+                    .exists()
+            );
+        }
+
+        #[test]
+        fn stops_when_the_initial_listing_cannot_be_attributed() {
+            let git = Captured;
+            let snapshot = TreeSources::new(&git, tree(), tree());
+            let executor = Fake::new(ATTRIBUTION_JSON);
+
+            let result = super::super::acquire_selections_with(
+                &executor,
+                Path::new("/workspace"),
+                &[],
+                &snapshot,
+            );
+
+            assert!(matches!(result, Err(MutationError::Unattributed { .. })));
+            assert_eq!(executor.requests.borrow().len(), 1);
+        }
+
+        #[test]
+        fn stops_at_the_first_failed_listing_and_retains_exact_artifacts() {
+            let expected_paths = [
+                "mutation/listings/initial.json",
+                "mutation/listings/global.json",
+                "mutation/listings/target-0.json",
+            ];
+            let code = NonZeroU8::new(7).expect("the exit must be non-zero");
+            for failure_ordinal in 0..expected_paths.len() {
+                let git = Captured;
+                let snapshot = TreeSources::new(&git, tree(), tree());
+                let executor = Fake::failing_at(ATTRIBUTION_JSON, "stopped", code, failure_ordinal);
+                let targets = vec![target("double_until")];
+
+                let result = super::super::acquire_selections_with(
+                    &executor,
+                    Path::new("/workspace"),
+                    &targets,
+                    &snapshot,
+                );
+
+                let requests = executor.requests.borrow();
+                assert_eq!(requests.len(), failure_ordinal + 1);
+                let error = result.expect_err("the configured listing must fail");
+                assert!(matches!(error, MutationError::Failed { .. }));
+                if let MutationError::Failed {
+                    exit,
+                    observation,
+                    request,
+                } = error
+                {
+                    assert_eq!(exit, FailedExit::Code { code });
+                    assert_eq!(
+                        request.as_ref(),
+                        requests
+                            .get(failure_ordinal)
+                            .expect("the failing request must remain")
+                    );
+                    assert_eq!(observation.stdout().retained(), ATTRIBUTION_JSON);
+                    assert_eq!(observation.stderr().retained(), "stopped");
+                }
+                for (ordinal, path) in expected_paths.iter().enumerate() {
+                    assert_eq!(
+                        executor.owned.path().join(path).exists(),
+                        ordinal <= failure_ordinal
+                    );
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn accumulates_the_exact_listing_budget_across_one_executor() {
+            let (owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let fixture = tempdir().expect("the listing fixture root must build");
+            let exact = fixture.path().join("exact.json");
+            let small = fixture.path().join("small.json");
+            let limit = usize::try_from(super::super::LISTING_ARTIFACT_LIMIT_BYTES)
+                .expect("the listing limit must fit memory");
+            let mut document = vec![b' '; limit.checked_sub(2).expect("JSON must fit")];
+            document.extend_from_slice(b"[]");
+            fs::write(&exact, document).expect("the exact listing must be writable");
+            fs::write(&small, b"[]").expect("the crossing listing must be writable");
+            let request = |source: &Path| ChildRequest {
+                program: "cat".to_owned(),
+                arguments: vec![source.to_string_lossy().into_owned()],
+                directory: env::current_dir().expect("the current directory must exist"),
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Diagnostic,
+            };
+            let accepted = [
+                super::super::ListingKind::Initial,
+                super::super::ListingKind::Global,
+                super::super::ListingKind::Target { index: 0 },
+                super::super::ListingKind::Target { index: 1 },
+            ];
+
+            for kind in accepted {
+                let listing = super::super::acquire(&executor, request(&exact), kind)
+                    .expect("the exact listing must consume its shared allowance");
+                assert_eq!(
+                    listing.artifact().total_bytes(),
+                    super::super::LISTING_ARTIFACT_LIMIT_BYTES
+                );
+            }
+            let result = super::super::acquire(
+                &executor,
+                request(&small),
+                super::super::ListingKind::Target { index: 2 },
+            );
+
+            let error = result.expect_err("the crossing listing must fail");
+            assert!(matches!(
+                error,
+                MutationError::Process {
+                    source: ProcessError::ArtifactExecution { .. },
+                }
+            ));
+            if let MutationError::Process {
+                source: ProcessError::ArtifactExecution { failure },
+            } = error
+            {
+                assert_eq!(
+                    failure.cause(),
+                    &ArtifactCause::AggregateLimit {
+                        limit: super::super::LISTING_AGGREGATE_LIMIT_BYTES,
+                        observed: Some(
+                            super::super::LISTING_AGGREGATE_LIMIT_BYTES
+                                .checked_add(2)
+                                .expect("the attempted aggregate must fit")
+                        ),
+                    }
+                );
+                assert_eq!(failure.partial().total_bytes(), 0);
+                assert_eq!(
+                    fs::metadata(failure.partial().path())
+                        .expect("the refused artifact must remain")
+                        .len(),
+                    0
+                );
+            }
+            assert_eq!(
+                fs::read_dir(owned.path().join("mutation/listings"))
+                    .expect("the listing directory must remain")
+                    .count(),
+                5
+            );
+        }
     }
 
     fn contracts(targets: &[TargetFunction]) -> ContractMap {
