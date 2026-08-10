@@ -863,6 +863,94 @@ pub(crate) struct Analysis {
     report: ClassReport,
 }
 
+/// One immutable human presentation derived from a sealed task analysis.
+///
+/// The report clones only presentation coordinates. The affine execution,
+/// retained artifact reader, accounting evidence, executor, and cleanup
+/// authority remain on the originating [`Analysis`] and [`MutationRun`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+pub(crate) struct TaskReport {
+    /// The exact task whose sealed analysis determined this report.
+    task: TaskId,
+    /// The only two execution presentations a sealed analysis can produce.
+    execution: ReportExecution,
+    /// The immutable class verdict rendered by this report.
+    report: ClassReport,
+}
+
+/// The closed presentation coordinates for one sealed analysis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+enum ReportExecution {
+    /// A proven empty candidate set started no child.
+    Empty,
+    /// One completed child retained a complete outcome artifact.
+    Completed {
+        /// The exact rendered child command.
+        command: String,
+        /// The root-derived output path used only for presentation.
+        path: PathBuf,
+        /// The validated relative output coordinate used for provenance.
+        relative: RepositoryPath,
+        /// The exact descriptor-observed artifact size.
+        total_bytes: u64,
+    },
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+impl TaskReport {
+    /// The exact task whose sealed analysis determined this report.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn task(&self) -> &TaskId {
+        &self.task
+    }
+
+    /// Renders this report in canonical human order.
+    #[inline]
+    #[must_use]
+    pub(crate) fn human(&self) -> String {
+        let execution = match &self.execution {
+            ReportExecution::Empty => {
+                "rust-test-isolator: mutation selection empty; no child started".to_owned()
+            }
+            ReportExecution::Completed {
+                command,
+                path,
+                total_bytes,
+                ..
+            } => format!(
+                "rust-test-isolator: mutation command {command}\n\
+                 rust-test-isolator: mutation outcomes {} ({total_bytes} bytes)",
+                path.display()
+            ),
+        };
+        let (caught, missed, timed_out, unaccounted, unviable) = self.report.counts();
+        let findings = [
+            ("surviving", self.report.missed()),
+            ("timed-out", self.report.timed_out()),
+            ("unaccounted", self.report.unaccounted()),
+            ("unviable", self.report.unviable()),
+        ]
+        .into_iter()
+        .flat_map(|(kind, candidates)| {
+            candidates.iter().map(move |candidate| {
+                format!("rust-test-isolator: mutation {kind} {}\n", candidate.name())
+            })
+        })
+        .collect::<Vec<_>>()
+        .concat();
+        format!(
+            "rust-test-isolator: mutation task {}\n\
+             {execution}\n\
+             rust-test-isolator: mutation result caught {caught}, surviving {missed}, timed-out {timed_out}, unaccounted {unaccounted}, unviable {unviable}\n\
+             {findings}",
+            self.task
+        )
+    }
+}
+
 /// The evidence retained by one sealed task analysis.
 #[derive(Debug)]
 #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
@@ -891,6 +979,30 @@ impl Analysis {
     #[must_use]
     pub(crate) const fn passed(&self) -> bool {
         self.report.passed()
+    }
+
+    /// Derives this task's immutable human presentation without consuming it.
+    #[inline]
+    #[must_use]
+    pub(crate) fn report(&self) -> TaskReport {
+        let retained = match &self.evidence {
+            AnalysisEvidence::Empty { execution }
+            | AnalysisEvidence::Completed { execution, .. } => execution,
+        };
+        let execution = match retained {
+            Execution::Empty { .. } => ReportExecution::Empty,
+            Execution::Completed { result, .. } => ReportExecution::Completed {
+                command: result.request().child().rendered(),
+                path: result.request().output().path().to_path_buf(),
+                relative: result.request().output().relative().clone(),
+                total_bytes: result.artifact().total_bytes(),
+            },
+        };
+        TaskReport {
+            task: self.task.clone(),
+            execution,
+            report: self.report.clone(),
+        }
     }
 
     /// Projects this task's retained evidence into one terminal state.
@@ -1103,6 +1215,13 @@ impl MutationRun {
     #[must_use]
     pub(crate) fn analyses(&self) -> &[Analysis] {
         &self.analyses
+    }
+
+    /// Derives every completed report in canonical task identity order.
+    #[inline]
+    #[must_use]
+    pub(crate) fn reports(&self) -> Vec<TaskReport> {
+        self.analyses.iter().map(Analysis::report).collect()
     }
 }
 
@@ -4422,6 +4541,7 @@ mod tests {
             ProcessArtifactExecutor, StdoutCapture,
         };
         use crate::scheduler::RunnerFailure;
+        use core::array;
         use core::error::Error as _;
         use core::num::{NonZeroU8, NonZeroU64, NonZeroUsize};
         use core::ptr;
@@ -4743,6 +4863,169 @@ mod tests {
                     .checked_add(outcome_bytes)
                     .expect("the invocation byte charge must fit")
             );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        #[expect(
+            clippy::panic,
+            reason = "a completed-analysis fixture becoming empty is an invariant failure"
+        )]
+        fn derives_a_completed_task_report_without_consuming_analysis() {
+            let workspace = cargo_alias_workspace();
+            let (_owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture_on(&targets, &executor, workspace.path());
+            let run = MutationRunner::new(plan, executor)
+                .expect("the listing executor must bind the mutation run")
+                .execute()
+                .expect("the sealed mutation run must complete");
+            let analysis = run
+                .analyses()
+                .first()
+                .expect("one completed analysis must exist");
+            let (command, path, relative, total_bytes) = match &analysis.evidence {
+                AnalysisEvidence::Completed {
+                    execution: Execution::Completed { result, .. },
+                    ..
+                } => (
+                    result.request().child().rendered(),
+                    result.request().output().path().to_path_buf(),
+                    result.request().output().relative().clone(),
+                    result.artifact().total_bytes(),
+                ),
+                AnalysisEvidence::Empty { .. }
+                | AnalysisEvidence::Completed {
+                    execution: Execution::Empty { .. },
+                    ..
+                } => panic!("the selected task must retain completed evidence"),
+            };
+            let expected = completed_report_human(
+                analysis,
+                "caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0",
+                "",
+            );
+
+            let report = analysis.report();
+            let reports = run.reports();
+
+            assert_eq!(report.task(), analysis.task());
+            assert_eq!(report.human(), expected);
+            assert_eq!(reports.first(), Some(&report));
+            assert_eq!(analysis.report(), report);
+            assert_eq!(run.reports(), reports);
+            assert!(matches!(
+                &report.execution,
+                super::super::ReportExecution::Completed {
+                    command: found_command,
+                    path: found_path,
+                    relative: found_relative,
+                    total_bytes: found_total,
+                } if found_command == &command
+                    && found_path == &path
+                    && found_relative == &relative
+                    && found_total == &total_bytes
+            ));
+            assert_eq!(run.analyses().len(), 2);
+            assert_eq!(run.outcomes().len(), 2);
+            assert_eq!(
+                match &analysis.evidence {
+                    AnalysisEvidence::Completed {
+                        execution: Execution::Completed { result, .. },
+                        ..
+                    } => result
+                        .artifact()
+                        .reader()
+                        .stream_position()
+                        .expect("the retained reader position must remain available"),
+                    AnalysisEvidence::Empty { .. }
+                    | AnalysisEvidence::Completed {
+                        execution: Execution::Empty { .. },
+                        ..
+                    } => panic!("the selected task must retain completed evidence"),
+                },
+                0
+            );
+        }
+
+        #[test]
+        fn renders_completed_findings_in_canonical_order() {
+            let [
+                caught,
+                missed_one,
+                missed_two,
+                timed_out,
+                unaccounted,
+                unviable,
+            ] = array::from_fn(|replacement| candidate_with_replacement(&replacement.to_string()));
+            let class_report = ClassReport {
+                caught: vec![caught],
+                missed: vec![missed_one, missed_two],
+                timed_out: vec![timed_out],
+                unaccounted: vec![unaccounted],
+                unviable: vec![unviable],
+            };
+            let task = mutation_plan_fixture(&[target("double_until")])
+                .plan()
+                .tasks()
+                .first()
+                .expect("the unit task must exist")
+                .id()
+                .clone();
+            let report = super::super::TaskReport {
+                task: task.clone(),
+                execution: super::super::ReportExecution::Completed {
+                    command: "cargo mutants --package alpha".to_owned(),
+                    path: PathBuf::from("/artifacts/task/outcomes.json"),
+                    relative: RepositoryPath::parse("task/outcomes.json")
+                        .expect("the relative path must parse"),
+                    total_bytes: 123,
+                },
+                report: class_report,
+            };
+            let expected = format!(
+                "rust-test-isolator: mutation task {task}\n\
+                 rust-test-isolator: mutation command cargo mutants --package alpha\n\
+                 rust-test-isolator: mutation outcomes /artifacts/task/outcomes.json (123 bytes)\n\
+                 rust-test-isolator: mutation result caught 1, surviving 2, timed-out 1, unaccounted 1, unviable 1\n\
+                 rust-test-isolator: mutation surviving alpha/src/lib.rs:2:5: replace double_until -> u64 with 1\n\
+                 rust-test-isolator: mutation surviving alpha/src/lib.rs:2:5: replace double_until -> u64 with 2\n\
+                 rust-test-isolator: mutation timed-out alpha/src/lib.rs:2:5: replace double_until -> u64 with 3\n\
+                 rust-test-isolator: mutation unaccounted alpha/src/lib.rs:2:5: replace double_until -> u64 with 4\n\
+                 rust-test-isolator: mutation unviable alpha/src/lib.rs:2:5: replace double_until -> u64 with 5\n"
+            );
+
+            let human = report.human();
+
+            assert_eq!(human, expected);
+        }
+
+        #[test]
+        fn derives_a_timed_out_report_from_sealed_analysis() {
+            let document = String::from_utf8(ONE_OUTCOME.to_vec())
+                .expect("the fixture must be UTF-8")
+                .replace("\"caught\":1", "\"caught\":0")
+                .replace("\"timeout\":0", "\"timeout\":1")
+                .replace("CaughtMutant", "Timeout");
+            let analysis = analyzed(
+                document.as_bytes(),
+                ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+            );
+            let expected = completed_report_human(
+                &analysis,
+                "caught 0, surviving 0, timed-out 1, unaccounted 0, unviable 0",
+                "rust-test-isolator: mutation timed-out alpha/src/lib.rs:2:5: replace double_until -> u64 with 0\n",
+            );
+
+            let report = analysis.report();
+
+            assert_eq!(report.human(), expected);
+            assert!(!analysis.passed());
+            assert_eq!(analysis.report(), report);
         }
 
         #[cfg(unix)]
@@ -5078,9 +5361,28 @@ mod tests {
                 .expect("the listing executor must bind the mutation run")
                 .execute()
                 .expect("the sealed mutation run must complete");
+            let reports = run.reports();
+            let empty_reports = reports
+                .iter()
+                .filter(|report| report.task().target.name.text() == "untouched")
+                .map(super::super::TaskReport::human)
+                .collect::<Vec<_>>();
+            let expected_empty_reports = empty
+                .iter()
+                .map(|task| {
+                    format!(
+                        "rust-test-isolator: mutation task {task}\n\
+                         rust-test-isolator: mutation selection empty; no child started\n\
+                         rust-test-isolator: mutation result caught 0, surviving 0, timed-out 0, unaccounted 0, unviable 0\n"
+                    )
+                })
+                .collect::<Vec<_>>();
 
             assert_eq!(run.outcomes().len(), 4);
             assert_eq!(run.analyses().len(), 4);
+            assert_eq!(reports.len(), 4);
+            assert_eq!(empty_reports, expected_empty_reports);
+            assert_eq!(run.reports(), reports);
             assert_eq!(empty.len(), 2);
             assert!(empty.iter().all(|task| {
                 run.analyses().iter().any(|analysis| {
@@ -5204,6 +5506,7 @@ mod tests {
                 .expect("the listing executor must bind the mutation run")
                 .execute()
                 .expect("the fail-fast mutation run must complete");
+            let reports = run.reports();
 
             assert!(matches!(
                 run.outcomes().first().map(|outcome| &outcome.state),
@@ -5219,6 +5522,12 @@ mod tests {
                 })
             ));
             assert_eq!(run.analyses().len(), 1);
+            assert_eq!(reports.len(), 1);
+            assert_eq!(
+                reports.first().map(super::super::TaskReport::task),
+                tasks.first()
+            );
+            assert_eq!(run.reports(), reports);
             assert!(
                 owned
                     .path()
@@ -5420,6 +5729,25 @@ mod tests {
                 .expect("the outcomes must account")
         }
 
+        fn candidate_with_replacement(replacement: &str) -> MutationCandidate {
+            let document = String::from_utf8(ONE_OUTCOME.to_vec())
+                .expect("the fixture must be UTF-8")
+                .replace(
+                    "replace double_until -> u64 with 0",
+                    &format!("replace double_until -> u64 with {replacement}"),
+                )
+                .replace(
+                    "\"replacement\":\"0\"",
+                    &format!("\"replacement\":\"{replacement}\""),
+                );
+            parsed_outcomes(document.as_bytes())
+                .items
+                .get(1)
+                .and_then(super::super::Outcome::candidate)
+                .expect("the mutant candidate must exist")
+                .clone()
+        }
+
         fn analyzed(document: &[u8], result: ChildResult) -> super::super::Analysis {
             let case = execution_case(ReportFixture::Exact(document.into()), result);
             let targets = vec![target("double_until")];
@@ -5429,6 +5757,41 @@ mod tests {
             input
                 .analyze(case.execution.expect("raw execution evidence must exist"))
                 .expect("the exact completed task must seal")
+        }
+
+        #[expect(
+            clippy::panic,
+            reason = "the expected completed report cannot be derived from an empty fixture"
+        )]
+        fn completed_report_human(
+            analysis: &super::super::Analysis,
+            counts: &str,
+            findings: &str,
+        ) -> String {
+            let (command, path, total_bytes) = match &analysis.evidence {
+                AnalysisEvidence::Completed {
+                    execution: Execution::Completed { result, .. },
+                    ..
+                } => (
+                    result.request().child().rendered(),
+                    result.request().output().path(),
+                    result.artifact().total_bytes(),
+                ),
+                AnalysisEvidence::Empty { .. }
+                | AnalysisEvidence::Completed {
+                    execution: Execution::Empty { .. },
+                    ..
+                } => panic!("the report fixture must retain completed evidence"),
+            };
+            format!(
+                "rust-test-isolator: mutation task {}\n\
+                 rust-test-isolator: mutation command {command}\n\
+                 rust-test-isolator: mutation outcomes {} ({total_bytes} bytes)\n\
+                 rust-test-isolator: mutation result {counts}\n\
+                 {findings}",
+                analysis.task(),
+                path.display()
+            )
         }
 
         fn execution_case(report: ReportFixture, result: ChildResult) -> ExecutionCase {
@@ -6130,6 +6493,11 @@ mod tests {
                 observation: observation.clone(),
             };
             let analysis = analyzed(&document, result.clone());
+            let expected_report = completed_report_human(
+                &analysis,
+                "caught 0, surviving 1, timed-out 0, unaccounted 0, unviable 0",
+                "rust-test-isolator: mutation surviving alpha/src/lib.rs:2:5: replace double_until -> u64 with 0\n",
+            );
 
             let terminal = analysis.terminal();
 
@@ -6151,6 +6519,7 @@ mod tests {
             let finding = findings_vec.first().expect("the one mutation failure");
             assert_eq!(found.stdout(), observation.stdout());
             assert_eq!(found.stderr(), observation.stderr());
+            assert_eq!(analysis.report().human(), expected_report);
             let evidence = found
                 .mutation_evidence()
                 .expect("a reached mutation verdict must retain evidence");
@@ -6239,6 +6608,11 @@ mod tests {
                 observation: Observation::blank(),
             };
             let analysis = analyzed(&document, result.clone());
+            let expected_report = completed_report_human(
+                &analysis,
+                "caught 0, surviving 0, timed-out 0, unaccounted 0, unviable 1",
+                "rust-test-isolator: mutation unviable alpha/src/lib.rs:2:5: replace double_until -> u64 with 0\n",
+            );
 
             let terminal = analysis.terminal();
 
@@ -6255,6 +6629,7 @@ mod tests {
                 evidence.unviable().first().map(MutationCandidate::name),
                 Some("alpha/src/lib.rs:2:5: replace double_until -> u64 with 0")
             );
+            assert_eq!(analysis.report().human(), expected_report);
             assert!(matches!(
                 &analysis.evidence,
                 AnalysisEvidence::Completed {
