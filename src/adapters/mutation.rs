@@ -109,6 +109,23 @@ pub enum Error {
         /// The rendered schema failure.
         detail: String,
     },
+    /// An outcome document did not match the pinned schema.
+    OutcomeParse {
+        /// The rendered schema refusal.
+        detail: String,
+    },
+    /// An outcome document names an unsupported cargo-mutants version.
+    OutcomeVersion {
+        /// The reported version.
+        found: String,
+    },
+    /// Raw execution evidence belongs to another planned task.
+    OutcomeTask {
+        /// The task selected for parsing.
+        expected: Box<TaskId>,
+        /// The task retained with the raw evidence.
+        found: Box<TaskId>,
+    },
     /// A completed child did not leave a readable bounded outcome document.
     Report {
         /// The exact child request.
@@ -205,6 +222,17 @@ impl fmt::Display for Error {
                 write!(f, "{} exited with {exit}", request.rendered())
             }
             Self::Parse { detail } => write!(f, "cargo-mutants listing is invalid: {detail}"),
+            Self::OutcomeParse { detail } => {
+                write!(f, "cargo-mutants outcomes are invalid: {detail}")
+            }
+            Self::OutcomeVersion { found } => write!(
+                f,
+                "cargo-mutants outcomes report unsupported version {found}"
+            ),
+            Self::OutcomeTask { expected, found } => write!(
+                f,
+                "mutation outcome task {found} differs from expected task {expected}"
+            ),
             Self::Report { path, detail, .. } => write!(
                 f,
                 "mutation outcome report {} failed: {detail}",
@@ -269,6 +297,9 @@ impl error::Error for Error {
             | Self::EmptySelection
             | Self::InvalidTopology { .. }
             | Self::Failed { .. }
+            | Self::OutcomeParse { .. }
+            | Self::OutcomeTask { .. }
+            | Self::OutcomeVersion { .. }
             | Self::Parse { .. }
             | Self::Projection { .. }
             | Self::Report { .. }
@@ -1212,6 +1243,120 @@ pub fn parse(json: &str) -> Result<Vec<Candidate>, Error> {
         .collect()
 }
 
+/// One closed cargo-mutants 27.1.0 outcome state.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the version pin closes the observed outcome vocabulary"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum OutcomeSummary {
+    /// The unmutated baseline passed.
+    Success,
+    /// The selected tests caught the mutant.
+    CaughtMutant,
+    /// The mutant survived the selected tests.
+    MissedMutant,
+    /// The explicit test budget expired.
+    Timeout,
+    /// The mutant did not compile.
+    Unviable,
+}
+
+/// One baseline or structured mutant outcome before total accounting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    candidate: Option<CandidateProjection>,
+    summary: OutcomeSummary,
+}
+
+impl Outcome {
+    /// The structured mutant, absent only for the baseline.
+    #[inline]
+    #[must_use]
+    pub const fn candidate(&self) -> Option<&CandidateProjection> {
+        self.candidate.as_ref()
+    }
+
+    /// The tool-reported state.
+    #[inline]
+    #[must_use]
+    pub const fn summary(&self) -> OutcomeSummary {
+        self.summary
+    }
+}
+
+/// One structurally valid pinned outcome document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcomes {
+    items: Vec<Outcome>,
+    total_mutants: u64,
+    missed: u64,
+    caught: u64,
+    timeout: u64,
+    unviable: u64,
+}
+
+/// Parses structured outcomes from one retained raw execution.
+///
+/// An empty execution has no outcome document. Completed execution
+/// evidence is borrowed so parsing cannot replace its child result,
+/// request, path, or bounded raw bytes.
+///
+/// # Errors
+///
+/// Returns an error for unknown fields, states, shapes, versions, or
+/// invalid structured candidate evidence.
+#[inline]
+pub fn parse_outcomes(expected: &TaskId, execution: &Execution) -> Result<Option<Outcomes>, Error> {
+    let found = match execution {
+        Execution::Empty { task } => task,
+        Execution::Completed { task, .. } => task.as_ref(),
+    };
+    if found != expected {
+        return Err(Error::OutcomeTask {
+            expected: Box::new(expected.clone()),
+            found: Box::new(found.clone()),
+        });
+    }
+    match execution {
+        Execution::Empty { .. } => Ok(None),
+        Execution::Completed { outcomes, .. } => {
+            let raw = serde_json::from_slice::<RawOutcomes>(outcomes).map_err(|source| {
+                Error::OutcomeParse {
+                    detail: source.to_string(),
+                }
+            })?;
+            if raw.cargo_mutants_version != "27.1.0" {
+                return Err(Error::OutcomeVersion {
+                    found: raw.cargo_mutants_version,
+                });
+            }
+            let items = raw
+                .outcomes
+                .into_iter()
+                .map(|outcome| {
+                    let candidate = match outcome.scenario {
+                        RawScenario::Baseline => None,
+                        RawScenario::Mutant(candidate) => Some((*candidate).try_into()?),
+                    };
+                    Ok(Outcome {
+                        candidate,
+                        summary: outcome.summary,
+                    })
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            Ok(Some(Outcomes {
+                items,
+                total_mutants: raw.total_mutants,
+                missed: raw.missed,
+                caught: raw.caught,
+                timeout: raw.timeout,
+                unviable: raw.unviable,
+            }))
+        }
+    }
+}
+
 impl TryFrom<RawCandidate> for Candidate {
     type Error = Error;
 
@@ -1248,6 +1393,94 @@ impl TryFrom<RawCandidate> for Candidate {
             },
         })
     }
+}
+
+impl TryFrom<RawOutcomeCandidate> for CandidateProjection {
+    type Error = Error;
+
+    #[inline]
+    fn try_from(raw: RawOutcomeCandidate) -> Result<Self, Self::Error> {
+        Candidate::try_from(RawCandidate {
+            diff: String::new(),
+            file: raw.file,
+            function: raw.function,
+            genre: raw.genre,
+            name: raw.name,
+            package: raw.package,
+            replacement: raw.replacement,
+            span: raw.span,
+        })
+        .map(|candidate| candidate.projection)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "unused fields pin the complete schema")]
+struct RawOutcomes {
+    cargo_mutants_version: String,
+    caught: u64,
+    end_time: String,
+    missed: u64,
+    outcomes: Vec<RawOutcome>,
+    start_time: String,
+    success: u64,
+    timeout: u64,
+    total_mutants: u64,
+    unviable: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "unused fields pin the complete schema")]
+struct RawOutcome {
+    diff_path: Option<String>,
+    log_path: String,
+    phase_results: Vec<RawPhaseResult>,
+    scenario: RawScenario,
+    summary: OutcomeSummary,
+}
+
+#[derive(Debug, Deserialize)]
+enum RawScenario {
+    Baseline,
+    Mutant(Box<RawOutcomeCandidate>),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOutcomeCandidate {
+    file: String,
+    function: RawFunction,
+    genre: String,
+    name: String,
+    package: String,
+    replacement: String,
+    span: RawSpan,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[expect(dead_code, reason = "unused fields pin the complete schema")]
+struct RawPhaseResult {
+    argv: Vec<String>,
+    duration: serde_json::Number,
+    phase: RawPhase,
+    process_status: RawProcessStatus,
+}
+
+#[derive(Debug, Deserialize)]
+enum RawPhase {
+    Build,
+    Test,
+}
+
+#[derive(Debug, Deserialize)]
+#[expect(dead_code, reason = "the failure code pins the complete schema")]
+enum RawProcessStatus {
+    Success,
+    Timeout,
+    Failure(i32),
 }
 
 #[derive(Debug, Deserialize)]
@@ -1304,10 +1537,10 @@ struct RawPosition {
 )]
 mod tests {
     use super::{
-        AttributedListing, Candidate, Error as MutationError, Execution, RawCandidate, RawFunction,
-        RawPosition, RawSpan, TargetSelections, attribute, bind_execution_input, exact_regex,
-        execution_input, list, parse, prove_selection, prove_targets, read_outcomes,
-        read_outcomes_with,
+        AttributedListing, Candidate, Error as MutationError, Execution, OutcomeSummary,
+        RawCandidate, RawFunction, RawPosition, RawSpan, TargetSelections, attribute,
+        bind_execution_input, exact_regex, execution_input, list, parse, parse_outcomes,
+        prove_selection, prove_targets, read_outcomes, read_outcomes_with,
     };
     use crate::contracts::inventory::{SUPPORTED_RUNNER, parse as parse_inventory};
     use crate::contracts::map::{ContractMap, map_all};
@@ -1333,6 +1566,7 @@ mod tests {
     const JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":4,"column":1},"end":{"line":10,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:6:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":6,"column":5},"end":{"line":9,"column":10}}}]"#;
     const SOURCE: &str = "pub fn double_until() -> u64 {\n    0\n}\n";
     const INVENTORY: &str = r#"{"test-count":4,"rust-suites":{"alpha":{"package-name":"alpha","binary-id":"alpha","binary-name":"alpha","kind":"lib","status":"listed","testcases":{"tests::double_until::example":{"ignored":false,"filter-match":{"status":"matches"}},"proptests::double_until::holds":{"ignored":false,"filter-match":{"status":"matches"}},"tests::untouched::example":{"ignored":false,"filter-match":{"status":"matches"}},"proptests::untouched::holds":{"ignored":false,"filter-match":{"status":"matches"}}}}}}"#;
+    const OUTCOMES: &[u8] = include_bytes!("../../fixture-harness/fixtures/mutants/outcomes.json");
 
     fn raw_candidate() -> RawCandidate {
         RawCandidate {
@@ -2525,9 +2759,9 @@ mod tests {
 
     mod plan_mutation {
         use super::{
-            Execution, MutationError, RefusingFake, RunFake, bind_execution_input, contracts,
-            execution_input, mutation_versions, plan_mutation, read_outcomes, read_outcomes_with,
-            selections, target,
+            Execution, MutationError, OUTCOMES, OutcomeSummary, RefusingFake, RunFake,
+            bind_execution_input, contracts, execution_input, mutation_versions, parse_outcomes,
+            plan_mutation, read_outcomes, read_outcomes_with, selections, target,
         };
         use crate::contracts::map::ContractMap;
         use crate::contracts::public::{ContractPair, prefix_of};
@@ -2966,6 +3200,189 @@ mod tests {
                 Err(format!(
                     "mutation outcome report exceeds the {MAX_STRUCTURED_CAPTURE_BYTES}-byte bound"
                 ))
+            );
+        }
+
+        #[test]
+        fn parses_candidate_projections_from_retained_raw_evidence() {
+            let case = execution_case(
+                ReportFixture::Exact(OUTCOMES.into()),
+                ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+            );
+            let retained = case
+                .execution
+                .as_ref()
+                .expect("raw execution evidence must exist");
+            let before = retained.clone();
+
+            let outcomes = parse_outcomes(&case.task, retained)
+                .expect("the pinned outcome schema must parse")
+                .expect("the completed execution must have outcomes");
+
+            let baseline = outcomes.items.first().expect("the baseline must exist");
+            let candidate = outcomes
+                .items
+                .get(1)
+                .and_then(super::super::Outcome::candidate)
+                .expect("the first mutant must exist");
+            assert_eq!(outcomes.total_mutants, 15);
+            assert_eq!(baseline.summary(), OutcomeSummary::Success);
+            assert_eq!(candidate.attribution().0.text(), "alpha");
+            assert_eq!(candidate.attribution().1.to_string(), "alpha/src/lib.rs");
+            assert_eq!(candidate.attribution().2.text(), "double_until");
+            assert_eq!(candidate.evidence(), ("-> u64", "0", "FnValue"));
+            assert_eq!(
+                candidate.name(),
+                "alpha/src/lib.rs:6:5: replace double_until -> u64 with 0"
+            );
+            assert_eq!(retained, &before);
+        }
+
+        #[test]
+        fn refuses_raw_evidence_from_another_task() {
+            let case = execution_case(
+                ReportFixture::Exact(OUTCOMES.into()),
+                ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+            );
+            let mut foreign = case.task.clone();
+            foreign.discriminator = TaskDiscriminator::Test;
+
+            let error = parse_outcomes(
+                &foreign,
+                case.execution
+                    .as_ref()
+                    .expect("raw execution evidence must exist"),
+            )
+            .expect_err("foreign task evidence must refuse");
+
+            assert!(matches!(&error, MutationError::OutcomeTask { .. }));
+            assert!(error.to_string().starts_with("mutation outcome task "));
+        }
+
+        #[test]
+        fn treats_a_matching_empty_execution_as_having_no_document() {
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture(&targets);
+            let task = plan.plan().tasks().first().expect("the unit task").id();
+            let execution = Execution::Empty { task: task.clone() };
+
+            let outcomes =
+                parse_outcomes(task, &execution).expect("matching empty evidence must be accepted");
+
+            assert!(outcomes.is_none());
+        }
+
+        #[test]
+        fn refuses_malformed_outcome_json() {
+            let case = execution_case(
+                ReportFixture::Exact(Box::from(&b"{"[..])),
+                ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+            );
+
+            let error = parse_outcomes(
+                &case.task,
+                case.execution
+                    .as_ref()
+                    .expect("raw execution evidence must exist"),
+            )
+            .expect_err("malformed outcomes must refuse");
+
+            assert!(matches!(&error, MutationError::OutcomeParse { .. }));
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("cargo-mutants outcomes are invalid: ")
+            );
+        }
+
+        #[test]
+        fn refuses_an_unknown_outcome_field() {
+            let document = String::from_utf8(OUTCOMES.to_vec())
+                .expect("the pinned fixture must be UTF-8")
+                .replacen("\"caught\": 9", "\"caught\": 9,\"future\": 0", 1);
+            let case = execution_case(
+                ReportFixture::Exact(document.into_bytes().into_boxed_slice()),
+                ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+            );
+
+            let result = parse_outcomes(
+                &case.task,
+                case.execution
+                    .as_ref()
+                    .expect("raw execution evidence must exist"),
+            );
+
+            assert!(matches!(result, Err(MutationError::OutcomeParse { .. })));
+        }
+
+        #[test]
+        fn refuses_an_unknown_outcome_version() {
+            let document = String::from_utf8(OUTCOMES.to_vec())
+                .expect("the pinned fixture must be UTF-8")
+                .replacen("\"27.1.0\"", "\"28.0.0\"", 1);
+            let case = execution_case(
+                ReportFixture::Exact(document.into_bytes().into_boxed_slice()),
+                ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+            );
+
+            let error = parse_outcomes(
+                &case.task,
+                case.execution
+                    .as_ref()
+                    .expect("raw execution evidence must exist"),
+            )
+            .expect_err("an unsupported version must refuse");
+
+            assert_eq!(
+                error,
+                MutationError::OutcomeVersion {
+                    found: "28.0.0".to_owned(),
+                }
+            );
+            assert_eq!(
+                error.to_string(),
+                "cargo-mutants outcomes report unsupported version 28.0.0"
+            );
+        }
+
+        #[test]
+        fn refuses_an_invalid_structured_candidate_identity() {
+            let document = String::from_utf8(OUTCOMES.to_vec())
+                .expect("the pinned fixture must be UTF-8")
+                .replacen("\"package\": \"alpha\"", "\"package\": \"1alpha\"", 1);
+            let case = execution_case(
+                ReportFixture::Exact(document.into_bytes().into_boxed_slice()),
+                ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+            );
+
+            let result = parse_outcomes(
+                &case.task,
+                case.execution
+                    .as_ref()
+                    .expect("raw execution evidence must exist"),
+            );
+
+            assert!(
+                matches!(result, Err(MutationError::Candidate { detail, .. })
+                if detail == "package name is malformed: a name starts with an ASCII letter")
             );
         }
 
