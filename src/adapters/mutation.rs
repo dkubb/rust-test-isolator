@@ -1299,15 +1299,6 @@ enum OutcomeSummary {
     Unviable,
 }
 
-/// One closed mutant-only state after baseline validation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MutantSummary {
-    Caught,
-    Missed,
-    TimedOut,
-    Unviable,
-}
-
 /// One baseline or structured mutant outcome before total accounting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Outcome {
@@ -1347,7 +1338,17 @@ struct Outcomes {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AccountedOutcome {
     candidate: MutationCandidate,
-    summary: MutantSummary,
+    summary: AccountedSummary,
+}
+
+/// One planned candidate's explicit accounted state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccountedSummary {
+    Caught,
+    Missed,
+    TimedOut,
+    Unviable,
+    Unaccounted,
 }
 
 /// One outcome per selected candidate in canonical name order.
@@ -1376,7 +1377,7 @@ impl AccountedOutcome {
     /// The candidate's tool-reported state.
     #[inline]
     #[must_use]
-    const fn summary(&self) -> MutantSummary {
+    const fn summary(&self) -> AccountedSummary {
         self.summary
     }
 }
@@ -1388,26 +1389,28 @@ struct ClassReport {
     caught: Vec<MutationCandidate>,
     missed: Vec<MutationCandidate>,
     timed_out: Vec<MutationCandidate>,
+    unaccounted: Vec<MutationCandidate>,
     unviable: Vec<MutationCandidate>,
 }
 
 #[cfg_attr(not(test), expect(dead_code, reason = "sealed by a later atom"))]
 impl ClassReport {
-    /// Whether this class has no survivor or timeout failure.
+    /// Whether this class has no survivor, timeout, or missing outcome.
     #[inline]
     #[must_use]
     const fn passed(&self) -> bool {
-        self.missed.is_empty() && self.timed_out.is_empty()
+        self.missed.is_empty() && self.timed_out.is_empty() && self.unaccounted.is_empty()
     }
 
-    /// Caught, missed, timed-out, and unviable counts.
+    /// Caught, missed, timed-out, unaccounted, and unviable counts.
     #[inline]
     #[must_use]
-    const fn counts(&self) -> (usize, usize, usize, usize) {
+    const fn counts(&self) -> (usize, usize, usize, usize, usize) {
         (
             self.caught.len(),
             self.missed.len(),
             self.timed_out.len(),
+            self.unaccounted.len(),
             self.unviable.len(),
         )
     }
@@ -1426,6 +1429,13 @@ impl ClassReport {
         &self.timed_out
     }
 
+    /// Planned mutants omitted from an otherwise consistent report.
+    #[inline]
+    #[must_use]
+    fn unaccounted(&self) -> &[MutationCandidate] {
+        &self.unaccounted
+    }
+
     /// Non-gating unviable mutants retained for later reporting.
     #[inline]
     #[must_use]
@@ -1435,7 +1445,6 @@ impl ClassReport {
 }
 
 /// Applies the ratified policy to one totally accounted class.
-///
 #[inline]
 #[cfg_attr(not(test), expect(dead_code, reason = "sealed by a later atom"))]
 fn judge(accounted: &AccountedOutcomes) -> ClassReport {
@@ -1443,15 +1452,17 @@ fn judge(accounted: &AccountedOutcomes) -> ClassReport {
         caught: Vec::new(),
         missed: Vec::new(),
         timed_out: Vec::new(),
+        unaccounted: Vec::new(),
         unviable: Vec::new(),
     };
     for entry in accounted.entries() {
         let candidate = entry.candidate().clone();
         match entry.summary() {
-            MutantSummary::Caught => report.caught.push(candidate),
-            MutantSummary::Missed => report.missed.push(candidate),
-            MutantSummary::TimedOut => report.timed_out.push(candidate),
-            MutantSummary::Unviable => report.unviable.push(candidate),
+            AccountedSummary::Caught => report.caught.push(candidate),
+            AccountedSummary::Missed => report.missed.push(candidate),
+            AccountedSummary::TimedOut => report.timed_out.push(candidate),
+            AccountedSummary::Unaccounted => report.unaccounted.push(candidate),
+            AccountedSummary::Unviable => report.unviable.push(candidate),
         }
     }
     report
@@ -1474,6 +1485,7 @@ fn judge_empty(selection: &TargetSelection) -> Result<ClassReport, Error> {
         caught: Vec::new(),
         missed: Vec::new(),
         timed_out: Vec::new(),
+        unaccounted: Vec::new(),
         unviable: Vec::new(),
     })
 }
@@ -1482,8 +1494,10 @@ fn judge_empty(selection: &TargetSelection) -> Result<ClassReport, Error> {
 ///
 /// # Errors
 ///
-/// Returns an error unless the document is a closed total partition
-/// of the selected candidate projections.
+/// Returns an error for an empty proof, missing or duplicate baseline,
+/// structured candidate drift, duplicate or illegal outcomes, or
+/// inconsistent counters. Missing planned candidates become explicit
+/// unaccounted findings.
 #[inline]
 fn account(selection: &TargetSelection, outcomes: &Outcomes) -> Result<AccountedOutcomes, Error> {
     let proof = selection.proof().ok_or_else(|| Error::OutcomeAccounting {
@@ -1522,10 +1536,10 @@ fn account(selection: &TargetSelection, outcomes: &Outcomes) -> Result<Accounted
             )));
         };
         let summary = match outcome.summary() {
-            OutcomeSummary::CaughtMutant => MutantSummary::Caught,
-            OutcomeSummary::MissedMutant => MutantSummary::Missed,
-            OutcomeSummary::Timeout => MutantSummary::TimedOut,
-            OutcomeSummary::Unviable => MutantSummary::Unviable,
+            OutcomeSummary::CaughtMutant => AccountedSummary::Caught,
+            OutcomeSummary::MissedMutant => AccountedSummary::Missed,
+            OutcomeSummary::Timeout => AccountedSummary::TimedOut,
+            OutcomeSummary::Unviable => AccountedSummary::Unviable,
             OutcomeSummary::Success => {
                 return Err(accounting(
                     "a mutant reported the baseline-only Success state",
@@ -1547,12 +1561,6 @@ fn account(selection: &TargetSelection, outcomes: &Outcomes) -> Result<Accounted
     if baseline != 1 {
         return Err(accounting("the outcome document must contain one baseline"));
     }
-    let missing = summaries.iter().filter(|summary| summary.is_none()).count();
-    if missing != 0 {
-        return Err(accounting(&format!(
-            "{missing} selected candidates have no outcome"
-        )));
-    }
     let counted = count_summaries(&summaries);
     let reported = [
         outcomes.caught,
@@ -1571,10 +1579,10 @@ fn account(selection: &TargetSelection, outcomes: &Outcomes) -> Result<Accounted
     }
     let entries = selected
         .into_iter()
-        .zip(summaries.into_iter().flatten())
+        .zip(summaries)
         .map(|(candidate, summary)| AccountedOutcome {
             candidate: candidate.projection().clone(),
-            summary,
+            summary: summary.unwrap_or(AccountedSummary::Unaccounted),
         })
         .collect();
     Ok(AccountedOutcomes { entries })
@@ -1588,12 +1596,12 @@ fn accounting(detail: &str) -> Error {
 }
 
 /// Counts each closed mutant state in report order.
-fn count_summaries(summaries: &[Option<MutantSummary>]) -> [usize; 4] {
+fn count_summaries(summaries: &[Option<AccountedSummary>]) -> [usize; 4] {
     [
-        MutantSummary::Caught,
-        MutantSummary::Missed,
-        MutantSummary::TimedOut,
-        MutantSummary::Unviable,
+        AccountedSummary::Caught,
+        AccountedSummary::Missed,
+        AccountedSummary::TimedOut,
+        AccountedSummary::Unviable,
     ]
     .map(|state| {
         summaries
@@ -1847,9 +1855,9 @@ struct RawPosition {
 )]
 mod tests {
     use super::{
-        AttributedListing, Candidate, Error as MutationError, Execution, MutantSummary,
-        OutcomeSummary, RawCandidate, RawFunction, RawPosition, RawSpan, TargetSelections, account,
-        attribute, bind_execution_input, exact_regex, execution_input, list, parse, parse_outcomes,
+        AttributedListing, Candidate, Error as MutationError, Execution, OutcomeSummary,
+        RawCandidate, RawFunction, RawPosition, RawSpan, TargetSelections, account, attribute,
+        bind_execution_input, exact_regex, execution_input, list, parse, parse_outcomes,
         prove_selection, prove_targets, read_outcomes, read_outcomes_with,
     };
     use crate::contracts::inventory::{SUPPORTED_RUNNER, parse as parse_inventory};
@@ -3070,13 +3078,13 @@ mod tests {
 
     mod plan_mutation {
         use super::super::{
-            AccountedOutcomes, AnalysisEvidence, ClassReport, Outcomes, TargetSelection, judge,
+            AccountedOutcomes, AccountedSummary, AnalysisEvidence, ClassReport, Outcomes,
+            TargetSelection, judge,
         };
         use super::{
-            Execution, MutantSummary, MutationError, ONE_OUTCOME, OUTCOMES, OutcomeSummary,
-            RefusingFake, RunFake, account, bind_execution_input, contracts, execution_input,
-            mutation_versions, parse_outcomes, plan_mutation, read_outcomes, read_outcomes_with,
-            selections, target,
+            Execution, MutationError, ONE_OUTCOME, OUTCOMES, OutcomeSummary, RefusingFake, RunFake,
+            account, bind_execution_input, contracts, execution_input, mutation_versions,
+            parse_outcomes, plan_mutation, read_outcomes, read_outcomes_with, selections, target,
         };
         use crate::contracts::map::ContractMap;
         use crate::contracts::public::{ContractPair, prefix_of};
@@ -3101,6 +3109,7 @@ mod tests {
         use core::error::Error as _;
         use core::num::{NonZeroU8, NonZeroUsize};
         use core::ptr;
+        use core::slice::from_ref;
         use std::fs;
         use std::io;
         use std::path::PathBuf;
@@ -3605,7 +3614,7 @@ mod tests {
                 Some(entry.candidate().name()),
                 selection.names().first().map(String::as_str)
             );
-            assert_eq!(entry.summary(), MutantSummary::Caught);
+            assert_eq!(entry.summary(), AccountedSummary::Caught);
         }
 
         #[test]
@@ -3614,17 +3623,17 @@ mod tests {
             let cases = [
                 (
                     OutcomeSummary::MissedMutant,
-                    MutantSummary::Missed,
+                    AccountedSummary::Missed,
                     [0, 1, 0, 0],
                 ),
                 (
                     OutcomeSummary::Timeout,
-                    MutantSummary::TimedOut,
+                    AccountedSummary::TimedOut,
                     [0, 0, 1, 0],
                 ),
                 (
                     OutcomeSummary::Unviable,
-                    MutantSummary::Unviable,
+                    AccountedSummary::Unviable,
                     [0, 0, 0, 1],
                 ),
             ];
@@ -3693,13 +3702,6 @@ mod tests {
                         outcomes.items.push(duplicate);
                     },
                     "selected candidate `alpha/src/lib.rs:2:5: replace double_until -> u64 with 0` has multiple outcomes",
-                ),
-                (
-                    "omitted",
-                    |outcomes| {
-                        outcomes.items.pop();
-                    },
-                    "1 selected candidates have no outcome",
                 ),
                 (
                     "extra",
@@ -3788,13 +3790,33 @@ mod tests {
         }
 
         #[test]
+        fn accounts_a_missing_planned_mutant_as_a_class_failure() {
+            let selection = selected_candidate();
+            let mut outcomes = parsed_outcomes(ONE_OUTCOME);
+            outcomes
+                .items
+                .retain(|outcome| outcome.candidate().is_none());
+            outcomes.caught = 0;
+
+            let accounted =
+                account(&selection, &outcomes).expect("the missing mutant must account");
+            let entry = accounted.entries().first().expect("the planned mutant");
+            let report = judge(&accounted);
+
+            assert_eq!(entry.summary(), AccountedSummary::Unaccounted);
+            assert!(!report.passed());
+            assert_eq!(report.counts(), (0, 0, 0, 1, 0));
+            assert_eq!(report.unaccounted(), from_ref(entry.candidate()));
+        }
+
+        #[test]
         fn passes_a_fully_caught_private_class() {
             let accounted = accounted(ONE_OUTCOME);
 
             let report = judge(&accounted);
 
             assert!(report.passed());
-            assert_eq!(report.counts(), (1, 0, 0, 0));
+            assert_eq!(report.counts(), (1, 0, 0, 0, 0));
         }
 
         #[test]
@@ -3953,7 +3975,7 @@ mod tests {
                 &'static str,
                 &'static str,
                 bool,
-                (usize, usize, usize, usize),
+                (usize, usize, usize, usize, usize),
                 Locate,
             );
             let cases: [Case; 3] = [
@@ -3963,7 +3985,7 @@ mod tests {
                     "\"missed\":1",
                     "MissedMutant",
                     false,
-                    (0, 1, 0, 0),
+                    (0, 1, 0, 0, 0),
                     ClassReport::missed,
                 ),
                 (
@@ -3972,7 +3994,7 @@ mod tests {
                     "\"timeout\":1",
                     "Timeout",
                     false,
-                    (0, 0, 1, 0),
+                    (0, 0, 1, 0, 0),
                     ClassReport::timed_out,
                 ),
                 (
@@ -3981,7 +4003,7 @@ mod tests {
                     "\"unviable\":1",
                     "Unviable",
                     true,
-                    (0, 0, 0, 1),
+                    (0, 0, 0, 0, 1),
                     ClassReport::unviable,
                 ),
             ];
