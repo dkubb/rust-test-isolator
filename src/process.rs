@@ -46,6 +46,10 @@ use crate::model::repository::{AbsolutePath, RepositoryPath};
 use crate::model::task::{
     self, Capture, FailedExit, MAX_CAPTURE_BYTES, MAX_STRUCTURED_CAPTURE_BYTES, Observation,
 };
+#[cfg(unix)]
+use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use core::convert::identity;
 use core::error;
 use core::fmt;
 use core::num::{NonZeroU8, NonZeroU64};
@@ -55,10 +59,34 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
+#[cfg(unix)]
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
+
+#[cfg(unix)]
+use rustix::fd::OwnedFd;
+#[cfg(unix)]
+use rustix::fs::{
+    AtFlags, FileType, Mode, OFlags, Stat, fchmod, fstat, lstat, major, minor, mkdirat, open,
+    openat, statat, unlinkat,
+};
+#[cfg(unix)]
+use rustix::io::{Errno, FdFlags, fcntl_getfd};
+#[cfg(unix)]
+use rustix::process::geteuid;
+#[cfg(unix)]
+use std::os::fd::{AsFd as _, BorrowedFd};
 
 /// The exit code of a child that succeeded.
 const SUCCESS_CODE: i32 = 0;
+
+/// The exact owner-only mode of an artifact directory.
+#[cfg(unix)]
+const ARTIFACT_DIRECTORY_MODE: u16 = 0o700;
+
+/// The exact owner-only mode of an artifact file.
+#[cfg(unix)]
+const ARTIFACT_FILE_MODE: u16 = 0o600;
 
 /// The environment variables removed from every child so an inherited
 /// value cannot redirect build output or repository access.
@@ -337,39 +365,934 @@ pub struct ChildResult {
     pub observation: Observation,
 }
 
+/// One stable filesystem-object identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ArtifactIdentity {
+    /// The major number of the containing device.
+    device_major: u32,
+    /// The minor number of the containing device.
+    device_minor: u32,
+    /// The inode number on that device.
+    inode: u64,
+    /// The owning user identifier.
+    owner: u32,
+}
+
+/// One unforgeable root-instance identity.
+#[derive(Debug)]
+struct RootToken;
+
+/// The closed filesystem-kind expectation for one descriptor-relative open.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArtifactComponent {
+    /// A directory on the path to the artifact leaf.
+    Parent,
+    /// The create-new artifact file itself.
+    Leaf,
+}
+
+/// One parent object pinned for the complete root lifetime.
+#[cfg(unix)]
+#[derive(Debug)]
+struct ParentCapability {
+    /// The retained descriptor that prevents object identity reuse.
+    directory: OwnedFd,
+    /// The exact object identity pinned by `directory`.
+    identity: ArtifactIdentity,
+}
+
+/// One invocation-owned directory capability for complete artifacts.
+///
+/// The diagnostic pathname never authorizes a later operation. The one open
+/// descriptor and its object identity are the authority for every descendant.
+#[derive(Debug)]
+pub(crate) struct OwnedArtifactRoot {
+    /// The original root pathname, retained only for diagnostics.
+    path: AbsolutePath,
+    /// The one opened root authority.
+    #[cfg(unix)]
+    directory: OwnedFd,
+    /// The exact object opened as the root.
+    identity: ArtifactIdentity,
+    /// The unforgeable identity of this root-opening lifetime.
+    token: Arc<RootToken>,
+    /// Every parent pathname component pinned for this root lifetime.
+    #[cfg(unix)]
+    ledger: Mutex<BTreeMap<PathBuf, ParentCapability>>,
+    /// Serializes the complete setup, rollback, and return transaction.
+    ///
+    /// This constructs quiescence only among callers using this root. The
+    /// contract additionally requires same-UID namespace actors outside this
+    /// capability to remain quiescent for the complete transaction because
+    /// POSIX cannot atomically create a directory and return its descriptor.
+    #[cfg(unix)]
+    setup: Mutex<()>,
+}
+
+impl OwnedArtifactRoot {
+    /// Opens one owned root as the sole artifact-creation authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed refusal unless the path names one owner-only directory
+    /// owned by the effective user and opened without following a link.
+    #[cfg(unix)]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "artifact root construction is a later adapter atom"
+        )
+    )]
+    fn open(path: AbsolutePath) -> Result<Self, ArtifactCause> {
+        Self::open_with_inspection(
+            path,
+            &mut |descriptor, display| verify_cloexec(descriptor, display),
+            &mut |descriptor| fstat(descriptor),
+        )
+    }
+
+    /// Opens one owned root through injectable descriptor inspection seams.
+    #[cfg(unix)]
+    fn open_with_inspection(
+        path: AbsolutePath,
+        inspect_flags: &mut dyn FnMut(&OwnedFd, &Path) -> Result<(), ArtifactCause>,
+        inspect_root: &mut dyn FnMut(&OwnedFd) -> Result<Stat, Errno>,
+    ) -> Result<Self, ArtifactCause> {
+        let display = PathBuf::from(path.to_string());
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let directory = open(&display, flags, Mode::empty())
+            .map_err(|source| root_open_cause(&display, source))?;
+        inspect_flags(&directory, &display)?;
+        let stat = inspect_root(&directory).map_err(|source| ArtifactCause::Io {
+            operation: "inspect artifact root",
+            detail: source.to_string(),
+        })?;
+        verify_directory(&display, &stat, u32::from(ARTIFACT_DIRECTORY_MODE))?;
+        let identity = artifact_identity(&stat);
+        Ok(Self {
+            path,
+            directory,
+            identity,
+            token: Arc::new(RootToken),
+            ledger: Mutex::new(BTreeMap::new()),
+            setup: Mutex::new(()),
+        })
+    }
+
+    /// Refuses artifact creation on platforms without descriptor-relative
+    /// Unix filesystem operations.
+    #[cfg(not(unix))]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the typed non-Unix refusal is a later adapter boundary"
+        )
+    )]
+    fn open(_path: AbsolutePath) -> Result<Self, ArtifactCause> {
+        Err(ArtifactCause::UnsupportedPlatform {
+            operation: "open artifact root",
+        })
+    }
+
+    /// Binds cloneable path data to this exact root object.
+    #[inline]
+    #[must_use]
+    #[cfg_attr(
+        any(not(test), not(unix)),
+        expect(
+            dead_code,
+            reason = "artifact planning is later, and non-Unix tests exercise only root refusal"
+        )
+    )]
+    fn bind(&self, relative: RepositoryPath) -> OwnedArtifactPath {
+        let path = PathBuf::from(self.path.to_string()).join(relative.to_string());
+        OwnedArtifactPath {
+            root: self.path.clone(),
+            root_identity: self.identity,
+            root_token: Arc::clone(&self.token),
+            relative,
+            path,
+        }
+    }
+
+    /// Creates one bound leaf through this root capability.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed refusal before mutation for a foreign root, and rolls
+    /// back only entries this call created when later setup fails.
+    #[cfg(unix)]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "process artifact execution is the next atom")
+    )]
+    fn create_new(&self, target: &OwnedArtifactPath) -> Result<File, ArtifactCause> {
+        self.prepare_parent(target)?.create_leaf()
+    }
+
+    /// Refuses artifact creation off Unix instead of weakening confinement.
+    #[cfg(not(unix))]
+    #[expect(
+        dead_code,
+        reason = "non-Unix tests exercise root refusal; leaf refusal is a later adapter boundary"
+    )]
+    fn create_new(&self, _target: &OwnedArtifactPath) -> Result<File, ArtifactCause> {
+        Err(ArtifactCause::UnsupportedPlatform {
+            operation: "create artifact leaf",
+        })
+    }
+
+    /// Traverses and binds every parent below this root.
+    #[cfg(unix)]
+    fn prepare_parent<'root>(
+        &'root self,
+        target: &'root OwnedArtifactPath,
+    ) -> Result<PreparedArtifactParent<'root>, ArtifactCause> {
+        if !Arc::ptr_eq(&target.root_token, &self.token) || target.root_identity != self.identity {
+            return Err(ArtifactCause::ForeignRoot {
+                expected: PathBuf::from(self.path.to_string()),
+                actual: PathBuf::from(target.root.to_string()),
+            });
+        }
+        let setup = self.setup.lock().map_err(|source| ArtifactCause::Io {
+            operation: "lock artifact setup",
+            detail: source.to_string(),
+        })?;
+        self.revalidate_root()?;
+        let mut prepared = PreparedArtifactParent::new(self, target, setup);
+        let parent_count = target.relative.segments().skip(1).count();
+        for segment in target.relative.segments().take(parent_count) {
+            if let Err(primary) = prepared.open_or_create_parent(segment.text()) {
+                return Err(prepared.rollback(primary));
+            }
+        }
+        Ok(prepared)
+    }
+
+    /// Revalidates this root descriptor against every defining invariant.
+    #[cfg(unix)]
+    fn revalidate_root(&self) -> Result<(), ArtifactCause> {
+        verify_directory_capability(
+            &self.directory,
+            self.identity,
+            &PathBuf::from(self.path.to_string()),
+        )
+    }
+
+    /// Pins or revalidates one lexical parent-to-object capability.
+    #[cfg(unix)]
+    fn pin_parent(
+        &self,
+        relative: &Path,
+        display: &Path,
+        descriptor: &OwnedFd,
+        identity: ArtifactIdentity,
+        created: bool,
+    ) -> Result<(), ArtifactCause> {
+        self.pin_parent_with_retain(
+            relative,
+            display,
+            descriptor,
+            identity,
+            created,
+            &mut |candidate| candidate.try_clone(),
+        )
+    }
+
+    /// Pins a parent through an injectable descriptor-retention seam.
+    #[cfg(unix)]
+    fn pin_parent_with_retain(
+        &self,
+        relative: &Path,
+        display: &Path,
+        descriptor: &OwnedFd,
+        identity: ArtifactIdentity,
+        created: bool,
+        retain: &mut dyn FnMut(&OwnedFd) -> io::Result<OwnedFd>,
+    ) -> Result<(), ArtifactCause> {
+        let mut ledger = self.ledger.lock().map_err(|source| ArtifactCause::Io {
+            operation: "lock artifact parent ledger",
+            detail: source.to_string(),
+        })?;
+        let result = match ledger.get(relative) {
+            Some(expected) => {
+                verify_directory_capability(&expected.directory, expected.identity, display)?;
+                if expected.identity == identity {
+                    Ok(())
+                } else {
+                    Err(ArtifactCause::IdentityChanged {
+                        path: display.to_path_buf(),
+                    })
+                }
+            }
+            None if created => {
+                let directory = retain(descriptor).map_err(|source| ArtifactCause::Io {
+                    operation: "retain artifact parent",
+                    detail: source.to_string(),
+                })?;
+                verify_cloexec(&directory, display)?;
+                ledger.insert(
+                    relative.to_path_buf(),
+                    ParentCapability {
+                        directory,
+                        identity,
+                    },
+                );
+                Ok(())
+            }
+            None => Err(ArtifactCause::UnownedParent {
+                path: display.to_path_buf(),
+            }),
+        };
+        drop(ledger);
+        result
+    }
+
+    /// Forgets a binding only after its exact created directory was removed.
+    #[cfg(unix)]
+    fn forget_parent(&self, relative: &Path, identity: ArtifactIdentity) -> Result<(), String> {
+        let mut ledger = self.ledger.lock().map_err(|source| source.to_string())?;
+        if ledger.get(relative).map(|parent| parent.identity) != Some(identity) {
+            return Err("the parent ledger identity changed before rollback".to_owned());
+        }
+        ledger.remove(relative);
+        drop(ledger);
+        Ok(())
+    }
+}
+
+/// One entry created by a still-fallible setup operation.
+#[cfg(unix)]
+#[derive(Debug)]
+struct CreatedArtifactEntry {
+    /// The retained parent capability used for descriptor-relative rollback.
+    parent: OwnedFd,
+    /// The exact object identity of `parent`.
+    parent_identity: ArtifactIdentity,
+    /// The diagnostic path of `parent`.
+    parent_display: PathBuf,
+    /// The exact basename created below `parent`.
+    name: String,
+    /// The canonical relative directory path, empty for a leaf.
+    relative: PathBuf,
+    /// The diagnostic path of the created entry.
+    display: PathBuf,
+    /// The identity observed immediately after creation, when available.
+    identity: Option<ArtifactIdentity>,
+    /// Whether rollback must request directory removal.
+    directory: bool,
+}
+
+/// One opened and verified parent in the affine traversal chain.
+#[cfg(unix)]
+#[derive(Debug)]
+struct OpenedArtifactParent {
+    /// The retained traversal descriptor.
+    directory: OwnedFd,
+    /// The exact object identity of `directory`.
+    identity: ArtifactIdentity,
+    /// The diagnostic path of this parent.
+    display: PathBuf,
+}
+
+/// One just-opened parent awaiting complete capability verification.
+#[cfg(unix)]
+#[derive(Debug)]
+struct ArtifactParentOpening {
+    /// The no-follow descriptor returned for the parent.
+    directory: OwnedFd,
+    /// Whether this transaction created the parent immediately beforehand.
+    created: bool,
+}
+
+/// One or more rollback refusals, constructive by its head-plus-tail shape.
+#[cfg(unix)]
+#[derive(Debug)]
+struct RollbackRefusals {
+    /// The first refusal in deepest-first rollback order.
+    head: ArtifactRollbackRefusal,
+    /// Remaining refusals in deepest-first rollback order.
+    tail: Vec<ArtifactRollbackRefusal>,
+}
+
+#[cfg(unix)]
+impl RollbackRefusals {
+    /// Starts a non-empty rollback refusal sequence.
+    const fn new(head: ArtifactRollbackRefusal) -> Self {
+        Self {
+            head,
+            tail: Vec::new(),
+        }
+    }
+
+    /// Appends one later refusal without making emptiness representable.
+    fn push(&mut self, refusal: ArtifactRollbackRefusal) {
+        self.tail.push(refusal);
+    }
+}
+
+/// One affine prepared parent authority.
+#[cfg(unix)]
+#[derive(Debug)]
+struct PreparedArtifactParent<'root> {
+    /// The root capability that owns this transaction.
+    root: &'root OwnedArtifactRoot,
+    /// The root-instance-bound target for this transaction.
+    target: &'root OwnedArtifactPath,
+    /// The retained descriptor chain below the root.
+    parents: Vec<OpenedArtifactParent>,
+    /// Entries created while setup can still fail.
+    created: Vec<CreatedArtifactEntry>,
+    /// The canonical relative path of the current parent.
+    relative_parent: PathBuf,
+    /// The diagnostic path of the current parent.
+    display_parent: PathBuf,
+    /// The final create-new basename.
+    leaf: String,
+    /// The invocation-local setup exclusion retained until success or rollback.
+    _setup: MutexGuard<'root, ()>,
+}
+
+#[cfg(unix)]
+impl<'root> PreparedArtifactParent<'root> {
+    /// Starts traversal from the retained root descriptor.
+    fn new(
+        root: &'root OwnedArtifactRoot,
+        target: &'root OwnedArtifactPath,
+        setup: MutexGuard<'root, ()>,
+    ) -> Self {
+        Self {
+            root,
+            target,
+            parents: Vec::new(),
+            created: Vec::new(),
+            relative_parent: PathBuf::new(),
+            display_parent: PathBuf::from(root.path.to_string()),
+            leaf: target.relative.last_segment().text().to_owned(),
+            _setup: setup,
+        }
+    }
+
+    /// The descriptor that owns the next component lookup.
+    fn current_parent(&self) -> BorrowedFd<'_> {
+        self.parents.last().map_or_else(
+            || self.root.directory.as_fd(),
+            |parent| parent.directory.as_fd(),
+        )
+    }
+
+    /// Clones the rollback parent through an injectable retention seam.
+    fn retain_current_parent_with(
+        &self,
+        retain: &mut dyn FnMut(BorrowedFd<'_>) -> io::Result<OwnedFd>,
+    ) -> Result<(OwnedFd, ArtifactIdentity, PathBuf), ArtifactCause> {
+        let directory = retain(self.current_parent()).map_err(|source| ArtifactCause::Io {
+            operation: "retain artifact rollback parent",
+            detail: source.to_string(),
+        })?;
+        let (identity, display) = self.parents.last().map_or_else(
+            || {
+                (
+                    self.root.identity,
+                    PathBuf::from(self.root.path.to_string()),
+                )
+            },
+            |parent| (parent.identity, parent.display.clone()),
+        );
+        Ok((directory, identity, display))
+    }
+
+    /// Revalidates root and current parent immediately before mutation.
+    fn revalidate_authorities(&self) -> Result<(), ArtifactCause> {
+        self.root.revalidate_root()?;
+        if let Some(parent) = self.parents.last() {
+            verify_directory_capability(&parent.directory, parent.identity, &parent.display)?;
+        }
+        Ok(())
+    }
+
+    /// Opens or creates one no-follow parent and binds its stable identity.
+    fn open_or_create_parent(&mut self, segment: &str) -> Result<(), ArtifactCause> {
+        self.open_or_create_parent_with_transition(segment, &mut |_| {})
+    }
+
+    /// Runs one deterministic transition after `mkdirat` and before `openat`.
+    ///
+    /// Production passes a no-op. Tests use the transition to prove that a
+    /// completed same-UID namespace replacement is refused before the
+    /// replacement is chmodded or admitted to the capability ledger. The
+    /// supported production contract still requires same-UID namespace
+    /// quiescence for the entire transaction; this transition does not claim
+    /// to defeat a continuously racing renamer.
+    fn open_or_create_parent_with_transition(
+        &mut self,
+        segment: &str,
+        after_mkdir: &mut dyn FnMut(&Path),
+    ) -> Result<(), ArtifactCause> {
+        self.relative_parent.push(segment);
+        self.display_parent.push(segment);
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let opening = match openat(self.current_parent(), segment, flags, Mode::empty()) {
+            Ok(directory) => ArtifactParentOpening {
+                directory,
+                created: false,
+            },
+            Err(Errno::NOENT) => self.create_missing_parent(segment, flags, after_mkdir)?,
+            Err(source) => {
+                return Err(component_open_cause(
+                    self.current_parent(),
+                    segment,
+                    &self.display_parent,
+                    "open artifact parent",
+                    ArtifactComponent::Parent,
+                    source,
+                ));
+            }
+        };
+        self.verify_and_pin_parent(opening)
+    }
+
+    /// Creates one missing parent and opens the object created by this call.
+    fn create_missing_parent(
+        &mut self,
+        segment: &str,
+        flags: OFlags,
+        after_mkdir: &mut dyn FnMut(&Path),
+    ) -> Result<ArtifactParentOpening, ArtifactCause> {
+        self.create_missing_parent_with_operations(
+            segment,
+            flags,
+            after_mkdir,
+            &mut |descriptor| descriptor.try_clone_to_owned(),
+            &mut |parent, child_segment, mode| mkdirat(parent, child_segment, mode),
+            &mut |parent, child_segment, lookup_flags| statat(parent, child_segment, lookup_flags),
+        )
+    }
+
+    /// Creates a parent through injectable fallible filesystem operations.
+    fn create_missing_parent_with_operations(
+        &mut self,
+        segment: &str,
+        flags: OFlags,
+        after_mkdir: &mut dyn FnMut(&Path),
+        retain: &mut dyn FnMut(BorrowedFd<'_>) -> io::Result<OwnedFd>,
+        create: &mut dyn FnMut(BorrowedFd<'_>, &str, Mode) -> Result<(), Errno>,
+        inspect: &mut dyn FnMut(BorrowedFd<'_>, &str, AtFlags) -> Result<Stat, Errno>,
+    ) -> Result<ArtifactParentOpening, ArtifactCause> {
+        self.revalidate_authorities()?;
+        let (rollback_parent, parent_identity, parent_display) =
+            self.retain_current_parent_with(retain)?;
+        let created = match create(
+            self.current_parent(),
+            segment,
+            Mode::from_raw_mode(ARTIFACT_DIRECTORY_MODE),
+        ) {
+            Ok(()) => {
+                self.created.push(CreatedArtifactEntry {
+                    parent: rollback_parent,
+                    parent_identity,
+                    parent_display,
+                    name: segment.to_owned(),
+                    relative: self.relative_parent.clone(),
+                    display: self.display_parent.clone(),
+                    identity: None,
+                    directory: true,
+                });
+                let stat = inspect(self.current_parent(), segment, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(|source| ArtifactCause::Io {
+                        operation: "identify created artifact parent",
+                        detail: source.to_string(),
+                    })?;
+                self.created.last_mut().into_iter().for_each(|entry| {
+                    entry.identity = Some(artifact_identity(&stat));
+                });
+                verify_directory_owner(&self.display_parent, &stat)?;
+                after_mkdir(&self.display_parent);
+                true
+            }
+            Err(Errno::EXIST) => false,
+            Err(source) => {
+                return Err(ArtifactCause::Io {
+                    operation: "create artifact parent",
+                    detail: source.to_string(),
+                });
+            }
+        };
+        let directory =
+            openat(self.current_parent(), segment, flags, Mode::empty()).map_err(|source| {
+                component_open_cause(
+                    self.current_parent(),
+                    segment,
+                    &self.display_parent,
+                    "open created artifact parent",
+                    ArtifactComponent::Parent,
+                    source,
+                )
+            })?;
+        Ok(ArtifactParentOpening { directory, created })
+    }
+
+    /// Verifies and pins one opened parent before extending traversal.
+    fn verify_and_pin_parent(
+        &mut self,
+        opening: ArtifactParentOpening,
+    ) -> Result<(), ArtifactCause> {
+        self.verify_and_pin_parent_with_operations(
+            opening,
+            &mut |descriptor| fstat(descriptor),
+            &mut |descriptor, mode| fchmod(descriptor, mode),
+            &mut |descriptor| fstat(descriptor),
+        )
+    }
+
+    /// Verifies a parent through injectable descriptor operations.
+    fn verify_and_pin_parent_with_operations(
+        &mut self,
+        opening: ArtifactParentOpening,
+        inspect_before: &mut dyn FnMut(&OwnedFd) -> Result<Stat, Errno>,
+        restrict: &mut dyn FnMut(&OwnedFd, Mode) -> Result<(), Errno>,
+        inspect_after: &mut dyn FnMut(&OwnedFd) -> Result<Stat, Errno>,
+    ) -> Result<(), ArtifactCause> {
+        let ArtifactParentOpening { directory, created } = opening;
+        let descriptor = directory;
+        verify_cloexec(&descriptor, &self.display_parent)?;
+        let before = inspect_before(&descriptor).map_err(|source| ArtifactCause::Io {
+            operation: "inspect artifact parent",
+            detail: source.to_string(),
+        })?;
+        let identity = artifact_identity(&before);
+        verify_directory_owner(&self.display_parent, &before)?;
+        if created {
+            let expected = self.created.last().and_then(|entry| entry.identity);
+            if expected != Some(identity) {
+                return Err(ArtifactCause::IdentityChanged {
+                    path: self.display_parent.clone(),
+                });
+            }
+            self.revalidate_authorities()?;
+            restrict(&descriptor, Mode::from_raw_mode(ARTIFACT_DIRECTORY_MODE)).map_err(
+                |source| ArtifactCause::Io {
+                    operation: "restrict artifact parent",
+                    detail: source.to_string(),
+                },
+            )?;
+        } else {
+            self.root.pin_parent(
+                &self.relative_parent,
+                &self.display_parent,
+                &descriptor,
+                identity,
+                false,
+            )?;
+        }
+        let after = inspect_after(&descriptor).map_err(|source| ArtifactCause::Io {
+            operation: "reinspect artifact parent",
+            detail: source.to_string(),
+        })?;
+        verify_directory(
+            &self.display_parent,
+            &after,
+            u32::from(ARTIFACT_DIRECTORY_MODE),
+        )?;
+        if artifact_identity(&after) != identity {
+            return Err(ArtifactCause::IdentityChanged {
+                path: self.display_parent.clone(),
+            });
+        }
+        if created {
+            self.root.pin_parent(
+                &self.relative_parent,
+                &self.display_parent,
+                &descriptor,
+                identity,
+                true,
+            )?;
+        }
+        self.parents.push(OpenedArtifactParent {
+            directory: descriptor,
+            identity,
+            display: self.display_parent.clone(),
+        });
+        Ok(())
+    }
+
+    /// Creates and verifies the exact create-new leaf through the held parent.
+    fn create_leaf(self) -> Result<File, ArtifactCause> {
+        self.create_leaf_with_transition(&mut |_| {})
+    }
+
+    /// Runs one deterministic transition after leaf creation and before proof.
+    ///
+    /// Production passes a no-op. Tests use the transition to make a created
+    /// leaf's link count invalid and prove the real setup path rolls back.
+    fn create_leaf_with_transition(
+        self,
+        after_create: &mut dyn FnMut(&Path),
+    ) -> Result<File, ArtifactCause> {
+        self.create_leaf_with_operations(
+            &mut |_| {},
+            after_create,
+            &mut |descriptor| descriptor.try_clone_to_owned(),
+            &mut |descriptor| fstat(descriptor),
+            &mut |descriptor, mode| fchmod(descriptor, mode),
+            &mut |descriptor| fstat(descriptor),
+        )
+    }
+
+    /// Creates a leaf through injectable fallible descriptor operations.
+    fn create_leaf_with_operations(
+        mut self,
+        after_open: &mut dyn FnMut(&Path),
+        after_create: &mut dyn FnMut(&Path),
+        retain: &mut dyn FnMut(BorrowedFd<'_>) -> io::Result<OwnedFd>,
+        inspect_before: &mut dyn FnMut(&OwnedFd) -> Result<Stat, Errno>,
+        restrict: &mut dyn FnMut(&OwnedFd, Mode) -> Result<(), Errno>,
+        inspect_after: &mut dyn FnMut(&OwnedFd) -> Result<Stat, Errno>,
+    ) -> Result<File, ArtifactCause> {
+        let leaf = self.leaf.clone();
+        let display = self.display_parent.join(&leaf);
+        let flags =
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        if let Err(primary) = self.revalidate_authorities() {
+            return Err(self.rollback(primary));
+        }
+        let (rollback_parent, parent_identity, parent_display) =
+            match self.retain_current_parent_with(retain) {
+                Ok(parent) => parent,
+                Err(primary) => return Err(self.rollback(primary)),
+            };
+        let descriptor = match openat(
+            self.current_parent(),
+            &leaf,
+            flags,
+            Mode::from_raw_mode(ARTIFACT_FILE_MODE),
+        ) {
+            Ok(descriptor) => descriptor,
+            Err(source) => {
+                let primary = component_open_cause(
+                    self.current_parent(),
+                    &leaf,
+                    &display,
+                    "create artifact leaf",
+                    ArtifactComponent::Leaf,
+                    source,
+                );
+                return Err(self.rollback(primary));
+            }
+        };
+        self.created.push(CreatedArtifactEntry {
+            parent: rollback_parent,
+            parent_identity,
+            parent_display,
+            name: leaf,
+            relative: self.target.relative.to_string().into(),
+            display: display.clone(),
+            identity: None,
+            directory: false,
+        });
+        after_open(&display);
+        let before = match inspect_before(&descriptor) {
+            Ok(stat) => stat,
+            Err(source) => {
+                return Err(self.rollback(ArtifactCause::Io {
+                    operation: "inspect artifact leaf",
+                    detail: source.to_string(),
+                }));
+            }
+        };
+        let identity = artifact_identity(&before);
+        self.created.last_mut().into_iter().for_each(|entry| {
+            entry.identity = Some(identity);
+        });
+        if let Err(primary) = self.revalidate_authorities() {
+            return Err(self.rollback(primary));
+        }
+        if let Err(source) = restrict(&descriptor, Mode::from_raw_mode(ARTIFACT_FILE_MODE)) {
+            return Err(self.rollback(ArtifactCause::Io {
+                operation: "restrict artifact leaf",
+                detail: source.to_string(),
+            }));
+        }
+        after_create(&display);
+        let after = match inspect_after(&descriptor) {
+            Ok(stat) => stat,
+            Err(source) => {
+                return Err(self.rollback(ArtifactCause::Io {
+                    operation: "reinspect artifact leaf",
+                    detail: source.to_string(),
+                }));
+            }
+        };
+        if let Err(primary) = verify_leaf(&display, &after, identity) {
+            return Err(self.rollback(primary));
+        }
+        if let Err(primary) = verify_cloexec(&descriptor, &display) {
+            return Err(self.rollback(primary));
+        }
+        self.created.clear();
+        Ok(File::from(descriptor))
+    }
+
+    /// Rolls back only still-identical entries created by this setup call.
+    ///
+    /// Invocation teardown must quiesce same-UID pathname actors first:
+    /// `statat` plus `unlinkat` detects a completed swap but is not an atomic
+    /// defense against an actor renaming continuously between those calls.
+    fn rollback(&self, primary: ArtifactCause) -> ArtifactCause {
+        let mut refusals = None;
+        for entry in self.created.iter().rev() {
+            if let Err(refusal) = self.rollback_entry(entry) {
+                push_rollback_refusal(&mut refusals, refusal);
+            }
+        }
+        match refusals {
+            None => primary,
+            Some(RollbackRefusals { head, tail }) => ArtifactCause::Rollback {
+                primary: Box::new(primary),
+                first_refusal: head,
+                additional_refusals: tail,
+            },
+        }
+    }
+
+    /// Removes one still-identical created entry through its retained parent.
+    fn rollback_entry(&self, entry: &CreatedArtifactEntry) -> Result<(), ArtifactRollbackRefusal> {
+        self.rollback_entry_with_transition(entry, &mut || {})
+    }
+
+    /// Revalidates rollback after an injectable completed namespace transition.
+    fn rollback_entry_with_transition(
+        &self,
+        entry: &CreatedArtifactEntry,
+        after_inspect: &mut dyn FnMut(),
+    ) -> Result<(), ArtifactRollbackRefusal> {
+        self.revalidate_rollback_parent(entry)?;
+        let expected = entry.identity.ok_or_else(|| ArtifactRollbackRefusal {
+            operation: "identify created artifact entry",
+            path: entry.display.clone(),
+            detail: "the created entry was never opened and verified".to_owned(),
+        })?;
+        let observed = statat(&entry.parent, &entry.name, AtFlags::SYMLINK_NOFOLLOW)
+            .map(|stat| artifact_identity(&stat))
+            .map_err(|source| ArtifactRollbackRefusal {
+                operation: "inspect created artifact entry",
+                path: entry.display.clone(),
+                detail: source.to_string(),
+            })?;
+        if observed != expected {
+            return Err(ArtifactRollbackRefusal {
+                operation: "match created artifact entry",
+                path: entry.display.clone(),
+                detail: "the entry identity changed before rollback".to_owned(),
+            });
+        }
+        after_inspect();
+        self.revalidate_rollback_parent(entry)?;
+        let flags = if entry.directory {
+            AtFlags::REMOVEDIR
+        } else {
+            AtFlags::empty()
+        };
+        unlinkat(&entry.parent, &entry.name, flags).map_err(|source| ArtifactRollbackRefusal {
+            operation: if entry.directory {
+                "remove created artifact parent"
+            } else {
+                "remove created artifact leaf"
+            },
+            path: entry.display.clone(),
+            detail: source.to_string(),
+        })?;
+        if entry.directory {
+            self.root
+                .forget_parent(&entry.relative, expected)
+                .map_err(|detail| ArtifactRollbackRefusal {
+                    operation: "forget removed artifact parent",
+                    path: entry.display.clone(),
+                    detail,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Revalidates root and one rollback parent immediately before mutation.
+    fn revalidate_rollback_parent(
+        &self,
+        entry: &CreatedArtifactEntry,
+    ) -> Result<(), ArtifactRollbackRefusal> {
+        self.root
+            .revalidate_root()
+            .and_then(|()| {
+                verify_directory_capability(
+                    &entry.parent,
+                    entry.parent_identity,
+                    &entry.parent_display,
+                )
+            })
+            .map_err(|source| ArtifactRollbackRefusal {
+                operation: "revalidate artifact rollback authority",
+                path: entry.parent_display.clone(),
+                detail: source.to_string(),
+            })
+    }
+}
+
+/// Adds one refusal while preserving the sequence's non-empty shape.
+#[cfg(unix)]
+fn push_rollback_refusal(
+    refusals: &mut Option<RollbackRefusals>,
+    refusal: ArtifactRollbackRefusal,
+) {
+    match refusals {
+        Some(existing) => existing.push(refusal),
+        None => *refusals = Some(RollbackRefusals::new(refusal)),
+    }
+}
+
 /// One artifact path constructively confined beneath an owned root.
 ///
 /// The root's disjointness from the repository is validated by the
 /// adapter topology. This carrier preserves that root together with a
 /// canonical relative path, whose type excludes empty, absolute,
 /// current-directory, and parent-directory components.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct OwnedArtifactPath {
     /// The invocation-owned output root.
     root: AbsolutePath,
+    /// The exact root object that minted this path.
+    root_identity: ArtifactIdentity,
+    /// The unforgeable root-opening lifetime that minted this path.
+    root_token: Arc<RootToken>,
     /// The canonical non-empty path beneath the owned root.
     relative: RepositoryPath,
     /// The joined filesystem path derived by the constructor.
     path: PathBuf,
 }
 
-impl OwnedArtifactPath {
-    /// Binds one safe relative path beneath an explicit owned root.
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the default inequality is exactly the negation of root-instance equality"
+)]
+impl PartialEq for OwnedArtifactPath {
     #[inline]
-    #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "mutation artifact planning is a later atom")
-    )]
-    pub(crate) fn new(root: &AbsolutePath, relative: RepositoryPath) -> Self {
-        let path = PathBuf::from(root.to_string()).join(relative.to_string());
-        Self {
-            root: root.clone(),
-            relative,
-            path,
-        }
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.root_token, &other.root_token)
+            && self.root_identity == other.root_identity
+            && self.root == other.root
+            && self.relative == other.relative
+            && self.path == other.path
     }
+}
 
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the marker methods add no behavior to the root-instance equality proof"
+)]
+impl Eq for OwnedArtifactPath {}
+
+impl OwnedArtifactPath {
     /// The invocation-owned output root.
     #[inline]
     #[must_use]
@@ -389,6 +1312,250 @@ impl OwnedArtifactPath {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+/// Converts one open descriptor's metadata to its stable object identity.
+#[cfg(unix)]
+fn artifact_identity(stat: &Stat) -> ArtifactIdentity {
+    ArtifactIdentity {
+        device_major: major(stat.st_dev),
+        device_minor: minor(stat.st_dev),
+        inode: stat.st_ino,
+        owner: stat.st_uid,
+    }
+}
+
+/// The permission bits from one descriptor snapshot.
+#[cfg(unix)]
+fn artifact_mode(stat: &Stat) -> u32 {
+    u32::from(Mode::from_raw_mode(stat.st_mode).as_raw_mode())
+}
+
+/// The filesystem kind named by one descriptor snapshot.
+#[cfg(unix)]
+const fn artifact_kind(kind: FileType) -> &'static str {
+    match kind {
+        FileType::RegularFile => "regular file",
+        FileType::Directory => "directory",
+        FileType::Symlink => "symbolic link",
+        FileType::Fifo => "FIFO",
+        FileType::Socket => "socket",
+        FileType::CharacterDevice => "character device",
+        FileType::BlockDevice => "block device",
+        FileType::Unknown => "unknown filesystem object",
+    }
+}
+
+/// Verifies one opened directory's kind and effective owner.
+#[cfg(unix)]
+fn verify_directory_owner(path: &Path, stat: &Stat) -> Result<(), ArtifactCause> {
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+        return Err(ArtifactCause::NotDirectory {
+            path: path.to_path_buf(),
+        });
+    }
+    verify_owner(path, stat.st_uid, geteuid().as_raw())
+}
+
+/// Verifies one opened directory's complete owner-only contract.
+#[cfg(unix)]
+fn verify_directory(path: &Path, stat: &Stat, mode: u32) -> Result<(), ArtifactCause> {
+    verify_directory_owner(path, stat)?;
+    verify_mode(path, artifact_mode(stat), mode)
+}
+
+/// Revalidates one retained directory capability without pathname reopening.
+#[cfg(unix)]
+fn verify_directory_capability(
+    directory: &OwnedFd,
+    expected_identity: ArtifactIdentity,
+    path: &Path,
+) -> Result<(), ArtifactCause> {
+    verify_directory_capability_with_inspection(
+        directory,
+        expected_identity,
+        path,
+        &mut |descriptor| fstat(descriptor),
+    )
+}
+
+/// Revalidates one retained directory through injectable inspection.
+#[cfg(unix)]
+fn verify_directory_capability_with_inspection(
+    directory: &OwnedFd,
+    expected_identity: ArtifactIdentity,
+    path: &Path,
+    inspect: &mut dyn FnMut(&OwnedFd) -> Result<Stat, Errno>,
+) -> Result<(), ArtifactCause> {
+    verify_cloexec(directory, path)?;
+    let stat = inspect(directory).map_err(|source| ArtifactCause::Io {
+        operation: "reinspect artifact directory capability",
+        detail: source.to_string(),
+    })?;
+    verify_directory(path, &stat, u32::from(ARTIFACT_DIRECTORY_MODE))?;
+    if artifact_identity(&stat) == expected_identity {
+        Ok(())
+    } else {
+        Err(ArtifactCause::IdentityChanged {
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+/// Verifies one created leaf without reopening its diagnostic pathname.
+#[cfg(unix)]
+fn verify_leaf(
+    path: &Path,
+    stat: &Stat,
+    expected_identity: ArtifactIdentity,
+) -> Result<(), ArtifactCause> {
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(ArtifactCause::WrongType {
+            path: path.to_path_buf(),
+            expected: "regular file",
+            actual: artifact_kind(FileType::from_raw_mode(stat.st_mode)),
+        });
+    }
+    verify_owner(path, stat.st_uid, geteuid().as_raw())?;
+    verify_mode(path, artifact_mode(stat), u32::from(ARTIFACT_FILE_MODE))?;
+    verify_link_count(path, u64::from(stat.st_nlink), 1)?;
+    if artifact_identity(stat) != expected_identity {
+        return Err(ArtifactCause::IdentityChanged {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+/// Verifies one descriptor has close-on-exec authority narrowing.
+#[cfg(unix)]
+fn verify_cloexec(descriptor: &OwnedFd, path: &Path) -> Result<(), ArtifactCause> {
+    verify_cloexec_with_inspection(descriptor, path, &mut |candidate| fcntl_getfd(candidate))
+}
+
+/// Verifies close-on-exec through injectable flag inspection.
+#[cfg(unix)]
+fn verify_cloexec_with_inspection(
+    descriptor: &OwnedFd,
+    path: &Path,
+    inspect: &mut dyn FnMut(&OwnedFd) -> Result<FdFlags, Errno>,
+) -> Result<(), ArtifactCause> {
+    let flags = inspect(descriptor).map_err(|source| ArtifactCause::Io {
+        operation: "inspect artifact descriptor flags",
+        detail: source.to_string(),
+    })?;
+    if flags.contains(FdFlags::CLOEXEC) {
+        Ok(())
+    } else {
+        Err(ArtifactCause::MissingCloseOnExec {
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+/// Verifies the effective-user owner expected by the capability.
+#[cfg(unix)]
+fn verify_owner(path: &Path, actual: u32, expected: u32) -> Result<(), ArtifactCause> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(ArtifactCause::WrongOwner {
+            path: path.to_path_buf(),
+            expected,
+            actual,
+        })
+    }
+}
+
+/// Verifies one exact owner-only permission mode.
+#[cfg(unix)]
+fn verify_mode(path: &Path, actual: u32, expected: u32) -> Result<(), ArtifactCause> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(ArtifactCause::WrongMode {
+            path: path.to_path_buf(),
+            expected,
+            actual,
+        })
+    }
+}
+
+/// Verifies the exact link count required by one retained artifact identity.
+#[cfg(unix)]
+fn verify_link_count(path: &Path, actual: u64, expected: u64) -> Result<(), ArtifactCause> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(ArtifactCause::WrongLinkCount {
+            path: path.to_path_buf(),
+            expected,
+            actual,
+        })
+    }
+}
+
+/// Classifies a root open refusal without using the diagnostic lookup as
+/// authority.
+#[cfg(unix)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "artifact root construction is a later adapter atom"
+    )
+)]
+fn root_open_cause(path: &Path, source: Errno) -> ArtifactCause {
+    match lstat(path) {
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
+            ArtifactCause::Symlink {
+                path: path.to_path_buf(),
+            }
+        }
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) != FileType::Directory => {
+            ArtifactCause::NotDirectory {
+                path: path.to_path_buf(),
+            }
+        }
+        Ok(_) | Err(_) => ArtifactCause::Io {
+            operation: "open artifact root",
+            detail: source.to_string(),
+        },
+    }
+}
+
+/// Classifies one descriptor-relative open refusal through the same parent.
+#[cfg(unix)]
+fn component_open_cause(
+    parent: BorrowedFd<'_>,
+    name: &str,
+    path: &Path,
+    operation: &'static str,
+    expected: ArtifactComponent,
+    source: Errno,
+) -> ArtifactCause {
+    match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
+            ArtifactCause::Symlink {
+                path: path.to_path_buf(),
+            }
+        }
+        Ok(stat)
+            if expected == ArtifactComponent::Parent
+                && FileType::from_raw_mode(stat.st_mode) != FileType::Directory =>
+        {
+            ArtifactCause::NotDirectory {
+                path: path.to_path_buf(),
+            }
+        }
+        Ok(_) if expected == ArtifactComponent::Leaf => ArtifactCause::Existing {
+            path: path.to_path_buf(),
+        },
+        Ok(_) | Err(_) => ArtifactCause::Io {
+            operation,
+            detail: source.to_string(),
+        },
     }
 }
 
@@ -428,6 +1595,21 @@ impl PartialArtifact {
     }
 }
 
+/// One descriptor-relative cleanup refusal retained beside its primary cause.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "rollback evidence is exactly operation, path, and operating-system detail"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactRollbackRefusal {
+    /// The exact descriptor-relative cleanup operation.
+    pub operation: &'static str,
+    /// The diagnostic path of the refused created entry.
+    pub path: PathBuf,
+    /// The exact operating-system or identity refusal.
+    pub detail: String,
+}
+
 /// The typed primary cause of an artifact refusal.
 #[expect(
     clippy::exhaustive_enums,
@@ -461,6 +1643,88 @@ pub enum ArtifactCause {
         /// The exact refused component.
         path: PathBuf,
     },
+    /// A create-new leaf already existed.
+    Existing {
+        /// The exact refused leaf.
+        path: PathBuf,
+    },
+    /// A required directory component had another filesystem type.
+    NotDirectory {
+        /// The exact refused component.
+        path: PathBuf,
+    },
+    /// An existing parent was not created and recorded by this invocation.
+    UnownedParent {
+        /// The exact refused component.
+        path: PathBuf,
+    },
+    /// An opened object had the wrong filesystem type.
+    WrongType {
+        /// The exact refused component.
+        path: PathBuf,
+        /// The required filesystem type.
+        expected: &'static str,
+        /// The observed filesystem type.
+        actual: &'static str,
+    },
+    /// An opened object was not owned by the effective user.
+    WrongOwner {
+        /// The exact refused component.
+        path: PathBuf,
+        /// The effective user ID required by the invocation.
+        expected: u32,
+        /// The observed owner ID.
+        actual: u32,
+    },
+    /// An opened object did not have the exact owner-only mode.
+    WrongMode {
+        /// The exact refused component.
+        path: PathBuf,
+        /// The exact required mode.
+        expected: u32,
+        /// The observed mode.
+        actual: u32,
+    },
+    /// A created leaf did not have exactly one hard link.
+    WrongLinkCount {
+        /// The exact refused leaf.
+        path: PathBuf,
+        /// The exact required link count.
+        expected: u64,
+        /// The observed link count.
+        actual: u64,
+    },
+    /// An opened descriptor lacked close-on-exec.
+    MissingCloseOnExec {
+        /// The object whose descriptor flags were refused.
+        path: PathBuf,
+    },
+    /// A path minted by another root object was presented for mutation.
+    ForeignRoot {
+        /// The root object required by the creator.
+        expected: PathBuf,
+        /// The root object that minted the path.
+        actual: PathBuf,
+    },
+    /// A previously bound lexical component resolved to another object.
+    IdentityChanged {
+        /// The component whose stable binding changed.
+        path: PathBuf,
+    },
+    /// The platform cannot provide the required descriptor-relative calls.
+    UnsupportedPlatform {
+        /// The refused capability operation.
+        operation: &'static str,
+    },
+    /// Setup failed and one or more created entries could not be rolled back.
+    Rollback {
+        /// The original setup refusal.
+        primary: Box<Self>,
+        /// The first exact cleanup refusal in deepest-first order.
+        first_refusal: ArtifactRollbackRefusal,
+        /// Any remaining cleanup refusals in deepest-first order.
+        additional_refusals: Vec<ArtifactRollbackRefusal>,
+    },
 }
 
 impl fmt::Display for ArtifactCause {
@@ -481,6 +1745,84 @@ impl fmt::Display for ArtifactCause {
             Self::Symlink { path } => {
                 write!(f, "path component {} is a symbolic link", path.display())
             }
+            Self::Existing { path } => {
+                write!(f, "artifact leaf {} already exists", path.display())
+            }
+            Self::NotDirectory { path } => {
+                write!(f, "path component {} is not a directory", path.display())
+            }
+            Self::UnownedParent { path } => write!(
+                f,
+                "path component {} is not owned by this invocation",
+                path.display()
+            ),
+            Self::WrongType {
+                path,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "path component {} must be {expected}, not {actual}",
+                path.display()
+            ),
+            Self::WrongOwner {
+                path,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "path component {} must be owned by {expected}, not {actual}",
+                path.display()
+            ),
+            Self::WrongMode {
+                path,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "path component {} must have mode {expected:#o}, not {actual:#o}",
+                path.display()
+            ),
+            Self::WrongLinkCount {
+                path,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "path component {} must have {expected} link, not {actual}",
+                path.display()
+            ),
+            Self::MissingCloseOnExec { path } => write!(
+                f,
+                "artifact descriptor for {} must be close-on-exec",
+                path.display()
+            ),
+            Self::ForeignRoot { expected, actual } => write!(
+                f,
+                "artifact root {} differs from creator root {}",
+                actual.display(),
+                expected.display()
+            ),
+            Self::IdentityChanged { path } => write!(
+                f,
+                "path component {} changed filesystem identity",
+                path.display()
+            ),
+            Self::UnsupportedPlatform { operation } => {
+                write!(f, "{operation} requires Unix descriptor confinement")
+            }
+            Self::Rollback {
+                primary,
+                additional_refusals,
+                ..
+            } => write!(
+                f,
+                "{primary}; {} descriptor-relative rollback operation(s) refused",
+                additional_refusals
+                    .len()
+                    .checked_add(1)
+                    .map_or(usize::MAX, identity)
+            ),
         }
     }
 }
@@ -1358,6 +2700,30 @@ pub fn owned_directory(root: &Path, name: &str) -> PathBuf {
 mod tests {
     use super::ChildRequest;
     use std::env;
+    #[cfg(unix)]
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// Builds one path through the real root authority for contract-only tests.
+    #[cfg(unix)]
+    fn owned_path(relative: &str) -> (tempfile::TempDir, super::OwnedArtifactPath) {
+        let directory = tempfile::tempdir().expect("the owned root must exist");
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+            .expect("the owned root must be owner-only");
+        let path = super::AbsolutePath::parse(
+            directory
+                .path()
+                .to_str()
+                .expect("the owned root path must be UTF-8"),
+        )
+        .expect("the owned root must be absolute");
+        let root =
+            super::OwnedArtifactRoot::open(path).expect("the owned root descriptor must open");
+        let relative_path =
+            super::RepositoryPath::parse(relative).expect("the artifact path must be canonical");
+        (directory, root.bind(relative_path))
+    }
 
     /// One request running the given shell-free program.
     fn request(program: &str, arguments: &[&str]) -> ChildRequest {
@@ -1396,13 +2762,1766 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    mod artifact_creation {
+        use crate::model::repository::{AbsolutePath, RepositoryPath};
+        use crate::process::{
+            ARTIFACT_DIRECTORY_MODE, ARTIFACT_FILE_MODE, ArtifactCause, ArtifactComponent,
+            ArtifactIdentity, ArtifactParentOpening, ArtifactRollbackRefusal, CreatedArtifactEntry,
+            OwnedArtifactRoot, ParentCapability, PreparedArtifactParent, artifact_identity,
+            artifact_kind, component_open_cause, push_rollback_refusal, root_open_cause,
+            verify_cloexec, verify_cloexec_with_inspection, verify_directory,
+            verify_directory_capability, verify_directory_capability_with_inspection, verify_leaf,
+            verify_link_count, verify_owner,
+        };
+        use alloc::sync::Arc;
+        use core::panic::AssertUnwindSafe;
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags, fchmod, fstat, mkdirat, open, statat};
+        use rustix::io::{Errno, FdFlags, fcntl_getfd, fcntl_setfd};
+        use std::fs;
+        use std::io::{Error as IoError, Seek as _, SeekFrom, Write as _, read_to_string};
+        use std::os::fd::AsFd as _;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        use std::panic::catch_unwind;
+        use std::path::{Path, PathBuf};
+        use std::sync::Barrier;
+        use std::thread;
+
+        fn root() -> (tempfile::TempDir, OwnedArtifactRoot) {
+            let directory = tempfile::tempdir().expect("the owned root must exist");
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                .expect("the owned root must be owner-only");
+            let path = absolute(directory.path());
+            let root = OwnedArtifactRoot::open(path).expect("the owned root descriptor must open");
+            (directory, root)
+        }
+
+        fn absolute(path: &Path) -> AbsolutePath {
+            AbsolutePath::parse(path.to_str().expect("the owned root path must be UTF-8"))
+                .expect("the owned root must be absolute")
+        }
+
+        fn target(root: &OwnedArtifactRoot, path: &str) -> super::super::OwnedArtifactPath {
+            root.bind(RepositoryPath::parse(path).expect("the artifact path must be canonical"))
+        }
+
+        fn different(identity: ArtifactIdentity) -> ArtifactIdentity {
+            ArtifactIdentity {
+                inode: identity.inode.wrapping_add(1),
+                ..identity
+            }
+        }
+
+        fn prepared_at<'root>(
+            root: &'root OwnedArtifactRoot,
+            artifact: &'root super::super::OwnedArtifactPath,
+            segment: &str,
+        ) -> PreparedArtifactParent<'root> {
+            let mut prepared = PreparedArtifactParent::new(
+                root,
+                artifact,
+                root.setup
+                    .lock()
+                    .expect("the setup lock must remain healthy"),
+            );
+            prepared.relative_parent.push(segment);
+            prepared.display_parent.push(segment);
+            prepared
+        }
+
+        fn created_opening<'root>(
+            root: &'root OwnedArtifactRoot,
+            artifact: &'root super::super::OwnedArtifactPath,
+            segment: &str,
+        ) -> (PreparedArtifactParent<'root>, ArtifactParentOpening) {
+            let mut prepared = prepared_at(root, artifact, segment);
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let opening = prepared
+                .create_missing_parent(segment, flags, &mut |_| {})
+                .expect("the created parent must open before verification");
+            (prepared, opening)
+        }
+
+        #[test]
+        fn opens_one_owner_only_root_capability() {
+            let directory = tempfile::tempdir().expect("the owned root must exist");
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                .expect("the owned root must be owner-only");
+            let path = absolute(directory.path());
+
+            let root =
+                OwnedArtifactRoot::open(path.clone()).expect("the owned root descriptor must open");
+
+            assert_eq!(root.path, path);
+            assert_eq!(
+                root.identity,
+                artifact_identity(
+                    &fstat(&root.directory).expect("the root identity must remain readable")
+                )
+            );
+            assert!(
+                fcntl_getfd(&root.directory)
+                    .expect("the root flags must remain readable")
+                    .contains(FdFlags::CLOEXEC)
+            );
+        }
+
+        #[test]
+        fn creates_one_owner_only_leaf_beneath_owner_only_parents() {
+            let (directory, root) = root();
+            let artifact = target(&root, "lists/global.json");
+
+            let mut file = root
+                .create_new(&artifact)
+                .expect("the artifact leaf must be created once");
+            file.write_all(b"complete")
+                .expect("the complete bytes must be writable");
+
+            assert_eq!(
+                fs::read(artifact.path()).expect("the artifact must remain readable"),
+                b"complete"
+            );
+            assert_eq!(
+                fs::metadata(directory.path().join("lists"))
+                    .expect("the created parent must remain")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                u32::from(ARTIFACT_DIRECTORY_MODE)
+            );
+            assert_eq!(
+                file.metadata()
+                    .expect("the retained leaf identity must remain")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                u32::from(ARTIFACT_FILE_MODE)
+            );
+            assert!(
+                fcntl_getfd(&file)
+                    .expect("the leaf flags must remain readable")
+                    .contains(FdFlags::CLOEXEC)
+            );
+        }
+
+        #[test]
+        fn refuses_an_existing_leaf_without_changing_it() {
+            let (_directory, root) = root();
+            let artifact = target(&root, "listing.json");
+            fs::write(artifact.path(), b"existing").expect("the existing leaf must exist");
+
+            let error = root
+                .create_new(&artifact)
+                .expect_err("the existing leaf must refuse");
+
+            assert_eq!(
+                error,
+                ArtifactCause::Existing {
+                    path: artifact.path().to_path_buf()
+                }
+            );
+            assert_eq!(
+                fs::read(artifact.path()).expect("the existing leaf must remain readable"),
+                b"existing"
+            );
+        }
+
+        #[test]
+        fn refuses_a_symbolic_link_root() {
+            let parent = tempfile::tempdir().expect("the parent must exist");
+            let outside = tempfile::tempdir().expect("the outside root must exist");
+            let link = parent.path().join("owned");
+            symlink(outside.path(), &link).expect("the root link must exist");
+
+            let error = OwnedArtifactRoot::open(absolute(&link))
+                .expect_err("the symbolic root must refuse");
+
+            assert_eq!(error, ArtifactCause::Symlink { path: link });
+        }
+
+        #[test]
+        fn refuses_a_symbolic_link_parent() {
+            let (directory, root) = root();
+            let outside = tempfile::tempdir().expect("the outside root must exist");
+            let parent = directory.path().join("lists");
+            symlink(outside.path(), &parent).expect("the parent link must exist");
+            let artifact = target(&root, "lists/global.json");
+
+            let error = root
+                .create_new(&artifact)
+                .expect_err("the symbolic parent must refuse");
+
+            assert_eq!(error, ArtifactCause::Symlink { path: parent });
+            assert!(!outside.path().join("global.json").exists());
+        }
+
+        #[test]
+        fn refuses_a_symbolic_link_leaf_without_changing_its_target() {
+            let (directory, root) = root();
+            let outside = directory.path().join("outside.json");
+            fs::write(&outside, b"sentinel").expect("the outside sentinel must exist");
+            let leaf = directory.path().join("listing.json");
+            symlink(&outside, &leaf).expect("the leaf link must exist");
+            let artifact = target(&root, "listing.json");
+
+            let error = root
+                .create_new(&artifact)
+                .expect_err("the symbolic leaf must refuse");
+
+            assert_eq!(error, ArtifactCause::Symlink { path: leaf });
+            assert_eq!(
+                fs::read(outside).expect("the outside sentinel must remain readable"),
+                b"sentinel"
+            );
+        }
+
+        #[test]
+        fn refuses_a_non_directory_parent() {
+            let (directory, root) = root();
+            let parent = directory.path().join("lists");
+            fs::write(&parent, b"not a directory").expect("the blocking file must exist");
+            let artifact = target(&root, "lists/global.json");
+
+            let error = root
+                .create_new(&artifact)
+                .expect_err("the non-directory parent must refuse");
+
+            assert_eq!(error, ArtifactCause::NotDirectory { path: parent });
+        }
+
+        #[test]
+        fn refuses_a_between_mkdir_and_open_parent_replacement() {
+            let (directory, root) = root();
+            let artifact = target(&root, "created/listing.json");
+            let mut prepared = super::super::PreparedArtifactParent::new(
+                &root,
+                &artifact,
+                root.setup
+                    .lock()
+                    .expect("the artifact setup guard must lock"),
+            );
+            let retained = directory.path().join("retained-created");
+            let replacement = directory.path().join("created");
+
+            let primary = prepared
+                .open_or_create_parent_with_transition("created", &mut |created| {
+                    fs::rename(created, &retained).expect("the just-created parent must move");
+                    fs::create_dir_all(created).expect("the replacement parent must exist");
+                    fs::set_permissions(created, fs::Permissions::from_mode(0o755))
+                        .expect("the replacement mode must remain distinguishable");
+                    fs::write(created.join("sentinel"), b"replacement")
+                        .expect("the replacement sentinel must exist");
+                })
+                .expect_err("the completed namespace replacement must refuse");
+            let error = prepared.rollback(primary);
+            drop(prepared);
+
+            let ArtifactCause::Rollback {
+                primary: actual_primary,
+                first_refusal,
+                additional_refusals,
+            } = error
+            else {
+                panic!("the replacement must preserve primary and rollback evidence");
+            };
+            assert_eq!(
+                *actual_primary,
+                ArtifactCause::IdentityChanged {
+                    path: replacement.clone(),
+                }
+            );
+            assert_eq!(first_refusal.operation, "match created artifact entry");
+            assert!(additional_refusals.is_empty());
+            assert_eq!(
+                fs::read(replacement.join("sentinel"))
+                    .expect("the replacement sentinel must remain"),
+                b"replacement"
+            );
+            assert_eq!(
+                fs::metadata(&replacement)
+                    .expect("the replacement must remain")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+            assert!(retained.is_dir());
+        }
+
+        #[test]
+        fn refuses_an_unledgered_existing_parent_without_changing_its_mode() {
+            let (directory, root) = root();
+            let parent = directory.path().join("lists");
+            fs::create_dir_all(&parent).expect("the unledgered parent must exist");
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o755))
+                .expect("the unledgered parent mode must broaden");
+            let artifact = target(&root, "lists/global.json");
+
+            let error = root
+                .create_new(&artifact)
+                .expect_err("the unledgered parent must refuse");
+
+            assert_eq!(
+                error,
+                ArtifactCause::UnownedParent {
+                    path: parent.clone()
+                }
+            );
+            assert_eq!(
+                fs::metadata(parent)
+                    .expect("the unledgered parent must remain")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+            assert!(!artifact.path().exists());
+        }
+
+        #[test]
+        fn refuses_a_path_minted_by_a_foreign_root_before_mutation() {
+            let (_first_directory, first) = root();
+            let (_second_directory, second) = root();
+            let artifact = target(&first, "listing.json");
+
+            let error = second
+                .create_new(&artifact)
+                .expect_err("the foreign root must refuse");
+
+            assert_eq!(
+                error,
+                ArtifactCause::ForeignRoot {
+                    expected: PathBuf::from(second.path.to_string()),
+                    actual: PathBuf::from(first.path.to_string()),
+                }
+            );
+            assert!(!artifact.path().exists());
+        }
+
+        #[test]
+        fn refuses_a_path_minted_by_a_dropped_root_instance() {
+            let (directory, first) = root();
+            let artifact = target(&first, "listing.json");
+            let path = first.path.clone();
+            drop(first);
+            let rebound =
+                OwnedArtifactRoot::open(path).expect("the unchanged physical root must reopen");
+
+            let error = rebound
+                .create_new(&artifact)
+                .expect_err("the stale root-instance token must refuse");
+
+            assert_eq!(
+                error,
+                ArtifactCause::ForeignRoot {
+                    expected: directory.path().to_path_buf(),
+                    actual: directory.path().to_path_buf(),
+                }
+            );
+            assert!(!artifact.path().exists());
+        }
+
+        #[test]
+        fn refuses_a_root_with_a_broader_mode() {
+            let directory = tempfile::tempdir().expect("the owned root must exist");
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755))
+                .expect("the test root mode must broaden");
+
+            let error = OwnedArtifactRoot::open(absolute(directory.path()))
+                .expect_err("the broader root mode must refuse");
+
+            assert_eq!(
+                error,
+                ArtifactCause::WrongMode {
+                    path: directory.path().to_path_buf(),
+                    expected: u32::from(ARTIFACT_DIRECTORY_MODE),
+                    actual: 0o755,
+                }
+            );
+        }
+
+        #[test]
+        fn refuses_root_mode_drift_before_creation() {
+            let (directory, root) = root();
+            let artifact = target(&root, "listing.json");
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755))
+                .expect("the retained root mode must drift");
+
+            let error = root
+                .create_new(&artifact)
+                .expect_err("the drifted root invariant must refuse");
+
+            assert_eq!(
+                error,
+                ArtifactCause::WrongMode {
+                    path: directory.path().to_path_buf(),
+                    expected: u32::from(ARTIFACT_DIRECTORY_MODE),
+                    actual: 0o755,
+                }
+            );
+            assert!(!artifact.path().exists());
+        }
+
+        #[test]
+        fn classifies_the_platform_independent_foreign_owner_refusal() {
+            // A non-privileged test cannot deterministically create a
+            // production directory owned by another UID. This pure boundary
+            // witness classifies the otherwise platform-impossible case.
+            let path = Path::new("/owned");
+
+            let error = verify_owner(path, 42, 41).expect_err("the foreign owner must refuse");
+
+            assert_eq!(
+                error,
+                ArtifactCause::WrongOwner {
+                    path: path.to_path_buf(),
+                    expected: 41,
+                    actual: 42,
+                }
+            );
+        }
+
+        #[test]
+        fn a_swapped_root_path_cannot_redirect_creation() {
+            let (directory, root) = root();
+            let outside = tempfile::tempdir().expect("the outside root must exist");
+            let sentinel = outside.path().join("sentinel");
+            fs::write(&sentinel, b"outside").expect("the outside sentinel must exist");
+            let original = directory.path().to_path_buf();
+            let retained = original.with_extension("retained");
+            fs::rename(&original, &retained).expect("the opened root must move");
+            symlink(outside.path(), &original).expect("the diagnostic root must redirect");
+            let artifact = target(&root, "listing.json");
+
+            let mut file = root
+                .create_new(&artifact)
+                .expect("the retained root descriptor must remain authoritative");
+            file.write_all(b"confined")
+                .expect("the confined bytes must be writable");
+
+            assert_eq!(
+                fs::read(retained.join("listing.json"))
+                    .expect("the retained root must receive the leaf"),
+                b"confined"
+            );
+            assert!(!outside.path().join("listing.json").exists());
+            assert_eq!(
+                fs::read(&sentinel).expect("the outside sentinel must remain readable"),
+                b"outside"
+            );
+            fs::remove_file(&original).expect("the diagnostic link must clean up");
+            fs::remove_dir_all(retained).expect("the retained root must clean up");
+        }
+
+        #[test]
+        fn a_swapped_parent_path_cannot_redirect_creation() {
+            let (directory, root) = root();
+            let outside = tempfile::tempdir().expect("the outside root must exist");
+            let sentinel = outside.path().join("sentinel");
+            fs::write(&sentinel, b"outside").expect("the outside sentinel must exist");
+            let original = directory.path().join("lists");
+            let seed = target(&root, "lists/seed.json");
+            root.create_new(&seed)
+                .expect("the invocation must create and ledger the parent");
+            let retained = directory.path().join("retained-lists");
+            let artifact = target(&root, "lists/global.json");
+            let mut file = {
+                let prepared = root
+                    .prepare_parent(&artifact)
+                    .expect("the parent descriptor must prepare");
+                fs::rename(&original, &retained).expect("the bound parent must move");
+                symlink(outside.path(), &original).expect("the ambient parent must redirect");
+                prepared
+                    .create_leaf()
+                    .expect("the retained parent descriptor must remain authoritative")
+            };
+            file.write_all(b"confined")
+                .expect("the confined bytes must be writable");
+
+            assert_eq!(
+                fs::read(retained.join("global.json"))
+                    .expect("the retained parent must receive the leaf"),
+                b"confined"
+            );
+            assert!(!outside.path().join("global.json").exists());
+            assert_eq!(
+                fs::read(sentinel).expect("the outside sentinel must remain readable"),
+                b"outside"
+            );
+        }
+
+        #[test]
+        fn refuses_prepared_parent_mode_drift_before_leaf_creation() {
+            let (directory, root) = root();
+            let seed = target(&root, "lists/seed.json");
+            root.create_new(&seed)
+                .expect("the invocation must create and ledger the parent");
+            let artifact = target(&root, "lists/global.json");
+            let parent = directory.path().join("lists");
+            let error = {
+                let prepared = root
+                    .prepare_parent(&artifact)
+                    .expect("the retained parent must prepare");
+                fs::set_permissions(&parent, fs::Permissions::from_mode(0o755))
+                    .expect("the retained parent mode must drift");
+                prepared
+                    .create_leaf()
+                    .expect_err("the drifted parent invariant must refuse")
+            };
+
+            assert_eq!(
+                error,
+                ArtifactCause::WrongMode {
+                    path: parent,
+                    expected: u32::from(ARTIFACT_DIRECTORY_MODE),
+                    actual: 0o755,
+                }
+            );
+            assert!(!artifact.path().exists());
+        }
+
+        #[test]
+        fn serializes_concurrent_creation_through_one_root_instance() {
+            let (directory, opened_root) = root();
+            let shared_root = Arc::new(opened_root);
+            let start = Arc::new(Barrier::new(3));
+            let mut children = Vec::new();
+            for name in ["lists/one.json", "lists/two.json"] {
+                let child_root = Arc::clone(&shared_root);
+                let child_start = Arc::clone(&start);
+                children.push(thread::spawn(move || {
+                    let artifact = target(&child_root, name);
+                    child_start.wait();
+                    child_root
+                        .create_new(&artifact)
+                        .expect("serialized same-root creation must succeed");
+                }));
+            }
+            start.wait();
+
+            for child in children {
+                child.join().expect("the creation thread must finish");
+            }
+
+            assert!(directory.path().join("lists/one.json").is_file());
+            assert!(directory.path().join("lists/two.json").is_file());
+        }
+
+        #[test]
+        fn a_replaced_leaf_path_cannot_replace_the_retained_descriptor() {
+            let (directory, root) = root();
+            let artifact = target(&root, "listing.json");
+            let mut file = root
+                .create_new(&artifact)
+                .expect("the artifact leaf must be created");
+            file.write_all(b"original")
+                .expect("the original bytes must be writable");
+            let retained = directory.path().join("retained.json");
+            fs::rename(artifact.path(), &retained).expect("the created leaf must move");
+            fs::write(artifact.path(), b"replacement").expect("the ambient replacement must exist");
+            file.seek(SeekFrom::Start(0))
+                .expect("the retained descriptor must rewind");
+            let bytes = read_to_string(file).expect("the retained descriptor must remain readable");
+
+            assert_eq!(bytes, "original");
+            assert_eq!(
+                fs::read(artifact.path()).expect("the replacement must remain readable"),
+                b"replacement"
+            );
+        }
+
+        #[test]
+        fn refuses_an_unexpected_link_count() {
+            let path = Path::new("/owned/listing.json");
+
+            let error =
+                verify_link_count(path, 2, 1).expect_err("the unexpected link count must refuse");
+
+            assert_eq!(
+                error,
+                ArtifactCause::WrongLinkCount {
+                    path: path.to_path_buf(),
+                    expected: 1,
+                    actual: 2,
+                }
+            );
+        }
+
+        #[test]
+        fn rolls_back_setup_when_the_created_leaf_gains_an_extra_link() {
+            let (directory, root) = root();
+            let artifact = target(&root, "created/listing.json");
+            let alias = directory.path().join("alias.json");
+            let error = {
+                let prepared = root
+                    .prepare_parent(&artifact)
+                    .expect("the created parent must prepare");
+                prepared
+                    .create_leaf_with_transition(&mut |created| {
+                        fs::hard_link(created, &alias)
+                            .expect("the deterministic extra link must be created");
+                    })
+                    .expect_err("the production leaf proof must reject two links")
+            };
+
+            assert_eq!(
+                error,
+                ArtifactCause::WrongLinkCount {
+                    path: artifact.path().to_path_buf(),
+                    expected: 1,
+                    actual: 2,
+                }
+            );
+            assert!(!artifact.path().exists());
+            assert!(!directory.path().join("created").exists());
+            assert_eq!(
+                fs::read(&alias).expect("the external hard link must remain readable"),
+                b""
+            );
+        }
+
+        #[test]
+        fn refuses_a_rebound_parent_from_the_invocation_ledger() {
+            let (directory, root) = root();
+            let first = target(&root, "lists/one.json");
+            root.create_new(&first)
+                .expect("the first parent binding must succeed");
+            let original = directory.path().join("lists");
+            fs::remove_file(first.path()).expect("the first leaf must be removable");
+            fs::remove_dir(&original)
+                .expect("the open ledger descriptor must permit removing its name");
+            fs::create_dir_all(&original).expect("the replacement parent must exist");
+            fs::set_permissions(&original, fs::Permissions::from_mode(0o700))
+                .expect("the replacement mode must not be the refusal reason");
+            let second = target(&root, "lists/two.json");
+
+            let error = root
+                .create_new(&second)
+                .expect_err("the replacement parent identity must refuse");
+
+            assert_eq!(error, ArtifactCause::IdentityChanged { path: original });
+            assert!(!second.path().exists());
+        }
+
+        #[test]
+        fn rolls_back_only_the_new_parent_after_a_setup_refusal() {
+            let (directory, root) = root();
+            let artifact = target(&root, "created/listing.json");
+            let prepared = root
+                .prepare_parent(&artifact)
+                .expect("the new parent must prepare");
+            let primary = ArtifactCause::Io {
+                operation: "test setup",
+                detail: "refused".to_owned(),
+            };
+
+            let error = prepared.rollback(primary.clone());
+            drop(prepared);
+
+            assert_eq!(error, primary);
+            assert!(!directory.path().join("created").exists());
+        }
+
+        #[test]
+        fn retains_primary_and_descriptor_relative_rollback_refusal() {
+            let (directory, root) = root();
+            let artifact = target(&root, "created/listing.json");
+            let prepared = root
+                .prepare_parent(&artifact)
+                .expect("the new parent must prepare");
+            let created = directory.path().join("created");
+            fs::write(created.join("intruder"), b"sentinel")
+                .expect("the rollback blocker must exist");
+            let primary = ArtifactCause::Io {
+                operation: "test setup",
+                detail: "refused".to_owned(),
+            };
+
+            let error = prepared.rollback(primary.clone());
+            drop(prepared);
+
+            let ArtifactCause::Rollback {
+                primary: actual,
+                first_refusal,
+                additional_refusals,
+            } = error
+            else {
+                panic!("the rollback refusal must preserve both causes");
+            };
+            assert_eq!(*actual, primary);
+            assert!(additional_refusals.is_empty());
+            assert_eq!(first_refusal.operation, "remove created artifact parent");
+            assert_eq!(first_refusal.path, created);
+            assert_eq!(
+                fs::read(directory.path().join("created/intruder"))
+                    .expect("the unowned blocker must remain"),
+                b"sentinel"
+            );
+        }
+
+        #[test]
+        fn prepared_parent_descriptor_is_close_on_exec() {
+            let (_directory, root) = root();
+            let artifact = target(&root, "lists/global.json");
+            let prepared = root
+                .prepare_parent(&artifact)
+                .expect("the artifact parent must prepare");
+
+            let flags = fcntl_getfd(prepared.current_parent())
+                .expect("the parent descriptor flags must remain readable");
+            drop(prepared);
+
+            assert!(flags.contains(FdFlags::CLOEXEC));
+            assert_eq!(
+                Mode::from_raw_mode(ARTIFACT_DIRECTORY_MODE).as_raw_mode(),
+                ARTIFACT_DIRECTORY_MODE
+            );
+        }
+
+        #[test]
+        fn names_every_closed_filesystem_kind() {
+            let cases = [
+                (FileType::RegularFile, "regular file"),
+                (FileType::Directory, "directory"),
+                (FileType::Symlink, "symbolic link"),
+                (FileType::Fifo, "FIFO"),
+                (FileType::Socket, "socket"),
+                (FileType::CharacterDevice, "character device"),
+                (FileType::BlockDevice, "block device"),
+                (FileType::Unknown, "unknown filesystem object"),
+            ];
+
+            let found = cases.map(|(kind, _expected)| artifact_kind(kind));
+            let expected = cases.map(|(_kind, expected)| expected);
+
+            assert_eq!(found, expected);
+        }
+
+        #[test]
+        fn classifies_unresolved_root_and_component_opens() {
+            let (directory, root) = root();
+            let missing = directory.path().join("missing");
+
+            let root_cause = root_open_cause(&missing, Errno::IO);
+            let component_cause = component_open_cause(
+                root.directory.as_fd(),
+                "missing",
+                &missing,
+                "open artifact parent",
+                ArtifactComponent::Parent,
+                Errno::IO,
+            );
+
+            assert_eq!(
+                root_cause,
+                ArtifactCause::Io {
+                    operation: "open artifact root",
+                    detail: Errno::IO.to_string(),
+                }
+            );
+            assert_eq!(
+                component_cause,
+                ArtifactCause::Io {
+                    operation: "open artifact parent",
+                    detail: Errno::IO.to_string(),
+                }
+            );
+        }
+
+        #[test]
+        fn retains_injected_root_and_descriptor_inspection_failures() {
+            let (directory, root) = root();
+            let path = absolute(directory.path());
+            let flag_error = OwnedArtifactRoot::open_with_inspection(
+                path.clone(),
+                &mut |_descriptor, display| {
+                    Err(ArtifactCause::MissingCloseOnExec {
+                        path: display.to_path_buf(),
+                    })
+                },
+                &mut |descriptor| fstat(descriptor),
+            )
+            .expect_err("an injected root flag refusal must be retained");
+            let stat_error = OwnedArtifactRoot::open_with_inspection(
+                path,
+                &mut |descriptor, display| verify_cloexec(descriptor, display),
+                &mut |_descriptor| Err(Errno::BADF),
+            )
+            .expect_err("an injected root inspection failure must be retained");
+            let capability_error = verify_directory_capability_with_inspection(
+                &root.directory,
+                root.identity,
+                directory.path(),
+                &mut |_descriptor| Err(Errno::BADF),
+            )
+            .expect_err("an injected capability inspection failure must be retained");
+            let descriptor_flags_error = verify_cloexec_with_inspection(
+                &root.directory,
+                directory.path(),
+                &mut |_descriptor| Err(Errno::BADF),
+            )
+            .expect_err("an injected flag inspection failure must be retained");
+
+            assert!(matches!(
+                flag_error,
+                ArtifactCause::MissingCloseOnExec { .. }
+            ));
+            for (error, operation) in [
+                (stat_error, "inspect artifact root"),
+                (capability_error, "reinspect artifact directory capability"),
+                (descriptor_flags_error, "inspect artifact descriptor flags"),
+            ] {
+                assert_eq!(
+                    error,
+                    ArtifactCause::Io {
+                        operation,
+                        detail: Errno::BADF.to_string(),
+                    }
+                );
+            }
+        }
+
+        #[test]
+        fn retains_injected_parent_descriptor_retention_failures() {
+            let (directory, root) = root();
+            let display = directory.path().join("parent");
+            let identity = root.identity;
+            let pin_error = root
+                .pin_parent_with_retain(
+                    Path::new("parent"),
+                    &display,
+                    &root.directory,
+                    identity,
+                    true,
+                    &mut |_descriptor| Err(IoError::other("retain refused")),
+                )
+                .expect_err("an injected ledger retention failure must be retained");
+            let cloexec_error = root
+                .pin_parent_with_retain(
+                    Path::new("parent"),
+                    &display,
+                    &root.directory,
+                    identity,
+                    true,
+                    &mut |descriptor| {
+                        let retained = descriptor.try_clone()?;
+                        fcntl_setfd(&retained, FdFlags::empty())?;
+                        Ok(retained)
+                    },
+                )
+                .expect_err("a retained descriptor without close-on-exec must refuse");
+            let artifact = target(&root, "leaf");
+            let prepared = PreparedArtifactParent::new(
+                &root,
+                &artifact,
+                root.setup
+                    .lock()
+                    .expect("the setup lock must remain healthy"),
+            );
+            let rollback_error = prepared
+                .retain_current_parent_with(&mut |_descriptor| {
+                    Err(IoError::other("rollback retain refused"))
+                })
+                .expect_err("an injected rollback retention failure must be retained");
+            drop(prepared);
+
+            assert!(matches!(
+                pin_error,
+                ArtifactCause::Io {
+                    operation: "retain artifact parent",
+                    ..
+                }
+            ));
+            assert_eq!(
+                cloexec_error,
+                ArtifactCause::MissingCloseOnExec { path: display }
+            );
+            assert!(matches!(
+                rollback_error,
+                ArtifactCause::Io {
+                    operation: "retain artifact rollback parent",
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn retains_injected_parent_creation_operation_failures() {
+            let (directory, root) = root();
+            let artifact = target(&root, "missing/leaf");
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let mut prepared = prepared_at(&root, &artifact, "missing");
+            let retain_error = prepared
+                .create_missing_parent_with_operations(
+                    "missing",
+                    flags,
+                    &mut |_| {},
+                    &mut |_descriptor| Err(IoError::other("retain refused")),
+                    &mut |parent, child_segment, mode| mkdirat(parent, child_segment, mode),
+                    &mut |parent, child_segment, lookup_flags| {
+                        statat(parent, child_segment, lookup_flags)
+                    },
+                )
+                .expect_err("an injected rollback retention failure must be retained");
+            let create_error = prepared
+                .create_missing_parent_with_operations(
+                    "missing",
+                    flags,
+                    &mut |_| {},
+                    &mut |descriptor| descriptor.try_clone_to_owned(),
+                    &mut |_parent, _segment, _mode| Err(Errno::IO),
+                    &mut |parent, child_segment, lookup_flags| {
+                        statat(parent, child_segment, lookup_flags)
+                    },
+                )
+                .expect_err("an injected mkdir failure must be retained");
+            let inspect_error = prepared
+                .create_missing_parent_with_operations(
+                    "missing",
+                    flags,
+                    &mut |_| {},
+                    &mut |descriptor| descriptor.try_clone_to_owned(),
+                    &mut |parent, child_segment, mode| mkdirat(parent, child_segment, mode),
+                    &mut |_parent, _segment, _flags| Err(Errno::BADF),
+                )
+                .expect_err("an injected created-parent inspection failure must be retained");
+            drop(prepared);
+
+            assert!(matches!(
+                retain_error,
+                ArtifactCause::Io {
+                    operation: "retain artifact rollback parent",
+                    ..
+                }
+            ));
+            assert_eq!(
+                create_error,
+                ArtifactCause::Io {
+                    operation: "create artifact parent",
+                    detail: Errno::IO.to_string(),
+                }
+            );
+            assert_eq!(
+                inspect_error,
+                ArtifactCause::Io {
+                    operation: "identify created artifact parent",
+                    detail: Errno::BADF.to_string(),
+                }
+            );
+            assert!(directory.path().join("missing").is_dir());
+        }
+
+        #[test]
+        fn recognizes_existing_and_foreign_created_parents() {
+            let (directory, root) = root();
+            let existing = directory.path().join("existing");
+            fs::create_dir_all(&existing).expect("the existing parent must exist");
+            fs::set_permissions(&existing, fs::Permissions::from_mode(0o700))
+                .expect("the existing parent must be owner-only");
+            let existing_artifact = target(&root, "existing/leaf");
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let mut existing_prepared = prepared_at(&root, &existing_artifact, "existing");
+            let opening = existing_prepared
+                .create_missing_parent_with_operations(
+                    "existing",
+                    flags,
+                    &mut |_| {},
+                    &mut |descriptor| descriptor.try_clone_to_owned(),
+                    &mut |_parent, _segment, _mode| Err(Errno::EXIST),
+                    &mut |parent, child_segment, lookup_flags| {
+                        statat(parent, child_segment, lookup_flags)
+                    },
+                )
+                .expect("a completed concurrent creation must be treated as existing");
+            assert!(!opening.created);
+            drop(opening);
+            drop(existing_prepared);
+
+            let foreign_artifact = target(&root, "foreign/leaf");
+            let mut foreign_prepared = prepared_at(&root, &foreign_artifact, "foreign");
+            let owner_error = foreign_prepared
+                .create_missing_parent_with_operations(
+                    "foreign",
+                    flags,
+                    &mut |_| {},
+                    &mut |descriptor| descriptor.try_clone_to_owned(),
+                    &mut |parent, child_segment, mode| mkdirat(parent, child_segment, mode),
+                    &mut |parent, child_segment, lookup_flags| {
+                        let mut stat = statat(parent, child_segment, lookup_flags)?;
+                        stat.st_uid = stat.st_uid.wrapping_add(1);
+                        Ok(stat)
+                    },
+                )
+                .expect_err("a foreign-created parent must refuse");
+            drop(foreign_prepared);
+
+            assert!(matches!(owner_error, ArtifactCause::WrongOwner { .. }));
+        }
+
+        #[test]
+        fn retains_parent_descriptor_verification_failures() {
+            let (_flag_directory, flag_root) = root();
+            let flag_artifact = target(&flag_root, "flag/leaf");
+            let mut flag_prepared = prepared_at(&flag_root, &flag_artifact, "flag");
+            let flag_descriptor = flag_root
+                .directory
+                .try_clone()
+                .expect("the root descriptor must clone");
+            fcntl_setfd(&flag_descriptor, FdFlags::empty()).expect("the opening flags must clear");
+            let flag_error = flag_prepared
+                .verify_and_pin_parent(ArtifactParentOpening {
+                    directory: flag_descriptor,
+                    created: false,
+                })
+                .expect_err("a parent without close-on-exec must refuse");
+            drop(flag_prepared);
+
+            let (_inspect_directory, inspect_root) = root();
+            let inspect_artifact = target(&inspect_root, "inspect/leaf");
+            let (mut inspect_prepared, inspect_opening) =
+                created_opening(&inspect_root, &inspect_artifact, "inspect");
+            let inspect_error = inspect_prepared
+                .verify_and_pin_parent_with_operations(
+                    inspect_opening,
+                    &mut |_descriptor| Err(Errno::BADF),
+                    &mut |descriptor, mode| fchmod(descriptor, mode),
+                    &mut |descriptor| fstat(descriptor),
+                )
+                .expect_err("an injected initial inspection failure must be retained");
+            drop(inspect_prepared);
+
+            let (_owner_directory, owner_root) = root();
+            let owner_artifact = target(&owner_root, "owner/leaf");
+            let (mut owner_prepared, owner_opening) =
+                created_opening(&owner_root, &owner_artifact, "owner");
+            let owner_error = owner_prepared
+                .verify_and_pin_parent_with_operations(
+                    owner_opening,
+                    &mut |descriptor| {
+                        let mut stat = fstat(descriptor)?;
+                        stat.st_uid = stat.st_uid.wrapping_add(1);
+                        Ok(stat)
+                    },
+                    &mut |descriptor, mode| fchmod(descriptor, mode),
+                    &mut |descriptor| fstat(descriptor),
+                )
+                .expect_err("a foreign opened parent must refuse");
+            drop(owner_prepared);
+
+            assert!(matches!(
+                flag_error,
+                ArtifactCause::MissingCloseOnExec { .. }
+            ));
+            assert_eq!(
+                inspect_error,
+                ArtifactCause::Io {
+                    operation: "inspect artifact parent",
+                    detail: Errno::BADF.to_string(),
+                }
+            );
+            assert!(matches!(owner_error, ArtifactCause::WrongOwner { .. }));
+        }
+
+        #[test]
+        fn retains_created_parent_transition_and_operation_failures() {
+            let (drift_directory, drift_root) = root();
+            let drift_artifact = target(&drift_root, "drift/leaf");
+            let (mut drift_prepared, drift_opening) =
+                created_opening(&drift_root, &drift_artifact, "drift");
+            fs::set_permissions(drift_directory.path(), fs::Permissions::from_mode(0o755))
+                .expect("the root authority must drift");
+            let drift_error = drift_prepared
+                .verify_and_pin_parent(drift_opening)
+                .expect_err("authority drift before restriction must refuse");
+            drop(drift_prepared);
+
+            let (_restrict_directory, restrict_root) = root();
+            let restrict_artifact = target(&restrict_root, "restrict/leaf");
+            let (mut restrict_prepared, restrict_opening) =
+                created_opening(&restrict_root, &restrict_artifact, "restrict");
+            let restrict_error = restrict_prepared
+                .verify_and_pin_parent_with_operations(
+                    restrict_opening,
+                    &mut |descriptor| fstat(descriptor),
+                    &mut |_descriptor, _mode| Err(Errno::IO),
+                    &mut |descriptor| fstat(descriptor),
+                )
+                .expect_err("an injected parent restriction failure must be retained");
+            drop(restrict_prepared);
+
+            let (_inspect_directory, inspect_root) = root();
+            let inspect_artifact = target(&inspect_root, "inspect-after/leaf");
+            let (mut inspect_prepared, inspect_opening) =
+                created_opening(&inspect_root, &inspect_artifact, "inspect-after");
+            let inspect_error = inspect_prepared
+                .verify_and_pin_parent_with_operations(
+                    inspect_opening,
+                    &mut |descriptor| fstat(descriptor),
+                    &mut |descriptor, mode| fchmod(descriptor, mode),
+                    &mut |_descriptor| Err(Errno::BADF),
+                )
+                .expect_err("an injected parent reinspection failure must be retained");
+            drop(inspect_prepared);
+
+            assert!(matches!(drift_error, ArtifactCause::WrongMode { .. }));
+            assert_eq!(
+                restrict_error,
+                ArtifactCause::Io {
+                    operation: "restrict artifact parent",
+                    detail: Errno::IO.to_string(),
+                }
+            );
+            assert_eq!(
+                inspect_error,
+                ArtifactCause::Io {
+                    operation: "reinspect artifact parent",
+                    detail: Errno::BADF.to_string(),
+                }
+            );
+        }
+
+        #[test]
+        fn refuses_changed_created_parent_proofs_and_poisoned_pinning() {
+            let (_mode_directory, mode_root) = root();
+            let mode_artifact = target(&mode_root, "mode/leaf");
+            let (mut mode_prepared, mode_opening) =
+                created_opening(&mode_root, &mode_artifact, "mode");
+            let mode_error = mode_prepared
+                .verify_and_pin_parent_with_operations(
+                    mode_opening,
+                    &mut |descriptor| fstat(descriptor),
+                    &mut |descriptor, mode| fchmod(descriptor, mode),
+                    &mut |descriptor| {
+                        let mut stat = fstat(descriptor)?;
+                        stat.st_mode = (stat.st_mode & !0o777) | 0o755;
+                        Ok(stat)
+                    },
+                )
+                .expect_err("an invalid reinspected mode must refuse");
+            drop(mode_prepared);
+
+            let (_identity_directory, identity_root) = root();
+            let identity_artifact = target(&identity_root, "identity/leaf");
+            let (mut identity_prepared, identity_opening) =
+                created_opening(&identity_root, &identity_artifact, "identity");
+            let identity_error = identity_prepared
+                .verify_and_pin_parent_with_operations(
+                    identity_opening,
+                    &mut |descriptor| fstat(descriptor),
+                    &mut |descriptor, mode| fchmod(descriptor, mode),
+                    &mut |descriptor| {
+                        let mut stat = fstat(descriptor)?;
+                        stat.st_ino = stat.st_ino.wrapping_add(1);
+                        Ok(stat)
+                    },
+                )
+                .expect_err("a changed reinspected identity must refuse");
+            drop(identity_prepared);
+
+            let (_pin_directory, pin_root) = root();
+            let pin_artifact = target(&pin_root, "pin/leaf");
+            let (mut pin_prepared, pin_opening) = created_opening(&pin_root, &pin_artifact, "pin");
+            let poisoned = catch_unwind(AssertUnwindSafe(|| {
+                let _guard = pin_root
+                    .ledger
+                    .lock()
+                    .expect("the ledger lock must begin healthy");
+                panic!("poison the parent ledger");
+            }));
+            assert!(poisoned.is_err());
+            let pin_error = pin_prepared
+                .verify_and_pin_parent(pin_opening)
+                .expect_err("a poisoned capability ledger must refuse pinning");
+            drop(pin_prepared);
+
+            assert!(matches!(mode_error, ArtifactCause::WrongMode { .. }));
+            assert!(matches!(
+                identity_error,
+                ArtifactCause::IdentityChanged { .. }
+            ));
+            assert!(matches!(
+                pin_error,
+                ArtifactCause::Io {
+                    operation: "lock artifact parent ledger",
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn retains_leaf_retention_and_initial_inspection_failures() {
+            let (_retain_directory, retain_root) = root();
+            let retain_artifact = target(&retain_root, "retain-leaf");
+            let retain_error = retain_root
+                .prepare_parent(&retain_artifact)
+                .expect("the leaf parent must prepare")
+                .create_leaf_with_operations(
+                    &mut |_| {},
+                    &mut |_| {},
+                    &mut |_descriptor| Err(IoError::other("retain refused")),
+                    &mut |descriptor| fstat(descriptor),
+                    &mut |descriptor, mode| fchmod(descriptor, mode),
+                    &mut |descriptor| fstat(descriptor),
+                )
+                .expect_err("an injected leaf rollback retention failure must be retained");
+
+            let (inspect_directory, inspect_root) = root();
+            let inspect_artifact = target(&inspect_root, "inspect-leaf");
+            let inspect_error = inspect_root
+                .prepare_parent(&inspect_artifact)
+                .expect("the leaf parent must prepare")
+                .create_leaf_with_operations(
+                    &mut |_| {},
+                    &mut |_| {},
+                    &mut |descriptor| descriptor.try_clone_to_owned(),
+                    &mut |_descriptor| Err(Errno::BADF),
+                    &mut |descriptor, mode| fchmod(descriptor, mode),
+                    &mut |descriptor| fstat(descriptor),
+                )
+                .expect_err("an injected initial leaf inspection failure must be retained");
+
+            assert!(matches!(
+                retain_error,
+                ArtifactCause::Io {
+                    operation: "retain artifact rollback parent",
+                    ..
+                }
+            ));
+            assert!(matches!(inspect_error, ArtifactCause::Rollback { .. }));
+            assert!(inspect_directory.path().join("inspect-leaf").is_file());
+        }
+
+        #[test]
+        fn retains_leaf_authority_and_restriction_failures() {
+            let (drift_directory, drift_root) = root();
+            let drift_artifact = target(&drift_root, "drift-leaf");
+            let drift_error = drift_root
+                .prepare_parent(&drift_artifact)
+                .expect("the leaf parent must prepare")
+                .create_leaf_with_operations(
+                    &mut |_| {
+                        fs::set_permissions(
+                            drift_directory.path(),
+                            fs::Permissions::from_mode(0o755),
+                        )
+                        .expect("the root authority must drift");
+                    },
+                    &mut |_| {},
+                    &mut |descriptor| descriptor.try_clone_to_owned(),
+                    &mut |descriptor| fstat(descriptor),
+                    &mut |descriptor, mode| fchmod(descriptor, mode),
+                    &mut |descriptor| fstat(descriptor),
+                )
+                .expect_err("authority drift after leaf creation must refuse");
+
+            let (restrict_directory, restrict_root) = root();
+            let restrict_artifact = target(&restrict_root, "restrict-leaf");
+            let restrict_error = restrict_root
+                .prepare_parent(&restrict_artifact)
+                .expect("the leaf parent must prepare")
+                .create_leaf_with_operations(
+                    &mut |_| {},
+                    &mut |_| {},
+                    &mut |descriptor| descriptor.try_clone_to_owned(),
+                    &mut |descriptor| fstat(descriptor),
+                    &mut |_descriptor, _mode| Err(Errno::IO),
+                    &mut |descriptor| fstat(descriptor),
+                )
+                .expect_err("an injected leaf restriction failure must be retained");
+
+            assert!(matches!(drift_error, ArtifactCause::Rollback { .. }));
+            assert_eq!(
+                restrict_error,
+                ArtifactCause::Io {
+                    operation: "restrict artifact leaf",
+                    detail: Errno::IO.to_string(),
+                }
+            );
+            assert!(!restrict_directory.path().join("restrict-leaf").exists());
+        }
+
+        #[test]
+        fn retains_leaf_reinspection_and_close_on_exec_failures() {
+            let (inspect_directory, inspect_root) = root();
+            let inspect_artifact = target(&inspect_root, "reinspect-leaf");
+            let inspect_error = inspect_root
+                .prepare_parent(&inspect_artifact)
+                .expect("the leaf parent must prepare")
+                .create_leaf_with_operations(
+                    &mut |_| {},
+                    &mut |_| {},
+                    &mut |descriptor| descriptor.try_clone_to_owned(),
+                    &mut |descriptor| fstat(descriptor),
+                    &mut |descriptor, mode| fchmod(descriptor, mode),
+                    &mut |_descriptor| Err(Errno::BADF),
+                )
+                .expect_err("an injected leaf reinspection failure must be retained");
+
+            let (flags_directory, flags_root) = root();
+            let flags_artifact = target(&flags_root, "flags-leaf");
+            let flags_error = flags_root
+                .prepare_parent(&flags_artifact)
+                .expect("the leaf parent must prepare")
+                .create_leaf_with_operations(
+                    &mut |_| {},
+                    &mut |_| {},
+                    &mut |descriptor| descriptor.try_clone_to_owned(),
+                    &mut |descriptor| fstat(descriptor),
+                    &mut |descriptor, mode| {
+                        fchmod(descriptor, mode)?;
+                        fcntl_setfd(descriptor, FdFlags::empty())
+                    },
+                    &mut |descriptor| fstat(descriptor),
+                )
+                .expect_err("a leaf descriptor without close-on-exec must refuse");
+
+            assert_eq!(
+                inspect_error,
+                ArtifactCause::Io {
+                    operation: "reinspect artifact leaf",
+                    detail: Errno::BADF.to_string(),
+                }
+            );
+            assert_eq!(
+                flags_error,
+                ArtifactCause::MissingCloseOnExec {
+                    path: flags_directory.path().join("flags-leaf")
+                }
+            );
+            assert!(!inspect_directory.path().join("reinspect-leaf").exists());
+            assert!(!flags_directory.path().join("flags-leaf").exists());
+        }
+
+        #[test]
+        fn refuses_rollback_authority_drift_after_entry_inspection() {
+            let (directory, root) = root();
+            let artifact = target(&root, "leaf");
+            fs::write(artifact.path(), b"leaf").expect("the rollback leaf must exist");
+            fs::set_permissions(artifact.path(), fs::Permissions::from_mode(0o600))
+                .expect("the rollback leaf must be owner-only");
+            let identity = artifact_identity(
+                &statat(&root.directory, "leaf", AtFlags::SYMLINK_NOFOLLOW)
+                    .expect("the rollback leaf must inspect"),
+            );
+            let entry = CreatedArtifactEntry {
+                parent: root.directory.try_clone().expect("the root must clone"),
+                parent_identity: root.identity,
+                parent_display: directory.path().to_path_buf(),
+                name: "leaf".to_owned(),
+                relative: PathBuf::from("leaf"),
+                display: artifact.path().to_path_buf(),
+                identity: Some(identity),
+                directory: false,
+            };
+            let prepared = PreparedArtifactParent::new(
+                &root,
+                &artifact,
+                root.setup
+                    .lock()
+                    .expect("the setup lock must remain healthy"),
+            );
+            let error = prepared
+                .rollback_entry_with_transition(&entry, &mut || {
+                    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755))
+                        .expect("the root authority must drift");
+                })
+                .expect_err("rollback authority drift after inspection must refuse");
+            drop(prepared);
+
+            assert_eq!(error.operation, "revalidate artifact rollback authority");
+            assert!(artifact.path().is_file());
+        }
+
+        #[test]
+        fn verifies_descriptor_and_leaf_identity_refusals() {
+            let (directory, root) = root();
+            let file_path = directory.path().join("leaf");
+            fs::write(&file_path, b"leaf").expect("the leaf must exist");
+            fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600))
+                .expect("the leaf must be owner-only");
+            let descriptor = open(&file_path, OFlags::RDONLY, Mode::empty())
+                .expect("the leaf descriptor must open");
+            let stat = fstat(&descriptor).expect("the leaf descriptor must inspect");
+            let directory_stat = fstat(&root.directory).expect("the root descriptor must inspect");
+
+            let identity_error =
+                verify_leaf(&file_path, &stat, different(artifact_identity(&stat)))
+                    .expect_err("a different retained leaf identity must refuse");
+            let type_error = verify_leaf(
+                directory.path(),
+                &directory_stat,
+                artifact_identity(&directory_stat),
+            )
+            .expect_err("a directory cannot stand in for an artifact leaf");
+            let root_identity_error = verify_directory_capability(
+                &root.directory,
+                different(root.identity),
+                directory.path(),
+            )
+            .expect_err("a different retained root identity must refuse");
+            fcntl_setfd(&descriptor, FdFlags::empty())
+                .expect("the test descriptor flags must clear");
+            let cloexec_error = verify_cloexec(&descriptor, &file_path)
+                .expect_err("a descriptor without close-on-exec must refuse");
+
+            assert!(matches!(
+                identity_error,
+                ArtifactCause::IdentityChanged { .. }
+            ));
+            assert!(matches!(type_error, ArtifactCause::WrongType { .. }));
+            assert!(matches!(
+                root_identity_error,
+                ArtifactCause::IdentityChanged { .. }
+            ));
+            assert_eq!(
+                cloexec_error,
+                ArtifactCause::MissingCloseOnExec { path: file_path }
+            );
+        }
+
+        #[test]
+        fn refuses_non_directory_roots_and_invalid_leaf_metadata() {
+            let (directory, _root) = root();
+            let file_path = directory.path().join("leaf");
+            fs::write(&file_path, b"leaf").expect("the leaf must exist");
+            fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600))
+                .expect("the leaf must begin owner-only");
+            let absolute_file = absolute(&file_path);
+            let root_error = OwnedArtifactRoot::open(absolute_file)
+                .expect_err("a regular file cannot serve as an artifact root");
+            let descriptor = open(&file_path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
+                .expect("the leaf descriptor must open");
+            let stat = fstat(&descriptor).expect("the leaf descriptor must inspect");
+            let identity = artifact_identity(&stat);
+            let mut wrong_owner = stat;
+            wrong_owner.st_uid = wrong_owner.st_uid.wrapping_add(1);
+            let mut wrong_mode = stat;
+            wrong_mode.st_mode = (wrong_mode.st_mode & !0o777) | 0o644;
+
+            let directory_error = verify_directory(&file_path, &stat, 0o700)
+                .expect_err("a file cannot satisfy the directory contract");
+            let owner_error = verify_leaf(&file_path, &wrong_owner, identity)
+                .expect_err("a foreign-owned leaf must refuse");
+            let mode_error = verify_leaf(&file_path, &wrong_mode, identity)
+                .expect_err("a broadly readable leaf must refuse");
+
+            assert_eq!(
+                root_error,
+                ArtifactCause::NotDirectory {
+                    path: file_path.clone()
+                }
+            );
+            assert_eq!(
+                directory_error,
+                ArtifactCause::NotDirectory { path: file_path }
+            );
+            assert!(matches!(owner_error, ArtifactCause::WrongOwner { .. }));
+            assert!(matches!(mode_error, ArtifactCause::WrongMode { .. }));
+        }
+
+        #[test]
+        fn refuses_an_invalid_retained_parent_capability() {
+            let (directory, root) = root();
+            let relative = PathBuf::from("parent");
+            let display = directory.path().join("parent");
+            fs::create_dir_all(&display).expect("the retained parent must exist");
+            fs::set_permissions(&display, fs::Permissions::from_mode(0o700))
+                .expect("the retained parent must be owner-only");
+            let descriptor = open(&display, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())
+                .expect("the retained parent descriptor must open");
+            fcntl_setfd(&descriptor, FdFlags::empty())
+                .expect("the retained descriptor flags must clear");
+            let identity = artifact_identity(
+                &fstat(&descriptor).expect("the retained parent descriptor must inspect"),
+            );
+            root.ledger
+                .lock()
+                .expect("the parent ledger must lock")
+                .insert(
+                    relative.clone(),
+                    ParentCapability {
+                        directory: descriptor,
+                        identity,
+                    },
+                );
+
+            let error = root
+                .pin_parent(&relative, &display, &root.directory, identity, false)
+                .expect_err("an invalid retained parent capability must refuse");
+
+            assert_eq!(error, ArtifactCause::MissingCloseOnExec { path: display });
+        }
+
+        #[test]
+        fn refuses_authority_drift_inside_parent_creation() {
+            let (directory, root) = root();
+            let artifact = target(&root, "missing/leaf");
+            let mut prepared = PreparedArtifactParent::new(
+                &root,
+                &artifact,
+                root.setup
+                    .lock()
+                    .expect("the setup lock must remain healthy"),
+            );
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755))
+                .expect("the root mode must drift");
+
+            let error = prepared
+                .open_or_create_parent("missing")
+                .expect_err("root drift before parent creation must refuse");
+            drop(prepared);
+
+            assert!(matches!(error, ArtifactCause::WrongMode { .. }));
+        }
+
+        #[test]
+        fn retains_a_created_parent_reopen_refusal() {
+            let (directory, root) = root();
+            let artifact = target(&root, "created/leaf");
+            let mut prepared = PreparedArtifactParent::new(
+                &root,
+                &artifact,
+                root.setup
+                    .lock()
+                    .expect("the setup lock must remain healthy"),
+            );
+            let error = prepared
+                .open_or_create_parent_with_transition("created", &mut |created| {
+                    fs::remove_dir(created).expect("the just-created parent must remove");
+                    symlink("replacement", created)
+                        .expect("the replacement symbolic link must exist");
+                })
+                .expect_err("a replaced created parent must refuse reopening");
+            drop(prepared);
+
+            assert_eq!(
+                error,
+                ArtifactCause::Symlink {
+                    path: directory.path().join("created")
+                }
+            );
+        }
+
+        #[test]
+        fn retains_typed_poisoned_lock_refusals() {
+            let (_setup_directory, setup_root) = root();
+            let setup_target = target(&setup_root, "leaf");
+            let poisoned_setup = catch_unwind(AssertUnwindSafe(|| {
+                let _guard = setup_root
+                    .setup
+                    .lock()
+                    .expect("the setup lock must begin healthy");
+                panic!("poison setup")
+            }));
+            assert!(poisoned_setup.is_err());
+            let setup_error = setup_root
+                .prepare_parent(&setup_target)
+                .expect_err("the poisoned setup lock must refuse");
+
+            let (ledger_directory, ledger_root) = root();
+            let poisoned_ledger = catch_unwind(AssertUnwindSafe(|| {
+                let _guard = ledger_root
+                    .ledger
+                    .lock()
+                    .expect("the ledger lock must begin healthy");
+                panic!("poison ledger")
+            }));
+            assert!(poisoned_ledger.is_err());
+            let pin_error = ledger_root
+                .pin_parent(
+                    Path::new("parent"),
+                    &ledger_directory.path().join("parent"),
+                    &ledger_root.directory,
+                    ledger_root.identity,
+                    true,
+                )
+                .expect_err("the poisoned parent ledger must refuse pinning");
+            let forget_error = ledger_root
+                .forget_parent(Path::new("parent"), ledger_root.identity)
+                .expect_err("the poisoned parent ledger must refuse forgetting");
+
+            assert!(matches!(
+                setup_error,
+                ArtifactCause::Io {
+                    operation: "lock artifact setup",
+                    ..
+                }
+            ));
+            assert!(matches!(
+                pin_error,
+                ArtifactCause::Io {
+                    operation: "lock artifact parent ledger",
+                    ..
+                }
+            ));
+            assert!(forget_error.contains("poisoned"));
+        }
+
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "the rollback refusal witness constructs every recoverable state"
+        )]
+        fn retains_every_constructible_rollback_refusal() {
+            let (directory, root) = root();
+            let artifact = target(&root, "leaf");
+            let prepared = PreparedArtifactParent::new(
+                &root,
+                &artifact,
+                root.setup
+                    .lock()
+                    .expect("the setup lock must remain healthy"),
+            );
+            let display = directory.path().join("missing");
+            let missing_identity = CreatedArtifactEntry {
+                parent: root.directory.try_clone().expect("the root must clone"),
+                parent_identity: root.identity,
+                parent_display: directory.path().to_path_buf(),
+                name: "missing".to_owned(),
+                relative: PathBuf::from("missing"),
+                display: display.clone(),
+                identity: None,
+                directory: false,
+            };
+            let missing_entry = CreatedArtifactEntry {
+                parent: root.directory.try_clone().expect("the root must clone"),
+                parent_identity: root.identity,
+                parent_display: directory.path().to_path_buf(),
+                name: "missing".to_owned(),
+                relative: PathBuf::from("missing"),
+                display: display.clone(),
+                identity: Some(root.identity),
+                directory: false,
+            };
+            let foreign_parent = CreatedArtifactEntry {
+                parent: root.directory.try_clone().expect("the root must clone"),
+                parent_identity: different(root.identity),
+                parent_display: directory.path().to_path_buf(),
+                name: "missing".to_owned(),
+                relative: PathBuf::from("missing"),
+                display,
+                identity: Some(root.identity),
+                directory: false,
+            };
+
+            let unidentified = prepared
+                .rollback_entry(&missing_identity)
+                .expect_err("an unidentified created entry must refuse rollback");
+            let absent = prepared
+                .rollback_entry(&missing_entry)
+                .expect_err("an absent created entry must refuse rollback");
+            let foreign = prepared
+                .rollback_entry(&foreign_parent)
+                .expect_err("a foreign rollback parent must refuse");
+
+            let orphan_display = directory.path().join("orphan");
+            fs::create_dir_all(&orphan_display).expect("the orphan directory must exist");
+            fs::set_permissions(&orphan_display, fs::Permissions::from_mode(0o700))
+                .expect("the orphan directory must be owner-only");
+            let orphan_identity = artifact_identity(
+                &statat(&root.directory, "orphan", AtFlags::SYMLINK_NOFOLLOW)
+                    .expect("the orphan directory must inspect"),
+            );
+            let orphan = CreatedArtifactEntry {
+                parent: root.directory.try_clone().expect("the root must clone"),
+                parent_identity: root.identity,
+                parent_display: directory.path().to_path_buf(),
+                name: "orphan".to_owned(),
+                relative: PathBuf::from("orphan"),
+                display: orphan_display,
+                identity: Some(orphan_identity),
+                directory: true,
+            };
+            let forget = prepared
+                .rollback_entry(&orphan)
+                .expect_err("an unledgered removed parent must refuse forgetting");
+
+            let directory_as_leaf_display = directory.path().join("directory-as-leaf");
+            fs::create_dir_all(&directory_as_leaf_display)
+                .expect("the directory-shaped leaf must exist");
+            fs::set_permissions(
+                &directory_as_leaf_display,
+                fs::Permissions::from_mode(0o700),
+            )
+            .expect("the directory-shaped leaf must be owner-only");
+            let directory_as_leaf_identity = artifact_identity(
+                &statat(
+                    &root.directory,
+                    "directory-as-leaf",
+                    AtFlags::SYMLINK_NOFOLLOW,
+                )
+                .expect("the directory-shaped leaf must inspect"),
+            );
+            let directory_as_leaf = CreatedArtifactEntry {
+                parent: root.directory.try_clone().expect("the root must clone"),
+                parent_identity: root.identity,
+                parent_display: directory.path().to_path_buf(),
+                name: "directory-as-leaf".to_owned(),
+                relative: PathBuf::from("directory-as-leaf"),
+                display: directory_as_leaf_display,
+                identity: Some(directory_as_leaf_identity),
+                directory: false,
+            };
+            let unlink = prepared
+                .rollback_entry(&directory_as_leaf)
+                .expect_err("leaf removal flags must not remove a directory");
+            drop(prepared);
+
+            assert_eq!(unidentified.operation, "identify created artifact entry");
+            assert_eq!(absent.operation, "inspect created artifact entry");
+            assert_eq!(foreign.operation, "revalidate artifact rollback authority");
+            assert_eq!(forget.operation, "forget removed artifact parent");
+            assert_eq!(unlink.operation, "remove created artifact leaf");
+
+            let first = ArtifactRollbackRefusal {
+                operation: "first",
+                path: PathBuf::from("first"),
+                detail: "first".to_owned(),
+            };
+            let second = ArtifactRollbackRefusal {
+                operation: "second",
+                path: PathBuf::from("second"),
+                detail: "second".to_owned(),
+            };
+            let mut refusals = None;
+            push_rollback_refusal(&mut refusals, first.clone());
+            push_rollback_refusal(&mut refusals, second.clone());
+            let found = refusals.expect("the refusal sequence must be non-empty");
+
+            assert_eq!(found.head, first);
+            assert_eq!(found.tail, vec![second]);
+        }
+    }
+
+    #[cfg(not(unix))]
+    mod artifact_creation {
+        use crate::model::repository::AbsolutePath;
+        use crate::process::{ArtifactCause, OwnedArtifactRoot};
+
+        #[test]
+        fn refuses_without_unix_descriptor_confinement() {
+            let path = AbsolutePath::parse("/owned").expect("the owned root must parse");
+
+            let error =
+                OwnedArtifactRoot::open(path).expect_err("a non-Unix platform must fail closed");
+
+            assert_eq!(
+                error,
+                ArtifactCause::UnsupportedPlatform {
+                    operation: "open artifact root"
+                }
+            );
+        }
+    }
+
+    #[cfg(unix)]
     mod artifact_contract {
         use super::request;
         use crate::model::repository::{AbsolutePath, RepositoryPath};
         use crate::model::task::Observation;
         use crate::process::{
             ArtifactCause, ArtifactExecutor, ArtifactFailure, ArtifactRequest, ArtifactResult,
-            ChildResult, CompleteArtifact, Completion, Error, Executor, OwnedArtifactPath,
+            ChildResult, CompleteArtifact, Completion, Error, Executor, OwnedArtifactRoot,
             PartialArtifact,
         };
         use core::cell::RefCell;
@@ -1410,7 +4529,7 @@ mod tests {
         use core::slice::from_ref;
         use std::fs::{self, File};
         use std::io::Read as _;
-        use std::path::Path;
+        use std::os::unix::fs::PermissionsExt as _;
         use tempfile::{tempdir, tempfile};
 
         #[derive(Debug)]
@@ -1456,10 +4575,22 @@ mod tests {
 
         #[test]
         fn binds_complete_output_to_one_artifact_execution() {
-            let root = AbsolutePath::parse("/owned").expect("the owned root must parse");
+            let directory = tempdir().expect("the owned root must exist");
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                .expect("the owned root must be owner-only");
+            let root = AbsolutePath::parse(
+                directory
+                    .path()
+                    .to_str()
+                    .expect("the owned root path must be UTF-8"),
+            )
+            .expect("the owned root must parse");
+            let authority =
+                OwnedArtifactRoot::open(root.clone()).expect("the owned root descriptor must open");
             let relative = RepositoryPath::parse("lists/global.json")
                 .expect("the relative artifact path must parse");
-            let path = OwnedArtifactPath::new(&root, relative.clone());
+            let path = authority.bind(relative.clone());
+            let expected_path = directory.path().join("lists/global.json");
             let request = ArtifactRequest::new(
                 request("cargo", &["mutants", "--list", "--json"]),
                 path.clone(),
@@ -1489,17 +4620,11 @@ mod tests {
             assert_eq!(request.child().rendered(), "cargo mutants --list --json");
             assert_eq!(request.stdout().root(), &root);
             assert_eq!(request.stdout().relative(), &relative);
-            assert_eq!(
-                request.stdout().path(),
-                Path::new("/owned/lists/global.json")
-            );
+            assert_eq!(request.stdout().path(), expected_path);
             assert_eq!(request.limit().get(), 16 * 1024 * 1024);
             assert_eq!(ordinary, child);
             assert_eq!(result.child(), &child);
-            assert_eq!(
-                result.stdout().path(),
-                Path::new("/owned/lists/global.json")
-            );
+            assert_eq!(result.stdout().path(), expected_path);
             assert_eq!(result.stdout().total_bytes(), 7);
             assert_eq!(
                 result
@@ -1525,12 +4650,16 @@ mod tests {
         )]
         fn retains_the_open_artifact_when_its_path_is_replaced() {
             let owned = tempdir().expect("the owned root must build");
+            fs::set_permissions(owned.path(), fs::Permissions::from_mode(0o700))
+                .expect("the owned root must be owner-only");
             let root =
                 AbsolutePath::parse(owned.path().to_str().expect("the owned root must be UTF-8"))
                     .expect("the owned root must parse");
+            let authority =
+                OwnedArtifactRoot::open(root).expect("the owned root descriptor must open");
             let relative = RepositoryPath::parse("result.json")
                 .expect("the relative artifact path must parse");
-            let path = OwnedArtifactPath::new(&root, relative);
+            let path = authority.bind(relative);
             fs::write(path.path(), b"original").expect("the original artifact must exist");
             let reader = File::open(path.path()).expect("the original artifact must open");
             let artifact = CompleteArtifact::new(path, 8, reader);
@@ -1553,11 +4682,7 @@ mod tests {
 
         #[test]
         fn binds_a_post_spawn_refusal_to_complete_reaped_evidence() {
-            let root = AbsolutePath::parse("/owned").expect("the owned root must parse");
-            let path = OwnedArtifactPath::new(
-                &root,
-                RepositoryPath::parse("list.json").expect("the artifact path must parse"),
-            );
+            let (directory, path) = super::owned_path("list.json");
             let request = ArtifactRequest::new(
                 request("cargo", &["mutants", "--list", "--json"]),
                 path.clone(),
@@ -1580,7 +4705,7 @@ mod tests {
 
             assert_eq!(failure.request(), &request);
             assert_eq!(failure.child(), &child);
-            assert_eq!(failure.partial().path(), Path::new("/owned/list.json"));
+            assert_eq!(failure.partial().path(), directory.path().join("list.json"));
             assert_eq!(failure.partial().total_bytes(), 9);
             assert_eq!(
                 failure.cause(),
@@ -1690,12 +4815,12 @@ mod tests {
         clippy::std_instead_of_core,
         reason = "stable Rust exposes Cursor and the I/O traits through std"
     )]
+    #[cfg(unix)]
     mod artifact_stream {
         use super::request;
-        use crate::model::repository::{AbsolutePath, RepositoryPath};
         use crate::process::{
-            ArtifactBudget, ArtifactCause, ArtifactRequest, OwnedArtifactPath, artifact_chunk,
-            stream_artifact, stream_artifact_from, write_chunk,
+            ArtifactBudget, ArtifactCause, ArtifactRequest, artifact_chunk, stream_artifact,
+            stream_artifact_from, write_chunk,
         };
         use core::num::NonZeroU64;
         use core::sync::atomic::Ordering;
@@ -1807,12 +4932,10 @@ mod tests {
         }
 
         fn fixture(artifact_limit: u64, aggregate_limit: u64) -> (ArtifactRequest, ArtifactBudget) {
-            let root = AbsolutePath::parse("/owned").expect("the owned root must parse");
-            let relative =
-                RepositoryPath::parse("list.json").expect("the artifact path must parse");
+            let (_directory, path) = super::owned_path("list.json");
             let request = ArtifactRequest::new(
                 request("cargo", &["mutants", "--list", "--json"]),
-                OwnedArtifactPath::new(&root, relative),
+                path,
                 NonZeroU64::new(artifact_limit).expect("the artifact limit is non-zero"),
             );
             let budget = ArtifactBudget::new(
@@ -2123,24 +5246,20 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     mod error_source {
         use super::request;
-        use crate::model::repository::{AbsolutePath, RepositoryPath};
         use crate::model::task;
         use crate::model::task::Observation;
         use crate::process::{
             ArtifactCause, ArtifactFailure, ArtifactRequest, ChildResult, Completion, Error,
-            OwnedArtifactPath, PartialArtifact,
+            PartialArtifact,
         };
         use core::error::Error as _;
         use core::num::NonZeroU64;
 
         fn artifact_errors() -> [Error; 2] {
-            let root = AbsolutePath::parse("/owned").expect("the owned root must parse");
-            let path = OwnedArtifactPath::new(
-                &root,
-                RepositoryPath::parse("list.json").expect("the artifact path must parse"),
-            );
+            let (_directory, path) = super::owned_path("list.json");
             let request = ArtifactRequest::new(
                 request("cargo", &["mutants", "--list", "--json"]),
                 path.clone(),
@@ -2212,12 +5331,11 @@ mod tests {
 
     mod error_display {
         use super::request;
-        use crate::model::repository::{AbsolutePath, RepositoryPath};
         use crate::model::task;
         use crate::model::task::Observation;
         use crate::process::{
-            ArtifactCause, ArtifactFailure, ArtifactRequest, ChildResult, Completion, Error,
-            OwnedArtifactPath, PartialArtifact,
+            ArtifactCause, ArtifactFailure, ArtifactRequest, ArtifactRollbackRefusal, ChildResult,
+            Completion, Error, PartialArtifact,
         };
         use core::num::NonZeroU64;
 
@@ -2269,7 +5387,7 @@ mod tests {
         }
 
         #[test]
-        fn renders_every_closed_artifact_cause() {
+        fn renders_artifact_io_limit_and_path_causes() {
             let cases = [
                 (
                     ArtifactCause::Io {
@@ -2312,6 +5430,24 @@ mod tests {
                     },
                     "path component /owned/link is a symbolic link",
                 ),
+                (
+                    ArtifactCause::Existing {
+                        path: "/owned/list.json".into(),
+                    },
+                    "artifact leaf /owned/list.json already exists",
+                ),
+                (
+                    ArtifactCause::NotDirectory {
+                        path: "/owned/lists".into(),
+                    },
+                    "path component /owned/lists is not a directory",
+                ),
+                (
+                    ArtifactCause::UnownedParent {
+                        path: "/owned/lists".into(),
+                    },
+                    "path component /owned/lists is not owned by this invocation",
+                ),
             ];
 
             for (cause, expected) in cases {
@@ -2320,12 +5456,92 @@ mod tests {
         }
 
         #[test]
+        fn renders_artifact_authority_and_rollback_causes() {
+            let cases = [
+                (
+                    ArtifactCause::WrongType {
+                        path: "/owned/list.json".into(),
+                        expected: "regular file",
+                        actual: "directory",
+                    },
+                    "path component /owned/list.json must be regular file, not directory",
+                ),
+                (
+                    ArtifactCause::WrongOwner {
+                        path: "/owned".into(),
+                        expected: 41,
+                        actual: 42,
+                    },
+                    "path component /owned must be owned by 41, not 42",
+                ),
+                (
+                    ArtifactCause::WrongMode {
+                        path: "/owned".into(),
+                        expected: 0o700,
+                        actual: 0o755,
+                    },
+                    "path component /owned must have mode 0o700, not 0o755",
+                ),
+                (
+                    ArtifactCause::WrongLinkCount {
+                        path: "/owned/list.json".into(),
+                        expected: 1,
+                        actual: 2,
+                    },
+                    "path component /owned/list.json must have 1 link, not 2",
+                ),
+                (
+                    ArtifactCause::MissingCloseOnExec {
+                        path: "/owned/list.json".into(),
+                    },
+                    "artifact descriptor for /owned/list.json must be close-on-exec",
+                ),
+                (
+                    ArtifactCause::ForeignRoot {
+                        expected: "/owned".into(),
+                        actual: "/foreign".into(),
+                    },
+                    "artifact root /foreign differs from creator root /owned",
+                ),
+                (
+                    ArtifactCause::IdentityChanged {
+                        path: "/owned/lists".into(),
+                    },
+                    "path component /owned/lists changed filesystem identity",
+                ),
+                (
+                    ArtifactCause::UnsupportedPlatform {
+                        operation: "open artifact root",
+                    },
+                    "open artifact root requires Unix descriptor confinement",
+                ),
+                (
+                    ArtifactCause::Rollback {
+                        primary: Box::new(ArtifactCause::Io {
+                            operation: "setup",
+                            detail: "refused".to_owned(),
+                        }),
+                        first_refusal: ArtifactRollbackRefusal {
+                            operation: "remove created artifact parent",
+                            path: "/owned/lists".into(),
+                            detail: "directory not empty".to_owned(),
+                        },
+                        additional_refusals: Vec::new(),
+                    },
+                    "setup failed: refused; 1 descriptor-relative rollback operation(s) refused",
+                ),
+            ];
+
+            for (cause, expected) in cases {
+                assert_eq!(cause.to_string(), expected);
+            }
+        }
+
+        #[test]
+        #[cfg(unix)]
         fn distinguishes_setup_from_reaped_execution_refusals() {
-            let root = AbsolutePath::parse("/owned").expect("the owned root must parse");
-            let path = OwnedArtifactPath::new(
-                &root,
-                RepositoryPath::parse("list.json").expect("the artifact path must parse"),
-            );
+            let (directory, path) = super::owned_path("list.json");
+            let rendered_path = directory.path().join("list.json");
             let request = ArtifactRequest::new(
                 request("cargo", &["mutants", "--list", "--json"]),
                 path.clone(),
@@ -2353,11 +5569,17 @@ mod tests {
 
             assert_eq!(
                 setup.to_string(),
-                "cargo mutants --list --json could not prepare complete output at /owned/list.json: write failed: refused"
+                format!(
+                    "cargo mutants --list --json could not prepare complete output at {}: write failed: refused",
+                    rendered_path.display()
+                )
             );
             assert_eq!(
                 execution.to_string(),
-                "cargo mutants --list --json left 9 partial bytes at /owned/list.json: write failed: refused"
+                format!(
+                    "cargo mutants --list --json left 9 partial bytes at {}: write failed: refused",
+                    rendered_path.display()
+                )
             );
         }
     }

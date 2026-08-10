@@ -359,6 +359,7 @@ dependencies = [
  "fixture-harness",
  "proc-macro2",
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
  "syn 3.0.3",

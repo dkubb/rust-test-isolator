@@ -37,6 +37,8 @@ use fixture_harness as _;
 use proc_macro2 as _;
 #[cfg(test)]
 use proptest as _;
+#[cfg(unix)]
+use rustix as _;
 use serde as _;
 use serde_json as _;
 use syn as _;
