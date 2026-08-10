@@ -2270,12 +2270,42 @@ fn stream_io(operation: &'static str, source: &io::Error, total_bytes: u64) -> S
     }
 }
 
+/// One owned standard-output drain operation.
+type StdoutDrain<Output, Failure> =
+    Box<dyn FnOnce(&mut ChildStdout) -> Result<Output, Failure> + Send>;
+
+/// One standard-output refusal projection.
+type StdoutRefusal<Failure> = Box<dyn FnOnce(&ChildRequest, Failure) -> Error>;
+
+/// One successfully reaped child projection.
+type ChildProjection<Stdout, Output> = Box<dyn FnOnce(ExitStatus, Stdout, Capture) -> Output>;
+
 /// Runs one real child with an explicit standard-output retention
 /// bound and the ordinary diagnostic bound on standard error.
 fn execute_with_stdout_limit(
     request: &ChildRequest,
     stdout_limit: usize,
 ) -> Result<ChildResult, Error> {
+    execute_owned_child(
+        request,
+        Box::new(move |stdout| drain_capture_with_limit(stdout, stdout_limit)),
+        Box::new(captured_stdout_error),
+        Box::new(captured_child_result),
+    )
+}
+
+/// Runs one owned child through the sole command, drain, reap, and
+/// projection lifecycle.
+fn execute_owned_child<Stdout, StdoutFailure, Output>(
+    request: &ChildRequest,
+    drain_stdout: StdoutDrain<Stdout, StdoutFailure>,
+    refuse_stdout: StdoutRefusal<StdoutFailure>,
+    project: ChildProjection<Stdout, Output>,
+) -> Result<Output, Error>
+where
+    Stdout: Send,
+    StdoutFailure: Send,
+{
     let mut command = Command::new(&request.program);
     command
         .args(&request.arguments)
@@ -2291,17 +2321,31 @@ fn execute_with_stdout_limit(
         command: request.rendered(),
         detail: source.to_string(),
     })?;
-    drain_started_child(&mut child, request, stdout_limit)
+    drain_started_owned_child(&mut child, request, drain_stdout, refuse_stdout, project)
 }
 
-/// Drains and reaps one already-started child through its required pipes.
-fn drain_started_child(
+/// Drains and reaps one already-started child through the generic lifecycle.
+fn drain_started_owned_child<Stdout, StdoutFailure, Output>(
     child: &mut Child,
     request: &ChildRequest,
-    stdout_limit: usize,
-) -> Result<ChildResult, Error> {
-    let (stdout, stderr) = take_pipes(child, request)?;
-    finish_child(request, drain_child(child, stdout, stderr, stdout_limit))
+    drain_stdout: StdoutDrain<Stdout, StdoutFailure>,
+    refuse_stdout: StdoutRefusal<StdoutFailure>,
+    project: ChildProjection<Stdout, Output>,
+) -> Result<Output, Error>
+where
+    Stdout: Send,
+    StdoutFailure: Send,
+{
+    let (stdout, stderr) = match take_pipes(child, request) {
+        Ok(pipes) => pipes,
+        Err(error) => return Err(error),
+    };
+    finish_owned_child(
+        request,
+        drain_owned_child(child, stdout, stderr, drain_stdout),
+        refuse_stdout,
+        project,
+    )
 }
 
 /// Takes the two handles promised by one piped command while retaining
@@ -2353,9 +2397,9 @@ enum DrainFailure {
 
 /// Both joined drains plus the reaped child state.
 #[derive(Debug)]
-struct DrainedChild {
+struct DrainedChild<Stdout = Capture, StdoutFailure = DrainFailure> {
     /// The standard-output drain.
-    stdout: Result<Result<Capture, DrainFailure>, LifecycleFailure>,
+    stdout: Result<Result<Stdout, StdoutFailure>, LifecycleFailure>,
     /// The standard-error drain.
     stderr: Result<Result<Capture, DrainFailure>, LifecycleFailure>,
     /// The reaped status or the exact wait refusal.
@@ -2375,17 +2419,23 @@ struct LifecycleFailure {
 
 /// Drains both child pipes concurrently, then reaps and joins before
 /// returning any evidence.
-fn drain_child(
+fn drain_owned_child<Stdout, StdoutFailure, StdoutReader, StderrReader>(
     child: &mut Child,
-    mut stdout: impl Read + Send,
-    mut stderr: impl Read + Send,
-    stdout_limit: usize,
-) -> DrainedChild {
+    mut stdout: StdoutReader,
+    mut stderr: StderrReader,
+    drain_stdout: impl FnOnce(&mut StdoutReader) -> Result<Stdout, StdoutFailure> + Send,
+) -> DrainedChild<Stdout, StdoutFailure>
+where
+    Stdout: Send,
+    StdoutFailure: Send,
+    StdoutReader: Read + Send,
+    StderrReader: Read + Send,
+{
     thread::scope(|scope| {
         let (sender, receiver) = mpsc::channel::<DrainMessage>();
         let stdout_sender = sender.clone();
         let stdout_thread = scope.spawn(move || {
-            let result = drain_capture_with_limit(&mut stdout, stdout_limit);
+            let result = drain_stdout(&mut stdout);
             drop(stdout_sender.send(DrainMessage::Stdout {
                 failed: result.is_err(),
             }));
@@ -2479,11 +2529,11 @@ fn wait_result(
 }
 
 /// Converts one scoped drain join into a typed stream state.
-fn join_result(
-    result: thread::Result<Result<Capture, DrainFailure>>,
+fn join_result<Output, Failure>(
+    result: thread::Result<Result<Output, Failure>>,
     operation: &'static str,
     stream: &'static str,
-) -> Result<Result<Capture, DrainFailure>, LifecycleFailure> {
+) -> Result<Result<Output, Failure>, LifecycleFailure> {
     result.map_err(|_panic| LifecycleFailure {
         operation,
         detail: format!("the {stream} drain panicked"),
@@ -2512,9 +2562,13 @@ fn fail_started_child(
     lifecycle_error(request, final_failure)
 }
 
-/// Converts joined stream evidence into the sole child result or
-/// typed refusal.
-fn finish_child(request: &ChildRequest, drained: DrainedChild) -> Result<ChildResult, Error> {
+/// Converts one generic joined child into its sole result or typed refusal.
+fn finish_owned_child<Stdout, StdoutFailure, Output>(
+    request: &ChildRequest,
+    drained: DrainedChild<Stdout, StdoutFailure>,
+    refuse_stdout: impl FnOnce(&ChildRequest, StdoutFailure) -> Error,
+    project: impl FnOnce(ExitStatus, Stdout, Capture) -> Output,
+) -> Result<Output, Error> {
     let DrainedChild {
         stdout,
         stderr,
@@ -2523,16 +2577,37 @@ fn finish_child(request: &ChildRequest, drained: DrainedChild) -> Result<ChildRe
     } = drained;
     let stdout_result = stdout.map_err(|failure| lifecycle_error(request, failure))?;
     let stderr_result = stderr.map_err(|failure| lifecycle_error(request, failure))?;
-    let stdout_capture = stdout_result.map_err(|failure| drain_error(request, failure, true))?;
+    let stdout_evidence = stdout_result.map_err(|failure| refuse_stdout(request, failure))?;
     let stderr_capture = stderr_result.map_err(|failure| drain_error(request, failure, false))?;
     if let Some(failure) = lifecycle {
         return Err(lifecycle_error(request, failure));
     }
     let reaped_status = status.map_err(|failure| lifecycle_error(request, failure))?;
-    Ok(ChildResult {
-        completion: completion_of(reaped_status.code(), signal_of(reaped_status)),
-        observation: Observation::captured(stdout_capture, stderr_capture),
-    })
+    Ok(project(reaped_status, stdout_evidence, stderr_capture))
+}
+
+/// Projects the ordinary bounded stream evidence into one child result.
+fn captured_child_result(status: ExitStatus, stdout: Capture, stderr: Capture) -> ChildResult {
+    ChildResult {
+        completion: completion_of(status.code(), signal_of(status)),
+        observation: Observation::captured(stdout, stderr),
+    }
+}
+
+/// Converts an ordinary standard-output drain refusal into a child error.
+fn captured_stdout_error(request: &ChildRequest, failure: DrainFailure) -> Error {
+    drain_error(request, failure, true)
+}
+
+/// Exercises the captured-output projection against explicit lifecycle states.
+#[cfg(test)]
+fn finish_child(request: &ChildRequest, drained: DrainedChild) -> Result<ChildResult, Error> {
+    finish_owned_child(
+        request,
+        drained,
+        captured_stdout_error,
+        captured_child_result,
+    )
 }
 
 /// Converts one stream-specific refusal into the public child error.
@@ -5690,8 +5765,9 @@ mod tests {
         use crate::model::task::{Capture, FailedExit, MAX_CAPTURE_BYTES, Observation};
         use crate::process::{
             ChildRequest, ChildResult, Completion, DrainFailure, DrainedChild, Error,
-            Executor as _, LifecycleFailure, ProcessExecutor, StdoutCapture, drain_capture,
-            drain_capture_from, drain_child, drain_started_child, finish_child, record_lifecycle,
+            Executor as _, LifecycleFailure, ProcessExecutor, StdoutCapture, captured_child_result,
+            captured_stdout_error, drain_capture, drain_capture_from, drain_capture_with_limit,
+            drain_owned_child, drain_started_owned_child, finish_child, record_lifecycle,
             request_child_stop, wait_result,
         };
         use core::num::NonZeroU8;
@@ -5782,8 +5858,14 @@ mod tests {
                 .spawn()
                 .expect("the child witness must start");
 
-            let error = drain_started_child(&mut child, &probe, MAX_CAPTURE_BYTES)
-                .expect_err("a missing stdout pipe must refuse");
+            let error = drain_started_owned_child(
+                &mut child,
+                &probe,
+                Box::new(move |stdout| drain_capture_with_limit(stdout, MAX_CAPTURE_BYTES)),
+                Box::new(captured_stdout_error),
+                Box::new(captured_child_result),
+            )
+            .expect_err("a missing stdout pipe must refuse");
 
             assert!(
                 matches!(
@@ -5805,8 +5887,14 @@ mod tests {
                 .spawn()
                 .expect("the child witness must start");
 
-            let error = drain_started_child(&mut child, &probe, MAX_CAPTURE_BYTES)
-                .expect_err("a missing stderr pipe must refuse");
+            let error = drain_started_owned_child(
+                &mut child,
+                &probe,
+                Box::new(move |stdout| drain_capture_with_limit(stdout, MAX_CAPTURE_BYTES)),
+                Box::new(captured_stdout_error),
+                Box::new(captured_child_result),
+            )
+            .expect_err("a missing stderr pipe must refuse");
 
             assert!(
                 matches!(
@@ -5828,11 +5916,11 @@ mod tests {
                 .spawn()
                 .expect("the child witness must start");
 
-            let drained = drain_child(
+            let drained = drain_owned_child(
                 &mut child,
                 RefusingReader,
                 io::Cursor::new(Vec::new()),
-                MAX_CAPTURE_BYTES,
+                move |stdout| drain_capture_with_limit(stdout, MAX_CAPTURE_BYTES),
             );
             let error = finish_child(&probe, drained).expect_err("the read refusal must propagate");
 
@@ -5850,11 +5938,11 @@ mod tests {
                 .spawn()
                 .expect("the child witness must start");
 
-            let drained = drain_child(
+            let drained = drain_owned_child(
                 &mut child,
                 PanickingReader,
                 io::Cursor::new(Vec::new()),
-                MAX_CAPTURE_BYTES,
+                move |stdout| drain_capture_with_limit(stdout, MAX_CAPTURE_BYTES),
             );
             let error = finish_child(&probe, drained).expect_err("the join refusal must propagate");
 
