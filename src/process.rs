@@ -177,6 +177,12 @@ pub enum Error {
         /// The complete request, cause, child, and partial artifact evidence.
         failure: Box<ArtifactFailure>,
     },
+    /// A reaped child left a generated artifact that could not enter the
+    /// complete-artifact boundary.
+    GeneratedArtifact {
+        /// The exact request, cause, and reaped child evidence.
+        failure: Box<GeneratedArtifactFailure>,
+    },
     /// The child could not be started.
     Spawn {
         /// The rendered command.
@@ -245,6 +251,13 @@ impl fmt::Display for Error {
                 failure.partial().path().display(),
                 failure.cause()
             ),
+            Self::GeneratedArtifact { failure } => write!(
+                f,
+                "{} left an invalid generated artifact at {}: {}",
+                failure.request().child().rendered(),
+                failure.request().output().path().display(),
+                failure.cause()
+            ),
             Self::Spawn { command, detail } => {
                 write!(f, "{command} could not run: {detail}")
             }
@@ -277,6 +290,7 @@ impl error::Error for Error {
             Self::Capture { source, .. } => Some(source),
             Self::ArtifactExecution { .. }
             | Self::ArtifactSetup { .. }
+            | Self::GeneratedArtifact { .. }
             | Self::Spawn { .. }
             | Self::ReadStdout { .. }
             | Self::ReadStderr { .. }
@@ -1940,6 +1954,74 @@ impl CompleteArtifact {
     }
 }
 
+/// One reaped child and the artifact it generated under an owned root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedArtifactRequest {
+    /// The exact child that generated the artifact.
+    child: ChildRequest,
+    /// The invocation-owned generated artifact path.
+    output: OwnedArtifactPath,
+    /// The maximum complete artifact size.
+    limit: NonZeroU64,
+}
+
+impl GeneratedArtifactRequest {
+    /// The exact child that generated the artifact.
+    #[inline]
+    #[must_use]
+    pub const fn child(&self) -> &ChildRequest {
+        &self.child
+    }
+
+    /// The invocation-owned generated artifact path.
+    #[inline]
+    #[must_use]
+    pub const fn output(&self) -> &OwnedArtifactPath {
+        &self.output
+    }
+
+    /// The maximum complete artifact size in bytes.
+    #[inline]
+    #[must_use]
+    pub const fn limit(&self) -> NonZeroU64 {
+        self.limit
+    }
+}
+
+/// One generated-artifact refusal after the child was reaped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedArtifactFailure {
+    /// The exact generated-artifact request.
+    request: GeneratedArtifactRequest,
+    /// The typed primary refusal.
+    cause: ArtifactCause,
+    /// The unchanged reaped child evidence.
+    child: ChildResult,
+}
+
+impl GeneratedArtifactFailure {
+    /// The exact request that produced the refused artifact.
+    #[inline]
+    #[must_use]
+    pub const fn request(&self) -> &GeneratedArtifactRequest {
+        &self.request
+    }
+
+    /// The typed primary refusal.
+    #[inline]
+    #[must_use]
+    pub const fn cause(&self) -> &ArtifactCause {
+        &self.cause
+    }
+
+    /// The unchanged reaped child evidence.
+    #[inline]
+    #[must_use]
+    pub const fn child(&self) -> &ChildResult {
+        &self.child
+    }
+}
+
 /// One child result plus its complete standard-output artifact.
 #[derive(Debug)]
 pub struct ArtifactResult {
@@ -2057,6 +2139,22 @@ impl ProcessArtifactExecutor {
         limit: NonZeroU64,
     ) -> ArtifactRequest {
         ArtifactRequest::new(child, self.root.bind(stdout), limit)
+    }
+
+    /// Binds one child-generated output to this executor's exact root.
+    #[inline]
+    #[must_use]
+    pub fn generated_request(
+        &self,
+        child: ChildRequest,
+        output: RepositoryPath,
+        limit: NonZeroU64,
+    ) -> GeneratedArtifactRequest {
+        GeneratedArtifactRequest {
+            child,
+            output: self.root.bind(output),
+            limit,
+        }
     }
 }
 
@@ -5250,14 +5348,16 @@ mod tests {
     #[cfg(unix)]
     mod artifact_contract {
         use super::request;
+        use crate::failure::FailureClass;
         use crate::model::repository::{AbsolutePath, RepositoryPath};
         use crate::model::task::Observation;
         use crate::process::{
             ArtifactCause, ArtifactExecutor, ArtifactFailure, ArtifactRequest, ArtifactResult,
-            ChildResult, CompleteArtifact, Completion, Error, Executor, OwnedArtifactRoot,
-            PartialArtifact,
+            ChildResult, CompleteArtifact, Completion, Error, Executor, GeneratedArtifactFailure,
+            OwnedArtifactRoot, PartialArtifact, ProcessArtifactExecutor,
         };
         use core::cell::RefCell;
+        use core::error::Error as _;
         use core::num::NonZeroU64;
         use core::slice::from_ref;
         use std::fs::{self, File};
@@ -5447,6 +5547,76 @@ mod tests {
                     observed: Some(17),
                 }
             );
+        }
+
+        #[test]
+        fn binds_generated_output_to_one_root_and_reaped_failure() {
+            let directory = tempdir().expect("the owned root must exist");
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                .expect("the owned root must be owner-only");
+            let root = AbsolutePath::parse(
+                directory
+                    .path()
+                    .to_str()
+                    .expect("the owned root path must be UTF-8"),
+            )
+            .expect("the owned root must parse");
+            let first = ProcessArtifactExecutor::new(
+                root.clone(),
+                NonZeroU64::new(64).expect("the aggregate limit is non-zero"),
+            )
+            .expect("the first executor must open the owned root");
+            let second = ProcessArtifactExecutor::new(
+                root,
+                NonZeroU64::new(64).expect("the aggregate limit is non-zero"),
+            )
+            .expect("the second executor must open the same physical root");
+            let child = request("cargo", &["mutants"]);
+            let relative = RepositoryPath::parse("tasks/outcomes.json")
+                .expect("the generated path must parse");
+            let limit = NonZeroU64::new(32).expect("the local limit is non-zero");
+            let generated = first.generated_request(child.clone(), relative.clone(), limit);
+            let same_root = first.request(child.clone(), relative.clone(), limit);
+            let foreign = second.generated_request(child, relative.clone(), limit);
+            let reaped = ChildResult {
+                completion: Completion::Succeeded,
+                observation: Observation::blank(),
+            };
+            let failure = GeneratedArtifactFailure {
+                request: generated.clone(),
+                cause: ArtifactCause::Limit {
+                    limit: 32,
+                    observed: Some(33),
+                },
+                child: reaped.clone(),
+            };
+            let error = Error::GeneratedArtifact {
+                failure: Box::new(failure.clone()),
+            };
+
+            assert_eq!(generated.child().rendered(), "cargo mutants");
+            assert_eq!(generated.output(), same_root.stdout());
+            assert_eq!(generated.output().relative(), &relative);
+            assert_eq!(generated.limit(), limit);
+            assert_ne!(generated.output(), foreign.output());
+            assert_eq!(failure.request(), &generated);
+            assert_eq!(
+                failure.cause(),
+                &ArtifactCause::Limit {
+                    limit: 32,
+                    observed: Some(33)
+                }
+            );
+            assert_eq!(failure.child(), &reaped);
+            assert_eq!(error.class(), FailureClass::Tooling);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "cargo mutants left an invalid generated artifact at {}: artifact limit 32 was exceeded at 33",
+                    generated.output().path().display()
+                )
+            );
+            assert!(error.source().is_none());
         }
 
         #[test]
