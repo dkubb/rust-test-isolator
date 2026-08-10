@@ -58,6 +58,7 @@ use crate::cli::Mode;
 use crate::failure::FailureClass;
 use crate::model::contract::{ContractSet, Property, TestClass, Unit};
 use crate::model::function::{FunctionKey, TargetFunction};
+use crate::model::mutation::MutationCandidate;
 use crate::model::repository::RepositorySnapshot;
 use core::error;
 use core::fmt;
@@ -1133,6 +1134,71 @@ impl UncoveredItems {
     }
 }
 
+/// Why one exact planned mutant fails its test class.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the ratified policy closes the three gating mutation states"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MutationFailureKind {
+    /// The selected contracts did not catch the mutant.
+    Surviving,
+    /// The explicit per-mutant budget expired.
+    TimedOut,
+    /// The structurally valid report omitted the planned mutant.
+    Unaccounted,
+}
+
+impl MutationFailureKind {
+    /// The stable evidence name for this failure kind.
+    #[inline]
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Surviving => "surviving",
+            Self::TimedOut => "timed-out",
+            Self::Unaccounted => "unaccounted",
+        }
+    }
+}
+
+/// One exact planned mutant and its gating state.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "a finding is exactly one structured candidate and one closed kind"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutationFailure {
+    /// The complete structured candidate identity.
+    pub candidate: MutationCandidate,
+    /// Why this candidate fails the class.
+    pub kind: MutationFailureKind,
+}
+
+/// A constructively non-empty collection of mutation failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutationFailures {
+    /// The required first exact finding.
+    first: MutationFailure,
+    /// Any remaining surviving, timed-out, or unaccounted findings.
+    rest: Vec<MutationFailure>,
+}
+
+impl MutationFailures {
+    /// Builds one non-empty collection from a required finding.
+    #[inline]
+    #[must_use]
+    pub const fn new(first: MutationFailure, rest: Vec<MutationFailure>) -> Self {
+        Self { first, rest }
+    }
+
+    /// Every exact finding, beginning with the required first item.
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = &MutationFailure> {
+        once(&self.first).chain(&self.rest)
+    }
+}
+
 /// Why one task failed (IDEA Sections 5.4 through 5.6).
 ///
 /// Every counted reason carries a non-zero count, and coverage holds
@@ -1168,15 +1234,10 @@ pub enum TaskFailure {
         /// Every exact item that did not execute.
         findings: UncoveredItems,
     },
-    /// Mutants attributed to the target survived.
-    SurvivingMutants {
-        /// The number of surviving mutants.
-        count: NonZeroU32,
-    },
-    /// Planned mutants reached no terminal outcome.
-    UnaccountedMutants {
-        /// The number of unaccounted mutants.
-        count: NonZeroU32,
+    /// Exact planned mutants violated the class policy.
+    MutationFailures {
+        /// Every surviving, timed-out, or unaccounted candidate.
+        findings: Box<MutationFailures>,
     },
 }
 
@@ -1191,8 +1252,7 @@ impl TaskFailure {
             | Self::ZeroTestsSelected
             | Self::SkippedRequiredTests { .. }
             | Self::UncoveredItems { .. }
-            | Self::SurvivingMutants { .. }
-            | Self::UnaccountedMutants { .. } => FailureClass::Verification,
+            | Self::MutationFailures { .. } => FailureClass::Verification,
         }
     }
 
@@ -1206,8 +1266,7 @@ impl TaskFailure {
             Self::SkippedRequiredTests { .. } => "skipped-required-tests",
             Self::RunnerFailure { .. } => "runner-failure",
             Self::UncoveredItems { .. } => "uncovered-items",
-            Self::SurvivingMutants { .. } => "surviving-mutants",
-            Self::UnaccountedMutants { .. } => "unaccounted-mutants",
+            Self::MutationFailures { .. } => "mutation-failures",
         }
     }
 }
@@ -2048,8 +2107,6 @@ mod tests {
                     TaskFailure::SkippedRequiredTests { count: count() }.name(),
                     runner.name(),
                     TaskFailure::UncoveredItems { findings }.name(),
-                    TaskFailure::SurvivingMutants { count: count() }.name(),
-                    TaskFailure::UnaccountedMutants { count: count() }.name(),
                 ],
                 [
                     "child-exit",
@@ -2057,8 +2114,6 @@ mod tests {
                     "skipped-required-tests",
                     "runner-failure",
                     "uncovered-items",
-                    "surviving-mutants",
-                    "unaccounted-mutants",
                 ]
             );
             assert_eq!(runner.class(), FailureClass::Tooling);
@@ -2697,15 +2752,13 @@ mod tests {
             FailedExit, Observation, RunSummary, SourceLocation, SourcePosition, Task, TaskFailure,
             TaskOutcome, TaskScope, TerminalState, UncoveredItem, UncoveredItems, Withheld,
         };
-        use core::num::{NonZeroU8, NonZeroU32};
+        use core::num::NonZeroU8;
 
         /// A failing terminal state carrying a non-zero count.
         fn failed() -> TerminalState {
             TerminalState::Failed {
                 observation: observation(),
-                failure: TaskFailure::SurvivingMutants {
-                    count: NonZeroU32::new(1).expect("one is positive"),
-                },
+                failure: TaskFailure::ZeroTestsSelected,
             }
         }
 

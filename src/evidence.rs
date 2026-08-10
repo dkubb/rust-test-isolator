@@ -57,12 +57,13 @@ use crate::cli::Mode;
 use crate::evidence::digest::{Digest, Encoder};
 use crate::evidence::json::{Key, KnownKey, Object, Value};
 use crate::model::function::TargetFunction;
+use crate::model::mutation::MutationCandidate;
 use crate::model::repository::RepositorySnapshot;
 use crate::model::selector::{Selector, SelectorKind};
 use crate::model::task::{
-    Capture, CoverageClaim, CoverageDimension, JobLimit, Observation, RunSummary, SourceLocation,
-    SourcePosition, TaskFailure, TaskOutcome, TaskScope, TerminalState, UncoveredItem,
-    UncoveredItems,
+    Capture, CoverageClaim, CoverageDimension, JobLimit, MutationFailure, MutationFailures,
+    Observation, RunSummary, SourceLocation, SourcePosition, TaskFailure, TaskOutcome, TaskScope,
+    TerminalState, UncoveredItem, UncoveredItems,
 };
 use core::error;
 use core::fmt;
@@ -742,13 +743,17 @@ fn failed(failure: &TaskFailure) -> Value {
         TaskFailure::ChildExit { exit } => {
             entries.push((KnownKey::Exit.into(), Value::Text(exit.to_string())));
         }
-        TaskFailure::SkippedRequiredTests { count }
-        | TaskFailure::SurvivingMutants { count }
-        | TaskFailure::UnaccountedMutants { count } => {
+        TaskFailure::SkippedRequiredTests { count } => {
             entries.push((
                 KnownKey::Count.into(),
                 Value::Number(u64::from(count.get())),
             ));
+        }
+        TaskFailure::MutationFailures { findings } => {
+            let item_count = findings.iter().count();
+            let count = u64::try_from(item_count).unwrap_or(u64::MAX);
+            entries.push((KnownKey::Count.into(), Value::Number(count)));
+            entries.push((KnownKey::Items.into(), mutation_failures(findings)));
         }
         TaskFailure::UncoveredItems { findings } => {
             entries.push((
@@ -766,6 +771,55 @@ fn failed(failure: &TaskFailure) -> Value {
         TaskFailure::ZeroTestsSelected => {}
     }
     Value::Object(Object::from_known(entries))
+}
+
+/// Every exact mutation failure's structured evidence.
+fn mutation_failures(findings: &MutationFailures) -> Value {
+    Value::Array(findings.iter().map(mutation_failure).collect())
+}
+
+/// One exact mutation candidate and gating state.
+fn mutation_failure(finding: &MutationFailure) -> Value {
+    let candidate = &finding.candidate;
+    Value::Object(Object::from_known(vec![
+        (KnownKey::Candidate.into(), mutation_candidate(candidate)),
+        (
+            KnownKey::Kind.into(),
+            Value::Text(finding.kind.name().to_owned()),
+        ),
+    ]))
+}
+
+/// One complete structured cargo-mutants candidate identity.
+fn mutation_candidate(candidate: &MutationCandidate) -> Value {
+    let (package, file, function, function_span) = candidate.attribution();
+    let (return_type, replacement, genre) = candidate.evidence();
+    Value::Object(Object::from_known(vec![
+        (KnownKey::File.into(), Value::Text(file.to_string())),
+        (KnownKey::Function.into(), Value::Text(function.to_string())),
+        (
+            KnownKey::FunctionSpan.into(),
+            source_location(function_span),
+        ),
+        (KnownKey::Genre.into(), Value::Text(genre.to_owned())),
+        (
+            KnownKey::MutationSpan.into(),
+            source_location(candidate.mutation_span()),
+        ),
+        (
+            KnownKey::Name.into(),
+            Value::Text(candidate.name().to_owned()),
+        ),
+        (KnownKey::Package.into(), Value::Text(package.to_string())),
+        (
+            KnownKey::Replacement.into(),
+            Value::Text(replacement.to_owned()),
+        ),
+        (
+            KnownKey::ReturnType.into(),
+            Value::Text(return_type.to_owned()),
+        ),
+    ]))
 }
 
 /// Every exact uncovered item's structured evidence.
@@ -1315,15 +1369,11 @@ mod tests {
         }
 
         #[test]
-        fn renders_each_counted_failure() {
+        fn renders_a_counted_test_failure() {
             let count = NonZeroU32::new(2).expect("two is positive");
-            for failure in [
-                TaskFailure::SkippedRequiredTests { count },
-                TaskFailure::SurvivingMutants { count },
-                TaskFailure::UnaccountedMutants { count },
-            ] {
-                assert!(rendered(&failure).contains("\"count\":2"));
-            }
+            let failure = TaskFailure::SkippedRequiredTests { count };
+
+            assert!(rendered(&failure).contains("\"count\":2"));
         }
 
         #[test]
@@ -1367,12 +1417,17 @@ mod tests {
         use crate::evidence::{Error, Event, Run, SchemaVersion};
         use crate::failure::FailureClass;
         use crate::model::contract::{Property, Unit};
-        use crate::model::repository::{RepositorySnapshot, ToolName, ToolVersions};
+        use crate::model::function::{Identifier, PackageName};
+        use crate::model::mutation::MutationCandidate;
+        use crate::model::repository::{
+            RepositoryPath, RepositorySnapshot, ToolName, ToolVersions,
+        };
         use crate::model::selector::Selector;
         use crate::model::task::{
-            BranchSide, Capture, CoverageClaim, CoverageDimension, Diagnostic, Observation,
-            RunSummary, SourceLocation, SourcePosition, Task, TaskFailure, TaskOutcome, TaskScope,
-            TerminalState, UncoveredItem, UncoveredItems, Withheld,
+            BranchSide, Capture, CoverageClaim, CoverageDimension, Diagnostic, MutationFailure,
+            MutationFailureKind, MutationFailures, Observation, RunSummary, SourceLocation,
+            SourcePosition, Task, TaskFailure, TaskOutcome, TaskScope, TerminalState,
+            UncoveredItem, UncoveredItems, Withheld,
         };
         use core::num::NonZeroUsize;
 
@@ -1409,6 +1464,21 @@ mod tests {
                 SourcePosition::new(end.0, end.1).expect("the fixture end must build"),
             )
             .expect("the fixture location must build")
+        }
+
+        /// One exact structured mutation candidate at the given line.
+        fn mutant(name: &str, line: u64) -> MutationCandidate {
+            MutationCandidate::new(
+                RepositoryPath::parse("alpha/src/lib.rs").expect("the path must parse"),
+                Identifier::parse("double").expect("the function must parse"),
+                location((1, 1), (9, 2)),
+                "FnValue".to_owned(),
+                location((line, 5), (line, 6)),
+                name.to_owned(),
+                PackageName::parse("alpha").expect("the package must parse"),
+                "0".to_owned(),
+                "-> u64".to_owned(),
+            )
         }
 
         /// One coverage snapshot carrying exact stable and nightly probes.
@@ -1838,6 +1908,55 @@ mod tests {
                 ],
                 "one self-contained event must bind exact findings to their function and class"
             );
+        }
+
+        #[test]
+        fn mutation_failure_evidence_retains_all_exact_kinds_in_order() {
+            let expected = [
+                ("survivor", 2, MutationFailureKind::Surviving),
+                ("timeout", 3, MutationFailureKind::TimedOut),
+                ("missing", 4, MutationFailureKind::Unaccounted),
+            ];
+            let items = expected.map(|(name, line, kind)| MutationFailure {
+                candidate: mutant(name, line),
+                kind,
+            });
+            let [first, second, third] = items;
+            let failure = TaskFailure::MutationFailures {
+                findings: Box::new(MutationFailures::new(first, vec![second, third])),
+            };
+
+            let rendered = failed(&failure).render();
+            let document: serde_json::Value =
+                serde_json::from_str(&rendered).expect("the evidence must parse");
+
+            assert_eq!(
+                document
+                    .pointer("/count")
+                    .and_then(serde_json::Value::as_u64),
+                Some(3)
+            );
+            for (index, (name, line, kind)) in expected.into_iter().enumerate() {
+                let field = |suffix: &str| format!("/items/{index}/{suffix}");
+                let text = |suffix: &str| {
+                    document
+                        .pointer(&field(suffix))
+                        .and_then(serde_json::Value::as_str)
+                };
+                assert_eq!(text("kind"), Some(kind.name()));
+                assert_eq!(text("candidate/name"), Some(name));
+                assert_eq!(text("candidate/package"), Some("alpha"));
+                assert_eq!(text("candidate/file"), Some("alpha/src/lib.rs"));
+                assert_eq!(text("candidate/function"), Some("double"));
+                assert_eq!(text("candidate/replacement"), Some("0"));
+                assert_eq!(text("candidate/return_type"), Some("-> u64"));
+                assert_eq!(
+                    document
+                        .pointer(&field("candidate/mutation_span/start/line"))
+                        .and_then(serde_json::Value::as_u64),
+                    Some(line)
+                );
+            }
         }
 
         #[test]

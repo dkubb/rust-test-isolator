@@ -113,6 +113,8 @@ pub(super) enum KnownKey {
     Boundary,
     /// The Cargo target name.
     CargoTarget,
+    /// One structured mutation candidate.
+    Candidate,
     /// One contract class.
     Class,
     /// The current checkout tree.
@@ -145,10 +147,16 @@ pub(super) enum KnownKey {
     Failure,
     /// One broad task failure class.
     FailureClass,
+    /// One function name.
+    Function,
     /// One function kind.
     FunctionKind,
+    /// One complete function source span.
+    FunctionSpan,
     /// The number of generated functions unioned into a claim.
     GeneratedFunctionCount,
+    /// One cargo-mutants operator genre.
+    Genre,
     /// The recorded head commit.
     Head,
     /// The requested concurrency.
@@ -163,6 +171,8 @@ pub(super) enum KnownKey {
     Mode,
     /// One module path.
     ModulePath,
+    /// One exact mutated source span.
+    MutationSpan,
     /// One tool name.
     Name,
     /// One task observation.
@@ -175,8 +185,12 @@ pub(super) enum KnownKey {
     Prefix,
     /// One retained stream prefix.
     Retained,
+    /// One mutation replacement text.
+    Replacement,
     /// One exact tool's reported executable name.
     ReportedName,
+    /// One function return type rendering.
+    ReturnType,
     /// The deterministic run identity.
     RunId,
     /// The evidence schema version.
@@ -238,6 +252,7 @@ impl From<KnownKey> for Key {
             KnownKey::Build => "build",
             KnownKey::Boundary => "boundary",
             KnownKey::CargoTarget => "cargo_target",
+            KnownKey::Candidate => "candidate",
             KnownKey::Class => "class",
             KnownKey::Checkout => "checkout",
             KnownKey::Count => "count",
@@ -254,8 +269,11 @@ impl From<KnownKey> for Key {
             KnownKey::File => "file",
             KnownKey::Failure => "failure",
             KnownKey::FailureClass => "failure_class",
+            KnownKey::Function => "function",
             KnownKey::FunctionKind => "function_kind",
+            KnownKey::FunctionSpan => "function_span",
             KnownKey::GeneratedFunctionCount => "generated_function_count",
+            KnownKey::Genre => "genre",
             KnownKey::Head => "head",
             KnownKey::Jobs => "jobs",
             KnownKey::Kind => "kind",
@@ -263,13 +281,16 @@ impl From<KnownKey> for Key {
             KnownKey::Location => "location",
             KnownKey::Mode => "mode",
             KnownKey::ModulePath => "module_path",
+            KnownKey::MutationSpan => "mutation_span",
             KnownKey::Name => "name",
             KnownKey::Observation => "observation",
             KnownKey::Items => "items",
             KnownKey::Package => "package",
             KnownKey::Prefix => "prefix",
             KnownKey::Retained => "retained",
+            KnownKey::Replacement => "replacement",
             KnownKey::ReportedName => "reported_name",
+            KnownKey::ReturnType => "return_type",
             KnownKey::RunId => "run_id",
             KnownKey::SchemaVersion => "schema_version",
             KnownKey::Selector => "selector",

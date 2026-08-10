@@ -4,7 +4,6 @@
     clippy::arbitrary_source_item_ordering,
     clippy::implicit_return,
     clippy::module_name_repetitions,
-    clippy::single_call_fn,
     reason = "the model follows validation order and expression-tail conventions"
 )]
 
@@ -45,6 +44,13 @@ impl MutationCandidate {
     #[expect(
         clippy::too_many_arguments,
         reason = "all structured schema fields form one indivisible mutant identity"
+    )]
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::single_call_fn,
+            reason = "the schema boundary is the sole builder"
+        )
     )]
     pub(crate) const fn new(
         file: RepositoryPath,
