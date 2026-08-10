@@ -146,37 +146,6 @@ pub enum Error {
         /// The complete request, cause, child, and partial artifact evidence.
         failure: Box<ArtifactFailure>,
     },
-    /// Complete output could not cross the owned artifact boundary.
-    ArtifactIo {
-        /// The rendered child command.
-        command: String,
-        /// The exact owned artifact path.
-        path: PathBuf,
-        /// The operation that failed.
-        operation: &'static str,
-        /// The operating-system refusal.
-        detail: String,
-    },
-    /// One artifact exceeded its request-specific byte limit.
-    ArtifactLimit {
-        /// The rendered child command.
-        command: String,
-        /// The exact owned artifact path.
-        path: PathBuf,
-        /// The configured byte limit.
-        limit: u64,
-        /// The attempted total, absent only on integer overflow.
-        observed: Option<u64>,
-    },
-    /// Complete artifacts exceeded the invocation-wide byte limit.
-    ArtifactAggregateLimit {
-        /// The rendered child command.
-        command: String,
-        /// The configured aggregate byte limit.
-        limit: u64,
-        /// The attempted aggregate, absent only on integer overflow.
-        observed: Option<u64>,
-    },
     /// The child could not be started.
     Spawn {
         /// The rendered command.
@@ -245,36 +214,6 @@ impl fmt::Display for Error {
                 failure.partial().path().display(),
                 failure.cause()
             ),
-            Self::ArtifactIo {
-                command,
-                path,
-                operation,
-                detail,
-            } => write!(
-                f,
-                "{command} could not {operation} complete output at {}: {detail}",
-                path.display()
-            ),
-            Self::ArtifactLimit {
-                command,
-                path,
-                limit,
-                observed,
-            } => write!(
-                f,
-                "{command} output for {} exceeded {limit} bytes at {}",
-                path.display(),
-                observed.map_or_else(|| "integer overflow".to_owned(), |value| value.to_string())
-            ),
-            Self::ArtifactAggregateLimit {
-                command,
-                limit,
-                observed,
-            } => write!(
-                f,
-                "{command} exceeded the {limit}-byte aggregate artifact budget at {}",
-                observed.map_or_else(|| "integer overflow".to_owned(), |value| value.to_string())
-            ),
             Self::Spawn { command, detail } => {
                 write!(f, "{command} could not run: {detail}")
             }
@@ -307,9 +246,6 @@ impl error::Error for Error {
             Self::Capture { source, .. } => Some(source),
             Self::ArtifactExecution { .. }
             | Self::ArtifactSetup { .. }
-            | Self::ArtifactAggregateLimit { .. }
-            | Self::ArtifactIo { .. }
-            | Self::ArtifactLimit { .. }
             | Self::Spawn { .. }
             | Self::ReadStdout { .. }
             | Self::ReadStderr { .. }
@@ -816,19 +752,27 @@ impl ArtifactBudget {
     }
 
     /// Atomically reserves one chunk across every concurrent stream.
-    fn reserve(&self, bytes: u64, request: &ArtifactRequest) -> Result<(), Error> {
+    fn reserve(&self, bytes: u64) -> Result<(), ArtifactCause> {
         let limit = self.limit.get();
         self.used
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current.checked_add(bytes).filter(|next| *next <= limit)
             })
             .map(|_previous| ())
-            .map_err(|current| Error::ArtifactAggregateLimit {
-                command: request.child().rendered(),
+            .map_err(|current| ArtifactCause::AggregateLimit {
                 limit,
                 observed: current.checked_add(bytes),
             })
     }
+}
+
+/// One streaming refusal plus the exact bytes written before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StreamFailure {
+    /// The typed primary refusal.
+    cause: ArtifactCause,
+    /// Bytes successfully written before refusal.
+    total_bytes: u64,
 }
 
 /// Streams one complete output while enforcing both artifact bounds.
@@ -841,7 +785,7 @@ fn stream_artifact(
     writer: &mut dyn Write,
     request: &ArtifactRequest,
     budget: &ArtifactBudget,
-) -> Result<u64, Error> {
+) -> Result<u64, StreamFailure> {
     stream_artifact_from(reader, writer, request, budget, 0)
 }
 
@@ -852,74 +796,113 @@ fn stream_artifact_from(
     request: &ArtifactRequest,
     budget: &ArtifactBudget,
     mut total: u64,
-) -> Result<u64, Error> {
+) -> Result<u64, StreamFailure> {
     let mut buffer: [u8; 16 * 1024] = [0; 16 * 1024];
     loop {
         let length = reader
             .read(&mut buffer)
-            .map_err(|source| artifact_io(request, "read", &source))?;
+            .map_err(|source| stream_io("read", &source, total))?;
         if length == 0 {
             break;
         }
-        let (chunk, bytes) = artifact_chunk(&buffer, length, request)?;
-        let observed = artifact_total(total, bytes, request)?;
+        let limit = request.limit().get();
+        let (chunk, bytes) = artifact_chunk(&buffer, length, limit, total)?;
+        let observed = artifact_total(total, bytes, limit)?;
         if observed > request.limit().get() {
-            return Err(artifact_limit(request, Some(observed)));
+            return Err(stream_limit(limit, Some(observed), total));
         }
-        budget.reserve(bytes, request)?;
-        writer
-            .write_all(chunk)
-            .map_err(|source| artifact_io(request, "write", &source))?;
-        total = observed;
+        budget.reserve(bytes).map_err(|cause| StreamFailure {
+            cause,
+            total_bytes: total,
+        })?;
+        total = write_chunk(writer, chunk, total)?;
     }
     writer
         .flush()
-        .map_err(|source| artifact_io(request, "flush", &source))?;
+        .map_err(|source| stream_io("flush", &source, total))?;
     Ok(total)
 }
 
 /// Validates one reader length and converts its bounded chunk size.
-fn artifact_chunk<'buffer>(
-    buffer: &'buffer [u8],
+fn artifact_chunk(
+    buffer: &[u8],
     length: usize,
-    request: &ArtifactRequest,
-) -> Result<(&'buffer [u8], u64), Error> {
-    let chunk = buffer.get(..length).ok_or_else(|| Error::ArtifactIo {
-        command: request.child().rendered(),
-        path: request.stdout().path().to_path_buf(),
-        operation: "read",
-        detail: "the reader returned more bytes than its buffer holds".to_owned(),
+    limit: u64,
+    total_bytes: u64,
+) -> Result<(&[u8], u64), StreamFailure> {
+    let chunk = buffer.get(..length).ok_or_else(|| StreamFailure {
+        cause: ArtifactCause::Io {
+            operation: "read",
+            detail: "the reader returned more bytes than its buffer holds".to_owned(),
+        },
+        total_bytes,
     })?;
     let bytes = u16::try_from(chunk.len())
         .map(u64::from)
-        .map_err(|_source| artifact_limit(request, None))?;
+        .map_err(|_source| stream_limit(limit, None, total_bytes))?;
     Ok((chunk, bytes))
 }
 
 /// Adds one bounded chunk to the exact artifact total.
-fn artifact_total(total: u64, bytes: u64, request: &ArtifactRequest) -> Result<u64, Error> {
+fn artifact_total(total: u64, bytes: u64, limit: u64) -> Result<u64, StreamFailure> {
     total
         .checked_add(bytes)
-        .ok_or_else(|| artifact_limit(request, None))
+        .ok_or_else(|| stream_limit(limit, None, total))
 }
 
-/// One request-specific artifact limit refusal.
-fn artifact_limit(request: &ArtifactRequest, observed: Option<u64>) -> Error {
-    Error::ArtifactLimit {
-        command: request.child().rendered(),
-        path: request.stdout().path().to_path_buf(),
-        limit: request.limit().get(),
-        observed,
+/// One request-specific stream limit refusal.
+const fn stream_limit(limit: u64, observed: Option<u64>, total_bytes: u64) -> StreamFailure {
+    StreamFailure {
+        cause: ArtifactCause::Limit { limit, observed },
+        total_bytes,
     }
 }
 
-/// One path-bearing artifact input/output refusal.
-fn artifact_io(request: &ArtifactRequest, operation: &'static str, source: &io::Error) -> Error {
-    Error::ArtifactIo {
-        command: request.child().rendered(),
-        path: request.stdout().path().to_path_buf(),
-        operation,
-        detail: source.to_string(),
+/// Writes one chunk while retaining the exact successful byte count.
+fn write_chunk(
+    writer: &mut dyn Write,
+    mut remaining: &[u8],
+    mut total: u64,
+) -> Result<u64, StreamFailure> {
+    while !remaining.is_empty() {
+        let written = writer
+            .write(remaining)
+            .map_err(|source| stream_io("write", &source, total))?;
+        if written == 0 {
+            return Err(StreamFailure {
+                cause: ArtifactCause::Io {
+                    operation: "write",
+                    detail: "the writer accepted zero bytes".to_owned(),
+                },
+                total_bytes: total,
+            });
+        }
+        let Some(next_remaining) = remaining.get(written..) else {
+            return Err(StreamFailure {
+                cause: ArtifactCause::Io {
+                    operation: "write",
+                    detail: "the writer reported more bytes than it received".to_owned(),
+                },
+                total_bytes: total,
+            });
+        };
+        let bytes = u16::try_from(written)
+            .map(u64::from)
+            .map_err(|_source| stream_limit(u64::MAX, None, total))?;
+        total = artifact_total(total, bytes, u64::MAX)?;
+        remaining = next_remaining;
+    }
+    Ok(total)
+}
+
+/// One typed stream input/output refusal at an exact partial count.
+fn stream_io(operation: &'static str, source: &io::Error, total_bytes: u64) -> StreamFailure {
+    StreamFailure {
+        cause: ArtifactCause::Io {
+            operation,
+            detail: source.to_string(),
+        },
+        total_bytes,
     }
 }
 
@@ -1619,24 +1602,11 @@ mod tests {
     }
 
     mod artifact_budget {
-        use super::request;
-        use crate::model::repository::{AbsolutePath, RepositoryPath};
-        use crate::process::{ArtifactBudget, ArtifactRequest, Error, OwnedArtifactPath};
+        use crate::process::{ArtifactBudget, ArtifactCause};
         use core::iter::repeat_with;
         use core::num::NonZeroU64;
         use core::sync::atomic::Ordering;
         use std::thread;
-
-        fn artifact_request() -> ArtifactRequest {
-            let root = AbsolutePath::parse("/owned").expect("the owned root must parse");
-            let relative =
-                RepositoryPath::parse("list.json").expect("the artifact path must parse");
-            ArtifactRequest::new(
-                request("cargo", &["mutants", "--list", "--json"]),
-                OwnedArtifactPath::new(&root, relative),
-                NonZeroU64::new(8).expect("the artifact limit is non-zero"),
-            )
-        }
 
         fn budget(limit: u64, used: u64) -> ArtifactBudget {
             let budget = ArtifactBudget::new(
@@ -1650,7 +1620,7 @@ mod tests {
         fn reserves_through_the_exact_shared_limit() {
             let budget = budget(7, 4);
 
-            let result = budget.reserve(3, &artifact_request());
+            let result = budget.reserve(3);
 
             assert_eq!(result, Ok(()));
             assert_eq!(budget.used.load(Ordering::Acquire), 7);
@@ -1661,14 +1631,13 @@ mod tests {
             let budget = budget(6, 4);
 
             let error = budget
-                .reserve(3, &artifact_request())
+                .reserve(3)
                 .expect_err("the reservation must exceed the aggregate limit");
 
             assert_eq!(budget.used.load(Ordering::Acquire), 4);
             assert_eq!(
                 error,
-                Error::ArtifactAggregateLimit {
-                    command: "cargo mutants --list --json".to_owned(),
+                ArtifactCause::AggregateLimit {
                     limit: 6,
                     observed: Some(7),
                 }
@@ -1680,14 +1649,13 @@ mod tests {
             let budget = budget(u64::MAX, u64::MAX);
 
             let error = budget
-                .reserve(1, &artifact_request())
+                .reserve(1)
                 .expect_err("the reservation must overflow");
 
             assert_eq!(budget.used.load(Ordering::Acquire), u64::MAX);
             assert_eq!(
                 error,
-                Error::ArtifactAggregateLimit {
-                    command: "cargo mutants --list --json".to_owned(),
+                ArtifactCause::AggregateLimit {
                     limit: u64::MAX,
                     observed: None,
                 }
@@ -1697,10 +1665,9 @@ mod tests {
         #[test]
         fn concurrent_reservations_cannot_overcommit_the_shared_limit() {
             let budget = budget(8, 0);
-            let request = artifact_request();
 
             let results = thread::scope(|scope| {
-                let handles = repeat_with(|| scope.spawn(|| budget.reserve(2, &request)))
+                let handles = repeat_with(|| scope.spawn(|| budget.reserve(2)))
                     .take(8)
                     .collect::<Vec<_>>();
                 handles
@@ -1727,13 +1694,12 @@ mod tests {
         use super::request;
         use crate::model::repository::{AbsolutePath, RepositoryPath};
         use crate::process::{
-            ArtifactBudget, ArtifactRequest, Error, OwnedArtifactPath, artifact_chunk,
-            stream_artifact, stream_artifact_from,
+            ArtifactBudget, ArtifactCause, ArtifactRequest, OwnedArtifactPath, artifact_chunk,
+            stream_artifact, stream_artifact_from, write_chunk,
         };
         use core::num::NonZeroU64;
         use core::sync::atomic::Ordering;
         use std::io::{self, Cursor, Read, Write};
-        use std::path::PathBuf;
 
         struct RefusingReader;
 
@@ -1751,6 +1717,24 @@ mod tests {
                     .len()
                     .checked_add(1)
                     .expect("the fixed test buffer length must increment"))
+            }
+        }
+
+        #[derive(Default)]
+        struct BytesThenError {
+            read: bool,
+        }
+
+        impl Read for BytesThenError {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.read {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "read refused"));
+                }
+                self.read = true;
+                buf.get_mut(..3)
+                    .expect("the stream buffer holds three bytes")
+                    .copy_from_slice(b"123");
+                Ok(3)
             }
         }
 
@@ -1795,6 +1779,33 @@ mod tests {
             }
         }
 
+        struct ZeroWriter;
+
+        impl Write for ZeroWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct OverReportingWriter;
+
+        impl Write for OverReportingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf
+                    .len()
+                    .checked_add(1)
+                    .expect("the fixed test buffer length must increment"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
         fn fixture(artifact_limit: u64, aggregate_limit: u64) -> (ArtifactRequest, ArtifactBudget) {
             let root = AbsolutePath::parse("/owned").expect("the owned root must parse");
             let relative =
@@ -1813,8 +1824,8 @@ mod tests {
         #[test]
         fn preserves_complete_exact_limit_output_above_diagnostic_capture() {
             let bytes = vec![b'x'; 96 * 1024];
-            let mut input = Cursor::new(&bytes);
             let mut output = Vec::new();
+            let mut input = Cursor::new(&bytes);
             let (request, budget) = fixture(96 * 1024, 96 * 1024);
 
             let total = stream_artifact(&mut input, &mut output, &request, &budget)
@@ -1827,74 +1838,83 @@ mod tests {
 
         #[test]
         fn refuses_a_request_limit_crossing_before_its_write() {
-            let mut input = Cursor::new(b"12345");
+            let bytes = vec![b'x'; 16 * 1024 + 3];
             let mut output = Vec::new();
-            let (request, budget) = fixture(4, 32);
+            let mut input = Cursor::new(&bytes);
+            let (request, budget) = fixture(16 * 1024 + 2, 32 * 1024);
 
             let error = stream_artifact(&mut input, &mut output, &request, &budget)
                 .expect_err("the artifact must exceed its own limit");
 
             assert_eq!(
-                error,
-                Error::ArtifactLimit {
-                    command: "cargo mutants --list --json".to_owned(),
-                    path: PathBuf::from("/owned/list.json"),
-                    limit: 4,
-                    observed: Some(5),
+                error.cause,
+                ArtifactCause::Limit {
+                    limit: 16 * 1024 + 2,
+                    observed: Some(16 * 1024 + 3),
                 }
             );
-            assert!(output.is_empty());
-            assert_eq!(budget.used.load(Ordering::Acquire), 0);
+            assert_eq!(error.total_bytes, 16 * 1024);
+            assert_eq!(
+                output,
+                bytes
+                    .get(..16 * 1024)
+                    .expect("the fixture contains one complete first chunk")
+            );
+            assert_eq!(budget.used.load(Ordering::Acquire), 16 * 1024);
         }
 
         #[test]
         fn refuses_an_aggregate_crossing_before_its_write() {
-            let mut input = Cursor::new(b"123");
+            let bytes = vec![b'x'; 16 * 1024 + 3];
             let mut output = Vec::new();
-            let (request, budget) = fixture(8, 6);
-            budget.used.store(4, Ordering::Relaxed);
+            let mut input = Cursor::new(&bytes);
+            let (request, budget) = fixture(32 * 1024, 16 * 1024 + 2);
 
             let error = stream_artifact(&mut input, &mut output, &request, &budget)
                 .expect_err("the artifact must exceed the shared limit");
 
             assert_eq!(
-                error,
-                Error::ArtifactAggregateLimit {
-                    command: "cargo mutants --list --json".to_owned(),
-                    limit: 6,
-                    observed: Some(7),
+                error.cause,
+                ArtifactCause::AggregateLimit {
+                    limit: 16 * 1024 + 2,
+                    observed: Some(16 * 1024 + 3),
                 }
             );
-            assert!(output.is_empty());
-            assert_eq!(budget.used.load(Ordering::Acquire), 4);
+            assert_eq!(error.total_bytes, 16 * 1024);
+            assert_eq!(
+                output,
+                bytes
+                    .get(..16 * 1024)
+                    .expect("the fixture contains one complete first chunk")
+            );
+            assert_eq!(budget.used.load(Ordering::Acquire), 16 * 1024);
         }
 
         #[test]
-        fn retains_the_owned_path_on_a_read_refusal() {
-            let mut input = RefusingReader;
+        fn retains_zero_bytes_on_an_initial_read_refusal() {
             let mut output = Vec::new();
+            let mut input = RefusingReader;
             let (request, budget) = fixture(8, 8);
 
             let error = stream_artifact(&mut input, &mut output, &request, &budget)
                 .expect_err("the read must refuse");
 
             assert_eq!(
-                error,
-                Error::ArtifactIo {
-                    command: "cargo mutants --list --json".to_owned(),
-                    path: PathBuf::from("/owned/list.json"),
+                error.cause,
+                ArtifactCause::Io {
                     operation: "read",
                     detail: "read refused".to_owned(),
                 }
             );
+            assert_eq!(error.total_bytes, 0);
             assert!(output.is_empty());
             assert_eq!(budget.used.load(Ordering::Acquire), 0);
         }
 
         #[test]
         fn retains_partial_output_when_a_short_write_then_refuses() {
-            let mut input = Cursor::new(b"12345");
             let mut writer = ShortThenError::default();
+            let mut input = Cursor::new(b"12345");
             let (request, budget) = fixture(8, 8);
 
             let error = stream_artifact(&mut input, &mut writer, &request, &budget)
@@ -1903,20 +1923,19 @@ mod tests {
             assert_eq!(writer.output, b"123");
             assert_eq!(budget.used.load(Ordering::Acquire), 5);
             assert_eq!(
-                error,
-                Error::ArtifactIo {
-                    command: "cargo mutants --list --json".to_owned(),
-                    path: PathBuf::from("/owned/list.json"),
+                error.cause,
+                ArtifactCause::Io {
                     operation: "write",
                     detail: "write refused".to_owned(),
                 }
             );
+            assert_eq!(error.total_bytes, 3);
         }
 
         #[test]
         fn retains_complete_output_on_a_flush_refusal() {
-            let mut input = Cursor::new(b"123");
             let mut writer = RefusingFlush::default();
+            let mut input = Cursor::new(b"123");
             let (request, budget) = fixture(8, 8);
 
             let error = stream_artifact(&mut input, &mut writer, &request, &budget)
@@ -1925,12 +1944,69 @@ mod tests {
             assert_eq!(writer.output, b"123");
             assert_eq!(budget.used.load(Ordering::Acquire), 3);
             assert_eq!(
-                error,
-                Error::ArtifactIo {
-                    command: "cargo mutants --list --json".to_owned(),
-                    path: PathBuf::from("/owned/list.json"),
+                error.cause,
+                ArtifactCause::Io {
                     operation: "flush",
                     detail: "flush refused".to_owned(),
+                }
+            );
+            assert_eq!(error.total_bytes, 3);
+        }
+
+        #[test]
+        fn retains_written_bytes_on_a_later_read_refusal() {
+            let mut input = BytesThenError::default();
+            let mut output = Vec::new();
+            let (request, budget) = fixture(8, 8);
+
+            let error = stream_artifact(&mut input, &mut output, &request, &budget)
+                .expect_err("the second read must refuse");
+
+            assert_eq!(output, b"123");
+            assert_eq!(error.total_bytes, 3);
+            assert_eq!(
+                error.cause,
+                ArtifactCause::Io {
+                    operation: "read",
+                    detail: "read refused".to_owned(),
+                }
+            );
+        }
+
+        #[test]
+        fn refuses_a_zero_write_without_overstating_partial_bytes() {
+            let mut input = Cursor::new(b"123");
+            let mut writer = ZeroWriter;
+            let (request, budget) = fixture(8, 8);
+
+            let error = stream_artifact(&mut input, &mut writer, &request, &budget)
+                .expect_err("a zero write must refuse");
+
+            assert_eq!(error.total_bytes, 0);
+            assert_eq!(
+                error.cause,
+                ArtifactCause::Io {
+                    operation: "write",
+                    detail: "the writer accepted zero bytes".to_owned(),
+                }
+            );
+        }
+
+        #[test]
+        fn refuses_an_overreported_write_without_counting_unwritten_bytes() {
+            let mut input = Cursor::new(b"123");
+            let mut writer = OverReportingWriter;
+            let (request, budget) = fixture(8, 8);
+
+            let error = stream_artifact(&mut input, &mut writer, &request, &budget)
+                .expect_err("an overreported write must refuse");
+
+            assert_eq!(error.total_bytes, 0);
+            assert_eq!(
+                error.cause,
+                ArtifactCause::Io {
+                    operation: "write",
+                    detail: "the writer reported more bytes than it received".to_owned(),
                 }
             );
         }
@@ -1940,14 +2016,13 @@ mod tests {
             let (request, _budget) = fixture(8, 8);
             let oversized: Vec<u8> = vec![0; usize::from(u16::MAX) + 1];
 
-            let uncountable = artifact_chunk(&oversized, oversized.len(), &request)
+            let uncountable = artifact_chunk(&oversized, oversized.len(), request.limit().get(), 0)
                 .expect_err("a chunk wider than the stream counter must refuse");
 
+            assert_eq!(uncountable.total_bytes, 0);
             assert_eq!(
-                uncountable,
-                Error::ArtifactLimit {
-                    command: "cargo mutants --list --json".to_owned(),
-                    path: PathBuf::from("/owned/list.json"),
+                uncountable.cause,
+                ArtifactCause::Limit {
                     limit: 8,
                     observed: None,
                 }
@@ -1963,16 +2038,16 @@ mod tests {
             let error = stream_artifact_from(&mut input, &mut output, &request, &budget, u64::MAX)
                 .expect_err("the exact artifact total must not overflow");
 
+            assert_eq!(error.total_bytes, u64::MAX);
             assert_eq!(
-                error,
-                Error::ArtifactLimit {
-                    command: "cargo mutants --list --json".to_owned(),
-                    path: PathBuf::from("/owned/list.json"),
+                error.cause,
+                ArtifactCause::Limit {
                     limit: 8,
                     observed: None,
                 }
             );
             assert!(output.is_empty());
+            assert_eq!(budget.used.load(Ordering::Acquire), 0);
         }
 
         #[test]
@@ -1984,16 +2059,52 @@ mod tests {
             let error = stream_artifact(&mut input, &mut output, &request, &budget)
                 .expect_err("a reader length outside its buffer must refuse");
 
+            assert_eq!(error.total_bytes, 0);
             assert_eq!(
-                error,
-                Error::ArtifactIo {
-                    command: "cargo mutants --list --json".to_owned(),
-                    path: PathBuf::from("/owned/list.json"),
+                error.cause,
+                ArtifactCause::Io {
                     operation: "read",
                     detail: "the reader returned more bytes than its buffer holds".to_owned(),
                 }
             );
             assert!(output.is_empty());
+        }
+
+        #[test]
+        fn refuses_an_uncountable_successful_write() {
+            let remaining: Vec<u8> = vec![0; usize::from(u16::MAX) + 1];
+            let mut output = Vec::new();
+
+            let error = write_chunk(&mut output, &remaining, 0)
+                .expect_err("a write wider than the stream counter must refuse");
+
+            assert_eq!(output, remaining);
+            assert_eq!(error.total_bytes, 0);
+            assert_eq!(
+                error.cause,
+                ArtifactCause::Limit {
+                    limit: u64::MAX,
+                    observed: None,
+                }
+            );
+        }
+
+        #[test]
+        fn refuses_a_successful_write_that_overflows_the_total() {
+            let mut output = Vec::new();
+
+            let error = write_chunk(&mut output, b"1", u64::MAX)
+                .expect_err("the exact written byte total must not overflow");
+
+            assert_eq!(output, b"1");
+            assert_eq!(error.total_bytes, u64::MAX);
+            assert_eq!(
+                error.cause,
+                ArtifactCause::Limit {
+                    limit: u64::MAX,
+                    observed: None,
+                }
+            );
         }
     }
 
@@ -2090,37 +2201,6 @@ mod tests {
         }
 
         #[test]
-        fn leaves_an_aggregate_budget_refusal_without_a_source() {
-            let error = Error::ArtifactAggregateLimit {
-                command: "cargo mutants --list --json".to_owned(),
-                limit: 6,
-                observed: Some(7),
-            };
-
-            assert!(error.source().is_none(), "a budget refusal has no source");
-        }
-
-        #[test]
-        fn leaves_artifact_stream_refusals_without_a_source() {
-            let errors = [
-                Error::ArtifactIo {
-                    command: "probe".to_owned(),
-                    path: "/owned/list.json".into(),
-                    operation: "write",
-                    detail: "refused".to_owned(),
-                },
-                Error::ArtifactLimit {
-                    command: "probe".to_owned(),
-                    path: "/owned/list.json".into(),
-                    limit: 4,
-                    observed: Some(5),
-                },
-            ];
-
-            assert!(errors.iter().all(|error| error.source().is_none()));
-        }
-
-        #[test]
         fn leaves_typed_artifact_refusals_without_a_nested_source() {
             assert!(
                 artifact_errors()
@@ -2186,67 +2266,6 @@ mod tests {
             };
 
             assert_eq!(error.to_string(), "probe could not reap child: refused");
-        }
-
-        #[test]
-        fn renders_aggregate_budget_boundaries() {
-            let cases = [
-                (
-                    Some(7),
-                    "cargo mutants --list --json exceeded the 6-byte aggregate artifact budget at 7",
-                ),
-                (
-                    None,
-                    "cargo mutants --list --json exceeded the 6-byte aggregate artifact budget at integer overflow",
-                ),
-            ];
-
-            for (observed, expected) in cases {
-                let error = Error::ArtifactAggregateLimit {
-                    command: "cargo mutants --list --json".to_owned(),
-                    limit: 6,
-                    observed,
-                };
-
-                assert_eq!(error.to_string(), expected);
-            }
-        }
-
-        #[test]
-        fn renders_artifact_stream_refusals() {
-            let cases = [
-                (
-                    Error::ArtifactIo {
-                        command: "probe".to_owned(),
-                        path: "/owned/list.json".into(),
-                        operation: "write",
-                        detail: "refused".to_owned(),
-                    },
-                    "probe could not write complete output at /owned/list.json: refused",
-                ),
-                (
-                    Error::ArtifactLimit {
-                        command: "probe".to_owned(),
-                        path: "/owned/list.json".into(),
-                        limit: 4,
-                        observed: Some(5),
-                    },
-                    "probe output for /owned/list.json exceeded 4 bytes at 5",
-                ),
-                (
-                    Error::ArtifactLimit {
-                        command: "probe".to_owned(),
-                        path: "/owned/list.json".into(),
-                        limit: 4,
-                        observed: None,
-                    },
-                    "probe output for /owned/list.json exceeded 4 bytes at integer overflow",
-                ),
-            ];
-
-            for (error, expected) in cases {
-                assert_eq!(error.to_string(), expected);
-            }
         }
 
         #[test]
