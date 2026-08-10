@@ -47,7 +47,7 @@ use crate::model::task::{
 };
 use core::error;
 use core::fmt;
-use core::num::NonZeroU8;
+use core::num::{NonZeroU8, NonZeroU64};
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -305,6 +305,134 @@ pub struct ChildResult {
     pub completion: Completion,
     /// The bounded captures of both streams.
     pub observation: Observation,
+}
+
+/// One child whose complete standard output must become an owned artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactRequest {
+    /// The exact child process to run.
+    child: ChildRequest,
+    /// The create-new path for complete standard output.
+    stdout: PathBuf,
+    /// The maximum complete standard-output size.
+    limit: NonZeroU64,
+}
+
+impl ArtifactRequest {
+    /// Binds one child to a create-new output path and byte limit.
+    #[inline]
+    #[must_use]
+    pub const fn new(child: ChildRequest, stdout: PathBuf, limit: NonZeroU64) -> Self {
+        Self {
+            child,
+            stdout,
+            limit,
+        }
+    }
+
+    /// The exact child whose standard output is redirected.
+    #[inline]
+    #[must_use]
+    pub const fn child(&self) -> &ChildRequest {
+        &self.child
+    }
+
+    /// The create-new path that must receive complete standard output.
+    #[inline]
+    #[must_use]
+    pub fn stdout(&self) -> &Path {
+        &self.stdout
+    }
+
+    /// The maximum complete artifact size in bytes.
+    #[inline]
+    #[must_use]
+    pub const fn limit(&self) -> NonZeroU64 {
+        self.limit
+    }
+}
+
+/// One complete, bounded, invocation-owned standard-output artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompleteArtifact {
+    /// The create-new path that received every byte.
+    path: PathBuf,
+    /// The complete byte count written to the artifact.
+    total_bytes: u64,
+}
+
+impl CompleteArtifact {
+    /// Records a complete artifact after bounded streaming succeeds.
+    #[inline]
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "artifact execution is the next atom")
+    )]
+    const fn new(path: PathBuf, total_bytes: u64) -> Self {
+        Self { path, total_bytes }
+    }
+
+    /// The exact owned artifact path.
+    #[inline]
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The complete artifact size in bytes.
+    #[inline]
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+}
+
+/// One child result plus its complete standard-output artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactResult {
+    /// The unchanged bounded child evidence.
+    child: ChildResult,
+    /// The proven-complete standard-output artifact.
+    stdout: CompleteArtifact,
+}
+
+impl ArtifactResult {
+    /// Records one child result and its proven-complete artifact.
+    #[inline]
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "artifact execution is the next atom")
+    )]
+    const fn new(child: ChildResult, stdout: CompleteArtifact) -> Self {
+        Self { child, stdout }
+    }
+
+    /// The unchanged bounded child evidence.
+    #[inline]
+    #[must_use]
+    pub const fn child(&self) -> &ChildResult {
+        &self.child
+    }
+
+    /// The complete standard-output artifact.
+    #[inline]
+    #[must_use]
+    pub const fn stdout(&self) -> &CompleteArtifact {
+        &self.stdout
+    }
+}
+
+/// The stronger child boundary for complete bounded standard output.
+pub trait ArtifactExecutor: fmt::Debug {
+    /// Streams standard output to a create-new owned artifact.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the child, artifact, or configured byte
+    /// bounds cannot complete without losing evidence.
+    fn execute_artifact(&self, request: &ArtifactRequest) -> Result<ArtifactResult, Error>;
 }
 
 /// The child-process boundary.
@@ -820,6 +948,64 @@ mod tests {
                 owned_directory(Path::new("/tmp/root"), "task-a"),
                 Path::new("/tmp/root/task-a")
             );
+        }
+    }
+
+    mod artifact_contract {
+        use super::request;
+        use crate::model::task::Observation;
+        use crate::process::{
+            ArtifactExecutor, ArtifactRequest, ArtifactResult, ChildResult, CompleteArtifact,
+            Completion, Error,
+        };
+        use core::cell::RefCell;
+        use core::num::NonZeroU64;
+        use std::path::PathBuf;
+
+        #[derive(Debug)]
+        struct ArtifactFake {
+            requests: RefCell<Vec<ArtifactRequest>>,
+            result: ArtifactResult,
+        }
+
+        impl ArtifactExecutor for ArtifactFake {
+            fn execute_artifact(&self, request: &ArtifactRequest) -> Result<ArtifactResult, Error> {
+                self.requests.borrow_mut().push(request.clone());
+                Ok(self.result.clone())
+            }
+        }
+
+        #[test]
+        fn binds_complete_output_to_one_artifact_execution() {
+            let path = PathBuf::from("/owned/list.json");
+            let request = ArtifactRequest::new(
+                request("cargo", &["mutants", "--list", "--json"]),
+                path.clone(),
+                NonZeroU64::new(16 * 1024 * 1024).expect("the limit is non-zero"),
+            );
+            let child = ChildResult {
+                completion: Completion::Succeeded,
+                observation: Observation::blank(),
+            };
+            let expected =
+                ArtifactResult::new(child.clone(), CompleteArtifact::new(path.clone(), 7));
+            let executor = ArtifactFake {
+                requests: RefCell::new(Vec::new()),
+                result: expected.clone(),
+            };
+
+            let result = executor
+                .execute_artifact(&request)
+                .expect("the fake complete-artifact child must run");
+
+            assert_eq!(request.child().rendered(), "cargo mutants --list --json");
+            assert_eq!(request.stdout(), path);
+            assert_eq!(request.limit().get(), 16 * 1024 * 1024);
+            assert_eq!(result, expected);
+            assert_eq!(result.child(), &child);
+            assert_eq!(result.stdout().path(), path);
+            assert_eq!(result.stdout().total_bytes(), 7);
+            assert_eq!(executor.requests.into_inner(), vec![request]);
         }
     }
 
