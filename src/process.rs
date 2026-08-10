@@ -52,6 +52,7 @@ use alloc::sync::Arc;
 use core::convert::identity;
 use core::error;
 use core::fmt;
+use core::iter;
 use core::num::{NonZeroU8, NonZeroU64};
 use core::panic::AssertUnwindSafe;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -78,7 +79,7 @@ use rustix::io::{Errno, FdFlags, fcntl_getfd};
 #[cfg(unix)]
 use rustix::process::geteuid;
 #[cfg(unix)]
-use std::os::fd::{AsFd as _, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd};
 
 /// The exit code of a child that succeeded.
 const SUCCESS_CODE: i32 = 0;
@@ -155,6 +156,122 @@ impl Cancellation {
 }
 
 /// One failure while running a child process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnFailure {
+    /// The rendered command that never started.
+    command: String,
+    /// The rendered operating-system refusal.
+    detail: String,
+}
+
+impl SpawnFailure {
+    /// Binds one failed spawn to its exact command and refusal.
+    #[inline]
+    #[must_use]
+    const fn new(command: String, detail: String) -> Self {
+        Self { command, detail }
+    }
+
+    /// The exact command that never started.
+    #[inline]
+    #[must_use]
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
+    /// The exact operating-system refusal.
+    #[inline]
+    #[must_use]
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+
+    /// Projects the closed spawn cause into the ordinary public error.
+    fn into_error(self) -> Error {
+        Error::Spawn {
+            command: self.command,
+            detail: self.detail,
+        }
+    }
+}
+
+impl fmt::Display for SpawnFailure {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} could not run: {}", self.command, self.detail)
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the spawn cause has no deeper source"
+)]
+impl error::Error for SpawnFailure {}
+
+/// One ordinary refusal known to occur only after a child started and became
+/// quiescent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OrdinaryChildFailure {
+    /// The child's bounded output could not enter the model.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "structured capture refusal is a private projection seam"
+        )
+    )]
+    Capture {
+        /// The rendered command.
+        command: String,
+        /// The exact model refusal.
+        source: task::Error,
+    },
+    /// Standard output could not be drained.
+    ReadStdout {
+        /// The rendered command.
+        command: String,
+        /// The exact input/output refusal.
+        detail: String,
+    },
+    /// Standard error could not be drained.
+    ReadStderr {
+        /// The rendered command.
+        command: String,
+        /// The exact input/output refusal.
+        detail: String,
+    },
+    /// The started child could not complete one lifecycle operation.
+    Lifecycle {
+        /// The rendered command.
+        command: String,
+        /// The refused lifecycle operation.
+        operation: &'static str,
+        /// The rendered operating-system or thread refusal.
+        detail: String,
+    },
+}
+
+impl OrdinaryChildFailure {
+    /// Projects the closed post-start cause into its unchanged public error.
+    fn into_error(self) -> Error {
+        match self {
+            Self::Capture { command, source } => Error::Capture { command, source },
+            Self::ReadStdout { command, detail } => Error::ReadStdout { command, detail },
+            Self::ReadStderr { command, detail } => Error::ReadStderr { command, detail },
+            Self::Lifecycle {
+                command,
+                operation,
+                detail,
+            } => Error::Lifecycle {
+                command,
+                operation,
+                detail,
+            },
+        }
+    }
+}
+
+/// One failure while running a child process or retaining its artifact.
 #[expect(
     clippy::error_impl_error,
     reason = "the repository convention is one error enum named Error per module"
@@ -176,6 +293,25 @@ pub enum Error {
     ArtifactExecution {
         /// The complete request, cause, child, and partial artifact evidence.
         failure: Box<ArtifactFailure>,
+    },
+    /// A generated artifact request was refused before its child started.
+    GeneratedArtifactSetup {
+        /// The complete refused generated request.
+        request: Box<GeneratedArtifactRequest>,
+        /// The typed primary refusal.
+        cause: ArtifactCause,
+    },
+    /// A generated artifact child never started and setup rollback completed
+    /// or retained exact cleanup refusals.
+    GeneratedArtifactSpawn {
+        /// The consumed request, typed spawn cause, and rollback evidence.
+        failure: Box<GeneratedArtifactSpawnFailure>,
+    },
+    /// A generated artifact child started and became quiescent but ordinary
+    /// child evidence could not be completed.
+    GeneratedArtifactChild {
+        /// The consumed request and exact ordinary post-start refusal.
+        failure: Box<GeneratedArtifactChildFailure>,
     },
     /// A reaped child left a generated artifact that could not enter the
     /// complete-artifact boundary.
@@ -251,6 +387,31 @@ impl fmt::Display for Error {
                 failure.partial().path().display(),
                 failure.cause()
             ),
+            Self::GeneratedArtifactSetup { request, cause } => write!(
+                f,
+                "{} could not prepare generated output at {}: {cause}",
+                request.child().rendered(),
+                request.output().path().display()
+            ),
+            Self::GeneratedArtifactSpawn { failure } => {
+                let rollback = if failure.rollback_refusals().next().is_some() {
+                    "; setup rollback was incomplete"
+                } else {
+                    ""
+                };
+                write!(
+                    f,
+                    "{} could not start generated output at {}{rollback}",
+                    failure.request().child().rendered(),
+                    failure.request().output().path().display()
+                )
+            }
+            Self::GeneratedArtifactChild { failure } => write!(
+                f,
+                "{} could not complete generated output at {}",
+                failure.request().child().rendered(),
+                failure.request().output().path().display()
+            ),
             Self::GeneratedArtifact { failure } => write!(
                 f,
                 "{} left an invalid generated artifact at {}: {}",
@@ -288,8 +449,11 @@ impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Capture { source, .. } => Some(source),
+            Self::GeneratedArtifactSpawn { failure } => Some(failure.cause()),
+            Self::GeneratedArtifactChild { failure } => Some(failure.cause()),
             Self::ArtifactExecution { .. }
             | Self::ArtifactSetup { .. }
+            | Self::GeneratedArtifactSetup { .. }
             | Self::GeneratedArtifact { .. }
             | Self::Spawn { .. }
             | Self::ReadStdout { .. }
@@ -697,8 +861,7 @@ struct ArtifactParentOpening {
 }
 
 /// One or more rollback refusals, constructive by its head-plus-tail shape.
-#[cfg(unix)]
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct RollbackRefusals {
     /// The first refusal in deepest-first rollback order.
     head: ArtifactRollbackRefusal,
@@ -706,9 +869,9 @@ struct RollbackRefusals {
     tail: Vec<ArtifactRollbackRefusal>,
 }
 
-#[cfg(unix)]
 impl RollbackRefusals {
     /// Starts a non-empty rollback refusal sequence.
+    #[cfg(unix)]
     const fn new(head: ArtifactRollbackRefusal) -> Self {
         Self {
             head,
@@ -717,8 +880,14 @@ impl RollbackRefusals {
     }
 
     /// Appends one later refusal without making emptiness representable.
+    #[cfg(unix)]
     fn push(&mut self, refusal: ArtifactRollbackRefusal) {
         self.tail.push(refusal);
+    }
+
+    /// Every refusal in descriptor-relative rollback order.
+    fn iter(&self) -> impl Iterator<Item = &ArtifactRollbackRefusal> {
+        iter::once(&self.head).chain(self.tail.iter())
     }
 }
 
@@ -742,6 +911,89 @@ struct PreparedArtifactParent<'root> {
     leaf: String,
     /// The invocation-local setup exclusion retained until success or rollback.
     _setup: MutexGuard<'root, ()>,
+}
+
+/// One parent transaction committed only after its exact child started.
+#[cfg(unix)]
+#[derive(Debug)]
+struct StartedGeneratedParent<'root> {
+    /// The retained descriptor chain and setup exclusion.
+    prepared: PreparedArtifactParent<'root>,
+}
+
+/// One descriptor snapshot that generated-artifact finalization must retain.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GeneratedArtifactSnapshot {
+    /// The exact opened filesystem object.
+    identity: ArtifactIdentity,
+    /// The exact nonnegative artifact size.
+    total_bytes: u64,
+}
+
+/// Descriptor operations required to prove one generated artifact.
+#[cfg(unix)]
+trait GeneratedArtifactOperations {
+    /// Revalidates the retained root and current parent authorities.
+    fn revalidate(&mut self, prepared: &PreparedArtifactParent<'_>) -> Result<(), ArtifactCause>;
+
+    /// Inspects the generated leaf without following it.
+    fn inspect_leaf(&mut self, parent: BorrowedFd<'_>, leaf: &str) -> Result<Stat, Errno>;
+
+    /// Opens the generated leaf without following it.
+    fn open_leaf(&mut self, parent: BorrowedFd<'_>, leaf: &str) -> Result<OwnedFd, Errno>;
+
+    /// Verifies descriptor close-on-exec narrowing.
+    fn verify_flags(&mut self, descriptor: &dyn AsFd, path: &Path) -> Result<(), ArtifactCause>;
+
+    /// Inspects one retained generated descriptor.
+    fn inspect_descriptor(&mut self, descriptor: &dyn AsFd) -> Result<Stat, Errno>;
+
+    /// Rewinds before the retained-reader transition.
+    fn rewind_initial(&mut self, file: &mut File) -> io::Result<()>;
+
+    /// Rewinds after final verification.
+    fn rewind_final(&mut self, file: &mut File) -> io::Result<()>;
+}
+
+/// Production descriptor operations for generated artifacts.
+#[cfg(unix)]
+struct SystemGeneratedArtifactOperations;
+
+#[cfg(unix)]
+impl GeneratedArtifactOperations for SystemGeneratedArtifactOperations {
+    fn revalidate(&mut self, prepared: &PreparedArtifactParent<'_>) -> Result<(), ArtifactCause> {
+        prepared.revalidate_authorities()
+    }
+
+    fn inspect_leaf(&mut self, parent: BorrowedFd<'_>, leaf: &str) -> Result<Stat, Errno> {
+        statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW)
+    }
+
+    fn open_leaf(&mut self, parent: BorrowedFd<'_>, leaf: &str) -> Result<OwnedFd, Errno> {
+        openat(
+            parent,
+            leaf,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+    }
+
+    fn verify_flags(&mut self, descriptor: &dyn AsFd, path: &Path) -> Result<(), ArtifactCause> {
+        verify_cloexec(descriptor, path)
+    }
+
+    fn inspect_descriptor(&mut self, descriptor: &dyn AsFd) -> Result<Stat, Errno> {
+        fstat(descriptor)
+    }
+
+    fn rewind_initial(&mut self, file: &mut File) -> io::Result<()> {
+        file.rewind()
+    }
+
+    fn rewind_final(&mut self, file: &mut File) -> io::Result<()> {
+        file.rewind()
+    }
 }
 
 #[cfg(unix)]
@@ -800,6 +1052,93 @@ impl<'root> PreparedArtifactParent<'root> {
             verify_directory_capability(&parent.directory, parent.identity, &parent.display)?;
         }
         Ok(())
+    }
+
+    /// Verifies that a child-generated leaf is absent before spawn.
+    fn verify_generated_leaf_absent(&self) -> Result<(), ArtifactCause> {
+        self.verify_generated_leaf_absent_with(&mut SystemGeneratedArtifactOperations)
+    }
+
+    /// Verifies generated-leaf absence through injectable descriptor operations.
+    fn verify_generated_leaf_absent_with(
+        &self,
+        operations: &mut dyn GeneratedArtifactOperations,
+    ) -> Result<(), ArtifactCause> {
+        let leaf = self.leaf.clone();
+        let display = self.display_parent.join(&leaf);
+        if let Err(primary) = operations.revalidate(self) {
+            return Err(self.rollback(primary));
+        }
+        let absent = match operations.inspect_leaf(self.current_parent(), &leaf) {
+            Err(Errno::NOENT) => Ok(()),
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
+                Err(ArtifactCause::Symlink { path: display })
+            }
+            Ok(_stat) => Err(ArtifactCause::Existing { path: display }),
+            Err(source) => Err(ArtifactCause::Io {
+                operation: "inspect generated artifact leaf",
+                detail: source.to_string(),
+            }),
+        };
+        if let Err(primary) = absent {
+            return Err(self.rollback(primary));
+        }
+        Ok(())
+    }
+
+    /// Commits setup residue only after the exact generated child started.
+    fn commit_started(mut self) -> StartedGeneratedParent<'root> {
+        self.created.clear();
+        StartedGeneratedParent { prepared: self }
+    }
+
+    /// Opens one generated leaf through injectable descriptor operations.
+    fn open_generated_leaf_with(
+        &self,
+        operations: &mut dyn GeneratedArtifactOperations,
+    ) -> Result<(File, GeneratedArtifactSnapshot), ArtifactCause> {
+        let leaf = &self.leaf;
+        let display = self.display_parent.join(leaf);
+        operations.revalidate(self)?;
+        let prior = operations
+            .inspect_leaf(self.current_parent(), leaf)
+            .map_err(|source| ArtifactCause::Io {
+                operation: "inspect generated artifact leaf",
+                detail: source.to_string(),
+            })?;
+        let kind = FileType::from_raw_mode(prior.st_mode);
+        if kind == FileType::Symlink {
+            return Err(ArtifactCause::Symlink { path: display });
+        }
+        if kind != FileType::RegularFile {
+            return Err(ArtifactCause::WrongType {
+                path: display,
+                expected: "regular file",
+                actual: artifact_kind(kind),
+            });
+        }
+        let descriptor = operations
+            .open_leaf(self.current_parent(), leaf)
+            .map_err(|source| {
+                generated_leaf_open_cause(self.current_parent(), leaf, &display, source)
+            })?;
+        operations.verify_flags(&descriptor, &display)?;
+        let stat = operations
+            .inspect_descriptor(&descriptor)
+            .map_err(|source| ArtifactCause::Io {
+                operation: "inspect generated artifact descriptor",
+                detail: source.to_string(),
+            })?;
+        let identity = artifact_identity(&stat);
+        verify_leaf(&display, &stat, identity)?;
+        let total_bytes = generated_artifact_size(&display, &stat)?;
+        Ok((
+            File::from(descriptor),
+            GeneratedArtifactSnapshot {
+                identity,
+                total_bytes,
+            },
+        ))
     }
 
     /// Opens or creates one no-follow parent and binds its stable identity.
@@ -1130,13 +1469,7 @@ impl<'root> PreparedArtifactParent<'root> {
     /// `statat` plus `unlinkat` detects a completed swap but is not an atomic
     /// defense against an actor renaming continuously between those calls.
     fn rollback(&self, primary: ArtifactCause) -> ArtifactCause {
-        let mut refusals = None;
-        for entry in self.created.iter().rev() {
-            if let Err(refusal) = self.rollback_entry(entry) {
-                push_rollback_refusal(&mut refusals, refusal);
-            }
-        }
-        match refusals {
+        match self.rollback_refusals() {
             None => primary,
             Some(RollbackRefusals { head, tail }) => ArtifactCause::Rollback {
                 primary: Box::new(primary),
@@ -1144,6 +1477,17 @@ impl<'root> PreparedArtifactParent<'root> {
                 additional_refusals: tail,
             },
         }
+    }
+
+    /// Attempts every descriptor-relative rollback and retains only refusals.
+    fn rollback_refusals(&self) -> Option<RollbackRefusals> {
+        let mut refusals = None;
+        for entry in self.created.iter().rev() {
+            if let Err(refusal) = self.rollback_entry(entry) {
+                push_rollback_refusal(&mut refusals, refusal);
+            }
+        }
+        refusals
     }
 
     /// Removes one still-identical created entry through its retained parent.
@@ -1335,6 +1679,15 @@ const fn artifact_kind(kind: FileType) -> &'static str {
     }
 }
 
+/// Converts one descriptor-reported artifact size to its bounded domain.
+#[cfg(unix)]
+fn generated_artifact_size(path: &Path, stat: &Stat) -> Result<u64, ArtifactCause> {
+    u64::try_from(stat.st_size).map_err(|source| ArtifactCause::Io {
+        operation: "measure generated artifact",
+        detail: format!("{}: {source}", path.display()),
+    })
+}
+
 /// Verifies one opened directory's kind and effective owner.
 #[cfg(unix)]
 fn verify_directory_owner(path: &Path, stat: &Stat) -> Result<(), ArtifactCause> {
@@ -1418,16 +1771,16 @@ fn verify_leaf(
 
 /// Verifies one descriptor has close-on-exec authority narrowing.
 #[cfg(unix)]
-fn verify_cloexec(descriptor: &OwnedFd, path: &Path) -> Result<(), ArtifactCause> {
+fn verify_cloexec(descriptor: &dyn AsFd, path: &Path) -> Result<(), ArtifactCause> {
     verify_cloexec_with_inspection(descriptor, path, &mut |candidate| fcntl_getfd(candidate))
 }
 
 /// Verifies close-on-exec through injectable flag inspection.
 #[cfg(unix)]
 fn verify_cloexec_with_inspection(
-    descriptor: &OwnedFd,
+    descriptor: &dyn AsFd,
     path: &Path,
-    inspect: &mut dyn FnMut(&OwnedFd) -> Result<FdFlags, Errno>,
+    inspect: &mut dyn FnMut(&dyn AsFd) -> Result<FdFlags, Errno>,
 ) -> Result<(), ArtifactCause> {
     let flags = inspect(descriptor).map_err(|source| ArtifactCause::Io {
         operation: "inspect artifact descriptor flags",
@@ -1540,6 +1893,35 @@ fn component_open_cause(
     }
 }
 
+/// Classifies a generated-leaf open refusal without using pathname evidence
+/// as the successful authority.
+#[cfg(unix)]
+fn generated_leaf_open_cause(
+    parent: BorrowedFd<'_>,
+    name: &str,
+    path: &Path,
+    source: Errno,
+) -> ArtifactCause {
+    match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
+            ArtifactCause::Symlink {
+                path: path.to_path_buf(),
+            }
+        }
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile => {
+            ArtifactCause::WrongType {
+                path: path.to_path_buf(),
+                expected: "regular file",
+                actual: artifact_kind(FileType::from_raw_mode(stat.st_mode)),
+            }
+        }
+        Ok(_) | Err(_) => ArtifactCause::Io {
+            operation: "open generated artifact leaf",
+            detail: source.to_string(),
+        },
+    }
+}
+
 /// The exact owned path and byte count of an incomplete artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartialArtifact {
@@ -1615,6 +1997,11 @@ pub enum ArtifactCause {
         /// The attempted aggregate, absent only on integer overflow.
         observed: Option<u64>,
     },
+    /// A one-shot generated artifact request was already consumed.
+    ConsumedRequest {
+        /// The generated output whose request was consumed.
+        path: PathBuf,
+    },
     /// A path component resolved to a symbolic link.
     Symlink {
         /// The exact refused component.
@@ -1688,6 +2075,15 @@ pub enum ArtifactCause {
         /// The component whose stable binding changed.
         path: PathBuf,
     },
+    /// A retained artifact changed size during final verification.
+    SizeChanged {
+        /// The artifact whose size changed.
+        path: PathBuf,
+        /// The size first verified after child completion.
+        expected: u64,
+        /// The size observed during final verification.
+        actual: u64,
+    },
     /// The platform cannot provide the required descriptor-relative calls.
     UnsupportedPlatform {
         /// The refused capability operation.
@@ -1705,6 +2101,10 @@ pub enum ArtifactCause {
 }
 
 impl fmt::Display for ArtifactCause {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the closed typed cause display preserves every refusal detail"
+    )]
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1718,6 +2118,11 @@ impl fmt::Display for ArtifactCause {
                 f,
                 "aggregate limit {limit} was exceeded at {}",
                 observed.map_or_else(|| "integer overflow".to_owned(), |value| value.to_string())
+            ),
+            Self::ConsumedRequest { path } => write!(
+                f,
+                "generated artifact request for {} was already consumed",
+                path.display()
             ),
             Self::Symlink { path } => {
                 write!(f, "path component {} is a symbolic link", path.display())
@@ -1783,6 +2188,15 @@ impl fmt::Display for ArtifactCause {
             Self::IdentityChanged { path } => write!(
                 f,
                 "path component {} changed filesystem identity",
+                path.display()
+            ),
+            Self::SizeChanged {
+                path,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "artifact {} changed size from {expected} to {actual}",
                 path.display()
             ),
             Self::UnsupportedPlatform { operation } => {
@@ -1954,8 +2368,26 @@ impl CompleteArtifact {
     }
 }
 
-/// One reaped child and the artifact it generated under an owned root.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One unforgeable one-shot generated-request identity.
+#[derive(Debug)]
+struct GeneratedRequestToken(AtomicBool);
+
+impl GeneratedRequestToken {
+    /// Starts one unconsumed generated request.
+    const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    /// Consumes this request exactly once across every evidence clone.
+    fn consume(&self) -> bool {
+        self.0
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+}
+
+/// One child and the artifact it must generate under an owned root.
+#[derive(Debug, Clone)]
 pub struct GeneratedArtifactRequest {
     /// The exact child that generated the artifact.
     child: ChildRequest,
@@ -1963,7 +2395,29 @@ pub struct GeneratedArtifactRequest {
     output: OwnedArtifactPath,
     /// The maximum complete artifact size.
     limit: NonZeroU64,
+    /// The shared one-shot identity of this exact request minting.
+    token: Arc<GeneratedRequestToken>,
 }
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the default inequality is exactly the negation of one-shot request identity"
+)]
+impl PartialEq for GeneratedArtifactRequest {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.token, &other.token)
+            && self.child == other.child
+            && self.output == other.output
+            && self.limit == other.limit
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the marker methods add no behavior to one-shot request identity"
+)]
+impl Eq for GeneratedArtifactRequest {}
 
 impl GeneratedArtifactRequest {
     /// The exact child that generated the artifact.
@@ -1985,6 +2439,72 @@ impl GeneratedArtifactRequest {
     #[must_use]
     pub const fn limit(&self) -> NonZeroU64 {
         self.limit
+    }
+
+    /// Consumes the private execution authority exactly once.
+    fn consume(&self) -> bool {
+        self.token.consume()
+    }
+}
+
+/// One generated child that never started plus exact setup rollback evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedArtifactSpawnFailure {
+    /// The whole consumed generated-artifact request.
+    request: GeneratedArtifactRequest,
+    /// The exact typed spawn refusal.
+    cause: SpawnFailure,
+    /// Every descriptor-relative setup rollback refusal, when non-empty.
+    rollback_refusals: Option<RollbackRefusals>,
+}
+
+impl GeneratedArtifactSpawnFailure {
+    /// The exact request whose child never started.
+    #[inline]
+    #[must_use]
+    pub const fn request(&self) -> &GeneratedArtifactRequest {
+        &self.request
+    }
+
+    /// The exact spawn refusal.
+    #[inline]
+    #[must_use]
+    pub const fn cause(&self) -> &SpawnFailure {
+        &self.cause
+    }
+
+    /// Every rollback refusal in descriptor-relative cleanup order.
+    #[inline]
+    pub fn rollback_refusals(&self) -> impl Iterator<Item = &ArtifactRollbackRefusal> {
+        self.rollback_refusals
+            .iter()
+            .flat_map(RollbackRefusals::iter)
+    }
+}
+
+/// One generated child that started and became quiescent before an ordinary
+/// execution refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedArtifactChildFailure {
+    /// The whole consumed generated-artifact request.
+    request: GeneratedArtifactRequest,
+    /// The unchanged ordinary post-start refusal.
+    cause: Box<Error>,
+}
+
+impl GeneratedArtifactChildFailure {
+    /// The exact request whose started child could not produce full evidence.
+    #[inline]
+    #[must_use]
+    pub const fn request(&self) -> &GeneratedArtifactRequest {
+        &self.request
+    }
+
+    /// The unchanged ordinary post-start refusal.
+    #[inline]
+    #[must_use]
+    pub const fn cause(&self) -> &Error {
+        &self.cause
     }
 }
 
@@ -2019,6 +2539,40 @@ impl GeneratedArtifactFailure {
     #[must_use]
     pub const fn child(&self) -> &ChildResult {
         &self.child
+    }
+}
+
+/// One reaped child and its verified generated artifact.
+#[derive(Debug)]
+pub struct GeneratedArtifactResult {
+    /// The exact one-shot request consumed by this execution.
+    request: GeneratedArtifactRequest,
+    /// The unchanged reaped child evidence.
+    child: ChildResult,
+    /// The retained verified generated artifact.
+    artifact: CompleteArtifact,
+}
+
+impl GeneratedArtifactResult {
+    /// The exact consumed request.
+    #[inline]
+    #[must_use]
+    pub const fn request(&self) -> &GeneratedArtifactRequest {
+        &self.request
+    }
+
+    /// The unchanged reaped child evidence.
+    #[inline]
+    #[must_use]
+    pub const fn child(&self) -> &ChildResult {
+        &self.child
+    }
+
+    /// The descriptor-authorized generated artifact at reader offset zero.
+    #[inline]
+    #[must_use]
+    pub const fn artifact(&self) -> &CompleteArtifact {
+        &self.artifact
     }
 }
 
@@ -2100,6 +2654,10 @@ pub struct ProcessArtifactExecutor {
     budget: ArtifactBudget,
 }
 
+/// One injected generated-child execution boundary.
+type GeneratedChildExecution<'operation> =
+    Box<dyn FnOnce(&ChildRequest) -> GeneratedChildState<ChildResult> + 'operation>;
+
 impl ProcessArtifactExecutor {
     /// The Cargo environment confined beneath this executor's owned root.
     #[inline]
@@ -2154,7 +2712,103 @@ impl ProcessArtifactExecutor {
             child,
             output: self.root.bind(output),
             limit,
+            token: Arc::new(GeneratedRequestToken::new()),
         }
+    }
+
+    /// Runs one generated-artifact child and reopens its exact output through
+    /// this executor's retained root authority.
+    ///
+    /// The exact child may create and write only its designated leaf; it must
+    /// not replace the root, parent chain, or leaf identity. Every unrelated
+    /// same-UID namespace or content actor must remain quiescent throughout.
+    /// After the child is reaped, all actors must remain quiescent through
+    /// verification and immediate retained-reader consumption. The returned
+    /// descriptor proves stable object identity, not perpetual content
+    /// immutability or same-inode, same-size mutation detection.
+    ///
+    /// # Errors
+    ///
+    /// Returns a setup refusal before spawn for a consumed, foreign, stale,
+    /// or invalid request. Every post-start refusal retains its exact request.
+    /// A refusal that constructs [`ChildResult`] retains it; an ordinary
+    /// evidence refusal retains its typed cause without fabricating a result.
+    #[cfg(unix)]
+    #[inline]
+    pub fn execute_generated(
+        &self,
+        request: GeneratedArtifactRequest,
+    ) -> Result<GeneratedArtifactResult, Error> {
+        self.execute_generated_with(request, Box::new(execute_captured_child_state))
+    }
+
+    /// Runs one generated request through an explicit closed child state.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the setup guard intentionally spans the exact child-start decision"
+    )]
+    fn execute_generated_with(
+        &self,
+        request: GeneratedArtifactRequest,
+        execute_child: GeneratedChildExecution<'_>,
+    ) -> Result<GeneratedArtifactResult, Error> {
+        if !request.consume() {
+            return Err(generated_artifact_setup_error(
+                &request,
+                ArtifactCause::ConsumedRequest {
+                    path: request.output().path().to_path_buf(),
+                },
+            ));
+        }
+        let output = request.output().clone();
+        let prepared = self
+            .root
+            .prepare_parent(&output)
+            .map_err(|cause| generated_artifact_setup_error(&request, cause))?;
+        prepared
+            .verify_generated_leaf_absent()
+            .map_err(|cause| generated_artifact_setup_error(&request, cause))?;
+        let child = match execute_child(request.child()) {
+            GeneratedChildState::NeverStarted(cause) => {
+                return Err(finish_generated_never_started(prepared, request, cause));
+            }
+            GeneratedChildState::StartedAndQuiescent(Err(cause)) => {
+                let started = prepared.commit_started();
+                drop(started);
+                return Err(generated_artifact_child_error(request, cause));
+            }
+            GeneratedChildState::StartedAndQuiescent(Ok(child)) => child,
+        };
+        let started = prepared.commit_started();
+        let artifact =
+            finish_generated_artifact(&started, request.output(), request.limit(), &self.budget)
+                .map_err(|cause| generated_artifact_error(&request, cause, &child))?;
+        drop(started);
+        Ok(GeneratedArtifactResult {
+            request,
+            child,
+            artifact,
+        })
+    }
+
+    /// Refuses generated execution off Unix rather than weakening descriptor
+    /// confinement.
+    #[cfg(not(unix))]
+    #[inline]
+    pub fn execute_generated(
+        &self,
+        request: GeneratedArtifactRequest,
+    ) -> Result<GeneratedArtifactResult, Error> {
+        let cause = if request.consume() {
+            ArtifactCause::UnsupportedPlatform {
+                operation: "execute generated artifact",
+            }
+        } else {
+            ArtifactCause::ConsumedRequest {
+                path: request.output().path().to_path_buf(),
+            }
+        };
+        Err(generated_artifact_setup_error(&request, cause))
     }
 }
 
@@ -2184,6 +2838,156 @@ impl ArtifactExecutor for ProcessArtifactExecutor {
             Box::new(|_child_request, drained| finish_artifact_child(request, drained)),
         )
     }
+}
+
+/// Binds one pre-spawn generated refusal without fabricating child evidence.
+fn generated_artifact_setup_error(
+    request: &GeneratedArtifactRequest,
+    cause: ArtifactCause,
+) -> Error {
+    Error::GeneratedArtifactSetup {
+        request: Box::new(request.clone()),
+        cause,
+    }
+}
+
+/// Rolls back never-started setup and retains every refusal without child
+/// evidence.
+#[cfg(unix)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "consuming the prepared authority makes rollback run exactly once"
+)]
+fn finish_generated_never_started(
+    prepared: PreparedArtifactParent<'_>,
+    request: GeneratedArtifactRequest,
+    cause: SpawnFailure,
+) -> Error {
+    Error::GeneratedArtifactSpawn {
+        failure: Box::new(GeneratedArtifactSpawnFailure {
+            request,
+            cause,
+            rollback_refusals: prepared.rollback_refusals(),
+        }),
+    }
+}
+
+/// Binds one exact post-start ordinary refusal to the generated request.
+#[cfg(unix)]
+fn generated_artifact_child_error(
+    request: GeneratedArtifactRequest,
+    cause: OrdinaryChildFailure,
+) -> Error {
+    Error::GeneratedArtifactChild {
+        failure: Box::new(GeneratedArtifactChildFailure {
+            request,
+            cause: Box::new(cause.into_error()),
+        }),
+    }
+}
+
+/// Binds one post-spawn generated refusal to its exact reaped child.
+#[cfg(unix)]
+fn generated_artifact_error(
+    request: &GeneratedArtifactRequest,
+    cause: ArtifactCause,
+    child: &ChildResult,
+) -> Error {
+    Error::GeneratedArtifact {
+        failure: Box::new(GeneratedArtifactFailure {
+            request: request.clone(),
+            cause,
+            child: child.clone(),
+        }),
+    }
+}
+
+/// Reopens and verifies one generated artifact with no test transition.
+#[cfg(unix)]
+fn finish_generated_artifact(
+    prepared: &StartedGeneratedParent<'_>,
+    output: &OwnedArtifactPath,
+    limit: NonZeroU64,
+    budget: &ArtifactBudget,
+) -> Result<CompleteArtifact, ArtifactCause> {
+    finish_generated_artifact_with_transition(prepared, output, limit, budget, Box::new(|_file| {}))
+}
+
+/// Reopens and independently re-verifies one generated artifact.
+///
+/// The transition is a private deterministic seam for proving that descriptor
+/// size or identity drift refunds the still-affine aggregate reservation.
+#[cfg(unix)]
+fn finish_generated_artifact_with_transition(
+    prepared: &StartedGeneratedParent<'_>,
+    output: &OwnedArtifactPath,
+    limit: NonZeroU64,
+    budget: &ArtifactBudget,
+    transition: Box<dyn FnOnce(&mut File) + '_>,
+) -> Result<CompleteArtifact, ArtifactCause> {
+    finish_generated_artifact_with_operations(
+        prepared,
+        output,
+        limit,
+        budget,
+        transition,
+        &mut SystemGeneratedArtifactOperations,
+    )
+}
+
+/// Finalizes one generated artifact through injectable descriptor operations.
+fn finish_generated_artifact_with_operations(
+    prepared: &StartedGeneratedParent<'_>,
+    output: &OwnedArtifactPath,
+    limit: NonZeroU64,
+    budget: &ArtifactBudget,
+    transition: Box<dyn FnOnce(&mut File) + '_>,
+    operations: &mut dyn GeneratedArtifactOperations,
+) -> Result<CompleteArtifact, ArtifactCause> {
+    let (mut file, snapshot) = prepared.prepared.open_generated_leaf_with(operations)?;
+    if snapshot.total_bytes > limit.get() {
+        return Err(ArtifactCause::Limit {
+            limit: limit.get(),
+            observed: Some(snapshot.total_bytes),
+        });
+    }
+    let mut reservation = budget.reserve(snapshot.total_bytes)?;
+    operations
+        .rewind_initial(&mut file)
+        .map_err(|source| ArtifactCause::Io {
+            operation: "rewind generated artifact",
+            detail: source.to_string(),
+        })?;
+    transition(&mut file);
+    operations.revalidate(&prepared.prepared)?;
+    operations.verify_flags(&file, output.path())?;
+    let final_stat = operations
+        .inspect_descriptor(&file)
+        .map_err(|source| ArtifactCause::Io {
+            operation: "reinspect generated artifact descriptor",
+            detail: source.to_string(),
+        })?;
+    verify_leaf(output.path(), &final_stat, snapshot.identity)?;
+    let final_size = generated_artifact_size(output.path(), &final_stat)?;
+    if final_size != snapshot.total_bytes {
+        return Err(ArtifactCause::SizeChanged {
+            path: output.path().to_path_buf(),
+            expected: snapshot.total_bytes,
+            actual: final_size,
+        });
+    }
+    operations
+        .rewind_final(&mut file)
+        .map_err(|source| ArtifactCause::Io {
+            operation: "rewind verified generated artifact",
+            detail: source.to_string(),
+        })?;
+    reservation.commit(snapshot.total_bytes);
+    Ok(CompleteArtifact::new(
+        output.clone(),
+        snapshot.total_bytes,
+        file,
+    ))
 }
 
 /// One successfully streamed artifact and its still-open authority.
@@ -2575,12 +3379,85 @@ fn execute_with_stdout_limit(
     request: &ChildRequest,
     stdout_limit: usize,
 ) -> Result<ChildResult, Error> {
-    execute_owned_child(
-        request,
-        Box::new(move |stdout, _notifier| drain_capture_with_limit(stdout, stdout_limit)),
-        Box::new(|stderr, _notifier| drain_capture(stderr)),
-        Box::new(finish_captured_child),
-    )
+    match execute_captured_child_state_with_limit(request, stdout_limit) {
+        GeneratedChildState::NeverStarted(failure) => Err(failure.into_error()),
+        GeneratedChildState::StartedAndQuiescent(result) => {
+            result.map_err(OrdinaryChildFailure::into_error)
+        }
+    }
+}
+
+/// Whether an exact configured child never started or became quiescent.
+#[derive(Debug)]
+enum GeneratedChildState<Output> {
+    /// `Command::spawn` refused before any child authority existed.
+    NeverStarted(SpawnFailure),
+    /// A child started, was constructively reaped, and both drains joined.
+    StartedAndQuiescent(Result<Output, OrdinaryChildFailure>),
+}
+
+/// Runs the ordinary capture lifecycle while preserving the spawn boundary.
+fn execute_captured_child_state(request: &ChildRequest) -> GeneratedChildState<ChildResult> {
+    execute_captured_child_state_with_limit(request, request.stdout_capture.limit())
+}
+
+/// Runs ordinary capture with one explicit stdout bound and closed state.
+fn execute_captured_child_state_with_limit(
+    request: &ChildRequest,
+    stdout_limit: usize,
+) -> GeneratedChildState<ChildResult> {
+    let mut child = match spawn_child(request) {
+        Ok(child) => child,
+        Err(failure) => return GeneratedChildState::NeverStarted(failure),
+    };
+    execute_started_captured_child(&mut child, request, stdout_limit)
+}
+
+/// Drains one already-started captured child into its closed generated state.
+fn execute_started_captured_child(
+    child: &mut Child,
+    request: &ChildRequest,
+    stdout_limit: usize,
+) -> GeneratedChildState<ChildResult> {
+    let (stdout_pipe, stderr_pipe) = match take_pipes(child) {
+        Ok(pipes) => pipes,
+        Err(failure) => {
+            return GeneratedChildState::StartedAndQuiescent(Err(ordinary_lifecycle_failure(
+                request, failure,
+            )));
+        }
+    };
+    let drain_stdout: StdoutDrain<'_, Capture, DrainFailure> = Box::new(
+        move |stdout_reader: &mut ChildStdout, _notifier: &mut DrainNotifier| {
+            drain_capture_with_limit(stdout_reader, stdout_limit)
+        },
+    );
+    let drain_stderr: StderrDrain<'_> = Box::new(
+        |stderr_reader: &mut ChildStderr, _notifier: &mut DrainNotifier| {
+            drain_capture(stderr_reader)
+        },
+    );
+    let drained = drain_owned_child(child, stdout_pipe, stderr_pipe, drain_stdout, drain_stderr);
+    GeneratedChildState::StartedAndQuiescent(finish_captured_child(request, drained))
+}
+
+/// Configures and starts one exact child, preserving the only never-started
+/// boundary.
+fn spawn_child(request: &ChildRequest) -> Result<Child, SpawnFailure> {
+    let mut command = Command::new(&request.program);
+    command
+        .args(&request.arguments)
+        .current_dir(&request.directory);
+    for variable in REMOVED_VARIABLES {
+        command.env_remove(variable);
+    }
+    for (name, value) in &request.environment {
+        command.env(name, value);
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .spawn()
+        .map_err(|source| SpawnFailure::new(request.rendered(), source.to_string()))
 }
 
 /// Runs one owned child through the sole command, drain, reap, and
@@ -2595,21 +3472,7 @@ where
     Stdout: Send,
     StdoutFailure: Send,
 {
-    let mut command = Command::new(&request.program);
-    command
-        .args(&request.arguments)
-        .current_dir(&request.directory);
-    for variable in REMOVED_VARIABLES {
-        command.env_remove(variable);
-    }
-    for (name, value) in &request.environment {
-        command.env(name, value);
-    }
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|source| Error::Spawn {
-        command: request.rendered(),
-        detail: source.to_string(),
-    })?;
+    let mut child = spawn_child(request).map_err(SpawnFailure::into_error)?;
     drain_started_owned_child(&mut child, request, drain_stdout, drain_stderr, finish)
 }
 
@@ -2625,9 +3488,9 @@ where
     Stdout: Send,
     StdoutFailure: Send,
 {
-    let (stdout, stderr) = match take_pipes(child, request) {
+    let (stdout, stderr) = match take_pipes(child) {
         Ok(pipes) => pipes,
-        Err(error) => return Err(error),
+        Err(failure) => return Err(lifecycle_error(request, failure)),
     };
     finish(
         request,
@@ -2637,14 +3500,10 @@ where
 
 /// Takes the two handles promised by one piped command while retaining
 /// ownership long enough to stop and reap a broken child invariant.
-fn take_pipes(
-    child: &mut Child,
-    request: &ChildRequest,
-) -> Result<(ChildStdout, ChildStderr), Error> {
+fn take_pipes(child: &mut Child) -> Result<(ChildStdout, ChildStderr), LifecycleFailure> {
     let Some(stdout) = child.stdout.take() else {
         return Err(fail_started_child(
             child,
-            request,
             "open stdout pipe",
             "the piped child returned no standard output handle".to_owned(),
         ));
@@ -2652,7 +3511,6 @@ fn take_pipes(
     let Some(stderr) = child.stderr.take() else {
         return Err(fail_started_child(
             child,
-            request,
             "open stderr pipe",
             "the piped child returned no standard error handle".to_owned(),
         ));
@@ -3036,28 +3894,26 @@ fn record_lifecycle(slot: &mut Option<LifecycleFailure>, failure: LifecycleFailu
 /// Finishes one already-started child when a pipe invariant fails.
 fn fail_started_child(
     child: &mut Child,
-    request: &ChildRequest,
     operation: &'static str,
     detail: String,
-) -> Error {
+) -> LifecycleFailure {
     let mut stopped = None;
     let mut stop = StopOnce::Available;
     stop.request(child, &mut stopped, "kill unpiped child");
     let reaped = reap_child(child, &mut stop);
-    let final_failure = reaped
+    reaped
         .recovery_failure
         .or(stopped)
-        .unwrap_or(LifecycleFailure { operation, detail });
-    lifecycle_error(request, final_failure)
+        .unwrap_or(LifecycleFailure { operation, detail })
 }
 
 /// Converts one generic joined child into its sole result or typed refusal.
 fn finish_owned_child<Stdout, StdoutFailure, Output>(
     request: &ChildRequest,
     drained: DrainedChild<Stdout, StdoutFailure>,
-    refuse_stdout: impl FnOnce(&ChildRequest, StdoutFailure) -> Error,
+    refuse_stdout: impl FnOnce(&ChildRequest, StdoutFailure) -> OrdinaryChildFailure,
     project: impl FnOnce(ExitStatus, Stdout, Capture) -> Output,
-) -> Result<Output, Error> {
+) -> Result<Output, OrdinaryChildFailure> {
     let DrainedChild {
         stdout,
         stderr,
@@ -3065,16 +3921,17 @@ fn finish_owned_child<Stdout, StdoutFailure, Output>(
         lifecycle,
     } = drained;
     let stdout_result = join_result(stdout, "join stdout drain", "standard-output")
-        .map_err(|failure| lifecycle_error(request, failure))?;
+        .map_err(|failure| ordinary_lifecycle_failure(request, failure))?;
     let stderr_result = join_result(stderr, "join stderr drain", "standard-error")
-        .map_err(|failure| lifecycle_error(request, failure))?;
+        .map_err(|failure| ordinary_lifecycle_failure(request, failure))?;
     let stdout_evidence = stdout_result.map_err(|failure| refuse_stdout(request, failure))?;
-    let stderr_capture = stderr_result.map_err(|failure| drain_error(request, failure, false))?;
+    let stderr_capture =
+        stderr_result.map_err(|failure| ordinary_drain_failure(request, failure, false))?;
     if let Some(failure) = lifecycle {
-        return Err(lifecycle_error(request, failure));
+        return Err(ordinary_lifecycle_failure(request, failure));
     }
     if let Some(failure) = reaped.recovery_failure {
-        return Err(lifecycle_error(request, failure));
+        return Err(ordinary_lifecycle_failure(request, failure));
     }
     Ok(project(reaped.status, stdout_evidence, stderr_capture))
 }
@@ -3083,11 +3940,11 @@ fn finish_owned_child<Stdout, StdoutFailure, Output>(
 fn finish_captured_child(
     request: &ChildRequest,
     drained: DrainedChild,
-) -> Result<ChildResult, Error> {
+) -> Result<ChildResult, OrdinaryChildFailure> {
     finish_owned_child(
         request,
         drained,
-        captured_stdout_error,
+        |child_request, failure| ordinary_drain_failure(child_request, failure, true),
         captured_child_result,
     )
 }
@@ -3232,29 +4089,40 @@ fn captured_child_result(status: ExitStatus, stdout: Capture, stderr: Capture) -
     }
 }
 
-/// Converts an ordinary standard-output drain refusal into a child error.
-fn captured_stdout_error(request: &ChildRequest, failure: DrainFailure) -> Error {
-    drain_error(request, failure, true)
-}
-
 /// Exercises the captured-output projection against explicit lifecycle states.
 #[cfg(test)]
 fn finish_child(request: &ChildRequest, drained: DrainedChild) -> Result<ChildResult, Error> {
-    finish_captured_child(request, drained)
+    finish_captured_child(request, drained).map_err(OrdinaryChildFailure::into_error)
 }
 
-/// Converts one stream-specific refusal into the public child error.
-fn drain_error(request: &ChildRequest, failure: DrainFailure, stdout: bool) -> Error {
+/// Converts one stream-specific refusal into the closed post-start carrier.
+fn ordinary_drain_failure(
+    request: &ChildRequest,
+    failure: DrainFailure,
+    stdout: bool,
+) -> OrdinaryChildFailure {
     if stdout {
-        Error::ReadStdout {
+        OrdinaryChildFailure::ReadStdout {
             command: request.rendered(),
             detail: failure.detail,
         }
     } else {
-        Error::ReadStderr {
+        OrdinaryChildFailure::ReadStderr {
             command: request.rendered(),
             detail: failure.detail,
         }
+    }
+}
+
+/// Converts one lifecycle refusal into the closed post-start carrier.
+fn ordinary_lifecycle_failure(
+    request: &ChildRequest,
+    failure: LifecycleFailure,
+) -> OrdinaryChildFailure {
+    OrdinaryChildFailure::Lifecycle {
+        command: request.rendered(),
+        operation: failure.operation,
+        detail: failure.detail,
     }
 }
 
@@ -5630,6 +6498,1335 @@ mod tests {
     }
 
     #[cfg(unix)]
+    mod generated_artifact_execution {
+        use super::request;
+        use crate::failure::FailureClass;
+        use crate::model::repository::{AbsolutePath, RepositoryPath};
+        use crate::model::task::{self, FailedExit, Observation};
+        use crate::process::{
+            ArtifactCause, BorrowedFd, Completion, Errno, Error, GeneratedArtifactChildFailure,
+            GeneratedArtifactFailure, GeneratedArtifactOperations, GeneratedArtifactRequest,
+            GeneratedArtifactSpawnFailure, GeneratedChildState, OrdinaryChildFailure, OwnedFd,
+            PreparedArtifactParent, ProcessArtifactExecutor, SpawnFailure, Stat,
+            SystemGeneratedArtifactOperations, execute_captured_child_state,
+            finish_generated_artifact_with_operations, finish_generated_artifact_with_transition,
+            finish_generated_never_started, generated_artifact_child_error,
+            generated_leaf_open_cause,
+        };
+        use core::error::Error as CoreError;
+        use core::num::{NonZeroU8, NonZeroU64};
+        use core::ptr;
+        use core::sync::atomic::Ordering;
+        use std::fs::{self, File, OpenOptions};
+        use std::io::{self, Write as _, copy};
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        use std::path::Path;
+
+        fn limit(value: u64) -> NonZeroU64 {
+            NonZeroU64::new(value).expect("the artifact limit must be non-zero")
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum FailurePoint {
+            Revalidate(u8),
+            InspectLeaf,
+            OpenLeaf,
+            VerifyFlags(u8),
+            InspectDescriptor(u8),
+            NegativeSize(u8),
+            RewindInitial,
+            RewindFinal,
+        }
+
+        struct ScriptedGeneratedOperations {
+            failure: FailurePoint,
+            revalidations: u8,
+            flag_checks: u8,
+            descriptor_inspections: u8,
+            system: SystemGeneratedArtifactOperations,
+        }
+
+        impl ScriptedGeneratedOperations {
+            const fn failing(failure: FailurePoint) -> Self {
+                Self {
+                    failure,
+                    revalidations: 0,
+                    flag_checks: 0,
+                    descriptor_inspections: 0,
+                    system: SystemGeneratedArtifactOperations,
+                }
+            }
+        }
+
+        impl GeneratedArtifactOperations for ScriptedGeneratedOperations {
+            fn revalidate(
+                &mut self,
+                prepared: &PreparedArtifactParent<'_>,
+            ) -> Result<(), ArtifactCause> {
+                let ordinal = self.revalidations;
+                self.revalidations = self.revalidations.wrapping_add(1);
+                if self.failure == FailurePoint::Revalidate(ordinal) {
+                    Err(ArtifactCause::Io {
+                        operation: "revalidate generated artifact",
+                        detail: "refused".to_owned(),
+                    })
+                } else {
+                    self.system.revalidate(prepared)
+                }
+            }
+
+            fn inspect_leaf(&mut self, parent: BorrowedFd<'_>, leaf: &str) -> Result<Stat, Errno> {
+                if self.failure == FailurePoint::InspectLeaf {
+                    Err(Errno::BADF)
+                } else {
+                    self.system.inspect_leaf(parent, leaf)
+                }
+            }
+
+            fn open_leaf(&mut self, parent: BorrowedFd<'_>, leaf: &str) -> Result<OwnedFd, Errno> {
+                if self.failure == FailurePoint::OpenLeaf {
+                    Err(Errno::BADF)
+                } else {
+                    self.system.open_leaf(parent, leaf)
+                }
+            }
+
+            fn verify_flags(
+                &mut self,
+                descriptor: &dyn AsFd,
+                path: &Path,
+            ) -> Result<(), ArtifactCause> {
+                let ordinal = self.flag_checks;
+                self.flag_checks = self.flag_checks.wrapping_add(1);
+                if self.failure == FailurePoint::VerifyFlags(ordinal) {
+                    Err(ArtifactCause::Io {
+                        operation: "inspect generated artifact flags",
+                        detail: "refused".to_owned(),
+                    })
+                } else {
+                    self.system.verify_flags(descriptor, path)
+                }
+            }
+
+            fn inspect_descriptor(&mut self, descriptor: &dyn AsFd) -> Result<Stat, Errno> {
+                let ordinal = self.descriptor_inspections;
+                self.descriptor_inspections = self.descriptor_inspections.wrapping_add(1);
+                let mut stat = self.system.inspect_descriptor(descriptor)?;
+                if self.failure == FailurePoint::InspectDescriptor(ordinal) {
+                    return Err(Errno::BADF);
+                }
+                if self.failure == FailurePoint::NegativeSize(ordinal) {
+                    stat.st_size = -1;
+                }
+                Ok(stat)
+            }
+
+            fn rewind_initial(&mut self, file: &mut File) -> io::Result<()> {
+                if self.failure == FailurePoint::RewindInitial {
+                    Err(io::Error::other("initial rewind refused"))
+                } else {
+                    self.system.rewind_initial(file)
+                }
+            }
+
+            fn rewind_final(&mut self, file: &mut File) -> io::Result<()> {
+                if self.failure == FailurePoint::RewindFinal {
+                    Err(io::Error::other("final rewind refused"))
+                } else {
+                    self.system.rewind_final(file)
+                }
+            }
+        }
+
+        fn executor(
+            aggregate_limit: u64,
+        ) -> (tempfile::TempDir, AbsolutePath, ProcessArtifactExecutor) {
+            let directory = tempfile::tempdir().expect("the owned root must exist");
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                .expect("the owned root must be owner-only");
+            let root = AbsolutePath::parse(
+                directory
+                    .path()
+                    .to_str()
+                    .expect("the owned root path must be UTF-8"),
+            )
+            .expect("the owned root must parse");
+            let executor = ProcessArtifactExecutor::new(root.clone(), limit(aggregate_limit))
+                .expect("the executor must open the owned root");
+            (directory, root, executor)
+        }
+
+        fn generated_request(
+            executor: &ProcessArtifactExecutor,
+            directory: &Path,
+            script: &str,
+            output: &str,
+            local_limit: u64,
+        ) -> GeneratedArtifactRequest {
+            let mut child = request("sh", &["-c", script]);
+            child.directory = directory.to_path_buf();
+            executor.generated_request(
+                child,
+                RepositoryPath::parse(output).expect("the generated path must parse"),
+                limit(local_limit),
+            )
+        }
+
+        fn generated_failure(error: Error) -> GeneratedArtifactFailure {
+            let Error::GeneratedArtifact { failure } = error else {
+                panic!("unexpected generated artifact refusal: {error}");
+            };
+            *failure
+        }
+
+        fn generated_setup(error: Error) -> (GeneratedArtifactRequest, ArtifactCause) {
+            let Error::GeneratedArtifactSetup { request, cause } = error else {
+                panic!("unexpected generated setup refusal: {error}");
+            };
+            (*request, cause)
+        }
+
+        fn generated_spawn(error: Error) -> GeneratedArtifactSpawnFailure {
+            let Error::GeneratedArtifactSpawn { failure } = error else {
+                panic!("unexpected generated spawn refusal: {error}");
+            };
+            *failure
+        }
+
+        fn generated_child(error: Error) -> GeneratedArtifactChildFailure {
+            let Error::GeneratedArtifactChild { failure } = error else {
+                panic!("unexpected generated child refusal: {error}");
+            };
+            *failure
+        }
+
+        #[test]
+        #[expect(
+            clippy::significant_drop_tightening,
+            reason = "the absence probes intentionally retain setup exclusion through each refusal"
+        )]
+        fn retains_generated_leaf_absence_operation_refusals() {
+            for failure in [FailurePoint::Revalidate(0), FailurePoint::InspectLeaf] {
+                let (directory, _root, executor) = executor(64);
+                let generated =
+                    generated_request(&executor, directory.path(), "true", "nested/output.json", 8);
+                let output = generated.output().clone();
+                let prepared = executor
+                    .root
+                    .prepare_parent(&output)
+                    .expect("the generated parent must prepare");
+                let mut operations = ScriptedGeneratedOperations::failing(failure);
+
+                let error = prepared
+                    .verify_generated_leaf_absent_with(&mut operations)
+                    .expect_err("the injected absence operation must refuse");
+
+                assert!(matches!(error, ArtifactCause::Io { .. }));
+            }
+
+            let (directory, _root, executor) = executor(64);
+            let generated =
+                generated_request(&executor, directory.path(), "true", "existing.json", 8);
+            let output = generated.output().clone();
+            let prepared = executor
+                .root
+                .prepare_parent(&output)
+                .expect("the generated parent must prepare");
+            fs::write(generated.output().path(), b"existing")
+                .expect("the existing leaf must be writable");
+
+            let error = prepared
+                .verify_generated_leaf_absent()
+                .expect_err("an existing generated leaf must refuse");
+
+            assert_eq!(
+                error,
+                ArtifactCause::Existing {
+                    path: directory.path().join("existing.json"),
+                }
+            );
+        }
+
+        #[test]
+        #[expect(
+            clippy::significant_drop_tightening,
+            reason = "the open probes intentionally retain generated-parent authority"
+        )]
+        fn retains_generated_leaf_open_operation_refusals() {
+            let failures = [
+                FailurePoint::Revalidate(0),
+                FailurePoint::InspectLeaf,
+                FailurePoint::OpenLeaf,
+                FailurePoint::VerifyFlags(0),
+                FailurePoint::InspectDescriptor(0),
+                FailurePoint::NegativeSize(0),
+            ];
+            for failure in failures {
+                let (directory, _root, executor) = executor(64);
+                let generated =
+                    generated_request(&executor, directory.path(), "true", "output.json", 8);
+                let output = generated.output().clone();
+                let prepared = executor
+                    .root
+                    .prepare_parent(&output)
+                    .expect("the generated parent must prepare");
+                prepared
+                    .verify_generated_leaf_absent()
+                    .expect("the generated leaf must begin absent");
+                let started = prepared.commit_started();
+                fs::write(generated.output().path(), b"data")
+                    .expect("the generated leaf must be writable");
+                fs::set_permissions(generated.output().path(), fs::Permissions::from_mode(0o600))
+                    .expect("the generated leaf must be owner-only");
+                let mut operations = ScriptedGeneratedOperations::failing(failure);
+
+                let error = started
+                    .prepared
+                    .open_generated_leaf_with(&mut operations)
+                    .expect_err("the injected open operation must refuse");
+
+                assert!(matches!(error, ArtifactCause::Io { .. }));
+            }
+        }
+
+        #[test]
+        fn classifies_every_generated_leaf_open_refusal() {
+            let (directory, _root, executor) = executor(64);
+            let link = directory.path().join("link");
+            let folder = directory.path().join("folder");
+            let regular = directory.path().join("regular");
+            symlink("missing", &link).expect("the symlink witness must exist");
+            fs::create_dir_all(&folder).expect("the directory witness must exist");
+            fs::write(&regular, b"data").expect("the regular witness must exist");
+            let parent = executor.root.directory.as_fd();
+
+            let link_error = generated_leaf_open_cause(parent, "link", &link, Errno::BADF);
+            let folder_error = generated_leaf_open_cause(parent, "folder", &folder, Errno::BADF);
+            let regular_error = generated_leaf_open_cause(parent, "regular", &regular, Errno::BADF);
+            let missing_error = generated_leaf_open_cause(
+                parent,
+                "missing",
+                &directory.path().join("missing"),
+                Errno::BADF,
+            );
+
+            assert!(matches!(link_error, ArtifactCause::Symlink { .. }));
+            assert!(matches!(folder_error, ArtifactCause::WrongType { .. }));
+            assert!(matches!(regular_error, ArtifactCause::Io { .. }));
+            assert!(matches!(missing_error, ArtifactCause::Io { .. }));
+        }
+
+        #[test]
+        #[expect(
+            clippy::significant_drop_tightening,
+            reason = "the finalization probes intentionally retain generated-parent authority"
+        )]
+        fn refunds_after_every_generated_finalization_operation_refusal() {
+            let failures = [
+                FailurePoint::RewindInitial,
+                FailurePoint::Revalidate(1),
+                FailurePoint::VerifyFlags(1),
+                FailurePoint::InspectDescriptor(1),
+                FailurePoint::NegativeSize(1),
+                FailurePoint::RewindFinal,
+            ];
+            for failure in failures {
+                let (directory, _root, executor) = executor(64);
+                let generated =
+                    generated_request(&executor, directory.path(), "true", "output.json", 8);
+                let output = generated.output().clone();
+                let prepared = executor
+                    .root
+                    .prepare_parent(&output)
+                    .expect("the generated parent must prepare");
+                prepared
+                    .verify_generated_leaf_absent()
+                    .expect("the generated leaf must begin absent");
+                let started = prepared.commit_started();
+                fs::write(generated.output().path(), b"data")
+                    .expect("the generated leaf must be writable");
+                fs::set_permissions(generated.output().path(), fs::Permissions::from_mode(0o600))
+                    .expect("the generated leaf must be owner-only");
+                let mut operations = ScriptedGeneratedOperations::failing(failure);
+
+                let error = finish_generated_artifact_with_operations(
+                    &started,
+                    generated.output(),
+                    generated.limit(),
+                    &executor.budget,
+                    Box::new(|_file| {}),
+                    &mut operations,
+                )
+                .expect_err("the injected finalization operation must refuse");
+                drop(started);
+
+                assert!(matches!(error, ArtifactCause::Io { .. }));
+                assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
+            }
+        }
+
+        #[test]
+        fn rolls_back_nested_setup_when_the_generated_child_never_starts() {
+            let (directory, _root, executor) = executor(64);
+            let mut child = request("rti-nonexistent-generated-child", &["--probe"]);
+            child.directory = directory.path().to_path_buf();
+            let generated = executor.generated_request(
+                child,
+                RepositoryPath::parse("nested/output.json").expect("the generated path must parse"),
+                limit(8),
+            );
+            let evidence = generated.clone();
+            let retry = generated.clone();
+
+            let error = executor
+                .execute_generated(generated)
+                .expect_err("the nonexistent child must refuse before start");
+            let display = error.to_string();
+            let class = error.class();
+            let source = error.source().map(ToString::to_string);
+            let Error::GeneratedArtifactSpawn {
+                failure: spawn_evidence,
+            } = &error
+            else {
+                panic!("the nonexistent child must retain generated spawn evidence");
+            };
+            let nested: &(dyn CoreError + 'static) = spawn_evidence.cause();
+            assert!(ptr::addr_eq(
+                error
+                    .source()
+                    .expect("the outer refusal must expose its cause"),
+                nested
+            ));
+            let failure = generated_spawn(error);
+
+            assert_eq!(failure.request(), &evidence);
+            assert_eq!(failure.cause().command(), evidence.child().rendered());
+            assert!(!failure.cause().detail().is_empty());
+            assert_eq!(failure.rollback_refusals().count(), 0);
+            assert_eq!(
+                display,
+                format!(
+                    "{} could not start generated output at {}",
+                    evidence.child().rendered(),
+                    evidence.output().path().display()
+                )
+            );
+            assert_eq!(source, Some(failure.cause().to_string()));
+            assert_eq!(class, FailureClass::Tooling);
+            assert!(!directory.path().join("nested").exists());
+            assert_eq!(
+                fs::read_dir(directory.path())
+                    .expect("the owned root must remain readable")
+                    .count(),
+                0
+            );
+            assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
+
+            let (retried, retry_cause) = generated_setup(
+                executor
+                    .execute_generated(retry)
+                    .expect_err("the consumed request clone must refuse before setup"),
+            );
+            assert_eq!(retried, evidence);
+            assert_eq!(
+                retry_cause,
+                ArtifactCause::ConsumedRequest {
+                    path: directory.path().join("nested/output.json")
+                }
+            );
+            assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        #[expect(
+            clippy::significant_drop_tightening,
+            reason = "the rollback test intentionally retains its setup guard through refusal"
+        )]
+        fn retains_nonempty_rollback_evidence_when_spawn_cleanup_refuses() {
+            let (directory, _root, executor) = executor(64);
+            let generated =
+                generated_request(&executor, directory.path(), "true", "nested/output.json", 8);
+            let evidence = generated.clone();
+            let output = generated.output().clone();
+            let prepared = executor
+                .root
+                .prepare_parent(&output)
+                .expect("the generated parent must prepare");
+            prepared
+                .verify_generated_leaf_absent()
+                .expect("the generated leaf must remain absent");
+            fs::write(directory.path().join("nested/blocker"), b"retained")
+                .expect("the rollback blocker must exist");
+            let spawn = SpawnFailure::new("missing --probe".to_owned(), "refused".to_owned());
+
+            let error = finish_generated_never_started(prepared, generated, spawn);
+            let display = error.to_string();
+            let failure = generated_spawn(error);
+            let refusals = failure.rollback_refusals().collect::<Vec<_>>();
+            let refusal = refusals
+                .first()
+                .expect("the non-empty rollback carrier must expose its head");
+
+            assert_eq!(failure.request(), &evidence);
+            assert_eq!(failure.cause().command(), "missing --probe");
+            assert_eq!(failure.cause().detail(), "refused");
+            assert_eq!(refusals.len(), 1);
+            assert_eq!(refusal.operation, "remove created artifact parent");
+            assert_eq!(refusal.path, directory.path().join("nested"));
+            assert!(!refusal.detail.is_empty());
+            assert_eq!(
+                display,
+                format!(
+                    "{} could not start generated output at {}; setup rollback was incomplete",
+                    evidence.child().rendered(),
+                    evidence.output().path().display()
+                )
+            );
+            assert_eq!(
+                fs::read(directory.path().join("nested/blocker"))
+                    .expect("the rollback blocker must remain"),
+                b"retained"
+            );
+            assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn retains_request_and_residue_after_a_started_child_refuses_capture() {
+            let (directory, _root, executor) = executor(64);
+            let mut child = request(
+                "sh",
+                &[
+                    "-c",
+                    concat!(
+                        "umask 077; printf retained > nested/output.json; ",
+                        "printf started > sentinel"
+                    ),
+                ],
+            );
+            child.directory = directory.path().to_path_buf();
+            child.stdout_capture = super::super::StdoutCapture::Structured;
+            let generated = executor.generated_request(
+                child,
+                RepositoryPath::parse("nested/output.json").expect("the generated path must parse"),
+                limit(8),
+            );
+            let evidence = generated.clone();
+
+            let error = executor
+                .execute_generated_with(
+                    generated,
+                    Box::new(|request| match execute_captured_child_state(request) {
+                        GeneratedChildState::StartedAndQuiescent(Ok(_child)) => {
+                            GeneratedChildState::StartedAndQuiescent(Err(
+                                OrdinaryChildFailure::Capture {
+                                    command: request.rendered(),
+                                    source: task::Error::CaptureShrank {
+                                        retained: 1,
+                                        total: 0,
+                                    },
+                                },
+                            ))
+                        }
+                        state @ (GeneratedChildState::NeverStarted(_)
+                        | GeneratedChildState::StartedAndQuiescent(Err(_))) => state,
+                    }),
+                )
+                .expect_err("the structured capture projection must refuse");
+            let display = error.to_string();
+            let source = error.source().map(ToString::to_string);
+            let failure = generated_child(error);
+
+            assert_eq!(failure.request(), &evidence);
+            assert!(matches!(failure.cause(), Error::Capture { .. }));
+            assert_eq!(
+                display,
+                format!(
+                    "{} could not complete generated output at {}",
+                    evidence.child().rendered(),
+                    evidence.output().path().display()
+                )
+            );
+            assert_eq!(source, Some(failure.cause().to_string()));
+            assert_eq!(
+                fs::read(directory.path().join("nested/output.json"))
+                    .expect("the child artifact must remain for cleanup"),
+                b"retained"
+            );
+            assert_eq!(
+                fs::read(directory.path().join("sentinel")).expect("the child must have started"),
+                b"started"
+            );
+            assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn preserves_every_closed_ordinary_child_refusal_exactly() {
+            let (directory, _root, executor) = executor(64);
+            let generated =
+                generated_request(&executor, directory.path(), "true", "projection.json", 8);
+            let command = generated.child().rendered();
+            let capture = task::Error::CaptureShrank {
+                retained: 1,
+                total: 0,
+            };
+            let cases = [
+                (
+                    OrdinaryChildFailure::Capture {
+                        command: command.clone(),
+                        source: capture.clone(),
+                    },
+                    Error::Capture {
+                        command: command.clone(),
+                        source: capture,
+                    },
+                ),
+                (
+                    OrdinaryChildFailure::ReadStdout {
+                        command: command.clone(),
+                        detail: "stdout refused".to_owned(),
+                    },
+                    Error::ReadStdout {
+                        command: command.clone(),
+                        detail: "stdout refused".to_owned(),
+                    },
+                ),
+                (
+                    OrdinaryChildFailure::ReadStderr {
+                        command: command.clone(),
+                        detail: "stderr refused".to_owned(),
+                    },
+                    Error::ReadStderr {
+                        command: command.clone(),
+                        detail: "stderr refused".to_owned(),
+                    },
+                ),
+                (
+                    OrdinaryChildFailure::Lifecycle {
+                        command: command.clone(),
+                        operation: "reap child",
+                        detail: "wait refused".to_owned(),
+                    },
+                    Error::Lifecycle {
+                        command,
+                        operation: "reap child",
+                        detail: "wait refused".to_owned(),
+                    },
+                ),
+            ];
+            let expected_display = format!(
+                "{} could not complete generated output at {}",
+                generated.child().rendered(),
+                generated.output().path().display()
+            );
+
+            for (ordinary, expected) in cases {
+                let error = generated_artifact_child_error(generated.clone(), ordinary);
+                let Error::GeneratedArtifactChild { failure } = &error else {
+                    panic!("the closed projection must produce generated child evidence");
+                };
+                let source = error
+                    .source()
+                    .expect("the outer refusal must expose its cause");
+                let nested: &(dyn CoreError + 'static) = failure.cause();
+                let outer: &(dyn CoreError + 'static) = &error;
+
+                assert_eq!(failure.request(), &generated);
+                assert_eq!(failure.cause(), &expected);
+                assert_eq!(error.to_string(), expected_display);
+                assert!(ptr::addr_eq(source, nested));
+                assert!(!ptr::addr_eq(source, outer));
+            }
+        }
+
+        #[test]
+        fn reopens_one_generated_artifact_through_its_executor() {
+            let (directory, _root, executor) = executor(64);
+            let generated = generated_request(
+                &executor,
+                directory.path(),
+                "umask 077; printf complete > generated.json",
+                "generated.json",
+                8,
+            );
+            let evidence = generated.clone();
+
+            let result = executor
+                .execute_generated(generated)
+                .expect("the generated artifact must reopen");
+            let mut reader = result.artifact().reader();
+            let mut bytes = Vec::new();
+            copy(&mut reader, &mut bytes).expect("the retained reader must start at byte zero");
+
+            assert_eq!(result.request(), &evidence);
+            assert_eq!(result.child().completion, Completion::Succeeded);
+            assert_eq!(result.child().observation, Observation::blank());
+            assert_eq!(
+                result.artifact().path(),
+                directory.path().join("generated.json")
+            );
+            assert_eq!(result.artifact().total_bytes(), 8);
+            assert_eq!(bytes, b"complete");
+            assert_eq!(executor.budget.used.load(Ordering::Acquire), 8);
+        }
+
+        #[test]
+        fn distinguishes_independent_mintings_from_evidence_clones() {
+            let (directory, _root, executor) = executor(64);
+            let first = generated_request(&executor, directory.path(), "true", "first.json", 8);
+            let clone = first.clone();
+            let second = generated_request(&executor, directory.path(), "true", "first.json", 8);
+
+            assert_eq!(first, clone);
+            assert_ne!(first, second);
+        }
+
+        #[test]
+        fn refuses_a_foreign_request_before_starting_its_child() {
+            let (directory, root, first) = executor(64);
+            let second = ProcessArtifactExecutor::new(root, limit(64))
+                .expect("the second executor must reopen the root");
+            let generated = generated_request(
+                &first,
+                directory.path(),
+                "printf started > sentinel; umask 077; printf data > foreign.json",
+                "foreign.json",
+                8,
+            );
+            let evidence = generated.clone();
+
+            let error = second
+                .execute_generated(generated)
+                .expect_err("the foreign request must refuse before spawn");
+            let (refused, cause) = generated_setup(error);
+
+            assert_eq!(refused, evidence);
+            assert!(matches!(cause, ArtifactCause::ForeignRoot { .. }));
+            assert!(!directory.path().join("sentinel").exists());
+            assert_eq!(second.budget.used.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn refuses_a_stale_request_before_starting_its_child() {
+            let (directory, root, first) = executor(64);
+            let generated = generated_request(
+                &first,
+                directory.path(),
+                "printf started > sentinel; umask 077; printf data > stale.json",
+                "stale.json",
+                8,
+            );
+            drop(first);
+            let reopened = ProcessArtifactExecutor::new(root, limit(64))
+                .expect("the reopened executor must bind a fresh root token");
+
+            let error = reopened
+                .execute_generated(generated)
+                .expect_err("the stale request must refuse before spawn");
+            let (_refused, cause) = generated_setup(error);
+
+            assert!(matches!(cause, ArtifactCause::ForeignRoot { .. }));
+            assert!(!directory.path().join("sentinel").exists());
+            assert_eq!(reopened.budget.used.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn refuses_every_repeated_clone_before_a_second_spawn() {
+            let (directory, _root, executor) = executor(64);
+            let generated = generated_request(
+                &executor,
+                directory.path(),
+                concat!(
+                    "printf x >> runs; umask 077; ",
+                    "printf complete > repeated.json"
+                ),
+                "repeated.json",
+                8,
+            );
+            let repeated = generated.clone();
+            let evidence = repeated.clone();
+            let first = executor
+                .execute_generated(generated)
+                .expect("the first request consumption must succeed");
+
+            let error = executor
+                .execute_generated(repeated)
+                .expect_err("the repeated clone must refuse before spawn");
+            let display = error.to_string();
+            let class = error.class();
+            let source = error.source().map(ToString::to_string);
+            let (refused, cause) = generated_setup(error);
+
+            assert_eq!(first.artifact().total_bytes(), 8);
+            assert_eq!(refused, evidence);
+            assert_eq!(class, FailureClass::Tooling);
+            assert_eq!(source, None);
+            assert_eq!(
+                display,
+                format!(
+                    "sh -c printf x >> runs; umask 077; printf complete > repeated.json could not prepare generated output at {}: generated artifact request for {} was already consumed",
+                    directory.path().join("repeated.json").display(),
+                    directory.path().join("repeated.json").display()
+                )
+            );
+            assert_eq!(
+                cause,
+                ArtifactCause::ConsumedRequest {
+                    path: directory.path().join("repeated.json")
+                }
+            );
+            assert_eq!(
+                fs::read(directory.path().join("runs")).expect("the run marker must exist"),
+                b"x"
+            );
+            assert_eq!(executor.budget.used.load(Ordering::Acquire), 8);
+        }
+
+        #[test]
+        fn refuses_a_parent_symlink_before_starting_its_child() {
+            let (directory, _root, executor) = executor(64);
+            let outside = tempfile::tempdir().expect("the outside root must exist");
+            symlink(outside.path(), directory.path().join("linked"))
+                .expect("the parent symlink must exist");
+            let generated = generated_request(
+                &executor,
+                directory.path(),
+                "printf started > sentinel",
+                "linked/output.json",
+                8,
+            );
+
+            let error = executor
+                .execute_generated(generated)
+                .expect_err("the parent symlink must refuse before spawn");
+            let (_refused, cause) = generated_setup(error);
+
+            assert_eq!(
+                cause,
+                ArtifactCause::Symlink {
+                    path: directory.path().join("linked")
+                }
+            );
+            assert!(!directory.path().join("sentinel").exists());
+            assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn refuses_a_leaf_symlink_before_starting_its_child() {
+            let (directory, _root, executor) = executor(64);
+            let outside = tempfile::NamedTempFile::new().expect("the outside sentinel must exist");
+            symlink(outside.path(), directory.path().join("output.json"))
+                .expect("the leaf symlink must exist");
+            let generated = generated_request(
+                &executor,
+                directory.path(),
+                "printf started > sentinel",
+                "output.json",
+                8,
+            );
+
+            let error = executor
+                .execute_generated(generated)
+                .expect_err("the leaf symlink must refuse before spawn");
+            let (_refused, cause) = generated_setup(error);
+
+            assert_eq!(
+                cause,
+                ArtifactCause::Symlink {
+                    path: directory.path().join("output.json")
+                }
+            );
+            assert!(!directory.path().join("sentinel").exists());
+            assert_eq!(
+                fs::read(outside.path()).expect("the outside sentinel must remain readable"),
+                b""
+            );
+            assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn refuses_a_child_generated_leaf_symlink_without_following_it() {
+            let (directory, _root, executor) = executor(64);
+            let outside = tempfile::NamedTempFile::new().expect("the outside sentinel must exist");
+            fs::write(outside.path(), b"outside").expect("the outside sentinel must be exact");
+            let mut child = request("sh", &["-c", "ln -s \"$OUTSIDE\" generated.json"]);
+            child.directory = directory.path().to_path_buf();
+            child.environment.push((
+                "OUTSIDE".to_owned(),
+                outside.path().to_string_lossy().into_owned(),
+            ));
+            let generated = executor.generated_request(
+                child,
+                RepositoryPath::parse("generated.json").expect("the generated path must parse"),
+                limit(8),
+            );
+
+            let error = executor
+                .execute_generated(generated)
+                .expect_err("the child-generated symlink must refuse after reap");
+            let failure = generated_failure(error);
+
+            assert_eq!(
+                failure.cause(),
+                &ArtifactCause::Symlink {
+                    path: directory.path().join("generated.json")
+                }
+            );
+            assert_eq!(failure.child().completion, Completion::Succeeded);
+            assert_eq!(
+                fs::read(outside.path()).expect("the outside sentinel must remain readable"),
+                b"outside"
+            );
+            assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn refuses_a_nonregular_generated_leaf_with_reaped_evidence() {
+            let (directory, _root, executor) = executor(64);
+            let generated = generated_request(
+                &executor,
+                directory.path(),
+                "mkdir -m 700 directory.json",
+                "directory.json",
+                8,
+            );
+            let evidence = generated.clone();
+
+            let error = executor
+                .execute_generated(generated)
+                .expect_err("the directory leaf must refuse after reap");
+            let failure = generated_failure(error);
+
+            assert_eq!(failure.request(), &evidence);
+            assert_eq!(failure.child().completion, Completion::Succeeded);
+            assert_eq!(
+                failure.cause(),
+                &ArtifactCause::WrongType {
+                    path: directory.path().join("directory.json"),
+                    expected: "regular file",
+                    actual: "directory"
+                }
+            );
+            assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn refuses_a_hard_linked_generated_leaf() {
+            let (directory, _root, executor) = executor(64);
+            let generated = generated_request(
+                &executor,
+                directory.path(),
+                concat!(
+                    "umask 077; printf data > linked.json; ",
+                    "ln linked.json alias.json"
+                ),
+                "linked.json",
+                8,
+            );
+
+            let error = executor
+                .execute_generated(generated)
+                .expect_err("the hard-linked artifact must refuse");
+            let failure = generated_failure(error);
+
+            assert_eq!(
+                failure.cause(),
+                &ArtifactCause::WrongLinkCount {
+                    path: directory.path().join("linked.json"),
+                    expected: 1,
+                    actual: 2
+                }
+            );
+            assert_eq!(failure.child().completion, Completion::Succeeded);
+            assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn refuses_a_generated_leaf_with_a_wider_mode() {
+            let (directory, _root, executor) = executor(64);
+            let generated = generated_request(
+                &executor,
+                directory.path(),
+                "umask 077; printf data > wide.json; chmod 0644 wide.json",
+                "wide.json",
+                8,
+            );
+
+            let error = executor
+                .execute_generated(generated)
+                .expect_err("the wider artifact mode must refuse");
+            let failure = generated_failure(error);
+
+            assert_eq!(
+                failure.cause(),
+                &ArtifactCause::WrongMode {
+                    path: directory.path().join("wide.json"),
+                    expected: 0o600,
+                    actual: 0o644
+                }
+            );
+            assert_eq!(failure.child().completion, Completion::Succeeded);
+            assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn retains_reaped_evidence_when_the_generated_leaf_is_missing() {
+            let (directory, _root, executor) = executor(64);
+            let generated = generated_request(
+                &executor,
+                directory.path(),
+                "printf diagnostic",
+                "missing.json",
+                8,
+            );
+            let evidence = generated.clone();
+
+            let error = executor
+                .execute_generated(generated)
+                .expect_err("the missing generated leaf must refuse after reap");
+            let failure = generated_failure(error);
+
+            assert_eq!(failure.request(), &evidence);
+            assert_eq!(failure.child().completion, Completion::Succeeded);
+            assert_eq!(
+                failure.child().observation.stdout().retained(),
+                "diagnostic"
+            );
+            assert!(matches!(failure.cause(), ArtifactCause::Io { .. }));
+            assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn retains_nonzero_child_evidence_with_a_complete_artifact() {
+            let (directory, _root, executor) = executor(64);
+            let generated = generated_request(
+                &executor,
+                directory.path(),
+                "umask 077; printf failed > failed.json; exit 7",
+                "failed.json",
+                8,
+            );
+
+            let result = executor
+                .execute_generated(generated)
+                .expect("the complete artifact must retain a failed completion");
+            let mut reader = result.artifact().reader();
+            let mut bytes = Vec::new();
+            copy(&mut reader, &mut bytes)
+                .expect("the failed child's retained reader must remain exact");
+
+            assert_eq!(
+                result.child().completion,
+                Completion::Failed {
+                    exit: FailedExit::Code {
+                        code: NonZeroU8::new(7).expect("the exit code must be non-zero")
+                    }
+                }
+            );
+            assert_eq!(result.artifact().total_bytes(), 6);
+            assert_eq!(bytes, b"failed");
+            assert_eq!(executor.budget.used.load(Ordering::Acquire), 6);
+        }
+
+        #[test]
+        fn accepts_the_exact_local_limit() {
+            let (directory, _root, executor) = executor(8);
+            let generated = generated_request(
+                &executor,
+                directory.path(),
+                "umask 077; printf 1234 > exact-local.json",
+                "exact-local.json",
+                4,
+            );
+
+            let result = executor
+                .execute_generated(generated)
+                .expect("the exact local limit must pass");
+
+            assert_eq!(result.artifact().total_bytes(), 4);
+            assert_eq!(executor.budget.used.load(Ordering::Acquire), 4);
+        }
+
+        #[test]
+        fn refuses_the_first_byte_beyond_the_local_limit_without_charge() {
+            let (directory, _root, executor) = executor(8);
+            let generated = generated_request(
+                &executor,
+                directory.path(),
+                "umask 077; printf 12345 > local-over.json",
+                "local-over.json",
+                4,
+            );
+
+            let error = executor
+                .execute_generated(generated)
+                .expect_err("the first byte beyond the local limit must refuse");
+            let failure = generated_failure(error);
+
+            assert_eq!(
+                failure.cause(),
+                &ArtifactCause::Limit {
+                    limit: 4,
+                    observed: Some(5)
+                }
+            );
+            assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn accumulates_exactly_to_the_shared_limit() {
+            let (directory, _root, executor) = executor(6);
+            let first = generated_request(
+                &executor,
+                directory.path(),
+                "umask 077; printf 1234 > first.json",
+                "first.json",
+                4,
+            );
+            let second = generated_request(
+                &executor,
+                directory.path(),
+                "umask 077; printf 56 > second.json",
+                "second.json",
+                2,
+            );
+            executor
+                .execute_generated(first)
+                .expect("the first artifact must consume four bytes");
+
+            let result = executor
+                .execute_generated(second)
+                .expect("the exact aggregate limit must pass");
+
+            assert_eq!(result.artifact().total_bytes(), 2);
+            assert_eq!(executor.budget.used.load(Ordering::Acquire), 6);
+        }
+
+        #[test]
+        fn refuses_an_aggregate_crossing_without_mutating_prior_charge() {
+            let (directory, _root, executor) = executor(6);
+            let first = generated_request(
+                &executor,
+                directory.path(),
+                "umask 077; printf 1234 > first.json",
+                "first.json",
+                4,
+            );
+            let second = generated_request(
+                &executor,
+                directory.path(),
+                "umask 077; printf 567 > second.json",
+                "second.json",
+                3,
+            );
+            executor
+                .execute_generated(first)
+                .expect("the first artifact must consume four bytes");
+
+            let error = executor
+                .execute_generated(second)
+                .expect_err("the aggregate crossing must refuse");
+            let failure = generated_failure(error);
+
+            assert_eq!(
+                failure.cause(),
+                &ArtifactCause::AggregateLimit {
+                    limit: 6,
+                    observed: Some(7)
+                }
+            );
+            assert_eq!(executor.budget.used.load(Ordering::Acquire), 4);
+        }
+
+        #[test]
+        #[expect(
+            clippy::significant_drop_tightening,
+            reason = "the drift seam intentionally retains its setup guard through finalization"
+        )]
+        fn refunds_a_reservation_when_size_drifts_between_checks() {
+            let (directory, _root, executor) = executor(64);
+            let generated =
+                generated_request(&executor, directory.path(), "true", "size-drift.json", 8);
+            let output = generated.output().clone();
+            let prepared = executor
+                .root
+                .prepare_parent(&output)
+                .expect("the generated parent must prepare");
+            prepared
+                .verify_generated_leaf_absent()
+                .expect("the generated leaf must remain absent");
+            let started = prepared.commit_started();
+            fs::write(generated.output().path(), b"data")
+                .expect("the initial generated artifact must exist");
+            fs::set_permissions(generated.output().path(), fs::Permissions::from_mode(0o600))
+                .expect("the initial generated artifact must be owner-only");
+            let path = generated.output().path().to_path_buf();
+
+            let error = finish_generated_artifact_with_transition(
+                &started,
+                generated.output(),
+                generated.limit(),
+                &executor.budget,
+                Box::new(|_file| {
+                    OpenOptions::new()
+                        .append(true)
+                        .open(&path)
+                        .expect("the retained artifact must open for drift")
+                        .write_all(b"x")
+                        .expect("the retained artifact size must drift");
+                }),
+            )
+            .expect_err("the changed descriptor size must refuse");
+            drop(started);
+
+            assert_eq!(
+                error,
+                ArtifactCause::SizeChanged {
+                    path: directory.path().join("size-drift.json"),
+                    expected: 4,
+                    actual: 5
+                }
+            );
+            assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        #[expect(
+            clippy::significant_drop_tightening,
+            reason = "the drift seam intentionally retains its setup guard through finalization"
+        )]
+        fn refunds_a_reservation_when_the_retained_descriptor_is_substituted() {
+            let (directory, _root, executor) = executor(64);
+            let generated = generated_request(
+                &executor,
+                directory.path(),
+                "true",
+                "identity-drift.json",
+                8,
+            );
+            let output = generated.output().clone();
+            let prepared = executor
+                .root
+                .prepare_parent(&output)
+                .expect("the generated parent must prepare");
+            prepared
+                .verify_generated_leaf_absent()
+                .expect("the generated leaf must remain absent");
+            let started = prepared.commit_started();
+            fs::write(generated.output().path(), b"data")
+                .expect("the initial generated artifact must exist");
+            fs::set_permissions(generated.output().path(), fs::Permissions::from_mode(0o600))
+                .expect("the initial generated artifact must be owner-only");
+            let replacement = directory.path().join("replacement.json");
+            fs::write(&replacement, b"data").expect("the replacement artifact must exist");
+            fs::set_permissions(&replacement, fs::Permissions::from_mode(0o600))
+                .expect("the replacement artifact must be owner-only");
+
+            let error = finish_generated_artifact_with_transition(
+                &started,
+                generated.output(),
+                generated.limit(),
+                &executor.budget,
+                Box::new(|file| {
+                    *file = File::open(&replacement)
+                        .expect("the replacement descriptor must open for the test seam");
+                }),
+            )
+            .expect_err("the substituted descriptor identity must refuse");
+            drop(started);
+
+            assert_eq!(
+                error,
+                ArtifactCause::IdentityChanged {
+                    path: directory.path().join("identity-drift.json")
+                }
+            );
+            assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn retained_parent_authority_does_not_follow_a_lexical_replacement() {
+            let (directory, _root, executor) = executor(64);
+            let outside = tempfile::tempdir().expect("the outside root must exist");
+            fs::write(outside.path().join("sentinel"), b"outside")
+                .expect("the outside sentinel must exist");
+            let mut child = request(
+                "sh",
+                &[
+                    "-c",
+                    concat!(
+                        "mv parent \"$OUTSIDE/retained\"; ",
+                        "mkdir -m 700 parent; umask 077; ",
+                        "printf redirected > parent/output.json"
+                    ),
+                ],
+            );
+            child.directory = directory.path().to_path_buf();
+            child.environment.push((
+                "OUTSIDE".to_owned(),
+                outside.path().to_string_lossy().into_owned(),
+            ));
+            let generated = executor.generated_request(
+                child,
+                RepositoryPath::parse("parent/output.json").expect("the generated path must parse"),
+                limit(16),
+            );
+
+            let error = executor
+                .execute_generated(generated)
+                .expect_err("the replacement parent must not redirect retained authority");
+            let failure = generated_failure(error);
+
+            assert!(matches!(failure.cause(), ArtifactCause::Io { .. }));
+            assert_eq!(failure.child().completion, Completion::Succeeded);
+            assert_eq!(
+                fs::read(directory.path().join("parent/output.json"))
+                    .expect("the lexical replacement output must exist"),
+                b"redirected"
+            );
+            assert_eq!(
+                fs::read(outside.path().join("sentinel"))
+                    .expect("the outside sentinel must remain readable"),
+                b"outside"
+            );
+            assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn retained_reader_survives_lexical_leaf_replacement() {
+            let (directory, _root, executor) = executor(64);
+            let generated = generated_request(
+                &executor,
+                directory.path(),
+                "umask 077; printf original > replace.json",
+                "replace.json",
+                8,
+            );
+            let result = executor
+                .execute_generated(generated)
+                .expect("the original generated artifact must reopen");
+            fs::remove_file(result.artifact().path())
+                .expect("the original lexical leaf must unlink");
+            fs::write(result.artifact().path(), b"replaced")
+                .expect("the replacement lexical leaf must exist");
+            let mut reader = result.artifact().reader();
+            let mut bytes = Vec::new();
+
+            copy(&mut reader, &mut bytes)
+                .expect("the retained original descriptor must remain readable");
+
+            assert_eq!(bytes, b"original");
+            assert_eq!(
+                fs::read(result.artifact().path())
+                    .expect("the replacement lexical leaf must remain readable"),
+                b"replaced"
+            );
+            assert_eq!(result.artifact().total_bytes(), 8);
+            assert_eq!(executor.budget.used.load(Ordering::Acquire), 8);
+        }
+    }
+
+    #[cfg(unix)]
     mod artifact_execution {
         #![expect(
             clippy::std_instead_of_core,
@@ -7879,6 +10076,14 @@ mod tests {
                     "path component /owned/lists changed filesystem identity",
                 ),
                 (
+                    ArtifactCause::SizeChanged {
+                        path: "/owned/list.json".into(),
+                        expected: 4,
+                        actual: 5,
+                    },
+                    "artifact /owned/list.json changed size from 4 to 5",
+                ),
+                (
                     ArtifactCause::UnsupportedPlatform {
                         operation: "open artifact root",
                     },
@@ -7969,11 +10174,12 @@ mod tests {
         use crate::process::Errno;
         use crate::process::{
             CHILD_FAIL_STOP_ENTERED, ChildLifecycle, ChildRequest, ChildResult, Completion,
-            DrainFailure, DrainedChild, Error, Executor as _, LifecycleFailure, ProcessExecutor,
-            ReapedChild, StdoutCapture, StopOnce, WAIT_RETRY_BACKOFF, WaitRefusal,
-            classify_wait_refusal, drain_capture, drain_capture_from, drain_capture_with_limit,
-            drain_child, drain_started_owned_child, finish_captured_child, finish_child,
-            flatten_drain_join, reap_child, receive_drains, record_lifecycle,
+            DrainFailure, DrainedChild, Error, Executor as _, GeneratedChildState,
+            LifecycleFailure, OrdinaryChildFailure, ProcessExecutor, ReapedChild, StdoutCapture,
+            StopOnce, WAIT_RETRY_BACKOFF, WaitRefusal, classify_wait_refusal, drain_capture,
+            drain_capture_from, drain_capture_with_limit, drain_child, drain_started_owned_child,
+            execute_started_captured_child, finish_child, flatten_drain_join, reap_child,
+            receive_drains, record_lifecycle,
         };
         use alloc::collections::VecDeque;
         use core::num::NonZeroU8;
@@ -8139,20 +10345,39 @@ mod tests {
                     drain_capture_with_limit(stdout, MAX_CAPTURE_BYTES)
                 }),
                 Box::new(|stderr, _notifier| drain_capture(stderr)),
-                Box::new(finish_captured_child),
+                Box::new(finish_child),
             )
             .expect_err("a missing stdout pipe must refuse");
 
-            assert!(
-                matches!(
-                    error,
-                    Error::Lifecycle {
-                        operation: "open stdout pipe",
-                        ..
-                    }
-                ),
-                "unexpected refusal: {error}"
-            );
+            let Error::Lifecycle {
+                operation, detail, ..
+            } = error
+            else {
+                panic!("unexpected missing-pipe refusal: {error}");
+            };
+            assert_eq!(operation, "open stdout pipe");
+            assert_eq!(detail, "the piped child returned no standard output handle");
+        }
+
+        #[test]
+        fn retains_a_missing_pipe_in_the_generated_child_state() {
+            let probe = request("true", &[]);
+            let mut child = Command::new("true")
+                .spawn()
+                .expect("the child witness must start");
+
+            let state = execute_started_captured_child(&mut child, &probe, MAX_CAPTURE_BYTES);
+
+            let GeneratedChildState::StartedAndQuiescent(Err(OrdinaryChildFailure::Lifecycle {
+                operation,
+                detail,
+                ..
+            })) = state
+            else {
+                panic!("the missing pipe must remain a post-start lifecycle refusal");
+            };
+            assert_eq!(operation, "open stdout pipe");
+            assert_eq!(detail, "the piped child returned no standard output handle");
         }
 
         #[test]
@@ -8170,20 +10395,18 @@ mod tests {
                     drain_capture_with_limit(stdout, MAX_CAPTURE_BYTES)
                 }),
                 Box::new(|stderr, _notifier| drain_capture(stderr)),
-                Box::new(finish_captured_child),
+                Box::new(finish_child),
             )
             .expect_err("a missing stderr pipe must refuse");
 
-            assert!(
-                matches!(
-                    error,
-                    Error::Lifecycle {
-                        operation: "open stderr pipe",
-                        ..
-                    }
-                ),
-                "unexpected refusal: {error}"
-            );
+            let Error::Lifecycle {
+                operation, detail, ..
+            } = error
+            else {
+                panic!("unexpected missing-pipe refusal: {error}");
+            };
+            assert_eq!(operation, "open stderr pipe");
+            assert_eq!(detail, "the piped child returned no standard error handle");
         }
 
         #[test]
