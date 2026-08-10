@@ -20,14 +20,28 @@ use crate::model::repository::{AbsolutePath, ObjectId, RepositoryPath};
 use crate::model::task::{
     FailedExit, Observation, SourceLocation, SourcePosition, Task, TaskId, TaskScope,
 };
-use crate::plan::MutationPlan;
-use crate::process::{self, ChildRequest, ChildResult, Completion, Executor, StdoutCapture};
+use crate::plan::{MutationPlan, task_root_name};
+use crate::process::{
+    self, ChildRequest, ChildResult, Completion, Executor, StdoutCapture, cargo_environment,
+};
 use core::error;
 use core::fmt;
 use serde::Deserialize;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// The program every cargo-mutants invocation runs through.
+pub const PROGRAM: &str = "cargo";
+
+/// The stable toolchain whose exact rustc report planning accepted.
+pub const STABLE_TOOLCHAIN: &str = "1.97.0";
+
+/// The explicit per-mutant test budget proven by the Stage 0 fixture.
+pub const MUTANT_TIMEOUT_SECONDS: u16 = 10;
+
+/// The environment variable that pins the proven stable toolchain.
+pub const TOOLCHAIN_VARIABLE: &str = "RUSTUP_TOOLCHAIN";
 
 /// One refusal while projecting a machine-readable mutant list.
 #[expect(
@@ -66,6 +80,11 @@ pub enum Error {
     },
     /// An empty exact regular expression would select all candidates.
     EmptySelection,
+    /// The invocation root and repository overlap.
+    InvalidTopology {
+        /// The exact overlap.
+        detail: &'static str,
+    },
     /// The listing child exited unsuccessfully.
     Failed {
         /// The unsuccessful exit.
@@ -153,6 +172,9 @@ impl fmt::Display for Error {
                 write!(f, "mutation contract selection is invalid: {detail}")
             }
             Self::EmptySelection => write!(f, "an exact mutation selection cannot be empty"),
+            Self::InvalidTopology { detail } => {
+                write!(f, "mutation artifact topology is invalid: {detail}")
+            }
             Self::Failed { exit, request, .. } => {
                 write!(f, "{} exited with {exit}", request.rendered())
             }
@@ -213,6 +235,7 @@ impl error::Error for Error {
             | Self::DuplicateSelection { .. }
             | Self::DuplicateTarget { .. }
             | Self::EmptySelection
+            | Self::InvalidTopology { .. }
             | Self::Failed { .. }
             | Self::Parse { .. }
             | Self::Projection { .. }
@@ -568,6 +591,25 @@ impl ExecutionInput<'_> {
     pub fn filterset(&self) -> &str {
         &self.filterset
     }
+
+    /// Builds the exact isolated child, or no child for an empty set.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the invocation root overlaps the
+    /// repository.
+    #[inline]
+    #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+    pub(crate) fn request(
+        &self,
+        workspace: &AbsolutePath,
+        owned: &AbsolutePath,
+    ) -> Result<Option<ChildRequest>, Error> {
+        self.selection
+            .regex()
+            .map(|regex| execution_request(self.task, regex, &self.filterset, workspace, owned))
+            .transpose()
+    }
 }
 
 /// Seals one planned class task to its filter and candidate proof.
@@ -621,6 +663,57 @@ fn bind_execution_input<'plan>(
         task,
         selection,
         filterset,
+    })
+}
+
+/// Builds the exact cargo-mutants child for one non-empty plan task.
+fn execution_request(
+    task: &Task,
+    regex: &str,
+    filterset: &str,
+    workspace: &AbsolutePath,
+    owned: &AbsolutePath,
+) -> Result<ChildRequest, Error> {
+    let overlap = if workspace == owned {
+        Some("the repository and invocation root are equal")
+    } else if owned.starts_with(workspace) {
+        Some("the invocation root lies inside the repository")
+    } else if workspace.starts_with(owned) {
+        Some("the invocation root contains the repository")
+    } else {
+        None
+    };
+    if let Some(detail) = overlap {
+        return Err(Error::InvalidTopology { detail });
+    }
+    let root = PathBuf::from(owned.to_string()).join(task_root_name(task.id()));
+    let target = root.join("target");
+    let output = root.join("output");
+    Ok(ChildRequest {
+        program: PROGRAM.to_owned(),
+        arguments: vec![
+            "mutants".to_owned(),
+            "--package".to_owned(),
+            task.id().target.target.package.text().to_owned(),
+            "--test-tool".to_owned(),
+            "nextest".to_owned(),
+            "--timeout".to_owned(),
+            MUTANT_TIMEOUT_SECONDS.to_string(),
+            "--output".to_owned(),
+            output.to_string_lossy().into_owned(),
+            "--re".to_owned(),
+            regex.to_owned(),
+            "--".to_owned(),
+            "-E".to_owned(),
+            filterset.to_owned(),
+        ],
+        directory: PathBuf::from(workspace.to_string()),
+        environment: {
+            let mut environment = cargo_environment(&target);
+            environment.push((TOOLCHAIN_VARIABLE.to_owned(), STABLE_TOOLCHAIN.to_owned()));
+            environment
+        },
+        stdout_capture: StdoutCapture::Diagnostic,
     })
 }
 
@@ -2131,12 +2224,14 @@ mod tests {
             TestName, Unit,
         };
         use crate::model::function::{PackageName, TargetFunction, TargetName};
-        use crate::model::repository::{ToolName, ToolProbe, ToolVersions};
+        use crate::model::repository::{AbsolutePath, ToolName, ToolProbe, ToolVersions};
         use crate::model::task::{JobLimit, TaskDiscriminator};
-        use crate::plan::plan_default;
+        use crate::plan::{MutationPlan, plan_default, task_root_name};
+        use crate::process::{ChildRequest, StdoutCapture};
         use core::error::Error as _;
         use core::num::NonZeroUsize;
         use core::ptr;
+        use std::path::PathBuf;
 
         fn jobs() -> JobLimit {
             JobLimit::new(NonZeroUsize::new(2).expect("two is non-zero"))
@@ -2195,6 +2290,18 @@ mod tests {
                     property: contract_set::<Property>(property_target, property_packages),
                 },
             )])
+        }
+
+        fn mutation_plan_fixture(targets: &[TargetFunction]) -> MutationPlan {
+            plan_mutation(
+                targets,
+                &contracts(targets),
+                &mutation_versions(),
+                selections(targets),
+                jobs(),
+                false,
+            )
+            .expect("the mutation plan must build")
         }
 
         #[test]
@@ -2294,6 +2401,143 @@ mod tests {
                 invalid_filter.to_string(),
                 "mutation contract selection is invalid: an exact selection requires at least one test"
             );
+        }
+
+        #[test]
+        fn renders_the_exact_pinned_child_and_owned_paths() {
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture(&targets);
+            let task = plan.plan().tasks().first().expect("the unit task");
+            let input = execution_input(&plan, task.id()).expect("the input must build");
+            let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
+            let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+
+            let request = input
+                .request(&workspace, &owned)
+                .expect("the topology must be valid")
+                .expect("the selected task must run");
+
+            let root = format!("/owned/{}", task_root_name(task.id()));
+            assert_eq!(
+                request,
+                ChildRequest {
+                    program: "cargo".to_owned(),
+                    arguments: vec![
+                        "mutants".to_owned(),
+                        "--package".to_owned(),
+                        "alpha".to_owned(),
+                        "--test-tool".to_owned(),
+                        "nextest".to_owned(),
+                        "--timeout".to_owned(),
+                        "10".to_owned(),
+                        "--output".to_owned(),
+                        format!("{root}/output"),
+                        "--re".to_owned(),
+                        input
+                            .selection()
+                            .regex()
+                            .expect("the exact regex")
+                            .to_owned(),
+                        "--".to_owned(),
+                        "-E".to_owned(),
+                        input.filterset().to_owned(),
+                    ],
+                    directory: PathBuf::from("/workspace"),
+                    environment: vec![
+                        ("CARGO_TARGET_DIR".to_owned(), format!("{root}/target")),
+                        (
+                            "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
+                            format!("{root}/target/Cargo.lock"),
+                        ),
+                        ("RUSTUP_TOOLCHAIN".to_owned(), "1.97.0".to_owned()),
+                    ],
+                    stdout_capture: StdoutCapture::Diagnostic,
+                }
+            );
+        }
+
+        #[test]
+        fn gives_each_class_disjoint_artifact_paths() {
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture(&targets);
+            let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
+            let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+
+            let requests = plan
+                .plan()
+                .tasks()
+                .iter()
+                .map(|task| {
+                    execution_input(&plan, task.id())
+                        .expect("the input")
+                        .request(&workspace, &owned)
+                        .expect("the topology")
+                        .expect("the child")
+                })
+                .collect::<Vec<_>>();
+            let unit = requests.first().expect("the unit request");
+            let property = requests.get(1).expect("the property request");
+
+            assert_ne!(unit.environment.first(), property.environment.first());
+            assert_ne!(unit.arguments.get(8), property.arguments.get(8));
+            assert_ne!(unit.arguments.last(), property.arguments.last());
+        }
+
+        #[test]
+        fn starts_no_child_for_an_explicit_empty_set() {
+            let targets = vec![target("double_until"), target("untouched")];
+            let plan = mutation_plan_fixture(&targets);
+            let task = plan.plan().tasks().get(2).expect("the first empty task");
+            let input = execution_input(&plan, task.id()).expect("the empty input must build");
+            let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
+            let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+
+            let request = input
+                .request(&workspace, &owned)
+                .expect("the empty task needs no topology work");
+
+            assert!(request.is_none());
+        }
+
+        #[test]
+        fn refuses_every_overlapping_artifact_topology() {
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture(&targets);
+            let task = plan.plan().tasks().first().expect("the unit task");
+            let input = execution_input(&plan, task.id()).expect("the input must build");
+            let cases = [
+                (
+                    "/workspace",
+                    "/workspace",
+                    "the repository and invocation root are equal",
+                ),
+                (
+                    "/workspace",
+                    "/workspace/owned",
+                    "the invocation root lies inside the repository",
+                ),
+                (
+                    "/owned/workspace",
+                    "/owned",
+                    "the invocation root contains the repository",
+                ),
+            ];
+
+            for (workspace_path, owned_path, detail) in cases {
+                let workspace =
+                    AbsolutePath::parse(workspace_path).expect("the workspace must parse");
+                let owned = AbsolutePath::parse(owned_path).expect("the owned root must parse");
+
+                let error = input
+                    .request(&workspace, &owned)
+                    .expect_err("an overlapping topology must refuse");
+
+                assert_eq!(error, MutationError::InvalidTopology { detail });
+                assert_eq!(
+                    error.to_string(),
+                    format!("mutation artifact topology is invalid: {detail}")
+                );
+            }
         }
 
         #[test]
