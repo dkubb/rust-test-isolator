@@ -50,7 +50,7 @@ use core::error;
 use core::fmt;
 use core::num::{NonZeroU8, NonZeroU64};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -133,6 +133,28 @@ impl Cancellation {
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
+    /// Complete output could not cross the owned artifact boundary.
+    ArtifactIo {
+        /// The rendered child command.
+        command: String,
+        /// The exact owned artifact path.
+        path: PathBuf,
+        /// The operation that failed.
+        operation: &'static str,
+        /// The operating-system refusal.
+        detail: String,
+    },
+    /// One artifact exceeded its request-specific byte limit.
+    ArtifactLimit {
+        /// The rendered child command.
+        command: String,
+        /// The exact owned artifact path.
+        path: PathBuf,
+        /// The configured byte limit.
+        limit: u64,
+        /// The attempted total, absent only on integer overflow.
+        observed: Option<u64>,
+    },
     /// Complete artifacts exceeded the invocation-wide byte limit.
     ArtifactAggregateLimit {
         /// The rendered child command.
@@ -196,6 +218,27 @@ impl fmt::Display for Error {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ArtifactIo {
+                command,
+                path,
+                operation,
+                detail,
+            } => write!(
+                f,
+                "{command} could not {operation} complete output at {}: {detail}",
+                path.display()
+            ),
+            Self::ArtifactLimit {
+                command,
+                path,
+                limit,
+                observed,
+            } => write!(
+                f,
+                "{command} output for {} exceeded {limit} bytes at {}",
+                path.display(),
+                observed.map_or_else(|| "integer overflow".to_owned(), |value| value.to_string())
+            ),
             Self::ArtifactAggregateLimit {
                 command,
                 limit,
@@ -236,6 +279,8 @@ impl error::Error for Error {
         match self {
             Self::Capture { source, .. } => Some(source),
             Self::ArtifactAggregateLimit { .. }
+            | Self::ArtifactIo { .. }
+            | Self::ArtifactLimit { .. }
             | Self::Spawn { .. }
             | Self::ReadStdout { .. }
             | Self::ReadStderr { .. }
@@ -572,6 +617,98 @@ impl ArtifactBudget {
                 limit,
                 observed: current.checked_add(bytes),
             })
+    }
+}
+
+/// Streams one complete output while enforcing both artifact bounds.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "process artifact execution is the next atom")
+)]
+fn stream_artifact(
+    reader: &mut dyn Read,
+    writer: &mut dyn Write,
+    request: &ArtifactRequest,
+    budget: &ArtifactBudget,
+) -> Result<u64, Error> {
+    stream_artifact_from(reader, writer, request, budget, 0)
+}
+
+/// Streams from one already-accounted artifact total.
+fn stream_artifact_from(
+    reader: &mut dyn Read,
+    writer: &mut dyn Write,
+    request: &ArtifactRequest,
+    budget: &ArtifactBudget,
+    mut total: u64,
+) -> Result<u64, Error> {
+    let mut buffer: [u8; 16 * 1024] = [0; 16 * 1024];
+    loop {
+        let length = reader
+            .read(&mut buffer)
+            .map_err(|source| artifact_io(request, "read", &source))?;
+        if length == 0 {
+            break;
+        }
+        let (chunk, bytes) = artifact_chunk(&buffer, length, request)?;
+        let observed = artifact_total(total, bytes, request)?;
+        if observed > request.limit().get() {
+            return Err(artifact_limit(request, Some(observed)));
+        }
+        budget.reserve(bytes, request)?;
+        writer
+            .write_all(chunk)
+            .map_err(|source| artifact_io(request, "write", &source))?;
+        total = observed;
+    }
+    writer
+        .flush()
+        .map_err(|source| artifact_io(request, "flush", &source))?;
+    Ok(total)
+}
+
+/// Validates one reader length and converts its bounded chunk size.
+fn artifact_chunk<'buffer>(
+    buffer: &'buffer [u8],
+    length: usize,
+    request: &ArtifactRequest,
+) -> Result<(&'buffer [u8], u64), Error> {
+    let chunk = buffer.get(..length).ok_or_else(|| Error::ArtifactIo {
+        command: request.child().rendered(),
+        path: request.stdout().path().to_path_buf(),
+        operation: "read",
+        detail: "the reader returned more bytes than its buffer holds".to_owned(),
+    })?;
+    let bytes = u16::try_from(chunk.len())
+        .map(u64::from)
+        .map_err(|_source| artifact_limit(request, None))?;
+    Ok((chunk, bytes))
+}
+
+/// Adds one bounded chunk to the exact artifact total.
+fn artifact_total(total: u64, bytes: u64, request: &ArtifactRequest) -> Result<u64, Error> {
+    total
+        .checked_add(bytes)
+        .ok_or_else(|| artifact_limit(request, None))
+}
+
+/// One request-specific artifact limit refusal.
+fn artifact_limit(request: &ArtifactRequest, observed: Option<u64>) -> Error {
+    Error::ArtifactLimit {
+        command: request.child().rendered(),
+        path: request.stdout().path().to_path_buf(),
+        limit: request.limit().get(),
+        observed,
+    }
+}
+
+/// One path-bearing artifact input/output refusal.
+fn artifact_io(request: &ArtifactRequest, operation: &'static str, source: &io::Error) -> Error {
+    Error::ArtifactIo {
+        command: request.child().rendered(),
+        path: request.stdout().path().to_path_buf(),
+        operation,
+        detail: source.to_string(),
     }
 }
 
@@ -1263,6 +1400,288 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::missing_trait_methods,
+        reason = "the stream witnesses keep the standard defaults outside each exercised operation"
+    )]
+    #[expect(
+        clippy::std_instead_of_core,
+        reason = "stable Rust exposes Cursor and the I/O traits through std"
+    )]
+    mod artifact_stream {
+        use super::request;
+        use crate::model::repository::{AbsolutePath, RepositoryPath};
+        use crate::process::{
+            ArtifactBudget, ArtifactRequest, Error, OwnedArtifactPath, artifact_chunk,
+            stream_artifact, stream_artifact_from,
+        };
+        use core::num::NonZeroU64;
+        use core::sync::atomic::Ordering;
+        use std::io::{self, Cursor, Read, Write};
+        use std::path::PathBuf;
+
+        struct RefusingReader;
+
+        impl Read for RefusingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "read refused"))
+            }
+        }
+
+        struct OversizedReader;
+
+        impl Read for OversizedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                Ok(buf
+                    .len()
+                    .checked_add(1)
+                    .expect("the fixed test buffer length must increment"))
+            }
+        }
+
+        #[derive(Default)]
+        struct ShortThenError {
+            output: Vec<u8>,
+            wrote: bool,
+        }
+
+        impl Write for ShortThenError {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.wrote {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "write refused"));
+                }
+                self.wrote = true;
+                let length = 3.min(buf.len());
+                self.output.extend_from_slice(
+                    buf.get(..length)
+                        .expect("the short write must fit its input"),
+                );
+                Ok(length)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct RefusingFlush {
+            output: Vec<u8>,
+        }
+
+        impl Write for RefusingFlush {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.output.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "flush refused"))
+            }
+        }
+
+        fn fixture(artifact_limit: u64, aggregate_limit: u64) -> (ArtifactRequest, ArtifactBudget) {
+            let root = AbsolutePath::parse("/owned").expect("the owned root must parse");
+            let relative =
+                RepositoryPath::parse("list.json").expect("the artifact path must parse");
+            let request = ArtifactRequest::new(
+                request("cargo", &["mutants", "--list", "--json"]),
+                OwnedArtifactPath::new(&root, relative),
+                NonZeroU64::new(artifact_limit).expect("the artifact limit is non-zero"),
+            );
+            let budget = ArtifactBudget::new(
+                NonZeroU64::new(aggregate_limit).expect("the aggregate limit is non-zero"),
+            );
+            (request, budget)
+        }
+
+        #[test]
+        fn preserves_complete_exact_limit_output_above_diagnostic_capture() {
+            let bytes = vec![b'x'; 96 * 1024];
+            let mut input = Cursor::new(&bytes);
+            let mut output = Vec::new();
+            let (request, budget) = fixture(96 * 1024, 96 * 1024);
+
+            let total = stream_artifact(&mut input, &mut output, &request, &budget)
+                .expect("the exact-limit artifact must fit");
+
+            assert_eq!(total, 96 * 1024);
+            assert_eq!(output, bytes);
+            assert_eq!(budget.used.load(Ordering::Acquire), 96 * 1024);
+        }
+
+        #[test]
+        fn refuses_a_request_limit_crossing_before_its_write() {
+            let mut input = Cursor::new(b"12345");
+            let mut output = Vec::new();
+            let (request, budget) = fixture(4, 32);
+
+            let error = stream_artifact(&mut input, &mut output, &request, &budget)
+                .expect_err("the artifact must exceed its own limit");
+
+            assert_eq!(
+                error,
+                Error::ArtifactLimit {
+                    command: "cargo mutants --list --json".to_owned(),
+                    path: PathBuf::from("/owned/list.json"),
+                    limit: 4,
+                    observed: Some(5),
+                }
+            );
+            assert!(output.is_empty());
+            assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn refuses_an_aggregate_crossing_before_its_write() {
+            let mut input = Cursor::new(b"123");
+            let mut output = Vec::new();
+            let (request, budget) = fixture(8, 6);
+            budget.used.store(4, Ordering::Relaxed);
+
+            let error = stream_artifact(&mut input, &mut output, &request, &budget)
+                .expect_err("the artifact must exceed the shared limit");
+
+            assert_eq!(
+                error,
+                Error::ArtifactAggregateLimit {
+                    command: "cargo mutants --list --json".to_owned(),
+                    limit: 6,
+                    observed: Some(7),
+                }
+            );
+            assert!(output.is_empty());
+            assert_eq!(budget.used.load(Ordering::Acquire), 4);
+        }
+
+        #[test]
+        fn retains_the_owned_path_on_a_read_refusal() {
+            let mut input = RefusingReader;
+            let mut output = Vec::new();
+            let (request, budget) = fixture(8, 8);
+
+            let error = stream_artifact(&mut input, &mut output, &request, &budget)
+                .expect_err("the read must refuse");
+
+            assert_eq!(
+                error,
+                Error::ArtifactIo {
+                    command: "cargo mutants --list --json".to_owned(),
+                    path: PathBuf::from("/owned/list.json"),
+                    operation: "read",
+                    detail: "read refused".to_owned(),
+                }
+            );
+            assert!(output.is_empty());
+            assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn retains_partial_output_when_a_short_write_then_refuses() {
+            let mut input = Cursor::new(b"12345");
+            let mut writer = ShortThenError::default();
+            let (request, budget) = fixture(8, 8);
+
+            let error = stream_artifact(&mut input, &mut writer, &request, &budget)
+                .expect_err("the second write must refuse");
+
+            assert_eq!(writer.output, b"123");
+            assert_eq!(budget.used.load(Ordering::Acquire), 5);
+            assert_eq!(
+                error,
+                Error::ArtifactIo {
+                    command: "cargo mutants --list --json".to_owned(),
+                    path: PathBuf::from("/owned/list.json"),
+                    operation: "write",
+                    detail: "write refused".to_owned(),
+                }
+            );
+        }
+
+        #[test]
+        fn retains_complete_output_on_a_flush_refusal() {
+            let mut input = Cursor::new(b"123");
+            let mut writer = RefusingFlush::default();
+            let (request, budget) = fixture(8, 8);
+
+            let error = stream_artifact(&mut input, &mut writer, &request, &budget)
+                .expect_err("the flush must refuse");
+
+            assert_eq!(writer.output, b"123");
+            assert_eq!(budget.used.load(Ordering::Acquire), 3);
+            assert_eq!(
+                error,
+                Error::ArtifactIo {
+                    command: "cargo mutants --list --json".to_owned(),
+                    path: PathBuf::from("/owned/list.json"),
+                    operation: "flush",
+                    detail: "flush refused".to_owned(),
+                }
+            );
+        }
+
+        #[test]
+        fn refuses_invalid_reader_lengths_with_owned_evidence() {
+            let (request, _budget) = fixture(8, 8);
+            let oversized: Vec<u8> = vec![0; usize::from(u16::MAX) + 1];
+
+            let uncountable = artifact_chunk(&oversized, oversized.len(), &request)
+                .expect_err("a chunk wider than the stream counter must refuse");
+
+            assert_eq!(
+                uncountable,
+                Error::ArtifactLimit {
+                    command: "cargo mutants --list --json".to_owned(),
+                    path: PathBuf::from("/owned/list.json"),
+                    limit: 8,
+                    observed: None,
+                }
+            );
+        }
+
+        #[test]
+        fn refuses_an_artifact_total_overflow() {
+            let mut input = Cursor::new(b"1");
+            let mut output = Vec::new();
+            let (request, budget) = fixture(8, 8);
+
+            let error = stream_artifact_from(&mut input, &mut output, &request, &budget, u64::MAX)
+                .expect_err("the exact artifact total must not overflow");
+
+            assert_eq!(
+                error,
+                Error::ArtifactLimit {
+                    command: "cargo mutants --list --json".to_owned(),
+                    path: PathBuf::from("/owned/list.json"),
+                    limit: 8,
+                    observed: None,
+                }
+            );
+            assert!(output.is_empty());
+        }
+
+        #[test]
+        fn refuses_a_reader_length_outside_its_buffer() {
+            let mut input = OversizedReader;
+            let mut output = Vec::new();
+            let (request, budget) = fixture(8, 8);
+
+            let error = stream_artifact(&mut input, &mut output, &request, &budget)
+                .expect_err("a reader length outside its buffer must refuse");
+
+            assert_eq!(
+                error,
+                Error::ArtifactIo {
+                    command: "cargo mutants --list --json".to_owned(),
+                    path: PathBuf::from("/owned/list.json"),
+                    operation: "read",
+                    detail: "the reader returned more bytes than its buffer holds".to_owned(),
+                }
+            );
+            assert!(output.is_empty());
+        }
+    }
+
     mod class {
         use crate::failure::FailureClass;
         use crate::process::Error;
@@ -1321,6 +1740,26 @@ mod tests {
             };
 
             assert!(error.source().is_none(), "a budget refusal has no source");
+        }
+
+        #[test]
+        fn leaves_artifact_stream_refusals_without_a_source() {
+            let errors = [
+                Error::ArtifactIo {
+                    command: "probe".to_owned(),
+                    path: "/owned/list.json".into(),
+                    operation: "write",
+                    detail: "refused".to_owned(),
+                },
+                Error::ArtifactLimit {
+                    command: "probe".to_owned(),
+                    path: "/owned/list.json".into(),
+                    limit: 4,
+                    observed: Some(5),
+                },
+            ];
+
+            assert!(errors.iter().all(|error| error.source().is_none()));
         }
     }
 
@@ -1395,6 +1834,43 @@ mod tests {
                     observed,
                 };
 
+                assert_eq!(error.to_string(), expected);
+            }
+        }
+
+        #[test]
+        fn renders_artifact_stream_refusals() {
+            let cases = [
+                (
+                    Error::ArtifactIo {
+                        command: "probe".to_owned(),
+                        path: "/owned/list.json".into(),
+                        operation: "write",
+                        detail: "refused".to_owned(),
+                    },
+                    "probe could not write complete output at /owned/list.json: refused",
+                ),
+                (
+                    Error::ArtifactLimit {
+                        command: "probe".to_owned(),
+                        path: "/owned/list.json".into(),
+                        limit: 4,
+                        observed: Some(5),
+                    },
+                    "probe output for /owned/list.json exceeded 4 bytes at 5",
+                ),
+                (
+                    Error::ArtifactLimit {
+                        command: "probe".to_owned(),
+                        path: "/owned/list.json".into(),
+                        limit: 4,
+                        observed: None,
+                    },
+                    "probe output for /owned/list.json exceeded 4 bytes at integer overflow",
+                ),
+            ];
+
+            for (error, expected) in cases {
                 assert_eq!(error.to_string(), expected);
             }
         }
