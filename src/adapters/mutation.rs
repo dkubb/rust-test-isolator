@@ -11,11 +11,16 @@
     reason = "items follow the pinned schema; private raw names are self-describing"
 )]
 
+use crate::contracts::selection;
 use crate::coverage::TargetSpan;
 use crate::git::blob::TreeSources;
+use crate::model::contract::TestId;
 use crate::model::function::{FunctionKey, Identifier, PackageName, TargetFunction};
 use crate::model::repository::{AbsolutePath, ObjectId, RepositoryPath};
-use crate::model::task::{FailedExit, Observation, SourceLocation, SourcePosition};
+use crate::model::task::{
+    FailedExit, Observation, SourceLocation, SourcePosition, Task, TaskId, TaskScope,
+};
+use crate::plan::MutationPlan;
 use crate::process::{self, ChildRequest, ChildResult, Completion, Executor, StdoutCapture};
 use core::error;
 use core::fmt;
@@ -53,6 +58,11 @@ pub enum Error {
     DuplicateTarget {
         /// The repeated structured target.
         qualified: String,
+    },
+    /// A planned contract set could not be rendered exactly.
+    ContractSelection {
+        /// The exact projection refusal.
+        detail: String,
     },
     /// An empty exact regular expression would select all candidates.
     EmptySelection,
@@ -113,6 +123,11 @@ pub enum Error {
         /// The foreign structured target.
         qualified: String,
     },
+    /// A task identity is not a member of the sealed mutation plan.
+    UnplannedTask {
+        /// The refused identity.
+        task: Box<TaskId>,
+    },
 }
 
 impl fmt::Display for Error {
@@ -133,6 +148,9 @@ impl fmt::Display for Error {
             }
             Self::DuplicateTarget { qualified } => {
                 write!(f, "mutation target {qualified} was requested twice")
+            }
+            Self::ContractSelection { detail } => {
+                write!(f, "mutation contract selection is invalid: {detail}")
             }
             Self::EmptySelection => write!(f, "an exact mutation selection cannot be empty"),
             Self::Failed { exit, request, .. } => {
@@ -173,6 +191,9 @@ impl fmt::Display for Error {
             Self::UnrequestedTarget { qualified } => {
                 write!(f, "mutation candidate target {qualified} was not requested")
             }
+            Self::UnplannedTask { task } => {
+                write!(f, "mutation task {task} is not in the sealed plan")
+            }
         }
     }
 }
@@ -188,6 +209,7 @@ impl error::Error for Error {
             Self::Process { source } => Some(source),
             Self::Ambiguous { .. }
             | Self::Candidate { .. }
+            | Self::ContractSelection { .. }
             | Self::DuplicateSelection { .. }
             | Self::DuplicateTarget { .. }
             | Self::EmptySelection
@@ -198,6 +220,7 @@ impl error::Error for Error {
             | Self::Target { .. }
             | Self::TargetProjection { .. }
             | Self::Unattributed { .. }
+            | Self::UnplannedTask { .. }
             | Self::UnrequestedTarget { .. } => None,
         }
     }
@@ -510,6 +533,95 @@ impl TargetSelections {
     pub fn targets(&self) -> &[TargetSelection] {
         &self.targets
     }
+}
+
+/// One exact plan task paired with its class filter and mutant proof.
+///
+/// Fields are private and the sole constructor resolves both borrowed
+/// values from one sealed [`MutationPlan`], so a caller cannot pair an
+/// arbitrary task, candidate subset, or contract class with an input.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExecutionInput<'plan> {
+    task: &'plan Task,
+    selection: &'plan TargetSelection,
+    filterset: String,
+}
+
+impl ExecutionInput<'_> {
+    /// The exact task owned by the sealed plan.
+    #[inline]
+    #[must_use]
+    pub const fn task(&self) -> &Task {
+        self.task
+    }
+
+    /// The target-specific mutant proof shared by both task classes.
+    #[inline]
+    #[must_use]
+    pub const fn selection(&self) -> &TargetSelection {
+        self.selection
+    }
+
+    /// The exact filter for only this task's contract class.
+    #[inline]
+    #[must_use]
+    pub fn filterset(&self) -> &str {
+        &self.filterset
+    }
+}
+
+/// Seals one planned class task to its filter and candidate proof.
+///
+/// # Errors
+///
+/// Returns an error when the identity is not in the plan or its
+/// planned contract filter cannot be rendered.
+#[inline]
+#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+pub(crate) fn execution_input<'plan>(
+    plan: &'plan MutationPlan,
+    id: &TaskId,
+) -> Result<ExecutionInput<'plan>, Error> {
+    let task = plan
+        .plan()
+        .tasks()
+        .iter()
+        .find(|task| task.id() == id)
+        .ok_or_else(|| Error::UnplannedTask {
+            task: Box::new(id.clone()),
+        })?;
+    bind_execution_input(task, id, plan.selection(id), &mut selection::render)
+}
+
+/// Binds one resolved task through injectable invariant boundaries.
+fn bind_execution_input<'plan>(
+    task: &'plan Task,
+    id: &TaskId,
+    proven: Option<&'plan TargetSelection>,
+    render: &mut dyn FnMut(&[&TestId]) -> Result<String, selection::Error>,
+) -> Result<ExecutionInput<'plan>, Error> {
+    let selection = proven.ok_or_else(|| Error::UnplannedTask {
+        task: Box::new(id.clone()),
+    })?;
+    let tests = match task.scope() {
+        TaskScope::MutationUnit { unit } => unit.tests().collect::<Vec<_>>(),
+        TaskScope::MutationProperty { property } => property.tests().collect::<Vec<_>>(),
+        TaskScope::Test { .. }
+        | TaskScope::CoverageUnit { .. }
+        | TaskScope::CoverageProperty { .. } => {
+            return Err(Error::UnplannedTask {
+                task: Box::new(id.clone()),
+            });
+        }
+    };
+    let filterset = render(&tests).map_err(|source| Error::ContractSelection {
+        detail: source.to_string(),
+    })?;
+    Ok(ExecutionInput {
+        task,
+        selection,
+        filterset,
+    })
 }
 
 /// Attributes every listed candidate to exactly one captured target.
@@ -876,8 +988,8 @@ struct RawPosition {
 mod tests {
     use super::{
         AttributedListing, Candidate, Error as MutationError, RawCandidate, RawFunction,
-        RawPosition, RawSpan, TargetSelections, attribute, exact_regex, list, parse,
-        prove_selection, prove_targets,
+        RawPosition, RawSpan, TargetSelections, attribute, bind_execution_input, exact_regex,
+        execution_input, list, parse, prove_selection, prove_targets,
     };
     use crate::contracts::inventory::{SUPPORTED_RUNNER, parse as parse_inventory};
     use crate::contracts::map::{ContractMap, map_all};
@@ -2006,9 +2118,13 @@ mod tests {
     }
 
     mod plan_mutation {
-        use super::{contracts, mutation_versions, plan_mutation, selections, target};
+        use super::{
+            MutationError, bind_execution_input, contracts, execution_input, mutation_versions,
+            plan_mutation, selections, target,
+        };
         use crate::contracts::map::ContractMap;
         use crate::contracts::public::{ContractPair, prefix_of};
+        use crate::contracts::selection::{Error as SelectionError, render as render_selection};
         use crate::failure::FailureClass;
         use crate::model::contract::{
             BinaryKind, ClassTag, ContractSet, Property, RunnerBinaryId, TestBinaryId, TestId,
@@ -2017,6 +2133,7 @@ mod tests {
         use crate::model::function::{PackageName, TargetFunction, TargetName};
         use crate::model::repository::{ToolName, ToolProbe, ToolVersions};
         use crate::model::task::{JobLimit, TaskDiscriminator};
+        use crate::plan::plan_default;
         use core::error::Error as _;
         use core::num::NonZeroUsize;
         use core::ptr;
@@ -2098,27 +2215,85 @@ mod tests {
 
             let tasks = plan.plan().tasks();
             let selected = (
-                plan.selection(tasks.first().expect("the first task").id()),
-                plan.selection(tasks.get(1).expect("the second task").id()),
+                execution_input(&plan, tasks.first().expect("the first task").id())
+                    .expect("the first input"),
+                execution_input(&plan, tasks.get(1).expect("the second task").id())
+                    .expect("the second input"),
             );
-            let empty = (
-                plan.selection(tasks.get(2).expect("the third task").id()),
-                plan.selection(tasks.get(3).expect("the fourth task").id()),
-            );
+            let empty = execution_input(&plan, tasks.get(2).expect("the third task").id())
+                .expect("the empty input");
             let mut foreign = tasks.first().expect("the first task").id().clone();
             foreign.discriminator = TaskDiscriminator::Test;
             assert_eq!(tasks.len(), 4);
-            assert!(plan.selection(&foreign).is_none());
-            assert!(ptr::eq(
-                selected.0.expect("unit set"),
-                selected.1.expect("property set")
+            assert!(matches!(
+                execution_input(&plan, &foreign),
+                Err(MutationError::UnplannedTask { .. })
             ));
-            assert_eq!(selected.0.expect("selected set").names().len(), 1);
+            assert!(ptr::eq(selected.0.selection(), selected.1.selection()));
             assert!(ptr::eq(
-                empty.0.expect("unit empty"),
-                empty.1.expect("property empty")
+                selected.0.task(),
+                tasks.first().expect("the first task")
             ));
-            assert!(empty.0.expect("empty set").names().is_empty());
+            assert_eq!(
+                selected.0.filterset(),
+                "package(=alpha) & (test(=tests::double_until::example))"
+            );
+            assert_eq!(
+                selected.1.filterset(),
+                "package(=alpha) & (test(=proptests::double_until::holds))"
+            );
+            assert_eq!(selected.0.selection().names().len(), 1);
+            assert!(empty.selection().names().is_empty());
+        }
+
+        #[test]
+        fn refuses_invalid_execution_input_invariants() {
+            let targets = vec![target("double_until")];
+            let contracts = contracts(&targets);
+            let plan = plan_mutation(
+                &targets,
+                &contracts,
+                &mutation_versions(),
+                selections(&targets),
+                jobs(),
+                false,
+            )
+            .expect("the mutation plan must build");
+            let task = plan.plan().tasks().first().expect("the mutation task");
+            let selection = plan.selection(task.id()).expect("the target proof");
+            let missing = bind_execution_input(task, task.id(), None, &mut render_selection)
+                .expect_err("a task without a proof must refuse");
+            let default = plan_default(&targets, &contracts, &mutation_versions(), jobs(), false)
+                .expect("the default plan must build");
+            let default_task = default.tasks().first().expect("the default task");
+            let wrong_scope = bind_execution_input(
+                default_task,
+                default_task.id(),
+                Some(selection),
+                &mut render_selection,
+            )
+            .expect_err("a non-mutation task must refuse");
+            let invalid_filter =
+                bind_execution_input(task, task.id(), Some(selection), &mut |_| {
+                    Err(SelectionError::EmptySelection)
+                })
+                .expect_err("an invalid class filter must refuse");
+
+            assert_eq!(
+                missing.to_string(),
+                format!("mutation task {} is not in the sealed plan", task.id())
+            );
+            assert_eq!(
+                wrong_scope.to_string(),
+                format!(
+                    "mutation task {} is not in the sealed plan",
+                    default_task.id()
+                )
+            );
+            assert_eq!(
+                invalid_filter.to_string(),
+                "mutation contract selection is invalid: an exact selection requires at least one test"
+            );
         }
 
         #[test]
