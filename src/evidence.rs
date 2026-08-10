@@ -1424,10 +1424,10 @@ mod tests {
         };
         use crate::model::selector::Selector;
         use crate::model::task::{
-            BranchSide, Capture, CoverageClaim, CoverageDimension, Diagnostic, MutationFailure,
-            MutationFailureKind, MutationFailures, Observation, RunSummary, SourceLocation,
-            SourcePosition, Task, TaskFailure, TaskOutcome, TaskScope, TerminalState,
-            UncoveredItem, UncoveredItems, Withheld,
+            BranchSide, Capture, CoverageClaim, CoverageDimension, Diagnostic, MutationEvidence,
+            MutationFailure, MutationFailureKind, MutationFailures, Observation, RunSummary,
+            SourceLocation, SourcePosition, Task, TaskFailure, TaskOutcome, TaskScope,
+            TerminalState, UncoveredItem, UncoveredItems, Withheld,
         };
         use core::num::NonZeroUsize;
 
@@ -1646,7 +1646,10 @@ mod tests {
                         observation: Observation::blank().with_coverage_claim(claim()),
                     }
                 } else {
-                    super::passed()
+                    TerminalState::Passed {
+                        observation: Observation::blank()
+                            .with_mutation_evidence(MutationEvidence::new(Vec::new(), Vec::new())),
+                    }
                 };
                 assert!(rendered_task(mode, scope, state).contains("\"contracts\""));
             }

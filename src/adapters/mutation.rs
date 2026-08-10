@@ -20,9 +20,9 @@ use crate::model::function::{FunctionKey, Identifier, PackageName, TargetFunctio
 use crate::model::mutation::MutationCandidate;
 use crate::model::repository::{AbsolutePath, ObjectId, RepositoryPath};
 use crate::model::task::{
-    Diagnostic, FailedExit, MutationFailure, MutationFailureKind, MutationFailures, Observation,
-    SourceLocation, SourcePosition, Task, TaskFailure, TaskId, TaskOutcome, TaskScope,
-    TerminalState, Withheld,
+    Diagnostic, FailedExit, MutationEvidence, MutationFailure, MutationFailureKind,
+    MutationFailures, Observation, SourceLocation, SourcePosition, Task, TaskFailure, TaskId,
+    TaskOutcome, TaskScope, TerminalState, Withheld,
 };
 use crate::plan::{MutationPlan, task_root_name};
 use crate::process::{
@@ -897,7 +897,9 @@ impl Analysis {
     #[inline]
     #[must_use]
     pub(crate) fn terminal(&self) -> TerminalState {
-        let (observation, failures) = match &self.evidence {
+        let evidence =
+            MutationEvidence::new(self.report.caught.clone(), self.report.unviable.clone());
+        let (raw_observation, failures) = match &self.evidence {
             AnalysisEvidence::Empty { execution } => (execution.observation(), None),
             AnalysisEvidence::Completed {
                 execution,
@@ -905,6 +907,7 @@ impl Analysis {
                 ..
             } => (execution.observation(), gating_failures(accounted)),
         };
+        let observation = raw_observation.with_mutation_evidence(evidence);
         match failures {
             None => TerminalState::Passed { observation },
             Some(findings) => TerminalState::Failed {
@@ -4696,6 +4699,11 @@ mod tests {
                     .iter()
                     .all(|outcome| outcome.state.is_passed())
             );
+            assert!(run.outcomes().iter().all(|outcome| {
+                outcome.state.mutation_evidence().is_some_and(|evidence| {
+                    evidence.caught().len() == 1 && evidence.unviable().is_empty()
+                })
+            }));
             let child_runs = fs::read_to_string(workspace.path().join(".cargo/outcome-runs"))
                 .expect("the real child run ledger must remain readable");
             assert_eq!(child_runs.lines().count(), 2);
@@ -6132,42 +6140,46 @@ mod tests {
                     ..
                 }
             ));
-            if let TerminalState::Failed {
-                observation: found_observation,
+            let TerminalState::Failed {
+                observation: found,
                 failure: TaskFailure::MutationFailures { findings },
             } = terminal
-            {
-                let findings_vec = findings.iter().collect::<Vec<_>>();
-                let first = findings_vec.first().expect("the one mutation failure");
-                assert_eq!(found_observation, observation);
-                assert_eq!(findings_vec.len(), 1);
-                assert_eq!(first.kind, MutationFailureKind::Surviving);
-                assert_eq!(
-                    first.candidate.name(),
-                    "alpha/src/lib.rs:2:5: replace double_until -> u64 with 0"
-                );
-            }
-            assert!(matches!(
-                &analysis.evidence,
-                AnalysisEvidence::Completed { .. }
-            ));
-            if let AnalysisEvidence::Completed {
+            else {
+                return;
+            };
+            let findings_vec = findings.iter().collect::<Vec<_>>();
+            let finding = findings_vec.first().expect("the one mutation failure");
+            assert_eq!(found.stdout(), observation.stdout());
+            assert_eq!(found.stderr(), observation.stderr());
+            let evidence = found
+                .mutation_evidence()
+                .expect("a reached mutation verdict must retain evidence");
+            assert!(evidence.caught().is_empty());
+            assert!(evidence.unviable().is_empty());
+            assert_eq!(findings_vec.len(), 1);
+            assert_eq!(finding.kind, MutationFailureKind::Surviving);
+            assert_eq!(
+                finding.candidate.name(),
+                "alpha/src/lib.rs:2:5: replace double_until -> u64 with 0"
+            );
+            let AnalysisEvidence::Completed {
                 execution,
                 outcomes,
                 accounted,
             } = &analysis.evidence
-            {
-                assert!(matches!(execution, Execution::Completed {
-                    task: found,
-                    result: retained,
-                } if found.as_ref() == analysis.task()
-                    && retained.child() == &result
-                    && retained.artifact().total_bytes()
-                        == u64::try_from(document.len())
-                            .expect("the document length must fit")));
-                assert_eq!(outcomes.items.len(), 2);
-                assert_eq!(accounted.entries().len(), 1);
-            }
+            else {
+                return;
+            };
+            assert!(matches!(execution, Execution::Completed {
+                task: retained_task,
+                result: retained,
+            } if retained_task.as_ref() == analysis.task()
+                && retained.child() == &result
+                && retained.artifact().total_bytes()
+                    == u64::try_from(document.len())
+                        .expect("the document length must fit")));
+            assert_eq!(outcomes.items.len(), 2);
+            assert_eq!(accounted.entries().len(), 1);
         }
 
         #[test]
@@ -6183,29 +6195,78 @@ mod tests {
 
             assert_eq!(analysis.task(), task.id());
             assert!(analysis.passed());
+            let terminal = analysis.terminal();
+            assert!(matches!(terminal, TerminalState::Passed { .. }));
+            let TerminalState::Passed { observation } = terminal else {
+                return;
+            };
+            let evidence = observation
+                .mutation_evidence()
+                .expect("a reached mutation verdict must retain evidence");
+            assert_eq!(evidence.caught().len(), 1);
             assert_eq!(
-                analysis.terminal(),
-                TerminalState::Passed {
-                    observation: Observation::blank(),
-                }
+                evidence.caught().first().map(MutationCandidate::name),
+                Some("alpha/src/lib.rs:2:5: replace double_until -> u64 with 0")
             );
-            assert!(matches!(
-                &analysis.evidence,
-                AnalysisEvidence::Completed { .. }
-            ));
-            if let AnalysisEvidence::Completed {
+            assert!(evidence.unviable().is_empty());
+            let AnalysisEvidence::Completed {
                 execution,
                 outcomes,
                 accounted,
             } = &analysis.evidence
-            {
-                assert!(
-                    matches!(execution, Execution::Completed { task: found, result: retained }
-                    if found.as_ref() == task.id() && retained.child() == &result)
-                );
-                assert_eq!(outcomes.items.len(), 2);
-                assert_eq!(accounted.entries().len(), 1);
-            }
+            else {
+                return;
+            };
+            assert!(
+                matches!(execution, Execution::Completed { task: found, result: retained }
+                if found.as_ref() == task.id() && retained.child() == &result)
+            );
+            assert_eq!(outcomes.items.len(), 2);
+            assert_eq!(accounted.entries().len(), 1);
+        }
+
+        #[test]
+        fn projects_unviable_evidence_without_consuming_raw_execution() {
+            let document = String::from_utf8(ONE_OUTCOME.to_vec())
+                .expect("the fixture must be UTF-8")
+                .replace("\"caught\":1", "\"caught\":0")
+                .replace("\"unviable\":0", "\"unviable\":1")
+                .replace("CaughtMutant", "Unviable")
+                .into_bytes()
+                .into_boxed_slice();
+            let result = ChildResult {
+                completion: Completion::Succeeded,
+                observation: Observation::blank(),
+            };
+            let analysis = analyzed(&document, result.clone());
+
+            let terminal = analysis.terminal();
+
+            assert!(matches!(terminal, TerminalState::Passed { .. }));
+            let TerminalState::Passed { observation } = terminal else {
+                return;
+            };
+            let evidence = observation
+                .mutation_evidence()
+                .expect("a reached mutation verdict must retain evidence");
+            assert!(evidence.caught().is_empty());
+            assert_eq!(evidence.unviable().len(), 1);
+            assert_eq!(
+                evidence.unviable().first().map(MutationCandidate::name),
+                Some("alpha/src/lib.rs:2:5: replace double_until -> u64 with 0")
+            );
+            assert!(matches!(
+                &analysis.evidence,
+                AnalysisEvidence::Completed {
+                    execution: Execution::Completed {
+                        result: retained,
+                        ..
+                    },
+                    ..
+                } if retained.child() == &result
+                    && retained.artifact().total_bytes()
+                        == u64::try_from(document.len()).expect("the length must fit")
+            ));
         }
 
         #[cfg(unix)]
@@ -6726,12 +6787,17 @@ fn main() {
 
             assert_eq!(analysis.task(), task.id());
             assert!(analysis.passed());
-            assert_eq!(
-                analysis.terminal(),
-                TerminalState::Passed {
-                    observation: Observation::blank(),
-                }
-            );
+            let terminal = analysis.terminal();
+            assert!(matches!(terminal, TerminalState::Passed { .. }));
+            let TerminalState::Passed { observation } = terminal else {
+                return;
+            };
+            let evidence = observation
+                .mutation_evidence()
+                .expect("an explicit empty verdict must retain present evidence");
+            assert!(evidence.caught().is_empty());
+            assert!(evidence.unviable().is_empty());
+            assert_ne!(observation, Observation::blank());
             assert!(matches!(analysis.evidence, AnalysisEvidence::Empty { .. }));
             assert_eq!(root_inventory(owned.path()), expected_inventory);
         }

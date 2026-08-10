@@ -105,6 +105,24 @@ pub enum CoverageClaimMismatch {
     UnexpectedForRefusal,
 }
 
+/// Why a task outcome cannot carry truthful mutation evidence.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the mutation-evidence mismatch set is closed by the task-state matrix: adding one must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationEvidenceMismatch {
+    /// A task outside mutation mode carried mutation evidence.
+    NonMutationTask {
+        /// The mode that cannot own the evidence.
+        mode: Mode,
+    },
+    /// A mutation verdict omitted its evidence.
+    MissingFromVerdict,
+    /// A mutation refusal carried evidence despite reaching no verdict.
+    UnexpectedForRefusal,
+}
+
 /// One failure while composing a task, a terminal state, or a run
 /// summary.
 #[expect(
@@ -187,6 +205,14 @@ pub enum Error {
         /// The precise mismatch.
         mismatch: CoverageClaimMismatch,
     },
+    /// A task outcome's mutation evidence disagrees with its mode or
+    /// terminal meaning.
+    MutationEvidence {
+        /// The task whose evidence disagrees.
+        task: String,
+        /// The precise mismatch.
+        mismatch: MutationEvidenceMismatch,
+    },
 }
 
 impl fmt::Display for Error {
@@ -248,6 +274,20 @@ impl fmt::Display for Error {
                 CoverageClaimMismatch::UnexpectedForRefusal => write!(
                     f,
                     "the coverage task {task} carried a claim without a coverage verdict"
+                ),
+            },
+            Self::MutationEvidence { task, mismatch } => match mismatch {
+                MutationEvidenceMismatch::NonMutationTask { mode } => write!(
+                    f,
+                    "the {} task {task} cannot carry mutation evidence",
+                    mode.name()
+                ),
+                MutationEvidenceMismatch::MissingFromVerdict => {
+                    write!(f, "the mutation verdict for task {task} has no evidence")
+                }
+                MutationEvidenceMismatch::UnexpectedForRefusal => write!(
+                    f,
+                    "the mutation task {task} carried evidence without a mutation verdict"
                 ),
             },
         }
@@ -695,6 +735,9 @@ pub struct Observation {
     /// The derived claim, hidden so crate coverage-judgment policy
     /// controls durable evidence attachment.
     coverage_claim: Option<CoverageClaim>,
+    /// Accounted non-gating mutation outcomes, hidden so crate
+    /// mutation policy controls durable evidence attachment.
+    mutation_evidence: Option<Box<MutationEvidence>>,
 }
 
 impl Observation {
@@ -706,6 +749,7 @@ impl Observation {
             stdout,
             stderr,
             coverage_claim: None,
+            mutation_evidence: None,
         }
     }
 
@@ -744,6 +788,23 @@ impl Observation {
     #[must_use]
     pub const fn coverage_claim(&self) -> Option<&CoverageClaim> {
         self.coverage_claim.as_ref()
+    }
+
+    /// Attaches the accounted non-gating outcomes accepted by mutation
+    /// judgment.
+    #[inline]
+    #[must_use]
+    pub(crate) fn with_mutation_evidence(mut self, evidence: MutationEvidence) -> Self {
+        self.mutation_evidence = Some(Box::new(evidence));
+        self
+    }
+
+    /// The accounted non-gating mutation outcomes, when judgment reached a
+    /// verdict.
+    #[inline]
+    #[must_use]
+    pub fn mutation_evidence(&self) -> Option<&MutationEvidence> {
+        self.mutation_evidence.as_deref()
     }
 }
 
@@ -1184,6 +1245,42 @@ pub struct MutationFailures {
     rest: Vec<MutationFailure>,
 }
 
+/// Accounted mutation outcomes that do not fail their exact class.
+///
+/// Gating outcomes remain in [`MutationFailures`]. Keeping the two
+/// non-gating sets here means unviable candidates cannot disappear when an
+/// adapter projects its class judgment into task evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutationEvidence {
+    /// Candidates caught by this class's isolated tests.
+    caught: Vec<MutationCandidate>,
+    /// Non-gating candidates that cargo-mutants could not build.
+    unviable: Vec<MutationCandidate>,
+}
+
+impl MutationEvidence {
+    /// Records every caught and unviable candidate for one class.
+    #[inline]
+    #[must_use]
+    pub const fn new(caught: Vec<MutationCandidate>, unviable: Vec<MutationCandidate>) -> Self {
+        Self { caught, unviable }
+    }
+
+    /// Candidates caught by this class's isolated tests.
+    #[inline]
+    #[must_use]
+    pub fn caught(&self) -> &[MutationCandidate] {
+        &self.caught
+    }
+
+    /// Non-gating candidates that cargo-mutants could not build.
+    #[inline]
+    #[must_use]
+    pub fn unviable(&self) -> &[MutationCandidate] {
+        &self.unviable
+    }
+}
+
 impl MutationFailures {
     /// Builds one non-empty collection from a required finding.
     #[inline]
@@ -1353,6 +1450,19 @@ impl TerminalState {
             Self::Withheld { .. } => None,
         }
     }
+
+    /// The non-gating mutation evidence carried by an observed terminal
+    /// state.
+    #[inline]
+    #[must_use]
+    pub fn mutation_evidence(&self) -> Option<&MutationEvidence> {
+        match self {
+            Self::Passed { observation } | Self::Failed { observation, .. } => {
+                observation.mutation_evidence()
+            }
+            Self::Withheld { .. } => None,
+        }
+    }
 }
 
 /// One task's state before it terminates.
@@ -1475,8 +1585,8 @@ impl RunSummary {
     /// # Errors
     ///
     /// Returns an error when two outcomes claim one task identity, a
-    /// task was planned under another mode, or a coverage claim
-    /// disagrees with its task or terminal meaning.
+    /// task was planned under another mode, or a coverage claim or mutation
+    /// evidence disagrees with its task or terminal meaning.
     #[inline]
     pub fn new(
         snapshot: RepositorySnapshot,
@@ -1519,6 +1629,34 @@ impl RunSummary {
             };
             if let Some(found) = claim_mismatch {
                 return Err(Error::CoverageClaim {
+                    task: key.to_string(),
+                    mismatch: found,
+                });
+            }
+            let evidence_mismatch = if outcome.task.mode() == Mode::Mutation {
+                match &outcome.state {
+                    TerminalState::Passed { observation }
+                    | TerminalState::Failed {
+                        observation,
+                        failure: TaskFailure::MutationFailures { .. },
+                    } => observation
+                        .mutation_evidence()
+                        .is_none()
+                        .then_some(MutationEvidenceMismatch::MissingFromVerdict),
+                    TerminalState::Failed { observation, .. } => observation
+                        .mutation_evidence()
+                        .map(|_evidence| MutationEvidenceMismatch::UnexpectedForRefusal),
+                    TerminalState::Withheld { .. } => None,
+                }
+            } else {
+                outcome.state.mutation_evidence().map(|_evidence| {
+                    MutationEvidenceMismatch::NonMutationTask {
+                        mode: outcome.task.mode(),
+                    }
+                })
+            };
+            if let Some(found) = evidence_mismatch {
+                return Err(Error::MutationEvidence {
                     task: key.to_string(),
                     mismatch: found,
                 });
@@ -1622,11 +1760,15 @@ mod tests {
         CargoTarget, CfgActivity, FunctionId, FunctionKey, Identifier, ModulePath, Owner,
         PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
     };
+    use crate::model::mutation::MutationCandidate;
     use crate::model::repository::{
         AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile, RepositoryPath,
         RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolVersions, Version,
     };
-    use crate::model::task::{Capture, CoverageClaim, Observation, Task, TaskScope, TerminalState};
+    use crate::model::task::{
+        Capture, CoverageClaim, MutationEvidence, Observation, SourceLocation, SourcePosition,
+        Task, TaskScope, TerminalState,
+    };
     use core::num::NonZeroUsize;
     use std::collections::BTreeSet;
 
@@ -1727,6 +1869,27 @@ mod tests {
         )
     }
 
+    /// One exact structured mutation candidate with the given checked name.
+    fn mutation_candidate(name: &str, line: u64) -> MutationCandidate {
+        let function_start = SourcePosition::new(1, 1).expect("the function start must build");
+        let function_end = SourcePosition::new(8, 1).expect("the function end must build");
+        let mutation_start = SourcePosition::new(line, 5).expect("the mutation start must build");
+        let mutation_end = SourcePosition::new(line, 6).expect("the mutation end must build");
+        MutationCandidate::new(
+            RepositoryPath::parse("src/lib.rs").expect("the candidate path must parse"),
+            Identifier::parse("double").expect("the candidate function must parse"),
+            SourceLocation::new(function_start, function_end)
+                .expect("the function location must build"),
+            "FnValue".to_owned(),
+            SourceLocation::new(mutation_start, mutation_end)
+                .expect("the mutation location must build"),
+            name.to_owned(),
+            PackageName::parse("rust-test-isolator").expect("the candidate package must parse"),
+            "0".to_owned(),
+            "-> u64".to_owned(),
+        )
+    }
+
     /// A passing terminal state.
     fn passed() -> TerminalState {
         TerminalState::Passed {
@@ -1745,6 +1908,23 @@ mod tests {
         assert_eq!(claim.kind(), "source-level-union");
         assert_eq!(claim.boundary(), "task-target-owned-source-span");
         assert_eq!(claim.generated_function_count().get(), 2);
+    }
+
+    #[test]
+    fn mutation_evidence_retains_each_candidate_identity_and_order() {
+        let caught = vec![
+            mutation_candidate("caught-second", 3),
+            mutation_candidate("caught-first", 2),
+        ];
+        let unviable = vec![
+            mutation_candidate("unviable-second", 5),
+            mutation_candidate("unviable-first", 4),
+        ];
+
+        let evidence = MutationEvidence::new(caught.clone(), unviable.clone());
+
+        assert_eq!(evidence.caught(), caught);
+        assert_eq!(evidence.unviable(), unviable);
     }
 
     /// The fixture repository snapshot.
@@ -2743,14 +2923,18 @@ mod tests {
 
     /// The `RunSummary::new` and `RunSummary::verdict` contracts.
     mod run_summary_new {
-        use super::{claim, contracts, key, observation, passed, snapshot, target, task};
+        use super::{
+            claim, contracts, key, mutation_candidate, observation, passed, snapshot, target, task,
+        };
         use crate::cli::Mode;
         use crate::failure::{ExitStatus, FailureClass, InputStability};
         use crate::model::contract::Unit;
         use crate::model::task::{
             AggregateVerdict, CoverageClaimMismatch, CoverageDimension, Diagnostic, Error,
-            FailedExit, Observation, RunSummary, SourceLocation, SourcePosition, Task, TaskFailure,
-            TaskOutcome, TaskScope, TerminalState, UncoveredItem, UncoveredItems, Withheld,
+            FailedExit, MutationEvidence, MutationEvidenceMismatch, MutationFailure,
+            MutationFailureKind, MutationFailures, Observation, RunSummary, SourceLocation,
+            SourcePosition, Task, TaskFailure, TaskOutcome, TaskScope, TerminalState,
+            UncoveredItem, UncoveredItems, Withheld,
         };
         use core::num::NonZeroU8;
 
@@ -2785,9 +2969,43 @@ mod tests {
             .expect("a coverage scope naming its own target builds a task")
         }
 
+        /// A unit-class mutation task for the given name.
+        fn mutation_task(name: &str) -> Task {
+            let function = key(name);
+            Task::new(
+                target(function.clone()),
+                TaskScope::MutationUnit {
+                    unit: contracts::<Unit>(&function),
+                },
+            )
+            .expect("a mutation scope naming its own target builds a task")
+        }
+
         /// One observation carrying the canonical source-level union.
         fn claimed() -> Observation {
             observation().with_coverage_claim(claim())
+        }
+
+        /// One observation carrying an empty, fully accounted mutation
+        /// selection.
+        fn mutation_observed() -> Observation {
+            observation().with_mutation_evidence(MutationEvidence::new(Vec::new(), Vec::new()))
+        }
+
+        /// One mutation-policy failure with the given observation.
+        fn mutation_failed(observation: Observation) -> TerminalState {
+            TerminalState::Failed {
+                observation,
+                failure: TaskFailure::MutationFailures {
+                    findings: Box::new(MutationFailures::new(
+                        MutationFailure {
+                            candidate: mutation_candidate("surviving", 2),
+                            kind: MutationFailureKind::Surviving,
+                        },
+                        Vec::new(),
+                    )),
+                },
+            }
         }
 
         /// One uncovered-items verdict with the given observation.
@@ -2878,6 +3096,117 @@ mod tests {
                         mismatch,
                     })
                 );
+            }
+        }
+
+        #[test]
+        fn accepts_exactly_the_truthful_mutation_states() {
+            let states = [
+                TerminalState::Passed {
+                    observation: mutation_observed(),
+                },
+                mutation_failed(mutation_observed()),
+                runner_failed(FailureClass::Tooling),
+                TerminalState::Withheld {
+                    reason: Withheld::Unstarted,
+                },
+            ];
+
+            for (index, state) in states.into_iter().enumerate() {
+                let task = mutation_task(&format!("mutation{index}"));
+                RunSummary::new(
+                    snapshot(),
+                    Mode::Mutation,
+                    vec![TaskOutcome { task, state }],
+                )
+                .expect("a truthful mutation state must record");
+            }
+        }
+
+        #[test]
+        fn rejects_every_mutation_evidence_mismatch() {
+            let cases = [
+                (
+                    task("test"),
+                    TerminalState::Passed {
+                        observation: mutation_observed(),
+                    },
+                    Mode::Test,
+                    MutationEvidenceMismatch::NonMutationTask { mode: Mode::Test },
+                ),
+                (
+                    coverage_task("coverage"),
+                    TerminalState::Passed {
+                        observation: claimed()
+                            .with_mutation_evidence(MutationEvidence::new(Vec::new(), Vec::new())),
+                    },
+                    Mode::Coverage,
+                    MutationEvidenceMismatch::NonMutationTask {
+                        mode: Mode::Coverage,
+                    },
+                ),
+                (
+                    mutation_task("passed"),
+                    passed(),
+                    Mode::Mutation,
+                    MutationEvidenceMismatch::MissingFromVerdict,
+                ),
+                (
+                    mutation_task("failed"),
+                    mutation_failed(observation()),
+                    Mode::Mutation,
+                    MutationEvidenceMismatch::MissingFromVerdict,
+                ),
+                (
+                    mutation_task("refused"),
+                    TerminalState::Failed {
+                        observation: mutation_observed(),
+                        failure: TaskFailure::RunnerFailure {
+                            class: FailureClass::Tooling,
+                            detail: Diagnostic::bounded("the fixture runner refused"),
+                        },
+                    },
+                    Mode::Mutation,
+                    MutationEvidenceMismatch::UnexpectedForRefusal,
+                ),
+            ];
+
+            for (task, state, mode, mismatch) in cases {
+                let name = task.id().to_string();
+                assert_eq!(
+                    RunSummary::new(snapshot(), mode, vec![TaskOutcome { task, state }]),
+                    Err(Error::MutationEvidence {
+                        task: name,
+                        mismatch,
+                    })
+                );
+            }
+        }
+
+        #[test]
+        fn renders_every_mutation_evidence_mismatch() {
+            let cases = [
+                (
+                    MutationEvidenceMismatch::NonMutationTask { mode: Mode::Test },
+                    "the test task task cannot carry mutation evidence",
+                ),
+                (
+                    MutationEvidenceMismatch::MissingFromVerdict,
+                    "the mutation verdict for task task has no evidence",
+                ),
+                (
+                    MutationEvidenceMismatch::UnexpectedForRefusal,
+                    "the mutation task task carried evidence without a mutation verdict",
+                ),
+            ];
+
+            for (mismatch, expected) in cases {
+                let error = Error::MutationEvidence {
+                    task: "task".to_owned(),
+                    mismatch,
+                };
+
+                assert_eq!(error.to_string(), expected);
             }
         }
 
