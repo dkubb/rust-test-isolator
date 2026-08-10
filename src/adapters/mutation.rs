@@ -286,6 +286,15 @@ impl error::Error for Error {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     diff: String,
+    projection: CandidateProjection,
+}
+
+/// Every candidate field common to list and outcome documents.
+///
+/// The exact name is retained as a checked projection, never as a
+/// substitute for the structured package, file, function, and spans.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateProjection {
     file: RepositoryPath,
     function: Identifier,
     function_span: SourceLocation,
@@ -297,7 +306,7 @@ pub struct Candidate {
     return_type: String,
 }
 
-impl Candidate {
+impl CandidateProjection {
     /// The owning package, file, function, and full source span.
     #[inline]
     #[must_use]
@@ -312,16 +321,11 @@ impl Candidate {
         )
     }
 
-    /// The remaining pinned-schema evidence.
+    /// The non-identity evidence shared by both schemas.
     #[inline]
     #[must_use]
-    pub fn evidence(&self) -> (&str, &str, &str, &str) {
-        (
-            &self.return_type,
-            &self.replacement,
-            &self.genre,
-            &self.diff,
-        )
+    pub fn evidence(&self) -> (&str, &str, &str) {
+        (&self.return_type, &self.replacement, &self.genre)
     }
 
     /// The exact mutated source span.
@@ -346,6 +350,53 @@ impl Candidate {
             && self.file == target.id().file
             && self.function == target.key().name
             && self.function_span == location
+    }
+}
+
+impl Candidate {
+    /// The structured projection outcome accounting must reproduce.
+    #[inline]
+    #[must_use]
+    pub const fn projection(&self) -> &CandidateProjection {
+        &self.projection
+    }
+
+    /// The owning package, file, function, and full source span.
+    #[inline]
+    #[must_use]
+    pub const fn attribution(
+        &self,
+    ) -> (&PackageName, &RepositoryPath, &Identifier, SourceLocation) {
+        self.projection.attribution()
+    }
+
+    /// The remaining pinned-schema evidence.
+    #[inline]
+    #[must_use]
+    pub fn evidence(&self) -> (&str, &str, &str, &str) {
+        let (return_type, replacement, genre) = self.projection.evidence();
+        (return_type, replacement, genre, &self.diff)
+    }
+
+    /// The exact mutated source span.
+    #[inline]
+    #[must_use]
+    pub const fn mutation_span(&self) -> SourceLocation {
+        self.projection.mutation_span()
+    }
+
+    /// The exact candidate name accepted by cargo-mutants selection.
+    #[inline]
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.projection.name()
+    }
+
+    /// Whether every structured attribution field names this target.
+    #[inline]
+    #[must_use]
+    pub fn matches(&self, target: &TargetFunction, location: SourceLocation) -> bool {
+        self.projection.matches(target, location)
     }
 }
 
@@ -928,12 +979,12 @@ pub fn attribute(
             .filter(|(target, location)| candidate.matches(target, *location));
         let Some((target, _location)) = matches.next() else {
             return Err(Error::Unattributed {
-                candidate: candidate.name.clone(),
+                candidate: candidate.name().to_owned(),
             });
         };
         if matches.next().is_some() {
             return Err(Error::Ambiguous {
-                candidate: candidate.name.clone(),
+                candidate: candidate.name().to_owned(),
             });
         }
         attributed.push(target.key().clone());
@@ -1181,17 +1232,20 @@ impl TryFrom<RawCandidate> for Candidate {
         }
         Ok(Self {
             diff: raw.diff,
-            file: RepositoryPath::parse(&raw.file).map_err(|error| invalid(error.to_string()))?,
-            function: Identifier::parse(&raw.function.function_name)
-                .map_err(|error| invalid(error.to_string()))?,
-            function_span,
-            genre: raw.genre,
-            mutation_span,
-            package: PackageName::parse(&raw.package)
-                .map_err(|error| invalid(error.to_string()))?,
-            replacement: raw.replacement,
-            return_type: raw.function.return_type,
-            name: raw.name,
+            projection: CandidateProjection {
+                file: RepositoryPath::parse(&raw.file)
+                    .map_err(|error| invalid(error.to_string()))?,
+                function: Identifier::parse(&raw.function.function_name)
+                    .map_err(|error| invalid(error.to_string()))?,
+                function_span,
+                genre: raw.genre,
+                mutation_span,
+                package: PackageName::parse(&raw.package)
+                    .map_err(|error| invalid(error.to_string()))?,
+                replacement: raw.replacement,
+                return_type: raw.function.return_type,
+                name: raw.name,
+            },
         })
     }
 }
@@ -1799,6 +1853,19 @@ mod tests {
             assert_eq!(candidate.attribution().1.to_string(), "alpha/src/lib.rs");
             assert_eq!(candidate.attribution().2.text(), "double_until");
             assert_eq!(
+                candidate.projection().attribution(),
+                candidate.attribution()
+            );
+            assert_eq!(candidate.projection().name(), candidate.name());
+            assert_eq!(
+                candidate.projection().evidence(),
+                ("-> u64", "0", "FnValue")
+            );
+            assert_eq!(
+                candidate.projection().mutation_span(),
+                candidate.mutation_span()
+            );
+            assert_eq!(
                 candidate.mutation_span().start(),
                 SourcePosition::new(6, 5).expect("the expected position must build")
             );
@@ -1985,6 +2052,42 @@ mod tests {
             let matches = candidate.matches(&target, location);
 
             assert!(matches);
+            assert!(candidate.projection().matches(&target, location));
+        }
+    }
+
+    mod candidate_projection {
+        use super::{Candidate, raw_candidate};
+
+        #[test]
+        fn separates_listing_evidence_and_refuses_shared_field_drift() {
+            let baseline =
+                Candidate::try_from(raw_candidate()).expect("the baseline candidate must build");
+            let mutations: &[fn(&mut super::RawCandidate)] = &[
+                |raw| raw.file = "alpha/src/other.rs".to_owned(),
+                |raw| raw.function.function_name = "other".to_owned(),
+                |raw| raw.function.span.end.line = 11,
+                |raw| raw.genre = "FnOperator".to_owned(),
+                |raw| raw.name = "other candidate".to_owned(),
+                |raw| raw.package = "beta".to_owned(),
+                |raw| raw.replacement = "1".to_owned(),
+                |raw| raw.function.return_type = "-> i64".to_owned(),
+                |raw| raw.span.start.column = 6,
+            ];
+
+            for mutate in mutations {
+                let mut raw = raw_candidate();
+                mutate(&mut raw);
+                let changed = Candidate::try_from(raw).expect("the changed candidate must build");
+
+                assert_ne!(changed.projection(), baseline.projection());
+            }
+
+            let mut raw = raw_candidate();
+            raw.diff = "other patch".to_owned();
+            let listing_only = Candidate::try_from(raw).expect("the listing candidate must build");
+            assert_eq!(listing_only.projection(), baseline.projection());
+            assert_ne!(listing_only.evidence(), baseline.evidence());
         }
     }
 
