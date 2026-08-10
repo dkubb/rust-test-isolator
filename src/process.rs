@@ -2141,23 +2141,46 @@ fn stream_artifact_from(
 ) -> Result<u64, StreamFailure> {
     let mut buffer: [u8; 16 * 1024] = [0; 16 * 1024];
     loop {
+        let limit = request.limit().get();
+        let remaining = limit.checked_sub(total).ok_or(StreamFailure {
+            cause: ArtifactCause::Limit {
+                limit,
+                observed: Some(total),
+            },
+            total_bytes: total,
+        })?;
+        let read_limit = remaining
+            .checked_add(1)
+            .and_then(|value| usize::try_from(value).ok())
+            .map_or(buffer.len(), |value| value.min(buffer.len()));
+        let (input, _unused) = buffer.split_at_mut(read_limit);
         let length = reader
-            .read(&mut buffer)
+            .read(input)
             .map_err(|source| stream_io("read", &source, total))?;
         if length == 0 {
             break;
         }
-        let limit = request.limit().get();
-        let (chunk, bytes) = artifact_chunk(&buffer, length, limit, total)?;
-        let observed = artifact_total(total, bytes, limit)?;
-        if observed > request.limit().get() {
-            return Err(stream_limit(limit, Some(observed), total));
+        let (chunk, chunk_bytes) = artifact_chunk(input, length, limit, total)?;
+        let bytes = u64::from(chunk_bytes);
+        let observed = total.checked_add(bytes);
+        let accepted_bytes = bytes.min(remaining);
+        let accepted = usize::from(chunk_bytes.min(u16::try_from(remaining).unwrap_or(u16::MAX)));
+        if accepted != 0 {
+            budget
+                .reserve(accepted_bytes)
+                .map_err(|cause| StreamFailure {
+                    cause,
+                    total_bytes: total,
+                })?;
+            let (accepted_chunk, _refused) = chunk.split_at(accepted);
+            total = write_chunk(writer, accepted_chunk, total)?;
         }
-        budget.reserve(bytes).map_err(|cause| StreamFailure {
-            cause,
-            total_bytes: total,
-        })?;
-        total = write_chunk(writer, chunk, total)?;
+        if bytes > remaining {
+            return Err(StreamFailure {
+                cause: ArtifactCause::Limit { limit, observed },
+                total_bytes: total,
+            });
+        }
     }
     writer
         .flush()
@@ -2171,17 +2194,16 @@ fn artifact_chunk(
     length: usize,
     limit: u64,
     total_bytes: u64,
-) -> Result<(&[u8], u64), StreamFailure> {
+) -> Result<(&[u8], u16), StreamFailure> {
     let chunk = buffer.get(..length).ok_or_else(|| StreamFailure {
         cause: ArtifactCause::Io {
             operation: "read",
-            detail: "the reader returned more bytes than its buffer holds".to_owned(),
+            detail: "the reader returned more bytes than its offered buffer holds".to_owned(),
         },
         total_bytes,
     })?;
-    let bytes = u16::try_from(chunk.len())
-        .map(u64::from)
-        .map_err(|_source| stream_limit(limit, None, total_bytes))?;
+    let bytes =
+        u16::try_from(chunk.len()).map_err(|_source| stream_limit(limit, None, total_bytes))?;
     Ok((chunk, bytes))
 }
 
@@ -4819,8 +4841,8 @@ mod tests {
     mod artifact_stream {
         use super::request;
         use crate::process::{
-            ArtifactBudget, ArtifactCause, ArtifactRequest, artifact_chunk, stream_artifact,
-            stream_artifact_from, write_chunk,
+            ArtifactBudget, ArtifactCause, ArtifactRequest, StreamFailure, artifact_chunk,
+            stream_artifact, stream_artifact_from, write_chunk,
         };
         use core::num::NonZeroU64;
         use core::sync::atomic::Ordering;
@@ -4842,6 +4864,18 @@ mod tests {
                     .len()
                     .checked_add(1)
                     .expect("the fixed test buffer length must increment"))
+            }
+        }
+
+        struct OverReportingReader;
+
+        #[expect(
+            clippy::missing_trait_methods,
+            reason = "the violating test double implements only the exercised read operation"
+        )]
+        impl Read for OverReportingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                Ok(buf.len().wrapping_add(1))
             }
         }
 
@@ -4960,7 +4994,21 @@ mod tests {
         }
 
         #[test]
-        fn refuses_a_request_limit_crossing_before_its_write() {
+        fn falls_back_to_the_fixed_buffer_when_remaining_plus_one_overflows() {
+            let mut output = Vec::new();
+            let mut input = Cursor::new(b"123");
+            let (request, budget) = fixture(u64::MAX, u64::MAX);
+
+            let total = stream_artifact(&mut input, &mut output, &request, &budget)
+                .expect("the small artifact must fit both maximum limits");
+
+            assert_eq!(total, 3);
+            assert_eq!(output, b"123");
+            assert_eq!(budget.used.load(Ordering::Acquire), 3);
+        }
+
+        #[test]
+        fn writes_every_permitted_byte_then_refuses_the_first_extra_byte() {
             let bytes = vec![b'x'; 16 * 1024 + 3];
             let mut output = Vec::new();
             let mut input = Cursor::new(&bytes);
@@ -4976,14 +5024,9 @@ mod tests {
                     observed: Some(16 * 1024 + 3),
                 }
             );
-            assert_eq!(error.total_bytes, 16 * 1024);
-            assert_eq!(
-                output,
-                bytes
-                    .get(..16 * 1024)
-                    .expect("the fixture contains one complete first chunk")
-            );
-            assert_eq!(budget.used.load(Ordering::Acquire), 16 * 1024);
+            assert_eq!(error.total_bytes, 16 * 1024 + 2);
+            assert_eq!(output, vec![b'x'; 16 * 1024 + 2]);
+            assert_eq!(budget.used.load(Ordering::Acquire), 16 * 1024 + 2);
         }
 
         #[test]
@@ -5031,6 +5074,31 @@ mod tests {
             );
             assert_eq!(error.total_bytes, 0);
             assert!(output.is_empty());
+            assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn refuses_an_overreported_read_before_reserving_or_writing() {
+            let mut input = OverReportingReader;
+            let mut writer = ShortThenError::default();
+            let (request, budget) = fixture(8, 8);
+
+            let error = stream_artifact(&mut input, &mut writer, &request, &budget)
+                .expect_err("an overreported read must refuse");
+
+            assert_eq!(
+                error,
+                StreamFailure {
+                    cause: ArtifactCause::Io {
+                        operation: "read",
+                        detail: "the reader returned more bytes than its offered buffer holds"
+                            .to_owned(),
+                    },
+                    total_bytes: 0,
+                }
+            );
+            assert!(!writer.wrote, "the writer must not receive a call");
+            assert!(writer.output.is_empty());
             assert_eq!(budget.used.load(Ordering::Acquire), 0);
         }
 
@@ -5166,7 +5234,30 @@ mod tests {
                 error.cause,
                 ArtifactCause::Limit {
                     limit: 8,
-                    observed: None,
+                    observed: Some(u64::MAX),
+                }
+            );
+            assert!(output.is_empty());
+            assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn refuses_the_first_byte_after_an_already_complete_limit() {
+            let mut input = Cursor::new(b"1");
+            let mut output = Vec::new();
+            let (request, budget) = fixture(8, 8);
+
+            let error = stream_artifact_from(&mut input, &mut output, &request, &budget, 8)
+                .expect_err("the first byte after the complete limit must refuse");
+
+            assert_eq!(
+                error,
+                StreamFailure {
+                    cause: ArtifactCause::Limit {
+                        limit: 8,
+                        observed: Some(9),
+                    },
+                    total_bytes: 8,
                 }
             );
             assert!(output.is_empty());
@@ -5187,7 +5278,8 @@ mod tests {
                 error.cause,
                 ArtifactCause::Io {
                     operation: "read",
-                    detail: "the reader returned more bytes than its buffer holds".to_owned(),
+                    detail: "the reader returned more bytes than its offered buffer holds"
+                        .to_owned(),
                 }
             );
             assert!(output.is_empty());
