@@ -19,14 +19,14 @@ use crate::model::function::{FunctionKey, Identifier, PackageName, TargetFunctio
 use crate::model::mutation::MutationCandidate;
 use crate::model::repository::{AbsolutePath, ObjectId, RepositoryPath};
 use crate::model::task::{
-    FailedExit, MAX_STRUCTURED_CAPTURE_BYTES, MutationFailure, MutationFailureKind,
-    MutationFailures, Observation, SourceLocation, SourcePosition, Task, TaskFailure, TaskId,
-    TaskScope, TerminalState,
+    FailedExit, MutationFailure, MutationFailureKind, MutationFailures, Observation,
+    SourceLocation, SourcePosition, Task, TaskFailure, TaskId, TaskScope, TerminalState,
 };
 use crate::plan::{MutationPlan, task_root_name};
 use crate::process::{
-    self, ArtifactExecutor, ArtifactRequest, ChildRequest, ChildResult, Completion, Executor,
-    OwnedArtifactPath, ProcessArtifactExecutor, StdoutCapture, cargo_environment,
+    self, ArtifactExecutor, ArtifactRequest, ChildRequest, ChildResult, Completion,
+    GeneratedArtifactRequest, GeneratedArtifactResult, OwnedArtifactPath, ProcessArtifactExecutor,
+    StdoutCapture, cargo_environment,
 };
 use core::error;
 use core::fmt;
@@ -34,8 +34,7 @@ use core::num::NonZeroU64;
 use serde::Deserialize;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::{self, Read};
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
 /// The program every cargo-mutants invocation runs through.
@@ -52,6 +51,9 @@ pub const LISTING_ARTIFACT_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The invocation-wide allowance shared by all mutation listings.
 pub const LISTING_AGGREGATE_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The complete-output limit for one mutation outcome document.
+const OUTCOME_ARTIFACT_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The environment variable that pins the proven stable toolchain.
 pub const TOOLCHAIN_VARIABLE: &str = "RUSTUP_TOOLCHAIN";
@@ -103,13 +105,6 @@ pub enum Error {
         /// The exact projection refusal.
         detail: String,
     },
-    /// One task-owned artifact directory could not be created.
-    Directory {
-        /// The directory that could not be created.
-        directory: PathBuf,
-        /// The operating-system refusal.
-        detail: String,
-    },
     /// An empty exact regular expression would select all candidates.
     EmptySelection,
     /// The invocation root and repository overlap.
@@ -152,17 +147,6 @@ pub enum Error {
         expected: Box<TaskId>,
         /// The task retained with the raw evidence.
         found: Box<TaskId>,
-    },
-    /// A completed child did not leave a readable bounded outcome document.
-    Report {
-        /// The exact child request.
-        request: Box<ChildRequest>,
-        /// The complete child result, regardless of its exit status.
-        result: Box<ChildResult>,
-        /// The expected outcome document.
-        path: PathBuf,
-        /// The read refusal.
-        detail: String,
     },
     /// A cargo-mutants child could not run.
     Process {
@@ -243,11 +227,6 @@ impl fmt::Display for Error {
             Self::ContractSelection { detail } => {
                 write!(f, "mutation contract selection is invalid: {detail}")
             }
-            Self::Directory { directory, detail } => write!(
-                f,
-                "mutation artifact directory {} failed: {detail}",
-                directory.display()
-            ),
             Self::EmptySelection => write!(f, "an exact mutation selection cannot be empty"),
             Self::InvalidTopology { detail } => {
                 write!(f, "mutation artifact topology is invalid: {detail}")
@@ -269,11 +248,6 @@ impl fmt::Display for Error {
             Self::OutcomeTask { expected, found } => write!(
                 f,
                 "mutation outcome task {found} differs from expected task {expected}"
-            ),
-            Self::Report { path, detail, .. } => write!(
-                f,
-                "mutation outcome report {} failed: {detail}",
-                path.display()
             ),
             Self::Process { source } => write!(f, "cargo-mutants child could not run: {source}"),
             Self::Projection { intended, proof } => write!(
@@ -330,7 +304,6 @@ impl error::Error for Error {
             | Self::ArtifactPath { .. }
             | Self::Candidate { .. }
             | Self::ContractSelection { .. }
-            | Self::Directory { .. }
             | Self::DuplicateSelection { .. }
             | Self::DuplicateTarget { .. }
             | Self::EmptySelection
@@ -342,7 +315,6 @@ impl error::Error for Error {
             | Self::OutcomeVersion { .. }
             | Self::Parse { .. }
             | Self::Projection { .. }
-            | Self::Report { .. }
             | Self::Source { .. }
             | Self::Target { .. }
             | Self::TargetProjection { .. }
@@ -690,22 +662,52 @@ impl TargetSelections {
     pub fn targets(&self) -> &[TargetSelection] {
         &self.targets
     }
+
+    /// Requires one executor to own every retained listing artifact.
+    fn require_executor(&self, executor: &ProcessArtifactExecutor) -> Result<(), Error> {
+        let source = [
+            self.source.attributed().listing().artifact(),
+            self.source.proof().artifact(),
+        ];
+        let proofs = self
+            .targets
+            .iter()
+            .filter_map(TargetSelection::proof)
+            .map(Listing::artifact);
+        if let Some(artifact) = source
+            .into_iter()
+            .chain(proofs)
+            .find(|artifact| !executor.owns(artifact.path()))
+        {
+            return Err(Error::ArtifactPath {
+                detail: format!(
+                    "mutation listing artifact {} belongs to another executor instance",
+                    artifact.path().relative()
+                ),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// One exact plan task paired with its class filter and mutant proof.
 ///
-/// Fields are private and the sole constructor resolves both borrowed
-/// values from one sealed [`MutationPlan`], so a caller cannot pair an
-/// arbitrary task, candidate subset, or contract class with an input.
+/// Fields are private and the sole constructor resolves the task, its
+/// selected target, and the full [`TargetSelections`] authority from one
+/// sealed [`MutationPlan`]. A caller therefore cannot pair an arbitrary
+/// task, candidate subset, or contract class with an input, or detach later
+/// outcome execution from the executor, root, and budget that proved every
+/// retained listing artifact.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ExecutionInput<'plan> {
     task: &'plan Task,
     selection: &'plan TargetSelection,
+    authority: &'plan TargetSelections,
     filterset: String,
 }
 
 /// The raw evidence from one planned mutation task.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 enum Execution {
     /// A proven empty candidate set starts no child.
     Empty {
@@ -716,14 +718,8 @@ enum Execution {
     Completed {
         /// The exact planned task that ran.
         task: Box<TaskId>,
-        /// The exact request sent to the executor.
-        request: ChildRequest,
-        /// The complete child result, including non-zero exits.
-        result: ChildResult,
-        /// The task-owned outcome document path.
-        path: PathBuf,
-        /// The bounded raw outcome document, before schema parsing.
-        outcomes: Box<[u8]>,
+        /// The affine generated request, child, and retained reader.
+        result: Box<GeneratedArtifactResult>,
     },
 }
 
@@ -734,7 +730,7 @@ impl Execution {
     fn observation(&self) -> Observation {
         match self {
             Self::Empty { .. } => Observation::blank(),
-            Self::Completed { result, .. } => result.observation.clone(),
+            Self::Completed { result, .. } => result.child().observation.clone(),
         }
     }
 }
@@ -744,7 +740,7 @@ impl Execution {
 /// This carrier deliberately does not implement [`Clone`]. Its sole
 /// constructor verifies the exact originating task before admitting
 /// either the empty or completed evidence path.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 pub(crate) struct Analysis {
     task: TaskId,
@@ -753,7 +749,7 @@ pub(crate) struct Analysis {
 }
 
 /// The evidence retained by one sealed task analysis.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 enum AnalysisEvidence {
     Empty {
@@ -832,31 +828,53 @@ impl ExecutionInput<'_> {
     ///
     /// # Errors
     ///
-    /// Returns an error when the invocation root overlaps the
+    /// Returns an error when the executor budget or retained listing
+    /// authority differs, or when the invocation root overlaps the
     /// repository.
     #[inline]
     #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
     pub(crate) fn request(
         &self,
+        executor: &ProcessArtifactExecutor,
         workspace: &AbsolutePath,
-        owned: &AbsolutePath,
-    ) -> Result<Option<ChildRequest>, Error> {
-        self.request_with_root(workspace, owned)
-            .map(|prepared| prepared.map(|(request, _root)| request))
+    ) -> Result<Option<GeneratedArtifactRequest>, Error> {
+        self.request_with(
+            executor,
+            workspace,
+            outcome_path(&format!(
+                "{}/output/mutants.out/outcomes.json",
+                task_root_name(self.task.id())
+            )),
+            outcome_limit(OUTCOME_ARTIFACT_LIMIT_BYTES),
+        )
     }
 
-    /// Prepares one request together with its already-proven root.
-    fn request_with_root(
+    /// Builds one request from independently proven artifact inputs.
+    fn request_with(
         &self,
+        executor: &ProcessArtifactExecutor,
         workspace: &AbsolutePath,
-        owned: &AbsolutePath,
-    ) -> Result<Option<(ChildRequest, PathBuf)>, Error> {
+        relative_result: Result<RepositoryPath, Error>,
+        limit_result: Result<NonZeroU64, Error>,
+    ) -> Result<Option<GeneratedArtifactRequest>, Error> {
+        let aggregate_limit = executor.aggregate_limit().get();
+        if aggregate_limit != LISTING_AGGREGATE_LIMIT_BYTES {
+            return Err(Error::ArtifactBudget {
+                expected: LISTING_AGGREGATE_LIMIT_BYTES,
+                found: aggregate_limit,
+            });
+        }
+        self.authority.require_executor(executor)?;
         let Some(regex) = self.selection.regex() else {
             return Ok(None);
         };
-        let root = artifact_root(self.task, workspace, owned)?;
-        let request = execution_request(self.task, regex, &self.filterset, workspace, &root);
-        Ok(Some((request, root)))
+        let relative = relative_result?;
+        let limit = limit_result?;
+        executor
+            .child_parent_generated_request_with(relative, limit, |output| {
+                execution_request(self.task, regex, &self.filterset, workspace, output.root())
+            })
+            .map(Some)
     }
 
     /// Executes the sealed request and retains its raw evidence.
@@ -870,37 +888,20 @@ impl ExecutionInput<'_> {
     #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
     fn run(
         &self,
-        executor: &dyn Executor,
+        executor: &ProcessArtifactExecutor,
         workspace: &AbsolutePath,
-        owned: &AbsolutePath,
     ) -> Result<Execution, Error> {
-        let Some((request, root)) = self.request_with_root(workspace, owned)? else {
+        let Some(request) = self.request(executor, workspace)? else {
             return Ok(Execution::Empty {
                 task: self.task.id().clone(),
             });
         };
-        for directory in [root.join("target"), root.join("output")] {
-            fs::create_dir_all(&directory).map_err(|source| Error::Directory {
-                directory,
-                detail: source.to_string(),
-            })?;
-        }
         let result = executor
-            .execute(&request)
+            .execute_generated(request)
             .map_err(|source| Error::Process { source })?;
-        let path = root.join("output/mutants.out/outcomes.json");
-        let outcomes = read_outcomes(&path).map_err(|detail| Error::Report {
-            request: Box::new(request.clone()),
-            result: Box::new(result.clone()),
-            path: path.clone(),
-            detail,
-        })?;
         Ok(Execution::Completed {
             task: Box::new(self.task.id().clone()),
-            request,
-            result,
-            path,
-            outcomes,
+            result: Box::new(result),
         })
     }
 
@@ -915,11 +916,10 @@ impl ExecutionInput<'_> {
     #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
     pub(crate) fn run_and_analyze(
         &self,
-        executor: &dyn Executor,
+        executor: &ProcessArtifactExecutor,
         workspace: &AbsolutePath,
-        owned: &AbsolutePath,
     ) -> Result<Analysis, Error> {
-        let execution = self.run(executor, workspace, owned)?;
+        let execution = self.run(executor, workspace)?;
         self.analyze(execution)
     }
 
@@ -987,10 +987,10 @@ pub(crate) fn execution_input<'plan>(
 fn bind_execution_input<'plan>(
     task: &'plan Task,
     id: &TaskId,
-    proven: Option<&'plan TargetSelection>,
+    proven: Option<(&'plan TargetSelection, &'plan TargetSelections)>,
     render: &mut dyn FnMut(&[&TestId]) -> Result<String, selection::Error>,
 ) -> Result<ExecutionInput<'plan>, Error> {
-    let selection = proven.ok_or_else(|| Error::UnplannedTask {
+    let (selection, authority) = proven.ok_or_else(|| Error::UnplannedTask {
         task: Box::new(id.clone()),
     })?;
     let tests = match task.scope() {
@@ -1010,6 +1010,7 @@ fn bind_execution_input<'plan>(
     Ok(ExecutionInput {
         task,
         selection,
+        authority,
         filterset,
     })
 }
@@ -1020,11 +1021,12 @@ fn execution_request(
     regex: &str,
     filterset: &str,
     workspace: &AbsolutePath,
-    root: &Path,
-) -> ChildRequest {
+    owned: &AbsolutePath,
+) -> Result<ChildRequest, Error> {
+    let root = artifact_root(task, workspace, owned)?;
     let target = root.join("target");
     let output = root.join("output");
-    ChildRequest {
+    Ok(ChildRequest {
         program: PROGRAM.to_owned(),
         arguments: vec![
             "mutants".to_owned(),
@@ -1049,7 +1051,7 @@ fn execution_request(
             environment
         },
         stdout_capture: StdoutCapture::Diagnostic,
-    }
+    })
 }
 
 /// Derives one task root after proving it is outside the repository.
@@ -1071,51 +1073,6 @@ fn artifact_root(
         return Err(Error::InvalidTopology { detail });
     }
     Ok(PathBuf::from(owned.to_string()).join(task_root_name(task.id())))
-}
-
-/// Reads one outcome document without retaining bytes beyond the
-/// structured-document bound.
-type MetadataProbe<'probe> = dyn FnMut(&fs::File) -> io::Result<fs::Metadata> + 'probe;
-type OutcomeReader<'reader> = dyn FnMut(fs::File, u64, &mut Vec<u8>) -> io::Result<()> + 'reader;
-
-fn read_outcomes(path: &Path) -> Result<Box<[u8]>, String> {
-    let opened = fs::File::open(path).map_err(|source| source.to_string())?;
-    read_outcomes_with(
-        opened,
-        &mut fs::File::metadata,
-        &mut |report, limit, outcomes| report.take(limit).read_to_end(outcomes).map(drop),
-    )
-}
-
-/// Reads an opened outcome document through injectable I/O boundaries.
-fn read_outcomes_with(
-    file: fs::File,
-    metadata_probe: &mut MetadataProbe<'_>,
-    read: &mut OutcomeReader<'_>,
-) -> Result<Box<[u8]>, String> {
-    let report_metadata = metadata_probe(&file).map_err(|source| source.to_string())?;
-    if !report_metadata.is_file() {
-        return Err("mutation outcome report is not a regular file".to_owned());
-    }
-    let oversized = usize::try_from(report_metadata.len())
-        .map_or(true, |length| length > MAX_STRUCTURED_CAPTURE_BYTES);
-    if oversized {
-        return Err(format!(
-            "mutation outcome report exceeds the {MAX_STRUCTURED_CAPTURE_BYTES}-byte bound"
-        ));
-    }
-    let read_limit = u64::try_from(MAX_STRUCTURED_CAPTURE_BYTES)
-        .ok()
-        .and_then(|limit| limit.checked_add(1))
-        .unwrap_or(u64::MAX);
-    let mut outcomes = Vec::new();
-    read(file, read_limit, &mut outcomes).map_err(|source| source.to_string())?;
-    if outcomes.len() > MAX_STRUCTURED_CAPTURE_BYTES {
-        return Err(format!(
-            "mutation outcome report exceeds the {MAX_STRUCTURED_CAPTURE_BYTES}-byte bound"
-        ));
-    }
-    Ok(outcomes.into_boxed_slice())
 }
 
 /// Attributes every listed candidate to exactly one captured target.
@@ -1215,6 +1172,20 @@ fn listing_path(path: &str) -> Result<RepositoryPath, Error> {
 fn listing_limit(value: u64) -> Result<NonZeroU64, Error> {
     NonZeroU64::new(value).ok_or_else(|| Error::ArtifactPath {
         detail: "the configured listing artifact limit is zero".to_owned(),
+    })
+}
+
+/// Projects one outcome path while retaining the exact model refusal.
+fn outcome_path(path: &str) -> Result<RepositoryPath, Error> {
+    RepositoryPath::parse(path).map_err(|source| Error::ArtifactPath {
+        detail: source.to_string(),
+    })
+}
+
+/// Proves one configured outcome limit is non-zero.
+fn outcome_limit(value: u64) -> Result<NonZeroU64, Error> {
+    NonZeroU64::new(value).ok_or_else(|| Error::ArtifactPath {
+        detail: "the configured outcome artifact limit is zero".to_owned(),
     })
 }
 
@@ -1922,8 +1893,8 @@ fn count_summaries(summaries: &[Option<AccountedSummary>]) -> [usize; 4] {
 /// Parses structured outcomes from one retained raw execution.
 ///
 /// An empty execution has no outcome document. Completed execution
-/// evidence is borrowed so parsing cannot replace its child result,
-/// request, path, or bounded raw bytes.
+/// evidence is borrowed so parsing cannot replace its generated request,
+/// reaped child, or descriptor-authorized artifact.
 ///
 /// # Errors
 ///
@@ -1943,12 +1914,9 @@ fn parse_outcomes(expected: &TaskId, execution: &Execution) -> Result<Option<Out
     }
     match execution {
         Execution::Empty { .. } => Ok(None),
-        Execution::Completed { outcomes, .. } => {
-            let raw = serde_json::from_slice::<RawOutcomes>(outcomes).map_err(|source| {
-                Error::OutcomeParse {
-                    detail: source.to_string(),
-                }
-            })?;
+        Execution::Completed { result, .. } => {
+            let mut reader = result.artifact().reader();
+            let raw = read_raw_outcomes(&mut reader)?;
             if raw.cargo_mutants_version != "27.1.0" {
                 return Err(Error::OutcomeVersion {
                     found: raw.cargo_mutants_version,
@@ -1979,6 +1947,26 @@ fn parse_outcomes(expected: &TaskId, execution: &Execution) -> Result<Option<Out
             }))
         }
     }
+}
+
+/// One reader that can restore retained evidence after schema parsing.
+trait OutcomeDocument: Read + Seek {}
+
+impl<Document> OutcomeDocument for Document where Document: Read + Seek {}
+
+/// Parses and rewinds one retained outcome document.
+fn read_raw_outcomes(reader: &mut dyn OutcomeDocument) -> Result<RawOutcomes, Error> {
+    let parsed = serde_json::from_reader::<_, RawOutcomes>(&mut *reader).map_err(|source| {
+        Error::OutcomeParse {
+            detail: source.to_string(),
+        }
+    });
+    let rewound = reader.rewind().map_err(|source| Error::OutcomeParse {
+        detail: source.to_string(),
+    });
+    let raw = parsed?;
+    rewound?;
+    Ok(raw)
 }
 
 impl TryFrom<RawCandidate> for Candidate {
@@ -2167,7 +2155,7 @@ mod tests {
         OutcomeSummary, RawCandidate, RawFunction, RawPosition, RawSpan, TargetSelections, account,
         attribute, bind_execution_input, exact_regex, execution_input, gating_failures,
         list_with as list, parse, parse_outcomes, prove_selection_with as prove_selection,
-        prove_targets_with as prove_targets, read_outcomes, read_outcomes_with,
+        prove_targets_with as prove_targets,
     };
     use crate::contracts::inventory::{SUPPORTED_RUNNER, parse as parse_inventory};
     use crate::contracts::map::{ContractMap, map_all};
@@ -2257,6 +2245,16 @@ mod tests {
             assert_eq!(
                 budget.to_string(),
                 "mutation listing aggregate budget is 32 bytes, expected 64"
+            );
+        }
+
+        #[test]
+        fn renders_an_invalid_artifact_topology() {
+            let error = MutationError::InvalidTopology { detail: "reason" };
+
+            assert_eq!(
+                error.to_string(),
+                "mutation artifact topology is invalid: reason"
             );
         }
 
@@ -2670,44 +2668,6 @@ mod tests {
             limit: NonZeroU64,
         ) -> ArtifactRequest {
             self.executor.request(child, stdout, limit)
-        }
-    }
-
-    #[derive(Debug)]
-    struct RunFake {
-        report: Option<(PathBuf, Box<[u8]>)>,
-        requests: RefCell<Vec<ChildRequest>>,
-        result: ChildResult,
-    }
-
-    impl Executor for RunFake {
-        fn execute(&self, request: &ChildRequest) -> Result<ChildResult, Error> {
-            let output = request
-                .arguments
-                .windows(2)
-                .find_map(|pair| match pair {
-                    [flag, path] if flag == "--output" => Some(Path::new(path)),
-                    _ => None,
-                })
-                .expect("the output argument must exist");
-            let target = request
-                .environment
-                .iter()
-                .find_map(|(name, value)| (name == "CARGO_TARGET_DIR").then_some(Path::new(value)))
-                .expect("the target environment must exist");
-            if !output.is_dir() || !target.is_dir() {
-                return Err(Error::Spawn {
-                    command: request.rendered(),
-                    detail: "the task directories must be prepared".to_owned(),
-                });
-            }
-            self.requests.borrow_mut().push(request.clone());
-            if let Some((path, outcomes)) = &self.report {
-                fs::create_dir_all(path.parent().expect("the report parent must exist"))
-                    .expect("the child must create its report directory");
-                fs::write(path, outcomes).expect("the child report must be writable");
-            }
-            Ok(self.result.clone())
         }
     }
 
@@ -4099,41 +4059,50 @@ mod tests {
     mod plan_mutation {
         use super::super::{
             AccountedOutcome, AccountedOutcomes, AccountedSummary, AnalysisEvidence, ClassReport,
-            Outcomes, TargetSelection, judge,
+            Outcomes, TargetProof, TargetSelection, TargetSelections, judge,
         };
         use super::{
-            Execution, MutationError, ONE_OUTCOME, OUTCOMES, OutcomeSummary, RefusingFake, RunFake,
-            account, bind_execution_input, contracts, execution_input, gating_failures,
-            mutation_versions, parse_outcomes, plan_mutation, read_outcomes, read_outcomes_with,
-            selections, target,
+            Execution, MutationError, ONE_OUTCOME, OUTCOMES, OutcomeSummary, account,
+            bind_execution_input, contracts, execution_input, gating_failures, mutation_versions,
+            parse_outcomes, plan_mutation, selections, target,
         };
         use crate::contracts::map::ContractMap;
         use crate::contracts::public::{ContractPair, prefix_of};
         use crate::contracts::selection::{Error as SelectionError, render as render_selection};
         use crate::failure::FailureClass;
+        use crate::git::blob::TreeSources;
         use crate::model::contract::{
             BinaryKind, ClassTag, ContractSet, Property, RunnerBinaryId, TestBinaryId, TestId,
             TestName, Unit,
         };
         use crate::model::function::{PackageName, TargetFunction, TargetName};
         use crate::model::mutation::MutationCandidate;
-        use crate::model::repository::{AbsolutePath, ToolName, ToolProbe, ToolVersions};
+        use crate::model::repository::{
+            AbsolutePath, RepositoryPath, ToolName, ToolProbe, ToolVersions,
+        };
         use crate::model::task::{
-            Capture, FailedExit, JobLimit, MAX_STRUCTURED_CAPTURE_BYTES, MutationFailureKind,
-            Observation, TaskDiscriminator, TaskFailure, TaskId, TerminalState,
+            Capture, FailedExit, JobLimit, MutationFailureKind, Observation, TaskDiscriminator,
+            TaskFailure, TaskId, TerminalState,
         };
         use crate::plan::{MutationPlan, plan_default, task_root_name};
         use crate::process::{
-            ChildRequest, ChildResult, Completion, Error as ProcessError, StdoutCapture,
+            ArtifactCause, ChildRequest, ChildResult, Completion, Error as ProcessError,
+            GeneratedArtifactRequest, OwnedArtifactPath, ProcessArtifactExecutor, StdoutCapture,
         };
-        use core::cell::RefCell;
         use core::error::Error as _;
-        use core::num::{NonZeroU8, NonZeroUsize};
+        use core::num::{NonZeroU8, NonZeroU64, NonZeroUsize};
         use core::ptr;
         use core::slice::from_ref;
+        use std::collections::BTreeSet;
         use std::fs;
-        use std::io;
-        use std::path::PathBuf;
+        use std::io::{Read as _, Seek as _, Write as _};
+        #[cfg(unix)]
+        use std::net::Shutdown;
+        #[cfg(unix)]
+        use std::os::fd::OwnedFd;
+        #[cfg(unix)]
+        use std::os::unix::net::UnixStream;
+        use std::path::{Path, PathBuf};
         use tempfile::{TempDir, tempdir};
 
         #[derive(Debug)]
@@ -4148,9 +4117,9 @@ mod tests {
             execution: Result<Execution, MutationError>,
             foreign_path: Option<PathBuf>,
             _owned: TempDir,
+            _fixture: TempDir,
             path: PathBuf,
-            request: ChildRequest,
-            requests: Vec<ChildRequest>,
+            request: GeneratedArtifactRequest,
             result: ChildResult,
             task: TaskId,
         }
@@ -4228,6 +4197,60 @@ mod tests {
             .expect("the mutation plan must build")
         }
 
+        #[cfg(unix)]
+        fn mutation_plan_fixture_on(
+            targets: &[TargetFunction],
+            executor: &ProcessArtifactExecutor,
+            workspace: &Path,
+        ) -> MutationPlan {
+            fs::write(
+                workspace.join(".cargo/listing.json"),
+                super::ATTRIBUTION_JSON,
+            )
+            .expect("the attributed listing fixture must be writable");
+            let git = super::Captured;
+            let snapshot = TreeSources::new(&git, super::tree(), super::tree());
+            let selections =
+                super::super::acquire_selections(executor, workspace, targets, &snapshot)
+                    .expect("the executor must acquire every listing proof");
+            plan_mutation(
+                targets,
+                &contracts(targets),
+                &mutation_versions(),
+                selections,
+                jobs(),
+                false,
+            )
+            .expect("the mutation plan must build")
+        }
+
+        #[cfg(unix)]
+        fn root_inventory(root: &Path) -> BTreeSet<(PathBuf, &'static str)> {
+            fs::read_dir(root)
+                .expect("the owned root must remain readable")
+                .map(|entry_result| {
+                    let entry = entry_result.expect("the root entry must be readable");
+                    let file_type = entry.file_type().expect("the entry type must be readable");
+                    let kind = if file_type.is_dir() {
+                        "directory"
+                    } else if file_type.is_symlink() {
+                        "symlink"
+                    } else {
+                        "other"
+                    };
+                    (PathBuf::from(entry.file_name()), kind)
+                })
+                .collect()
+        }
+
+        #[cfg(unix)]
+        fn listing_root_inventory() -> BTreeSet<(PathBuf, &'static str)> {
+            BTreeSet::from([
+                (PathBuf::from("mutation"), "directory"),
+                (PathBuf::from("target"), "directory"),
+            ])
+        }
+
         fn selected_candidate() -> TargetSelection {
             let targets = vec![target("double_until")];
             selections(&targets)
@@ -4275,41 +4298,91 @@ mod tests {
             let targets = vec![target("double_until")];
             let plan = mutation_plan_fixture(&targets);
             let task = plan.plan().tasks().first().expect("the unit task");
-            let input = execution_input(&plan, task.id()).expect("the input must build");
-            let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
-            let owned = tempdir().expect("the owned root must build");
-            let owned_path =
-                AbsolutePath::parse(owned.path().to_str().expect("the root must be UTF-8"))
-                    .expect("the owned root must parse");
-            let request = input
-                .request(&workspace, &owned_path)
-                .expect("the topology must be valid")
-                .expect("the selected task must run");
+            let (owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let relative = RepositoryPath::parse(&format!(
+                "{}/output/mutants.out/outcomes.json",
+                task_root_name(task.id())
+            ))
+            .expect("the outcome path must parse");
             let path = owned
                 .path()
                 .join(task_root_name(task.id()))
                 .join("output/mutants.out/outcomes.json");
-            let (written, foreign_path) = match report {
-                ReportFixture::Exact(outcomes) => (Some((path.clone(), outcomes)), None),
+            let fixture = tempdir().expect("the outcome fixture root must build");
+            let source = fixture.path().join("outcomes.json");
+            let (mode, artifact_document, foreign_path) = match report {
+                ReportFixture::Exact(outcomes) => ("exact", Some(outcomes), None),
                 ReportFixture::Foreign(outcomes) => {
                     let foreign = path.with_file_name("foreign.json");
-                    (Some((foreign.clone(), outcomes)), Some(foreign))
+                    ("foreign", Some(outcomes), Some(foreign))
                 }
-                ReportFixture::Missing => (None, None),
+                ReportFixture::Missing => ("missing", None, None),
             };
-            let executor = RunFake {
-                report: written,
-                requests: RefCell::new(Vec::new()),
-                result: result.clone(),
+            if let Some(document) = artifact_document {
+                fs::write(&source, document).expect("the outcome fixture must be writable");
+            }
+            assert!(
+                !matches!(
+                    result.completion,
+                    Completion::Failed {
+                        exit: FailedExit::Signal { .. },
+                    }
+                ),
+                "the generated fixture requires an exit-code completion"
+            );
+            let exit = match result.completion {
+                Completion::Succeeded
+                | Completion::Failed {
+                    exit: FailedExit::Signal { .. },
+                } => 0,
+                Completion::Failed {
+                    exit: FailedExit::Code { code },
+                } => code.get(),
             };
-            let execution = input.run(&executor, &workspace, &owned_path);
+            let foreign_argument = foreign_path.as_ref().map_or_else(String::new, |foreign| {
+                foreign.to_string_lossy().into_owned()
+            });
+            let child = ChildRequest {
+                program: "sh".to_owned(),
+                arguments: vec![
+                    "-c".to_owned(),
+                    "umask 077; case \"$1\" in exact) cat \"$2\" > \"$3\" ;; foreign) cat \"$2\" > \"$4\" ;; missing) : ;; esac; printf '%s' \"$5\"; printf '%s' \"$6\" >&2; exit \"$7\"".to_owned(),
+                    "outcome-fixture".to_owned(),
+                    mode.to_owned(),
+                    source.to_string_lossy().into_owned(),
+                    path.to_string_lossy().into_owned(),
+                    foreign_argument,
+                    result.observation.stdout().retained().to_owned(),
+                    result.observation.stderr().retained().to_owned(),
+                    exit.to_string(),
+                ],
+                directory: fixture.path().to_path_buf(),
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Diagnostic,
+            };
+            let request = executor.generated_request(
+                child,
+                relative,
+                NonZeroU64::new(super::super::OUTCOME_ARTIFACT_LIMIT_BYTES)
+                    .expect("the outcome limit is non-zero"),
+            );
+            let execution = executor
+                .execute_generated(request.clone())
+                .map(|artifact_result| Execution::Completed {
+                    task: Box::new(task.id().clone()),
+                    result: Box::new(artifact_result),
+                })
+                .map_err(|process_source| MutationError::Process {
+                    source: process_source,
+                });
             ExecutionCase {
                 execution,
                 foreign_path,
                 _owned: owned,
+                _fixture: fixture,
                 path,
                 request,
-                requests: executor.requests.into_inner(),
                 result,
                 task: task.id().clone(),
             }
@@ -4347,6 +4420,7 @@ mod tests {
                 execution_input(&plan, &foreign),
                 Err(MutationError::UnplannedTask { .. })
             ));
+            assert!(plan.selection(&foreign).is_none());
             assert!(ptr::eq(selected.0.selection(), selected.1.selection()));
             assert!(ptr::eq(
                 selected.0.task(),
@@ -4364,6 +4438,7 @@ mod tests {
             assert!(empty.selection().names().is_empty());
         }
 
+        #[cfg(unix)]
         #[test]
         fn refuses_invalid_execution_input_invariants() {
             let targets = vec![target("double_until")];
@@ -4414,24 +4489,88 @@ mod tests {
             );
         }
 
+        #[cfg(unix)]
         #[test]
-        fn renders_the_exact_pinned_child_and_owned_paths() {
+        fn refuses_invalid_outcome_artifact_configuration() {
             let targets = vec![target("double_until")];
-            let plan = mutation_plan_fixture(&targets);
+            let listing_workspace = cargo_alias_workspace();
+            let (_owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let plan = mutation_plan_fixture_on(&targets, &executor, listing_workspace.path());
             let task = plan.plan().tasks().first().expect("the unit task");
             let input = execution_input(&plan, task.id()).expect("the input must build");
             let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
-            let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+            let path = input
+                .request_with(
+                    &executor,
+                    &workspace,
+                    super::super::outcome_path(""),
+                    super::super::outcome_limit(super::super::OUTCOME_ARTIFACT_LIMIT_BYTES),
+                )
+                .expect_err("an empty outcome path must refuse");
+            let limit = input
+                .request_with(
+                    &executor,
+                    &workspace,
+                    super::super::outcome_path("outcomes.json"),
+                    super::super::outcome_limit(0),
+                )
+                .expect_err("a zero outcome limit must refuse");
+
+            assert!(matches!(path, MutationError::ArtifactPath { .. }));
+            assert_eq!(
+                limit,
+                MutationError::ArtifactPath {
+                    detail: "the configured outcome artifact limit is zero".to_owned(),
+                }
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_an_outcome_document_that_cannot_rewind() {
+            let outcomes = br#"{"cargo_mutants_version":"27.1.0","caught":0,"end_time":"","missed":0,"outcomes":[],"start_time":"","success":0,"timeout":0,"total_mutants":0,"unviable":0}"#;
+            let (mut writer, reader) =
+                UnixStream::pair().expect("the outcome socket pair must open");
+            writer
+                .write_all(outcomes)
+                .expect("the outcome socket must accept the document");
+            writer
+                .shutdown(Shutdown::Write)
+                .expect("the outcome socket writer must close");
+            drop(writer);
+            let descriptor: OwnedFd = reader.into();
+            let mut document = fs::File::from(descriptor);
+
+            let error = super::super::read_raw_outcomes(&mut document)
+                .expect_err("a retained outcome document must rewind");
+
+            assert!(matches!(error, MutationError::OutcomeParse { .. }));
+        }
+
+        #[test]
+        fn renders_the_exact_pinned_child_and_owned_paths() {
+            let targets = vec![target("double_until")];
+            let listing_workspace = cargo_alias_workspace();
+            let (owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let plan = mutation_plan_fixture_on(&targets, &executor, listing_workspace.path());
+            let task = plan.plan().tasks().first().expect("the unit task");
+            let input = execution_input(&plan, task.id()).expect("the input must build");
+            let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
+            let owned_path =
+                AbsolutePath::parse(owned.path().to_str().expect("the owned root must be UTF-8"))
+                    .expect("the owned root must parse");
 
             let request = input
-                .request(&workspace, &owned)
+                .request(&executor, &workspace)
                 .expect("the topology must be valid")
                 .expect("the selected task must run");
 
-            let root = format!("/owned/{}", task_root_name(task.id()));
+            let root = format!("{owned_path}/{}", task_root_name(task.id()));
             assert_eq!(
-                request,
-                ChildRequest {
+                request.child(),
+                &ChildRequest {
                     program: "cargo".to_owned(),
                     arguments: vec![
                         "mutants".to_owned(),
@@ -4465,6 +4604,14 @@ mod tests {
                     stdout_capture: StdoutCapture::Diagnostic,
                 }
             );
+            assert_eq!(request.output().root(), &owned_path);
+            assert_eq!(
+                request.output().relative().to_string(),
+                format!(
+                    "{}/output/mutants.out/outcomes.json",
+                    task_root_name(task.id())
+                )
+            );
         }
 
         #[test]
@@ -4482,114 +4629,38 @@ mod tests {
                 ),
             };
             let ExecutionCase {
+                _owned,
                 execution,
                 path,
                 request,
-                requests,
                 result,
                 task,
                 ..
             } = execution_case(ReportFixture::Exact(outcomes.into()), child_result);
 
-            assert_eq!(requests, vec![request.clone()]);
-            assert_eq!(
-                execution.expect("raw evidence must be retained"),
-                Execution::Completed {
-                    task: Box::new(task),
-                    request,
-                    result,
-                    path,
-                    outcomes: outcomes.into(),
-                }
-            );
-        }
-
-        #[test]
-        fn refuses_directory_and_process_boundaries() {
-            let targets = vec![target("double_until")];
-            let plan = mutation_plan_fixture(&targets);
-            let task = plan.plan().tasks().first().expect("the unit task");
-            let input = execution_input(&plan, task.id()).expect("the input must build");
-            let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
-            let owned = tempdir().expect("the owned fixture must build");
-            let blocking = owned.path().join("blocking");
-            fs::write(&blocking, b"file").expect("the blocking file must be writable");
-            let blocking_root =
-                AbsolutePath::parse(blocking.to_str().expect("the blocking path must be UTF-8"))
-                    .expect("the blocking path must parse");
-            let executor = RunFake {
-                report: None,
-                requests: RefCell::new(Vec::new()),
-                result: ChildResult {
-                    completion: Completion::Succeeded,
-                    observation: Observation::blank(),
-                },
-            };
-
-            let directory_error = input
-                .run(&executor, &workspace, &blocking_root)
-                .expect_err("a file cannot contain task directories");
-
-            assert!(matches!(directory_error, MutationError::Directory { .. }));
+            let retained_execution = execution.expect("raw evidence must be retained");
             assert!(
-                directory_error
-                    .to_string()
-                    .starts_with("mutation artifact directory ")
+                matches!(&retained_execution, Execution::Completed { .. }),
+                "the completed child must retain generated evidence"
             );
-
-            let runnable = tempdir().expect("the runnable root must build");
-            let runnable_root =
-                AbsolutePath::parse(runnable.path().to_str().expect("the root must be UTF-8"))
-                    .expect("the runnable root must parse");
-            let source = ProcessError::Spawn {
-                command: "cargo mutants".to_owned(),
-                detail: "refused".to_owned(),
+            let Execution::Completed {
+                task: found,
+                result: retained,
+            } = retained_execution
+            else {
+                return;
             };
-            let refusing = RefusingFake::new(source.clone());
+            let mut reader = retained.artifact().reader();
+            let mut document = vec![0; outcomes.len()];
+            reader
+                .read_exact(&mut document)
+                .expect("the retained outcome must be readable");
 
-            assert_eq!(
-                input.run_and_analyze(&refusing, &workspace, &runnable_root),
-                Err(MutationError::Process { source })
-            );
-        }
-
-        #[test]
-        fn refuses_every_outcome_read_boundary() {
-            let root = tempdir().expect("the report root must build");
-            let path = root.path().join("outcomes.json");
-            fs::write(&path, b"{}").expect("the report must be writable");
-
-            let metadata = read_outcomes_with(
-                fs::File::open(&path).expect("the report must open"),
-                &mut |_| Err(io::Error::other("metadata refused")),
-                &mut |_file, _limit, _outcomes| Ok(()),
-            );
-            let read = read_outcomes_with(
-                fs::File::open(&path).expect("the report must open"),
-                &mut fs::File::metadata,
-                &mut |_file, _limit, _outcomes| Err(io::Error::other("read refused")),
-            );
-            let oversized = read_outcomes_with(
-                fs::File::open(&path).expect("the report must open"),
-                &mut fs::File::metadata,
-                &mut |_file, _limit, outcomes| {
-                    outcomes.resize(MAX_STRUCTURED_CAPTURE_BYTES.wrapping_add(1), b'x');
-                    Ok(())
-                },
-            );
-
-            assert_eq!(metadata, Err("metadata refused".to_owned()));
-            assert_eq!(read, Err("read refused".to_owned()));
-            assert_eq!(
-                read_outcomes(root.path()),
-                Err("mutation outcome report is not a regular file".to_owned())
-            );
-            assert_eq!(
-                oversized,
-                Err(format!(
-                    "mutation outcome report exceeds the {MAX_STRUCTURED_CAPTURE_BYTES}-byte bound"
-                ))
-            );
+            assert_eq!(found.as_ref(), &task);
+            assert_eq!(retained.request(), &request);
+            assert_eq!(retained.child(), &result);
+            assert_eq!(retained.artifact().path(), path);
+            assert_eq!(document, outcomes);
         }
 
         #[test]
@@ -4605,7 +4676,6 @@ mod tests {
                 .execution
                 .as_ref()
                 .expect("raw execution evidence must exist");
-            let before = retained.clone();
 
             let outcomes = parse_outcomes(&case.task, retained)
                 .expect("the pinned outcome schema must parse")
@@ -4627,7 +4697,20 @@ mod tests {
                 candidate.name(),
                 "alpha/src/lib.rs:6:5: replace double_until -> u64 with 0"
             );
-            assert_eq!(retained, &before);
+            assert!(
+                matches!(retained, Execution::Completed { .. }),
+                "the parser fixture must retain generated evidence"
+            );
+            let Execution::Completed { result, .. } = retained else {
+                return;
+            };
+            let mut reader = result.artifact().reader();
+            assert_eq!(
+                reader
+                    .stream_position()
+                    .expect("the retained reader position must be available"),
+                0
+            );
         }
 
         #[test]
@@ -4946,13 +5029,13 @@ mod tests {
             } = &analysis.evidence
             {
                 assert!(matches!(execution, Execution::Completed {
-                    task: found_task,
+                    task: found,
                     result: retained,
-                    outcomes: raw,
-                    ..
-                } if found_task.as_ref() == analysis.task()
-                    && retained == &result
-                    && raw == &document));
+                } if found.as_ref() == analysis.task()
+                    && retained.child() == &result
+                    && retained.artifact().total_bytes()
+                        == u64::try_from(document.len())
+                            .expect("the document length must fit")));
                 assert_eq!(outcomes.items.len(), 2);
                 assert_eq!(accounted.entries().len(), 1);
             }
@@ -4960,31 +5043,14 @@ mod tests {
 
         #[test]
         fn seals_completed_evidence_behind_its_planned_task() {
+            let result = ChildResult {
+                completion: Completion::Succeeded,
+                observation: Observation::blank(),
+            };
+            let analysis = analyzed(ONE_OUTCOME, result.clone());
             let targets = vec![target("double_until")];
             let plan = mutation_plan_fixture(&targets);
             let task = plan.plan().tasks().first().expect("the unit task");
-            let input = execution_input(&plan, task.id()).expect("the input must build");
-            let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
-            let owned = tempdir().expect("the owned root must build");
-            let owned_path =
-                AbsolutePath::parse(owned.path().to_str().expect("the root must be UTF-8"))
-                    .expect("the owned root must parse");
-            let path = owned
-                .path()
-                .join(task_root_name(task.id()))
-                .join("output/mutants.out/outcomes.json");
-            let executor = RunFake {
-                report: Some((path, ONE_OUTCOME.into())),
-                requests: RefCell::new(Vec::new()),
-                result: ChildResult {
-                    completion: Completion::Succeeded,
-                    observation: Observation::blank(),
-                },
-            };
-
-            let analysis = input
-                .run_and_analyze(&executor, &workspace, &owned_path)
-                .expect("the exact completed task must seal");
 
             assert_eq!(analysis.task(), task.id());
             assert!(analysis.passed());
@@ -5004,12 +5070,449 @@ mod tests {
                 accounted,
             } = &analysis.evidence
             {
-                assert!(matches!(execution, Execution::Completed { task: found, .. }
-                    if found.as_ref() == task.id()));
+                assert!(
+                    matches!(execution, Execution::Completed { task: found, result: retained }
+                    if found.as_ref() == task.id() && retained.child() == &result)
+                );
                 assert_eq!(outcomes.items.len(), 2);
                 assert_eq!(accounted.entries().len(), 1);
             }
-            assert_eq!(executor.requests.borrow().len(), 1);
+        }
+
+        #[cfg(unix)]
+        fn cargo_alias_workspace() -> TempDir {
+            let workspace = tempdir().expect("the workspace root must build");
+            fs::create_dir_all(workspace.path().join(".cargo"))
+                .expect("the Cargo configuration directory must build");
+            fs::create_dir_all(workspace.path().join("src/bin"))
+                .expect("the alias binary directory must build");
+            fs::write(
+                workspace.path().join("Cargo.toml"),
+                "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            )
+            .expect("the fixture manifest must be writable");
+            fs::write(
+                workspace.path().join(".cargo/config.toml"),
+                "[alias]\nmutants = \"run --quiet --bin fixture_mutants --\"\n",
+            )
+            .expect("the fixture Cargo alias must be writable");
+            fs::write(workspace.path().join(".cargo/outcomes.json"), ONE_OUTCOME)
+                .expect("the fixture outcomes must be writable");
+            fs::write(workspace.path().join(".cargo/listing.json"), super::JSON)
+                .expect("the fixture listing must be writable");
+            fs::write(
+                workspace.path().join("src/bin/fixture_mutants.rs"),
+                r#"use std::io::{self, Write as _};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::{env, fs, path::Path};
+
+fn main() {
+    let arguments = env::args().collect::<Vec<_>>();
+    if arguments.iter().any(|argument| argument == "--list") {
+        io::stdout()
+            .write_all(&fs::read(".cargo/listing.json").expect("the listing must be readable"))
+            .expect("the listing must be writable");
+        return;
+    }
+    let output = arguments
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--output").then_some(&pair[1]))
+        .expect("the output argument must exist");
+    let path = Path::new(output).join("mutants.out/outcomes.json");
+    fs::create_dir_all(path.parent().expect("the outcome parent must exist"))
+        .expect("the outcome parent must build");
+    fs::set_permissions(
+        path.parent().expect("the outcome parent must exist"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("the outcome parent must be owner-only");
+    let mut document = vec![b' '; 65_537];
+    document.extend_from_slice(
+        &fs::read(".cargo/outcomes.json").expect("the outcomes fixture must be readable"),
+    );
+    let mut artifact = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .expect("the outcome artifact must be created once");
+    artifact
+        .write_all(&document)
+        .expect("the outcome artifact must be writable");
+}
+"#,
+            )
+            .expect("the alias binary must be writable");
+            workspace
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn parses_a_complete_outcome_larger_than_the_diagnostic_capture() {
+            let workspace = cargo_alias_workspace();
+            let workspace_path = AbsolutePath::parse(
+                workspace
+                    .path()
+                    .to_str()
+                    .expect("the workspace path must be UTF-8"),
+            )
+            .expect("the workspace path must parse");
+            let (owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let owned_path =
+                AbsolutePath::parse(owned.path().to_str().expect("the owned root must be UTF-8"))
+                    .expect("the owned root must parse");
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture_on(&targets, &executor, workspace.path());
+            let task = plan.plan().tasks().first().expect("the unit task");
+            let input = execution_input(&plan, task.id()).expect("the input must build");
+
+            let analysis = input
+                .run_and_analyze(&executor, &workspace_path)
+                .expect("the complete generated outcome must parse");
+
+            assert!(
+                matches!(&analysis.evidence, AnalysisEvidence::Completed { .. }),
+                "the selected mutation task must retain completed evidence"
+            );
+            let AnalysisEvidence::Completed { execution, .. } = &analysis.evidence else {
+                return;
+            };
+            assert!(
+                matches!(execution, Execution::Completed { .. }),
+                "the completed analysis must retain generated evidence"
+            );
+            let Execution::Completed {
+                task: retained_task,
+                result,
+            } = execution
+            else {
+                return;
+            };
+            let expected_relative = format!(
+                "{}/output/mutants.out/outcomes.json",
+                task_root_name(task.id())
+            );
+            let diagnostic_prefix: u64 = (64 * 1024) + 1;
+            let total = diagnostic_prefix
+                .checked_add(u64::try_from(ONE_OUTCOME.len()).expect("the outcome length must fit"))
+                .expect("the artifact total must fit");
+            let foreign = ProcessArtifactExecutor::new(
+                owned_path.clone(),
+                NonZeroU64::new(64 * 1024 * 1024).expect("the aggregate limit is non-zero"),
+            )
+            .expect("the second root instance must open")
+            .generated_request(
+                result.request().child().clone(),
+                RepositoryPath::parse(&expected_relative).expect("the artifact path must parse"),
+                NonZeroU64::new(16 * 1024 * 1024).expect("the local limit is non-zero"),
+            );
+            let mut reader = result.artifact().reader();
+            let position = reader
+                .stream_position()
+                .expect("the retained reader position must be available");
+            let mut document =
+                vec![0; usize::try_from(total).expect("the artifact total must fit usize")];
+            reader
+                .read_exact(&mut document)
+                .expect("the retained artifact must be readable");
+            assert_eq!(analysis.task(), task.id());
+            assert!(analysis.passed());
+            assert_eq!(retained_task.as_ref(), task.id());
+            assert_eq!(result.request().output().root(), &owned_path);
+            assert_eq!(
+                result.request().output().relative().to_string(),
+                expected_relative
+            );
+            assert_ne!(foreign.output(), result.request().output());
+            assert_eq!(result.artifact().total_bytes(), total);
+            assert_eq!(position, 0);
+            assert_eq!(
+                u64::try_from(document.len()).expect("the document length must fit"),
+                total
+            );
+            assert_eq!(result.child().completion, Completion::Succeeded);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_a_reopened_executor_for_proven_listings_before_minting() {
+            let workspace = cargo_alias_workspace();
+            fs::write(
+                workspace.path().join(".cargo/listing.json"),
+                super::ATTRIBUTION_JSON,
+            )
+            .expect("the attributed listing fixture must be writable");
+            let workspace_path = AbsolutePath::parse(
+                workspace
+                    .path()
+                    .to_str()
+                    .expect("the workspace path must be UTF-8"),
+            )
+            .expect("the workspace path must parse");
+            let (owned, proving_executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let owned_path =
+                AbsolutePath::parse(owned.path().to_str().expect("the owned root must be UTF-8"))
+                    .expect("the owned root must parse");
+            let targets = vec![target("double_until"), target("untouched")];
+            let git = super::Captured;
+            let snapshot = TreeSources::new(&git, super::tree(), super::tree());
+            let selections = super::super::acquire_selections(
+                &proving_executor,
+                workspace.path(),
+                &targets,
+                &snapshot,
+            )
+            .expect("the proving executor must acquire every listing");
+            let plan = plan_mutation(
+                &targets,
+                &contracts(&targets),
+                &mutation_versions(),
+                selections,
+                jobs(),
+                false,
+            )
+            .expect("the mutation plan must build");
+            let task = plan.plan().tasks().first().expect("the unit task");
+            let input = execution_input(&plan, task.id()).expect("the input must build");
+            let empty_task = plan.plan().tasks().get(2).expect("the empty unit task");
+            let empty_input =
+                execution_input(&plan, empty_task.id()).expect("the empty input must build");
+            let reopened = ProcessArtifactExecutor::new(
+                owned_path,
+                NonZeroU64::new(super::super::LISTING_AGGREGATE_LIMIT_BYTES)
+                    .expect("the aggregate limit is non-zero"),
+            )
+            .expect("the same physical root must reopen");
+            let expected_inventory = listing_root_inventory();
+            assert_eq!(root_inventory(owned.path()), expected_inventory);
+
+            let result = input.run_and_analyze(&reopened, &workspace_path);
+            let empty_result = empty_input.run_and_analyze(&reopened, &workspace_path);
+
+            assert!(matches!(result, Err(MutationError::ArtifactPath { detail })
+                if detail == "mutation listing artifact mutation/listings/initial.json belongs to another executor instance"));
+            assert!(
+                matches!(empty_result, Err(MutationError::ArtifactPath { detail })
+                if detail == "mutation listing artifact mutation/listings/initial.json belongs to another executor instance")
+            );
+            assert_eq!(reopened.used_bytes(), 0);
+            assert_eq!(root_inventory(owned.path()), expected_inventory);
+            assert!(!owned.path().join(task_root_name(task.id())).exists());
+            assert!(!owned.path().join(task_root_name(empty_task.id())).exists());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn requires_the_executor_to_own_each_retained_listing_artifact() {
+            type ReplaceArtifact = fn(&mut TargetSelections, OwnedArtifactPath);
+
+            fn replace_initial(selections: &mut TargetSelections, foreign: OwnedArtifactPath) {
+                selections.source.attributed.listing.artifact.path = foreign;
+            }
+
+            fn replace_global(selections: &mut TargetSelections, foreign: OwnedArtifactPath) {
+                selections.source.proof.artifact.path = foreign;
+            }
+
+            fn replace_target(selections: &mut TargetSelections, foreign: OwnedArtifactPath) {
+                let listing = selections
+                    .targets
+                    .first_mut()
+                    .and_then(|target| match &mut target.proof {
+                        TargetProof::Empty => None,
+                        TargetProof::Exact { listing, .. } => Some(listing),
+                    })
+                    .expect("the target proof must be exact");
+                listing.artifact.path = foreign;
+            }
+
+            let workspace = cargo_alias_workspace();
+            fs::write(
+                workspace.path().join(".cargo/listing.json"),
+                super::ATTRIBUTION_JSON,
+            )
+            .expect("the attributed listing fixture must be writable");
+            let (owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let owned_path =
+                AbsolutePath::parse(owned.path().to_str().expect("the owned root must be UTF-8"))
+                    .expect("the owned root must parse");
+            let reopened = ProcessArtifactExecutor::new(
+                owned_path,
+                NonZeroU64::new(super::super::LISTING_AGGREGATE_LIMIT_BYTES)
+                    .expect("the aggregate limit is non-zero"),
+            )
+            .expect("the same physical root must reopen");
+            let targets = vec![target("double_until")];
+            let git = super::Captured;
+            let snapshot = TreeSources::new(&git, super::tree(), super::tree());
+            let selections =
+                super::super::acquire_selections(&executor, workspace.path(), &targets, &snapshot)
+                    .expect("the executor must acquire every listing proof");
+            let cases: [(&str, ReplaceArtifact); 3] = [
+                ("mutation/listings/initial.json", replace_initial),
+                ("mutation/listings/global.json", replace_global),
+                ("mutation/listings/target-0.json", replace_target),
+            ];
+
+            for (relative, replace) in cases {
+                let foreign = reopened
+                    .request(
+                        ChildRequest {
+                            program: "true".to_owned(),
+                            arguments: Vec::new(),
+                            directory: workspace.path().to_path_buf(),
+                            environment: Vec::new(),
+                            stdout_capture: StdoutCapture::Diagnostic,
+                        },
+                        RepositoryPath::parse(relative).expect("the listing path must parse"),
+                        NonZeroU64::MIN,
+                    )
+                    .stdout()
+                    .clone();
+                let mut drifted = selections.clone();
+                replace(&mut drifted, foreign);
+
+                let result = drifted.require_executor(&executor);
+
+                assert!(matches!(result, Err(MutationError::ArtifactPath { detail })
+                if detail == format!(
+                    "mutation listing artifact {relative} belongs to another executor instance"
+                )));
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn shares_one_root_and_budget_with_listing_acquisition() {
+            let workspace = cargo_alias_workspace();
+            let workspace_path = AbsolutePath::parse(
+                workspace
+                    .path()
+                    .to_str()
+                    .expect("the workspace path must be UTF-8"),
+            )
+            .expect("the workspace path must parse");
+            let (_owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture_on(&targets, &executor, workspace.path());
+            let task = plan.plan().tasks().first().expect("the unit task");
+            let input = execution_input(&plan, task.id()).expect("the input must build");
+            let listing = input.authority.source().attributed().listing();
+            let listing_bytes = executor.used_bytes();
+
+            let analysis = input
+                .run_and_analyze(&executor, &workspace_path)
+                .expect("the generated outcomes must parse after the listing");
+
+            assert!(
+                matches!(&analysis.evidence, AnalysisEvidence::Completed { .. }),
+                "the selected mutation task must retain completed evidence"
+            );
+            let AnalysisEvidence::Completed { execution, .. } = &analysis.evidence else {
+                return;
+            };
+            assert!(
+                matches!(execution, Execution::Completed { .. }),
+                "the completed analysis must retain generated evidence"
+            );
+            let Execution::Completed { result, .. } = execution else {
+                return;
+            };
+            assert_eq!(
+                listing.artifact().path().root(),
+                result.request().output().root()
+            );
+            assert_eq!(
+                executor.aggregate_limit().get(),
+                super::super::LISTING_AGGREGATE_LIMIT_BYTES
+            );
+            assert_eq!(
+                executor.used_bytes(),
+                listing_bytes
+                    .checked_add(result.artifact().total_bytes())
+                    .expect("the shared byte charge must fit")
+            );
+            assert_eq!(listing.candidates().len(), 1);
+            assert!(analysis.passed());
+        }
+
+        #[test]
+        fn refuses_the_wrong_aggregate_before_minting_or_spawning() {
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture(&targets);
+            let task = plan.plan().tasks().first().expect("the unit task");
+            let input = execution_input(&plan, task.id()).expect("the input must build");
+            let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
+            let (owned, executor) = super::artifact_executor(
+                super::super::LISTING_AGGREGATE_LIMIT_BYTES.wrapping_sub(1),
+            );
+
+            let result = input.run_and_analyze(&executor, &workspace);
+
+            assert!(matches!(
+                result,
+                Err(MutationError::ArtifactBudget { expected, found })
+                    if expected == super::super::LISTING_AGGREGATE_LIMIT_BYTES
+                        && found == super::super::LISTING_AGGREGATE_LIMIT_BYTES - 1
+            ));
+            assert_eq!(
+                fs::read_dir(owned.path())
+                    .expect("the owned root must remain readable")
+                    .count(),
+                0
+            );
+        }
+
+        #[test]
+        fn accepts_the_exact_outcome_artifact_limit() {
+            let prefix = usize::try_from(super::super::OUTCOME_ARTIFACT_LIMIT_BYTES)
+                .expect("the outcome limit must fit usize")
+                .checked_sub(ONE_OUTCOME.len())
+                .expect("the outcome fixture must fit the local limit");
+            let mut document = vec![b' '; prefix];
+            document.extend_from_slice(ONE_OUTCOME);
+            let case = execution_case(
+                ReportFixture::Exact(document.into_boxed_slice()),
+                ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+            );
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture(&targets);
+            let task = plan.plan().tasks().first().expect("the unit task");
+            let input = execution_input(&plan, task.id()).expect("the input must build");
+
+            let analysis = input
+                .analyze(
+                    case.execution
+                        .expect("the exact-limit artifact must complete"),
+                )
+                .expect("the exact-limit outcomes must parse");
+
+            assert!(
+                matches!(&analysis.evidence, AnalysisEvidence::Completed { .. }),
+                "the exact-limit task must retain completed evidence"
+            );
+            let AnalysisEvidence::Completed { execution, .. } = &analysis.evidence else {
+                return;
+            };
+            assert!(
+                matches!(execution, Execution::Completed { .. }),
+                "the exact-limit analysis must retain generated evidence"
+            );
+            let Execution::Completed { result, .. } = execution else {
+                return;
+            };
+            assert_eq!(
+                result.artifact().total_bytes(),
+                super::super::OUTCOME_ARTIFACT_LIMIT_BYTES
+            );
+            assert!(analysis.passed());
         }
 
         #[test]
@@ -5054,35 +5557,34 @@ mod tests {
             let task = plan.plan().tasks().first().expect("the unit task");
             let input = execution_input(&plan, task.id()).expect("the input must build");
 
-            let result = input.analyze(case.execution.expect("the raw evidence must be retained"));
+            let error = input
+                .analyze(case.execution.expect("the raw evidence must be retained"))
+                .expect_err("non-total outcome evidence must refuse");
 
             assert_eq!(
-                result,
-                Err(MutationError::OutcomeAccounting {
+                error,
+                MutationError::OutcomeAccounting {
                     detail: "reported counters differ from structured outcomes".to_owned()
-                })
+                }
             );
         }
 
+        #[cfg(unix)]
         #[test]
         fn seals_an_empty_proof_without_starting_a_child() {
             let targets = vec![target("double_until"), target("untouched")];
-            let plan = mutation_plan_fixture(&targets);
+            let listing_workspace = cargo_alias_workspace();
+            let (owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let plan = mutation_plan_fixture_on(&targets, &executor, listing_workspace.path());
             let task = plan.plan().tasks().get(2).expect("the empty unit task");
             let input = execution_input(&plan, task.id()).expect("the input must build");
             let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
-            let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
-            let executor = RunFake {
-                report: None,
-                requests: RefCell::new(Vec::new()),
-                result: ChildResult {
-                    completion: Completion::Succeeded,
-                    observation: Observation::blank(),
-                },
-            };
+            let expected_inventory = listing_root_inventory();
+            assert_eq!(root_inventory(owned.path()), expected_inventory);
 
             let analysis = input
-                .run_and_analyze(&executor, &workspace, &owned)
+                .run_and_analyze(&executor, &workspace)
                 .expect("the empty task must seal");
 
             assert_eq!(analysis.task(), task.id());
@@ -5094,7 +5596,7 @@ mod tests {
                 }
             );
             assert!(matches!(analysis.evidence, AnalysisEvidence::Empty { .. }));
-            assert!(executor.requests.borrow().is_empty());
+            assert_eq!(root_inventory(owned.path()), expected_inventory);
         }
 
         #[test]
@@ -5109,12 +5611,11 @@ mod tests {
 
             let result = input.analyze(execution);
 
-            assert_eq!(
+            assert!(matches!(
                 result,
-                Err(MutationError::OutcomeAccounting {
-                    detail: "only an empty target proof has an empty verdict".to_owned(),
-                })
-            );
+                Err(MutationError::OutcomeAccounting { detail })
+                    if detail == "only an empty target proof has an empty verdict"
+            ));
         }
 
         #[test]
@@ -5327,38 +5828,45 @@ mod tests {
         }
 
         #[test]
-        fn refuses_an_outcome_document_above_the_structured_bound() {
+        fn refuses_an_outcome_document_above_the_artifact_limit() {
+            let oversized = usize::try_from(super::super::OUTCOME_ARTIFACT_LIMIT_BYTES)
+                .expect("the outcome artifact limit must fit")
+                .checked_add(1)
+                .expect("the oversized length must fit");
             let ExecutionCase {
+                _owned,
                 execution,
                 path,
                 request,
                 result,
                 ..
             } = execution_case(
-                ReportFixture::Exact(
-                    vec![b'x'; MAX_STRUCTURED_CAPTURE_BYTES.wrapping_add(1)].into_boxed_slice(),
-                ),
+                ReportFixture::Exact(vec![b'x'; oversized].into_boxed_slice()),
                 ChildResult {
                     completion: Completion::Succeeded,
                     observation: Observation::blank(),
                 },
             );
-            let expected_detail = format!(
-                "mutation outcome report exceeds the {MAX_STRUCTURED_CAPTURE_BYTES}-byte bound"
-            );
-
             assert!(matches!(
                 execution,
-                Err(MutationError::Report {
-                    request: observed_request,
-                    result: observed_result,
-                    path: observed_path,
-                    detail,
-                }) if *observed_request == request
-                    && *observed_result == result
-                    && observed_path == path
-                    && detail == expected_detail
+                Err(MutationError::Process {
+                    source: ProcessError::GeneratedArtifact { failure },
+                }) if failure.request() == &request
+                    && failure.child() == &result
+                    && failure.cause() == &ArtifactCause::Limit {
+                        limit: super::super::OUTCOME_ARTIFACT_LIMIT_BYTES,
+                        observed: Some(
+                            u64::try_from(oversized)
+                                .expect("the observed size must fit")
+                        ),
+                    }
             ));
+            assert_eq!(
+                fs::metadata(path)
+                    .expect("the refused generated artifact must remain")
+                    .len(),
+                u64::try_from(oversized).expect("the artifact size must fit")
+            );
         }
 
         #[test]
@@ -5367,7 +5875,6 @@ mod tests {
                 execution,
                 path,
                 request,
-                requests,
                 result,
                 ..
             } = execution_case(
@@ -5378,30 +5885,18 @@ mod tests {
                 },
             );
 
-            assert_eq!(requests, vec![request.clone()]);
-            let rendered = execution
-                .as_ref()
-                .expect_err("the missing report must refuse")
-                .to_string();
             assert!(matches!(
                 execution,
-                Err(MutationError::Report {
-                    request: observed_request,
-                    result: observed_result,
-                    path: observed_path,
-                    detail,
-                }) if *observed_request == request
-                    && *observed_result == result
-                    && observed_path == path
-                    && !detail.is_empty()
+                Err(MutationError::Process {
+                    source: ProcessError::GeneratedArtifact { failure },
+                }) if failure.request() == &request
+                    && failure.child() == &result
+                    && matches!(failure.cause(), ArtifactCause::Io {
+                        operation: "inspect generated artifact leaf",
+                        ..
+                    })
             ));
-            assert!(
-                rendered.starts_with(&format!(
-                    "mutation outcome report {} failed: ",
-                    path.display()
-                )),
-                "unexpected rendering: {rendered}"
-            );
+            assert!(!path.exists());
         }
 
         #[test]
@@ -5412,7 +5907,6 @@ mod tests {
                 foreign_path,
                 path,
                 request,
-                requests,
                 result,
                 ..
             } = execution_case(
@@ -5426,27 +5920,28 @@ mod tests {
 
             assert!(foreign.is_file());
             assert!(!path.exists());
-            assert_eq!(requests, vec![request.clone()]);
             assert!(matches!(
                 execution,
-                Err(MutationError::Report {
-                    request: observed_request,
-                    result: observed_result,
-                    path: observed_path,
-                    detail,
-                }) if *observed_request == request
-                    && *observed_result == result
-                    && observed_path == path
-                    && !detail.is_empty()
+                Err(MutationError::Process {
+                    source: ProcessError::GeneratedArtifact { failure },
+                }) if failure.request() == &request
+                    && failure.child() == &result
+                    && matches!(failure.cause(), ArtifactCause::Io {
+                        operation: "inspect generated artifact leaf",
+                        ..
+                    })
             ));
         }
 
+        #[cfg(unix)]
         #[test]
         fn gives_each_class_disjoint_artifact_paths() {
             let targets = vec![target("double_until")];
-            let plan = mutation_plan_fixture(&targets);
+            let listing_workspace = cargo_alias_workspace();
+            let (_owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let plan = mutation_plan_fixture_on(&targets, &executor, listing_workspace.path());
             let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
-            let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
 
             let requests = plan
                 .plan()
@@ -5455,7 +5950,7 @@ mod tests {
                 .map(|task| {
                     execution_input(&plan, task.id())
                         .expect("the input")
-                        .request(&workspace, &owned)
+                        .request(&executor, &workspace)
                         .expect("the topology")
                         .expect("the child")
                 })
@@ -5463,96 +5958,116 @@ mod tests {
             let unit = requests.first().expect("the unit request");
             let property = requests.get(1).expect("the property request");
 
-            assert_ne!(unit.environment.first(), property.environment.first());
-            assert_ne!(unit.arguments.get(8), property.arguments.get(8));
-            assert_ne!(unit.arguments.last(), property.arguments.last());
+            assert_ne!(
+                unit.child().environment.first(),
+                property.child().environment.first()
+            );
+            assert_ne!(
+                unit.child().arguments.get(8),
+                property.child().arguments.get(8)
+            );
+            assert_ne!(
+                unit.child().arguments.last(),
+                property.child().arguments.last()
+            );
+            assert_ne!(unit.output(), property.output());
         }
 
+        #[cfg(unix)]
         #[test]
         fn starts_no_child_for_an_explicit_empty_set() {
             let targets = vec![target("double_until"), target("untouched")];
-            let plan = mutation_plan_fixture(&targets);
+            let listing_workspace = cargo_alias_workspace();
+            let (owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let plan = mutation_plan_fixture_on(&targets, &executor, listing_workspace.path());
             let task = plan.plan().tasks().get(2).expect("the first empty task");
             let input = execution_input(&plan, task.id()).expect("the empty input must build");
             let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
-            let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
-            let executor = RunFake {
-                report: None,
-                requests: RefCell::new(Vec::new()),
-                result: ChildResult {
-                    completion: Completion::Succeeded,
-                    observation: Observation::blank(),
-                },
-            };
+            let expected_inventory = listing_root_inventory();
+            assert_eq!(root_inventory(owned.path()), expected_inventory);
 
             let execution = input
-                .run(&executor, &workspace, &owned)
+                .run(&executor, &workspace)
                 .expect("the empty task needs no child");
 
-            assert_eq!(
-                execution,
-                Execution::Empty {
-                    task: task.id().clone(),
-                }
-            );
-            assert!(executor.requests.into_inner().is_empty());
+            assert!(matches!(execution, Execution::Empty { task: found }
+                if found == *task.id()));
+            assert_eq!(root_inventory(owned.path()), expected_inventory);
         }
 
+        #[cfg(unix)]
+        #[test]
+        fn retains_a_generated_child_spawn_failure() {
+            let targets = vec![target("double_until")];
+            let listing_workspace = cargo_alias_workspace();
+            let (_owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let plan = mutation_plan_fixture_on(&targets, &executor, listing_workspace.path());
+            let task = plan.plan().tasks().first().expect("the unit task");
+            let input = execution_input(&plan, task.id()).expect("the input must build");
+            let missing = listing_workspace.path().join("missing-workspace");
+            let workspace =
+                AbsolutePath::parse(missing.to_str().expect("the missing path must be UTF-8"))
+                    .expect("the missing path must parse");
+
+            let result = input.run(&executor, &workspace);
+
+            assert!(
+                matches!(
+                    &result,
+                    Err(MutationError::Process {
+                        source: ProcessError::GeneratedArtifactSpawn { .. },
+                    })
+                ),
+                "unexpected execution result: {result:?}"
+            );
+        }
+
+        #[cfg(unix)]
         #[test]
         fn refuses_every_overlapping_artifact_topology() {
             let targets = vec![target("double_until")];
-            let plan = mutation_plan_fixture(&targets);
+            let listing_workspace = cargo_alias_workspace();
+            let (owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let plan = mutation_plan_fixture_on(&targets, &executor, listing_workspace.path());
             let task = plan.plan().tasks().first().expect("the unit task");
             let input = execution_input(&plan, task.id()).expect("the input must build");
+            let owned_path =
+                AbsolutePath::parse(owned.path().to_str().expect("the owned root must be UTF-8"))
+                    .expect("the owned root must parse");
+            let parent = AbsolutePath::parse(
+                owned
+                    .path()
+                    .parent()
+                    .expect("the owned root must have a parent")
+                    .to_str()
+                    .expect("the parent path must be UTF-8"),
+            )
+            .expect("the parent path must parse");
+            let nested = AbsolutePath::parse(
+                owned
+                    .path()
+                    .join("workspace")
+                    .to_str()
+                    .expect("the nested path must be UTF-8"),
+            )
+            .expect("the nested path must parse");
             let cases = [
-                (
-                    "/workspace",
-                    "/workspace",
-                    "the repository and invocation root are equal",
-                ),
-                (
-                    "/workspace",
-                    "/workspace/owned",
-                    "the invocation root lies inside the repository",
-                ),
-                (
-                    "/owned/workspace",
-                    "/owned",
-                    "the invocation root contains the repository",
-                ),
+                (owned_path, "the repository and invocation root are equal"),
+                (parent, "the invocation root lies inside the repository"),
+                (nested, "the invocation root contains the repository"),
             ];
 
-            for (workspace_path, owned_path, detail) in cases {
-                let workspace =
-                    AbsolutePath::parse(workspace_path).expect("the workspace must parse");
-                let owned = AbsolutePath::parse(owned_path).expect("the owned root must parse");
+            for (workspace, detail) in cases {
+                let result = input.request(&executor, &workspace);
 
-                let error = input
-                    .request(&workspace, &owned)
-                    .expect_err("an overlapping topology must refuse");
-
-                assert_eq!(error, MutationError::InvalidTopology { detail });
-                assert_eq!(
-                    error.to_string(),
-                    format!("mutation artifact topology is invalid: {detail}")
+                assert!(
+                    matches!(result, Err(MutationError::InvalidTopology { detail: found })
+                    if found == detail)
                 );
             }
-
-            let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
-            let executor = RunFake {
-                report: None,
-                requests: RefCell::new(Vec::new()),
-                result: ChildResult {
-                    completion: Completion::Succeeded,
-                    observation: Observation::blank(),
-                },
-            };
-            assert_eq!(
-                input.run(&executor, &workspace, &workspace),
-                Err(MutationError::InvalidTopology {
-                    detail: "the repository and invocation root are equal"
-                })
-            );
         }
 
         #[test]

@@ -293,13 +293,16 @@ impl CoveragePlan {
     }
 }
 
-/// One mutation plan bound only to target-specific selection proofs.
+/// One mutation plan retaining its complete listing-selection authority.
+///
+/// The initial listing, global proof, and every nonempty target proof bind
+/// later outcome execution to the same executor, root, and aggregate budget.
 #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct MutationPlan {
     /// The independently classed tasks and scheduling policy.
     plan: Plan,
-    /// The only target-specific proofs those exact tasks may consume.
+    /// The full listing authority those exact tasks may consume.
     selections: TargetSelections,
 }
 
@@ -312,16 +315,16 @@ impl MutationPlan {
         &self.plan
     }
 
-    /// The exact target selection bound to either class's task.
+    /// The exact target selection and listing authority bound to one task.
     #[inline]
     #[must_use]
-    pub(crate) fn selection(&self, task: &TaskId) -> Option<&TargetSelection> {
-        self.plan
-            .tasks()
-            .iter()
-            .any(|planned| planned.id() == task)
-            .then(|| self.selections.get(&task.target))
-            .flatten()
+    pub(crate) fn selection(&self, task: &TaskId) -> Option<(&TargetSelection, &TargetSelections)> {
+        if !self.plan.tasks().iter().any(|planned| planned.id() == task) {
+            return None;
+        }
+        self.selections
+            .get(&task.target)
+            .map(|selection| (selection, &self.selections))
     }
 }
 

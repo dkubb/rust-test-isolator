@@ -678,6 +678,14 @@ impl OwnedArtifactRoot {
         }
     }
 
+    /// Whether one path was minted by this exact root-opening lifetime.
+    #[inline]
+    fn owns(&self, target: &OwnedArtifactPath) -> bool {
+        Arc::ptr_eq(&target.root_token, &self.token)
+            && target.root_identity == self.identity
+            && target.root == self.path
+    }
+
     /// Creates one bound leaf through this root capability.
     ///
     /// # Errors
@@ -703,6 +711,34 @@ impl OwnedArtifactRoot {
         &'root self,
         target: &'root OwnedArtifactPath,
     ) -> Result<PreparedArtifactParent<'root>, ArtifactCause> {
+        let parent_count = target.relative.segments().skip(1).count();
+        self.prepare_parent_count(target, parent_count)
+    }
+
+    /// Traverses every parent except the final directory created by a child.
+    #[cfg(unix)]
+    fn prepare_before_child_parent<'root>(
+        &'root self,
+        target: &'root OwnedArtifactPath,
+    ) -> Result<(PreparedArtifactParent<'root>, String), ArtifactCause> {
+        let segments = target.relative.segments().collect::<Vec<_>>();
+        let Some(child_parent) = segments.iter().rev().nth(1) else {
+            return Err(ArtifactCause::Io {
+                operation: "bind child-created artifact parent",
+                detail: "the generated output has no parent below its owned root".to_owned(),
+            });
+        };
+        let prepared = self.prepare_parent_count(target, segments.len().wrapping_sub(2))?;
+        Ok((prepared, child_parent.text().to_owned()))
+    }
+
+    /// Traverses and binds an exact number of parents below this root.
+    #[cfg(unix)]
+    fn prepare_parent_count<'root>(
+        &'root self,
+        target: &'root OwnedArtifactPath,
+        parent_count: usize,
+    ) -> Result<PreparedArtifactParent<'root>, ArtifactCause> {
         if !Arc::ptr_eq(&target.root_token, &self.token) || target.root_identity != self.identity {
             return Err(ArtifactCause::ForeignRoot {
                 expected: PathBuf::from(self.path.to_string()),
@@ -715,13 +751,33 @@ impl OwnedArtifactRoot {
         })?;
         self.revalidate_root()?;
         let mut prepared = PreparedArtifactParent::new(self, target, setup);
-        let parent_count = target.relative.segments().skip(1).count();
         for segment in target.relative.segments().take(parent_count) {
             if let Err(primary) = prepared.open_or_create_parent(segment.text()) {
                 return Err(prepared.rollback(primary));
             }
         }
         Ok(prepared)
+    }
+
+    /// Prepares the exact parent boundary selected by one generated request.
+    #[cfg(unix)]
+    fn prepare_generated<'root>(
+        &'root self,
+        target: &'root OwnedArtifactPath,
+        parent: GeneratedParent,
+    ) -> Result<(PreparedArtifactParent<'root>, Option<String>), ArtifactCause> {
+        match parent {
+            GeneratedParent::Prepared => {
+                let prepared = self.prepare_parent(target)?;
+                prepared.verify_generated_leaf_absent()?;
+                Ok((prepared, None))
+            }
+            GeneratedParent::ChildCreated => {
+                let (prepared, segment) = self.prepare_before_child_parent(target)?;
+                prepared.verify_generated_parent_absent(&segment)?;
+                Ok((prepared, Some(segment)))
+            }
+        }
     }
 
     /// Revalidates this root descriptor against every defining invariant.
@@ -919,6 +975,8 @@ struct PreparedArtifactParent<'root> {
 struct StartedGeneratedParent<'root> {
     /// The retained descriptor chain and setup exclusion.
     prepared: PreparedArtifactParent<'root>,
+    /// The final parent segment the child, rather than setup, must create.
+    child_parent: Option<String>,
 }
 
 /// One descriptor snapshot that generated-artifact finalization must retain.
@@ -1086,10 +1144,115 @@ impl<'root> PreparedArtifactParent<'root> {
         Ok(())
     }
 
+    /// Verifies that the final parent delegated to the child is absent.
+    fn verify_generated_parent_absent(&self, segment: &str) -> Result<(), ArtifactCause> {
+        self.verify_generated_parent_absent_with(segment, &mut |parent, child, flags| {
+            statat(parent, child, flags)
+        })
+    }
+
+    /// Verifies delegated-parent absence through an injectable inspection.
+    fn verify_generated_parent_absent_with(
+        &self,
+        segment: &str,
+        inspect: &mut dyn FnMut(BorrowedFd<'_>, &str, AtFlags) -> Result<Stat, Errno>,
+    ) -> Result<(), ArtifactCause> {
+        if let Err(primary) = self.revalidate_authorities() {
+            return Err(self.rollback(primary));
+        }
+        let display = self.display_parent.join(segment);
+        let absent = match inspect(self.current_parent(), segment, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => Ok(()),
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
+                Err(ArtifactCause::Symlink { path: display })
+            }
+            Ok(_stat) => Err(ArtifactCause::Existing { path: display }),
+            Err(source) => Err(ArtifactCause::Io {
+                operation: "inspect child-created artifact parent",
+                detail: source.to_string(),
+            }),
+        };
+        if let Err(primary) = absent {
+            return Err(self.rollback(primary));
+        }
+        Ok(())
+    }
+
+    /// Opens and pins the exact final parent created by a completed child.
+    fn open_generated_parent(&mut self, segment: &str) -> Result<(), ArtifactCause> {
+        self.open_generated_parent_with_operations(
+            segment,
+            &mut |parent, child, flags| openat(parent, child, flags, Mode::empty()),
+            &mut |descriptor| fstat(descriptor),
+        )
+    }
+
+    /// Opens a delegated parent through injectable descriptor operations.
+    fn open_generated_parent_with_operations(
+        &mut self,
+        segment: &str,
+        open_parent: &mut dyn FnMut(BorrowedFd<'_>, &str, OFlags) -> Result<OwnedFd, Errno>,
+        inspect: &mut dyn FnMut(&OwnedFd) -> Result<Stat, Errno>,
+    ) -> Result<(), ArtifactCause> {
+        self.revalidate_authorities()?;
+        self.relative_parent.push(segment);
+        self.display_parent.push(segment);
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let descriptor = open_parent(self.current_parent(), segment, flags).map_err(|source| {
+            component_open_cause(
+                self.current_parent(),
+                segment,
+                &self.display_parent,
+                "open child-created artifact parent",
+                ArtifactComponent::Parent,
+                source,
+            )
+        })?;
+        verify_cloexec(&descriptor, &self.display_parent)?;
+        let stat = inspect(&descriptor).map_err(|source| ArtifactCause::Io {
+            operation: "inspect child-created artifact parent",
+            detail: source.to_string(),
+        })?;
+        let identity = artifact_identity(&stat);
+        verify_directory(
+            &self.display_parent,
+            &stat,
+            u32::from(ARTIFACT_DIRECTORY_MODE),
+        )?;
+        self.root.pin_parent(
+            &self.relative_parent,
+            &self.display_parent,
+            &descriptor,
+            identity,
+            true,
+        )?;
+        self.parents.push(OpenedArtifactParent {
+            directory: descriptor,
+            identity,
+            display: self.display_parent.clone(),
+        });
+        Ok(())
+    }
+
     /// Commits setup residue only after the exact generated child started.
-    fn commit_started(mut self) -> StartedGeneratedParent<'root> {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "direct setup seam is test-only")
+    )]
+    fn commit_started(self) -> StartedGeneratedParent<'root> {
+        self.commit_started_with_child_parent(None)
+    }
+
+    /// Commits setup while retaining one parent the child must create.
+    fn commit_started_with_child_parent(
+        mut self,
+        child_parent: Option<String>,
+    ) -> StartedGeneratedParent<'root> {
         self.created.clear();
-        StartedGeneratedParent { prepared: self }
+        StartedGeneratedParent {
+            prepared: self,
+            child_parent,
+        }
     }
 
     /// Opens one generated leaf through injectable descriptor operations.
@@ -1568,6 +1731,17 @@ impl<'root> PreparedArtifactParent<'root> {
                 path: entry.parent_display.clone(),
                 detail: source.to_string(),
             })
+    }
+}
+
+#[cfg(unix)]
+impl StartedGeneratedParent<'_> {
+    /// Opens the required child-created parent before a complete leaf.
+    fn open_child_parent(&mut self) -> Result<(), ArtifactCause> {
+        let Some(segment) = self.child_parent.take() else {
+            return Ok(());
+        };
+        self.prepared.open_generated_parent(&segment)
     }
 }
 
@@ -2386,6 +2560,15 @@ impl GeneratedRequestToken {
     }
 }
 
+/// Which generated parent boundary setup owns before the child starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GeneratedParent {
+    /// Setup owns and creates every parent; the child creates only the leaf.
+    Prepared,
+    /// The child creates the final parent and its leaf as one tool-owned tree.
+    ChildCreated,
+}
+
 /// One child and the artifact it must generate under an owned root.
 #[derive(Debug, Clone)]
 pub struct GeneratedArtifactRequest {
@@ -2395,6 +2578,8 @@ pub struct GeneratedArtifactRequest {
     output: OwnedArtifactPath,
     /// The maximum complete artifact size.
     limit: NonZeroU64,
+    /// Which final parent boundary belongs to the child.
+    parent: GeneratedParent,
     /// The shared one-shot identity of this exact request minting.
     token: Arc<GeneratedRequestToken>,
 }
@@ -2410,6 +2595,7 @@ impl PartialEq for GeneratedArtifactRequest {
             && self.child == other.child
             && self.output == other.output
             && self.limit == other.limit
+            && self.parent == other.parent
     }
 }
 
@@ -2687,6 +2873,21 @@ impl ProcessArtifactExecutor {
         self.budget.limit
     }
 
+    /// Bytes charged to this exact executor in one test invocation.
+    #[cfg(test)]
+    pub(crate) fn used_bytes(&self) -> u64 {
+        self.budget.used.load(Ordering::Acquire)
+    }
+
+    /// Whether one path belongs to this exact root-and-budget executor.
+    ///
+    /// The affine constructor creates the root token and budget together, so
+    /// exact root-opening identity also identifies this executor's budget.
+    #[inline]
+    pub(crate) fn owns(&self, path: &OwnedArtifactPath) -> bool {
+        self.root.owns(path)
+    }
+
     /// Binds one exact child and artifact path to this executor's root.
     #[inline]
     #[must_use]
@@ -2712,8 +2913,28 @@ impl ProcessArtifactExecutor {
             child,
             output: self.root.bind(output),
             limit,
+            parent: GeneratedParent::Prepared,
             token: Arc::new(GeneratedRequestToken::new()),
         }
+    }
+
+    /// Binds a child-created final parent before constructing its child.
+    #[inline]
+    pub(crate) fn child_parent_generated_request_with<BuildError>(
+        &self,
+        output: RepositoryPath,
+        limit: NonZeroU64,
+        build_child: impl FnOnce(&OwnedArtifactPath) -> Result<ChildRequest, BuildError>,
+    ) -> Result<GeneratedArtifactRequest, BuildError> {
+        let bound_output = self.root.bind(output);
+        let child = build_child(&bound_output)?;
+        Ok(GeneratedArtifactRequest {
+            child,
+            output: bound_output,
+            limit,
+            parent: GeneratedParent::ChildCreated,
+            token: Arc::new(GeneratedRequestToken::new()),
+        })
     }
 
     /// Runs one generated-artifact child and reopens its exact output through
@@ -2743,10 +2964,6 @@ impl ProcessArtifactExecutor {
     }
 
     /// Runs one generated request through an explicit closed child state.
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "the setup guard intentionally spans the exact child-start decision"
-    )]
     fn execute_generated_with(
         &self,
         request: GeneratedArtifactRequest,
@@ -2761,28 +2978,29 @@ impl ProcessArtifactExecutor {
             ));
         }
         let output = request.output().clone();
-        let prepared = self
+        let (prepared, child_parent) = self
             .root
-            .prepare_parent(&output)
-            .map_err(|cause| generated_artifact_setup_error(&request, cause))?;
-        prepared
-            .verify_generated_leaf_absent()
+            .prepare_generated(&output, request.parent)
             .map_err(|cause| generated_artifact_setup_error(&request, cause))?;
         let child = match execute_child(request.child()) {
             GeneratedChildState::NeverStarted(cause) => {
                 return Err(finish_generated_never_started(prepared, request, cause));
             }
             GeneratedChildState::StartedAndQuiescent(Err(cause)) => {
-                let started = prepared.commit_started();
+                let started = prepared.commit_started_with_child_parent(child_parent);
                 drop(started);
                 return Err(generated_artifact_child_error(request, cause));
             }
             GeneratedChildState::StartedAndQuiescent(Ok(child)) => child,
         };
-        let started = prepared.commit_started();
-        let artifact =
-            finish_generated_artifact(&started, request.output(), request.limit(), &self.budget)
-                .map_err(|cause| generated_artifact_error(&request, cause, &child))?;
+        let mut started = prepared.commit_started_with_child_parent(child_parent);
+        let artifact = finish_generated_artifact(
+            &mut started,
+            request.output(),
+            request.limit(),
+            &self.budget,
+        )
+        .map_err(|cause| generated_artifact_error(&request, cause, &child))?;
         drop(started);
         Ok(GeneratedArtifactResult {
             request,
@@ -2905,7 +3123,7 @@ fn generated_artifact_error(
 /// Reopens and verifies one generated artifact with no test transition.
 #[cfg(unix)]
 fn finish_generated_artifact(
-    prepared: &StartedGeneratedParent<'_>,
+    prepared: &mut StartedGeneratedParent<'_>,
     output: &OwnedArtifactPath,
     limit: NonZeroU64,
     budget: &ArtifactBudget,
@@ -2919,7 +3137,7 @@ fn finish_generated_artifact(
 /// size or identity drift refunds the still-affine aggregate reservation.
 #[cfg(unix)]
 fn finish_generated_artifact_with_transition(
-    prepared: &StartedGeneratedParent<'_>,
+    prepared: &mut StartedGeneratedParent<'_>,
     output: &OwnedArtifactPath,
     limit: NonZeroU64,
     budget: &ArtifactBudget,
@@ -2937,13 +3155,14 @@ fn finish_generated_artifact_with_transition(
 
 /// Finalizes one generated artifact through injectable descriptor operations.
 fn finish_generated_artifact_with_operations(
-    prepared: &StartedGeneratedParent<'_>,
+    prepared: &mut StartedGeneratedParent<'_>,
     output: &OwnedArtifactPath,
     limit: NonZeroU64,
     budget: &ArtifactBudget,
     transition: Box<dyn FnOnce(&mut File) + '_>,
     operations: &mut dyn GeneratedArtifactOperations,
 ) -> Result<CompleteArtifact, ArtifactCause> {
+    prepared.open_child_parent()?;
     let (mut file, snapshot) = prepared.prepared.open_generated_leaf_with(operations)?;
     if snapshot.total_bytes > limit.get() {
         return Err(ArtifactCause::Limit {
@@ -6498,6 +6717,10 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[expect(
+        clippy::shadow_unrelated,
+        reason = "the refusal matrix uses independent exact filesystem scenarios"
+    )]
     mod generated_artifact_execution {
         use super::request;
         use crate::failure::FailureClass;
@@ -6508,7 +6731,7 @@ mod tests {
             GeneratedArtifactFailure, GeneratedArtifactOperations, GeneratedArtifactRequest,
             GeneratedArtifactSpawnFailure, GeneratedChildState, OrdinaryChildFailure, OwnedFd,
             PreparedArtifactParent, ProcessArtifactExecutor, SpawnFailure, Stat,
-            SystemGeneratedArtifactOperations, execute_captured_child_state,
+            SystemGeneratedArtifactOperations, artifact_identity, execute_captured_child_state,
             finish_generated_artifact_with_operations, finish_generated_artifact_with_transition,
             finish_generated_never_started, generated_artifact_child_error,
             generated_leaf_open_cause,
@@ -6517,6 +6740,7 @@ mod tests {
         use core::num::{NonZeroU8, NonZeroU64};
         use core::ptr;
         use core::sync::atomic::Ordering;
+        use rustix::fs::{AtFlags, CWD, Mode, OFlags, fstat, openat, statat};
         use std::fs::{self, File, OpenOptions};
         use std::io::{self, Write as _, copy};
         use std::os::fd::AsFd;
@@ -6671,6 +6895,397 @@ mod tests {
                 RepositoryPath::parse(output).expect("the generated path must parse"),
                 limit(local_limit),
             )
+        }
+
+        fn child_parent_request(
+            executor: &ProcessArtifactExecutor,
+            directory: &Path,
+            script: &str,
+            output: &str,
+        ) -> GeneratedArtifactRequest {
+            let mut child = request("sh", &["-c", script]);
+            child.directory = directory.to_path_buf();
+            executor
+                .child_parent_generated_request_with(
+                    RepositoryPath::parse(output).expect("the generated path must parse"),
+                    limit(64),
+                    |_output| Ok::<_, ()>(child),
+                )
+                .expect("the infallible child must build")
+        }
+
+        #[test]
+        fn executes_one_leaf_below_a_child_created_parent() {
+            let (directory, _root, executor) = executor(128);
+            let generated = child_parent_request(
+                &executor,
+                directory.path(),
+                "mkdir -m 700 prepared/generated; umask 077; printf data > \
+                 prepared/generated/outcomes.json",
+                "prepared/generated/outcomes.json",
+            );
+
+            let result = executor
+                .execute_generated(generated)
+                .expect("the child-created parent must reopen");
+
+            assert_eq!(result.artifact().total_bytes(), 4);
+            assert_eq!(
+                result.request().output().relative().to_string(),
+                "prepared/generated/outcomes.json"
+            );
+        }
+
+        #[test]
+        fn refuses_a_child_created_parent_for_a_root_leaf() {
+            let (directory, _root, executor) = executor(128);
+            let generated =
+                child_parent_request(&executor, directory.path(), "true", "outcomes.json");
+
+            let error = executor
+                .execute_generated(generated)
+                .expect_err("a root leaf has no delegated parent");
+
+            assert!(matches!(
+                generated_setup(error).1,
+                ArtifactCause::Io {
+                    operation: "bind child-created artifact parent",
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn distinguishes_delegated_parent_absence_refusals() {
+            let (directory, _root, executor) = executor(128);
+            let directory_witness = directory.path().join("directory-witness");
+            fs::create_dir_all(&directory_witness).expect("the directory witness must build");
+            fs::set_permissions(&directory_witness, fs::Permissions::from_mode(0o700))
+                .expect("the directory witness must be owner-only");
+            let symlink_witness = directory.path().join("symlink-witness");
+            symlink(&directory_witness, &symlink_witness).expect("the symlink witness must build");
+            let directory_stat = statat(CWD, &directory_witness, AtFlags::SYMLINK_NOFOLLOW)
+                .expect("the directory witness must inspect");
+            let symlink_stat = statat(CWD, &symlink_witness, AtFlags::SYMLINK_NOFOLLOW)
+                .expect("the symlink witness must inspect");
+            let output = executor.root.bind(
+                RepositoryPath::parse("prepared/generated/outcomes.json")
+                    .expect("the generated path must parse"),
+            );
+            let (prepared, segment) = executor
+                .root
+                .prepare_before_child_parent(&output)
+                .expect("the prepared prefix must build");
+
+            let symlink_error = prepared
+                .verify_generated_parent_absent_with(&segment, &mut |_parent, _child, _flags| {
+                    Ok(symlink_stat)
+                })
+                .expect_err("a delegated symlink must refuse");
+            let existing_error = prepared
+                .verify_generated_parent_absent_with(&segment, &mut |_parent, _child, _flags| {
+                    Ok(directory_stat)
+                })
+                .expect_err("an existing delegated parent must refuse");
+            let inspection_error = prepared
+                .verify_generated_parent_absent_with(&segment, &mut |_parent, _child, _flags| {
+                    Err(Errno::IO)
+                })
+                .expect_err("an uninspectable delegated parent must refuse");
+            prepared
+                .verify_generated_parent_absent_with(&segment, &mut |_parent, _child, _flags| {
+                    Err(Errno::NOENT)
+                })
+                .expect("an absent delegated parent must pass");
+
+            assert!(matches!(symlink_error, ArtifactCause::Symlink { .. }));
+            assert!(matches!(
+                existing_error,
+                ArtifactCause::Existing { .. } | ArtifactCause::Rollback { .. }
+            ));
+            assert!(matches!(
+                inspection_error,
+                ArtifactCause::Io { .. } | ArtifactCause::Rollback { .. }
+            ));
+        }
+
+        #[test]
+        fn refuses_delegated_parent_revalidation_and_open_operations() {
+            let (directory, _root, executor) = executor(128);
+            let output = executor.root.bind(
+                RepositoryPath::parse("prepared/generated/outcomes.json")
+                    .expect("the generated path must parse"),
+            );
+            let (prepared, segment) = executor
+                .root
+                .prepare_before_child_parent(&output)
+                .expect("the prepared prefix must build");
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755))
+                .expect("the root mode must widen");
+            let revalidation_error = prepared
+                .verify_generated_parent_absent_with(&segment, &mut |_parent, _child, _flags| {
+                    Err(Errno::NOENT)
+                })
+                .expect_err("a widened root must refuse delegated setup");
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                .expect("the root mode must restore");
+            assert!(matches!(
+                revalidation_error,
+                ArtifactCause::Rollback { .. } | ArtifactCause::WrongMode { .. }
+            ));
+            drop(prepared);
+
+            let output = executor.root.bind(
+                RepositoryPath::parse("second/generated/outcomes.json")
+                    .expect("the generated path must parse"),
+            );
+            let (mut prepared, segment) = executor
+                .root
+                .prepare_before_child_parent(&output)
+                .expect("the second prefix must build");
+            let open_error = prepared
+                .open_generated_parent_with_operations(
+                    &segment,
+                    &mut |_parent, _child, _flags| Err(Errno::NOENT),
+                    &mut |_descriptor| Err(Errno::BADF),
+                )
+                .expect_err("an absent completed parent must refuse");
+            assert!(matches!(open_error, ArtifactCause::Io { .. }));
+            drop(prepared);
+
+            let output = executor.root.bind(
+                RepositoryPath::parse("third/generated/outcomes.json")
+                    .expect("the generated path must parse"),
+            );
+            let (mut prepared, segment) = executor
+                .root
+                .prepare_before_child_parent(&output)
+                .expect("the third prefix must build");
+            fs::create_dir_all(directory.path().join("third/generated"))
+                .expect("the delegated parent must build");
+            fs::set_permissions(
+                directory.path().join("third/generated"),
+                fs::Permissions::from_mode(0o700),
+            )
+            .expect("the delegated parent must be owner-only");
+            let inspect_error = prepared
+                .open_generated_parent_with_operations(
+                    &segment,
+                    &mut |parent, child, flags| openat(parent, child, flags, Mode::empty()),
+                    &mut |_descriptor| Err(Errno::BADF),
+                )
+                .expect_err("an uninspectable completed parent must refuse");
+            assert!(matches!(inspect_error, ArtifactCause::Io { .. }));
+            drop(prepared);
+
+            let output = executor.root.bind(
+                RepositoryPath::parse("fourth/generated/outcomes.json")
+                    .expect("the generated path must parse"),
+            );
+            let (mut prepared, segment) = executor
+                .root
+                .prepare_before_child_parent(&output)
+                .expect("the fourth prefix must build");
+            fs::create_dir_all(directory.path().join("fourth/generated"))
+                .expect("the wide delegated parent must build");
+            let mode_error = prepared
+                .open_generated_parent(&segment)
+                .expect_err("a wide delegated parent must refuse");
+            assert!(matches!(mode_error, ArtifactCause::WrongMode { .. }));
+        }
+
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "one ordered refusal matrix shares a single descriptor-authority fixture"
+        )]
+        fn propagates_delegated_parent_authority_refusals() {
+            let (_first_directory, _first_root, first) = executor(128);
+            let (_second_directory, _second_root, second) = executor(128);
+            let foreign = second.root.bind(
+                RepositoryPath::parse("prepared/generated/outcomes.json")
+                    .expect("the foreign path must parse"),
+            );
+
+            let foreign_error = first
+                .root
+                .prepare_before_child_parent(&foreign)
+                .expect_err("a foreign delegated path must refuse");
+
+            assert!(matches!(foreign_error, ArtifactCause::ForeignRoot { .. }));
+
+            let (directory, _root, existing_executor) = executor(128);
+            let seed = existing_executor
+                .root
+                .bind(RepositoryPath::parse("prepared/seed").expect("the seed path must parse"));
+            drop(
+                existing_executor
+                    .root
+                    .create_new(&seed)
+                    .expect("the prepared prefix must be invocation-owned"),
+            );
+            fs::create_dir_all(directory.path().join("prepared/generated"))
+                .expect("the conflicting delegated parent must build");
+            fs::set_permissions(
+                directory.path().join("prepared/generated"),
+                fs::Permissions::from_mode(0o700),
+            )
+            .expect("the conflicting parent must be owner-only");
+            let generated = child_parent_request(
+                &existing_executor,
+                directory.path(),
+                "true",
+                "prepared/generated/outcomes.json",
+            );
+
+            let setup_error = existing_executor
+                .execute_generated(generated)
+                .expect_err("an existing delegated parent must refuse setup");
+
+            assert!(matches!(
+                generated_setup(setup_error).1,
+                ArtifactCause::Existing { .. }
+            ));
+
+            let (directory, _root, descriptor_executor) = executor(128);
+            let output = descriptor_executor.root.bind(
+                RepositoryPath::parse("prepared/generated/outcomes.json")
+                    .expect("the generated path must parse"),
+            );
+            let (mut prepared, segment) = descriptor_executor
+                .root
+                .prepare_before_child_parent(&output)
+                .expect("the prepared prefix must build");
+            fs::create_dir_all(directory.path().join("prepared/generated"))
+                .expect("the delegated parent must build");
+            fs::set_permissions(
+                directory.path().join("prepared/generated"),
+                fs::Permissions::from_mode(0o700),
+            )
+            .expect("the delegated parent must be owner-only");
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755))
+                .expect("the root mode must widen");
+
+            let revalidation_error = prepared
+                .open_generated_parent(&segment)
+                .expect_err("a widened root must refuse delegated opening");
+
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                .expect("the root mode must restore");
+            assert!(matches!(
+                revalidation_error,
+                ArtifactCause::WrongMode { .. }
+            ));
+            drop(prepared);
+
+            let output = descriptor_executor.root.bind(
+                RepositoryPath::parse("second/generated/outcomes.json")
+                    .expect("the generated path must parse"),
+            );
+            let (mut prepared, segment) = descriptor_executor
+                .root
+                .prepare_before_child_parent(&output)
+                .expect("the second prefix must build");
+            fs::create_dir_all(directory.path().join("second/generated"))
+                .expect("the second delegated parent must build");
+            fs::set_permissions(
+                directory.path().join("second/generated"),
+                fs::Permissions::from_mode(0o700),
+            )
+            .expect("the second delegated parent must be owner-only");
+
+            let flag_error = prepared
+                .open_generated_parent_with_operations(
+                    &segment,
+                    &mut |parent, child, _flags| {
+                        openat(
+                            parent,
+                            child,
+                            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                            Mode::empty(),
+                        )
+                    },
+                    &mut |descriptor| fstat(descriptor),
+                )
+                .expect_err("a delegated descriptor without close-on-exec must refuse");
+
+            assert!(matches!(
+                flag_error,
+                ArtifactCause::MissingCloseOnExec { .. }
+            ));
+            drop(prepared);
+
+            let output = descriptor_executor.root.bind(
+                RepositoryPath::parse("third/generated/outcomes.json")
+                    .expect("the generated path must parse"),
+            );
+            let (mut prepared, segment) = descriptor_executor
+                .root
+                .prepare_before_child_parent(&output)
+                .expect("the third prefix must build");
+            let delegated = directory.path().join("third/generated");
+            fs::create_dir_all(&delegated).expect("the third delegated parent must build");
+            fs::set_permissions(&delegated, fs::Permissions::from_mode(0o700))
+                .expect("the third delegated parent must be owner-only");
+            let witness = directory.path().join("identity-witness");
+            fs::create_dir_all(&witness).expect("the identity witness must build");
+            fs::set_permissions(&witness, fs::Permissions::from_mode(0o700))
+                .expect("the identity witness must be owner-only");
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let witness_descriptor = openat(CWD, &witness, flags, Mode::empty())
+                .expect("the identity witness must open");
+            let witness_stat =
+                fstat(&witness_descriptor).expect("the identity witness must inspect");
+            prepared
+                .root
+                .pin_parent(
+                    Path::new("third/generated"),
+                    &delegated,
+                    &witness_descriptor,
+                    artifact_identity(&witness_stat),
+                    true,
+                )
+                .expect("the conflicting parent identity must pin");
+
+            let identity_error = prepared
+                .open_generated_parent(&segment)
+                .expect_err("a conflicting delegated identity must refuse");
+
+            assert!(matches!(
+                identity_error,
+                ArtifactCause::IdentityChanged { .. }
+            ));
+        }
+
+        #[test]
+        fn refuses_a_missing_completed_child_parent() {
+            let (_directory, _root, executor) = executor(128);
+            let output = executor.root.bind(
+                RepositoryPath::parse("prepared/generated/outcomes.json")
+                    .expect("the generated path must parse"),
+            );
+            let (prepared, segment) = executor
+                .root
+                .prepare_before_child_parent(&output)
+                .expect("the prepared prefix must build");
+            prepared
+                .verify_generated_parent_absent(&segment)
+                .expect("the delegated parent must begin absent");
+            let mut started = prepared.commit_started_with_child_parent(Some(segment));
+            let mut operations = SystemGeneratedArtifactOperations;
+
+            let error = finish_generated_artifact_with_operations(
+                &mut started,
+                &output,
+                limit(64),
+                &executor.budget,
+                Box::new(|_file| {}),
+                &mut operations,
+            )
+            .expect_err("a missing completed parent must refuse finalization");
+            drop(started);
+
+            assert!(matches!(error, ArtifactCause::Io { .. }));
         }
 
         fn generated_failure(error: Error) -> GeneratedArtifactFailure {
@@ -6843,7 +7458,7 @@ mod tests {
                 prepared
                     .verify_generated_leaf_absent()
                     .expect("the generated leaf must begin absent");
-                let started = prepared.commit_started();
+                let mut started = prepared.commit_started();
                 fs::write(generated.output().path(), b"data")
                     .expect("the generated leaf must be writable");
                 fs::set_permissions(generated.output().path(), fs::Permissions::from_mode(0o600))
@@ -6851,7 +7466,7 @@ mod tests {
                 let mut operations = ScriptedGeneratedOperations::failing(failure);
 
                 let error = finish_generated_artifact_with_operations(
-                    &started,
+                    &mut started,
                     generated.output(),
                     generated.limit(),
                     &executor.budget,
@@ -7655,7 +8270,7 @@ mod tests {
             prepared
                 .verify_generated_leaf_absent()
                 .expect("the generated leaf must remain absent");
-            let started = prepared.commit_started();
+            let mut started = prepared.commit_started();
             fs::write(generated.output().path(), b"data")
                 .expect("the initial generated artifact must exist");
             fs::set_permissions(generated.output().path(), fs::Permissions::from_mode(0o600))
@@ -7663,7 +8278,7 @@ mod tests {
             let path = generated.output().path().to_path_buf();
 
             let error = finish_generated_artifact_with_transition(
-                &started,
+                &mut started,
                 generated.output(),
                 generated.limit(),
                 &executor.budget,
@@ -7712,7 +8327,7 @@ mod tests {
             prepared
                 .verify_generated_leaf_absent()
                 .expect("the generated leaf must remain absent");
-            let started = prepared.commit_started();
+            let mut started = prepared.commit_started();
             fs::write(generated.output().path(), b"data")
                 .expect("the initial generated artifact must exist");
             fs::set_permissions(generated.output().path(), fs::Permissions::from_mode(0o600))
@@ -7723,7 +8338,7 @@ mod tests {
                 .expect("the replacement artifact must be owner-only");
 
             let error = finish_generated_artifact_with_transition(
-                &started,
+                &mut started,
                 generated.output(),
                 generated.limit(),
                 &executor.budget,
