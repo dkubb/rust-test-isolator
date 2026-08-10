@@ -113,6 +113,8 @@ pub(super) enum KnownKey {
     Boundary,
     /// The Cargo target name.
     CargoTarget,
+    /// Mutation candidates caught by this task's exact class.
+    Caught,
     /// One structured mutation candidate.
     Candidate,
     /// One contract class.
@@ -173,6 +175,8 @@ pub(super) enum KnownKey {
     ModulePath,
     /// One exact mutated source span.
     MutationSpan,
+    /// One mutation verdict's non-gating evidence.
+    MutationEvidence,
     /// One tool name.
     Name,
     /// One task observation.
@@ -235,6 +239,8 @@ pub(super) enum KnownKey {
     Truncated,
     /// The pinned tools.
     Tools,
+    /// Mutation candidates cargo-mutants could not build.
+    Unviable,
     /// The aggregate verdict.
     Verdict,
     /// One tool version.
@@ -252,6 +258,7 @@ impl From<KnownKey> for Key {
             KnownKey::Build => "build",
             KnownKey::Boundary => "boundary",
             KnownKey::CargoTarget => "cargo_target",
+            KnownKey::Caught => "caught",
             KnownKey::Candidate => "candidate",
             KnownKey::Class => "class",
             KnownKey::Checkout => "checkout",
@@ -282,6 +289,7 @@ impl From<KnownKey> for Key {
             KnownKey::Mode => "mode",
             KnownKey::ModulePath => "module_path",
             KnownKey::MutationSpan => "mutation_span",
+            KnownKey::MutationEvidence => "mutation_evidence",
             KnownKey::Name => "name",
             KnownKey::Observation => "observation",
             KnownKey::Items => "items",
@@ -313,6 +321,7 @@ impl From<KnownKey> for Key {
             KnownKey::TotalBytes => "total_bytes",
             KnownKey::Truncated => "truncated",
             KnownKey::Tools => "tools",
+            KnownKey::Unviable => "unviable",
             KnownKey::Verdict => "verdict",
             KnownKey::Version => "version",
             KnownKey::Visibility => "visibility",

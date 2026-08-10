@@ -61,9 +61,9 @@ use crate::model::mutation::MutationCandidate;
 use crate::model::repository::RepositorySnapshot;
 use crate::model::selector::{Selector, SelectorKind};
 use crate::model::task::{
-    Capture, CoverageClaim, CoverageDimension, JobLimit, MutationFailure, MutationFailures,
-    Observation, RunSummary, SourceLocation, SourcePosition, TaskFailure, TaskOutcome, TaskScope,
-    TerminalState, UncoveredItem, UncoveredItems,
+    Capture, CoverageClaim, CoverageDimension, JobLimit, MutationEvidence, MutationFailure,
+    MutationFailures, Observation, RunSummary, SourceLocation, SourcePosition, TaskFailure,
+    TaskOutcome, TaskScope, TerminalState, UncoveredItem, UncoveredItems,
 };
 use core::error;
 use core::fmt;
@@ -500,6 +500,12 @@ impl Run {
         if let Some(claim) = outcome.state.coverage_claim() {
             entries.push((KnownKey::CoverageClaim.into(), compose_claim(*claim)?));
         }
+        if let Some(evidence) = outcome.state.mutation_evidence() {
+            entries.push((
+                KnownKey::MutationEvidence.into(),
+                mutation_evidence(evidence),
+            ));
+        }
         Ok(Event(Object::from_known(entries)))
     }
 
@@ -538,6 +544,12 @@ impl Run {
             }
             if let Some(claim) = outcome.state.coverage_claim() {
                 task.push((KnownKey::CoverageClaim.into(), compose_claim(*claim)?));
+            }
+            if let Some(evidence) = outcome.state.mutation_evidence() {
+                task.push((
+                    KnownKey::MutationEvidence.into(),
+                    mutation_evidence(evidence),
+                ));
             }
             tasks.push(Value::Object(Object::from_known(task)));
         }
@@ -699,6 +711,7 @@ fn coverage_claim_with(
         reason = "tests instantiate the conversion with a wider refusal carrier"
     )
 )]
+#[inline]
 fn evidence_integer<Count>(count: Count, value: usize) -> Result<u64, Error>
 where
     Count: TryInto<u64>,
@@ -707,6 +720,30 @@ where
         domain: "generated function count",
         value,
     })
+}
+
+/// One mutation verdict's complete non-gating evidence.
+fn mutation_evidence(evidence: &MutationEvidence) -> Value {
+    Value::Object(Object::from_known(vec![
+        (
+            KnownKey::Caught.into(),
+            mutation_candidates(evidence.caught()),
+        ),
+        (
+            KnownKey::Unviable.into(),
+            mutation_candidates(evidence.unviable()),
+        ),
+    ]))
+}
+
+/// One named mutation outcome set with its exact structured items.
+fn mutation_candidates(candidates: &[MutationCandidate]) -> Value {
+    let count = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
+    let items = candidates.iter().map(mutation_candidate).collect();
+    Value::Object(Object::from_known(vec![
+        (KnownKey::Count.into(), Value::Number(count)),
+        (KnownKey::Items.into(), Value::Array(items)),
+    ]))
 }
 
 /// One bounded capture's evidence.
@@ -1566,6 +1603,45 @@ mod tests {
             })
         }
 
+        /// The mutation task shared by verdict and refusal fixtures.
+        fn mutation_task() -> Task {
+            let function = key("double");
+            Task::new(
+                target("double"),
+                TaskScope::MutationUnit {
+                    unit: contracts::<Unit>(&function),
+                },
+            )
+            .expect("the mutation task must build")
+        }
+
+        /// One mutation run carrying the given terminal state.
+        fn mutation_run_with(state: TerminalState) -> Run {
+            let outcome = TaskOutcome {
+                task: mutation_task(),
+                state,
+            };
+            Run::new(
+                Selector::parse("HEAD").expect("the fixture selector must parse"),
+                options(),
+                RunSummary::new(snapshot('a'), Mode::Mutation, vec![outcome])
+                    .expect("the mutation outcome must record"),
+            )
+        }
+
+        /// One passing mutation run with the given non-gating evidence.
+        fn mutation_pass(caught: Vec<MutationCandidate>, unviable: Vec<MutationCandidate>) -> Run {
+            mutation_run_with(TerminalState::Passed {
+                observation: Observation::blank()
+                    .with_mutation_evidence(MutationEvidence::new(caught, unviable)),
+            })
+        }
+
+        /// One mutation run with distinct caught and unviable candidates.
+        fn mutation_run() -> Run {
+            mutation_pass(vec![mutant("caught", 2)], vec![mutant("unviable", 3)])
+        }
+
         /// One rendered event field.
         fn field(event: &Event, name: &str) -> String {
             event
@@ -1865,6 +1941,257 @@ mod tests {
                         .to_owned(),
                 )
             );
+        }
+
+        #[test]
+        fn mutation_verdict_evidence_is_identical_in_task_and_summary() {
+            let events = mutation_run()
+                .events()
+                .expect("the mutation evidence must compose");
+            let task = events.first().expect("the mutation task event must exist");
+            let summary = events
+                .last()
+                .expect("the mutation summary event must exist");
+            let key = Key::parse("mutation_evidence").expect("the evidence key must parse");
+            let evidence = task.object().get(&key).map(Value::render);
+            let tasks = field(summary, "tasks");
+            let expected_evidence = "{\"caught\":{\"count\":1,\"items\":[{\"file\":\
+                \"alpha/src/lib.rs\",\"function\":\"double\",\"function_span\":{\
+                \"end_exclusive\":{\"column\":2,\"line\":9},\"start\":{\"column\":1,\
+                \"line\":1}},\"genre\":\"FnValue\",\"mutation_span\":{\"end_exclusive\":{\
+                \"column\":6,\"line\":2},\"start\":{\"column\":5,\"line\":2}},\
+                \"name\":\"caught\",\"package\":\"alpha\",\"replacement\":\"0\",\
+                \"return_type\":\"-> u64\"}]},\"unviable\":{\"count\":1,\"items\":[{\
+                \"file\":\"alpha/src/lib.rs\",\"function\":\"double\",\
+                \"function_span\":{\"end_exclusive\":{\"column\":2,\"line\":9},\
+                \"start\":{\"column\":1,\"line\":1}},\"genre\":\"FnValue\",\
+                \"mutation_span\":{\"end_exclusive\":{\"column\":6,\"line\":3},\
+                \"start\":{\"column\":5,\"line\":3}},\"name\":\"unviable\",\
+                \"package\":\"alpha\",\"replacement\":\"0\",\"return_type\":\"-> u64\"}]}}";
+            let expected_tasks = format!(
+                "[{{\"mutation_evidence\":{expected_evidence},\"state\":\"passed\",\
+                 \"task_id\":\"model::double#mutation-unit\",\
+                 \"task_kind\":\"mutation-unit\"}}]"
+            );
+
+            assert_eq!(
+                (evidence, tasks),
+                (Some(expected_evidence.to_owned()), expected_tasks)
+            );
+        }
+
+        #[test]
+        fn mutation_candidate_counts_and_order_are_preserved() {
+            let run = mutation_pass(
+                vec![mutant("caught-second", 4), mutant("caught-first", 2)],
+                vec![mutant("unviable-second", 5), mutant("unviable-first", 3)],
+            );
+
+            let events = run.events().expect("the mutation evidence must compose");
+            let task = events.first().expect("the mutation task event must exist");
+            let summary = events
+                .last()
+                .expect("the mutation summary event must exist");
+            let task_evidence: serde_json::Value =
+                serde_json::from_str(&field(task, "mutation_evidence"))
+                    .expect("the task evidence must parse");
+            let summary_tasks: serde_json::Value = serde_json::from_str(&field(summary, "tasks"))
+                .expect("the summary tasks must parse");
+            let summary_evidence = summary_tasks
+                .pointer("/0/mutation_evidence")
+                .expect("the summary evidence must exist");
+            let expected_count: u64 = 2;
+            let observed = (
+                task_evidence
+                    .pointer("/caught/count")
+                    .and_then(serde_json::Value::as_u64),
+                task_evidence
+                    .pointer("/caught/items/0/name")
+                    .and_then(serde_json::Value::as_str),
+                task_evidence
+                    .pointer("/caught/items/1/name")
+                    .and_then(serde_json::Value::as_str),
+                task_evidence
+                    .pointer("/unviable/count")
+                    .and_then(serde_json::Value::as_u64),
+                task_evidence
+                    .pointer("/unviable/items/0/name")
+                    .and_then(serde_json::Value::as_str),
+                task_evidence
+                    .pointer("/unviable/items/1/name")
+                    .and_then(serde_json::Value::as_str),
+                summary_evidence == &task_evidence,
+            );
+
+            assert_eq!(
+                observed,
+                (
+                    Some(expected_count),
+                    Some("caught-second"),
+                    Some("caught-first"),
+                    Some(expected_count),
+                    Some("unviable-second"),
+                    Some("unviable-first"),
+                    true,
+                )
+            );
+        }
+
+        #[test]
+        fn explicit_empty_mutation_evidence_is_not_omitted() {
+            let events = mutation_pass(Vec::new(), Vec::new())
+                .events()
+                .expect("the empty mutation evidence must compose");
+            let task = events.first().expect("the mutation task event must exist");
+            let summary = events
+                .last()
+                .expect("the mutation summary event must exist");
+
+            let observed = (field(task, "mutation_evidence"), field(summary, "tasks"));
+
+            assert_eq!(
+                observed,
+                (
+                    "{\"caught\":{\"count\":0,\"items\":[]},\"unviable\":{\
+                     \"count\":0,\"items\":[]}}"
+                        .to_owned(),
+                    "[{\"mutation_evidence\":{\"caught\":{\"count\":0,\"items\":[]},\
+                     \"unviable\":{\"count\":0,\"items\":[]}},\"state\":\"passed\",\
+                     \"task_id\":\"model::double#mutation-unit\",\
+                     \"task_kind\":\"mutation-unit\"}]"
+                        .to_owned(),
+                )
+            );
+        }
+
+        #[test]
+        fn mutation_failure_retains_gating_and_non_gating_evidence() {
+            let finding = MutationFailure {
+                candidate: mutant("survivor", 4),
+                kind: MutationFailureKind::Surviving,
+            };
+            let run = mutation_run_with(TerminalState::Failed {
+                observation: Observation::blank().with_mutation_evidence(MutationEvidence::new(
+                    vec![mutant("caught", 2)],
+                    vec![mutant("unviable", 3)],
+                )),
+                failure: TaskFailure::MutationFailures {
+                    findings: Box::new(MutationFailures::new(finding, Vec::new())),
+                },
+            });
+
+            let events = run.events().expect("the mutation failure must compose");
+            let task = events.first().expect("the mutation task event must exist");
+            let summary = events
+                .last()
+                .expect("the mutation summary event must exist");
+            let evidence = field(task, "mutation_evidence");
+            let rendered_failure = field(task, "failure");
+            let tasks = field(summary, "tasks");
+
+            assert_eq!(
+                (rendered_failure, tasks),
+                (
+                    "{\"class\":\"verification\",\"count\":1,\"items\":[{\
+                     \"candidate\":{\"file\":\"alpha/src/lib.rs\",\"function\":\"double\",\
+                     \"function_span\":{\"end_exclusive\":{\"column\":2,\"line\":9},\
+                     \"start\":{\"column\":1,\"line\":1}},\"genre\":\"FnValue\",\
+                     \"mutation_span\":{\"end_exclusive\":{\"column\":6,\"line\":4},\
+                     \"start\":{\"column\":5,\"line\":4}},\"name\":\"survivor\",\
+                     \"package\":\"alpha\",\"replacement\":\"0\",\
+                     \"return_type\":\"-> u64\"},\"kind\":\"surviving\"}],\
+                     \"kind\":\"mutation-failures\"}"
+                        .to_owned(),
+                    format!(
+                        "[{{\"failure_class\":\"verification\",\"mutation_evidence\":\
+                         {evidence},\"state\":\"failed\",\
+                         \"task_id\":\"model::double#mutation-unit\",\
+                         \"task_kind\":\"mutation-unit\"}}]"
+                    ),
+                )
+            );
+        }
+
+        #[test]
+        fn mutation_refusal_omits_evidence() {
+            let run = mutation_run_with(TerminalState::Failed {
+                observation: Observation::blank(),
+                failure: TaskFailure::RunnerFailure {
+                    class: FailureClass::Tooling,
+                    detail: Diagnostic::bounded("cargo-mutants could not start"),
+                },
+            });
+
+            let events = run.events().expect("the mutation refusal must compose");
+            let task = events.first().expect("the mutation task event must exist");
+            let summary = events
+                .last()
+                .expect("the mutation summary event must exist");
+            let key = Key::parse("mutation_evidence").expect("the evidence key must parse");
+            let observed = (task.object().get(&key), field(summary, "tasks"));
+
+            assert_eq!(
+                observed,
+                (
+                    None,
+                    "[{\"failure_class\":\"tooling\",\"state\":\"failed\",\
+                     \"task_id\":\"model::double#mutation-unit\",\
+                     \"task_kind\":\"mutation-unit\"}]"
+                        .to_owned(),
+                )
+            );
+        }
+
+        #[test]
+        fn withheld_mutation_task_omits_evidence() {
+            let run = mutation_run_with(TerminalState::Withheld {
+                reason: Withheld::Unstarted,
+            });
+
+            let events = run.events().expect("the withheld mutation must compose");
+            let task = events.first().expect("the mutation task event must exist");
+            let summary = events
+                .last()
+                .expect("the mutation summary event must exist");
+            let key = Key::parse("mutation_evidence").expect("the evidence key must parse");
+            let observed = (task.object().get(&key), field(summary, "tasks"));
+
+            assert_eq!(
+                observed,
+                (
+                    None,
+                    "[{\"state\":\"unstarted\",\"task_id\":\
+                     \"model::double#mutation-unit\",\"task_kind\":\"mutation-unit\"}]"
+                        .to_owned(),
+                )
+            );
+        }
+
+        #[test]
+        fn nonmutation_events_omit_mutation_evidence() {
+            let default_events = run("HEAD", 'a', &["double"])
+                .events()
+                .expect("the default evidence must compose");
+            let coverage_events = coverage_pass()
+                .events()
+                .expect("the coverage evidence must compose");
+            let key = Key::parse("mutation_evidence").expect("the evidence key must parse");
+
+            let observed = [
+                default_events.first().expect("the default task must exist"),
+                default_events
+                    .last()
+                    .expect("the default summary must exist"),
+                coverage_events
+                    .first()
+                    .expect("the coverage task must exist"),
+                coverage_events
+                    .last()
+                    .expect("the coverage summary must exist"),
+            ]
+            .map(|event| event.object().get(&key));
+
+            assert_eq!(observed, [None, None, None, None]);
         }
 
         #[test]
