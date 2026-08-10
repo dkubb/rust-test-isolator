@@ -856,7 +856,6 @@ impl Execution {
 /// constructor verifies the exact originating task before admitting
 /// either the empty or completed evidence path.
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 pub(crate) struct Analysis {
     task: TaskId,
     evidence: AnalysisEvidence,
@@ -869,7 +868,6 @@ pub(crate) struct Analysis {
 /// retained artifact reader, accounting evidence, executor, and cleanup
 /// authority remain on the originating [`Analysis`] and [`MutationRun`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 pub(crate) struct TaskReport {
     /// The exact task whose sealed analysis determined this report.
     task: TaskId,
@@ -881,7 +879,6 @@ pub(crate) struct TaskReport {
 
 /// The closed presentation coordinates for one sealed analysis.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 enum ReportExecution {
     /// A proven empty candidate set started no child.
     Empty,
@@ -2091,7 +2088,6 @@ impl AccountedOutcome {
 
 /// One private mutation-class verdict with located evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "sealed by a later atom"))]
 struct ClassReport {
     caught: Vec<MutationCandidate>,
     missed: Vec<MutationCandidate>,
@@ -4516,10 +4512,12 @@ mod tests {
             bind_execution_input, contracts, execution_input, gating_failures, mutation_versions,
             parse_outcomes, plan_mutation, selections, target,
         };
+        use crate::cli::Mode;
         use crate::contracts::map::ContractMap;
         use crate::contracts::public::{ContractPair, prefix_of};
         use crate::contracts::selection::{Error as SelectionError, render as render_selection};
-        use crate::failure::FailureClass;
+        use crate::evidence::{Run, RunOptions};
+        use crate::failure::{ExitStatus, FailureClass, InputStability};
         use crate::git::blob::TreeSources;
         use crate::model::contract::{
             BinaryKind, ClassTag, ContractSet, Property, RunnerBinaryId, TestBinaryId, TestId,
@@ -4530,10 +4528,16 @@ mod tests {
         use crate::model::repository::{
             AbsolutePath, RepositoryPath, ToolName, ToolProbe, ToolVersions,
         };
+        use crate::model::repository::{
+            BuildConfiguration, FeatureSelection, ObjectId, Profile, RepositorySnapshot,
+            Subdirectory, TargetTriple,
+        };
+        use crate::model::selector::Selector;
         use crate::model::task::{
             Capture, Diagnostic, FailedExit, JobLimit, MutationFailureKind, Observation, Task,
             TaskDiscriminator, TaskFailure, TaskId, TerminalState, Withheld,
         };
+        use crate::pipeline::{mutation_dispatch, summarize_mutation};
         use crate::plan::{MutationPlan, plan_default, task_root_name};
         use crate::process::{
             ArtifactCause, ArtifactRequest, Cancellation, ChildRequest, ChildResult, Completion,
@@ -4646,6 +4650,37 @@ mod tests {
         fn jobs() -> JobLimit {
             JobLimit::new(NonZeroUsize::new(2).expect("two is non-zero"))
                 .expect("the job limit must build")
+        }
+
+        fn mutation_snapshot(
+            workspace: &Path,
+            owned: &Path,
+            checkout: ObjectId,
+        ) -> RepositorySnapshot {
+            let root = AbsolutePath::parse(
+                workspace
+                    .to_str()
+                    .expect("the workspace path must be UTF-8"),
+            )
+            .expect("the workspace path must parse");
+            let owned_root =
+                AbsolutePath::parse(owned.to_str().expect("the owned root path must be UTF-8"))
+                    .expect("the owned root path must parse");
+            RepositorySnapshot::new(
+                root,
+                checkout,
+                checkout,
+                Subdirectory::Root,
+                BuildConfiguration {
+                    target: TargetTriple::parse("aarch64-apple-darwin")
+                        .expect("the target triple must parse"),
+                    profile: Profile::Test,
+                    features: FeatureSelection::Default,
+                },
+                BTreeSet::from([owned_root]),
+                mutation_versions(),
+            )
+            .expect("the mutation snapshot must build")
         }
 
         fn probes(reports: &[(ToolName, &str)]) -> ToolVersions {
@@ -4863,6 +4898,160 @@ mod tests {
                     .checked_add(outcome_bytes)
                     .expect("the invocation byte charge must fit")
             );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        #[expect(
+            clippy::panic,
+            clippy::too_many_lines,
+            reason = "the real affine projection oracle asserts one closed end-to-end state"
+        )]
+        fn projects_one_completed_run_without_discarding_its_authority() {
+            let workspace = cargo_alias_workspace();
+            let (owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture_on(&targets, &executor, workspace.path());
+            let expected_tree = plan.selections().source().attributed().after_tree();
+            let snapshot = mutation_snapshot(workspace.path(), owned.path(), expected_tree);
+            let expected_tasks = plan
+                .plan()
+                .tasks()
+                .iter()
+                .map(|task| task.id().clone())
+                .collect::<Vec<_>>();
+            let run = MutationRunner::new(plan, executor)
+                .expect("the listing executor must bind the mutation run")
+                .execute()
+                .expect("the sealed mutation run must complete");
+            let output = match &run
+                .analyses()
+                .first()
+                .expect("one analysis must complete")
+                .evidence
+            {
+                AnalysisEvidence::Completed {
+                    execution: Execution::Completed { result, .. },
+                    ..
+                } => result.request().output().clone(),
+                AnalysisEvidence::Empty { .. }
+                | AnalysisEvidence::Completed {
+                    execution: Execution::Empty { .. },
+                    ..
+                } => panic!("the selected task must retain completed evidence"),
+            };
+
+            let dispatch = mutation_dispatch(run);
+            let expected_outcomes = dispatch.outcomes().to_vec();
+            let expected_reports = dispatch.reports();
+
+            assert_eq!(dispatch.after_tree(), expected_tree);
+            assert_eq!(
+                dispatch.tasks().iter().map(Task::id).collect::<Vec<_>>(),
+                expected_tasks.iter().collect::<Vec<_>>()
+            );
+            assert_eq!(dispatch.outcomes().len(), expected_tasks.len());
+            assert_eq!(expected_reports.len(), expected_tasks.len());
+            assert_eq!(dispatch.reports(), expected_reports);
+            let retained = dispatch
+                .completed_run()
+                .expect("the completed projection must retain its invocation");
+            assert!(retained.executor().owns(&output));
+            assert_eq!(
+                match &retained
+                    .analyses()
+                    .first()
+                    .expect("one retained analysis must exist")
+                    .evidence
+                {
+                    AnalysisEvidence::Completed {
+                        execution: Execution::Completed { result, .. },
+                        ..
+                    } => result
+                        .artifact()
+                        .reader()
+                        .stream_position()
+                        .expect("the retained reader position must remain available"),
+                    AnalysisEvidence::Empty { .. }
+                    | AnalysisEvidence::Completed {
+                        execution: Execution::Empty { .. },
+                        ..
+                    } => panic!("the selected task must retain completed evidence"),
+                },
+                0
+            );
+
+            let summarized = summarize_mutation(snapshot, dispatch)
+                .expect("the retained mutation projection must summarize");
+            let expected_human = format!(
+                "rust-test-isolator: mutation after tree {expected_tree} produced {} report(s) for {} task(s)\n{}",
+                expected_reports.len(),
+                expected_tasks.len(),
+                expected_reports
+                    .iter()
+                    .map(super::super::TaskReport::human)
+                    .collect::<Vec<_>>()
+                    .concat()
+            );
+            let (summary, human) = summarized.into_render_parts();
+
+            assert_eq!(summary.mode(), Mode::Mutation);
+            assert_eq!(
+                summary.outcomes().collect::<Vec<_>>(),
+                expected_outcomes.iter().collect::<Vec<_>>()
+            );
+            assert_eq!(human, expected_human);
+            assert_eq!(
+                ExitStatus::of_summary(&summary, InputStability::Stable),
+                ExitStatus::Success
+            );
+            assert_eq!(
+                ExitStatus::of_summary(&summary, InputStability::Drifted),
+                ExitStatus::Failed(FailureClass::Repository)
+            );
+            let events = Run::new(
+                Selector::parse("HEAD").expect("the selector must parse"),
+                RunOptions {
+                    jobs: jobs(),
+                    fail_fast: false,
+                },
+                summary,
+            )
+            .render()
+            .expect("the mutation JSONL must render");
+            let documents = events
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line)
+                        .expect("one mutation event must parse")
+                })
+                .collect::<Vec<_>>();
+            let observed_events = documents
+                .iter()
+                .filter_map(|document| document.get("event"))
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>();
+            let observed_tasks = documents
+                .iter()
+                .take(expected_tasks.len())
+                .filter_map(|document| document.get("task_id"))
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>();
+            let expected_task_names = expected_tasks
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+
+            assert_eq!(
+                observed_events,
+                [
+                    vec!["task_observation"; expected_tasks.len()],
+                    vec!["run_summary"],
+                ]
+                .concat()
+            );
+            assert_eq!(observed_tasks, expected_task_names);
         }
 
         #[cfg(unix)]
@@ -5495,6 +5684,8 @@ mod tests {
                 JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 true,
             );
+            let expected_tree = plan.selections().source().attributed().after_tree();
+            let snapshot = mutation_snapshot(workspace.path(), owned.path(), expected_tree);
             let tasks = plan
                 .plan()
                 .tasks()
@@ -5544,6 +5735,25 @@ mod tests {
                     ))
                     .exists()
             );
+            let dispatch = mutation_dispatch(run);
+            let expected_human = format!(
+                "rust-test-isolator: mutation after tree {expected_tree} produced 1 report(s) for 2 task(s)\n{}",
+                reports
+                    .iter()
+                    .map(super::super::TaskReport::human)
+                    .collect::<Vec<_>>()
+                    .concat()
+            );
+            let summarized = summarize_mutation(snapshot, dispatch)
+                .expect("the fail-fast mutation projection must summarize");
+            let (summary, human) = summarized.into_render_parts();
+
+            assert_eq!(summary.count(), 2);
+            assert_eq!(human, expected_human);
+            assert_eq!(
+                ExitStatus::of_summary(&summary, InputStability::Stable),
+                ExitStatus::Failed(FailureClass::Verification)
+            );
         }
 
         #[cfg(unix)]
@@ -5557,7 +5767,7 @@ mod tests {
                 .replace("CaughtMutant", "MissedMutant");
             fs::write(workspace.path().join(".cargo/outcomes.json"), missed)
                 .expect("the missed outcome fixture must be writable");
-            let (_owned, executor) =
+            let (owned, executor) =
                 super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
             let targets = vec![target("double_until")];
             let plan = mutation_plan_fixture_on_with(
@@ -5567,6 +5777,8 @@ mod tests {
                 JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 false,
             );
+            let expected_tree = plan.selections().source().attributed().after_tree();
+            let snapshot = mutation_snapshot(workspace.path(), owned.path(), expected_tree);
             let expected = plan
                 .plan()
                 .tasks()
@@ -5596,6 +5808,32 @@ mod tests {
                     .map(super::super::Analysis::task)
                     .collect::<Vec<_>>(),
                 expected.iter().collect::<Vec<_>>()
+            );
+            let dispatch = mutation_dispatch(run);
+            let reports = dispatch.reports();
+            let expected_human = format!(
+                "rust-test-isolator: mutation after tree {expected_tree} produced 2 report(s) for 2 task(s)\n{}",
+                reports
+                    .iter()
+                    .map(super::super::TaskReport::human)
+                    .collect::<Vec<_>>()
+                    .concat()
+            );
+            let summarized = summarize_mutation(snapshot, dispatch)
+                .expect("the continuing mutation projection must summarize");
+            let (summary, human) = summarized.into_render_parts();
+
+            assert_eq!(human, expected_human);
+            assert!(summary.outcomes().all(|outcome| matches!(
+                outcome.state,
+                TerminalState::Failed {
+                    failure: TaskFailure::MutationFailures { .. },
+                    ..
+                }
+            )));
+            assert_eq!(
+                ExitStatus::of_summary(&summary, InputStability::Stable),
+                ExitStatus::Failed(FailureClass::Verification)
             );
         }
 

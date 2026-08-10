@@ -50,6 +50,7 @@
 use crate::adapters::coverage::{
     self as coverage_adapter, CoverageExecution, CoverageRunner, TaskReport,
 };
+use crate::adapters::mutation::{MutationRun, TaskReport as MutationTaskReport};
 use crate::adapters::nextest::{self, Context};
 use crate::cargo::{ModuleIndex, metadata};
 use crate::cli::Mode;
@@ -70,7 +71,7 @@ use crate::model::repository::{
     Subdirectory, TargetTriple, ToolName, ToolProbe, ToolVersions, Version,
 };
 use crate::model::selector::{self, ResolvedChange, Selector};
-use crate::model::task::{JobLimit, RunSummary, Task, TaskId, TaskOutcome, TerminalState};
+use crate::model::task::{self, JobLimit, RunSummary, Task, TaskId, TaskOutcome, TerminalState};
 use crate::plan::{self, CoveragePlan, Plan, plan_default, task_root_name};
 use crate::process::{
     Cancellation, ChildRequest, Completion, Executor, ProcessExecutor, StdoutCapture,
@@ -293,13 +294,121 @@ struct CoverageDispatch {
     reports: Vec<(TaskId, TaskReport)>,
 }
 
+/// One mutation invocation projected without copying its affine authority.
+#[derive(Debug)]
+pub(crate) enum MutationDispatch {
+    /// No mutation task was selected and no executor authority is needed.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "public mutation is not wired yet")
+    )]
+    Empty {
+        /// The exact after tree the empty selection addressed.
+        after_tree: ObjectId,
+    },
+    /// One completed invocation retains its sole root and budget authority.
+    Completed {
+        /// The sealed plan, outcomes, analyses, readers, executor, and budget.
+        run: Box<MutationRun>,
+    },
+}
+
+impl MutationDispatch {
+    /// Projects one completed invocation into the mode boundary.
+    #[inline]
+    #[must_use]
+    fn completed(run: MutationRun) -> Self {
+        Self::Completed { run: Box::new(run) }
+    }
+
+    /// The exact after tree every selected mutation task addressed.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn after_tree(&self) -> ObjectId {
+        match self {
+            Self::Empty { after_tree } => *after_tree,
+            Self::Completed { run } => run.plan().selections().source().attributed().after_tree(),
+        }
+    }
+
+    /// The exact canonical task identities from the sealed plan.
+    #[inline]
+    #[must_use]
+    pub(crate) fn tasks(&self) -> &[Task] {
+        match self {
+            Self::Empty { .. } => &[],
+            Self::Completed { run } => run.plan().plan().tasks(),
+        }
+    }
+
+    /// Every terminal task in canonical plan order.
+    #[inline]
+    #[must_use]
+    pub(crate) fn outcomes(&self) -> &[TaskOutcome] {
+        match self {
+            Self::Empty { .. } => &[],
+            Self::Completed { run } => run.outcomes(),
+        }
+    }
+
+    /// Derives completed human reports without consuming retained evidence.
+    #[inline]
+    #[must_use]
+    pub(crate) fn reports(&self) -> Vec<MutationTaskReport> {
+        match self {
+            Self::Empty { .. } => Vec::new(),
+            Self::Completed { run } => run.reports(),
+        }
+    }
+
+    /// Borrows the completed affine invocation, when one exists.
+    #[inline]
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the later cleanup owner borrows the retained run")
+    )]
+    pub(crate) fn completed_run(&self) -> Option<&MutationRun> {
+        match self {
+            Self::Empty { .. } => None,
+            Self::Completed { run } => Some(run.as_ref()),
+        }
+    }
+}
+
+/// Projects one completed mutation invocation without opening a new authority.
+#[inline]
+#[must_use]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "public mutation is not wired yet")
+)]
+pub(crate) fn mutation_dispatch(run: MutationRun) -> MutationDispatch {
+    MutationDispatch::completed(run)
+}
+
+/// Validates one mutation projection while retaining its affine dispatch.
+#[inline]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "public mutation is not wired yet")
+)]
+pub(crate) fn summarize_mutation(
+    snapshot: RepositorySnapshot,
+    dispatch: MutationDispatch,
+) -> Result<ModeSummary, Error> {
+    ModeSummary::new(snapshot, ModeDispatch::Mutation(dispatch))
+}
+
 /// The complete terminal evidence produced by one verification mode.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 enum ModeDispatch {
     /// Default isolated nextest outcomes.
     Test(Vec<TaskOutcome>),
     /// Coverage outcomes with their exact reports and captured tree.
     Coverage(CoverageDispatch),
+    /// Mutation outcomes retaining their sole invocation authority.
+    Mutation(MutationDispatch),
 }
 
 impl ModeDispatch {
@@ -314,13 +423,14 @@ impl ModeDispatch {
         match self {
             Self::Test(outcomes) => outcomes,
             Self::Coverage(dispatch) => &dispatch.outcomes,
+            Self::Mutation(dispatch) => dispatch.outcomes(),
         }
     }
 }
 
 /// A canonical run summary with any mode-specific human evidence.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ModeSummary {
+#[derive(Debug)]
+pub(crate) enum ModeSummary {
     /// Default test evidence needs no additional human report.
     Test(RunSummary),
     /// Coverage evidence retains its captured tree and task reports.
@@ -334,12 +444,19 @@ enum ModeSummary {
         /// Completed human reports in canonical task order.
         reports: Vec<(TaskId, TaskReport)>,
     },
+    /// Mutation evidence retains its sole affine dispatch authority.
+    Mutation {
+        /// The validated structured summary used for JSONL and status.
+        summary: RunSummary,
+        /// The exact invocation authority from which projection is derived.
+        dispatch: MutationDispatch,
+    },
 }
 
 impl ModeSummary {
     /// Composes one canonical summary without discarding human evidence.
-    fn new(snapshot: RepositorySnapshot, dispatch: ModeDispatch) -> Result<Self, Error> {
-        match dispatch {
+    fn new(snapshot: RepositorySnapshot, mode_dispatch: ModeDispatch) -> Result<Self, Error> {
+        match mode_dispatch {
             ModeDispatch::Test(outcomes) => RunSummary::new(snapshot, Mode::Test, outcomes)
                 .map(Self::Test)
                 .map_err(|source| Error::Plan {
@@ -360,11 +477,16 @@ impl ModeSummary {
                 .map_err(|source| Error::Plan {
                     source: plan::Error::Model { source },
                 }),
+            ModeDispatch::Mutation(dispatch) => {
+                let summary =
+                    RunSummary::new(snapshot, Mode::Mutation, dispatch.outcomes().to_vec());
+                mutation_mode_summary(dispatch, summary)
+            }
         }
     }
 
     /// Separates deterministic JSONL input from human standard error.
-    fn into_render_parts(self) -> (RunSummary, String) {
+    pub(crate) fn into_render_parts(self) -> (RunSummary, String) {
         match self {
             Self::Test(summary) => (summary, String::new()),
             Self::Coverage {
@@ -384,8 +506,33 @@ impl ModeSummary {
                 }
                 (summary, human)
             }
+            Self::Mutation { summary, dispatch } => {
+                let reports = dispatch.reports();
+                let mut human = format!(
+                    "rust-test-isolator: mutation after tree {} produced {} report(s) for {} task(s)\n",
+                    dispatch.after_tree(),
+                    reports.len(),
+                    dispatch.tasks().len()
+                );
+                for report in reports {
+                    human.push_str(&report.human());
+                }
+                (summary, human)
+            }
         }
     }
+}
+
+/// Retains one mutation dispatch beside its independently validated summary.
+fn mutation_mode_summary(
+    dispatch: MutationDispatch,
+    summary_result: Result<RunSummary, task::Error>,
+) -> Result<ModeSummary, Error> {
+    summary_result
+        .map(|summary| ModeSummary::Mutation { summary, dispatch })
+        .map_err(|source| Error::Plan {
+            source: plan::Error::Model { source },
+        })
 }
 
 /// The command-line inputs one invocation runs under.
@@ -2119,7 +2266,7 @@ mod tests {
                 )
                 .expect("the empty test plan must dispatch");
 
-                assert_eq!(dispatch, ModeDispatch::Test(Vec::new()));
+                assert!(matches!(&dispatch, ModeDispatch::Test(outcomes) if outcomes.is_empty()));
                 assert!(dispatch.outcomes().is_empty());
 
                 let summarized = mode_summary(
@@ -2163,13 +2310,14 @@ mod tests {
                 )
                 .expect("the empty coverage plan must dispatch");
 
-                let expected = ModeDispatch::Coverage(super::super::CoverageDispatch {
-                    after_tree: captured.snapshot().after_tree(),
-                    tasks: Vec::new(),
-                    outcomes: Vec::new(),
-                    reports: Vec::new(),
-                });
-                assert_eq!(dispatch, expected);
+                assert!(matches!(
+                    &dispatch,
+                    ModeDispatch::Coverage(coverage)
+                        if coverage.after_tree == captured.snapshot().after_tree()
+                            && coverage.tasks.is_empty()
+                            && coverage.outcomes.is_empty()
+                            && coverage.reports.is_empty()
+                ));
                 assert!(dispatch.outcomes().is_empty());
 
                 let summarized = mode_summary(
@@ -2342,16 +2490,20 @@ mod tests {
     }
 
     mod mode_summary_new {
-        use super::super::{CoverageDispatch, Error, ModeDispatch, ModeSummary};
+        use super::super::{
+            CoverageDispatch, Error, ModeDispatch, ModeSummary, MutationDispatch,
+            mutation_mode_summary, summarize_mutation,
+        };
         use super::coverage_dispatch::versions;
         use super::verified_coverage::{
             contract_inventory, summary_snapshot, with_changed_discovery,
         };
         use crate::adapters::coverage::TaskReport;
+        use crate::cli::Mode;
         use crate::contracts::map::map_all;
         use crate::model::repository::{AbsolutePath, RepositorySnapshot};
         use crate::model::task::{
-            CoverageClaim, JobLimit, Observation, Task, TaskOutcome, TerminalState, Withheld,
+            self, CoverageClaim, JobLimit, Observation, Task, TaskOutcome, TerminalState, Withheld,
         };
         use crate::plan::{self, plan_coverage, plan_default};
         use core::num::NonZeroUsize;
@@ -2479,6 +2631,60 @@ mod tests {
                 assert!(human.contains("produced 1 report(s) for 1 task(s)"));
                 assert!(human.contains("coverage command cargo llvm-cov --branch"));
                 assert!(human.contains("coverage report /owned/unit/report/coverage.json"));
+            });
+        }
+
+        #[test]
+        fn retains_an_empty_mutation_projection_without_executor_authority() {
+            with_tasks(|_test, _coverage, snapshot| {
+                let after_tree = snapshot.checkout();
+                let dispatch = MutationDispatch::Empty { after_tree };
+                assert!(dispatch.completed_run().is_none());
+                assert!(
+                    ModeDispatch::Mutation(MutationDispatch::Empty { after_tree })
+                        .outcomes()
+                        .is_empty()
+                );
+
+                let summarized = summarize_mutation(snapshot, dispatch)
+                    .expect("the empty mutation projection must summarize");
+                let (summary, human) = summarized.into_render_parts();
+
+                assert_eq!(summary.mode(), Mode::Mutation);
+                assert_eq!(summary.count(), 0);
+                assert_eq!(
+                    human,
+                    format!(
+                        "rust-test-isolator: mutation after tree {after_tree} produced 0 \
+                         report(s) for 0 task(s)\n"
+                    )
+                );
+            });
+        }
+
+        #[test]
+        fn retains_a_mutation_summary_validation_refusal() {
+            with_tasks(|_test, _coverage, snapshot| {
+                let dispatch = MutationDispatch::Empty {
+                    after_tree: snapshot.checkout(),
+                };
+
+                let error = mutation_mode_summary(
+                    dispatch,
+                    Err(task::Error::Empty {
+                        domain: "injected mutation summary",
+                    }),
+                )
+                .expect_err("a mutation summary model refusal must propagate");
+
+                assert!(matches!(
+                    error,
+                    Error::Plan {
+                        source: plan::Error::Model {
+                            source: task::Error::Empty { .. },
+                        },
+                    }
+                ));
             });
         }
     }

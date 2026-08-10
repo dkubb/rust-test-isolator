@@ -297,7 +297,6 @@ impl CoveragePlan {
 ///
 /// The initial listing, global proof, and every nonempty target proof bind
 /// later outcome execution to the same executor, root, and aggregate budget.
-#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct MutationPlan {
     /// The independently classed tasks and scheduling policy.
