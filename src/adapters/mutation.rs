@@ -695,12 +695,8 @@ pub struct ExecutionInput<'plan> {
 }
 
 /// The raw evidence from one planned mutation task.
-#[expect(
-    clippy::exhaustive_enums,
-    reason = "an empty set or completed child exhausts pre-judgment execution"
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Execution {
+enum Execution {
     /// A proven empty candidate set starts no child.
     Empty {
         /// The exact planned task that had no candidates.
@@ -719,6 +715,50 @@ pub enum Execution {
         /// The bounded raw outcome document, before schema parsing.
         outcomes: Box<[u8]>,
     },
+}
+
+/// One planned class bound to its raw, parsed, and judged evidence.
+///
+/// This carrier deliberately does not implement [`Clone`]. Its sole
+/// constructor verifies the exact originating task before admitting
+/// either the empty or completed evidence path.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+pub(crate) struct Analysis {
+    task: TaskId,
+    evidence: AnalysisEvidence,
+    report: ClassReport,
+}
+
+/// The evidence retained by one sealed task analysis.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+enum AnalysisEvidence {
+    Empty {
+        execution: Execution,
+    },
+    Completed {
+        execution: Execution,
+        outcomes: Outcomes,
+        accounted: AccountedOutcomes,
+    },
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+impl Analysis {
+    /// The exact unit or property task that owns every retained value.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn task(&self) -> &TaskId {
+        &self.task
+    }
+
+    /// Whether this exact task class passed its mutation policy.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn passed(&self) -> bool {
+        self.report.passed()
+    }
 }
 
 impl ExecutionInput<'_> {
@@ -783,7 +823,7 @@ impl ExecutionInput<'_> {
     /// read.
     #[inline]
     #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
-    pub(crate) fn run(
+    fn run(
         &self,
         executor: &dyn Executor,
         workspace: &AbsolutePath,
@@ -816,6 +856,61 @@ impl ExecutionInput<'_> {
             result,
             path,
             outcomes,
+        })
+    }
+
+    /// Runs and analyzes this exact sealed plan input without exposing
+    /// raw execution evidence for another module to re-pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when execution, parsing, accounting, or
+    /// judgment cannot preserve the planned task guarantees.
+    #[inline]
+    #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+    pub(crate) fn run_and_analyze(
+        &self,
+        executor: &dyn Executor,
+        workspace: &AbsolutePath,
+        owned: &AbsolutePath,
+    ) -> Result<Analysis, Error> {
+        let execution = self.run(executor, workspace, owned)?;
+        self.analyze(execution)
+    }
+
+    /// Seals raw execution, total accounting, and verdict to this task.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the execution belongs to another task or
+    /// its outcome evidence cannot be parsed, accounted, or judged.
+    #[inline]
+    #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+    fn analyze(&self, execution: Execution) -> Result<Analysis, Error> {
+        let expected = self.task.id();
+        let parsed = parse_outcomes(expected, &execution)?;
+        let (evidence, report) = match parsed {
+            None => (
+                AnalysisEvidence::Empty { execution },
+                judge_empty(self.selection)?,
+            ),
+            Some(outcomes) => {
+                let accounted = account(self.selection, &outcomes)?;
+                let report = judge(&accounted);
+                (
+                    AnalysisEvidence::Completed {
+                        execution,
+                        outcomes,
+                        accounted,
+                    },
+                    report,
+                )
+            }
+        };
+        Ok(Analysis {
+            task: expected.clone(),
+            evidence,
+            report,
         })
     }
 }
@@ -1253,12 +1348,8 @@ pub fn parse(json: &str) -> Result<Vec<Candidate>, Error> {
 }
 
 /// One closed cargo-mutants 27.1.0 outcome state.
-#[expect(
-    clippy::exhaustive_enums,
-    reason = "the version pin closes the observed outcome vocabulary"
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-pub enum OutcomeSummary {
+enum OutcomeSummary {
     /// The unmutated baseline passed.
     Success,
     /// The selected tests caught the mutant.
@@ -1271,9 +1362,18 @@ pub enum OutcomeSummary {
     Unviable,
 }
 
+/// One closed mutant-only state after baseline validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MutantSummary {
+    Caught,
+    Missed,
+    TimedOut,
+    Unviable,
+}
+
 /// One baseline or structured mutant outcome before total accounting.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Outcome {
+struct Outcome {
     candidate: Option<CandidateProjection>,
     summary: OutcomeSummary,
 }
@@ -1282,21 +1382,21 @@ impl Outcome {
     /// The structured mutant, absent only for the baseline.
     #[inline]
     #[must_use]
-    pub const fn candidate(&self) -> Option<&CandidateProjection> {
+    const fn candidate(&self) -> Option<&CandidateProjection> {
         self.candidate.as_ref()
     }
 
     /// The tool-reported state.
     #[inline]
     #[must_use]
-    pub const fn summary(&self) -> OutcomeSummary {
+    const fn summary(&self) -> OutcomeSummary {
         self.summary
     }
 }
 
 /// One structurally valid pinned outcome document.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Outcomes {
+struct Outcomes {
     items: Vec<Outcome>,
     total_mutants: u64,
     success: u64,
@@ -1308,14 +1408,14 @@ pub struct Outcomes {
 
 /// One explicitly identified accounted candidate and its state.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AccountedOutcome {
+struct AccountedOutcome {
     candidate: CandidateProjection,
-    summary: OutcomeSummary,
+    summary: MutantSummary,
 }
 
 /// One outcome per selected candidate in canonical name order.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AccountedOutcomes {
+struct AccountedOutcomes {
     entries: Vec<AccountedOutcome>,
 }
 
@@ -1323,7 +1423,7 @@ impl AccountedOutcomes {
     /// The identified states in canonical selected-name order.
     #[inline]
     #[must_use]
-    pub fn entries(&self) -> &[AccountedOutcome] {
+    fn entries(&self) -> &[AccountedOutcome] {
         &self.entries
     }
 }
@@ -1332,14 +1432,14 @@ impl AccountedOutcome {
     /// The exact structured candidate this state accounts for.
     #[inline]
     #[must_use]
-    pub const fn candidate(&self) -> &CandidateProjection {
+    const fn candidate(&self) -> &CandidateProjection {
         &self.candidate
     }
 
     /// The candidate's tool-reported state.
     #[inline]
     #[must_use]
-    pub const fn summary(&self) -> OutcomeSummary {
+    const fn summary(&self) -> MutantSummary {
         self.summary
     }
 }
@@ -1347,7 +1447,7 @@ impl AccountedOutcome {
 /// One private mutation-class verdict with located evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(test), expect(dead_code, reason = "sealed by a later atom"))]
-pub(crate) struct ClassReport {
+struct ClassReport {
     caught: Vec<CandidateProjection>,
     missed: Vec<CandidateProjection>,
     timed_out: Vec<CandidateProjection>,
@@ -1359,14 +1459,14 @@ impl ClassReport {
     /// Whether this class has no survivor or timeout failure.
     #[inline]
     #[must_use]
-    pub(crate) const fn passed(&self) -> bool {
+    const fn passed(&self) -> bool {
         self.missed.is_empty() && self.timed_out.is_empty()
     }
 
     /// Caught, missed, timed-out, and unviable counts.
     #[inline]
     #[must_use]
-    pub(crate) const fn counts(&self) -> (usize, usize, usize, usize) {
+    const fn counts(&self) -> (usize, usize, usize, usize) {
         (
             self.caught.len(),
             self.missed.len(),
@@ -1378,33 +1478,30 @@ impl ClassReport {
     /// Surviving mutants that fail this class.
     #[inline]
     #[must_use]
-    pub(crate) fn missed(&self) -> &[CandidateProjection] {
+    fn missed(&self) -> &[CandidateProjection] {
         &self.missed
     }
 
     /// Timed-out mutants that fail this class.
     #[inline]
     #[must_use]
-    pub(crate) fn timed_out(&self) -> &[CandidateProjection] {
+    fn timed_out(&self) -> &[CandidateProjection] {
         &self.timed_out
     }
 
     /// Non-gating unviable mutants retained for later reporting.
     #[inline]
     #[must_use]
-    pub(crate) fn unviable(&self) -> &[CandidateProjection] {
+    fn unviable(&self) -> &[CandidateProjection] {
         &self.unviable
     }
 }
 
 /// Applies the ratified policy to one totally accounted class.
 ///
-/// # Errors
-///
-/// Returns an error if a baseline-only state escaped accounting.
 #[inline]
 #[cfg_attr(not(test), expect(dead_code, reason = "sealed by a later atom"))]
-pub(crate) fn judge(accounted: &AccountedOutcomes) -> Result<ClassReport, Error> {
+fn judge(accounted: &AccountedOutcomes) -> ClassReport {
     let mut report = ClassReport {
         caught: Vec::new(),
         missed: Vec::new(),
@@ -1414,16 +1511,34 @@ pub(crate) fn judge(accounted: &AccountedOutcomes) -> Result<ClassReport, Error>
     for entry in accounted.entries() {
         let candidate = entry.candidate().clone();
         match entry.summary() {
-            OutcomeSummary::CaughtMutant => report.caught.push(candidate),
-            OutcomeSummary::MissedMutant => report.missed.push(candidate),
-            OutcomeSummary::Timeout => report.timed_out.push(candidate),
-            OutcomeSummary::Unviable => report.unviable.push(candidate),
-            OutcomeSummary::Success => {
-                return Err(accounting("an accounted mutant retained Success"));
-            }
+            MutantSummary::Caught => report.caught.push(candidate),
+            MutantSummary::Missed => report.missed.push(candidate),
+            MutantSummary::TimedOut => report.timed_out.push(candidate),
+            MutantSummary::Unviable => report.unviable.push(candidate),
         }
     }
-    Ok(report)
+    report
+}
+
+/// Produces the vacuous zero-mutant report only for an empty proof.
+///
+/// # Errors
+///
+/// Returns an error if the target proof contains any candidate.
+#[inline]
+#[cfg_attr(not(test), expect(dead_code, reason = "sealed by a later atom"))]
+fn judge_empty(selection: &TargetSelection) -> Result<ClassReport, Error> {
+    if !selection.names().is_empty() || selection.proof().is_some() {
+        return Err(accounting(
+            "only an empty target proof has an empty verdict",
+        ));
+    }
+    Ok(ClassReport {
+        caught: Vec::new(),
+        missed: Vec::new(),
+        timed_out: Vec::new(),
+        unviable: Vec::new(),
+    })
 }
 
 /// Accounts every structured outcome against one target proof.
@@ -1433,10 +1548,7 @@ pub(crate) fn judge(accounted: &AccountedOutcomes) -> Result<ClassReport, Error>
 /// Returns an error unless the document is a closed total partition
 /// of the selected candidate projections.
 #[inline]
-pub fn account(
-    selection: &TargetSelection,
-    outcomes: &Outcomes,
-) -> Result<AccountedOutcomes, Error> {
+fn account(selection: &TargetSelection, outcomes: &Outcomes) -> Result<AccountedOutcomes, Error> {
     let proof = selection.proof().ok_or_else(|| Error::OutcomeAccounting {
         detail: "an empty candidate set has no outcome document".to_owned(),
     })?;
@@ -1472,22 +1584,22 @@ pub fn account(
                 candidate.name()
             )));
         };
-        if slot.replace(outcome.summary()).is_some() {
-            return Err(accounting(&format!(
-                "selected candidate `{}` has multiple outcomes",
-                candidate.name()
-            )));
-        }
-        match outcome.summary() {
-            OutcomeSummary::CaughtMutant
-            | OutcomeSummary::MissedMutant
-            | OutcomeSummary::Timeout
-            | OutcomeSummary::Unviable => {}
+        let summary = match outcome.summary() {
+            OutcomeSummary::CaughtMutant => MutantSummary::Caught,
+            OutcomeSummary::MissedMutant => MutantSummary::Missed,
+            OutcomeSummary::Timeout => MutantSummary::TimedOut,
+            OutcomeSummary::Unviable => MutantSummary::Unviable,
             OutcomeSummary::Success => {
                 return Err(accounting(
                     "a mutant reported the baseline-only Success state",
                 ));
             }
+        };
+        if slot.replace(summary).is_some() {
+            return Err(accounting(&format!(
+                "selected candidate `{}` has multiple outcomes",
+                candidate.name()
+            )));
         }
     }
     let baseline = outcomes
@@ -1539,12 +1651,12 @@ fn accounting(detail: &str) -> Error {
 }
 
 /// Counts each closed mutant state in report order.
-fn count_summaries(summaries: &[Option<OutcomeSummary>]) -> [usize; 4] {
+fn count_summaries(summaries: &[Option<MutantSummary>]) -> [usize; 4] {
     [
-        OutcomeSummary::CaughtMutant,
-        OutcomeSummary::MissedMutant,
-        OutcomeSummary::Timeout,
-        OutcomeSummary::Unviable,
+        MutantSummary::Caught,
+        MutantSummary::Missed,
+        MutantSummary::TimedOut,
+        MutantSummary::Unviable,
     ]
     .map(|state| {
         summaries
@@ -1565,7 +1677,7 @@ fn count_summaries(summaries: &[Option<OutcomeSummary>]) -> [usize; 4] {
 /// Returns an error for unknown fields, states, shapes, versions, or
 /// invalid structured candidate evidence.
 #[inline]
-pub fn parse_outcomes(expected: &TaskId, execution: &Execution) -> Result<Option<Outcomes>, Error> {
+fn parse_outcomes(expected: &TaskId, execution: &Execution) -> Result<Option<Outcomes>, Error> {
     let found = match execution {
         Execution::Empty { task } => task,
         Execution::Completed { task, .. } => task.as_ref(),
@@ -1796,9 +1908,9 @@ struct RawPosition {
 )]
 mod tests {
     use super::{
-        AttributedListing, Candidate, Error as MutationError, Execution, OutcomeSummary,
-        RawCandidate, RawFunction, RawPosition, RawSpan, TargetSelections, account, attribute,
-        bind_execution_input, exact_regex, execution_input, list, parse, parse_outcomes,
+        AttributedListing, Candidate, Error as MutationError, Execution, MutantSummary,
+        OutcomeSummary, RawCandidate, RawFunction, RawPosition, RawSpan, TargetSelections, account,
+        attribute, bind_execution_input, exact_regex, execution_input, list, parse, parse_outcomes,
         prove_selection, prove_targets, read_outcomes, read_outcomes_with,
     };
     use crate::contracts::inventory::{SUPPORTED_RUNNER, parse as parse_inventory};
@@ -3019,12 +3131,14 @@ mod tests {
 
     mod plan_mutation {
         use super::super::{
-            AccountedOutcomes, CandidateProjection, ClassReport, Outcomes, TargetSelection, judge,
+            AccountedOutcomes, AnalysisEvidence, CandidateProjection, ClassReport, Outcomes,
+            TargetSelection, judge,
         };
         use super::{
-            Execution, MutationError, ONE_OUTCOME, OUTCOMES, OutcomeSummary, RefusingFake, RunFake,
-            account, bind_execution_input, contracts, execution_input, mutation_versions,
-            parse_outcomes, plan_mutation, read_outcomes, read_outcomes_with, selections, target,
+            Execution, MutantSummary, MutationError, ONE_OUTCOME, OUTCOMES, OutcomeSummary,
+            RefusingFake, RunFake, account, bind_execution_input, contracts, execution_input,
+            mutation_versions, parse_outcomes, plan_mutation, read_outcomes, read_outcomes_with,
+            selections, target,
         };
         use crate::contracts::map::ContractMap;
         use crate::contracts::public::{ContractPair, prefix_of};
@@ -3456,7 +3570,7 @@ mod tests {
             };
 
             assert_eq!(
-                input.run(&refusing, &workspace, &runnable_root),
+                input.run_and_analyze(&refusing, &workspace, &runnable_root),
                 Err(MutationError::Process { source })
             );
         }
@@ -3552,19 +3666,31 @@ mod tests {
                 Some(entry.candidate().name()),
                 selection.names().first().map(String::as_str)
             );
-            assert_eq!(entry.summary(), OutcomeSummary::CaughtMutant);
+            assert_eq!(entry.summary(), MutantSummary::Caught);
         }
 
         #[test]
         fn accounts_every_mutant_state() {
             let selection = selected_candidate();
             let cases = [
-                (OutcomeSummary::MissedMutant, [0, 1, 0, 0]),
-                (OutcomeSummary::Timeout, [0, 0, 1, 0]),
-                (OutcomeSummary::Unviable, [0, 0, 0, 1]),
+                (
+                    OutcomeSummary::MissedMutant,
+                    MutantSummary::Missed,
+                    [0, 1, 0, 0],
+                ),
+                (
+                    OutcomeSummary::Timeout,
+                    MutantSummary::TimedOut,
+                    [0, 0, 1, 0],
+                ),
+                (
+                    OutcomeSummary::Unviable,
+                    MutantSummary::Unviable,
+                    [0, 0, 0, 1],
+                ),
             ];
 
-            for (state, [caught, missed, timeout, unviable]) in cases {
+            for (state, expected, [caught, missed, timeout, unviable]) in cases {
                 let mut outcomes = parsed_outcomes(ONE_OUTCOME);
                 outcomes.items.get_mut(1).expect("the mutant").summary = state;
                 outcomes.caught = caught;
@@ -3577,7 +3703,7 @@ mod tests {
 
                 assert_eq!(
                     accounted.entries().first().expect("the outcome").summary(),
-                    state
+                    expected
                 );
             }
         }
@@ -3724,10 +3850,157 @@ mod tests {
         fn passes_a_fully_caught_private_class() {
             let accounted = accounted(ONE_OUTCOME);
 
-            let report = judge(&accounted).expect("the caught mutant must judge");
+            let report = judge(&accounted);
 
             assert!(report.passed());
             assert_eq!(report.counts(), (1, 0, 0, 0));
+        }
+
+        #[test]
+        fn seals_completed_evidence_behind_its_planned_task() {
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture(&targets);
+            let task = plan.plan().tasks().first().expect("the unit task");
+            let input = execution_input(&plan, task.id()).expect("the input must build");
+            let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
+            let owned = tempdir().expect("the owned root must build");
+            let owned_path =
+                AbsolutePath::parse(owned.path().to_str().expect("the root must be UTF-8"))
+                    .expect("the owned root must parse");
+            let path = owned
+                .path()
+                .join(task_root_name(task.id()))
+                .join("output/mutants.out/outcomes.json");
+            let executor = RunFake {
+                report: Some((path, ONE_OUTCOME.into())),
+                requests: RefCell::new(Vec::new()),
+                result: ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+            };
+
+            let analysis = input
+                .run_and_analyze(&executor, &workspace, &owned_path)
+                .expect("the exact completed task must seal");
+
+            assert_eq!(analysis.task(), task.id());
+            assert!(analysis.passed());
+            assert!(matches!(
+                &analysis.evidence,
+                AnalysisEvidence::Completed { .. }
+            ));
+            if let AnalysisEvidence::Completed {
+                execution,
+                outcomes,
+                accounted,
+            } = &analysis.evidence
+            {
+                assert!(matches!(execution, Execution::Completed { task: found, .. }
+                    if found.as_ref() == task.id()));
+                assert_eq!(outcomes.items.len(), 2);
+                assert_eq!(accounted.entries().len(), 1);
+            }
+            assert_eq!(executor.requests.borrow().len(), 1);
+        }
+
+        #[test]
+        fn refuses_to_repair_unit_evidence_to_a_property_task() {
+            let case = execution_case(
+                ReportFixture::Exact(ONE_OUTCOME.into()),
+                ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+            );
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture(&targets);
+            let property = plan.plan().tasks().get(1).expect("the property task");
+            let input = execution_input(&plan, property.id()).expect("the input must build");
+
+            let result = input.analyze(
+                case.execution
+                    .expect("the unit raw evidence must be retained"),
+            );
+
+            assert!(
+                matches!(result, Err(MutationError::OutcomeTask { expected, found })
+                if *expected == *property.id() && *found == case.task)
+            );
+        }
+
+        #[test]
+        fn refuses_non_total_evidence_inside_the_sealed_analysis() {
+            let document = String::from_utf8(ONE_OUTCOME.to_vec())
+                .expect("the fixture must be UTF-8")
+                .replace("\"caught\":1", "\"caught\":0");
+            let case = execution_case(
+                ReportFixture::Exact(document.into_bytes().into_boxed_slice()),
+                ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+            );
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture(&targets);
+            let task = plan.plan().tasks().first().expect("the unit task");
+            let input = execution_input(&plan, task.id()).expect("the input must build");
+
+            let result = input.analyze(case.execution.expect("the raw evidence must be retained"));
+
+            assert_eq!(
+                result,
+                Err(MutationError::OutcomeAccounting {
+                    detail: "reported counters differ from structured outcomes".to_owned()
+                })
+            );
+        }
+
+        #[test]
+        fn seals_an_empty_proof_without_starting_a_child() {
+            let targets = vec![target("double_until"), target("untouched")];
+            let plan = mutation_plan_fixture(&targets);
+            let task = plan.plan().tasks().get(2).expect("the empty unit task");
+            let input = execution_input(&plan, task.id()).expect("the input must build");
+            let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
+            let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+            let executor = RunFake {
+                report: None,
+                requests: RefCell::new(Vec::new()),
+                result: ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+            };
+
+            let analysis = input
+                .run_and_analyze(&executor, &workspace, &owned)
+                .expect("the empty task must seal");
+
+            assert_eq!(analysis.task(), task.id());
+            assert!(analysis.passed());
+            assert!(matches!(analysis.evidence, AnalysisEvidence::Empty { .. }));
+            assert!(executor.requests.borrow().is_empty());
+        }
+
+        #[test]
+        fn refuses_empty_execution_for_a_selected_proof() {
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture(&targets);
+            let task = plan.plan().tasks().first().expect("the selected unit task");
+            let input = execution_input(&plan, task.id()).expect("the input must build");
+            let execution = Execution::Empty {
+                task: task.id().clone(),
+            };
+
+            let result = input.analyze(execution);
+
+            assert_eq!(
+                result,
+                Err(MutationError::OutcomeAccounting {
+                    detail: "only an empty target proof has an empty verdict".to_owned(),
+                })
+            );
         }
 
         #[test]
@@ -3780,7 +4053,7 @@ mod tests {
                     .replace("CaughtMutant", summary);
                 let accounted = accounted(document.as_bytes());
 
-                let report = judge(&accounted).expect("the class must judge");
+                let report = judge(&accounted);
 
                 assert_eq!(report.passed(), passed, "case {name}");
                 assert_eq!(report.counts(), counts, "case {name}");
@@ -3792,25 +4065,6 @@ mod tests {
                     "case {name}"
                 );
             }
-        }
-
-        #[test]
-        fn refuses_a_baseline_state_inside_accounted_candidates() {
-            let mut accounted = accounted(ONE_OUTCOME);
-            accounted
-                .entries
-                .first_mut()
-                .expect("the accounted mutant")
-                .summary = OutcomeSummary::Success;
-
-            let result = judge(&accounted);
-
-            assert_eq!(
-                result,
-                Err(MutationError::OutcomeAccounting {
-                    detail: "an accounted mutant retained Success".to_owned(),
-                })
-            );
         }
 
         #[test]
