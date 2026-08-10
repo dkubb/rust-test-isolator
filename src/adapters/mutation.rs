@@ -1344,6 +1344,88 @@ impl AccountedOutcome {
     }
 }
 
+/// One private mutation-class verdict with located evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "sealed by a later atom"))]
+pub(crate) struct ClassReport {
+    caught: Vec<CandidateProjection>,
+    missed: Vec<CandidateProjection>,
+    timed_out: Vec<CandidateProjection>,
+    unviable: Vec<CandidateProjection>,
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "sealed by a later atom"))]
+impl ClassReport {
+    /// Whether this class has no survivor or timeout failure.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn passed(&self) -> bool {
+        self.missed.is_empty() && self.timed_out.is_empty()
+    }
+
+    /// Caught, missed, timed-out, and unviable counts.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn counts(&self) -> (usize, usize, usize, usize) {
+        (
+            self.caught.len(),
+            self.missed.len(),
+            self.timed_out.len(),
+            self.unviable.len(),
+        )
+    }
+
+    /// Surviving mutants that fail this class.
+    #[inline]
+    #[must_use]
+    pub(crate) fn missed(&self) -> &[CandidateProjection] {
+        &self.missed
+    }
+
+    /// Timed-out mutants that fail this class.
+    #[inline]
+    #[must_use]
+    pub(crate) fn timed_out(&self) -> &[CandidateProjection] {
+        &self.timed_out
+    }
+
+    /// Non-gating unviable mutants retained for later reporting.
+    #[inline]
+    #[must_use]
+    pub(crate) fn unviable(&self) -> &[CandidateProjection] {
+        &self.unviable
+    }
+}
+
+/// Applies the ratified policy to one totally accounted class.
+///
+/// # Errors
+///
+/// Returns an error if a baseline-only state escaped accounting.
+#[inline]
+#[cfg_attr(not(test), expect(dead_code, reason = "sealed by a later atom"))]
+pub(crate) fn judge(accounted: &AccountedOutcomes) -> Result<ClassReport, Error> {
+    let mut report = ClassReport {
+        caught: Vec::new(),
+        missed: Vec::new(),
+        timed_out: Vec::new(),
+        unviable: Vec::new(),
+    };
+    for entry in accounted.entries() {
+        let candidate = entry.candidate().clone();
+        match entry.summary() {
+            OutcomeSummary::CaughtMutant => report.caught.push(candidate),
+            OutcomeSummary::MissedMutant => report.missed.push(candidate),
+            OutcomeSummary::Timeout => report.timed_out.push(candidate),
+            OutcomeSummary::Unviable => report.unviable.push(candidate),
+            OutcomeSummary::Success => {
+                return Err(accounting("an accounted mutant retained Success"));
+            }
+        }
+    }
+    Ok(report)
+}
+
 /// Accounts every structured outcome against one target proof.
 ///
 /// # Errors
@@ -2936,7 +3018,9 @@ mod tests {
     }
 
     mod plan_mutation {
-        use super::super::{Outcomes, TargetSelection};
+        use super::super::{
+            AccountedOutcomes, CandidateProjection, ClassReport, Outcomes, TargetSelection, judge,
+        };
         use super::{
             Execution, MutationError, ONE_OUTCOME, OUTCOMES, OutcomeSummary, RefusingFake, RunFake,
             account, bind_execution_input, contracts, execution_input, mutation_versions,
@@ -3086,6 +3170,11 @@ mod tests {
             )
             .expect("the outcome schema must parse")
             .expect("the completed execution must have outcomes")
+        }
+
+        fn accounted(document: &[u8]) -> AccountedOutcomes {
+            account(&selected_candidate(), &parsed_outcomes(document))
+                .expect("the outcomes must account")
         }
 
         fn execution_case(report: ReportFixture, result: ChildResult) -> ExecutionCase {
@@ -3629,6 +3718,99 @@ mod tests {
                     format!("mutation outcome accounting failed: {detail}")
                 );
             }
+        }
+
+        #[test]
+        fn passes_a_fully_caught_private_class() {
+            let accounted = accounted(ONE_OUTCOME);
+
+            let report = judge(&accounted).expect("the caught mutant must judge");
+
+            assert!(report.passed());
+            assert_eq!(report.counts(), (1, 0, 0, 0));
+        }
+
+        #[test]
+        fn derives_each_private_class_policy_from_located_candidates() {
+            type Locate = for<'report> fn(&'report ClassReport) -> &'report [CandidateProjection];
+            type Case = (
+                &'static str,
+                &'static str,
+                &'static str,
+                &'static str,
+                bool,
+                (usize, usize, usize, usize),
+                Locate,
+            );
+            let cases: [Case; 3] = [
+                (
+                    "missed",
+                    "\"missed\":0",
+                    "\"missed\":1",
+                    "MissedMutant",
+                    false,
+                    (0, 1, 0, 0),
+                    ClassReport::missed,
+                ),
+                (
+                    "timeout",
+                    "\"timeout\":0",
+                    "\"timeout\":1",
+                    "Timeout",
+                    false,
+                    (0, 0, 1, 0),
+                    ClassReport::timed_out,
+                ),
+                (
+                    "unviable",
+                    "\"unviable\":0",
+                    "\"unviable\":1",
+                    "Unviable",
+                    true,
+                    (0, 0, 0, 1),
+                    ClassReport::unviable,
+                ),
+            ];
+
+            for (name, old_counter, new_counter, summary, passed, counts, locate) in cases {
+                let document = String::from_utf8(ONE_OUTCOME.to_vec())
+                    .expect("the fixture must be UTF-8")
+                    .replace("\"caught\":1", "\"caught\":0")
+                    .replace(old_counter, new_counter)
+                    .replace("CaughtMutant", summary);
+                let accounted = accounted(document.as_bytes());
+
+                let report = judge(&accounted).expect("the class must judge");
+
+                assert_eq!(report.passed(), passed, "case {name}");
+                assert_eq!(report.counts(), counts, "case {name}");
+                let located = locate(&report);
+                assert_eq!(located.len(), 1, "case {name}");
+                assert_eq!(
+                    located.first().map(CandidateProjection::name),
+                    Some("alpha/src/lib.rs:2:5: replace double_until -> u64 with 0"),
+                    "case {name}"
+                );
+            }
+        }
+
+        #[test]
+        fn refuses_a_baseline_state_inside_accounted_candidates() {
+            let mut accounted = accounted(ONE_OUTCOME);
+            accounted
+                .entries
+                .first_mut()
+                .expect("the accounted mutant")
+                .summary = OutcomeSummary::Success;
+
+            let result = judge(&accounted);
+
+            assert_eq!(
+                result,
+                Err(MutationError::OutcomeAccounting {
+                    detail: "an accounted mutant retained Success".to_owned(),
+                })
+            );
         }
 
         #[test]
