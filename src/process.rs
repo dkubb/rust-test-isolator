@@ -1903,10 +1903,6 @@ pub struct CompleteArtifact {
     /// The complete byte count written to the artifact.
     total_bytes: u64,
     /// The retained open handle that authorizes complete reads.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "mutation artifact parsing is a later atom")
-    )]
     reader: File,
 }
 
@@ -1939,10 +1935,6 @@ impl CompleteArtifact {
     /// The retained open handle for parsing complete bytes.
     #[inline]
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "mutation artifact parsing is a later atom")
-    )]
     pub(crate) const fn reader(&self) -> &File {
         &self.reader
     }
@@ -2027,6 +2019,13 @@ pub struct ProcessArtifactExecutor {
 }
 
 impl ProcessArtifactExecutor {
+    /// The Cargo environment confined beneath this executor's owned root.
+    #[inline]
+    #[must_use]
+    pub(crate) fn cargo_environment(&self) -> Vec<(String, String)> {
+        cargo_environment(&PathBuf::from(self.root.path.to_string()).join("target"))
+    }
+
     /// Opens one invocation-owned artifact root and starts an empty budget.
     ///
     /// # Errors
@@ -2039,6 +2038,13 @@ impl ProcessArtifactExecutor {
             root: OwnedArtifactRoot::open(root)?,
             budget: ArtifactBudget::new(aggregate_limit),
         })
+    }
+
+    /// The exact invocation-wide artifact allowance.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn aggregate_limit(&self) -> NonZeroU64 {
+        self.budget.limit
     }
 
     /// Binds one exact child and artifact path to this executor's root.

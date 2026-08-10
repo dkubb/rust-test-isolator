@@ -25,15 +25,17 @@ use crate::model::task::{
 };
 use crate::plan::{MutationPlan, task_root_name};
 use crate::process::{
-    self, ChildRequest, ChildResult, Completion, Executor, StdoutCapture, cargo_environment,
+    self, ArtifactExecutor, ArtifactRequest, ChildRequest, ChildResult, Completion, Executor,
+    OwnedArtifactPath, ProcessArtifactExecutor, StdoutCapture, cargo_environment,
 };
 use core::error;
 use core::fmt;
+use core::num::NonZeroU64;
 use serde::Deserialize;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Read as _};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 /// The program every cargo-mutants invocation runs through.
@@ -44,6 +46,12 @@ pub const STABLE_TOOLCHAIN: &str = "1.97.0";
 
 /// The explicit per-mutant test budget proven by the Stage 0 fixture.
 pub const MUTANT_TIMEOUT_SECONDS: u16 = 10;
+
+/// The complete-output limit for each cargo-mutants listing.
+pub const LISTING_ARTIFACT_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The invocation-wide allowance shared by all mutation listings.
+pub const LISTING_AGGREGATE_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The environment variable that pins the proven stable toolchain.
 pub const TOOLCHAIN_VARIABLE: &str = "RUSTUP_TOOLCHAIN";
@@ -56,6 +64,18 @@ pub const TOOLCHAIN_VARIABLE: &str = "RUSTUP_TOOLCHAIN";
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
+    /// One deterministic listing artifact projection is invalid.
+    ArtifactPath {
+        /// The exact path-model refusal.
+        detail: String,
+    },
+    /// The supplied executor has the wrong aggregate listing budget.
+    ArtifactBudget {
+        /// The required aggregate byte limit.
+        expected: u64,
+        /// The supplied aggregate byte limit.
+        found: u64,
+    },
     /// One candidate mapped to more than one target.
     Ambiguous {
         /// The candidate's exact cargo-mutants identity.
@@ -104,7 +124,7 @@ pub enum Error {
         /// Both bounded child streams.
         observation: Box<Observation>,
         /// The exact listing request.
-        request: Box<ChildRequest>,
+        request: Box<ArtifactRequest>,
     },
     /// Standard output did not match the pinned listing schema.
     Parse {
@@ -198,6 +218,13 @@ impl fmt::Display for Error {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ArtifactPath { detail } => {
+                write!(f, "mutation listing artifact path is invalid: {detail}")
+            }
+            Self::ArtifactBudget { expected, found } => write!(
+                f,
+                "mutation listing aggregate budget is {found} bytes, expected {expected}"
+            ),
             Self::Ambiguous { candidate } => {
                 write!(
                     f,
@@ -226,7 +253,7 @@ impl fmt::Display for Error {
                 write!(f, "mutation artifact topology is invalid: {detail}")
             }
             Self::Failed { exit, request, .. } => {
-                write!(f, "{} exited with {exit}", request.rendered())
+                write!(f, "{} exited with {exit}", request.child().rendered())
             }
             Self::Parse { detail } => write!(f, "cargo-mutants listing is invalid: {detail}"),
             Self::OutcomeParse { detail } => {
@@ -299,6 +326,8 @@ impl error::Error for Error {
         match self {
             Self::Process { source } => Some(source),
             Self::Ambiguous { .. }
+            | Self::ArtifactBudget { .. }
+            | Self::ArtifactPath { .. }
             | Self::Candidate { .. }
             | Self::ContractSelection { .. }
             | Self::Directory { .. }
@@ -441,15 +470,58 @@ fn escape(name: &str) -> String {
     escaped
 }
 
+/// Root-bound provenance for one complete listing artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ListingArtifact {
+    path: OwnedArtifactPath,
+    total_bytes: u64,
+}
+
+impl ListingArtifact {
+    /// The exact create-new path minted by the listing executor.
+    #[inline]
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "listing orchestration is a later atom")
+    )]
+    pub(crate) const fn path(&self) -> &OwnedArtifactPath {
+        &self.path
+    }
+
+    /// The complete byte count parsed from the retained reader.
+    #[inline]
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "listing orchestration is a later atom")
+    )]
+    pub(crate) const fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+}
+
 /// One successful exact listing with its complete child evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listing {
+    artifact: ListingArtifact,
     candidates: Vec<Candidate>,
-    request: ChildRequest,
+    request: ArtifactRequest,
     result: ChildResult,
 }
 
 impl Listing {
+    /// The root-bound complete-artifact provenance.
+    #[inline]
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "listing orchestration is a later atom")
+    )]
+    pub(crate) const fn artifact(&self) -> &ListingArtifact {
+        &self.artifact
+    }
+
     /// Candidates in cargo-mutants' reported order.
     #[inline]
     #[must_use]
@@ -460,7 +532,7 @@ impl Listing {
     /// The exact listing request.
     #[inline]
     #[must_use]
-    pub const fn request(&self) -> &ChildRequest {
+    pub const fn request(&self) -> &ArtifactRequest {
         &self.request
     }
 
@@ -1104,6 +1176,80 @@ pub fn attribute(
     })
 }
 
+/// The closed deterministic artifact name for one listing phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListingKind {
+    Initial,
+    Global,
+    Target { index: u32 },
+}
+
+impl ListingKind {
+    /// Narrows a machine-sized target position before any side effect.
+    fn target(index: usize) -> Result<Self, Error> {
+        let narrowed = u32::try_from(index).map_err(|source| Error::ArtifactPath {
+            detail: format!("target listing index {index} is invalid: {source}"),
+        })?;
+        Ok(Self::Target { index: narrowed })
+    }
+
+    /// Projects one closed kind into its canonical relative path.
+    fn relative(self) -> Result<RepositoryPath, Error> {
+        let path = match self {
+            Self::Initial => "mutation/listings/initial.json".to_owned(),
+            Self::Global => "mutation/listings/global.json".to_owned(),
+            Self::Target { index } => format!("mutation/listings/target-{index}.json"),
+        };
+        listing_path(&path)
+    }
+}
+
+/// Projects one listing path while retaining the exact model refusal.
+fn listing_path(path: &str) -> Result<RepositoryPath, Error> {
+    RepositoryPath::parse(path).map_err(|source| Error::ArtifactPath {
+        detail: source.to_string(),
+    })
+}
+
+/// Proves one configured listing limit is non-zero.
+fn listing_limit(value: u64) -> Result<NonZeroU64, Error> {
+    NonZeroU64::new(value).ok_or_else(|| Error::ArtifactPath {
+        detail: "the configured listing artifact limit is zero".to_owned(),
+    })
+}
+
+/// The private listing port implemented by the concrete production executor.
+trait ListingExecutor: ArtifactExecutor {
+    /// The exact aggregate allowance owned by this executor.
+    fn listing_aggregate_limit(&self) -> NonZeroU64;
+
+    /// Mints one request under this executor's own root token.
+    fn listing_request(
+        &self,
+        child: ChildRequest,
+        stdout: RepositoryPath,
+        limit: NonZeroU64,
+    ) -> ArtifactRequest;
+}
+
+impl ListingExecutor for ProcessArtifactExecutor {
+    #[inline]
+    fn listing_aggregate_limit(&self) -> NonZeroU64 {
+        self.aggregate_limit()
+    }
+
+    #[inline]
+    fn listing_request(
+        &self,
+        mut child: ChildRequest,
+        stdout: RepositoryPath,
+        limit: NonZeroU64,
+    ) -> ArtifactRequest {
+        child.environment = self.cargo_environment();
+        self.request(child, stdout, limit)
+    }
+}
+
 /// Proves an attributed candidate selection with a second exact list.
 ///
 /// # Errors
@@ -1112,7 +1258,16 @@ pub fn attribute(
 /// fails, or when the full candidate sets differ in any field.
 #[inline]
 pub fn prove_selection(
-    executor: &dyn Executor,
+    executor: &ProcessArtifactExecutor,
+    directory: &Path,
+    attributed: AttributedListing,
+) -> Result<Selection, Error> {
+    prove_selection_with(executor, directory, attributed)
+}
+
+/// Generic core retained only so deterministic fakes exercise projection.
+fn prove_selection_with(
+    executor: &dyn ListingExecutor,
     directory: &Path,
     attributed: AttributedListing,
 ) -> Result<Selection, Error> {
@@ -1136,6 +1291,7 @@ pub fn prove_selection(
             environment: Vec::new(),
             stdout_capture: StdoutCapture::Diagnostic,
         },
+        ListingKind::Global,
     )?;
     let intended = attributed
         .candidates()
@@ -1174,7 +1330,17 @@ pub fn prove_selection(
 /// or any target-specific candidate mismatch.
 #[inline]
 pub fn prove_targets(
-    executor: &dyn Executor,
+    executor: &ProcessArtifactExecutor,
+    directory: &Path,
+    source: Selection,
+    targets: &[TargetFunction],
+) -> Result<TargetSelections, Error> {
+    prove_targets_with(executor, directory, source, targets)
+}
+
+/// Generic core retained only so deterministic fakes exercise projection.
+fn prove_targets_with(
+    executor: &dyn ListingExecutor,
     directory: &Path,
     source: Selection,
     targets: &[TargetFunction],
@@ -1195,7 +1361,7 @@ pub fn prove_targets(
         }
     }
     let mut proven = Vec::with_capacity(targets.len());
-    for target in targets {
+    for (target_index, target) in targets.iter().enumerate() {
         let intended = source
             .attributed()
             .candidates()
@@ -1216,7 +1382,7 @@ pub fn prove_targets(
         }
         let name_refs = names.iter().map(String::as_str).collect::<Vec<_>>();
         let regex = render_exact_regex(&name_refs);
-        let proof = acquire(
+        let proof = acquire_target(
             executor,
             ChildRequest {
                 program: "cargo".to_owned(),
@@ -1231,6 +1397,7 @@ pub fn prove_targets(
                 environment: Vec::new(),
                 stdout_capture: StdoutCapture::Diagnostic,
             },
+            target_index,
         )?;
         let projected = proof
             .candidates()
@@ -1266,7 +1433,12 @@ pub fn prove_targets(
 /// Returns an error when the child cannot run, exits unsuccessfully,
 /// or reports a listing outside the pinned schema.
 #[inline]
-pub fn list(executor: &dyn Executor, directory: &Path) -> Result<Listing, Error> {
+pub fn list(executor: &ProcessArtifactExecutor, directory: &Path) -> Result<Listing, Error> {
+    list_with(executor, directory)
+}
+
+/// Generic core retained only so deterministic fakes exercise acquisition.
+fn list_with(executor: &dyn ListingExecutor, directory: &Path) -> Result<Listing, Error> {
     acquire(
         executor,
         ChildRequest {
@@ -1280,26 +1452,69 @@ pub fn list(executor: &dyn Executor, directory: &Path) -> Result<Listing, Error>
             environment: Vec::new(),
             stdout_capture: StdoutCapture::Diagnostic,
         },
+        ListingKind::Initial,
     )
 }
 
 /// Executes and projects one exact listing request.
-fn acquire(executor: &dyn Executor, request: ChildRequest) -> Result<Listing, Error> {
+fn acquire(
+    executor: &dyn ListingExecutor,
+    child: ChildRequest,
+    kind: ListingKind,
+) -> Result<Listing, Error> {
+    acquire_with(
+        executor,
+        child,
+        kind.relative(),
+        listing_limit(LISTING_ARTIFACT_LIMIT_BYTES),
+    )
+}
+
+/// Acquires one target listing after narrowing its machine-sized index.
+fn acquire_target(
+    executor: &dyn ListingExecutor,
+    child: ChildRequest,
+    index: usize,
+) -> Result<Listing, Error> {
+    acquire(executor, child, ListingKind::target(index)?)
+}
+
+/// Executes one listing from independently proven artifact inputs.
+fn acquire_with(
+    executor: &dyn ListingExecutor,
+    child: ChildRequest,
+    artifact_result: Result<RepositoryPath, Error>,
+    limit_result: Result<NonZeroU64, Error>,
+) -> Result<Listing, Error> {
+    let aggregate_limit = executor.listing_aggregate_limit().get();
+    if aggregate_limit != LISTING_AGGREGATE_LIMIT_BYTES {
+        return Err(Error::ArtifactBudget {
+            expected: LISTING_AGGREGATE_LIMIT_BYTES,
+            found: aggregate_limit,
+        });
+    }
+    let artifact = artifact_result?;
+    let limit = limit_result?;
+    let request = executor.listing_request(child, artifact, limit);
     let result = executor
-        .execute(&request)
+        .execute_artifact(&request)
         .map_err(|source| Error::Process { source })?;
-    if let Completion::Failed { exit } = result.completion {
+    if let Completion::Failed { exit } = result.child().completion {
         return Err(Error::Failed {
             exit,
-            observation: Box::new(result.observation),
+            observation: Box::new(result.child().observation.clone()),
             request: Box::new(request),
         });
     }
-    let candidates = parse(result.observation.stdout().retained())?;
+    let candidates = parse_reader(result.stdout().reader())?;
     Ok(Listing {
+        artifact: ListingArtifact {
+            path: request.stdout().clone(),
+            total_bytes: result.stdout().total_bytes(),
+        },
         candidates,
         request,
-        result,
+        result: result.child().clone(),
     })
 }
 
@@ -1311,7 +1526,12 @@ fn acquire(executor: &dyn Executor, request: ChildRequest) -> Result<Listing, Er
 /// any candidate violates the validated source model.
 #[inline]
 pub fn parse(json: &str) -> Result<Vec<Candidate>, Error> {
-    serde_json::from_str::<Vec<RawCandidate>>(json)
+    parse_reader(json.as_bytes())
+}
+
+/// Parses one listing from its complete retained reader capability.
+fn parse_reader(reader: impl Read) -> Result<Vec<Candidate>, Error> {
+    serde_json::from_reader::<_, Vec<RawCandidate>>(reader)
         .map_err(|source| Error::Parse {
             detail: source.to_string(),
         })?
@@ -1910,10 +2130,11 @@ struct RawPosition {
 )]
 mod tests {
     use super::{
-        AttributedListing, Candidate, Error as MutationError, Execution, OutcomeSummary,
-        RawCandidate, RawFunction, RawPosition, RawSpan, TargetSelections, account, attribute,
-        bind_execution_input, exact_regex, execution_input, gating_failures, list, parse,
-        parse_outcomes, prove_selection, prove_targets, read_outcomes, read_outcomes_with,
+        AttributedListing, Candidate, Error as MutationError, Execution, ListingExecutor,
+        OutcomeSummary, RawCandidate, RawFunction, RawPosition, RawSpan, TargetSelections, account,
+        attribute, bind_execution_input, exact_regex, execution_input, gating_failures,
+        list_with as list, parse, parse_outcomes, prove_selection_with as prove_selection,
+        prove_targets_with as prove_targets, read_outcomes, read_outcomes_with,
     };
     use crate::contracts::inventory::{SUPPORTED_RUNNER, parse as parse_inventory};
     use crate::contracts::map::{ContractMap, map_all};
@@ -1924,16 +2145,23 @@ mod tests {
         PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
     };
     use crate::model::repository::{
-        ObjectId, RepositoryPath, ToolName, ToolProbe, ToolVersions, Version,
+        AbsolutePath, ObjectId, RepositoryPath, ToolName, ToolProbe, ToolVersions, Version,
     };
-    use crate::model::task::{Capture, Observation};
+    use crate::model::task::{Capture, FailedExit, Observation};
     use crate::plan::plan_mutation;
-    use crate::process::{ChildRequest, ChildResult, Completion, Error, Executor};
+    use crate::process::{
+        ArtifactExecutor, ArtifactRequest, ArtifactResult, ChildRequest, ChildResult, Completion,
+        Error, Executor, ProcessArtifactExecutor, StdoutCapture,
+    };
     use core::cell::RefCell;
-    use core::num::NonZeroI32;
+    use core::num::{NonZeroI32, NonZeroU8, NonZeroU64};
     use core::slice::from_ref;
+    use std::env;
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
+    use tempfile::{TempDir, tempdir};
 
     const ATTRIBUTION_JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":1,"column":1},"end":{"line":3,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:2:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":2,"column":5},"end":{"line":2,"column":6}}}]"#;
     const JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":4,"column":1},"end":{"line":10,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:6:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":6,"column":5},"end":{"line":9,"column":10}}}]"#;
@@ -1975,10 +2203,29 @@ mod tests {
         use super::{Fake, MutationError, attributed, list};
         use crate::model::repository::RepositoryPath;
         use crate::model::task::{FailedExit, Observation};
-        use crate::process::{ChildRequest, Error as ProcessError, StdoutCapture};
-        use core::cell::RefCell;
+        use crate::process::Error as ProcessError;
         use core::num::NonZeroU8;
-        use std::path::{Path, PathBuf};
+        use std::path::Path;
+
+        #[test]
+        fn renders_listing_artifact_configuration_refusals() {
+            let path = MutationError::ArtifactPath {
+                detail: "reason".to_owned(),
+            };
+            let budget = MutationError::ArtifactBudget {
+                expected: 64,
+                found: 32,
+            };
+
+            assert_eq!(
+                path.to_string(),
+                "mutation listing artifact path is invalid: reason"
+            );
+            assert_eq!(
+                budget.to_string(),
+                "mutation listing aggregate budget is 32 bytes, expected 64"
+            );
+        }
 
         #[test]
         fn renders_an_invalid_candidate() {
@@ -2031,23 +2278,23 @@ mod tests {
 
         #[test]
         fn renders_an_unsuccessful_listing() {
+            let executor = Fake::new("[]");
+            let listing = list(&executor, Path::new("/workspace"))
+                .expect("the empty listing request must build");
             let error = MutationError::Failed {
                 exit: FailedExit::Code {
                     code: NonZeroU8::new(2).expect("the exit must be non-zero"),
                 },
                 observation: Box::new(Observation::blank()),
-                request: Box::new(ChildRequest {
-                    program: "cargo".to_owned(),
-                    arguments: vec!["mutants".to_owned(), "--list".to_owned()],
-                    directory: PathBuf::from("/workspace"),
-                    environment: Vec::new(),
-                    stdout_capture: StdoutCapture::Diagnostic,
-                }),
+                request: Box::new(listing.request().clone()),
             };
 
             let rendered = error.to_string();
 
-            assert_eq!(rendered, "cargo mutants --list exited with exit code 2");
+            assert_eq!(
+                rendered,
+                "cargo mutants --list --json exited with exit code 2"
+            );
         }
 
         #[test]
@@ -2124,14 +2371,8 @@ mod tests {
 
         #[test]
         fn renders_a_selection_projection_failure() {
-            let proof = list(
-                &Fake {
-                    output: "[]",
-                    requests: RefCell::new(Vec::new()),
-                },
-                Path::new("/workspace"),
-            )
-            .expect("the empty proof listing must build");
+            let proof = list(&Fake::new("[]"), Path::new("/workspace"))
+                .expect("the empty proof listing must build");
             let error = MutationError::Projection {
                 intended: Box::new(attributed()),
                 proof: Box::new(proof),
@@ -2158,14 +2399,8 @@ mod tests {
 
         #[test]
         fn renders_a_target_projection_failure() {
-            let proof = list(
-                &Fake {
-                    output: "[]",
-                    requests: RefCell::new(Vec::new()),
-                },
-                Path::new("/workspace"),
-            )
-            .expect("the empty proof listing must build");
+            let proof = list(&Fake::new("[]"), Path::new("/workspace"))
+                .expect("the empty proof listing must build");
             let error = MutationError::TargetProjection {
                 intended: vec!["candidate".to_owned()].into_boxed_slice(),
                 proof: Box::new(proof),
@@ -2260,25 +2495,129 @@ mod tests {
 
     #[derive(Debug)]
     struct Fake {
+        _fixture: TempDir,
+        owned: TempDir,
+        executor: ProcessArtifactExecutor,
+        exit: Option<NonZeroU8>,
         output: &'static str,
-        requests: RefCell<Vec<ChildRequest>>,
+        requests: RefCell<Vec<ArtifactRequest>>,
+        source: PathBuf,
+        stderr: &'static str,
+    }
+
+    impl Fake {
+        fn new(output: &'static str) -> Self {
+            Self::with_completion(output, "", None)
+        }
+
+        fn failed(output: &'static str, stderr: &'static str, exit: NonZeroU8) -> Self {
+            Self::with_completion(output, stderr, Some(exit))
+        }
+
+        fn with_completion(
+            output: &'static str,
+            stderr: &'static str,
+            exit: Option<NonZeroU8>,
+        ) -> Self {
+            Self::with_limit_and_completion(
+                output,
+                stderr,
+                exit,
+                super::LISTING_AGGREGATE_LIMIT_BYTES,
+            )
+        }
+
+        fn with_limit(output: &'static str, limit: u64) -> Self {
+            Self::with_limit_and_completion(output, "", None, limit)
+        }
+
+        fn with_limit_and_completion(
+            output: &'static str,
+            stderr: &'static str,
+            exit: Option<NonZeroU8>,
+            limit: u64,
+        ) -> Self {
+            let (owned, executor) = artifact_executor(limit);
+            let fixture = tempdir().expect("the listing fixture root must build");
+            let source = fixture.path().join("listing.json");
+            fs::write(&source, output).expect("the listing fixture must be writable");
+            Self {
+                _fixture: fixture,
+                owned,
+                executor,
+                exit,
+                output,
+                requests: RefCell::new(Vec::new()),
+                source,
+                stderr,
+            }
+        }
+
+        fn result(&self) -> ChildResult {
+            let stdout_total = u64::try_from(self.output.len()).expect("stdout length must fit");
+            let stderr_total = u64::try_from(self.stderr.len()).expect("stderr length must fit");
+            ChildResult {
+                completion: self
+                    .exit
+                    .map_or(Completion::Succeeded, |exit| Completion::Failed {
+                        exit: FailedExit::Code { code: exit },
+                    }),
+                observation: Observation::captured(
+                    Capture::new(self.output, stdout_total).expect("stdout capture must build"),
+                    Capture::new(self.stderr, stderr_total).expect("stderr capture must build"),
+                ),
+            }
+        }
     }
 
     impl Executor for Fake {
-        fn execute(&self, request: &ChildRequest) -> Result<ChildResult, Error> {
+        fn execute(&self, _request: &ChildRequest) -> Result<ChildResult, Error> {
+            Ok(self.result())
+        }
+    }
+
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "the deterministic test port asserts its root-bound request projection"
+    )]
+    impl ArtifactExecutor for Fake {
+        fn execute_artifact(&self, request: &ArtifactRequest) -> Result<ArtifactResult, Error> {
             self.requests.borrow_mut().push(request.clone());
-            let total = self
-                .output
-                .len()
-                .try_into()
-                .expect("the fixture length must fit");
-            Ok(ChildResult {
-                completion: Completion::Succeeded,
-                observation: Observation::captured(
-                    Capture::new(self.output, total).expect("the fixture capture must build"),
-                    Capture::empty(),
-                ),
-            })
+            let exit = self.exit.map_or(0, NonZeroU8::get).to_string();
+            let child = ChildRequest {
+                program: "sh".to_owned(),
+                arguments: vec![
+                    "-c".to_owned(),
+                    "cat \"$1\"; printf '%s' \"$2\" >&2; exit \"$3\"".to_owned(),
+                    "listing".to_owned(),
+                    self.source.to_string_lossy().into_owned(),
+                    self.stderr.to_owned(),
+                    exit,
+                ],
+                directory: env::current_dir().expect("the current directory must exist"),
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Diagnostic,
+            };
+            let actual =
+                self.executor
+                    .request(child, request.stdout().relative().clone(), request.limit());
+            assert_eq!(actual.stdout(), request.stdout());
+            self.executor.execute_artifact(&actual)
+        }
+    }
+
+    impl ListingExecutor for Fake {
+        fn listing_aggregate_limit(&self) -> NonZeroU64 {
+            self.executor.aggregate_limit()
+        }
+
+        fn listing_request(
+            &self,
+            child: ChildRequest,
+            stdout: RepositoryPath,
+            limit: NonZeroU64,
+        ) -> ArtifactRequest {
+            self.executor.request(child, stdout, limit)
         }
     }
 
@@ -2322,32 +2661,304 @@ mod tests {
 
     #[derive(Debug)]
     struct RefusingFake {
-        result: Result<ChildResult, Error>,
+        _owned: TempDir,
+        executor: ProcessArtifactExecutor,
+        source: Error,
+    }
+
+    impl RefusingFake {
+        fn new(source: Error) -> Self {
+            let (owned, executor) = artifact_executor(super::LISTING_AGGREGATE_LIMIT_BYTES);
+            Self {
+                _owned: owned,
+                executor,
+                source,
+            }
+        }
     }
 
     impl Executor for RefusingFake {
         fn execute(&self, _request: &ChildRequest) -> Result<ChildResult, Error> {
-            self.result.clone()
+            Err(self.source.clone())
         }
+    }
+
+    impl ArtifactExecutor for RefusingFake {
+        fn execute_artifact(&self, _request: &ArtifactRequest) -> Result<ArtifactResult, Error> {
+            Err(self.source.clone())
+        }
+    }
+
+    impl ListingExecutor for RefusingFake {
+        fn listing_aggregate_limit(&self) -> NonZeroU64 {
+            self.executor.aggregate_limit()
+        }
+
+        fn listing_request(
+            &self,
+            child: ChildRequest,
+            stdout: RepositoryPath,
+            limit: NonZeroU64,
+        ) -> ArtifactRequest {
+            self.executor.request(child, stdout, limit)
+        }
+    }
+
+    fn artifact_executor(limit: u64) -> (TempDir, ProcessArtifactExecutor) {
+        let owned = tempdir().expect("the owned root must build");
+        #[cfg(unix)]
+        fs::set_permissions(owned.path(), fs::Permissions::from_mode(0o700))
+            .expect("the owned root mode must restrict");
+        let root = AbsolutePath::parse(
+            owned
+                .path()
+                .to_str()
+                .expect("the owned root must be valid UTF-8"),
+        )
+        .expect("the owned root must parse");
+        let executor = ProcessArtifactExecutor::new(
+            root,
+            NonZeroU64::new(limit).expect("the artifact limit must be non-zero"),
+        )
+        .expect("the concrete artifact executor must open");
+        (owned, executor)
     }
 
     mod list {
         use super::{Fake, JSON, MutationError, RefusingFake, list};
-        use crate::model::task::{Capture, FailedExit, Observation};
+        use crate::model::repository::AbsolutePath;
+        use crate::model::task::{Capture, FailedExit, MAX_CAPTURE_BYTES, Observation};
         use crate::process::{
-            ChildRequest, ChildResult, Completion, Error as ProcessError, StdoutCapture,
+            ArtifactCause, ChildRequest, Error as ProcessError, ProcessArtifactExecutor,
+            StdoutCapture,
         };
-        use core::cell::RefCell;
-        use core::num::NonZeroU8;
+        use core::num::{NonZeroU8, NonZeroU64};
+        use std::env;
+        use std::fs;
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt as _;
         use std::path::PathBuf;
+        use tempfile::tempdir;
+
+        fn child() -> ChildRequest {
+            ChildRequest {
+                program: "cargo".to_owned(),
+                arguments: vec!["mutants".to_owned()],
+                directory: PathBuf::from("/workspace"),
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Diagnostic,
+            }
+        }
+
+        #[test]
+        fn refuses_invalid_listing_path_and_limit_projections() {
+            let executor = Fake::new(JSON);
+            let path = super::super::acquire_with(
+                &executor,
+                child(),
+                super::super::listing_path(""),
+                super::super::listing_limit(super::super::LISTING_ARTIFACT_LIMIT_BYTES),
+            )
+            .expect_err("an empty repository path must refuse");
+            let limit = super::super::acquire_with(
+                &executor,
+                child(),
+                super::super::listing_path("mutation/listings/test.json"),
+                super::super::listing_limit(0),
+            )
+            .expect_err("a zero artifact limit must refuse");
+
+            assert!(matches!(path, MutationError::ArtifactPath { .. }));
+            assert_eq!(
+                limit,
+                MutationError::ArtifactPath {
+                    detail: "the configured listing artifact limit is zero".to_owned(),
+                }
+            );
+            assert!(executor.requests.borrow().is_empty());
+        }
+
+        #[test]
+        fn production_entry_refuses_the_wrong_aggregate_budget() {
+            let found = super::super::LISTING_AGGREGATE_LIMIT_BYTES
+                .checked_sub(1)
+                .expect("the wrong budget must remain non-zero");
+            let (_owned, executor) = super::artifact_executor(found);
+
+            let result = super::super::list(&executor, PathBuf::from("/workspace").as_path());
+
+            assert_eq!(
+                result,
+                Err(MutationError::ArtifactBudget {
+                    expected: super::super::LISTING_AGGREGATE_LIMIT_BYTES,
+                    found,
+                })
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn parses_a_complete_listing_larger_than_the_diagnostic_capture() {
+            let owned = tempdir().expect("the owned root must build");
+            fs::set_permissions(owned.path(), fs::Permissions::from_mode(0o700))
+                .expect("the owned root mode must restrict");
+            let root = AbsolutePath::parse(
+                owned
+                    .path()
+                    .to_str()
+                    .expect("the owned root must be valid UTF-8"),
+            )
+            .expect("the owned root must parse");
+            let executor = ProcessArtifactExecutor::new(
+                root.clone(),
+                NonZeroU64::new(64 * 1024 * 1024).expect("the aggregate limit is non-zero"),
+            )
+            .expect("the concrete artifact executor must open");
+            let leading = MAX_CAPTURE_BYTES
+                .checked_add(1)
+                .expect("the oversized prefix must fit");
+            let request = ChildRequest {
+                program: "sh".to_owned(),
+                arguments: vec![
+                    "-c".to_owned(),
+                    format!("printf '%*s' {leading} ''; printf '%s' \"$1\""),
+                    "listing".to_owned(),
+                    JSON.to_owned(),
+                ],
+                directory: env::current_dir().expect("the current directory must exist"),
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Diagnostic,
+            };
+
+            let listing =
+                super::super::acquire(&executor, request, super::super::ListingKind::Initial)
+                    .expect("the complete oversized listing must parse");
+
+            let expected_total = leading
+                .checked_add(JSON.len())
+                .and_then(|total| u64::try_from(total).ok())
+                .expect("the exact artifact total must fit");
+            let artifact = owned.path().join("mutation/listings/initial.json");
+            assert!(listing.result().observation.stdout().is_truncated());
+            assert_eq!(listing.candidates().len(), 1);
+            assert_eq!(listing.artifact().path().root(), &root);
+            assert_eq!(
+                listing.artifact().path().relative().to_string(),
+                "mutation/listings/initial.json"
+            );
+            assert_eq!(listing.artifact().total_bytes(), expected_total);
+            assert_eq!(
+                fs::metadata(&artifact)
+                    .expect("the artifact must remain present")
+                    .len(),
+                expected_total
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn accepts_an_exact_sixteen_mebibyte_listing() {
+            let (owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let fixture = tempdir().expect("the listing fixture root must build");
+            let source = fixture.path().join("exact-limit.json");
+            let limit = usize::try_from(super::super::LISTING_ARTIFACT_LIMIT_BYTES)
+                .expect("the listing limit must fit memory");
+            let mut document = vec![b' '; limit.checked_sub(2).expect("the limit must fit JSON")];
+            document.extend_from_slice(b"[]");
+            fs::write(&source, &document).expect("the exact-limit listing must be writable");
+            let request = ChildRequest {
+                program: "cat".to_owned(),
+                arguments: vec![source.to_string_lossy().into_owned()],
+                directory: env::current_dir().expect("the current directory must exist"),
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Diagnostic,
+            };
+
+            let listing =
+                super::super::acquire(&executor, request, super::super::ListingKind::Initial)
+                    .expect("the exact-limit listing must parse");
+
+            assert!(listing.candidates().is_empty());
+            assert_eq!(
+                listing.artifact().total_bytes(),
+                super::super::LISTING_ARTIFACT_LIMIT_BYTES
+            );
+            assert_eq!(
+                fs::metadata(owned.path().join("mutation/listings/initial.json"))
+                    .expect("the exact-limit artifact must remain present")
+                    .len(),
+                super::super::LISTING_ARTIFACT_LIMIT_BYTES
+            );
+        }
+
+        #[test]
+        fn refuses_the_wrong_aggregate_budget_before_request_or_spawn() {
+            let found = super::super::LISTING_AGGREGATE_LIMIT_BYTES
+                .checked_sub(1)
+                .expect("the wrong budget must remain non-zero");
+            let executor = Fake::with_limit(JSON, found);
+
+            let result = list(&executor, PathBuf::from("/workspace").as_path());
+
+            assert_eq!(
+                result,
+                Err(MutationError::ArtifactBudget {
+                    expected: super::super::LISTING_AGGREGATE_LIMIT_BYTES,
+                    found,
+                })
+            );
+            assert!(executor.requests.borrow().is_empty());
+            assert!(
+                !executor
+                    .owned
+                    .path()
+                    .join("mutation/listings/initial.json")
+                    .exists()
+            );
+        }
+
+        #[cfg(target_pointer_width = "64")]
+        #[test]
+        fn refuses_an_unrepresentable_target_index_before_request_or_spawn() {
+            let index = usize::try_from(u64::from(u32::MAX) + 1)
+                .expect("the refused index must fit this target");
+            let executor = Fake::new(JSON);
+
+            let result = super::super::acquire_target(&executor, child(), index);
+
+            assert!(matches!(
+                result,
+                Err(MutationError::ArtifactPath { detail })
+                    if detail.contains("target listing index 4294967296 is invalid")
+            ));
+            assert!(executor.requests.borrow().is_empty());
+        }
+
+        #[test]
+        fn refuses_reusing_the_same_create_new_listing_path() {
+            let executor = Fake::new(JSON);
+            let directory = PathBuf::from("/workspace");
+            let first = list(&executor, &directory).expect("the first listing must succeed");
+
+            let second = list(&executor, &directory);
+
+            assert!(matches!(
+                second,
+                Err(MutationError::Process {
+                    source: ProcessError::ArtifactSetup {
+                        cause: ArtifactCause::Existing { path },
+                        ..
+                    }
+                }) if path == first.artifact().path().path()
+            ));
+            assert_eq!(executor.requests.borrow().len(), 2);
+        }
 
         #[test]
         fn retains_the_exact_listing_request_and_child_result() {
             let directory = PathBuf::from("/workspace");
-            let executor = Fake {
-                output: JSON,
-                requests: RefCell::new(Vec::new()),
-            };
+            let executor = Fake::new(JSON);
             let expected = ChildRequest {
                 program: "cargo".to_owned(),
                 arguments: vec![
@@ -2363,28 +2974,37 @@ mod tests {
             let listing =
                 list(&executor, &expected.directory).expect("the pinned document must list");
 
-            assert_eq!(listing.request().rendered(), "cargo mutants --list --json");
-            assert_eq!(executor.requests.into_inner(), vec![expected.clone()]);
-            assert_eq!(listing.request(), &expected);
+            let requests = executor.requests.borrow();
+            let executed = requests.first().expect("one listing must execute");
+            assert_eq!(
+                listing.request().child().rendered(),
+                "cargo mutants --list --json"
+            );
+            assert_eq!(requests.len(), 1);
+            assert_eq!(executed.child(), &expected);
+            assert_eq!(listing.request().child(), &expected);
+            assert_eq!(
+                listing.request().limit().get(),
+                super::super::LISTING_ARTIFACT_LIMIT_BYTES
+            );
+            assert_eq!(listing.artifact().path(), listing.request().stdout());
+            assert_eq!(
+                listing.artifact().total_bytes(),
+                u64::try_from(JSON.len()).expect("the listing length must fit")
+            );
             assert_eq!(listing.result().observation.stdout().retained(), JSON);
             assert_eq!(listing.candidates().len(), 1);
         }
 
         #[test]
         fn retains_an_unsuccessful_exit_and_both_streams() {
-            let exit = FailedExit::Code {
-                code: NonZeroU8::new(2).expect("the exit must be non-zero"),
-            };
+            let code = NonZeroU8::new(2).expect("the exit must be non-zero");
+            let exit = FailedExit::Code { code };
             let observation = Observation::captured(
                 Capture::new("out", 3).expect("stdout must build"),
                 Capture::new("err", 3).expect("stderr must build"),
             );
-            let executor = RefusingFake {
-                result: Ok(ChildResult {
-                    completion: Completion::Failed { exit },
-                    observation: observation.clone(),
-                }),
-            };
+            let executor = Fake::failed("out", "err", code);
             let directory = PathBuf::from("/workspace");
             let request = ChildRequest {
                 program: "cargo".to_owned(),
@@ -2399,13 +3019,20 @@ mod tests {
             };
 
             let result = list(&executor, &directory);
+            let expected_request = executor
+                .requests
+                .borrow()
+                .first()
+                .expect("one listing must execute")
+                .clone();
+            assert_eq!(expected_request.child(), &request);
 
             assert_eq!(
                 result,
                 Err(MutationError::Failed {
                     exit,
                     observation: Box::new(observation),
-                    request: Box::new(request),
+                    request: Box::new(expected_request),
                 })
             );
         }
@@ -2416,9 +3043,7 @@ mod tests {
                 command: "cargo mutants --list --json".to_owned(),
                 detail: "missing".to_owned(),
             };
-            let executor = RefusingFake {
-                result: Err(source.clone()),
-            };
+            let executor = RefusingFake::new(source.clone());
 
             let result = list(&executor, PathBuf::from("/workspace").as_path());
 
@@ -2427,17 +3052,14 @@ mod tests {
 
         #[test]
         fn refuses_invalid_successful_output() {
-            let executor = Fake {
-                output: "{",
-                requests: RefCell::new(Vec::new()),
-            };
+            let executor = Fake::new("{");
 
             let result = list(&executor, PathBuf::from("/workspace").as_path());
 
             assert_eq!(
                 result,
                 Err(MutationError::Parse {
-                    detail: "invalid type: map, expected a sequence at line 1 column 0".to_owned(),
+                    detail: "invalid type: map, expected a sequence at line 1 column 1".to_owned(),
                 })
             );
         }
@@ -2487,7 +3109,7 @@ mod tests {
             assert_eq!(
                 result,
                 Err(MutationError::Parse {
-                    detail: "invalid type: map, expected a sequence at line 1 column 0".to_owned(),
+                    detail: "invalid type: map, expected a sequence at line 1 column 1".to_owned(),
                 })
             );
         }
@@ -2739,14 +3361,8 @@ mod tests {
     }
 
     fn listed() -> super::Listing {
-        list(
-            &Fake {
-                output: ATTRIBUTION_JSON,
-                requests: RefCell::new(Vec::new()),
-            },
-            Path::new("/workspace"),
-        )
-        .expect("the exact listing must build")
+        list(&Fake::new(ATTRIBUTION_JSON), Path::new("/workspace"))
+            .expect("the exact listing must build")
     }
 
     fn tree() -> ObjectId {
@@ -2763,23 +3379,14 @@ mod tests {
     fn empty_attributed() -> AttributedListing {
         let git = Captured;
         let snapshot = TreeSources::new(&git, tree(), tree());
-        let listing = list(
-            &Fake {
-                output: "[]",
-                requests: RefCell::new(Vec::new()),
-            },
-            Path::new("/workspace"),
-        )
-        .expect("the empty listing must build");
+        let listing =
+            list(&Fake::new("[]"), Path::new("/workspace")).expect("the empty listing must build");
         attribute(listing, &[], &snapshot).expect("the empty attribution must build")
     }
 
     fn selection() -> super::Selection {
         prove_selection(
-            &Fake {
-                output: ATTRIBUTION_JSON,
-                requests: RefCell::new(Vec::new()),
-            },
+            &Fake::new(ATTRIBUTION_JSON),
             Path::new("/workspace"),
             attributed(),
         )
@@ -2788,10 +3395,7 @@ mod tests {
 
     fn selections(targets: &[TargetFunction]) -> TargetSelections {
         prove_targets(
-            &Fake {
-                output: ATTRIBUTION_JSON,
-                requests: RefCell::new(Vec::new()),
-            },
+            &Fake::new(ATTRIBUTION_JSON),
             Path::new("/workspace"),
             selection(),
             targets,
@@ -2936,15 +3540,30 @@ mod tests {
             empty_attributed, prove_selection,
         };
         use crate::process::Error as ProcessError;
-        use core::cell::RefCell;
         use std::path::Path;
 
         #[test]
+        fn production_entry_refuses_the_wrong_aggregate_budget() {
+            let found = super::super::LISTING_AGGREGATE_LIMIT_BYTES
+                .checked_sub(1)
+                .expect("the wrong budget must remain non-zero");
+            let (_owned, executor) = super::artifact_executor(found);
+
+            let result =
+                super::super::prove_selection(&executor, Path::new("/workspace"), attributed());
+
+            assert_eq!(
+                result,
+                Err(MutationError::ArtifactBudget {
+                    expected: super::super::LISTING_AGGREGATE_LIMIT_BYTES,
+                    found,
+                })
+            );
+        }
+
+        #[test]
         fn proves_the_exact_selection_with_a_second_listing() {
-            let executor = Fake {
-                output: ATTRIBUTION_JSON,
-                requests: RefCell::new(Vec::new()),
-            };
+            let executor = Fake::new(ATTRIBUTION_JSON);
 
             let selection = prove_selection(&executor, Path::new("/workspace"), attributed())
                 .expect("the second listing must prove the selection");
@@ -2954,8 +3573,16 @@ mod tests {
                 "^(?:alpha/src/lib\\.rs:2:5: replace double_until \\-> u64 with 0)$"
             );
             assert_eq!(
-                selection.proof().request().rendered(),
+                selection.proof().request().child().rendered(),
                 format!("cargo mutants --list --json --re {}", selection.regex())
+            );
+            assert_eq!(
+                selection.proof().artifact().path().relative().to_string(),
+                "mutation/listings/global.json"
+            );
+            assert_eq!(
+                selection.proof().artifact().path(),
+                selection.proof().request().stdout()
             );
             assert_eq!(selection.attributed().candidates().len(), 1);
             assert_eq!(selection.proof().candidates().len(), 1);
@@ -2963,10 +3590,7 @@ mod tests {
 
         #[test]
         fn refuses_a_second_listing_with_different_candidates() {
-            let executor = Fake {
-                output: JSON,
-                requests: RefCell::new(Vec::new()),
-            };
+            let executor = Fake::new(JSON);
 
             let result = prove_selection(&executor, Path::new("/workspace"), attributed());
 
@@ -2975,10 +3599,7 @@ mod tests {
 
         #[test]
         fn refuses_an_empty_global_selection() {
-            let executor = Fake {
-                output: "[]",
-                requests: RefCell::new(Vec::new()),
-            };
+            let executor = Fake::new("[]");
 
             let result = prove_selection(&executor, Path::new("/workspace"), empty_attributed());
 
@@ -2991,9 +3612,7 @@ mod tests {
                 command: "cargo mutants --list --json --re candidate".to_owned(),
                 detail: "missing".to_owned(),
             };
-            let executor = RefusingFake {
-                result: Err(source.clone()),
-            };
+            let executor = RefusingFake::new(source.clone());
 
             let result = prove_selection(&executor, Path::new("/workspace"), attributed());
 
@@ -3007,15 +3626,35 @@ mod tests {
             target, tree,
         };
         use crate::process::Error as ProcessError;
-        use core::cell::RefCell;
         use std::path::Path;
 
         #[test]
+        fn production_entry_refuses_the_wrong_aggregate_budget() {
+            let found = super::super::LISTING_AGGREGATE_LIMIT_BYTES
+                .checked_sub(1)
+                .expect("the wrong budget must remain non-zero");
+            let (_owned, executor) = super::artifact_executor(found);
+            let requested = target("double_until");
+
+            let result = super::super::prove_targets(
+                &executor,
+                Path::new("/workspace"),
+                selection(),
+                &[requested],
+            );
+
+            assert_eq!(
+                result,
+                Err(MutationError::ArtifactBudget {
+                    expected: super::super::LISTING_AGGREGATE_LIMIT_BYTES,
+                    found,
+                })
+            );
+        }
+
+        #[test]
         fn proves_each_nonempty_target_and_retains_explicit_empty_sets() {
-            let executor = Fake {
-                output: ATTRIBUTION_JSON,
-                requests: RefCell::new(Vec::new()),
-            };
+            let executor = Fake::new(ATTRIBUTION_JSON);
             let targets = vec![target("double_until"), target("untouched")];
 
             let proven = prove_targets(&executor, Path::new("/workspace"), selection(), &targets)
@@ -3030,6 +3669,14 @@ mod tests {
             assert_eq!(executor.requests.borrow().len(), 1);
             assert_eq!(selected.names().len(), 1);
             assert!(selected.proof().is_some() && selected.regex().is_some());
+            let proof = selected
+                .proof()
+                .expect("the selected target must retain proof");
+            assert_eq!(
+                proof.artifact().path().relative().to_string(),
+                "mutation/listings/target-0.json"
+            );
+            assert_eq!(proof.artifact().path(), proof.request().stdout());
             assert!(empty.names().is_empty());
             assert!(empty.proof().is_none() && empty.regex().is_none());
             assert_eq!(proven.targets().len(), 2);
@@ -3038,10 +3685,7 @@ mod tests {
 
         #[test]
         fn refuses_a_duplicate_target() {
-            let executor = Fake {
-                output: ATTRIBUTION_JSON,
-                requests: RefCell::new(Vec::new()),
-            };
+            let executor = Fake::new(ATTRIBUTION_JSON);
             let duplicate = target("double_until");
 
             let result = prove_targets(
@@ -3061,10 +3705,7 @@ mod tests {
 
         #[test]
         fn refuses_a_candidate_outside_the_requested_targets() {
-            let executor = Fake {
-                output: ATTRIBUTION_JSON,
-                requests: RefCell::new(Vec::new()),
-            };
+            let executor = Fake::new(ATTRIBUTION_JSON);
             let requested = target("untouched");
 
             let result = prove_targets(
@@ -3084,10 +3725,7 @@ mod tests {
 
         #[test]
         fn refuses_a_target_specific_listing_with_different_candidates() {
-            let executor = Fake {
-                output: JSON,
-                requests: RefCell::new(Vec::new()),
-            };
+            let executor = Fake::new(JSON);
             let requested = target("double_until");
 
             let result = prove_targets(
@@ -3115,9 +3753,7 @@ mod tests {
                 command: "cargo mutants --list --json --re candidate".to_owned(),
                 detail: "missing".to_owned(),
             };
-            let executor = RefusingFake {
-                result: Err(source.clone()),
-            };
+            let executor = RefusingFake::new(source.clone());
             let requested = target("double_until");
 
             let result = prove_targets(
@@ -3580,9 +4216,7 @@ mod tests {
                 command: "cargo mutants".to_owned(),
                 detail: "refused".to_owned(),
             };
-            let refusing = RefusingFake {
-                result: Err(source.clone()),
-            };
+            let refusing = RefusingFake::new(source.clone());
 
             assert_eq!(
                 input.run_and_analyze(&refusing, &workspace, &runnable_root),
