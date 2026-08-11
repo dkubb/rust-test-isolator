@@ -205,7 +205,7 @@ pub enum Error {
 #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 impl Error {
     /// The broad failure class this exact refusal belongs to.
-    const fn class(&self) -> FailureClass {
+    pub(crate) const fn class(&self) -> FailureClass {
         match self {
             Self::ContractSelection { .. }
             | Self::DuplicateSelection { .. }

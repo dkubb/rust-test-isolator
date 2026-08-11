@@ -50,7 +50,9 @@
 use crate::adapters::coverage::{
     self as coverage_adapter, CoverageExecution, CoverageRunner, TaskReport,
 };
-use crate::adapters::mutation::{MutationRun, TaskReport as MutationTaskReport};
+use crate::adapters::mutation::{
+    self as mutation_adapter, MutationRun, MutationRunner, TaskReport as MutationTaskReport,
+};
 use crate::adapters::nextest::{self, Context};
 use crate::cargo::{ModuleIndex, metadata};
 use crate::cli::Mode;
@@ -74,8 +76,8 @@ use crate::model::selector::{self, ResolvedChange, Selector};
 use crate::model::task::{self, JobLimit, RunSummary, Task, TaskId, TaskOutcome, TerminalState};
 use crate::plan::{self, CoveragePlan, Plan, plan_default, task_root_name};
 use crate::process::{
-    Cancellation, ChildRequest, Completion, Executor, ProcessExecutor, StdoutCapture,
-    cargo_environment,
+    Cancellation, ChildRequest, Completion, Executor, ProcessArtifactExecutor, ProcessExecutor,
+    StdoutCapture, cargo_environment,
 };
 use crate::scheduler::{RunnerFailure, TaskRunner, run_all};
 use crate::source::config::{BUILTIN_KEYS, BUILTIN_NAMES, Configuration};
@@ -145,8 +147,18 @@ pub enum Error {
         /// The underlying coverage-adapter refusal.
         source: coverage_adapter::Error,
     },
+    /// Mutation inputs or execution could not be prepared.
+    Mutation {
+        /// The underlying mutation-adapter refusal.
+        source: mutation_adapter::Error,
+    },
     /// Completed coverage reports could not be recovered.
     CoverageReports {
+        /// The exact bounded runner refusal.
+        source: RunnerFailure,
+    },
+    /// A completed mutation invocation could not be recovered.
+    MutationReports {
         /// The exact bounded runner refusal.
         source: RunnerFailure,
     },
@@ -204,7 +216,8 @@ impl Error {
             Self::Contracts { source } => source.class(),
             Self::Plan { source } => source.class(),
             Self::Coverage { source } => source.class(),
-            Self::CoverageReports { source } => source.class,
+            Self::Mutation { source } => source.class(),
+            Self::CoverageReports { source } | Self::MutationReports { source } => source.class,
             Self::Postflight { source } => source.class(),
             Self::Tooling { .. } | Self::Evidence { .. } => FailureClass::Tooling,
             Self::OwnedRoot { .. } | Self::Cleanup { .. } | Self::Directory { .. } => {
@@ -235,7 +248,10 @@ impl fmt::Display for Error {
             Self::Contracts { source } => write!(f, "{source}"),
             Self::Plan { source } => write!(f, "{source}"),
             Self::Coverage { source } => write!(f, "{source}"),
-            Self::CoverageReports { source } => write!(f, "{}", source.detail),
+            Self::Mutation { source } => write!(f, "{source}"),
+            Self::CoverageReports { source } | Self::MutationReports { source } => {
+                write!(f, "{}", source.detail)
+            }
             Self::Postflight { source } => write!(f, "{source}"),
             Self::Tooling { detail } => write!(f, "{detail}"),
             Self::Evidence { source } => write!(f, "{source}"),
@@ -916,6 +932,70 @@ where
     )
     .map_err(|source| Error::Plan { source })?;
     coverage_dispatch(executor, captured.snapshot(), workspace, owned, plan)
+}
+
+/// Composes one captured mutation selection through one affine executor.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "public mutation is not wired yet")
+)]
+fn compose_mutation_dispatch(
+    executor: ProcessArtifactExecutor,
+    captured: &CapturedDiscovery<'_>,
+    inventory: &TestInventory,
+    versions: &ToolVersions,
+    workspace: &AbsolutePath,
+    request: &Request,
+) -> Result<MutationDispatch, Error> {
+    let targets = captured
+        .discovery()
+        .targets()
+        .targets()
+        .cloned()
+        .collect::<Vec<_>>();
+    if targets.is_empty() {
+        return Ok(MutationDispatch::Empty {
+            after_tree: captured.snapshot().after_tree(),
+        });
+    }
+    let contracts = map_all(&targets, captured.discovery().module_functions(), inventory)
+        .map_err(|source| Error::Contracts { source })?;
+    let workspace_text = workspace.to_string();
+    let selections = mutation_adapter::acquire_selections(
+        &executor,
+        Path::new(&workspace_text),
+        &targets,
+        captured.snapshot(),
+    )
+    .map_err(mutation_error)?;
+    let plan = plan::plan_mutation(
+        &targets,
+        &contracts,
+        versions,
+        selections,
+        request.jobs,
+        request.fail_fast,
+    )
+    .map_err(|source| Error::Plan { source })?;
+    MutationRunner::new(plan, executor)
+        .map_err(mutation_error)
+        .map(MutationRunner::execute)
+        .and_then(mutation_run)
+}
+
+/// Adapts one mutation-input or runner-construction refusal.
+const fn mutation_error(source: mutation_adapter::Error) -> Error {
+    Error::Mutation { source }
+}
+
+/// Adapts one completed-mutation report refusal.
+const fn mutation_reports_error(source: RunnerFailure) -> Error {
+    Error::MutationReports { source }
+}
+
+/// Completes one attempted mutation run as a dispatch.
+fn mutation_run(run: Result<MutationRun, RunnerFailure>) -> Result<MutationDispatch, Error> {
+    run.map(mutation_dispatch).map_err(mutation_reports_error)
 }
 
 /// Dispatches one mode from already captured and preflighted inputs.
@@ -2042,7 +2122,7 @@ mod tests {
 
         /// Runs one assertion against a real empty discovery and its
         /// exact captured after snapshot.
-        fn with_empty_discovery<T>(
+        pub(super) fn with_empty_discovery<T>(
             assertion: impl FnOnce(&CapturedDiscovery<'_>, &AbsolutePath) -> T,
         ) -> T {
             let repo = Repo::init().expect("the repository must initialize");
@@ -2096,7 +2176,7 @@ mod tests {
         }
 
         /// An empty inventory for an empty target selection.
-        fn inventory() -> TestInventory {
+        pub(super) fn inventory() -> TestInventory {
             let runner = Version::parse(SUPPORTED_RUNNER).expect("the runner version must parse");
             parse(r#"{"test-count":0,"rust-suites":{}}"#, &runner)
                 .expect("the empty inventory must parse")
@@ -2486,6 +2566,345 @@ mod tests {
                     }
                 );
             });
+        }
+    }
+
+    #[cfg(unix)]
+    mod compose_mutation_dispatch {
+        use super::super::{Error, Request, compose_mutation_dispatch, mutation_run};
+        use super::verified_coverage::{
+            contract_inventory, inventory, with_changed_discovery, with_empty_discovery,
+        };
+        use crate::adapters::mutation::{Error as MutationError, LISTING_AGGREGATE_LIMIT_BYTES};
+        use crate::cli::Mode;
+        use crate::failure::FailureClass;
+        use crate::model::repository::{AbsolutePath, ToolName, ToolProbe, ToolVersions};
+        use crate::model::task::JobLimit;
+        use crate::process::ProcessArtifactExecutor;
+        use crate::scheduler::RunnerFailure;
+        use core::num::{NonZeroU64, NonZeroUsize};
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::path::Path;
+        use tempfile::{TempDir, tempdir};
+
+        const LISTING: &str = r#"[{"diff":"patch","file":"src/lib.rs","function":{"function_name":"double","return_type":"-> u64","span":{"start":{"line":3,"column":1},"end":{"line":7,"column":2}}},"genre":"FnValue","name":"src/lib.rs:6:5: replace double -> u64 with 0","package":"witness","replacement":"0","span":{"start":{"line":6,"column":5},"end":{"line":6,"column":26}}}]"#;
+
+        const OUTCOMES: &str = r#"{"cargo_mutants_version":"27.1.0","caught":1,"end_time":"end","missed":0,"outcomes":[{"diff_path":null,"log_path":"log/baseline.log","phase_results":[],"scenario":"Baseline","summary":"Success"},{"diff_path":"diff/mutant.diff","log_path":"log/mutant.log","phase_results":[],"scenario":{"Mutant":{"file":"src/lib.rs","function":{"function_name":"double","return_type":"-> u64","span":{"end":{"column":2,"line":7},"start":{"column":1,"line":3}}},"genre":"FnValue","name":"src/lib.rs:6:5: replace double -> u64 with 0","package":"witness","replacement":"0","span":{"end":{"column":26,"line":6},"start":{"column":5,"line":6}}}},"summary":"CaughtMutant"}],"start_time":"start","success":0,"timeout":0,"total_mutants":1,"unviable":0}"#;
+
+        const FIXTURE_MUTANTS: &str = r#"use std::io::{self, Write as _};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::{env, fs, path::Path};
+
+fn main() {
+    let arguments = env::args().collect::<Vec<_>>();
+    if arguments.iter().any(|argument| argument == "--list") {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(".cargo/listing-runs")
+            .expect("the listing ledger must open")
+            .write_all(b"run\n")
+            .expect("the listing ledger must be writable");
+        io::stdout()
+            .write_all(&fs::read(".cargo/listing.json").expect("the listing must be readable"))
+            .expect("the listing must be writable");
+        return;
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(".cargo/outcome-runs")
+        .expect("the outcome ledger must open")
+        .write_all(b"run\n")
+        .expect("the outcome ledger must be writable");
+    let output = arguments
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--output").then_some(&pair[1]))
+        .expect("the output argument must exist");
+    let path = Path::new(output).join("mutants.out/outcomes.json");
+    fs::create_dir_all(path.parent().expect("the outcome parent must exist"))
+        .expect("the outcome parent must build");
+    fs::set_permissions(
+        path.parent().expect("the outcome parent must exist"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("the outcome parent must be owner-only");
+    let mut artifact = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .expect("the outcome artifact must be created once");
+    artifact
+        .write_all(&fs::read(".cargo/outcomes.json").expect("the outcomes must be readable"))
+        .expect("the outcome artifact must be writable");
+}
+"#;
+
+        fn install_fixture(workspace: &Path) {
+            fs::create_dir_all(workspace.join(".cargo"))
+                .expect("the Cargo configuration directory must build");
+            fs::create_dir_all(workspace.join("src/bin"))
+                .expect("the alias binary directory must build");
+            fs::write(
+                workspace.join(".cargo/config.toml"),
+                "[alias]\nmutants = \"run --quiet --bin fixture_mutants --\"\n",
+            )
+            .expect("the Cargo alias must be writable");
+            fs::write(workspace.join(".cargo/listing.json"), LISTING)
+                .expect("the listing fixture must be writable");
+            fs::write(workspace.join(".cargo/outcomes.json"), OUTCOMES)
+                .expect("the outcome fixture must be writable");
+            fs::write(
+                workspace.join("src/bin/fixture_mutants.rs"),
+                FIXTURE_MUTANTS,
+            )
+            .expect("the alias binary must be writable");
+        }
+
+        fn versions() -> ToolVersions {
+            ToolVersions::from_probes(vec![
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                    .expect("the compiler probe must parse"),
+                ToolProbe::parse(ToolName::CargoNextest, "cargo-nextest 0.9.122")
+                    .expect("the runner probe must parse"),
+                ToolProbe::parse(ToolName::CargoMutants, "cargo-mutants 27.1.0")
+                    .expect("the mutation probe must parse"),
+            ])
+            .expect("the mutation tool table must build")
+        }
+
+        fn request() -> Request {
+            Request {
+                selector: "HEAD".to_owned(),
+                mode: Mode::Mutation,
+                jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                fail_fast: false,
+                verbose: false,
+            }
+        }
+
+        fn executor(limit: u64) -> (TempDir, ProcessArtifactExecutor) {
+            let owned = tempdir().expect("the owned root must build");
+            fs::set_permissions(owned.path(), fs::Permissions::from_mode(0o700))
+                .expect("the owned root mode must restrict");
+            let owned_root =
+                AbsolutePath::parse(owned.path().to_str().expect("the owned root must be UTF-8"))
+                    .expect("the owned root must parse");
+            let executor = ProcessArtifactExecutor::new(
+                owned_root,
+                NonZeroU64::new(limit).expect("the aggregate limit must be non-zero"),
+            )
+            .expect("the concrete artifact executor must open");
+            (owned, executor)
+        }
+
+        fn incomplete_versions() -> ToolVersions {
+            ToolVersions::from_probes(vec![
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                    .expect("the compiler probe must parse"),
+                ToolProbe::parse(ToolName::CargoNextest, "cargo-nextest 0.9.122")
+                    .expect("the runner probe must parse"),
+            ])
+            .expect("the incomplete mutation tool table must build")
+        }
+
+        #[test]
+        fn composes_one_completed_dispatch_through_the_same_executor() {
+            with_changed_discovery(|captured, workspace| {
+                let workspace_text = workspace.to_string();
+                let workspace_path = Path::new(&workspace_text);
+                install_fixture(workspace_path);
+                let (_owned, executor) = executor(LISTING_AGGREGATE_LIMIT_BYTES);
+
+                let dispatch = compose_mutation_dispatch(
+                    executor,
+                    captured,
+                    &contract_inventory(),
+                    &versions(),
+                    workspace,
+                    &request(),
+                )
+                .expect("the exact mutation inputs must compose");
+
+                assert_eq!(dispatch.after_tree(), captured.snapshot().after_tree());
+                assert_eq!(dispatch.tasks().len(), 2);
+                assert_eq!(dispatch.outcomes().len(), 2);
+                assert_eq!(dispatch.reports().len(), 2);
+                assert!(
+                    dispatch
+                        .outcomes()
+                        .iter()
+                        .all(|outcome| outcome.state.is_passed())
+                );
+                let run = dispatch
+                    .completed_run()
+                    .expect("the completed dispatch must retain its invocation");
+                let listing = run
+                    .plan()
+                    .selections()
+                    .source()
+                    .attributed()
+                    .listing()
+                    .artifact();
+                assert!(run.executor().owns(listing.path()));
+                assert!(run.executor().used_bytes() > listing.total_bytes());
+                assert_eq!(
+                    fs::read_to_string(workspace_path.join(".cargo/listing-runs"))
+                        .expect("the listing ledger must remain readable")
+                        .lines()
+                        .count(),
+                    3
+                );
+                assert_eq!(
+                    fs::read_to_string(workspace_path.join(".cargo/outcome-runs"))
+                        .expect("the outcome ledger must remain readable")
+                        .lines()
+                        .count(),
+                    2
+                );
+            });
+        }
+
+        #[test]
+        fn an_empty_selection_starts_no_listing_or_task_child() {
+            with_empty_discovery(|captured, workspace| {
+                let (owned, executor) = executor(LISTING_AGGREGATE_LIMIT_BYTES);
+
+                let dispatch = compose_mutation_dispatch(
+                    executor,
+                    captured,
+                    &inventory(),
+                    &versions(),
+                    workspace,
+                    &request(),
+                )
+                .expect("the empty selection must compose without a child");
+
+                assert_eq!(dispatch.after_tree(), captured.snapshot().after_tree());
+                assert!(dispatch.tasks().is_empty());
+                assert!(dispatch.outcomes().is_empty());
+                assert!(dispatch.reports().is_empty());
+                assert!(dispatch.completed_run().is_none());
+                assert_eq!(
+                    fs::read_dir(owned.path())
+                        .expect("the owned root must remain readable")
+                        .count(),
+                    0
+                );
+            });
+        }
+
+        #[test]
+        fn preserves_contract_mapping_before_listing_acquisition() {
+            with_changed_discovery(|captured, workspace| {
+                let (owned, executor) = executor(LISTING_AGGREGATE_LIMIT_BYTES);
+
+                let error = compose_mutation_dispatch(
+                    executor,
+                    captured,
+                    &inventory(),
+                    &versions(),
+                    workspace,
+                    &request(),
+                )
+                .expect_err("an unmapped contract must stop before listing acquisition");
+
+                assert!(matches!(error, Error::Contracts { .. }));
+                assert_eq!(error.class(), FailureClass::Contract);
+                assert_eq!(
+                    fs::read_dir(owned.path())
+                        .expect("the owned root must remain readable")
+                        .count(),
+                    0
+                );
+            });
+        }
+
+        #[test]
+        fn preserves_listing_refusal_before_any_listing_child() {
+            with_changed_discovery(|captured, workspace| {
+                let (owned, executor) = executor(LISTING_AGGREGATE_LIMIT_BYTES - 1);
+
+                let error = compose_mutation_dispatch(
+                    executor,
+                    captured,
+                    &contract_inventory(),
+                    &versions(),
+                    workspace,
+                    &request(),
+                )
+                .expect_err("the wrong aggregate budget must stop listing acquisition");
+
+                assert_eq!(
+                    error,
+                    Error::Mutation {
+                        source: MutationError::ArtifactBudget {
+                            expected: LISTING_AGGREGATE_LIMIT_BYTES,
+                            found: LISTING_AGGREGATE_LIMIT_BYTES - 1,
+                        },
+                    }
+                );
+                let source = MutationError::ArtifactBudget {
+                    expected: LISTING_AGGREGATE_LIMIT_BYTES,
+                    found: LISTING_AGGREGATE_LIMIT_BYTES - 1,
+                };
+                assert_eq!(error.to_string(), source.to_string());
+                assert_eq!(error.class(), FailureClass::Internal);
+                assert_eq!(
+                    fs::read_dir(owned.path())
+                        .expect("the owned root must remain readable")
+                        .count(),
+                    0
+                );
+            });
+        }
+
+        #[test]
+        fn preserves_plan_refusal_after_listing_acquisition() {
+            with_changed_discovery(|captured, workspace| {
+                let workspace_text = workspace.to_string();
+                let workspace_path = Path::new(&workspace_text);
+                install_fixture(workspace_path);
+                let (_owned, executor) = executor(LISTING_AGGREGATE_LIMIT_BYTES);
+
+                let error = compose_mutation_dispatch(
+                    executor,
+                    captured,
+                    &contract_inventory(),
+                    &incomplete_versions(),
+                    workspace,
+                    &request(),
+                )
+                .expect_err("an incomplete tool table must stop plan sealing");
+
+                assert!(matches!(error, Error::Plan { .. }));
+                assert_eq!(error.class(), FailureClass::Tooling);
+                assert_eq!(
+                    fs::read_to_string(workspace_path.join(".cargo/listing-runs"))
+                        .expect("the listing ledger must remain readable")
+                        .lines()
+                        .count(),
+                    3
+                );
+                assert!(!workspace_path.join(".cargo/outcome-runs").exists());
+            });
+        }
+
+        #[test]
+        fn preserves_runner_refusal_class_and_diagnostic() {
+            let source = RunnerFailure::new(
+                FailureClass::Internal,
+                "a mutation task could not retain its analysis",
+            );
+            let error = mutation_run(Err(source.clone()))
+                .expect_err("a runner refusal must remain a pipeline refusal");
+
+            assert_eq!(error.class(), source.class);
+            assert_eq!(error.to_string(), source.detail.to_string());
         }
     }
 
