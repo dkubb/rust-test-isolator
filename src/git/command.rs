@@ -40,6 +40,7 @@
     reason = "enum patterns bind by reference; the paired ref-patterns lint forbids the alternative"
 )]
 use crate::failure::FailureClass;
+use crate::process::{Cancellation, CancellationSnapshot, ChildExecution};
 use core::error;
 use core::fmt;
 use core::num::NonZeroI32;
@@ -174,6 +175,79 @@ impl fmt::Display for Completion {
     }
 }
 
+/// One affine result from the cancellable Git dispatch boundary.
+///
+/// Construction and exact cancellation evidence stay private. Public callers
+/// can distinguish completion from cancellation and borrow the completed Git
+/// outcome without gaining authority to fabricate cancellation evidence.
+///
+/// The carrier is affine and cannot be duplicated:
+///
+/// ```compile_fail
+/// use rust_test_isolator::git::command::CancellableGitExecution;
+///
+/// fn duplicate(execution: CancellableGitExecution) {
+///     let _duplicate = execution.clone();
+/// }
+/// ```
+///
+/// Its private representation cannot be destructured by callers:
+///
+/// ```compile_fail
+/// use rust_test_isolator::git::command::CancellableGitExecution;
+///
+/// fn unwrap(execution: CancellableGitExecution) {
+///     let CancellableGitExecution(_private) = execution;
+/// }
+/// ```
+#[derive(Debug)]
+pub struct CancellableGitExecution(ChildExecution<Completion, GitCancellation>);
+
+impl CancellableGitExecution {
+    /// Whether cancellation prevented this exact Git dispatch.
+    #[inline]
+    #[must_use]
+    pub const fn is_cancelled(&self) -> bool {
+        matches!(self.0, ChildExecution::Cancelled(_))
+    }
+
+    /// The completed Git outcome, absent only when cancellation won.
+    #[inline]
+    #[must_use]
+    pub const fn completed(&self) -> Option<&Completion> {
+        match &self.0 {
+            ChildExecution::Completed(completion) => Some(completion),
+            ChildExecution::Cancelled(_cancelled) => None,
+        }
+    }
+}
+
+/// The exact Git invocation whose admission cancellation closed.
+#[derive(Debug, PartialEq, Eq)]
+enum GitInvocation {
+    /// One call using the repository's ordinary index.
+    Repository {
+        /// The exact argument vector.
+        arguments: Vec<String>,
+    },
+    /// One call using the invocation-owned index.
+    Indexed {
+        /// The exact invocation-owned index path.
+        index_file: PathBuf,
+        /// The exact argument vector.
+        arguments: Vec<String>,
+    },
+}
+
+/// Exact private evidence for one Git dispatch refused before start.
+#[derive(Debug, PartialEq, Eq)]
+struct GitCancellation {
+    /// The exact dispatch inputs.
+    invocation: GitInvocation,
+    /// The one atomic cause observation that closed admission.
+    snapshot: CancellationSnapshot,
+}
+
 /// The Git process boundary.
 ///
 /// Implementations receive already validated argument vectors and
@@ -189,6 +263,40 @@ pub trait Runner: fmt::Debug {
     /// lies outside UTF-8.
     fn run(&self, arguments: &[&str]) -> Result<Completion, Error>;
 
+    /// Dispatches one argument vector unless cancellation already closed
+    /// admission at this boundary.
+    ///
+    /// The default takes one atomic cancellation snapshot. An open snapshot
+    /// delegates once to [`Self::run`]; a requested or poisoned snapshot
+    /// returns exact before-start evidence without calling the runner.
+    /// Process-owning interruption of an admitted Git child is a stronger
+    /// implementation responsibility and is not claimed by this default.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error under the same conditions as [`Self::run`].
+    #[inline]
+    fn run_cancellable(
+        &self,
+        arguments: &[&str],
+        cancellation: &Cancellation,
+    ) -> Result<CancellableGitExecution, Error> {
+        let snapshot = cancellation.snapshot();
+        if snapshot != CancellationSnapshot::Open {
+            return Ok(CancellableGitExecution(ChildExecution::Cancelled(
+                GitCancellation {
+                    invocation: GitInvocation::Repository {
+                        arguments: owned(arguments),
+                    },
+                    snapshot,
+                },
+            )));
+        }
+        self.run(arguments)
+            .map(ChildExecution::Completed)
+            .map(CancellableGitExecution)
+    }
+
     /// Runs one argument vector against an invocation-owned index file
     /// instead of the repository's real index.
     ///
@@ -196,6 +304,39 @@ pub trait Runner: fmt::Debug {
     ///
     /// Returns an error under the same conditions as [`Runner::run`].
     fn run_with_index(&self, index_file: &Path, arguments: &[&str]) -> Result<Completion, Error>;
+
+    /// Dispatches one indexed argument vector unless cancellation already
+    /// closed admission at this boundary.
+    ///
+    /// The default has the same single-snapshot and natural-completion
+    /// semantics as [`Self::run_cancellable`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error under the same conditions as [`Self::run_with_index`].
+    #[inline]
+    fn run_with_index_cancellable(
+        &self,
+        index_file: &Path,
+        arguments: &[&str],
+        cancellation: &Cancellation,
+    ) -> Result<CancellableGitExecution, Error> {
+        let snapshot = cancellation.snapshot();
+        if snapshot != CancellationSnapshot::Open {
+            return Ok(CancellableGitExecution(ChildExecution::Cancelled(
+                GitCancellation {
+                    invocation: GitInvocation::Indexed {
+                        index_file: index_file.to_path_buf(),
+                        arguments: owned(arguments),
+                    },
+                    snapshot,
+                },
+            )));
+        }
+        self.run_with_index(index_file, arguments)
+            .map(ChildExecution::Completed)
+            .map(CancellableGitExecution)
+    }
 }
 
 /// The real Git process runner.
@@ -267,6 +408,10 @@ impl ProcessRunner {
     }
 }
 
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "this owner retains the default; admitted-child interruption belongs to the direct child"
+)]
 impl Runner for ProcessRunner {
     #[inline]
     fn run(&self, arguments: &[&str]) -> Result<Completion, Error> {
@@ -380,11 +525,16 @@ where
     clippy::panic,
     reason = "let-else destructuring in tests refuses with a panic by design"
 )]
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "injected runners intentionally exercise the cancellable defaults"
+)]
 mod tests {
     use super::{Completion, Error, ProcessRunner, Runner};
+    use core::cell::RefCell;
     use fixture_harness::scenario::Linear;
     use fixture_harness::scratch::Repo;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     /// A runner that repeats one prepared answer.
     #[derive(Debug)]
@@ -401,6 +551,61 @@ mod tests {
             _arguments: &[&str],
         ) -> Result<Completion, Error> {
             self.0.clone()
+        }
+    }
+
+    /// One exact call observed by an injected runner.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Call {
+        /// One ordinary repository call.
+        Repository(Vec<String>),
+        /// One invocation-owned-index call.
+        Indexed(PathBuf, Vec<String>),
+    }
+
+    /// An injected ordinary runner with a complete call ledger.
+    #[derive(Debug)]
+    struct Replay {
+        /// The exact result every call returns.
+        result: Result<Completion, Error>,
+        /// Every ordinary call the cancellable default delegated.
+        calls: RefCell<Vec<Call>>,
+    }
+
+    impl Replay {
+        /// Builds one replay around an exact ordinary result.
+        fn new(result: Result<Completion, Error>) -> Self {
+            Self {
+                result,
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Runner for Replay {
+        fn run(&self, arguments: &[&str]) -> Result<Completion, Error> {
+            self.calls.borrow_mut().push(Call::Repository(
+                arguments
+                    .iter()
+                    .map(|argument| (*argument).to_owned())
+                    .collect(),
+            ));
+            self.result.clone()
+        }
+
+        fn run_with_index(
+            &self,
+            index_file: &Path,
+            arguments: &[&str],
+        ) -> Result<Completion, Error> {
+            self.calls.borrow_mut().push(Call::Indexed(
+                index_file.to_path_buf(),
+                arguments
+                    .iter()
+                    .map(|argument| (*argument).to_owned())
+                    .collect(),
+            ));
+            self.result.clone()
         }
     }
 
@@ -554,6 +759,169 @@ mod tests {
         }
     }
 
+    mod run_cancellable {
+        use super::super::{GitCancellation, GitInvocation, Runner};
+        use super::{Call, Completion, Error, Replay};
+        use crate::process::{
+            Cancellation, CancellationCause, CancellationSnapshot, ChildExecution,
+            materialize_cancellation_poison,
+        };
+        use std::path::Path;
+
+        #[test]
+        fn refuses_a_prestart_interruption_without_running_git() {
+            let runner = Replay::new(Ok(Completion::Signalled));
+            let cancellation = Cancellation::new();
+            cancellation.interrupt();
+
+            let execution = runner
+                .run_cancellable(&["rev-parse", "HEAD"], &cancellation)
+                .expect("prestart interruption must be an owned outcome");
+
+            assert!(execution.is_cancelled());
+            assert!(execution.completed().is_none());
+            let ChildExecution::Cancelled(evidence) = execution.0 else {
+                panic!("prestart interruption must not complete Git")
+            };
+            assert_eq!(
+                evidence,
+                GitCancellation {
+                    invocation: GitInvocation::Repository {
+                        arguments: vec!["rev-parse".to_owned(), "HEAD".to_owned()],
+                    },
+                    snapshot: CancellationSnapshot::Requested(CancellationCause::Interrupt),
+                }
+            );
+            assert!(runner.calls.borrow().is_empty());
+        }
+
+        #[test]
+        fn retains_each_prestart_snapshot_and_repeated_interrupt_is_idempotent() {
+            for (cancellation, expected) in [
+                (
+                    {
+                        let cancellation = Cancellation::new();
+                        cancellation.request();
+                        cancellation
+                    },
+                    CancellationSnapshot::Requested(CancellationCause::FailFast),
+                ),
+                (
+                    {
+                        let cancellation = Cancellation::new();
+                        cancellation.interrupt();
+                        cancellation.interrupt();
+                        cancellation
+                    },
+                    CancellationSnapshot::Requested(CancellationCause::Interrupt),
+                ),
+                (
+                    {
+                        let cancellation = Cancellation::new();
+                        materialize_cancellation_poison(&cancellation);
+                        cancellation
+                    },
+                    CancellationSnapshot::Poisoned,
+                ),
+            ] {
+                let runner = Replay::new(Ok(Completion::Signalled));
+
+                let execution = runner
+                    .run_cancellable(&["status"], &cancellation)
+                    .expect("closed admission must retain exact evidence");
+
+                let ChildExecution::Cancelled(evidence) = execution.0 else {
+                    panic!("closed admission must not complete Git")
+                };
+                assert_eq!(
+                    evidence,
+                    GitCancellation {
+                        invocation: GitInvocation::Repository {
+                            arguments: vec!["status".to_owned()],
+                        },
+                        snapshot: expected,
+                    }
+                );
+                assert!(runner.calls.borrow().is_empty());
+            }
+        }
+
+        #[test]
+        fn preserves_one_natural_completion_from_an_open_snapshot() {
+            let expected = Completion::Succeeded {
+                stdout: "exact stdout\n".to_owned(),
+            };
+            let runner = Replay::new(Ok(expected.clone()));
+
+            let execution = runner
+                .run_cancellable(&["show", "HEAD:file"], &Cancellation::new())
+                .expect("the ordinary completion must remain exact");
+
+            assert!(!execution.is_cancelled());
+            assert_eq!(execution.completed(), Some(&expected));
+            assert_eq!(
+                runner.calls.borrow().as_slice(),
+                [Call::Repository(vec![
+                    "show".to_owned(),
+                    "HEAD:file".to_owned()
+                ])]
+            );
+        }
+
+        #[test]
+        fn preserves_an_exact_ordinary_refusal() {
+            let expected = Error::Encoding {
+                arguments: vec!["show".to_owned(), "HEAD:file".to_owned()],
+            };
+            let runner = Replay::new(Err(expected.clone()));
+
+            let error = runner
+                .run_cancellable(&["show", "HEAD:file"], &Cancellation::new())
+                .expect_err("the ordinary refusal must remain authoritative");
+
+            assert_eq!(error, expected);
+            assert_eq!(runner.calls.borrow().len(), 1);
+        }
+
+        #[test]
+        fn a_request_after_default_dispatch_does_not_relabel_completion() {
+            /// One injected ordinary call that interrupts after admission.
+            #[derive(Debug)]
+            struct Interrupting<'cancellation>(&'cancellation Cancellation);
+
+            impl Runner for Interrupting<'_> {
+                fn run(&self, _arguments: &[&str]) -> Result<Completion, Error> {
+                    self.0.interrupt();
+                    Ok(Completion::Succeeded {
+                        stdout: "natural".to_owned(),
+                    })
+                }
+
+                fn run_with_index(
+                    &self,
+                    _index_file: &Path,
+                    arguments: &[&str],
+                ) -> Result<Completion, Error> {
+                    self.run(arguments)
+                }
+            }
+
+            let cancellation = Cancellation::new();
+
+            let execution = Interrupting(&cancellation)
+                .run_cancellable(&["status"], &cancellation)
+                .expect("the natural completion must remain authoritative");
+
+            assert_eq!(
+                execution.completed(),
+                Some(&Completion::Succeeded {
+                    stdout: "natural".to_owned(),
+                })
+            );
+            assert_eq!(cancellation.cause(), Some(CancellationCause::Interrupt));
+        }
+    }
+
     mod run_with_index {
         use super::super::Runner as _;
         use super::{Linear, runner};
@@ -582,6 +950,83 @@ mod tests {
                 " M alpha.txt",
                 "the real index must stay untouched"
             );
+        }
+    }
+
+    mod run_with_index_cancellable {
+        use super::super::{GitCancellation, GitInvocation, Runner as _};
+        use super::{Call, Completion, Replay};
+        use crate::process::{
+            Cancellation, CancellationCause, CancellationSnapshot, ChildExecution,
+        };
+        use std::path::PathBuf;
+
+        #[test]
+        fn retains_the_exact_indexed_invocation_without_running_git() {
+            let runner = Replay::new(Ok(Completion::Signalled));
+            let index_file = PathBuf::from("/owned/index");
+            let cancellation = Cancellation::new();
+            cancellation.request();
+
+            let execution = runner
+                .run_with_index_cancellable(&index_file, &["read-tree", "HEAD"], &cancellation)
+                .expect("prestart cancellation must be an owned outcome");
+
+            let ChildExecution::Cancelled(evidence) = execution.0 else {
+                panic!("prestart cancellation must not complete Git")
+            };
+            assert_eq!(
+                evidence,
+                GitCancellation {
+                    invocation: GitInvocation::Indexed {
+                        index_file,
+                        arguments: vec!["read-tree".to_owned(), "HEAD".to_owned()],
+                    },
+                    snapshot: CancellationSnapshot::Requested(CancellationCause::FailFast),
+                }
+            );
+            assert!(runner.calls.borrow().is_empty());
+        }
+
+        #[test]
+        fn preserves_one_natural_indexed_completion() {
+            let expected = Completion::Succeeded {
+                stdout: "tree\n".to_owned(),
+            };
+            let runner = Replay::new(Ok(expected.clone()));
+            let index_file = PathBuf::from("/owned/index");
+
+            let execution = runner
+                .run_with_index_cancellable(&index_file, &["write-tree"], &Cancellation::new())
+                .expect("the ordinary completion must remain exact");
+
+            assert_eq!(execution.completed(), Some(&expected));
+            assert_eq!(
+                runner.calls.borrow().as_slice(),
+                [Call::Indexed(index_file, vec!["write-tree".to_owned()])]
+            );
+        }
+    }
+
+    #[cfg(not(unix))]
+    mod non_unix_cancellable_shape {
+        use super::super::Runner as _;
+        use super::{Completion, Replay};
+        use crate::process::Cancellation;
+
+        #[test]
+        fn refuses_before_start_without_a_platform_specific_branch() {
+            let runner = Replay::new(Ok(Completion::Signalled));
+            let cancellation = Cancellation::new();
+            cancellation.interrupt();
+
+            let execution = runner
+                .run_cancellable(&["status"], &cancellation)
+                .expect("the platform-neutral default must retain cancellation");
+
+            assert!(execution.is_cancelled());
+            assert!(execution.completed().is_none());
+            assert!(runner.calls.borrow().is_empty());
         }
     }
 

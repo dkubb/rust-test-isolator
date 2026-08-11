@@ -2315,6 +2315,10 @@ mod tests {
             source: Option<String>,
         }
 
+        #[expect(
+            clippy::missing_trait_methods,
+            reason = "the source fixture intentionally retains the cancellable defaults"
+        )]
         impl Runner for Captured {
             fn run(&self, _arguments: &[&str]) -> Result<GitCompletion, GitError> {
                 self.source.as_ref().map_or_else(

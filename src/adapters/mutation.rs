@@ -4250,6 +4250,10 @@ mod tests {
     #[derive(Debug)]
     struct Captured;
 
+    #[expect(
+        clippy::missing_trait_methods,
+        reason = "the source fixture intentionally retains the cancellable defaults"
+    )]
     impl Runner for Captured {
         fn run(&self, _arguments: &[&str]) -> Result<GitCompletion, GitError> {
             Ok(GitCompletion::Succeeded {
@@ -4269,6 +4273,10 @@ mod tests {
     #[derive(Debug)]
     struct Missing;
 
+    #[expect(
+        clippy::missing_trait_methods,
+        reason = "the source fixture intentionally retains the cancellable defaults"
+    )]
     impl Runner for Missing {
         fn run(&self, _arguments: &[&str]) -> Result<GitCompletion, GitError> {
             Ok(GitCompletion::Refused {

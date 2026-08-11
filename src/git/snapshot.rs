@@ -411,6 +411,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::missing_trait_methods,
+        reason = "the fixture intentionally retains the cancellable defaults"
+    )]
     impl Runner for QueueRunner {
         fn run(&self, _arguments: &[&str]) -> Result<Completion, CommandError> {
             self.next()
