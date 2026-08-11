@@ -1,22 +1,219 @@
 # Rust Test Isolator
 
-Rust Test Isolator is a planned command-line tool that maps selected Git
-changes to the Rust functions they affect, finds those functions' conventionally
-scoped unit and property tests, and runs the smallest verification tasks that
-preserve test and coverage isolation.
+Rust Test Isolator maps selected Git changes to the Rust functions they affect,
+finds those functions' conventionally scoped unit and property tests, and runs
+the smallest isolated verification tasks that preserve the selected mode's
+claim.
 
-The crate is currently a scaffold: the command surface parses, `--help`
-works, and every invocation exits with a typed not-implemented refusal.
-Product behavior starts only after the open proof spikes in the architecture
-and plan have resolved the external tool contracts on which the design
-depends.
+It is a focused change verifier, not a replacement for a repository's full
+test, coverage, mutation, integration, or simulation gates.
+
+## Install
+
+The compatibility contract is intentionally exact. Install the pinned stable
+and branch-coverage toolchains, the supported Cargo tools, and then the binary
+from this checkout:
+
+```console
+rustup toolchain install 1.97.0
+rustup toolchain install nightly-2026-06-01 --component llvm-tools-preview
+cargo +1.97.0 install --locked --version 0.9.122 cargo-nextest
+cargo +1.97.0 install --locked --version 0.8.7 cargo-llvm-cov
+cargo +1.97.0 install --locked --version 27.1.0 cargo-mutants
+cargo +1.97.0 install --locked --path .
+```
+
+Version validation is split between syntax and compatibility. Preflight parses
+usable semantic version tokens for Rust and cargo-nextest in every mode. The
+planners then enforce the compatibility each mode needs:
+
+| Boundary | Required compatibility |
+| --- | --- |
+| every preflight | usable semantic Rust and cargo-nextest version tokens |
+| every plan | cargo-nextest semantic version `0.9.122` |
+| coverage plan | normalized `cargo-llvm-cov 0.8.7` and `rustc 1.98.0-nightly (14210df0e 2026-05-31)` identities |
+| mutation plan | normalized `cargo-mutants 27.1.0` identity |
+| coverage report parser | `llvm.coverage.json.export` schema version `3.1.0` |
+
+The stable Rust pin above is the build toolchain for this project; preflight
+does not compare its complete `rustc --version` report. Coverage and mutation
+retain cargo-nextest build evidence when present, but every planner decides
+cargo-nextest compatibility from its semantic version. No tool check compares
+complete `--version` standard output byte-for-byte.
+
+## Use
+
+Run the command from a Git checkout containing one Rust package or a Cargo
+workspace:
+
+```console
+# Verify the current change with unit and property tests.
+rust-test-isolator HEAD
+
+# Verify the current commit against its first parent with isolated coverage.
+rust-test-isolator --coverage HEAD^1..HEAD
+
+# Verify every commit after main through the current HEAD with mutation.
+rust-test-isolator --mutate main..
+
+# Run serially and cancel remaining work after the first decisive failure.
+rust-test-isolator --jobs 1 --fail-fast HEAD
+
+# Include deterministic skipped-construct diagnostics on standard error.
+rust-test-isolator --verbose HEAD
+```
+
+The selector is required and accepts only `HEAD`, `<start>..<end>`, or
+`<start>..`. An omitted end means `HEAD`; an explicit end must resolve to the
+current `HEAD`; and the start must be a strict ancestor of `HEAD`. At a root
+commit, use `HEAD`; `HEAD^1..HEAD` correctly refuses because `HEAD^1` does not
+exist.
+
+`HEAD` means the current change:
+
+- with pending tracked or non-ignored untracked changes, it compares the
+  current checkout snapshot with `HEAD`;
+- at a clean non-root `HEAD`, it compares `HEAD^1` with `HEAD`; and
+- at a clean root commit, it compares Git's empty tree with `HEAD`.
+
+For an explicit range, pending checkout changes do not widen the selected
+target set, but verification still executes the current checkout bytes. A
+dirty index, tracked worktree, or untracked and ignored paths are not
+preflight errors. The command never cleans, stashes, resets, or checks out
+another tree.
+
+## Verification Claims
+
+Tests must follow the repository convention the tool can prove:
+
+- unit tests live below `mod tests`;
+- property tests live below `mod proptests`; and
+- each class groups tests below the public function or method name, such as
+  `tests::try_new::...` and `proptests::try_new::...`.
+
+Public functions use their own contract modules. Private functions are reached
+only through public contracts in the same source module; the tool does not
+invent a direct private-test surface.
+
+### Test
+
+The default mode creates one task per changed function and runs the exact union
+of its unit and property contract tests. Success proves that every selected
+test passed. It does not prove dynamic reachability of a private function,
+coverage, mutation sensitivity, or behavior across several components.
+
+### Coverage
+
+`--coverage` creates separate unit and property tasks for every changed
+function. Each task owns a disjoint Cargo target directory, raw profile, and
+report; profiles are never merged across targets or test classes.
+
+Each class must have zero uncovered target functions, lines, regions, and
+branch sides. Verdicts and reports use absolute located uncovered items, never
+percentages. Coverage is a source-level union over the monomorphizations that
+the selected tests exercised; it does not claim that every monomorphization
+was covered independently.
+
+### Mutation
+
+`--mutate` attributes cargo-mutants candidates to each changed function,
+round-trips one exact target-specific mutant set, and runs separate unit and
+property tasks against that same sealed set. Each class has its own exact test
+filter, artifact root, and evidence; neither class may borrow an observation
+from the other. Public targets use their own contract modules, while private
+targets use same-module public contracts.
+
+Each class must account for every planned mutant with zero surviving and zero
+unaccounted mutants. Timed-out mutants fail. Unviable mutants are non-gating
+but always reported. Mutation success makes no coverage claim and does not show
+that a wider test suite would observe every interaction.
+
+## Output, Interruption, and Exit Status
+
+After command-line parsing succeeds, standard output is reserved for JSONL.
+Human progress, summaries, skipped-construct diagnostics, and refusal details
+go to standard error.
+
+Successful report construction for a planned invocation emits one current-schema
+task observation per planned task in canonical order, followed by one canonical
+`run_summary`. A primary refusal after planning can instead return only its typed
+diagnostic, with no terminal `Report` and therefore no task or summary JSONL.
+Post-plan coverage setup or projection, completed coverage-report collection,
+and postflight primary refusals have this shape.
+
+An empty successful production selection emits only an explicit summary saying
+that no function verification ran. A source-proven refusal before a plan exists
+emits one schema-V3 `invocation_failure` instead: it has no fabricated run ID,
+task, outcome, or verdict. A refusal without enough bounded source evidence emits
+no partial JSONL document.
+
+During an active CLI invocation, Ctrl-C requests cooperative interruption.
+Cancellation before admission starts no child. An admitted child is stopped at
+most once, constructively reaped, and joined with both output drains before its
+typed cancellation evidence is returned. No incomplete listing or mutation
+artifact is parsed, accounted, or judged. Repeated Ctrl-C notifications are
+idempotent while the invocation owns the signal subscription. `--fail-fast`
+uses the same cancellation boundary between tasks but remains an ordinary
+Completed terminal cause; caller interruption renders Interrupted.
+
+Exit zero means every required task passed and the recorded checkout inputs
+remained stable. Stable nonzero classes are:
+
+| Code | Class | Meaning |
+| ---: | --- | --- |
+| 2 | `usage` | invalid command-line value or combination |
+| 3 | `repository` | missing repository, invalid `HEAD`, input drift, or cleanup refusal |
+| 4 | `selector` | invalid, empty, or unsupported Git meaning |
+| 5 | `discovery` | malformed or ambiguous source, inactive target, or unsafe historical mapping |
+| 6 | `contract` | missing or colliding test scope |
+| 7 | `verification` | failing test, uncovered item, or disallowed mutant outcome |
+| 8 | `tooling` | missing or unsupported tool/schema, child, or tool output |
+| 70 | `internal` | violated invariant in an already validated plan |
+
+## Artifacts, Cleanup, and Trust
+
+Each invocation owns one unique mode-0700 temporary root outside the repository;
+task outputs are descendants of that root. Descriptor-backed mutation and
+configured Git process artifacts use no-follow, descriptor-relative creation,
+opening, and revalidation. Their artifact files are mode 0600, and diagnostic
+pathnames never authorize a reopen or read.
+
+Coverage has a separate pathname boundary: its adapter creates target and report
+directories by pathname and reads the JSON export from the reported path after the
+child succeeds. Coverage task roots are disjoint, but the current implementation
+does not claim descriptor authority or no-follow reopening for them. Unrelated
+same-UID actors must remain quiescent from coverage directory preparation through
+export reading.
+
+Ordinary completion and every primary refusal make one explicit cleanup attempt
+before terminal rendering.
+
+Successful cleanup renders an empty `retained_artifacts` list. If cleanup
+refuses and revalidation proves that the exact invocation root remains, the
+terminal report lists that one path, forces repository status, and is emitted
+before the cleanup diagnostic. Missing, replaced, wrong-type, wrong-owner,
+wrong-mode, uninspectable, or unsupported retention is not reported as a safe
+path: it fails closed with path-free cleanup evidence and no partial report.
+Primary-plus-cleanup and evidence-composition refusals preserve their exact
+typed causes without retrying cleanup or inventing terminal evidence.
+
+The command is not a sandbox. Cargo, Git, and the external verification tools
+compile, execute, and inspect repository content with the invoking user's
+authority, just as the equivalent selected commands would. Repository content
+is never interpolated through an extra shell. Descriptor confinement for
+mutation and Git artifacts proves opened object identity, not protection from
+continuously racing unrelated same-UID namespace or content actors. Those actors
+must remain quiescent while descriptor authority is established and through
+immediate consumption of a retained reader.
+
+## Project Documents
 
 Read the project documents in authority order:
 
 1. [docs/IDEA.md](docs/IDEA.md) defines product intent, scope, invariants, and
-  non-goals.
+   non-goals.
 2. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) derives the concrete discovery,
-  planning, execution, and reporting model.
+   planning, execution, and reporting model.
 3. [docs/PLAN.md](docs/PLAN.md) derives the gate-green implementation sequence.
 
 When the documents conflict, the earlier document is authoritative and the
@@ -30,10 +227,9 @@ The full repository gate is one entry point:
 just ci
 ```
 
-It runs the inline test-layout check, formatting checks, the Clippy wall,
-unit and property tests, doctests, the zero-uncovered coverage thresholds,
-dependency and license auditing, and the Markdown lint. The gate must pass
-from a clean clone and must leave the worktree clean. Required tools beyond
-the pinned Rust toolchain: `just`, `cargo-nextest`, `cargo-llvm-cov`,
-`cargo-deny`, `mado`, and `python3`, which runs the coverage gate's
-uncovered-count post-check.
+It runs the inline test-layout check, formatting checks, the Clippy wall, unit
+and property tests, doctests, the zero-uncovered repository coverage
+thresholds, dependency and license auditing, and Markdown lint. The gate must
+pass from a clean clone and leave the worktree clean. Required development
+tools beyond the verification pins are `just`, `cargo-deny`, `mado`, and
+`python3`.

@@ -38,7 +38,7 @@ pub struct Cli {
     #[arg(long, conflicts_with = "mutate")]
     pub coverage: bool,
 
-    /// Run target-scoped mutation testing against unit tests.
+    /// Run target-scoped mutation testing in separate unit and property tasks.
     #[arg(long)]
     pub mutate: bool,
 
@@ -89,7 +89,7 @@ pub enum Mode {
     Test,
     /// Run isolated per-class coverage tasks for each target function.
     Coverage,
-    /// Run target-scoped mutation testing against unit tests.
+    /// Run target-scoped mutation testing in separate unit and property tasks.
     Mutation,
 }
 
@@ -124,6 +124,114 @@ impl Mode {
 mod tests {
     use super::Cli;
     use clap::Parser as _;
+
+    mod readme {
+        const README: &str = include_str!("../README.md");
+
+        fn block_between(start: &str, end: &str) -> &'static str {
+            let (_before, after) = README
+                .split_once(start)
+                .expect("the README must retain the contract block start");
+            let (block, _after) = after
+                .split_once(end)
+                .expect("the README must retain the contract block end");
+            block
+        }
+
+        #[test]
+        fn separates_semantic_version_tokens_from_planner_compatibility() {
+            let expected = concat!(
+                "Version validation is split between syntax and compatibility. Preflight parses\n",
+                "usable semantic version tokens for Rust and cargo-nextest in every mode. The\n",
+                "planners then enforce the compatibility each mode needs:\n\n",
+                "| Boundary | Required compatibility |\n",
+                "| --- | --- |\n",
+                "| every preflight | usable semantic Rust and cargo-nextest version tokens |\n",
+                "| every plan | cargo-nextest semantic version `0.9.122` |\n",
+                "| coverage plan | normalized `cargo-llvm-cov 0.8.7` and `rustc ",
+                "1.98.0-nightly (14210df0e 2026-05-31)` identities |\n",
+                "| mutation plan | normalized `cargo-mutants 27.1.0` identity |\n",
+                "| coverage report parser | `llvm.coverage.json.export` schema version ",
+                "`3.1.0` |\n\n",
+                "The stable Rust pin above is the build toolchain for this project; preflight\n",
+                "does not compare its complete `rustc --version` report. Coverage and mutation\n",
+                "retain cargo-nextest build evidence when present, but every planner decides\n",
+                "cargo-nextest compatibility from its semantic version. No tool check compares\n",
+                "complete `--version` standard output byte-for-byte.\n",
+            );
+
+            let actual = block_between("```\n\n", "\n## Use");
+
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        fn makes_planned_jsonl_conditional_on_terminal_report_construction() {
+            let expected = concat!(
+                "Successful report construction for a planned invocation emits one current-schema\n",
+                "task observation per planned task in canonical order, followed by one canonical\n",
+                "`run_summary`. A primary refusal after planning can instead return only its typed\n",
+                "diagnostic, with no terminal `Report` and therefore no task or summary JSONL.\n",
+                "Post-plan coverage setup or projection, completed coverage-report collection,\n",
+                "and postflight primary refusals have this shape.\n\n",
+                "An empty successful production selection emits only an explicit summary saying\n",
+                "that no function verification ran. A source-proven refusal before a plan exists\n",
+                "emits one schema-V3 `invocation_failure` instead: it has no fabricated run ID,\n",
+                "task, outcome, or verdict. A refusal without enough bounded source evidence emits\n",
+                "no partial JSONL document.\n",
+            );
+
+            let actual = block_between(
+                "go to standard error.\n\n",
+                "\nDuring an active CLI invocation",
+            );
+
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        fn limits_descriptor_confinement_to_descriptor_backed_artifacts() {
+            let expected_artifacts = concat!(
+                "Each invocation owns one unique mode-0700 temporary root outside the repository;\n",
+                "task outputs are descendants of that root. Descriptor-backed mutation and\n",
+                "configured Git process artifacts use no-follow, descriptor-relative creation,\n",
+                "opening, and revalidation. Their artifact files are mode 0600, and diagnostic\n",
+                "pathnames never authorize a reopen or read.\n\n",
+                "Coverage has a separate pathname boundary: its adapter creates target and report\n",
+                "directories by pathname and reads the JSON export from the reported path after the\n",
+                "child succeeds. Coverage task roots are disjoint, but the current implementation\n",
+                "does not claim descriptor authority or no-follow reopening for them. Unrelated\n",
+                "same-UID actors must remain quiescent from coverage directory preparation through\n",
+                "export reading.\n\n",
+                "Ordinary completion and every primary refusal make one explicit cleanup attempt\n",
+                "before terminal rendering.\n",
+            );
+            let expected_trust = concat!(
+                "The command is not a sandbox. Cargo, Git, and the external verification tools\n",
+                "compile, execute, and inspect repository content with the invoking user's\n",
+                "authority, just as the equivalent selected commands would. Repository content\n",
+                "is never interpolated through an extra shell. Descriptor confinement for\n",
+                "mutation and Git artifacts proves opened object identity, not protection from\n",
+                "continuously racing unrelated same-UID namespace or content actors. Those actors\n",
+                "must remain quiescent while descriptor authority is established and through\n",
+                "immediate consumption of a retained reader.\n",
+            );
+
+            let actual_artifacts = block_between(
+                "## Artifacts, Cleanup, and Trust\n\n",
+                "\nSuccessful cleanup",
+            );
+            let actual_trust = block_between(
+                "typed causes without retrying cleanup or inventing terminal evidence.\n\n",
+                "\n## Project Documents",
+            );
+
+            assert_eq!(
+                (actual_artifacts, actual_trust),
+                (expected_artifacts, expected_trust)
+            );
+        }
+    }
 
     /// Parses argv through the real clap surface.
     fn parse(arguments: &[&str]) -> Result<Cli, clap::Error> {
@@ -189,7 +297,30 @@ mod tests {
         #[test]
         fn renders_help() {
             let error = parse(&["--help"]).expect_err("help is delivered as a typed clap error");
-            assert_eq!(error.kind(), ErrorKind::DisplayHelp);
+            let rendered = error.to_string();
+            let expected = concat!(
+                "The raw command surface clap collects\n\n",
+                "Usage: rust-test-isolator [OPTIONS] <SELECTOR>\n\n",
+                "Arguments:\n",
+                "  <SELECTOR>  The change selector: `HEAD`, `<start>..<end>`, or ",
+                "`<start>..`. Selector meaning belongs to the Git adapter, not the shell\n\n",
+                "Options:\n",
+                "      --coverage   Run unit and property tests in separate isolated coverage ",
+                "tasks and require zero uncovered target functions, lines, regions, and branches\n",
+                "      --mutate     Run target-scoped mutation testing in separate unit and ",
+                "property tasks\n",
+                "      --jobs <N>   Maximum concurrent verification tasks; defaults to the ",
+                "platform's available CPU count\n",
+                "      --fail-fast  Cancel outstanding tasks after the first failing task\n",
+                "      --verbose    render deterministic skipped-construct diagnostics to ",
+                "standard error\n",
+                "  -h, --help       Print help\n",
+            );
+
+            assert_eq!(
+                (error.kind(), rendered.as_str()),
+                (ErrorKind::DisplayHelp, expected)
+            );
         }
     }
 
