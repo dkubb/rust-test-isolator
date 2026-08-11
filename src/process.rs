@@ -3503,6 +3503,44 @@ struct StartedArtifactCancellation {
 }
 
 impl ArtifactCancellation {
+    /// Builds one deterministic before-start carrier for direct owner tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn before_start_for_test(
+        request: ArtifactRequest,
+        aggregate_used_bytes: u64,
+    ) -> Self {
+        Self::before_start(request, aggregate_used_bytes)
+    }
+
+    /// Builds one deterministic started-and-reaped carrier for direct owner tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn started_and_reaped_for_test(
+        request: ArtifactRequest,
+        child: ChildResult,
+        written_bytes: u64,
+        reader: File,
+        aggregate_used_bytes: u64,
+    ) -> Self {
+        let path = request.stdout().clone();
+        Self {
+            request,
+            state: ArtifactCancellationState::StartedAndReaped(Box::new(
+                StartedArtifactCancellation {
+                    child,
+                    partial: RetainedPartialArtifact {
+                        evidence: PartialArtifact::new(path, written_bytes),
+                        reader,
+                    },
+                },
+            )),
+            aggregate_used_bytes,
+        }
+    }
+
     /// Retains one validated request cancelled before any setup mutation.
     #[inline]
     #[must_use]

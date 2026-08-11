@@ -121,6 +121,10 @@ pub(super) enum KnownKey {
     Directory,
     /// One child environment presentation.
     Environment,
+    /// One invocation-owned Git index path.
+    IndexFile,
+    /// One logical Git invocation.
+    Invocation,
     /// One request-local artifact limit.
     LimitBytes,
     /// One mutation listing kind.
@@ -304,6 +308,8 @@ impl From<KnownKey> for Key {
             KnownKey::Completion => "completion",
             KnownKey::Directory => "directory",
             KnownKey::Environment => "environment",
+            KnownKey::IndexFile => "index_file",
+            KnownKey::Invocation => "invocation",
             KnownKey::LimitBytes => "limit_bytes",
             KnownKey::Listing => "listing",
             KnownKey::Output => "output",

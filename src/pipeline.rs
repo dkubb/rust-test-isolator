@@ -60,12 +60,13 @@ use crate::contracts::inventory::{self, TestInventory};
 use crate::contracts::map::{self, ContractMap, map_all};
 use crate::discover::targets::{self, Configurations, Discovery, Sources as _, discover};
 use crate::evidence::{
-    self, InvocationFailure, PlanlessCancellationCause, PlanlessChildStage, PlanlessFailure,
-    PlanlessStage, Run, RunOptions, RunTermination,
+    self, GitInvocationPresentation, InvocationFailure, PlanlessCancellationCause,
+    PlanlessChildStage, PlanlessFailure, PlanlessGitStage, PlanlessStage, Run, RunOptions,
+    RunTermination,
 };
 use crate::failure::{ExitStatus, FailureClass, InputStability};
 use crate::git::blob::TreeSources;
-use crate::git::command::{ProcessRunner, Runner};
+use crate::git::command::{CancellableRunner, GitCancellationFailure, ProcessRunner, Runner};
 use crate::git::normalize::{self, resolved_change};
 use crate::git::postflight;
 use crate::git::resolve::{after_tree, snapshot_tree};
@@ -80,10 +81,11 @@ use crate::model::selector::{self, ResolvedChange, Selector};
 use crate::model::task::{self, JobLimit, RunSummary, Task, TaskId, TaskOutcome, TerminalState};
 use crate::plan::{self, CoveragePlan, Plan, plan_default, task_root_name};
 use crate::process::{
-    ArtifactCause, Cancellation, CancellationCause, CancellationSnapshot, CancelledChild,
-    ChildExecution, ChildRequest, ChildResult, Completion, Executor, OwnedRootIdentity,
-    OwnedRootRetentionError, ProcessArtifactExecutor, ProcessExecutor, StdoutCapture,
-    cargo_environment, execute_cancellable,
+    ArtifactCancellation, ArtifactCancellationEvidence, ArtifactCause, Cancellation,
+    CancellationCause, CancellationSnapshot, CancelledChild, ChildExecution, ChildRequest,
+    ChildResult, Completion, Executor, OwnedRootIdentity, OwnedRootRetentionError, PartialArtifact,
+    ProcessArtifactExecutor, ProcessExecutor, StdoutCapture, cargo_environment,
+    execute_cancellable,
 };
 use crate::scheduler::{RunnerFailure, TaskRunner, run_all_with_cancellation};
 use crate::source::config::{BUILTIN_KEYS, BUILTIN_NAMES, Configuration};
@@ -267,6 +269,20 @@ pub struct PrePlanCancellation {
     evidence: Arc<CancelledChild>,
 }
 
+/// Exact shared evidence from one cancelled pre-plan Git dispatch.
+///
+/// The underlying configured-process evidence remains private and affine.
+/// Public accessors expose only logical inputs and bounded reaped
+/// observations, never a descriptor, reader, root token, executor, or budget
+/// authority.
+#[derive(Debug, Clone)]
+pub struct PrePlanGitCancellation {
+    /// The exact cause observed at the Git cancellation source.
+    cause: PrePlanCancellationCause,
+    /// The one privately constructed shared Git lifecycle failure.
+    failure: GitCancellationFailure,
+}
+
 /// Exact source-authored evidence for one failure before plan construction.
 #[derive(Debug)]
 struct BeforeReportFailure {
@@ -349,6 +365,104 @@ impl PrePlanCancellation {
         self.evidence.child()
     }
 }
+
+impl PrePlanGitCancellation {
+    /// Binds one real Git cancellation to its source-authored snapshot.
+    #[expect(
+        clippy::unreachable,
+        reason = "the Git cancellation carrier constructively excludes an open snapshot"
+    )]
+    fn new(failure: GitCancellationFailure) -> Self {
+        let cause = match failure.snapshot() {
+            CancellationSnapshot::Requested(CancellationCause::FailFast) => {
+                PrePlanCancellationCause::FailFast
+            }
+            CancellationSnapshot::Requested(CancellationCause::Interrupt) => {
+                PrePlanCancellationCause::Interrupt
+            }
+            CancellationSnapshot::Poisoned => PrePlanCancellationCause::Poisoned,
+            CancellationSnapshot::Open => {
+                unreachable!("Git cancellation evidence requires closed cancellation")
+            }
+        };
+        Self { cause, failure }
+    }
+
+    /// The exact typed cause observed at the Git source boundary.
+    #[inline]
+    #[must_use]
+    pub const fn cause(&self) -> PrePlanCancellationCause {
+        self.cause
+    }
+
+    /// The exact logical Git argument vector.
+    #[inline]
+    #[must_use]
+    pub fn arguments(&self) -> &[String] {
+        self.failure.arguments()
+    }
+
+    /// The invocation-owned index path, only for an indexed call.
+    #[inline]
+    #[must_use]
+    pub fn index_file(&self) -> Option<&Path> {
+        self.failure.index_file()
+    }
+
+    /// The configured process request, absent at the outer boundary.
+    #[inline]
+    #[must_use]
+    pub fn request(&self) -> Option<&ChildRequest> {
+        self.failure
+            .artifact()
+            .map(|artifact| artifact.request().child())
+    }
+
+    /// The constructively reaped child, only after admitted cancellation.
+    #[inline]
+    #[must_use]
+    pub fn child(&self) -> Option<&ChildResult> {
+        self.failure
+            .artifact()
+            .and_then(ArtifactCancellation::child)
+    }
+
+    /// Descriptor-proven committed bytes, only after admitted cancellation.
+    #[inline]
+    #[must_use]
+    pub fn written_bytes(&self) -> Option<u64> {
+        self.failure
+            .artifact()
+            .and_then(ArtifactCancellation::partial)
+            .map(PartialArtifact::total_bytes)
+    }
+
+    /// Event-time aggregate use, absent at the outer boundary.
+    #[inline]
+    #[must_use]
+    pub fn aggregate_used_bytes(&self) -> Option<u64> {
+        self.failure
+            .artifact()
+            .map(ArtifactCancellation::aggregate_used_bytes)
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "shared Git cancellation equality retains one source identity"
+)]
+impl PartialEq for PrePlanGitCancellation {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cause == other.cause && self.failure == other.failure
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the marker adds no behavior to shared Git cancellation identity"
+)]
+impl Eq for PrePlanGitCancellation {}
 
 #[expect(
     clippy::missing_trait_methods,
@@ -453,6 +567,11 @@ pub enum Error {
         /// The shared affine cancellation evidence and typed cause.
         failure: PrePlanCancellation,
     },
+    /// A pre-plan Git dispatch was cancelled with exact shared evidence.
+    PrePlanGitCancelled {
+        /// The logical invocation and optional configured-process evidence.
+        failure: PrePlanGitCancellation,
+    },
     /// The evidence could not be composed.
     Evidence {
         /// The underlying evidence failure.
@@ -551,6 +670,8 @@ enum PrimaryFailureKind {
     Tooling(String),
     /// A pipeline-owned pre-plan child was cancelled.
     PrePlanCancelled(PrePlanCancellation),
+    /// A pre-plan Git dispatch was cancelled.
+    PrePlanGitCancelled(PrePlanGitCancellation),
     /// Evidence composition refused.
     Evidence(evidence::Error),
     /// An invocation-root capability refused after root creation.
@@ -641,9 +762,10 @@ impl Error {
             Self::Mutation { source } => source.class(),
             Self::CoverageReports { source } | Self::MutationReports { source } => source.class,
             Self::Postflight { source } => source.class(),
-            Self::Tooling { .. } | Self::PrePlanCancelled { .. } | Self::Evidence { .. } => {
-                FailureClass::Tooling
-            }
+            Self::Tooling { .. }
+            | Self::PrePlanCancelled { .. }
+            | Self::PrePlanGitCancelled { .. }
+            | Self::Evidence { .. } => FailureClass::Tooling,
             Self::ReportedFailure { failure } => failure.primary.class(),
             Self::OwnedRoot { .. }
             | Self::Cleanup { .. }
@@ -689,6 +811,7 @@ impl Error {
             | Self::Postflight { .. }
             | Self::Tooling { .. }
             | Self::PrePlanCancelled { .. }
+            | Self::PrePlanGitCancelled { .. }
             | Self::Evidence { .. }
             | Self::OwnedRoot { .. }
             | Self::CleanupUnverified { .. }
@@ -719,6 +842,7 @@ impl Error {
             | Self::Postflight { .. }
             | Self::Tooling { .. }
             | Self::PrePlanCancelled { .. }
+            | Self::PrePlanGitCancelled { .. }
             | Self::Evidence { .. }
             | Self::OwnedRoot { .. }
             | Self::Cleanup { .. }
@@ -751,6 +875,9 @@ impl PrimaryFailure {
             Error::Postflight { source } => PrimaryFailureKind::Postflight(source),
             Error::Tooling { detail } => PrimaryFailureKind::Tooling(detail),
             Error::PrePlanCancelled { failure } => PrimaryFailureKind::PrePlanCancelled(failure),
+            Error::PrePlanGitCancelled { failure } => {
+                PrimaryFailureKind::PrePlanGitCancelled(failure)
+            }
             Error::Evidence { source } => PrimaryFailureKind::Evidence(source),
             Error::OwnedRoot { detail } => PrimaryFailureKind::OwnedRoot(detail),
             Error::Directory { directory } => PrimaryFailureKind::Directory(directory),
@@ -785,6 +912,7 @@ impl PrimaryFailure {
             PrimaryFailureKind::Postflight(source) => source.class(),
             PrimaryFailureKind::Tooling(_)
             | PrimaryFailureKind::PrePlanCancelled(_)
+            | PrimaryFailureKind::PrePlanGitCancelled(_)
             | PrimaryFailureKind::Evidence(_) => FailureClass::Tooling,
             PrimaryFailureKind::OwnedRoot(_) | PrimaryFailureKind::Directory(_) => {
                 FailureClass::Repository
@@ -812,6 +940,34 @@ impl PrimaryFailure {
             | PrimaryFailureKind::MutationReports(_)
             | PrimaryFailureKind::Postflight(_)
             | PrimaryFailureKind::Tooling(_)
+            | PrimaryFailureKind::PrePlanGitCancelled(_)
+            | PrimaryFailureKind::Evidence(_)
+            | PrimaryFailureKind::OwnedRoot(_)
+            | PrimaryFailureKind::Directory(_) => None,
+        }
+    }
+
+    /// The exact pre-plan Git cancellation, when this is that primary.
+    #[inline]
+    #[must_use]
+    pub const fn pre_plan_git_cancellation(&self) -> Option<&PrePlanGitCancellation> {
+        match &self.0 {
+            PrimaryFailureKind::PrePlanGitCancelled(failure) => Some(failure),
+            PrimaryFailureKind::Selector(_)
+            | PrimaryFailureKind::Preflight(_)
+            | PrimaryFailureKind::Resolve(_)
+            | PrimaryFailureKind::Workspace(_)
+            | PrimaryFailureKind::Discovery(_)
+            | PrimaryFailureKind::Inventory(_)
+            | PrimaryFailureKind::Contracts(_)
+            | PrimaryFailureKind::Plan(_)
+            | PrimaryFailureKind::Coverage(_)
+            | PrimaryFailureKind::Mutation(_)
+            | PrimaryFailureKind::CoverageReports(_)
+            | PrimaryFailureKind::MutationReports(_)
+            | PrimaryFailureKind::Postflight(_)
+            | PrimaryFailureKind::Tooling(_)
+            | PrimaryFailureKind::PrePlanCancelled(_)
             | PrimaryFailureKind::Evidence(_)
             | PrimaryFailureKind::OwnedRoot(_)
             | PrimaryFailureKind::Directory(_) => None,
@@ -921,6 +1077,12 @@ impl fmt::Display for PrimaryFailure {
                 failure.request().rendered(),
                 failure.cause()
             ),
+            PrimaryFailureKind::PrePlanGitCancelled(failure) => write!(
+                f,
+                "git {} was cancelled after {}",
+                failure.arguments().join(" "),
+                failure.cause()
+            ),
             PrimaryFailureKind::Evidence(source) => write!(f, "{source}"),
             PrimaryFailureKind::OwnedRoot(detail) => write!(
                 f,
@@ -962,6 +1124,12 @@ impl fmt::Display for Error {
                 f,
                 "the pre-plan child {} was cancelled after {}",
                 failure.request().rendered(),
+                failure.cause()
+            ),
+            Self::PrePlanGitCancelled { failure } => write!(
+                f,
+                "git {} was cancelled after {}",
+                failure.arguments().join(" "),
                 failure.cause()
             ),
             Self::Evidence { source } => write!(f, "{source}"),
@@ -1042,6 +1210,7 @@ impl error::Error for Error {
             | Self::Postflight { .. }
             | Self::Tooling { .. }
             | Self::PrePlanCancelled { .. }
+            | Self::PrePlanGitCancelled { .. }
             | Self::Evidence { .. }
             | Self::OwnedRoot { .. }
             | Self::Cleanup { .. }
@@ -1419,29 +1588,39 @@ fn run_with_cleanup<E>(
 where
     E: Executor + Sync,
 {
-    let initial_git = ProcessRunner::new(directory.to_path_buf());
     owned_root().and_then(|owned| {
+        let process_git =
+            ProcessRunner::with_artifact_root(directory.to_path_buf(), owned.absolute().clone());
+        let git = CancellableRunner::new(&process_git, cancellation);
         let result = Selector::parse(&request.selector)
             .map_err(selector_error)
             .map_err(RunFailure::from)
             .map(|selector| (initial_executor, selector))
             .and_then(|(executor, selector)| {
-                snapshot::root(&initial_git)
-                    .map_err(preflight_error)
-                    .map_err(RunFailure::from)
-                    .map(|root| (executor, selector, root))
+                git_stage(
+                    PlanlessGitStage::Preflight,
+                    &git,
+                    snapshot::root(&git)
+                        .map_err(preflight_error)
+                        .map_err(RunFailure::from),
+                )
+                .map(|root| (executor, selector, root))
             })
             .and_then(|(executor, selector, root)| {
-                snapshot::read(&initial_git)
-                    .map_err(preflight_error)
-                    .map_err(RunFailure::from)
-                    .map(|inputs| (executor, selector, root, inputs))
+                git_stage(
+                    PlanlessGitStage::Preflight,
+                    &git,
+                    snapshot::read(&git)
+                        .map_err(preflight_error)
+                        .map_err(RunFailure::from),
+                )
+                .map(|inputs| (executor, selector, root, inputs))
             })
             .and_then(|(executor, selector, root, inputs)| {
                 preflight_tool_versions(request.mode, &executor, directory, cancellation)
                     .map_err(before_report_probe)
                     .and_then(|versions| {
-                        prepared_run_inputs(Ok(versions), absolute_directory(owned.path()))
+                        prepared_run_inputs(Ok(versions), Ok(owned.absolute().clone()))
                             .map_err(RunFailure::from)
                     })
                     .map(|(versions, owned_root)| {
@@ -1484,26 +1663,34 @@ where
             )
             .and_then(
                 |(executor, selector, root, inputs, versions, owned_root, snapshot)| {
-                    resolved_change(&initial_git, &selector, inputs)
-                        .map_err(resolve_error)
-                        .map_err(RunFailure::from)
-                        .map(|change| {
-                            (
-                                executor, selector, root, inputs, versions, owned_root, snapshot,
-                                change,
-                            )
-                        })
+                    git_stage(
+                        PlanlessGitStage::Resolve,
+                        &git,
+                        resolved_change(&git, &selector, inputs)
+                            .map_err(resolve_error)
+                            .map_err(RunFailure::from),
+                    )
+                    .map(|change| {
+                        (
+                            executor, selector, root, inputs, versions, owned_root, snapshot,
+                            change,
+                        )
+                    })
                 },
             )
             .and_then(
                 |(executor, selector, root, inputs, versions, owned_root, snapshot, change)| {
-                    discovered_for_run(
-                        &initial_git,
-                        &executor,
-                        directory,
-                        &root,
-                        &change,
-                        cancellation,
+                    git_stage(
+                        PlanlessGitStage::Discovery,
+                        &git,
+                        discovered_for_run(
+                            &git,
+                            &executor,
+                            directory,
+                            &root,
+                            &change,
+                            cancellation,
+                        ),
                     )
                     .and_then(|discovery| {
                         mode_summary_for_run(
@@ -1516,7 +1703,7 @@ where
                             RunControl::new(request, cancellation),
                         )
                         .and_then(|summary| {
-                            stability(&initial_git, inputs)
+                            stability(&git, inputs)
                                 .map_err(RunFailure::from)
                                 .map(|stability| (selector, discovery, summary, stability))
                         })
@@ -1618,6 +1805,7 @@ fn before_report_child(stage: PlanlessChildStage, primary: Error) -> RunFailure 
         | Error::MutationReports { .. }
         | Error::Postflight { .. }
         | Error::Tooling { .. }
+        | Error::PrePlanGitCancelled { .. }
         | Error::Evidence { .. }
         | Error::OwnedRoot { .. }
         | Error::Cleanup { .. }
@@ -1645,6 +1833,101 @@ fn before_report_child(stage: PlanlessChildStage, primary: Error) -> RunFailure 
 /// Attaches source-proven evidence to one required pre-plan probe refusal.
 fn before_report_probe(primary: Error) -> RunFailure {
     before_report_child(PlanlessChildStage::Probe, primary)
+}
+
+/// Preserves the first exact Git cancellation before accepting one stage.
+fn git_stage<T>(
+    stage: PlanlessGitStage,
+    git: &CancellableRunner<'_>,
+    result: Result<T, RunFailure>,
+) -> Result<T, RunFailure> {
+    git.cancellation_failure()
+        .map_or(result, |failure| Err(before_report_git(stage, failure)))
+}
+
+/// Attaches capability-free V3 evidence from one exact Git source carrier.
+fn before_report_git(stage: PlanlessGitStage, source: GitCancellationFailure) -> RunFailure {
+    before_report_git_with(stage, source, AbsolutePath::join)
+}
+
+/// Attaches Git evidence through one bounded artifact-path projection.
+fn before_report_git_with(
+    stage: PlanlessGitStage,
+    source: GitCancellationFailure,
+    project: fn(&AbsolutePath, &RepositoryPath) -> Result<AbsolutePath, RepositoryError>,
+) -> RunFailure {
+    let failure = PrePlanGitCancellation::new(source);
+    let primary = Error::PrePlanGitCancelled {
+        failure: failure.clone(),
+    };
+    let class = primary.class();
+    let detail = primary.to_string();
+    let invocation = failure.index_file().map_or_else(
+        || GitInvocationPresentation::Repository {
+            arguments: failure.arguments().to_vec(),
+        },
+        |index_file| GitInvocationPresentation::Indexed {
+            index_file: index_file.to_path_buf(),
+            arguments: failure.arguments().to_vec(),
+        },
+    );
+    let cause = match failure.cause() {
+        PrePlanCancellationCause::FailFast => PlanlessCancellationCause::FailFast,
+        PrePlanCancellationCause::Interrupt => PlanlessCancellationCause::Interrupt,
+        PrePlanCancellationCause::Poisoned => PlanlessCancellationCause::Poisoned,
+    };
+    let evidence = failure.failure.artifact().map_or_else(
+        || {
+            Ok(PlanlessFailure::git_boundary_before_start(
+                stage,
+                invocation.clone(),
+                cause,
+                class,
+                &detail,
+            ))
+        },
+        |artifact| {
+            let request = artifact.request();
+            project(request.stdout().root(), request.stdout().relative())
+                .map_err(|path_source| evidence::Error::ArtifactPath {
+                    source: path_source,
+                })
+                .map(|output| {
+                    let presentation = evidence::ArtifactRequestPresentation::new(
+                        request.child().clone(),
+                        output,
+                        request.limit(),
+                    );
+                    match artifact.evidence() {
+                        ArtifactCancellationEvidence::BeforeStart => {
+                            PlanlessFailure::git_process_before_start(
+                                stage,
+                                invocation.clone(),
+                                cause,
+                                class,
+                                &detail,
+                                presentation,
+                                artifact.aggregate_used_bytes(),
+                            )
+                        }
+                        ArtifactCancellationEvidence::StartedAndReaped { child, partial } => {
+                            PlanlessFailure::git_process_started(
+                                stage,
+                                invocation.clone(),
+                                cause,
+                                class,
+                                &detail,
+                                presentation,
+                                child.clone(),
+                                partial.total_bytes(),
+                                artifact.aggregate_used_bytes(),
+                            )
+                        }
+                    }
+                })
+        },
+    );
+    RunFailure::BeforeReport(Box::new(BeforeReportFailure { primary, evidence }))
 }
 
 /// Attaches exact listing cancellation evidence at the acquisition boundary.
@@ -1839,22 +2122,39 @@ struct OwnedRoot {
     directory: TempDir,
     /// The descriptor-pinned identity captured before any cleanup attempt.
     identity: OwnedRootIdentity,
+    /// The canonical path shared with configured child executors.
+    absolute: AbsolutePath,
 }
 
 impl OwnedRoot {
     /// Captures immutable root authority before cleanup can consume it.
+    #[expect(
+        clippy::return_and_then,
+        reason = "the branch-free chain keeps identity and canonical-path capture ordered"
+    )]
     fn capture(directory: TempDir) -> Result<Self, Error> {
         OwnedRootIdentity::capture(directory.path())
             .map_err(artifact_executor_error)
-            .map(|identity| Self {
-                directory,
-                identity,
+            .and_then(|identity| {
+                absolute_directory(directory.path()).map(|absolute| Self {
+                    directory,
+                    identity,
+                    absolute,
+                })
             })
     }
 
     /// The invocation root's lexical path.
+    #[cfg(test)]
     fn path(&self) -> &Path {
         self.directory.path()
+    }
+
+    /// The canonical invocation root bound to every configured child.
+    #[inline]
+    #[must_use]
+    const fn absolute(&self) -> &AbsolutePath {
+        &self.absolute
     }
 }
 
@@ -1950,6 +2250,7 @@ fn finalize_owned_result_with<T>(
     let OwnedRoot {
         directory,
         identity,
+        absolute: _absolute,
     } = owned;
     let path = directory.path().to_path_buf();
     let cleanup = match cleanup_fn(directory) {
@@ -1987,6 +2288,7 @@ fn finalize_owned_run_result_with_evidence<T>(
     let OwnedRoot {
         directory,
         identity,
+        absolute: _absolute,
     } = owned;
     let path = directory.path().to_path_buf();
     let cleanup = match cleanup_fn(directory) {
@@ -3478,13 +3780,339 @@ fn probe_with_capture_environment(
 mod tests {
     #[expect(
         clippy::panic,
+        reason = "let-else destructuring in strict Git fixtures refuses by panicking"
+    )]
+    mod git_stage {
+        use super::super::{
+            Error, PrePlanCancellationCause, PrePlanGitCancellation, PrimaryFailure, RunFailure,
+            before_report, before_report_git, before_report_git_with, git_stage,
+        };
+        use crate::cli::Mode;
+        use crate::evidence::{Error as EvidenceError, PlanlessGitStage};
+        use crate::git::blob;
+        use crate::git::command::{
+            CancellableRunner, Completion, Error as GitError, GitCancellationFailure, Runner,
+        };
+        use crate::model::repository::{
+            AbsolutePath, Error as RepositoryError, ObjectId, RepositoryPath,
+        };
+        use crate::model::task::{Capture, JobLimit, Observation};
+        use crate::pipeline::Request;
+        use crate::process::{
+            ArtifactCancellation, Cancellation, CancellationCause, CancellationSnapshot,
+            ChildRequest, ChildResult, Completion as ProcessCompletion, ProcessArtifactExecutor,
+            StdoutCapture,
+        };
+        use core::num::{NonZeroU64, NonZeroUsize};
+        use std::fs;
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::path::{Path, PathBuf};
+        use tempfile::{tempdir, tempfile};
+
+        /// A boundary that must remain unreachable after prestart cancellation.
+        #[derive(Debug)]
+        struct NeverRuns;
+
+        #[expect(
+            clippy::missing_trait_methods,
+            clippy::panic,
+            clippy::panic_in_result_fn,
+            reason = "the strict fake proves ordinary sticky reads by refusing every dispatch"
+        )]
+        impl Runner for NeverRuns {
+            fn run(&self, _arguments: &[&str]) -> Result<Completion, GitError> {
+                panic!("the closed Git boundary must start no child")
+            }
+
+            fn run_with_index(
+                &self,
+                _index_file: &Path,
+                arguments: &[&str],
+            ) -> Result<Completion, GitError> {
+                self.run(arguments)
+            }
+        }
+
+        /// One stable public request for taskless evidence composition.
+        fn request() -> Request {
+            Request {
+                selector: "HEAD".to_owned(),
+                mode: Mode::Test,
+                jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                fail_fast: false,
+                verbose: false,
+            }
+        }
+
+        /// Builds one deterministic configured-process cancellation state.
+        #[cfg(unix)]
+        fn artifact(started: bool) -> ArtifactCancellation {
+            let directory = tempdir().expect("the artifact authority must exist");
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                .expect("the artifact authority must be owner-only");
+            let root = AbsolutePath::parse(
+                directory
+                    .path()
+                    .to_str()
+                    .expect("the artifact authority path must be UTF-8"),
+            )
+            .expect("the artifact authority path must parse");
+            let limit = NonZeroU64::new(64).expect("the artifact limit must be non-zero");
+            let executor = ProcessArtifactExecutor::new(root, limit)
+                .expect("the artifact authority must open");
+            let output =
+                RepositoryPath::parse("git/stdout").expect("the artifact output path must parse");
+            let request = executor.request(
+                ChildRequest {
+                    program: "git".to_owned(),
+                    arguments: vec!["status".to_owned()],
+                    directory: PathBuf::from("/workspace"),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                },
+                output,
+                limit,
+            );
+            if started {
+                ArtifactCancellation::started_and_reaped_for_test(
+                    request,
+                    ChildResult {
+                        completion: ProcessCompletion::Succeeded,
+                        observation: Observation::captured(Capture::empty(), Capture::empty()),
+                    },
+                    3,
+                    tempfile().expect("the retained prefix descriptor must exist"),
+                    3,
+                )
+            } else {
+                ArtifactCancellation::before_start_for_test(request, 0)
+            }
+        }
+
+        /// Deterministically refuses one artifact presentation path.
+        fn refuse_artifact_path(
+            _root: &AbsolutePath,
+            _relative: &RepositoryPath,
+        ) -> Result<AbsolutePath, RepositoryError> {
+            Err(RepositoryError::Empty {
+                domain: "Git artifact presentation",
+            })
+        }
+
+        /// Renders one exact source-authored Git stage refusal.
+        fn event(stage: PlanlessGitStage) -> String {
+            let cancellation = Cancellation::new();
+            cancellation.interrupt();
+            let runner = CancellableRunner::new(&NeverRuns, &cancellation);
+            let seeded = runner.run(&["status"]);
+            assert!(matches!(seeded, Err(GitError::Cancelled { .. })));
+            let stage_failure = git_stage::<()>(
+                stage,
+                &runner,
+                Err(RunFailure::Ordinary(Error::Tooling {
+                    detail: "derived error must not replace Git cancellation".to_owned(),
+                })),
+            )
+            .expect_err("the exact Git cancellation must win");
+            assert!(matches!(&stage_failure, RunFailure::BeforeReport(_)));
+            let RunFailure::BeforeReport(before_report_failure) = stage_failure else {
+                return String::new();
+            };
+            before_report(&request(), &before_report_failure, Vec::new())
+                .expect("bounded Git evidence must compose")
+                .events
+        }
+
+        #[test]
+        fn preserves_each_exact_pre_plan_git_stage() {
+            for (stage, expected) in [
+                (PlanlessGitStage::Preflight, "git_preflight"),
+                (PlanlessGitStage::Resolve, "git_resolve"),
+                (PlanlessGitStage::Discovery, "git_discovery"),
+            ] {
+                let rendered = event(stage);
+                assert!(rendered.contains(&format!("\"stage\":\"{expected}\"")));
+                assert!(rendered.contains("\"kind\":\"boundary_before_start\""));
+                assert!(!rendered.contains("\"tasks\":"));
+                assert!(!rendered.contains("\"verdict\":"));
+            }
+        }
+
+        #[test]
+        fn retains_each_boundary_cause_and_primary_projection() {
+            for (snapshot, expected) in [
+                (
+                    CancellationSnapshot::Requested(CancellationCause::FailFast),
+                    PrePlanCancellationCause::FailFast,
+                ),
+                (
+                    CancellationSnapshot::Requested(CancellationCause::Interrupt),
+                    PrePlanCancellationCause::Interrupt,
+                ),
+                (
+                    CancellationSnapshot::Poisoned,
+                    PrePlanCancellationCause::Poisoned,
+                ),
+            ] {
+                let source = GitCancellationFailure::for_test(
+                    None,
+                    vec!["status".to_owned()],
+                    snapshot,
+                    None,
+                );
+                let RunFailure::BeforeReport(failure) =
+                    before_report_git(PlanlessGitStage::Preflight, source)
+                else {
+                    panic!("Git cancellation must retain before-report evidence")
+                };
+                let Error::PrePlanGitCancelled { failure: retained } = &failure.primary else {
+                    panic!("Git cancellation must retain its typed primary")
+                };
+                let primary = PrimaryFailure::from_error(failure.primary.clone())
+                    .expect("Git cancellation must enter the primary carrier");
+
+                assert_eq!(retained.cause(), expected);
+                assert_eq!(retained.arguments(), ["status"]);
+                assert!(retained.index_file().is_none());
+                assert!(retained.request().is_none());
+                assert!(retained.child().is_none());
+                assert!(retained.written_bytes().is_none());
+                assert!(retained.aggregate_used_bytes().is_none());
+                assert_eq!(retained.clone(), retained.clone());
+                assert_eq!(primary.pre_plan_git_cancellation(), Some(retained));
+                assert!(primary.pre_plan_cancellation().is_none());
+                assert_eq!(
+                    primary.to_string(),
+                    format!("git status was cancelled after {expected}")
+                );
+            }
+        }
+
+        #[test]
+        #[cfg(unix)]
+        fn projects_each_configured_process_cancellation_state() {
+            let before_source = GitCancellationFailure::for_test(
+                Some(PathBuf::from("/owned/index")),
+                vec!["write-tree".to_owned()],
+                CancellationSnapshot::Requested(CancellationCause::FailFast),
+                Some(artifact(false)),
+            );
+            let started_source = GitCancellationFailure::for_test(
+                None,
+                vec!["status".to_owned()],
+                CancellationSnapshot::Requested(CancellationCause::Interrupt),
+                Some(artifact(true)),
+            );
+
+            let RunFailure::BeforeReport(before) =
+                before_report_git(PlanlessGitStage::Resolve, before_source)
+            else {
+                panic!("process-before-start must retain evidence")
+            };
+            let RunFailure::BeforeReport(started) =
+                before_report_git(PlanlessGitStage::Discovery, started_source)
+            else {
+                panic!("started process cancellation must retain evidence")
+            };
+            let Error::PrePlanGitCancelled {
+                failure: before_primary,
+            } = &before.primary
+            else {
+                panic!("process-before-start must retain its typed primary")
+            };
+            let Error::PrePlanGitCancelled {
+                failure: started_primary,
+            } = &started.primary
+            else {
+                panic!("started cancellation must retain its typed primary")
+            };
+            let before_event = before_report(&request(), &before, Vec::new())
+                .expect("process-before-start evidence must compose")
+                .events;
+            let started_event = before_report(&request(), &started, Vec::new())
+                .expect("started process evidence must compose")
+                .events;
+
+            assert_eq!(before_primary.index_file(), Some(Path::new("/owned/index")));
+            assert!(before_primary.request().is_some());
+            assert!(before_primary.child().is_none());
+            assert!(before_primary.written_bytes().is_none());
+            assert_eq!(before_primary.aggregate_used_bytes(), Some(0));
+            assert!(before_event.contains("\"kind\":\"process_before_start\""));
+            assert!(started_primary.request().is_some());
+            assert!(started_primary.child().is_some());
+            assert_eq!(started_primary.written_bytes(), Some(3));
+            assert_eq!(started_primary.aggregate_used_bytes(), Some(3));
+            assert!(started_event.contains("\"kind\":\"process_started_and_reaped\""));
+        }
+
+        #[test]
+        #[cfg(unix)]
+        fn retains_artifact_path_projection_refusal() {
+            let source = GitCancellationFailure::for_test(
+                None,
+                vec!["status".to_owned()],
+                CancellationSnapshot::Requested(CancellationCause::Interrupt),
+                Some(artifact(false)),
+            );
+
+            let RunFailure::BeforeReport(failure) =
+                before_report_git_with(PlanlessGitStage::Preflight, source, refuse_artifact_path)
+            else {
+                panic!("the projection refusal must remain before-report evidence")
+            };
+
+            assert!(matches!(
+                failure.evidence,
+                Err(EvidenceError::ArtifactPath { .. })
+            ));
+        }
+
+        #[test]
+        #[should_panic(expected = "Git cancellation evidence requires closed cancellation")]
+        fn rejects_open_git_cancellation_evidence() {
+            let source = GitCancellationFailure::for_test(
+                None,
+                vec!["status".to_owned()],
+                CancellationSnapshot::Open,
+                None,
+            );
+
+            let _invalid = PrePlanGitCancellation::new(source);
+        }
+
+        #[test]
+        fn refuses_erased_blob_absence_from_the_sticky_source() {
+            let cancellation = Cancellation::new();
+            cancellation.interrupt();
+            let runner = CancellableRunner::new(&NeverRuns, &cancellation);
+            let tree = ObjectId::parse("0123456789abcdef0123456789abcdef01234567")
+                .expect("the tree fixture must parse");
+            let path =
+                RepositoryPath::parse("src/lib.rs").expect("the source path fixture must parse");
+
+            let erased = blob::read(&runner, tree, &path);
+            let failure = git_stage(
+                PlanlessGitStage::Discovery,
+                &runner,
+                Ok::<_, RunFailure>(erased),
+            )
+            .expect_err("sticky cancellation must outrank erased absence");
+
+            assert!(matches!(failure, RunFailure::BeforeReport(_)));
+        }
+    }
+
+    #[expect(
+        clippy::panic,
         reason = "the strict fake refuses every unarranged probe"
     )]
     mod coverage_tool_versions {
         use super::super::{
-            Error, PrePlanCancellation, PrePlanCancellationCause, RunFailure, before_report_probe,
-            build_configuration, configurations, exact_tool_versions, inventory,
-            mutation_tool_versions, preflight_tool_versions, probe_with_capture,
+            Error, PrePlanCancellation, PrePlanCancellationCause, PrimaryFailure, RunFailure,
+            before_report_probe, build_configuration, configurations, exact_tool_versions,
+            inventory, mutation_tool_versions, preflight_tool_versions, probe_with_capture,
         };
         use crate::cli::Mode;
         use crate::model::repository::{ToolName, ToolProbe, ToolVersions};
@@ -3563,6 +4191,10 @@ mod tests {
             let RunFailure::BeforeReport(source_failure) = before_report_probe(error) else {
                 panic!("the probe refusal must retain source-authored evidence");
             };
+            let primary = PrimaryFailure::from_error(source_failure.primary.clone())
+                .expect("pre-plan cancellation must enter the primary carrier");
+            assert!(primary.pre_plan_cancellation().is_some());
+            assert!(primary.pre_plan_git_cancellation().is_none());
             let Error::PrePlanCancelled { failure } = source_failure.primary else {
                 panic!("the refusal must retain typed pre-plan cancellation");
             };
@@ -7319,6 +7951,7 @@ fn main() {
                 | Error::Postflight { .. }
                 | Error::Tooling { .. }
                 | Error::PrePlanCancelled { .. }
+                | Error::PrePlanGitCancelled { .. }
                 | Error::Evidence { .. }
                 | Error::OwnedRoot { .. }
                 | Error::CleanupUnverified { .. }
@@ -7352,7 +7985,7 @@ fn main() {
 
         #[cfg(unix)]
         #[test]
-        fn refuses_public_mutation_before_the_first_pre_plan_child() {
+        fn refuses_public_mutation_before_git_preflight() {
             let repo = mutation_witness();
             write(&repo, &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE));
             let cancellation = Cancellation::new();
@@ -7365,37 +7998,40 @@ fn main() {
             let Error::ReportedFailure { failure } = &error else {
                 return;
             };
-            let child_cancellation = failure
+            let git_cancellation = failure
                 .primary()
-                .pre_plan_cancellation()
-                .expect("the primary must retain exact cancellation evidence");
+                .pre_plan_git_cancellation()
+                .expect("the primary must retain exact Git cancellation evidence");
             assert_eq!(
-                child_cancellation.cause(),
+                git_cancellation.cause(),
                 PrePlanCancellationCause::Interrupt
             );
-            assert_eq!(child_cancellation.request().rendered(), "rustc --version");
-            assert!(child_cancellation.child().is_none());
+            assert_eq!(
+                git_cancellation.arguments(),
+                ["rev-parse", "--show-toplevel"]
+            );
+            assert!(git_cancellation.index_file().is_none());
+            assert!(git_cancellation.request().is_none());
+            assert!(git_cancellation.child().is_none());
+            assert_eq!(git_cancellation.written_bytes(), None);
+            assert_eq!(git_cancellation.aggregate_used_bytes(), None);
             assert_eq!(error.class(), FailureClass::Tooling);
             let report = error
                 .terminal_report()
                 .expect("the planless interruption must carry one terminal report");
             assert_eq!(
                 report.events,
-                format!(
-                    "{{\"event\":\"invocation_failure\",\"fail_fast\":false,\
-                     \"failure\":{{\"cause\":\"interrupt\",\"class\":\"tooling\",\
-                     \"detail\":\"the pre-plan child rustc --version was cancelled \
-                     after interruption\",\"kind\":\"child_cancellation\",\
-                     \"request\":{{\"arguments\":[\"--version\"],\"directory\":\
-                     \"{}\",\"environment\":[],\"program\":\"rustc\",\
-                     \"stdout_capture\":\"diagnostic\"}},\"stage\":\"probe\",\
-                     \"state\":{{\"kind\":\"before_start\"}}}},\"jobs\":2,\
+                "{\"event\":\"invocation_failure\",\"fail_fast\":false,\
+                     \"failure\":{\"cause\":\"interrupt\",\"class\":\"tooling\",\
+                     \"detail\":\"git rev-parse --show-toplevel was cancelled after \
+                     interruption\",\"invocation\":{\"arguments\":[\"rev-parse\",\
+                     \"--show-toplevel\"],\"kind\":\"repository\"},\"kind\":\
+                     \"git_cancellation\",\"stage\":\"git_preflight\",\"state\":{\
+                     \"kind\":\"boundary_before_start\"}},\"jobs\":2,\
                      \"mode\":\"mutation\",\"phase\":\"pre_plan\",\
                      \"retained_artifacts\":[],\"schema_version\":3,\
                      \"selector\":\"HEAD\",\"termination\":\"interrupted\",\
-                     \"verbose\":false}}\n",
-                    repo.path().display()
-                )
+                     \"verbose\":false}\n"
             );
             assert_eq!(
                 report.summary,
@@ -7408,7 +8044,7 @@ fn main() {
         }
 
         #[test]
-        fn refuses_public_coverage_before_the_first_pre_plan_child() {
+        fn refuses_public_coverage_before_git_preflight() {
             let repo = witness();
             write(&repo, &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE));
             let executor = PublicCoverage::default();
@@ -7427,16 +8063,20 @@ fn main() {
             let Error::ReportedFailure { failure } = &error else {
                 return;
             };
-            let child_cancellation = failure
+            let git_cancellation = failure
                 .primary()
-                .pre_plan_cancellation()
-                .expect("the primary must retain exact cancellation evidence");
+                .pre_plan_git_cancellation()
+                .expect("the primary must retain exact Git cancellation evidence");
             assert_eq!(
-                child_cancellation.cause(),
+                git_cancellation.cause(),
                 PrePlanCancellationCause::Interrupt
             );
-            assert_eq!(child_cancellation.request().rendered(), "rustc --version");
-            assert!(child_cancellation.child().is_none());
+            assert_eq!(
+                git_cancellation.arguments(),
+                ["rev-parse", "--show-toplevel"]
+            );
+            assert!(git_cancellation.request().is_none());
+            assert!(git_cancellation.child().is_none());
             assert_eq!(error.class(), FailureClass::Tooling);
             assert_eq!(
                 error.terminal_report().map(|report| report.status),
@@ -8144,8 +8784,9 @@ fn main() {
 
     mod finalize_owned_result_with {
         use crate::cli::Mode;
-        use crate::evidence;
+        use crate::evidence::{self, PlanlessGitStage};
         use crate::failure::{ExitStatus, FailureClass};
+        use crate::git::command::{CancellableRunner, Completion, Runner};
         use crate::git::{command, snapshot};
         use crate::model::repository::AbsolutePath;
         use crate::model::task::JobLimit;
@@ -8154,12 +8795,12 @@ fn main() {
         use crate::pipeline::{
             BeforeReportFailure, CleanupAfterFailure, CleanupAttempt, CleanupEvidence,
             CleanupRefusal, Error, EvidenceFailureCleanup, OwnedRoot, PrimaryFailure, Report,
-            ReportedFailure, Request, RunFailure, before_report, before_report_probe,
-            cleanup_after_unverified_failure, finalize_before_report_failure_with,
-            finalize_owned_result_with, finalize_owned_run_result_with,
-            finalize_owned_run_result_with_evidence, finalize_terminal_report, finalized_result,
-            probe_with_capture, reported_before_report_cleanup_failure,
-            reported_before_report_failure,
+            ReportedFailure, Request, RunFailure, before_report, before_report_git,
+            before_report_probe, cleanup_after_unverified_failure,
+            finalize_before_report_failure_with, finalize_owned_result_with,
+            finalize_owned_run_result_with, finalize_owned_run_result_with_evidence,
+            finalize_terminal_report, finalized_result, probe_with_capture,
+            reported_before_report_cleanup_failure, reported_before_report_failure,
         };
         #[cfg(unix)]
         use crate::process::OwnedRootRetentionError;
@@ -8175,6 +8816,30 @@ fn main() {
         use std::os::unix::fs::PermissionsExt as _;
         use std::path::{Path, PathBuf};
         use tempfile::{Builder, TempDir};
+
+        /// A Git boundary that cancellation must close before dispatch.
+        #[derive(Debug)]
+        struct NeverRuns;
+
+        #[expect(
+            clippy::missing_trait_methods,
+            clippy::panic,
+            clippy::panic_in_result_fn,
+            reason = "the strict cleanup fixture refuses every pre-interrupted Git dispatch"
+        )]
+        impl Runner for NeverRuns {
+            fn run(&self, _arguments: &[&str]) -> Result<Completion, command::Error> {
+                panic!("the pre-interrupted Git boundary must start no child")
+            }
+
+            fn run_with_index(
+                &self,
+                _index_file: &Path,
+                arguments: &[&str],
+            ) -> Result<Completion, command::Error> {
+                self.run(arguments)
+            }
+        }
 
         /// Opens one descriptor-pinned fixture root.
         fn owned_fixture(parent: &Path) -> OwnedRoot {
@@ -8284,6 +8949,20 @@ fn main() {
         /// One exact source-authored probe failure.
         fn before_report_failure() -> RunFailure {
             before_report_probe(pre_plan_refusal())
+        }
+
+        /// One exact source-authored Git failure for cleanup controls.
+        fn before_report_git_failure() -> RunFailure {
+            let cancellation = Cancellation::new();
+            cancellation.interrupt();
+            let git = CancellableRunner::new(&NeverRuns, &cancellation);
+            let seeded = git.run(&["rev-parse", "--show-toplevel"]);
+            assert!(matches!(seeded, Err(command::Error::Cancelled { .. })));
+            before_report_git(
+                PlanlessGitStage::Preflight,
+                git.cancellation_failure()
+                    .expect("the exact Git cancellation must remain sticky"),
+            )
         }
 
         /// Deterministically refuses terminal evidence composition.
@@ -8486,6 +9165,109 @@ fn main() {
             assert_eq!(error.class(), FailureClass::Tooling);
             assert_eq!(error.terminal_report(), Some(failure.report()));
             assert_eq!(error.to_string(), failure.primary().to_string());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn applies_the_one_close_truth_table_to_git_cancellation() {
+            let parent = tempfile::tempdir().expect("the fixture parent must exist");
+            let calls: Cell<u8> = Cell::new(0);
+            let removed_owned = owned_fixture(parent.path());
+            let removed_path = removed_owned.path().to_path_buf();
+            let removed = finalize_owned_run_result_with::<()>(
+                removed_owned,
+                Err(before_report_git_failure()),
+                &request(),
+                |root| {
+                    assert_eq!(calls.replace(1), 0);
+                    root.close()
+                },
+            )
+            .expect_err("removed Git cancellation must retain one V3 report");
+            assert!(matches!(&removed, Error::ReportedFailure { .. }));
+            let Error::ReportedFailure { failure } = &removed else {
+                return;
+            };
+            assert_eq!(calls.get(), 1);
+            assert!(!removed_path.exists());
+            assert!(
+                failure
+                    .report()
+                    .events
+                    .contains("\"stage\":\"git_preflight\"")
+            );
+            assert!(
+                failure
+                    .report()
+                    .events
+                    .contains("\"retained_artifacts\":[]")
+            );
+
+            let retained_owned = owned_fixture(parent.path());
+            let retained_path = retained_owned.path().to_path_buf();
+            let retained = finalize_owned_run_result_with::<()>(
+                retained_owned,
+                Err(before_report_git_failure()),
+                &request(),
+                refuse_cleanup,
+            )
+            .expect_err("verified retention must attach one Git report");
+            assert!(matches!(
+                &retained,
+                Error::CleanupAfterReportedFailure { .. }
+            ));
+            let Error::CleanupAfterReportedFailure {
+                failure: retained_failure,
+            } = &retained
+            else {
+                return;
+            };
+            assert_eq!(
+                retained_failure.report().status,
+                ExitStatus::Failed(FailureClass::Repository)
+            );
+            assert_eq!(
+                retained_failure
+                    .report()
+                    .events
+                    .matches(&retained_path.display().to_string())
+                    .count(),
+                1
+            );
+
+            let missing_owned = owned_fixture(parent.path());
+            let missing_path = missing_owned.path().to_path_buf();
+            let missing = finalize_owned_run_result_with::<()>(
+                missing_owned,
+                Err(before_report_git_failure()),
+                &request(),
+                delete_then_refuse_cleanup,
+            )
+            .expect_err("unverified Git cleanup must withhold a report");
+            assert!(matches!(missing, Error::CleanupAfterUnverified { .. }));
+            assert!(missing.terminal_report().is_none());
+            assert!(
+                !missing
+                    .to_string()
+                    .contains(&missing_path.display().to_string())
+            );
+
+            let refused_owned = owned_fixture(parent.path());
+            let refused_path = refused_owned.path().to_path_buf();
+            let refused = finalize_owned_run_result_with_evidence::<()>(
+                refused_owned,
+                Err(before_report_git_failure()),
+                &request(),
+                TempDir::close,
+                refuse_evidence,
+            )
+            .expect_err("Git evidence refusal must not emit a partial report");
+            assert!(matches!(refused, Error::EvidenceAfterFailure { .. }));
+            assert!(refused.terminal_report().is_none());
+            assert!(!refused_path.exists());
+
+            fs::remove_dir_all(&retained_path)
+                .expect("the retained Git fixture root must be removable");
         }
 
         #[test]

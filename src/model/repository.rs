@@ -454,10 +454,6 @@ impl AbsolutePath {
     /// Returns an error when the composed path is longer than
     /// [`MAX_PATH_BYTES`].
     #[inline]
-    #[expect(
-        clippy::single_call_fn,
-        reason = "the sole listing-evidence caller preserves the path proof across modules"
-    )]
     pub(crate) fn join(&self, relative: &RepositoryPath) -> Result<Self, Error> {
         let root_length = self.0.to_string().len();
         let relative_length = relative.to_string().len();

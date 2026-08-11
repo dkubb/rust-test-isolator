@@ -71,6 +71,7 @@ use alloc::collections::BTreeSet;
 use core::error;
 use core::fmt;
 use core::num::NonZeroU64;
+use std::path::PathBuf;
 
 /// The domain tag every run digest starts from, so a digest of this
 /// product's inputs can never coincide with one taken elsewhere.
@@ -418,6 +419,38 @@ impl PlanlessChildStage {
     }
 }
 
+/// The exact pre-plan Git phase whose call observed cancellation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlanlessGitStage {
+    /// Repository-root and immutable-input snapshot capture.
+    Preflight,
+    /// Selector dispatch and normalized change resolution.
+    Resolve,
+    /// Source-tree reads used to discover and attribute targets.
+    Discovery,
+}
+
+impl PlanlessGitStage {
+    /// The stable V3 JSONL stage name.
+    #[inline]
+    #[must_use]
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Preflight => "git_preflight",
+            Self::Resolve => "git_resolve",
+            Self::Discovery => "git_discovery",
+        }
+    }
+
+    /// Every constructible Git stage in wire order.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    const fn every() -> [Self; 3] {
+        [Self::Preflight, Self::Resolve, Self::Discovery]
+    }
+}
+
 /// The exact mutation listing requested before plan construction.
 #[expect(
     clippy::exhaustive_enums,
@@ -470,6 +503,48 @@ impl ArtifactRequestPresentation {
     const fn for_test(child: ChildRequest, output: AbsolutePath, limit: NonZeroU64) -> Self {
         Self::new(child, output, limit)
     }
+}
+
+/// One logical Git invocation stripped of runner and process authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GitInvocationPresentation {
+    /// One command against the repository's ordinary index.
+    Repository {
+        /// The exact logical Git argument vector.
+        arguments: Vec<String>,
+    },
+    /// One command against an invocation-owned index.
+    Indexed {
+        /// The exact invocation-owned index path.
+        index_file: PathBuf,
+        /// The exact logical Git argument vector.
+        arguments: Vec<String>,
+    },
+}
+
+/// The three constructively valid Git cancellation transitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PlanlessGitState {
+    /// Cancellation closed the outer Git boundary before artifact setup.
+    BoundaryBeforeStart,
+    /// Configured process admission closed before a child started.
+    ProcessBeforeStart {
+        /// The exact artifact request stripped of affine authority.
+        request: ArtifactRequestPresentation,
+        /// The event-time aggregate budget observation.
+        aggregate_used_bytes: u64,
+    },
+    /// The configured process child was stopped, reaped, and joined.
+    ProcessStartedAndReaped {
+        /// The exact artifact request stripped of affine authority.
+        request: ArtifactRequestPresentation,
+        /// The unchanged reaped child observation.
+        child: ChildResult,
+        /// The descriptor-proven committed prefix length.
+        written_bytes: u64,
+        /// The event-time aggregate budget observation.
+        aggregate_used_bytes: u64,
+    },
 }
 
 /// Whether cancellation happened before a child started or after exact reap.
@@ -525,6 +600,21 @@ enum PlanlessFailureKind {
         detail: Diagnostic,
         /// Exact prestart or reaped state.
         state: PlanlessChildState,
+    },
+    /// Git cancellation retaining exact logical and optional process evidence.
+    GitCancellation {
+        /// The exact pre-plan Git phase.
+        stage: PlanlessGitStage,
+        /// The logical repository or indexed invocation.
+        invocation: GitInvocationPresentation,
+        /// The closed cancellation cause.
+        cause: PlanlessCancellationCause,
+        /// The public failure class.
+        class: FailureClass,
+        /// The bounded human diagnostic.
+        detail: Diagnostic,
+        /// Exact boundary, process-prestart, or reaped state.
+        state: PlanlessGitState,
     },
     /// Mutation listing cancellation with bounded artifact presentation.
     ListingCancellation {
@@ -602,6 +692,84 @@ impl PlanlessFailure {
             class,
             detail: Diagnostic::bounded(detail),
             state: PlanlessChildState::StartedAndReaped { child },
+        })
+    }
+
+    /// Constructs one Git cancellation before configured process setup.
+    #[inline]
+    #[must_use]
+    pub(crate) fn git_boundary_before_start(
+        stage: PlanlessGitStage,
+        invocation: GitInvocationPresentation,
+        cause: PlanlessCancellationCause,
+        class: FailureClass,
+        detail: &str,
+    ) -> Self {
+        Self(PlanlessFailureKind::GitCancellation {
+            stage,
+            invocation,
+            cause,
+            class,
+            detail: Diagnostic::bounded(detail),
+            state: PlanlessGitState::BoundaryBeforeStart,
+        })
+    }
+
+    /// Constructs one configured Git cancellation before child start.
+    #[inline]
+    #[must_use]
+    pub(crate) fn git_process_before_start(
+        stage: PlanlessGitStage,
+        invocation: GitInvocationPresentation,
+        cause: PlanlessCancellationCause,
+        class: FailureClass,
+        detail: &str,
+        request: ArtifactRequestPresentation,
+        aggregate_used_bytes: u64,
+    ) -> Self {
+        Self(PlanlessFailureKind::GitCancellation {
+            stage,
+            invocation,
+            cause,
+            class,
+            detail: Diagnostic::bounded(detail),
+            state: PlanlessGitState::ProcessBeforeStart {
+                request,
+                aggregate_used_bytes,
+            },
+        })
+    }
+
+    /// Constructs one configured Git cancellation after constructive reap.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the source supplies every independent Git evidence coordinate"
+    )]
+    #[inline]
+    #[must_use]
+    pub(crate) fn git_process_started(
+        stage: PlanlessGitStage,
+        invocation: GitInvocationPresentation,
+        cause: PlanlessCancellationCause,
+        class: FailureClass,
+        detail: &str,
+        request: ArtifactRequestPresentation,
+        child: ChildResult,
+        written_bytes: u64,
+        aggregate_used_bytes: u64,
+    ) -> Self {
+        Self(PlanlessFailureKind::GitCancellation {
+            stage,
+            invocation,
+            cause,
+            class,
+            detail: Diagnostic::bounded(detail),
+            state: PlanlessGitState::ProcessStartedAndReaped {
+                request,
+                child,
+                written_bytes,
+                aggregate_used_bytes,
+            },
         })
     }
 
@@ -747,6 +915,7 @@ impl PlanlessFailure {
         match &self.0 {
             PlanlessFailureKind::Refusal { .. } => PlanlessCause::Open,
             PlanlessFailureKind::ChildCancellation { cause, .. }
+            | PlanlessFailureKind::GitCancellation { cause, .. }
             | PlanlessFailureKind::ListingCancellation { cause, .. } => match cause {
                 PlanlessCancellationCause::FailFast => PlanlessCause::FailFast,
                 PlanlessCancellationCause::Interrupt => PlanlessCause::Interrupt,
@@ -1371,6 +1540,14 @@ fn planless_failure(failure: &PlanlessFailure) -> Value {
             (KnownKey::Request.into(), child_request(request)),
             (KnownKey::State.into(), planless_child_state(state)),
         ],
+        PlanlessFailureKind::GitCancellation {
+            stage,
+            invocation,
+            cause,
+            class,
+            detail,
+            state,
+        } => planless_git_failure(*stage, invocation, *cause, *class, detail, state),
         PlanlessFailureKind::ListingCancellation {
             listing,
             request,
@@ -1408,6 +1585,35 @@ fn planless_failure(failure: &PlanlessFailure) -> Value {
     };
     entries.shrink_to_fit();
     Value::Object(Object::from_known(entries))
+}
+
+/// One capability-free Git cancellation presentation.
+fn planless_git_failure(
+    stage: PlanlessGitStage,
+    invocation: &GitInvocationPresentation,
+    cause: PlanlessCancellationCause,
+    class: FailureClass,
+    detail: &Diagnostic,
+    lifecycle: &PlanlessGitState,
+) -> Vec<(Key, Value)> {
+    vec![
+        (
+            KnownKey::Kind.into(),
+            Value::Text("git_cancellation".to_owned()),
+        ),
+        (KnownKey::Stage.into(), Value::Text(stage.name().to_owned())),
+        (
+            KnownKey::Cause.into(),
+            Value::Text(PlanlessCause::from(cause).name().to_owned()),
+        ),
+        (KnownKey::Class.into(), Value::Text(class.name().to_owned())),
+        (
+            KnownKey::Detail.into(),
+            Value::Text(detail.text().to_owned()),
+        ),
+        (KnownKey::Invocation.into(), git_invocation(invocation)),
+        (KnownKey::State.into(), planless_git_state(lifecycle)),
+    ]
 }
 
 /// One exact process request without execution authority.
@@ -1466,6 +1672,77 @@ fn artifact_request(request: &ArtifactRequestPresentation) -> Value {
             Value::Number(request.limit.get()),
         ),
     ]))
+}
+
+/// One logical Git invocation without runner or process authority.
+fn git_invocation(invocation: &GitInvocationPresentation) -> Value {
+    let entries = match invocation {
+        GitInvocationPresentation::Repository { arguments } => vec![
+            (KnownKey::Kind.into(), Value::Text("repository".to_owned())),
+            (
+                KnownKey::Arguments.into(),
+                Value::Array(arguments.iter().cloned().map(Value::Text).collect()),
+            ),
+        ],
+        GitInvocationPresentation::Indexed {
+            index_file,
+            arguments,
+        } => vec![
+            (KnownKey::Kind.into(), Value::Text("indexed".to_owned())),
+            (
+                KnownKey::IndexFile.into(),
+                Value::Text(index_file.to_string_lossy().into_owned()),
+            ),
+            (
+                KnownKey::Arguments.into(),
+                Value::Array(arguments.iter().cloned().map(Value::Text).collect()),
+            ),
+        ],
+    };
+    Value::Object(Object::from_known(entries))
+}
+
+/// One exact Git cancellation state stripped of affine capabilities.
+fn planless_git_state(state: &PlanlessGitState) -> Value {
+    let entries = match state {
+        PlanlessGitState::BoundaryBeforeStart => vec![(
+            KnownKey::Kind.into(),
+            Value::Text("boundary_before_start".to_owned()),
+        )],
+        PlanlessGitState::ProcessBeforeStart {
+            request,
+            aggregate_used_bytes,
+        } => vec![
+            (
+                KnownKey::Kind.into(),
+                Value::Text("process_before_start".to_owned()),
+            ),
+            (KnownKey::Request.into(), artifact_request(request)),
+            (
+                KnownKey::AggregateUsedBytes.into(),
+                Value::Number(*aggregate_used_bytes),
+            ),
+        ],
+        PlanlessGitState::ProcessStartedAndReaped {
+            request,
+            child,
+            written_bytes,
+            aggregate_used_bytes,
+        } => vec![
+            (
+                KnownKey::Kind.into(),
+                Value::Text("process_started_and_reaped".to_owned()),
+            ),
+            (KnownKey::Request.into(), artifact_request(request)),
+            (KnownKey::Child.into(), child_result(child)),
+            (KnownKey::WrittenBytes.into(), Value::Number(*written_bytes)),
+            (
+                KnownKey::AggregateUsedBytes.into(),
+                Value::Number(*aggregate_used_bytes),
+            ),
+        ],
+    };
+    Value::Object(Object::from_known(entries))
 }
 
 /// One listing-kind presentation.
@@ -2265,8 +2542,9 @@ mod tests {
         use crate::cli::Mode;
         use crate::evidence::json::{Key, Value};
         use crate::evidence::{
-            ArtifactRequestPresentation, InvocationFailure, ListingKindPresentation,
-            PlanlessCancellationCause, PlanlessChildStage, PlanlessFailure, PlanlessStage,
+            ArtifactRequestPresentation, GitInvocationPresentation, InvocationFailure,
+            ListingKindPresentation, PlanlessCancellationCause, PlanlessChildStage,
+            PlanlessFailure, PlanlessGitStage, PlanlessStage,
         };
         use crate::failure::FailureClass;
         use crate::model::repository::AbsolutePath;
@@ -2332,6 +2610,111 @@ mod tests {
                 [PlanlessChildStage::Metadata, PlanlessChildStage::Probe]
             );
             assert_eq!(projected, [PlanlessStage::Metadata, PlanlessStage::Probe]);
+        }
+
+        #[test]
+        fn git_cancellation_state_and_stage_domains_are_exact() {
+            let stages = PlanlessGitStage::every();
+            assert_eq!(
+                stages,
+                [
+                    PlanlessGitStage::Preflight,
+                    PlanlessGitStage::Resolve,
+                    PlanlessGitStage::Discovery,
+                ]
+            );
+
+            let boundary = PlanlessFailure::git_boundary_before_start(
+                PlanlessGitStage::Preflight,
+                GitInvocationPresentation::Repository {
+                    arguments: vec!["rev-parse".to_owned(), "--show-toplevel".to_owned()],
+                },
+                PlanlessCancellationCause::Interrupt,
+                FailureClass::Tooling,
+                "Git preflight interrupted",
+            );
+            let process_before = PlanlessFailure::git_process_before_start(
+                PlanlessGitStage::Resolve,
+                GitInvocationPresentation::Indexed {
+                    index_file: PathBuf::from("/owned/index"),
+                    arguments: vec!["write-tree".to_owned()],
+                },
+                PlanlessCancellationCause::FailFast,
+                FailureClass::Tooling,
+                "Git resolve cancelled",
+                ArtifactRequestPresentation::for_test(
+                    child_request(),
+                    AbsolutePath::parse("/owned/git/stdout")
+                        .expect("the output fixture must parse"),
+                    NonZeroU64::new(64).expect("the limit is non-zero"),
+                ),
+                0,
+            );
+            let process_started = PlanlessFailure::git_process_started(
+                PlanlessGitStage::Discovery,
+                GitInvocationPresentation::Repository {
+                    arguments: vec!["cat-file".to_owned(), "blob".to_owned()],
+                },
+                PlanlessCancellationCause::Poisoned,
+                FailureClass::Tooling,
+                "Git discovery cancelled",
+                ArtifactRequestPresentation::for_test(
+                    child_request(),
+                    AbsolutePath::parse("/owned/git/stdout")
+                        .expect("the output fixture must parse"),
+                    NonZeroU64::new(64).expect("the limit is non-zero"),
+                ),
+                child_result(),
+                3,
+                3,
+            );
+
+            assert_eq!(
+                field(&invocation(boundary), "failure"),
+                "{\"cause\":\"interrupt\",\"class\":\"tooling\",\"detail\":\
+                 \"Git preflight interrupted\",\"invocation\":{\"arguments\":[\
+                 \"rev-parse\",\"--show-toplevel\"],\"kind\":\"repository\"},\
+                 \"kind\":\"git_cancellation\",\"stage\":\"git_preflight\",\
+                 \"state\":{\"kind\":\"boundary_before_start\"}}"
+            );
+            assert_eq!(
+                field(&invocation(process_before), "failure"),
+                "{\"cause\":\"fail_fast\",\"class\":\"tooling\",\"detail\":\
+                 \"Git resolve cancelled\",\"invocation\":{\"arguments\":[\
+                 \"write-tree\"],\"index_file\":\"/owned/index\",\"kind\":\
+                 \"indexed\"},\"kind\":\"git_cancellation\",\"stage\":\
+                 \"git_resolve\",\"state\":{\"aggregate_used_bytes\":0,\
+                 \"kind\":\"process_before_start\",\"request\":{\"child\":{\
+                 \"arguments\":[\"--version\"],\"directory\":\"/repo\",\
+                 \"environment\":[],\"program\":\"rustc\",\"stdout_capture\":\
+                 \"structured\"},\"limit_bytes\":64,\"output\":\
+                 \"/owned/git/stdout\"}}}"
+            );
+            let started = field(&invocation(process_started), "failure");
+            assert_eq!(
+                started,
+                "{\"cause\":\"poisoned\",\"class\":\"tooling\",\"detail\":\
+                 \"Git discovery cancelled\",\"invocation\":{\"arguments\":[\
+                 \"cat-file\",\"blob\"],\"kind\":\"repository\"},\"kind\":\
+                 \"git_cancellation\",\"stage\":\"git_discovery\",\"state\":{\
+                 \"aggregate_used_bytes\":3,\"child\":{\"completion\":{\"kind\":\
+                 \"succeeded\"},\"stderr\":{\"retained\":\"\",\"total_bytes\":0,\
+                 \"truncated\":false},\"stdout\":{\"retained\":\"\",\"total_bytes\":\
+                 0,\"truncated\":false}},\"kind\":\"process_started_and_reaped\",\
+                 \"request\":{\"child\":{\"arguments\":[\"--version\"],\"directory\":\
+                 \"/repo\",\"environment\":[],\"program\":\"rustc\",\
+                 \"stdout_capture\":\"structured\"},\"limit_bytes\":64,\"output\":\
+                 \"/owned/git/stdout\"},\"written_bytes\":3}}"
+            );
+            for forbidden in [
+                "root_token",
+                "descriptor",
+                "reader",
+                "executor",
+                "budget_authority",
+            ] {
+                assert!(!started.contains(forbidden));
+            }
         }
 
         #[test]

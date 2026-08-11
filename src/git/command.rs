@@ -46,8 +46,8 @@ use crate::model::repository::{Error as RepositoryError, RepositoryPath};
 #[cfg(unix)]
 use crate::model::task::FailedExit;
 use crate::process::{
-    ArtifactCancellation, ArtifactCause, Cancellation, CancellationSnapshot, ChildExecution,
-    Error as ProcessError,
+    ArtifactCancellation, ArtifactCause, Cancellation, CancellationCause, CancellationSnapshot,
+    ChildExecution, Error as ProcessError,
 };
 #[cfg(unix)]
 use crate::process::{
@@ -55,6 +55,7 @@ use crate::process::{
     ProcessArtifactExecutor, StdoutCapture,
 };
 use alloc::sync::Arc;
+use core::cell::RefCell;
 use core::error;
 use core::fmt;
 use core::num::NonZeroI32;
@@ -104,6 +105,11 @@ const OUTPUT_ROOT_PREFIX: &str = "rust-test-isolator-git-";
 )]
 #[derive(Debug, Clone)]
 pub enum Error {
+    /// Caller-owned cancellation closed one exact Git dispatch.
+    Cancelled {
+        /// The privately constructed shared lifecycle evidence.
+        failure: GitCancellationFailure,
+    },
     /// The command could not be started.
     Spawn {
         /// The argument vector that could not run.
@@ -155,6 +161,14 @@ impl PartialEq for Error {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
+            (
+                Self::Cancelled {
+                    failure: left_failure,
+                },
+                Self::Cancelled {
+                    failure: right_failure,
+                },
+            ) => left_failure == right_failure,
             (
                 Self::Spawn {
                     arguments: left_arguments,
@@ -240,6 +254,12 @@ impl fmt::Display for Error {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Cancelled { failure } => write!(
+                f,
+                "git {} was cancelled after {}",
+                rendered(failure.arguments()),
+                failure.cause()
+            ),
             Self::Spawn { arguments, detail } => {
                 write!(f, "git {} could not run: {detail}", rendered(arguments))
             }
@@ -281,7 +301,8 @@ impl error::Error for Error {
         match self {
             Self::DescriptorRead { source, .. } => Some(source.as_ref()),
             Self::Process { source, .. } => Some(source.as_ref()),
-            Self::ArtifactRoot { .. }
+            Self::Cancelled { .. }
+            | Self::ArtifactRoot { .. }
             | Self::Spawn { .. }
             | Self::Failed { .. }
             | Self::Encoding { .. } => None,
@@ -382,7 +403,119 @@ impl CancellableGitExecution {
             ChildExecution::Cancelled(_cancelled) => None,
         }
     }
+
+    /// Consumes the affine boundary into its exact owner-local state.
+    #[inline]
+    fn into_inner(self) -> ChildExecution<Completion, GitCancellation> {
+        self.0
+    }
 }
+
+/// Shared exact evidence for one Git dispatch closed by cancellation.
+///
+/// Construction remains private. Clones retain one source identity, so a
+/// public error can preserve the evidence without duplicating its affine
+/// descriptor-backed state.
+#[derive(Debug, Clone)]
+pub struct GitCancellationFailure(Arc<GitCancellation>);
+
+impl GitCancellationFailure {
+    /// Builds one deterministic source carrier for direct pipeline-owner tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn for_test(
+        index_file: Option<PathBuf>,
+        arguments: Vec<String>,
+        snapshot: CancellationSnapshot,
+        artifact: Option<ArtifactCancellation>,
+    ) -> Self {
+        let invocation = match index_file {
+            None => GitInvocation::Repository { arguments },
+            Some(owned_index) => GitInvocation::Indexed {
+                index_file: owned_index,
+                arguments,
+            },
+        };
+        let cancellation = match artifact {
+            None => GitCancellation::BoundaryBeforeStart {
+                invocation,
+                snapshot,
+            },
+            Some(evidence) => GitCancellation::ProcessBacked {
+                invocation,
+                snapshot,
+                evidence: Box::new(evidence),
+            },
+        };
+        Self(Arc::new(cancellation))
+    }
+
+    /// The exact logical Git argument vector.
+    #[inline]
+    #[must_use]
+    pub fn arguments(&self) -> &[String] {
+        self.0.invocation().arguments()
+    }
+
+    /// The invocation-owned index path, only for indexed dispatch.
+    #[inline]
+    #[must_use]
+    pub fn index_file(&self) -> Option<&Path> {
+        self.0.invocation().index_file()
+    }
+
+    /// The stable cancellation wording for the outer Git error.
+    #[expect(
+        clippy::unreachable,
+        reason = "private construction admits only closed cancellation evidence"
+    )]
+    #[inline]
+    #[must_use]
+    fn cause(&self) -> &'static str {
+        match self.snapshot() {
+            CancellationSnapshot::Requested(CancellationCause::FailFast) => {
+                "fail-fast cancellation"
+            }
+            CancellationSnapshot::Requested(CancellationCause::Interrupt) => "interruption",
+            CancellationSnapshot::Poisoned => "poisoned cancellation authority",
+            CancellationSnapshot::Open => {
+                unreachable!("Git cancellation evidence requires a closed snapshot")
+            }
+        }
+    }
+
+    /// The exact cancellation snapshot authored by the dispatch boundary.
+    #[inline]
+    #[must_use]
+    pub(crate) fn snapshot(&self) -> CancellationSnapshot {
+        self.0.snapshot()
+    }
+
+    /// Process-backed artifact evidence, absent only at the outer boundary.
+    #[inline]
+    #[must_use]
+    pub(crate) fn artifact(&self) -> Option<&ArtifactCancellation> {
+        self.0.artifact()
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "shared cancellation failures are equal only when they retain one source"
+)]
+impl PartialEq for GitCancellationFailure {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the marker adds no behavior to shared cancellation identity"
+)]
+impl Eq for GitCancellationFailure {}
 
 /// The exact Git invocation whose admission cancellation closed.
 #[derive(Debug, PartialEq, Eq)]
@@ -401,15 +534,29 @@ enum GitInvocation {
     },
 }
 
+impl GitInvocation {
+    /// The exact logical argument vector.
+    #[inline]
+    #[must_use]
+    fn arguments(&self) -> &[String] {
+        match self {
+            Self::Repository { arguments } | Self::Indexed { arguments, .. } => arguments,
+        }
+    }
+
+    /// The invocation-owned index path, only for indexed dispatch.
+    #[inline]
+    #[must_use]
+    fn index_file(&self) -> Option<&Path> {
+        match self {
+            Self::Repository { .. } => None,
+            Self::Indexed { index_file, .. } => Some(index_file),
+        }
+    }
+}
+
 /// Exact private evidence for one Git dispatch closed by cancellation.
 #[derive(Debug)]
-#[cfg_attr(
-    any(not(test), not(unix)),
-    expect(
-        dead_code,
-        reason = "the direct pipeline child owns the first evidence projection"
-    )
-)]
 enum GitCancellation {
     /// Cancellation closed the generic runner boundary before dispatch.
     BoundaryBeforeStart {
@@ -427,6 +574,39 @@ enum GitCancellation {
         /// The unchanged root, child, partial, and budget evidence.
         evidence: Box<ArtifactCancellation>,
     },
+}
+
+impl GitCancellation {
+    /// The exact logical dispatch inputs.
+    #[inline]
+    #[must_use]
+    const fn invocation(&self) -> &GitInvocation {
+        match self {
+            Self::BoundaryBeforeStart { invocation, .. }
+            | Self::ProcessBacked { invocation, .. } => invocation,
+        }
+    }
+
+    /// The source-authored cancellation snapshot.
+    #[inline]
+    #[must_use]
+    const fn snapshot(&self) -> CancellationSnapshot {
+        match self {
+            Self::BoundaryBeforeStart { snapshot, .. } | Self::ProcessBacked { snapshot, .. } => {
+                *snapshot
+            }
+        }
+    }
+
+    /// Process-backed evidence, absent only before the configured boundary.
+    #[inline]
+    #[must_use]
+    fn artifact(&self) -> Option<&ArtifactCancellation> {
+        match self {
+            Self::BoundaryBeforeStart { .. } => None,
+            Self::ProcessBacked { evidence, .. } => Some(evidence.as_ref()),
+        }
+    }
 }
 
 /// The Git process boundary.
@@ -520,6 +700,96 @@ pub trait Runner: fmt::Debug {
     }
 }
 
+/// One private Git seam bound to an invocation's cancellation authority.
+///
+/// The first exact cancellation remains sticky because source-blob reads
+/// intentionally collapse ordinary Git errors to absence. Retaining it here
+/// lets the pipeline reject that derived absence before accepting discovery.
+#[derive(Debug)]
+pub(crate) struct CancellableRunner<'runner> {
+    /// The configured process boundary for every Git call.
+    runner: &'runner dyn Runner,
+    /// The caller-owned authority shared by the whole invocation.
+    cancellation: &'runner Cancellation,
+    /// The first exact cancellation, never overwritten by later reads.
+    cancelled: RefCell<Option<GitCancellationFailure>>,
+}
+
+impl<'runner> CancellableRunner<'runner> {
+    /// Binds one configured runner to the exact caller-owned authority.
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::single_call_fn,
+            reason = "the pipeline first use binds its exact configured Git boundary"
+        )
+    )]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(
+        runner: &'runner dyn Runner,
+        cancellation: &'runner Cancellation,
+    ) -> Self {
+        Self {
+            runner,
+            cancellation,
+            cancelled: RefCell::new(None),
+        }
+    }
+
+    /// Borrows the first exact cancellation as shared immutable evidence.
+    #[inline]
+    #[must_use]
+    pub(crate) fn cancellation_failure(&self) -> Option<GitCancellationFailure> {
+        self.cancelled.borrow().clone()
+    }
+
+    /// Projects one affine cancellable execution through the sticky carrier.
+    fn finish(&self, execution: CancellableGitExecution) -> Result<Completion, Error> {
+        match execution.into_inner() {
+            ChildExecution::Completed(completion) => Ok(completion),
+            ChildExecution::Cancelled(cancelled) => {
+                let failure = GitCancellationFailure(Arc::new(cancelled));
+                let mut first = self.cancelled.borrow_mut();
+                let retained = first.get_or_insert_with(|| failure.clone()).clone();
+                Err(Error::Cancelled { failure: retained })
+            }
+        }
+    }
+
+    /// Returns the first cancellation before any later Git dispatch.
+    fn sticky_refusal(&self) -> Option<Error> {
+        self.cancellation_failure()
+            .map(|failure| Error::Cancelled { failure })
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the private adapter exposes only ordinary sticky Git reads to the pipeline"
+)]
+impl Runner for CancellableRunner<'_> {
+    #[inline]
+    fn run(&self, arguments: &[&str]) -> Result<Completion, Error> {
+        if let Some(refusal) = self.sticky_refusal() {
+            return Err(refusal);
+        }
+        self.finish(self.runner.run_cancellable(arguments, self.cancellation)?)
+    }
+
+    #[inline]
+    fn run_with_index(&self, index_file: &Path, arguments: &[&str]) -> Result<Completion, Error> {
+        if let Some(refusal) = self.sticky_refusal() {
+            return Err(refusal);
+        }
+        self.finish(self.runner.run_with_index_cancellable(
+            index_file,
+            arguments,
+            self.cancellation,
+        )?)
+    }
+}
+
 /// The real Git process runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessRunner {
@@ -541,22 +811,15 @@ impl ProcessRunner {
     }
 
     /// Builds one runner under an invocation-owned artifact root.
-    #[inline]
-    #[must_use]
     #[cfg_attr(
-        any(not(test), not(unix)),
-        expect(
-            dead_code,
-            reason = "the direct pipeline child owns the first production caller"
-        )
-    )]
-    #[cfg_attr(
-        test,
+        not(test),
         expect(
             clippy::single_call_fn,
-            reason = "the direct pipeline child owns the next production call"
+            reason = "the pipeline first use constructs the sole invocation-owned Git runner"
         )
     )]
+    #[inline]
+    #[must_use]
     pub(crate) const fn with_artifact_root(
         directory: PathBuf,
         artifact_root: AbsolutePath,
@@ -1323,6 +1586,149 @@ mod tests {
         }
     }
 
+    mod cancellable_runner {
+        use super::super::{CancellableRunner, Error, GitCancellationFailure, Runner as _};
+        use super::{Completion, Replay};
+        use crate::failure::FailureClass;
+        use crate::process::{Cancellation, CancellationSnapshot, materialize_cancellation_poison};
+        use std::path::PathBuf;
+
+        #[test]
+        fn retains_the_first_exact_cancellation_across_erased_later_reads() {
+            let replay = Replay::new(Ok(Completion::Signalled));
+            let cancellation = Cancellation::new();
+            cancellation.interrupt();
+            let runner = CancellableRunner::new(&replay, &cancellation);
+
+            let first = runner
+                .run(&["cat-file", "blob", "HEAD:first.rs"])
+                .expect_err("the first cancelled read must refuse");
+            let second = runner
+                .run(&["cat-file", "blob", "HEAD:second.rs"])
+                .expect_err("the sticky cancellation must suppress later reads");
+
+            let Error::Cancelled {
+                failure: first_failure,
+            } = first
+            else {
+                panic!("the first read must retain exact cancellation")
+            };
+            let Error::Cancelled {
+                failure: second_failure,
+            } = second
+            else {
+                panic!("the second read must return the sticky cancellation")
+            };
+            assert_eq!(first_failure, second_failure);
+            assert_eq!(
+                first_failure.arguments(),
+                ["cat-file", "blob", "HEAD:first.rs"]
+            );
+            assert_eq!(runner.cancellation_failure(), Some(first_failure));
+            assert!(replay.calls.borrow().is_empty());
+        }
+
+        #[test]
+        fn renders_and_compares_each_closed_cancellation_cause() {
+            for (cancellation, expected) in [
+                (
+                    {
+                        let cancellation = Cancellation::new();
+                        cancellation.request();
+                        cancellation
+                    },
+                    "fail-fast cancellation",
+                ),
+                (
+                    {
+                        let cancellation = Cancellation::new();
+                        cancellation.interrupt();
+                        cancellation
+                    },
+                    "interruption",
+                ),
+                (
+                    {
+                        let cancellation = Cancellation::new();
+                        materialize_cancellation_poison(&cancellation);
+                        cancellation
+                    },
+                    "poisoned cancellation authority",
+                ),
+            ] {
+                let replay = Replay::new(Ok(Completion::Signalled));
+                let runner = CancellableRunner::new(&replay, &cancellation);
+
+                let error = runner
+                    .run(&["status"])
+                    .expect_err("closed cancellation must refuse Git dispatch");
+
+                assert_eq!(error.class(), FailureClass::Tooling);
+                assert_eq!(
+                    error.to_string(),
+                    format!("git status was cancelled after {expected}")
+                );
+                assert_eq!(error.clone(), error);
+            }
+        }
+
+        #[test]
+        fn retains_indexed_cancellation_across_sticky_dispatch() {
+            let replay = Replay::new(Ok(Completion::Signalled));
+            let cancellation = Cancellation::new();
+            cancellation.interrupt();
+            let runner = CancellableRunner::new(&replay, &cancellation);
+            let index = PathBuf::from("/owned/index");
+
+            let first = runner
+                .run_with_index(&index, &["write-tree"])
+                .expect_err("the first indexed cancellation must refuse");
+            let second = runner
+                .run_with_index(&index, &["read-tree", "HEAD"])
+                .expect_err("sticky indexed cancellation must suppress dispatch");
+
+            let Error::Cancelled { failure } = first else {
+                panic!("indexed cancellation must retain exact evidence")
+            };
+            assert_eq!(failure.index_file(), Some(index.as_path()));
+            assert_eq!(failure.arguments(), ["write-tree"]);
+            assert_eq!(second, Error::Cancelled { failure });
+            assert!(replay.calls.borrow().is_empty());
+        }
+
+        #[test]
+        fn preserves_an_indexed_runner_refusal_before_sticky_state() {
+            let expected = Error::Encoding {
+                arguments: vec!["write-tree".to_owned()],
+            };
+            let replay = Replay::new(Err(expected.clone()));
+            let cancellation = Cancellation::new();
+            let runner = CancellableRunner::new(&replay, &cancellation);
+
+            let error = runner
+                .run_with_index(&PathBuf::from("/owned/index"), &["write-tree"])
+                .expect_err("the indexed runner refusal must remain exact");
+
+            assert_eq!(error, expected);
+            assert!(runner.cancellation_failure().is_none());
+        }
+
+        #[test]
+        #[should_panic(expected = "Git cancellation evidence requires a closed snapshot")]
+        fn rejects_an_open_snapshot_when_rendering_cancellation() {
+            let error = Error::Cancelled {
+                failure: GitCancellationFailure::for_test(
+                    None,
+                    vec!["status".to_owned()],
+                    CancellationSnapshot::Open,
+                    None,
+                ),
+            };
+
+            let _invalid = error.to_string();
+        }
+    }
+
     #[cfg(unix)]
     mod read_complete_output {
         use super::super::{Error, read_complete_output};
@@ -1519,7 +1925,7 @@ mod tests {
     }
 
     mod run_cancellable {
-        use super::super::{GitCancellation, GitInvocation, Runner};
+        use super::super::{GitCancellation, GitCancellationFailure, GitInvocation, Runner};
         #[cfg(unix)]
         use super::super::{OUTPUT_LIMIT_BYTES, ProcessRunner};
         use super::{Call, Completion, Error, Replay};
@@ -1537,6 +1943,8 @@ mod tests {
             Cancellation, CancellationCause, CancellationSnapshot, ChildExecution,
             materialize_cancellation_poison,
         };
+        #[cfg(unix)]
+        use alloc::sync::Arc;
         #[cfg(unix)]
         use core::error::Error as _;
         #[cfg(unix)]
@@ -1707,24 +2115,32 @@ mod tests {
             let ChildExecution::Cancelled(GitCancellation::ProcessBacked {
                 invocation,
                 snapshot,
-                evidence,
+                evidence: process_evidence,
             }) = execution.0
             else {
                 panic!("the admitted Git child must retain process evidence")
             };
-            assert_eq!(
+            let failure = GitCancellationFailure(Arc::new(GitCancellation::ProcessBacked {
                 invocation,
-                GitInvocation::Repository {
-                    arguments: vec![
-                        "hash-object".to_owned(),
-                        fifo.to_string_lossy().into_owned(),
-                    ],
-                }
+                snapshot,
+                evidence: process_evidence,
+            }));
+            assert_eq!(
+                failure.arguments(),
+                [
+                    "hash-object".to_owned(),
+                    fifo.to_string_lossy().into_owned()
+                ]
             );
             assert_eq!(
-                snapshot,
+                failure.snapshot(),
                 CancellationSnapshot::Requested(CancellationCause::Interrupt)
             );
+            assert_eq!(failure.cause(), "interruption");
+            assert!(failure.index_file().is_none());
+            let evidence = failure
+                .artifact()
+                .expect("admitted cancellation must retain artifact evidence");
             assert!(evidence.child().is_some());
             assert_eq!(
                 evidence
