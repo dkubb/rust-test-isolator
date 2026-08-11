@@ -202,7 +202,6 @@ pub enum Error {
     },
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 impl Error {
     /// The broad failure class this exact refusal belongs to.
     pub(crate) const fn class(&self) -> FailureClass {
@@ -524,10 +523,6 @@ impl ListingArtifact {
     /// The exact create-new path minted by the listing executor.
     #[inline]
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "listing orchestration is a later atom")
-    )]
     pub(crate) const fn path(&self) -> &OwnedArtifactPath {
         &self.path
     }
@@ -535,10 +530,7 @@ impl ListingArtifact {
     /// The complete byte count parsed from the retained reader.
     #[inline]
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "listing orchestration is a later atom")
-    )]
+    #[cfg(test)]
     pub(crate) const fn total_bytes(&self) -> u64 {
         self.total_bytes
     }
@@ -557,10 +549,6 @@ impl Listing {
     /// The root-bound complete-artifact provenance.
     #[inline]
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "listing orchestration is a later atom")
-    )]
     pub(crate) const fn artifact(&self) -> &ListingArtifact {
         &self.artifact
     }
@@ -895,11 +883,11 @@ enum ReportExecution {
     },
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 impl TaskReport {
     /// The exact task whose sealed analysis determined this report.
     #[inline]
     #[must_use]
+    #[cfg(test)]
     pub(crate) const fn task(&self) -> &TaskId {
         &self.task
     }
@@ -950,23 +938,29 @@ impl TaskReport {
 
 /// The evidence retained by one sealed task analysis.
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 enum AnalysisEvidence {
     Empty {
         execution: Execution,
     },
     Completed {
         execution: Execution,
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "sealed analyses retain parsed outcomes without reprojecting them"
+            )
+        )]
         outcomes: Outcomes,
         accounted: AccountedOutcomes,
     },
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 impl Analysis {
     /// The exact unit or property task that owns every retained value.
     #[inline]
     #[must_use]
+    #[cfg(test)]
     pub(crate) const fn task(&self) -> &TaskId {
         &self.task
     }
@@ -974,6 +968,7 @@ impl Analysis {
     /// Whether this exact task class passed its mutation policy.
     #[inline]
     #[must_use]
+    #[cfg(test)]
     pub(crate) const fn passed(&self) -> bool {
         self.report.passed()
     }
@@ -1035,7 +1030,6 @@ impl Analysis {
 /// its listing proofs. It deliberately implements neither [`Clone`] nor a
 /// repeatable run method: every planned task can enter the scheduler once.
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 pub(crate) struct MutationRunner {
     /// The canonical task plan and its complete listing authority.
     plan: MutationPlan,
@@ -1053,11 +1047,17 @@ pub(crate) struct MutationRunner {
 /// the same descriptor root and artifact provenance. Outcomes account for
 /// every planned task; analyses exist only for tasks that reached analysis.
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 pub(crate) struct MutationRun {
     /// The sealed plan whose tasks were scheduled.
     plan: MutationPlan,
     /// The sole root and aggregate-budget authority used by every phase.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the affine run retains executor authority through final projection"
+        )
+    )]
     executor: ProcessArtifactExecutor,
     /// Every planned task in canonical identity order.
     outcomes: Vec<TaskOutcome>,
@@ -1065,7 +1065,6 @@ pub(crate) struct MutationRun {
     analyses: Vec<Analysis>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 impl MutationRunner {
     /// Binds one sealed plan to the exact executor that proved its listings.
     #[inline]
@@ -1184,7 +1183,6 @@ fn take_analyses(
         .collect())
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 impl MutationRun {
     /// The sealed plan whose tasks were scheduled.
     #[inline]
@@ -1196,6 +1194,7 @@ impl MutationRun {
     /// The exact executor retaining root and aggregate-budget authority.
     #[inline]
     #[must_use]
+    #[cfg(test)]
     pub(crate) const fn executor(&self) -> &ProcessArtifactExecutor {
         &self.executor
     }
@@ -1210,6 +1209,7 @@ impl MutationRun {
     /// Every completed analysis in canonical identity order.
     #[inline]
     #[must_use]
+    #[cfg(test)]
     pub(crate) fn analyses(&self) -> &[Analysis] {
         &self.analyses
     }
@@ -1231,13 +1231,11 @@ fn analysis_store_failure() -> RunnerFailure {
 }
 
 /// Converts one mutation refusal that has no complete observation.
-#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 fn runner_failure(error: &Error) -> RunnerFailure {
     RunnerFailure::new(error.class(), &error.to_string())
 }
 
 /// Preserves exact reaped evidence when task analysis refuses.
-#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 fn observed_error(error: &Error) -> Result<TerminalState, RunnerFailure> {
     let Some(observation) = error.observation() else {
         return Err(runner_failure(error));
@@ -1255,7 +1253,7 @@ impl ExecutionInput<'_> {
     /// The target-specific mutant proof shared by both task classes.
     #[inline]
     #[must_use]
-    #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+    #[cfg(test)]
     const fn selection(&self) -> &TargetSelection {
         self.selection
     }
@@ -1263,7 +1261,7 @@ impl ExecutionInput<'_> {
     /// The exact filter for only this task's contract class.
     #[inline]
     #[must_use]
-    #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
+    #[cfg(test)]
     fn filterset(&self) -> &str {
         &self.filterset
     }
@@ -1276,7 +1274,6 @@ impl ExecutionInput<'_> {
     /// authority differs, or when the invocation root overlaps the
     /// repository.
     #[inline]
-    #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
     fn request(
         &self,
         executor: &ProcessArtifactExecutor,
@@ -1329,7 +1326,6 @@ impl ExecutionInput<'_> {
     /// child cannot run, or its bounded outcome document cannot be
     /// read.
     #[inline]
-    #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
     fn run(
         &self,
         executor: &ProcessArtifactExecutor,
@@ -1357,7 +1353,6 @@ impl ExecutionInput<'_> {
     /// Returns an error when execution, parsing, accounting, or
     /// judgment cannot preserve the planned task guarantees.
     #[inline]
-    #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
     fn run_and_analyze(
         &self,
         executor: &ProcessArtifactExecutor,
@@ -1374,7 +1369,6 @@ impl ExecutionInput<'_> {
     /// Returns an error when the execution belongs to another task or
     /// its outcome evidence cannot be parsed, accounted, or judged.
     #[inline]
-    #[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
     fn analyze(&self, execution: Execution) -> Result<Analysis, Error> {
         let expected = self.task.id();
         let parsed = parse_outcomes(expected, &execution)?;
@@ -1411,7 +1405,6 @@ impl ExecutionInput<'_> {
 /// Returns an error when the identity is not in the plan or its
 /// planned contract filter cannot be rendered.
 #[inline]
-#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 fn execution_input<'plan>(
     plan: &'plan MutationPlan,
     id: &TaskId,
@@ -2148,7 +2141,6 @@ impl ClassReport {
 }
 
 /// Projects canonical accounted entries into non-empty gating evidence.
-#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 fn gating_failures(accounted: &AccountedOutcomes) -> Option<MutationFailures> {
     let mut findings = accounted.entries().iter().filter_map(|entry| {
         let kind = match entry.summary() {
@@ -2168,7 +2160,6 @@ fn gating_failures(accounted: &AccountedOutcomes) -> Option<MutationFailures> {
 
 /// Applies the ratified policy to one totally accounted class.
 #[inline]
-#[cfg_attr(not(test), expect(dead_code, reason = "sealed by a later atom"))]
 fn judge(accounted: &AccountedOutcomes) -> ClassReport {
     let mut report = ClassReport {
         caught: Vec::new(),
@@ -2196,7 +2187,6 @@ fn judge(accounted: &AccountedOutcomes) -> ClassReport {
 ///
 /// Returns an error if the target proof contains any candidate.
 #[inline]
-#[cfg_attr(not(test), expect(dead_code, reason = "sealed by a later atom"))]
 fn judge_empty(selection: &TargetSelection) -> Result<ClassReport, Error> {
     if !selection.names().is_empty() || selection.proof().is_some() {
         return Err(accounting(

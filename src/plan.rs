@@ -78,7 +78,6 @@ const SUPPORTED_COVERAGE_DRIVER: &str = "cargo-llvm-cov 0.8.7";
 const SUPPORTED_BRANCH_COMPILER: &str = "rustc 1.98.0-nightly (14210df0e 2026-05-31)";
 
 /// The exact mutation driver proven by Stage 0.
-#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 const SUPPORTED_MUTATION_DRIVER: &str = "cargo-mutants 27.1.0";
 
 /// One failure while planning an invocation.
@@ -305,7 +304,6 @@ pub(crate) struct MutationPlan {
     selections: TargetSelections,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 impl MutationPlan {
     /// The validated plan the scheduler consumes.
     #[inline]
@@ -512,7 +510,6 @@ fn plan_coverage_with(
 /// Returns a refusal when tools, contracts, target proofs, or task
 /// identities are unusable.
 #[inline]
-#[cfg_attr(not(test), expect(dead_code, reason = "mutation is not wired yet"))]
 pub(crate) fn plan_mutation(
     targets: &[TargetFunction],
     contracts: &ContractMap,

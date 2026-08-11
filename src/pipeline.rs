@@ -76,15 +76,20 @@ use crate::model::selector::{self, ResolvedChange, Selector};
 use crate::model::task::{self, JobLimit, RunSummary, Task, TaskId, TaskOutcome, TerminalState};
 use crate::plan::{self, CoveragePlan, Plan, plan_default, task_root_name};
 use crate::process::{
-    Cancellation, ChildRequest, Completion, Executor, ProcessArtifactExecutor, ProcessExecutor,
-    StdoutCapture, cargo_environment,
+    ArtifactCause, Cancellation, ChildRequest, Completion, Executor, ProcessArtifactExecutor,
+    ProcessExecutor, StdoutCapture, cargo_environment,
 };
 use crate::scheduler::{RunnerFailure, TaskRunner, run_all};
 use crate::source::config::{BUILTIN_KEYS, BUILTIN_NAMES, Configuration};
 use core::error;
 use core::fmt;
+use core::num::NonZeroU64;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
+use std::fs;
 use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
@@ -194,11 +199,6 @@ pub enum Error {
         /// The refused directory.
         directory: String,
     },
-    /// A mode other than the default one was requested.
-    Unimplemented {
-        /// The requested mode.
-        mode: Mode,
-    },
 }
 
 impl Error {
@@ -223,7 +223,6 @@ impl Error {
             Self::OwnedRoot { .. } | Self::Cleanup { .. } | Self::Directory { .. } => {
                 FailureClass::Repository
             }
-            Self::Unimplemented { .. } => FailureClass::Internal,
         }
     }
 
@@ -267,11 +266,6 @@ impl fmt::Display for Error {
             Self::Directory { directory } => {
                 write!(f, "the directory {directory} is not a usable absolute path")
             }
-            Self::Unimplemented { mode } => write!(
-                f,
-                "{} mode is not implemented yet; no task ran",
-                mode.name()
-            ),
         }
     }
 }
@@ -314,10 +308,6 @@ struct CoverageDispatch {
 #[derive(Debug)]
 pub(crate) enum MutationDispatch {
     /// No mutation task was selected and no executor authority is needed.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "public mutation is not wired yet")
-    )]
     Empty {
         /// The exact after tree the empty selection addressed.
         after_tree: ObjectId,
@@ -395,20 +385,12 @@ impl MutationDispatch {
 /// Projects one completed mutation invocation without opening a new authority.
 #[inline]
 #[must_use]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "public mutation is not wired yet")
-)]
 pub(crate) fn mutation_dispatch(run: MutationRun) -> MutationDispatch {
     MutationDispatch::completed(run)
 }
 
 /// Validates one mutation projection while retaining its affine dispatch.
 #[inline]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "public mutation is not wired yet")
-)]
 pub(crate) fn summarize_mutation(
     snapshot: RepositorySnapshot,
     dispatch: MutationDispatch,
@@ -592,8 +574,7 @@ where
     E: Executor + Sync,
 {
     let initial_git = ProcessRunner::new(directory.to_path_buf());
-    TempDir::with_prefix(OWNED_ROOT_PREFIX)
-        .map_err(owned_root_error)
+    owned_root()
         .map(|owned| (initial_executor, initial_git, owned))
         .and_then(|(executor, git, owned)| {
             Selector::parse(&request.selector)
@@ -745,6 +726,27 @@ const fn preflight_error(source: snapshot::Error) -> Error {
 /// Adapts one selector resolution refusal.
 const fn resolve_error(source: normalize::Error) -> Error {
     Error::Resolve { source }
+}
+
+/// Creates one owner-only invocation root before any child can observe it.
+fn owned_root() -> Result<TempDir, Error> {
+    TempDir::with_prefix(OWNED_ROOT_PREFIX)
+        .map_err(owned_root_error)
+        .and_then(owner_only)
+}
+
+/// Restricts one created invocation root to its owner.
+#[cfg(unix)]
+fn owner_only(owned: TempDir) -> Result<TempDir, Error> {
+    fs::set_permissions(owned.path(), fs::Permissions::from_mode(0o700))
+        .map_err(owned_root_error)
+        .map(|()| owned)
+}
+
+/// Retains the created invocation root on platforms without Unix modes.
+#[cfg(not(unix))]
+const fn owner_only(owned: TempDir) -> Result<TempDir, Error> {
+    Ok(owned)
 }
 
 /// Preserves preflight ordering before snapshot construction.
@@ -935,10 +937,6 @@ where
 }
 
 /// Composes one captured mutation selection through one affine executor.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "public mutation is not wired yet")
-)]
 fn compose_mutation_dispatch(
     executor: ProcessArtifactExecutor,
     captured: &CapturedDiscovery<'_>,
@@ -1026,7 +1024,71 @@ where
             executor, captured, inventory, versions, workspace, owned, request,
         )
         .map(ModeDispatch::Coverage),
-        Mode::Mutation => Err(Error::Unimplemented { mode: request.mode }),
+        Mode::Mutation => Err(Error::Mutation {
+            source: mutation_adapter::Error::ArtifactPath {
+                detail: "mutation inventory must share its artifact executor".to_owned(),
+            },
+        }),
+    }
+}
+
+/// Acquires inventory and composes one mutation invocation through the same
+/// concrete artifact executor.
+#[expect(
+    clippy::return_and_then,
+    reason = "the result chain exposes each mutation composition boundary without partial state"
+)]
+fn mutation_summary(
+    captured: &CapturedDiscovery<'_>,
+    versions: &ToolVersions,
+    workspace: &AbsolutePath,
+    owned: &AbsolutePath,
+    snapshot: RepositorySnapshot,
+    request: &Request,
+) -> Result<ModeSummary, Error> {
+    let workspace_text = workspace.to_string();
+    mutation_executor(owned)
+        .and_then(|executor| {
+            inventory(
+                &executor,
+                Path::new(&workspace_text),
+                Path::new(&owned.to_string()),
+                versions,
+            )
+            .map(|inventory| (executor, inventory))
+        })
+        .and_then(|(executor, inventory)| {
+            compose_mutation_dispatch(executor, captured, &inventory, versions, workspace, request)
+        })
+        .and_then(|dispatch| summarize_mutation(snapshot, dispatch))
+}
+
+/// Opens the invocation root as the sole complete-artifact authority.
+#[expect(
+    clippy::return_and_then,
+    reason = "the success closure is the observable artifact-executor opening transition"
+)]
+fn mutation_executor(owned: &AbsolutePath) -> Result<ProcessArtifactExecutor, Error> {
+    NonZeroU64::new(mutation_adapter::LISTING_AGGREGATE_LIMIT_BYTES)
+        .ok_or(Error::Mutation {
+            source: mutation_adapter::Error::ArtifactBudget {
+                expected: mutation_adapter::LISTING_AGGREGATE_LIMIT_BYTES,
+                found: 0,
+            },
+        })
+        .and_then(|limit| {
+            ProcessArtifactExecutor::new(owned.clone(), limit).map_err(artifact_executor_error)
+        })
+}
+
+/// Adapts one invocation-root artifact-authority refusal.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Result::map_err passes its owned artifact cause to the adapter"
+)]
+fn artifact_executor_error(source: ArtifactCause) -> Error {
+    Error::OwnedRoot {
+        detail: source.to_string(),
     }
 }
 
@@ -1062,7 +1124,9 @@ where
                 executor, captured, &inventory, versions, workspace, owned, request,
             )?
         }
-        Mode::Mutation => return Err(Error::Unimplemented { mode: request.mode }),
+        Mode::Mutation => {
+            return mutation_summary(captured, versions, workspace, owned, snapshot, request);
+        }
     };
     ModeSummary::new(snapshot, dispatch)
 }
@@ -1503,13 +1567,6 @@ fn exact_tool_versions(probes: Vec<ToolProbe>, mode: &str) -> Result<ToolVersion
 }
 
 /// The exact raw tool evidence mutation planning will require.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "mutation remains typed unimplemented until listing attribution is sealed"
-    )
-)]
 fn mutation_tool_versions(
     executor: &dyn Executor,
     directory: &Path,
@@ -1549,7 +1606,7 @@ fn preflight_tool_versions(
     match mode {
         Mode::Test => tool_versions(executor, directory),
         Mode::Coverage => coverage_tool_versions(executor, directory),
-        Mode::Mutation => Err(Error::Unimplemented { mode }),
+        Mode::Mutation => mutation_tool_versions(executor, directory),
     }
 }
 
@@ -1853,23 +1910,44 @@ mod tests {
         }
 
         #[test]
-        fn refuses_mutation_without_running_a_probe() {
+        fn selects_the_exact_mutation_probe_sequence() {
             let directory = PathBuf::from("/workspace");
             let executor = Probes {
                 requests: RefCell::new(Vec::new()),
                 rustc: "rustc 1.97.0 (2d8144b78 2026-07-07)\n",
                 refuses: None,
             };
+            let expected_requests = vec![
+                ChildRequest {
+                    program: "rustc".to_owned(),
+                    arguments: vec!["--version".to_owned()],
+                    directory: directory.clone(),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                },
+                ChildRequest {
+                    program: "cargo".to_owned(),
+                    arguments: vec!["nextest".to_owned(), "--version".to_owned()],
+                    directory: directory.clone(),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                },
+                ChildRequest {
+                    program: "cargo".to_owned(),
+                    arguments: vec!["mutants".to_owned(), "--version".to_owned()],
+                    directory: directory.clone(),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                },
+            ];
 
-            let result = preflight_tool_versions(Mode::Mutation, &executor, &directory);
+            let versions = preflight_tool_versions(Mode::Mutation, &executor, &directory)
+                .expect("the exact mutation probes must build a table");
 
-            assert_eq!(
-                result,
-                Err(Error::Unimplemented {
-                    mode: Mode::Mutation
-                })
-            );
-            assert!(executor.requests.into_inner().is_empty());
+            assert_eq!(executor.requests.into_inner(), expected_requests);
+            assert!(versions.exact(ToolName::Rustc).is_some());
+            assert!(versions.exact(ToolName::CargoNextest).is_some());
+            assert!(versions.exact(ToolName::CargoMutants).is_some());
         }
 
         #[test]
@@ -1952,7 +2030,7 @@ mod tests {
         }
 
         #[test]
-        fn retains_the_exact_mutation_tool_set_before_mode_wiring() {
+        fn retains_the_exact_mutation_tool_set() {
             let directory = PathBuf::from("/workspace");
             let executor = Probes {
                 requests: RefCell::new(Vec::new()),
@@ -2424,6 +2502,26 @@ mod tests {
         }
 
         #[test]
+        fn refuses_mutation_through_the_shared_executor_dispatch_boundary() {
+            with_empty_discovery(|captured, root| {
+                let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+
+                let error = dispatch_mode(
+                    ProcessExecutor,
+                    captured,
+                    &inventory(),
+                    &versions(),
+                    root,
+                    &owned,
+                    &request(Mode::Mutation),
+                )
+                .expect_err("mutation requires its dedicated artifact executor");
+
+                assert!(matches!(error, Error::Mutation { .. }));
+            });
+        }
+
+        #[test]
         fn preserves_a_coverage_inventory_refusal_while_summarizing() {
             with_empty_discovery(|captured, root| {
                 let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
@@ -2474,31 +2572,6 @@ mod tests {
         }
 
         #[test]
-        fn refuses_mutation_before_summarizing() {
-            with_empty_discovery(|captured, root| {
-                let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
-
-                let error = mode_summary(
-                    ProcessExecutor,
-                    captured,
-                    &versions(),
-                    root,
-                    &owned,
-                    summary_snapshot(root, captured.snapshot().after_tree(), &owned),
-                    &request(Mode::Mutation),
-                )
-                .expect_err("unimplemented mutation must stop summarization");
-
-                assert_eq!(
-                    error,
-                    Error::Unimplemented {
-                        mode: Mode::Mutation
-                    }
-                );
-            });
-        }
-
-        #[test]
         fn preserves_a_test_inventory_refusal_for_nonempty_discovery() {
             with_changed_discovery(|captured, root| {
                 let missing = PathBuf::from(root.to_string()).join("missing");
@@ -2542,31 +2615,6 @@ mod tests {
                 assert!(matches!(summary_error, Error::Tooling { .. }));
             });
         }
-
-        #[test]
-        fn refuses_mutation_before_dispatch() {
-            with_empty_discovery(|captured, root| {
-                let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
-
-                let error = dispatch_mode(
-                    ProcessExecutor,
-                    captured,
-                    &inventory(),
-                    &versions(),
-                    root,
-                    &owned,
-                    &request(Mode::Mutation),
-                )
-                .expect_err("mutation must remain a typed refusal");
-
-                assert_eq!(
-                    error,
-                    Error::Unimplemented {
-                        mode: Mode::Mutation
-                    }
-                );
-            });
-        }
     }
 
     #[cfg(unix)]
@@ -2593,11 +2641,17 @@ mod tests {
         const OUTCOMES: &str = r#"{"cargo_mutants_version":"27.1.0","caught":1,"end_time":"end","missed":0,"outcomes":[{"diff_path":null,"log_path":"log/baseline.log","phase_results":[],"scenario":"Baseline","summary":"Success"},{"diff_path":"diff/mutant.diff","log_path":"log/mutant.log","phase_results":[],"scenario":{"Mutant":{"file":"src/lib.rs","function":{"function_name":"double","return_type":"-> u64","span":{"end":{"column":2,"line":7},"start":{"column":1,"line":3}}},"genre":"FnValue","name":"src/lib.rs:6:5: replace double -> u64 with 0","package":"witness","replacement":"0","span":{"end":{"column":26,"line":6},"start":{"column":5,"line":6}}}},"summary":"CaughtMutant"}],"start_time":"start","success":0,"timeout":0,"total_mutants":1,"unviable":0}"#;
 
         const FIXTURE_MUTANTS: &str = r#"use std::io::{self, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::{env, fs, path::Path};
 
 fn main() {
     let arguments = env::args().collect::<Vec<_>>();
+    if arguments.iter().any(|argument| argument == "--version") {
+        io::stdout()
+            .write_all(b"cargo-mutants 27.1.0\n")
+            .expect("the version must be writable");
+        return;
+    }
     if arguments.iter().any(|argument| argument == "--list") {
         fs::OpenOptions::new()
             .create(true)
@@ -2624,6 +2678,39 @@ fn main() {
         .windows(2)
         .find_map(|pair| (pair[0] == "--output").then_some(&pair[1]))
         .expect("the output argument must exist");
+    let output = Path::new(output);
+    let task = output
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .expect("the task root name must be UTF-8");
+    let root = output
+        .parent()
+        .and_then(Path::parent)
+        .expect("the invocation root must exist");
+    let canonical = fs::canonicalize(root).expect("the invocation root must canonicalize");
+    let metadata = fs::metadata(root).expect("the invocation root metadata must be readable");
+    fs::create_dir_all(".cargo/outcome-requests")
+        .expect("the request ledger directory must build");
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(format!(".cargo/outcome-requests/{task}"))
+        .expect("the request ledger must be created once")
+        .write_all(
+            format!(
+                "output={}\nroot={}\ncanonical={}\nmode={:o}\ndevice={}\ninode={}\n",
+                output.display(),
+                root.display(),
+                canonical.display(),
+                metadata.permissions().mode() & 0o777,
+                metadata.dev(),
+                metadata.ino(),
+            )
+            .as_bytes(),
+        )
+        .expect("the request ledger must be writable");
     let path = Path::new(output).join("mutants.out/outcomes.json");
     fs::create_dir_all(path.parent().expect("the outcome parent must exist"))
         .expect("the outcome parent must build");
@@ -2644,7 +2731,7 @@ fn main() {
 }
 "#;
 
-        fn install_fixture(workspace: &Path) {
+        pub(super) fn install_fixture(workspace: &Path) {
             fs::create_dir_all(workspace.join(".cargo"))
                 .expect("the Cargo configuration directory must build");
             fs::create_dir_all(workspace.join("src/bin"))
@@ -3158,12 +3245,11 @@ fn main() {
 
     mod boundary_contract {
         use super::super::{
-            coverage_error, discovery_error, nextest_runner_failure, owned_root_error,
-            postflight_error, task_root,
+            artifact_executor_error, coverage_error, discovery_error, nextest_runner_failure,
+            owned_root_error, postflight_error, task_root,
         };
         use crate::adapters::{coverage, nextest};
         use crate::cargo::metadata;
-        use crate::cli::Mode;
         use crate::contracts::{inventory, map};
         use crate::discover::targets;
         use crate::evidence;
@@ -3172,6 +3258,7 @@ fn main() {
         use crate::model::selector;
         use crate::pipeline::Error;
         use crate::plan;
+        use crate::process::ArtifactCause;
         use crate::scheduler::RunnerFailure;
         use std::io;
 
@@ -3246,9 +3333,6 @@ fn main() {
                 Error::Directory {
                     directory: "relative".to_owned(),
                 },
-                Error::Unimplemented {
-                    mode: Mode::Coverage,
-                },
             ];
             let classes = [
                 FailureClass::Selector,
@@ -3267,7 +3351,6 @@ fn main() {
                 FailureClass::Repository,
                 FailureClass::Repository,
                 FailureClass::Repository,
-                FailureClass::Internal,
             ];
             for (error, class) in errors.into_iter().zip(classes) {
                 assert_eq!(error.class(), class);
@@ -3280,6 +3363,12 @@ fn main() {
         fn private_boundary_adapters_retain_their_failure_classes() {
             let owned = owned_root_error(io::Error::other("read only"));
             assert!(matches!(owned, Error::OwnedRoot { .. }));
+
+            let artifact = artifact_executor_error(ArtifactCause::Io {
+                operation: "open invocation root",
+                detail: "read only".to_owned(),
+            });
+            assert!(matches!(artifact, Error::OwnedRoot { .. }));
 
             let discovery = discovery_error(targets::Error::UnconfiguredPackage {
                 package: "alpha".to_owned(),
@@ -3746,6 +3835,10 @@ fn main() {
     }
 
     mod run {
+        #![expect(
+            clippy::disallowed_methods,
+            reason = "serde_json's test-only json macro internally unwraps infallible literals"
+        )]
         use super::{
             BROKEN_CHANGE, COLLIDING_BODY, COLLIDING_CHANGE, COLLIDING_LIBRARY, CORRECT_CHANGE,
             FEATURE_LIBRARY, FEATURE_MANIFEST, LIBRARY, MANIFEST, ORIGINAL_BODY, PRIVATE_BODY,
@@ -3755,16 +3848,47 @@ fn main() {
         use crate::failure::{ExitStatus, FailureClass};
         use crate::model::repository::{AbsolutePath, ToolName, ToolVersions, Version};
         use crate::model::task::{Capture, JobLimit, Observation};
-        use crate::pipeline::{Error, Report, Request, prepared_run_inputs, run, run_with};
+        use crate::pipeline::{
+            Error, Report, Request, finalize_owned, owned_root, prepared_run_inputs, run, run_with,
+        };
         use crate::process::{
             ChildRequest, ChildResult, Completion, Error as ProcessError, Executor, ProcessExecutor,
         };
         use core::num::NonZeroUsize;
         use fixture_harness::scratch::Repo;
         use std::fs;
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt as _;
         use std::path::Path;
         use std::sync::{Arc, Mutex};
         use tempfile::TempDir;
+
+        #[cfg(unix)]
+        use super::compose_mutation_dispatch::install_fixture;
+        #[cfg(unix)]
+        use crate::evidence::{RunId, RunOptions};
+        #[cfg(unix)]
+        use crate::git::command::ProcessRunner;
+        #[cfg(unix)]
+        use crate::git::snapshot;
+        #[cfg(unix)]
+        use crate::model::repository::{
+            BuildConfiguration, ObjectId, RepositorySnapshot, Subdirectory,
+        };
+        #[cfg(unix)]
+        use crate::model::selector::Selector;
+        #[cfg(unix)]
+        use crate::pipeline::{build_configuration, preflight_tool_versions};
+        #[cfg(unix)]
+        use crate::process::StdoutCapture;
+        #[cfg(unix)]
+        use serde_json::{Value, json};
+        #[cfg(unix)]
+        use std::collections::BTreeSet;
+        #[cfg(unix)]
+        use std::env;
+        #[cfg(unix)]
+        use std::path::PathBuf;
 
         /// An injected boundary that strictly owns every coverage
         /// command while preserving real execution for the rest of
@@ -3881,6 +4005,445 @@ fn main() {
             }
         }
 
+        /// Stable repository inputs captured independently of the report.
+        #[cfg(unix)]
+        struct MutationExpectationSeed {
+            /// The canonical repository root.
+            repository: AbsolutePath,
+            /// The recorded `HEAD` commit.
+            head: ObjectId,
+            /// The recorded checkout tree.
+            checkout: ObjectId,
+            /// The independently probed build configuration.
+            configuration: BuildConfiguration,
+            /// The independently probed exact mutation tools.
+            tools: ToolVersions,
+            /// The independently observed Cargo alias diagnostic.
+            stderr: Capture,
+        }
+
+        /// Dynamic coordinates bound independently of rendered output.
+        #[cfg(unix)]
+        struct MutationExpectation {
+            /// The recorded `HEAD` commit.
+            head: ObjectId,
+            /// The exact after/checkout tree.
+            checkout: ObjectId,
+            /// The deterministic run identity.
+            run_id: RunId,
+            /// The independently observed or exactly parsed root path.
+            owned: PathBuf,
+            /// The independently observed Cargo alias diagnostic.
+            stderr: Capture,
+        }
+
+        #[cfg(unix)]
+        const JSON_ZERO: u64 = 0;
+
+        #[cfg(unix)]
+        const JSON_ONE: u64 = 1;
+
+        #[cfg(unix)]
+        const JSON_TWO: u64 = 2;
+
+        /// Captures every stable expected field before the public run.
+        #[cfg(unix)]
+        fn mutation_expectation_seed(repo: &Repo) -> MutationExpectationSeed {
+            let git = ProcessRunner::new(repo.path().to_path_buf());
+            let repository = snapshot::root(&git).expect("the repository root must resolve");
+            let inputs = snapshot::read(&git).expect("the repository inputs must be captured");
+            let configuration = build_configuration(&ProcessExecutor, repo.path())
+                .expect("the build configuration must be independently probed");
+            let tools = preflight_tool_versions(Mode::Mutation, &ProcessExecutor, repo.path())
+                .expect("the mutation tools must be independently probed");
+            let alias = ProcessExecutor
+                .execute(&ChildRequest {
+                    program: "cargo".to_owned(),
+                    arguments: vec!["mutants".to_owned(), "--version".to_owned()],
+                    directory: repo.path().to_path_buf(),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                })
+                .expect("the alias diagnostic probe must complete");
+            assert_eq!(alias.completion, Completion::Succeeded);
+            assert_eq!(
+                alias.observation.stdout().retained(),
+                "cargo-mutants 27.1.0\n"
+            );
+            MutationExpectationSeed {
+                repository,
+                head: inputs.head(),
+                checkout: inputs.checkout(),
+                configuration,
+                tools,
+                stderr: alias.observation.stderr().clone(),
+            }
+        }
+
+        /// Binds creator-side root evidence into deterministic run identity.
+        #[cfg(unix)]
+        fn bind_mutation_expectation(
+            seed: MutationExpectationSeed,
+            owned: PathBuf,
+        ) -> MutationExpectation {
+            assert!(owned.is_absolute());
+            assert!(
+                owned
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(super::super::OWNED_ROOT_PREFIX))
+            );
+            let excluded =
+                AbsolutePath::parse(owned.to_str().expect("the invocation root must be UTF-8"))
+                    .expect("the invocation root must be absolute");
+            let snapshot = RepositorySnapshot::new(
+                seed.repository,
+                seed.head,
+                seed.checkout,
+                Subdirectory::Root,
+                seed.configuration,
+                BTreeSet::from([excluded]),
+                seed.tools,
+            )
+            .expect("the expected snapshot must be coherent");
+            let selector = Selector::parse("HEAD").expect("the selector must parse");
+            let jobs = JobLimit::new(NonZeroUsize::new(2).expect("two jobs are non-zero"))
+                .expect("two jobs must be valid");
+            let run_id = RunId::of(
+                &snapshot,
+                selector.kind(),
+                Mode::Mutation,
+                RunOptions {
+                    jobs,
+                    fail_fast: false,
+                },
+            );
+            MutationExpectation {
+                head: seed.head,
+                checkout: seed.checkout,
+                run_id,
+                owned,
+                stderr: seed.stderr,
+            }
+        }
+
+        /// The exact probed mutation tool array in canonical order.
+        #[cfg(unix)]
+        fn mutation_tools_json() -> Value {
+            json!([
+                {"build":"(2d8144b78 2026-07-07)","exact":true,"name":"rustc","reported_name":"rustc","version":"1.97.0"},
+                {"build":"(14513ce84 2026-01-14)","exact":true,"name":"cargo-nextest","reported_name":"cargo-nextest","version":"0.9.122"},
+                {"exact":true,"name":"cargo-mutants","reported_name":"cargo-mutants","version":"27.1.0"}
+            ])
+        }
+
+        /// The exact selected mutation candidate.
+        #[cfg(unix)]
+        fn mutation_candidate_json() -> Value {
+            json!({
+                "file":"src/lib.rs",
+                "function":"double",
+                "function_span":{"end_exclusive":{"column":2,"line":7},"start":{"column":1,"line":3}},
+                "genre":"FnValue",
+                "mutation_span":{"end_exclusive":{"column":26,"line":6},"start":{"column":5,"line":6}},
+                "name":"src/lib.rs:6:5: replace double -> u64 with 0",
+                "package":"witness",
+                "replacement":"0",
+                "return_type":"-> u64"
+            })
+        }
+
+        /// One exact mutation evidence object.
+        #[cfg(unix)]
+        fn mutation_evidence_json() -> Value {
+            json!({
+                "caught":{"count":1,"items":[mutation_candidate_json()]},
+                "unviable":{"count":0,"items":[]}
+            })
+        }
+
+        /// One complete task event with no defaulted or ignored fields.
+        #[cfg(unix)]
+        fn mutation_task_event(
+            expected: &MutationExpectation,
+            class: &str,
+            prefix: &str,
+            task_id: &str,
+            task_kind: &str,
+        ) -> Value {
+            json!({
+                "checkout":expected.checkout.to_string(),
+                "contracts":[{"class":class,"prefix":prefix,"test_count":1}],
+                "event":"task_observation",
+                "fail_fast":false,
+                "head":expected.head.to_string(),
+                "jobs":JSON_TWO,
+                "mode":"mutation",
+                "mutation_evidence":mutation_evidence_json(),
+                "observation":{
+                    "stderr":{
+                        "retained":expected.stderr.retained(),
+                        "total_bytes":expected.stderr.total_bytes(),
+                        "truncated":expected.stderr.is_truncated()
+                    },
+                    "stdout":{"retained":"","total_bytes":0,"truncated":false}
+                },
+                "run_id":expected.run_id.to_string(),
+                "schema_version":JSON_ONE,
+                "selector":"HEAD",
+                "selector_kind":"current-change",
+                "state":"passed",
+                "target":"double",
+                "target_detail":{
+                    "cargo_target":"witness",
+                    "file":"src/lib.rs",
+                    "function_kind":"free-function",
+                    "module_path":"",
+                    "package":"witness",
+                    "span_end":155,
+                    "span_start":60,
+                    "target_kind":"lib",
+                    "visibility":"public"
+                },
+                "task_id":task_id,
+                "task_kind":task_kind,
+                "tools":mutation_tools_json()
+            })
+        }
+
+        /// The exact complete JSONL document for a nonempty mutation run.
+        #[cfg(unix)]
+        fn mutation_events(expected: &MutationExpectation) -> String {
+            let unit = mutation_task_event(
+                expected,
+                "unit",
+                "tests::double",
+                "double#mutation-unit",
+                "mutation-unit",
+            );
+            let property = mutation_task_event(
+                expected,
+                "property",
+                "proptests::double",
+                "double#mutation-property",
+                "mutation-property",
+            );
+            let summary = json!({
+                "checkout":expected.checkout.to_string(),
+                "event":"run_summary",
+                "fail_fast":false,
+                "head":expected.head.to_string(),
+                "jobs":JSON_TWO,
+                "mode":"mutation",
+                "run_id":expected.run_id.to_string(),
+                "schema_version":JSON_ONE,
+                "selector":"HEAD",
+                "selector_kind":"current-change",
+                "task_count":JSON_TWO,
+                "tasks":[
+                    {"mutation_evidence":mutation_evidence_json(),"state":"passed","task_id":"double#mutation-unit","task_kind":"mutation-unit"},
+                    {"mutation_evidence":mutation_evidence_json(),"state":"passed","task_id":"double#mutation-property","task_kind":"mutation-property"}
+                ],
+                "tools":mutation_tools_json(),
+                "verdict":"passed"
+            });
+            let mut rendered = [unit, property, summary]
+                .into_iter()
+                .map(|event| serde_json::to_string(&event).expect("the expected event must render"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            rendered.push('\n');
+            rendered
+        }
+
+        /// The exact sole summary event for an empty mutation run.
+        #[cfg(unix)]
+        fn empty_mutation_events(expected: &MutationExpectation) -> String {
+            let mut rendered = serde_json::to_string(&json!({
+                "checkout":expected.checkout.to_string(),
+                "event":"run_summary",
+                "fail_fast":false,
+                "head":expected.head.to_string(),
+                "jobs":JSON_TWO,
+                "mode":"mutation",
+                "run_id":expected.run_id.to_string(),
+                "schema_version":JSON_ONE,
+                "selector":"HEAD",
+                "selector_kind":"current-change",
+                "task_count":JSON_ZERO,
+                "tasks":[],
+                "tools":mutation_tools_json(),
+                "verdict":"empty_selection"
+            }))
+            .expect("the expected empty event must render");
+            rendered.push('\n');
+            rendered
+        }
+
+        /// Physical root evidence recorded by independent child requests.
+        #[cfg(unix)]
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct OutcomeRootEvidence {
+            /// The lexical root supplied to both child requests.
+            path: PathBuf,
+            /// The physical root observed by both children.
+            canonical: PathBuf,
+            /// The owner-only mode observed by both children.
+            mode: u32,
+            /// The device observed by both children.
+            device: u64,
+            /// The inode observed by both children.
+            inode: u64,
+        }
+
+        /// Reads one exact six-field child request record.
+        #[cfg(unix)]
+        fn outcome_request_record(path: &Path) -> (PathBuf, OutcomeRootEvidence) {
+            let text = fs::read_to_string(path).expect("the request ledger must be readable");
+            let [
+                output_text,
+                root_text,
+                canonical_text,
+                mode_text,
+                device_text,
+                inode_text,
+            ]: [&str; 6] = text
+                .lines()
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("the request ledger must contain exactly six ordered fields");
+            let output_path = PathBuf::from(
+                output_text
+                    .strip_prefix("output=")
+                    .expect("the output field must be first"),
+            );
+            let root_path = PathBuf::from(
+                root_text
+                    .strip_prefix("root=")
+                    .expect("the root field must be second"),
+            );
+            let canonical_path = PathBuf::from(
+                canonical_text
+                    .strip_prefix("canonical=")
+                    .expect("the canonical field must be third"),
+            );
+            let parsed_mode = u32::from_str_radix(
+                mode_text
+                    .strip_prefix("mode=")
+                    .expect("the mode field must be fourth"),
+                8,
+            )
+            .expect("the mode must be octal");
+            let parsed_device = device_text
+                .strip_prefix("device=")
+                .expect("the device field must be fifth")
+                .parse()
+                .expect("the device must be numeric");
+            let parsed_inode = inode_text
+                .strip_prefix("inode=")
+                .expect("the inode field must be sixth")
+                .parse()
+                .expect("the inode must be numeric");
+            assert_eq!(
+                text,
+                format!(
+                    "output={}\nroot={}\ncanonical={}\nmode={parsed_mode:o}\ndevice={parsed_device}\ninode={parsed_inode}\n",
+                    output_path.display(),
+                    root_path.display(),
+                    canonical_path.display(),
+                )
+            );
+            (
+                output_path,
+                OutcomeRootEvidence {
+                    path: root_path,
+                    canonical: canonical_path,
+                    mode: parsed_mode,
+                    device: parsed_device,
+                    inode: parsed_inode,
+                },
+            )
+        }
+
+        /// Cross-checks the two exact independent child requests.
+        #[cfg(unix)]
+        fn outcome_root_evidence(repo: &Repo) -> OutcomeRootEvidence {
+            const UNIT_ROOT: &str = "task-17910218d0c8a3992a1891b1257dcb1f";
+            const PROPERTY_ROOT: &str = "task-c290ccfac94686383c961f121653e28c";
+            let directory = repo.path().join(".cargo/outcome-requests");
+            let mut names = fs::read_dir(&directory)
+                .expect("the request ledger directory must be readable")
+                .map(|entry| {
+                    entry
+                        .expect("the request ledger entry must be readable")
+                        .file_name()
+                        .into_string()
+                        .expect("the request ledger name must be UTF-8")
+                })
+                .collect::<Vec<_>>();
+            names.sort();
+            assert_eq!(names, [UNIT_ROOT, PROPERTY_ROOT]);
+            let (unit_output, unit) = outcome_request_record(&directory.join(UNIT_ROOT));
+            let (property_output, property) =
+                outcome_request_record(&directory.join(PROPERTY_ROOT));
+            assert_eq!(unit, property);
+            assert!(unit.path.is_absolute());
+            assert!(unit.canonical.is_absolute());
+            assert_eq!(unit.mode, 0o700);
+            assert_ne!(unit.device, 0);
+            assert_ne!(unit.inode, 0);
+            assert_eq!(unit_output, unit.path.join(UNIT_ROOT).join("output"));
+            assert_eq!(
+                property_output,
+                unit.path.join(PROPERTY_ROOT).join("output")
+            );
+            let physical_parent = fs::canonicalize(
+                unit.path
+                    .parent()
+                    .expect("the invocation root must have a parent"),
+            )
+            .expect("the invocation root parent must canonicalize");
+            assert_eq!(
+                unit.canonical,
+                physical_parent.join(
+                    unit.path
+                        .file_name()
+                        .expect("the invocation root must have a name")
+                )
+            );
+            unit
+        }
+
+        /// Parses the sole dynamic field in an otherwise exact empty report.
+        #[cfg(unix)]
+        fn empty_removed_root(human: &str) -> PathBuf {
+            let [_, _, removed]: [&str; 3] = human
+                .lines()
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("the empty human report must contain exactly three lines");
+            let root = PathBuf::from(
+                removed
+                    .strip_prefix("rust-test-isolator: invocation-owned artifacts removed from ")
+                    .expect("the third line must carry the removed invocation root"),
+            );
+            AbsolutePath::parse(root.to_str().expect("the removed root must be UTF-8"))
+                .expect("the removed root must be absolute");
+            assert!(
+                root.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(super::super::OWNED_ROOT_PREFIX))
+            );
+            assert_eq!(
+                fs::canonicalize(root.parent().expect("the removed root must have a parent"))
+                    .expect("the removed root parent must canonicalize"),
+                fs::canonicalize(env::temp_dir())
+                    .expect("the physical temporary directory must canonicalize")
+            );
+            assert!(!root.exists());
+            root
+        }
+
         #[test]
         fn preserves_each_prepared_run_input_refusal() {
             let versions = || {
@@ -3911,6 +4474,24 @@ fn main() {
             assert!(matches!(directory, Error::Directory { .. }));
         }
 
+        #[cfg(unix)]
+        #[test]
+        fn creates_and_finalizes_one_owner_only_invocation_root() {
+            let owned = owned_root().expect("the invocation root must build");
+            let path = owned.path().to_path_buf();
+
+            let mode = fs::metadata(&path)
+                .expect("the invocation root must remain present")
+                .permissions()
+                .mode()
+                & 0o777;
+            let removed = finalize_owned(owned).expect("the invocation root must be removed");
+
+            assert_eq!(mode, 0o700);
+            assert_eq!(removed, path);
+            assert!(!removed.exists());
+        }
+
         #[test]
         fn preserves_a_public_coverage_preflight_refusal() {
             let repo = witness();
@@ -3921,23 +4502,88 @@ fn main() {
             assert!(matches!(error, Error::Tooling { .. }));
         }
 
+        #[cfg(unix)]
         #[test]
-        fn refuses_public_mutation_before_snapshot_construction() {
-            let repo = witness();
-            let mutation = Request {
-                mode: Mode::Mutation,
-                ..request()
-            };
+        fn runs_public_mutation_through_one_owned_artifact_root() {
+            let repo = mutation_witness();
+            write(&repo, &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE));
+            let seed = mutation_expectation_seed(&repo);
 
-            let error = run(&mutation, repo.path())
-                .expect_err("unimplemented mutation must stop the invocation");
-
-            assert_eq!(
-                error,
-                Error::Unimplemented {
-                    mode: Mode::Mutation
-                }
+            let report = run(&mutation_request(), repo.path())
+                .expect("the public mutation invocation must complete");
+            let root = outcome_root_evidence(&repo);
+            let expected = bind_mutation_expectation(seed, root.path);
+            let unit = expected
+                .owned
+                .join("task-17910218d0c8a3992a1891b1257dcb1f/output");
+            let property = expected
+                .owned
+                .join("task-c290ccfac94686383c961f121653e28c/output");
+            let expected_human = format!(
+                "rust-test-isolator: mutation after tree {} produced 2 report(s) for 2 task(s)\n\
+                 rust-test-isolator: mutation task double#mutation-unit\n\
+                 rust-test-isolator: mutation command cargo mutants --package witness --test-tool nextest --timeout 10 --output {} --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=tests::double::doubles_two))\n\
+                 rust-test-isolator: mutation outcomes {}/mutants.out/outcomes.json (727 bytes)\n\
+                 rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
+                 rust-test-isolator: mutation task double#mutation-property\n\
+                 rust-test-isolator: mutation command cargo mutants --package witness --test-tool nextest --timeout 10 --output {} --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=proptests::double::doubles_every_small_value))\n\
+                 rust-test-isolator: mutation outcomes {}/mutants.out/outcomes.json (727 bytes)\n\
+                 rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
+                 rust-test-isolator: selector HEAD resolved to 2 task(s); verdict passed\n\
+                 rust-test-isolator: invocation-owned artifacts removed from {}\n",
+                expected.checkout,
+                unit.display(),
+                unit.display(),
+                property.display(),
+                property.display(),
+                expected.owned.display(),
             );
+
+            assert_eq!(report.status, ExitStatus::Success);
+            assert_eq!(report.events, mutation_events(&expected));
+            assert_eq!(report.summary, expected_human);
+            assert_eq!(
+                fs::read(repo.path().join(".cargo/listing-runs"))
+                    .expect("the listing ledger must remain readable"),
+                b"run\nrun\nrun\n"
+            );
+            assert_eq!(
+                fs::read(repo.path().join(".cargo/outcome-runs"))
+                    .expect("the outcome ledger must remain readable"),
+                b"run\nrun\n"
+            );
+            assert!(!expected.owned.exists());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn returns_an_empty_mutation_report_without_listing_or_task_children() {
+            let repo = mutation_witness();
+            repo.write_file("README.md", "fixture documentation\n")
+                .expect("the non-Rust change must be written");
+            repo.commit_all("Document the mutation fixture")
+                .expect("the non-Rust change must commit");
+            let seed = mutation_expectation_seed(&repo);
+
+            let report = run(&mutation_request(), repo.path())
+                .expect("the empty public mutation invocation must complete");
+            let removed = empty_removed_root(&report.summary);
+            let expected = bind_mutation_expectation(seed, removed);
+            let expected_human = format!(
+                "rust-test-isolator: mutation after tree {} produced 0 report(s) for 0 task(s)\n\
+                 rust-test-isolator: selector HEAD resolved to 0 task(s); verdict empty_selection\n\
+                 rust-test-isolator: invocation-owned artifacts removed from {}\n",
+                expected.checkout,
+                expected.owned.display(),
+            );
+
+            assert_eq!(report.status, ExitStatus::Success);
+            assert_eq!(report.events, empty_mutation_events(&expected));
+            assert_eq!(report.summary, expected_human);
+            assert!(!repo.path().join(".cargo/listing-runs").exists());
+            assert!(!repo.path().join(".cargo/outcome-runs").exists());
+            assert!(!repo.path().join(".cargo/outcome-requests").exists());
+            assert!(!expected.owned.exists());
         }
 
         /// A truthful synthetic export for the exact fixture source.
@@ -3972,6 +4618,23 @@ fn main() {
         /// A scratch repository holding the committed fixture package.
         fn witness() -> Repo {
             packaged(MANIFEST, LIBRARY)
+        }
+
+        /// A committed real Cargo package whose mutants command is a fixture
+        /// alias rather than the external cargo-mutants binary.
+        #[cfg(unix)]
+        fn mutation_witness() -> Repo {
+            let repo = witness();
+            install_fixture(repo.path());
+            repo.write_file(
+                ".gitignore",
+                "target\nCargo.lock\n.cargo/listing-runs\n.cargo/outcome-runs\n\
+                 .cargo/outcome-requests\n",
+            )
+            .expect("the mutation ignore rules must be written");
+            repo.commit_all("Add the mutation fixture")
+                .expect("the mutation fixture commit must apply");
+            repo
         }
 
         /// A scratch repository holding the given committed package.
@@ -4038,6 +4701,17 @@ fn main() {
                 mode: Mode::Coverage,
                 jobs: JobLimit::new(NonZeroUsize::new(2).expect("two coverage jobs must be valid"))
                     .expect("two coverage jobs must fit the scheduler"),
+                ..request()
+            }
+        }
+
+        /// The mutation-mode request used by the public wiring witness.
+        #[cfg(unix)]
+        fn mutation_request() -> Request {
+            Request {
+                mode: Mode::Mutation,
+                jobs: JobLimit::new(NonZeroUsize::new(2).expect("two mutation jobs must be valid"))
+                    .expect("two mutation jobs must fit the scheduler"),
                 ..request()
             }
         }

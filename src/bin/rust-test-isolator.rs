@@ -38,7 +38,9 @@ use proc_macro2 as _;
 #[cfg(test)]
 use proptest as _;
 #[cfg(unix)]
-use rustix as _;
+use rustix::fs::Mode as FileMode;
+#[cfg(unix)]
+use rustix::process::umask;
 use serde as _;
 use serde_json as _;
 use syn as _;
@@ -48,6 +50,8 @@ use tempfile as _;
 const SERIAL: NonZeroUsize = NonZeroUsize::MIN;
 
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    let _previous_creation_mask = umask(FileMode::from_raw_mode(0o077));
     let cli = Cli::parse();
     let jobs = cli
         .jobs
