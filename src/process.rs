@@ -2762,6 +2762,160 @@ impl GeneratedArtifactResult {
     }
 }
 
+/// Exact evidence from one generated-artifact execution that was cancelled.
+///
+/// Before-start evidence retains the consumed one-shot request and the exact
+/// aggregate charge already owned by its executor. Started evidence also
+/// retains the constructively reaped child and any verified partial artifact.
+#[derive(Debug)]
+pub(crate) struct GeneratedArtifactCancellation {
+    /// The whole consumed generated-artifact request.
+    request: GeneratedArtifactRequest,
+    /// The exact cancellation transition reached by this request.
+    state: GeneratedArtifactCancellationState,
+    /// The executor's exact aggregate charge at the cancellation event.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the active-child successor will publish this retained event evidence"
+        )
+    )]
+    aggregate_used_bytes: u64,
+}
+
+/// The two constructively valid generated cancellation transitions.
+#[derive(Debug)]
+enum GeneratedArtifactCancellationState {
+    /// Cancellation consumed the request before its child started.
+    BeforeStart,
+    /// The admitted child started and was constructively reaped by a test
+    /// lifecycle seam; production construction belongs to the next atom.
+    #[cfg(test)]
+    StartedAndReaped(Box<StartedGeneratedCancellation>),
+}
+
+/// Exact evidence retained after a generated child was reaped.
+#[cfg(test)]
+#[derive(Debug)]
+struct StartedGeneratedCancellation {
+    /// The exact reaped child evidence.
+    child: ChildResult,
+    /// A verified partial artifact, absent when the child created none.
+    partial: Option<PartialArtifact>,
+    /// Bytes independently reported written by the injected lifecycle.
+    written_bytes: u64,
+}
+
+impl GeneratedArtifactCancellation {
+    /// Retains one consumed request cancelled before its child started.
+    #[inline]
+    #[must_use]
+    const fn before_start(request: GeneratedArtifactRequest, aggregate_used_bytes: u64) -> Self {
+        Self {
+            request,
+            state: GeneratedArtifactCancellationState::BeforeStart,
+            aggregate_used_bytes,
+        }
+    }
+
+    /// Binds an injected reaped cancellation to its exact artifact state.
+    ///
+    /// Returns `None` if a supplied partial artifact was not minted for the
+    /// same output or if its bytes exceed the executor's total charge.
+    #[inline]
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn started_and_reaped(
+        request: GeneratedArtifactRequest,
+        child: ChildResult,
+        partial: Option<PartialArtifact>,
+        written_bytes: u64,
+        aggregate_used_bytes: u64,
+        cancellation: &Cancellation,
+    ) -> Option<Self> {
+        if !request.consume()
+            || !cancellation.requested()
+            || partial.as_ref().is_some_and(|artifact| {
+                artifact.path != *request.output() || artifact.total_bytes > aggregate_used_bytes
+            })
+            || partial.as_ref().map_or(0, PartialArtifact::total_bytes) != written_bytes
+        {
+            return None;
+        }
+        Some(Self {
+            request,
+            state: GeneratedArtifactCancellationState::StartedAndReaped(Box::new(
+                StartedGeneratedCancellation {
+                    child,
+                    partial,
+                    written_bytes,
+                },
+            )),
+            aggregate_used_bytes,
+        })
+    }
+
+    /// The exact consumed generated request.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn request(&self) -> &GeneratedArtifactRequest {
+        &self.request
+    }
+
+    /// Whether this evidence retains this exact executor's stable authority.
+    #[inline]
+    pub(crate) fn belongs_to(&self, executor: &ProcessArtifactExecutor) -> bool {
+        executor.owns(self.request.output())
+            && match &self.state {
+                GeneratedArtifactCancellationState::BeforeStart => true,
+                #[cfg(test)]
+                GeneratedArtifactCancellationState::StartedAndReaped(evidence) => {
+                    evidence.partial.as_ref().is_none_or(|artifact| {
+                        artifact.path == *self.request.output()
+                            && artifact.total_bytes == evidence.written_bytes
+                            && evidence.written_bytes <= self.aggregate_used_bytes
+                    })
+                }
+            }
+    }
+
+    /// The exact reaped child, absent only when cancellation prevented start.
+    #[inline]
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) const fn child(&self) -> Option<&ChildResult> {
+        match &self.state {
+            GeneratedArtifactCancellationState::BeforeStart => None,
+            #[cfg(test)]
+            GeneratedArtifactCancellationState::StartedAndReaped(evidence) => Some(&evidence.child),
+        }
+    }
+
+    /// The verified partial artifact, absent before start or when none existed.
+    #[inline]
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) const fn partial(&self) -> Option<&PartialArtifact> {
+        match &self.state {
+            GeneratedArtifactCancellationState::BeforeStart => None,
+            #[cfg(test)]
+            GeneratedArtifactCancellationState::StartedAndReaped(evidence) => {
+                evidence.partial.as_ref()
+            }
+        }
+    }
+
+    /// The exact aggregate charge retained by the executor.
+    #[inline]
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) const fn aggregate_used_bytes(&self) -> u64 {
+        self.aggregate_used_bytes
+    }
+}
+
 /// One child result plus its complete standard-output artifact.
 #[derive(Debug)]
 pub struct ArtifactResult {
@@ -2794,6 +2948,77 @@ impl ArtifactResult {
     }
 }
 
+/// Whether one cancellable execution completed or stopped with exact evidence.
+///
+/// The carrier is affine: neither it nor either evidence branch implements
+/// [`Clone`]. A cancelled execution therefore cannot be reduced to a copyable
+/// tag that loses the request or an already reaped child.
+#[derive(Debug)]
+pub(crate) enum ChildExecution<Completed, Cancelled> {
+    /// The execution completed with its existing exact evidence.
+    Completed(Completed),
+    /// Cancellation stopped the execution with its exact retained evidence.
+    Cancelled(Cancelled),
+}
+
+/// Exact private evidence from one cancelled ordinary child.
+#[derive(Debug)]
+pub(crate) struct CancelledChild {
+    /// The exact request admitted at the cancellable boundary.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the active-child successor will consume retained cancellation evidence"
+        )
+    )]
+    request: ChildRequest,
+    /// The exact constructively reaped child from an injected test lifecycle.
+    #[cfg(test)]
+    child: Option<ChildResult>,
+}
+
+impl CancelledChild {
+    /// Retains one request refused before its child started.
+    #[inline]
+    const fn before_start(request: ChildRequest) -> Self {
+        Self {
+            request,
+            #[cfg(test)]
+            child: None,
+        }
+    }
+
+    /// Retains an injected child only after cancellation was requested.
+    #[cfg(test)]
+    pub(crate) fn started_and_reaped(
+        request: ChildRequest,
+        child: ChildResult,
+        cancellation: &Cancellation,
+    ) -> Option<Self> {
+        cancellation.requested().then_some(Self {
+            request,
+            child: Some(child),
+        })
+    }
+
+    /// The exact request admitted at the cancellable boundary.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn request(&self) -> &ChildRequest {
+        &self.request
+    }
+
+    /// The exact reaped child, absent only when cancellation prevented start.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn child(&self) -> Option<&ChildResult> {
+        self.child.as_ref()
+    }
+}
+
 /// The stronger child boundary for complete bounded standard output.
 pub trait ArtifactExecutor: Executor {
     /// Streams standard output to a create-new owned artifact.
@@ -2814,6 +3039,27 @@ pub trait Executor: fmt::Debug {
     /// Returns an error when the child cannot start or its output
     /// cannot be recorded.
     fn execute(&self, request: &ChildRequest) -> Result<ChildResult, Error>;
+}
+
+/// Runs one ordinary child through the current cancellation contract.
+///
+/// This contract atom closes cancellation before a real child start. A real
+/// child admitted before cancellation still completes naturally until the
+/// process-owning successor installs lifecycle notification.
+pub(crate) fn execute_cancellable<E>(
+    executor: &E,
+    request: &ChildRequest,
+    cancellation: &Cancellation,
+) -> Result<ChildExecution<ChildResult, CancelledChild>, Error>
+where
+    E: Executor + ?Sized,
+{
+    if cancellation.requested() {
+        return Ok(ChildExecution::Cancelled(CancelledChild::before_start(
+            request.clone(),
+        )));
+    }
+    executor.execute(request).map(ChildExecution::Completed)
 }
 
 /// The real child-process executor.
@@ -2873,8 +3119,7 @@ impl ProcessArtifactExecutor {
         self.budget.limit
     }
 
-    /// Bytes charged to this exact executor in one test invocation.
-    #[cfg(test)]
+    /// Bytes charged to this exact executor in one invocation.
     pub(crate) fn used_bytes(&self) -> u64 {
         self.budget.used.load(Ordering::Acquire)
     }
@@ -2935,6 +3180,54 @@ impl ProcessArtifactExecutor {
             parent: GeneratedParent::ChildCreated,
             token: Arc::new(GeneratedRequestToken::new()),
         })
+    }
+
+    /// Runs one generated request while preserving exact cancellation evidence.
+    ///
+    /// This contract atom prevents a new child start after cancellation. A
+    /// real child admitted before cancellation still runs to natural
+    /// completion until the owned-process successor installs notification.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same setup, child, or artifact refusal as ordinary
+    /// generated execution. A pre-start cancellation still consumes and
+    /// validates the one-shot root-bound request without creating a path or
+    /// mutating the aggregate budget.
+    #[cfg(unix)]
+    #[inline]
+    pub(crate) fn execute_generated_cancellable(
+        &self,
+        request: GeneratedArtifactRequest,
+        cancellation: &Cancellation,
+    ) -> Result<ChildExecution<GeneratedArtifactResult, GeneratedArtifactCancellation>, Error> {
+        if !cancellation.requested() {
+            return self
+                .execute_generated(request)
+                .map(ChildExecution::Completed);
+        }
+        if !request.consume() {
+            return Err(generated_artifact_setup_error(
+                &request,
+                ArtifactCause::ConsumedRequest {
+                    path: request.output().path().to_path_buf(),
+                },
+            ));
+        }
+        if !self.root.owns(request.output()) {
+            return Err(generated_artifact_setup_error(
+                &request,
+                ArtifactCause::ForeignRoot {
+                    expected: PathBuf::from(self.root.path.to_string()),
+                    actual: PathBuf::from(request.output().root().to_string()),
+                },
+            ));
+        }
+        finish_generated_prestart_cancellation(
+            request,
+            self.used_bytes(),
+            self.root.revalidate_root(),
+        )
     }
 
     /// Runs one generated-artifact child and reopens its exact output through
@@ -3028,6 +3321,35 @@ impl ProcessArtifactExecutor {
         };
         Err(generated_artifact_setup_error(&request, cause))
     }
+
+    /// Refuses generated execution off Unix rather than weakening descriptor
+    /// confinement, even when cancellation was requested.
+    #[cfg(not(unix))]
+    #[inline]
+    pub(crate) fn execute_generated_cancellable(
+        &self,
+        request: GeneratedArtifactRequest,
+        _cancellation: &Cancellation,
+    ) -> Result<ChildExecution<GeneratedArtifactResult, GeneratedArtifactCancellation>, Error> {
+        self.execute_generated(request)
+            .map(ChildExecution::Completed)
+    }
+}
+
+/// Finishes one consumed generated request after root revalidation.
+fn finish_generated_prestart_cancellation(
+    request: GeneratedArtifactRequest,
+    aggregate_used_bytes: u64,
+    revalidated: Result<(), ArtifactCause>,
+) -> Result<ChildExecution<GeneratedArtifactResult, GeneratedArtifactCancellation>, Error> {
+    revalidated
+        .map_err(|cause| generated_artifact_setup_error(&request, cause))
+        .map(|()| {
+            ChildExecution::Cancelled(GeneratedArtifactCancellation::before_start(
+                request,
+                aggregate_used_bytes,
+            ))
+        })
 }
 
 impl Executor for ProcessArtifactExecutor {
@@ -6727,14 +7049,15 @@ mod tests {
         use crate::model::repository::{AbsolutePath, RepositoryPath};
         use crate::model::task::{self, FailedExit, Observation};
         use crate::process::{
-            ArtifactCause, BorrowedFd, Completion, Errno, Error, GeneratedArtifactChildFailure,
+            ArtifactCause, BorrowedFd, Cancellation, ChildExecution, ChildResult, Completion,
+            Errno, Error, GeneratedArtifactCancellation, GeneratedArtifactChildFailure,
             GeneratedArtifactFailure, GeneratedArtifactOperations, GeneratedArtifactRequest,
             GeneratedArtifactSpawnFailure, GeneratedChildState, OrdinaryChildFailure, OwnedFd,
-            PreparedArtifactParent, ProcessArtifactExecutor, SpawnFailure, Stat,
+            PartialArtifact, PreparedArtifactParent, ProcessArtifactExecutor, SpawnFailure, Stat,
             SystemGeneratedArtifactOperations, artifact_identity, execute_captured_child_state,
             finish_generated_artifact_with_operations, finish_generated_artifact_with_transition,
-            finish_generated_never_started, generated_artifact_child_error,
-            generated_leaf_open_cause,
+            finish_generated_never_started, finish_generated_prestart_cancellation,
+            generated_artifact_child_error, generated_leaf_open_cause,
         };
         use core::error::Error as CoreError;
         use core::num::{NonZeroU8, NonZeroU64};
@@ -7794,6 +8117,218 @@ mod tests {
 
             assert_eq!(first, clone);
             assert_ne!(first, second);
+        }
+
+        #[test]
+        fn consumes_pre_start_cancellation_without_path_or_budget_mutation() {
+            let (directory, _root, executor) = executor(64);
+            let generated = generated_request(
+                &executor,
+                directory.path(),
+                "printf started > sentinel; umask 077; printf data > cancelled.json",
+                "cancelled.json",
+                8,
+            );
+            let retry = generated.clone();
+            let evidence = generated.clone();
+            let cancellation = Cancellation::new();
+            cancellation.request();
+
+            let outcome = executor
+                .execute_generated_cancellable(generated, &cancellation)
+                .expect("pre-start cancellation must retain its request");
+
+            let ChildExecution::Cancelled(cancelled) = outcome else {
+                panic!("a requested cancellation must prevent generated child start");
+            };
+            assert_eq!(cancelled.request(), &evidence);
+            assert!(cancelled.child().is_none());
+            assert!(cancelled.partial().is_none());
+            assert_eq!(cancelled.aggregate_used_bytes(), 0);
+            assert!(cancelled.belongs_to(&executor));
+            assert!(!cancelled.request().output().path().exists());
+            assert!(!directory.path().join("sentinel").exists());
+            assert_eq!(executor.used_bytes(), 0);
+            assert!(matches!(
+                executor.execute_generated_cancellable(retry, &cancellation),
+                Err(Error::GeneratedArtifactSetup {
+                    cause: ArtifactCause::ConsumedRequest { .. },
+                    ..
+                })
+            ));
+        }
+
+        #[test]
+        fn retains_a_prestart_root_revalidation_refusal() {
+            let (directory, _root, executor) = executor(64);
+            let request =
+                generated_request(&executor, directory.path(), "true", "cancelled.json", 8);
+            let evidence = request.clone();
+            let cause = ArtifactCause::Io {
+                operation: "revalidate artifact root",
+                detail: "injected".to_owned(),
+            };
+
+            let error = finish_generated_prestart_cancellation(request, 0, Err(cause.clone()))
+                .expect_err("a failed root revalidation must refuse cancellation");
+            let (refused, found) = generated_setup(error);
+
+            assert_eq!(refused, evidence);
+            assert_eq!(found, cause);
+        }
+
+        #[test]
+        fn binds_injected_started_cancellation_to_exact_private_authority() {
+            let (directory, root, executor) = executor(64);
+            let cancellation = Cancellation::new();
+            cancellation.request();
+            let request = generated_request(&executor, directory.path(), "true", "exact.json", 8);
+            let partial = PartialArtifact::new(request.output().clone(), 2);
+            let child = ChildResult {
+                completion: Completion::Succeeded,
+                observation: Observation::blank(),
+            };
+
+            let evidence = GeneratedArtifactCancellation::started_and_reaped(
+                request,
+                child.clone(),
+                Some(partial.clone()),
+                2,
+                2,
+                &cancellation,
+            )
+            .expect("the exact injected cancellation must bind");
+            let reopened = ProcessArtifactExecutor::new(root, limit(64))
+                .expect("the physical root must reopen with a fresh token");
+
+            assert_eq!(evidence.child(), Some(&child));
+            assert_eq!(evidence.partial(), Some(&partial));
+            assert_eq!(evidence.aggregate_used_bytes(), 2);
+            assert!(evidence.belongs_to(&executor));
+            assert!(!evidence.belongs_to(&reopened));
+        }
+
+        #[test]
+        fn refuses_injected_started_cancellation_authority_mismatches() {
+            let (directory, root, executor) = executor(64);
+            let foreign_executor = ProcessArtifactExecutor::new(root, limit(64))
+                .expect("the foreign executor must reopen the physical root");
+            let cancellation = Cancellation::new();
+            cancellation.request();
+            let child = ChildResult {
+                completion: Completion::Succeeded,
+                observation: Observation::blank(),
+            };
+            let request = |path| generated_request(&executor, directory.path(), "true", path, 8);
+
+            let unexpected_path = request("unexpected.json").output().clone();
+            let path_mismatch = GeneratedArtifactCancellation::started_and_reaped(
+                request("expected.json"),
+                child.clone(),
+                Some(PartialArtifact::new(unexpected_path, 2)),
+                2,
+                2,
+                &cancellation,
+            );
+            let total_mismatch_request = request("total-mismatch.json");
+            let total_mismatch = GeneratedArtifactCancellation::started_and_reaped(
+                total_mismatch_request.clone(),
+                child.clone(),
+                Some(PartialArtifact::new(
+                    total_mismatch_request.output().clone(),
+                    2,
+                )),
+                1,
+                2,
+                &cancellation,
+            );
+            let charge_mismatch_request = request("charge-mismatch.json");
+            let charge_mismatch = GeneratedArtifactCancellation::started_and_reaped(
+                charge_mismatch_request.clone(),
+                child.clone(),
+                Some(PartialArtifact::new(
+                    charge_mismatch_request.output().clone(),
+                    2,
+                )),
+                2,
+                1,
+                &cancellation,
+            );
+            let foreign_partial = generated_request(
+                &foreign_executor,
+                directory.path(),
+                "true",
+                "foreign-pair.json",
+                8,
+            );
+            let foreign_pair = GeneratedArtifactCancellation::started_and_reaped(
+                request("foreign-pair.json"),
+                child.clone(),
+                Some(PartialArtifact::new(foreign_partial.output().clone(), 2)),
+                2,
+                2,
+                &cancellation,
+            );
+            let no_cancellation = Cancellation::new();
+            let unrequested = GeneratedArtifactCancellation::started_and_reaped(
+                request("unrequested.json"),
+                child,
+                None,
+                0,
+                0,
+                &no_cancellation,
+            );
+
+            assert!(path_mismatch.is_none());
+            assert!(total_mismatch.is_none());
+            assert!(charge_mismatch.is_none());
+            assert!(foreign_pair.is_none());
+            assert!(unrequested.is_none());
+        }
+
+        #[test]
+        fn refuses_foreign_and_stale_cancellable_generated_requests() {
+            let (directory, root, first) = executor(64);
+            let second = ProcessArtifactExecutor::new(root.clone(), limit(64))
+                .expect("the same physical root must reopen");
+            let foreign = generated_request(
+                &first,
+                directory.path(),
+                "printf started > sentinel",
+                "foreign-cancelled.json",
+                8,
+            );
+            let stale = generated_request(
+                &first,
+                directory.path(),
+                "printf started > sentinel",
+                "stale-cancelled.json",
+                8,
+            );
+            let cancellation = Cancellation::new();
+            cancellation.request();
+
+            let foreign_error = second
+                .execute_generated_cancellable(foreign, &cancellation)
+                .expect_err("a foreign request must refuse before spawn");
+            drop(first);
+            let reopened = ProcessArtifactExecutor::new(root, limit(64))
+                .expect("a stale root must reopen with a fresh token");
+            let stale_error = reopened
+                .execute_generated_cancellable(stale, &cancellation)
+                .expect_err("a stale request must refuse before spawn");
+
+            assert!(matches!(
+                generated_setup(foreign_error).1,
+                ArtifactCause::ForeignRoot { .. }
+            ));
+            assert!(matches!(
+                generated_setup(stale_error).1,
+                ArtifactCause::ForeignRoot { .. }
+            ));
+            assert!(!directory.path().join("sentinel").exists());
+            assert_eq!(second.used_bytes(), 0);
+            assert_eq!(reopened.used_bytes(), 0);
         }
 
         #[test]
@@ -10788,11 +11323,12 @@ mod tests {
         #[cfg(unix)]
         use crate::process::Errno;
         use crate::process::{
-            CHILD_FAIL_STOP_ENTERED, ChildLifecycle, ChildRequest, ChildResult, Completion,
-            DrainFailure, DrainedChild, Error, Executor as _, GeneratedChildState,
-            LifecycleFailure, OrdinaryChildFailure, ProcessExecutor, ReapedChild, StdoutCapture,
-            StopOnce, WAIT_RETRY_BACKOFF, WaitRefusal, classify_wait_refusal, drain_capture,
-            drain_capture_from, drain_capture_with_limit, drain_child, drain_started_owned_child,
+            CHILD_FAIL_STOP_ENTERED, Cancellation, CancelledChild, ChildExecution, ChildLifecycle,
+            ChildRequest, ChildResult, Completion, DrainFailure, DrainedChild, Error,
+            Executor as _, GeneratedChildState, LifecycleFailure, OrdinaryChildFailure,
+            ProcessExecutor, ReapedChild, StdoutCapture, StopOnce, WAIT_RETRY_BACKOFF, WaitRefusal,
+            classify_wait_refusal, drain_capture, drain_capture_from, drain_capture_with_limit,
+            drain_child, drain_started_owned_child, execute_cancellable,
             execute_started_captured_child, finish_child, flatten_drain_join, reap_child,
             receive_drains, record_lifecycle,
         };
@@ -10944,6 +11480,59 @@ mod tests {
 
             assert_eq!(result.completion, Completion::Succeeded);
             assert_eq!(result.observation.stdout().retained().trim_end(), "hello");
+        }
+
+        #[test]
+        fn refuses_a_cancelled_child_before_start_without_fabricating_a_result() {
+            let executor = ProcessExecutor;
+            let request = request("echo", &["must not start"]);
+            let cancellation = Cancellation::new();
+            cancellation.request();
+
+            let outcome = execute_cancellable(&executor, &request, &cancellation)
+                .expect("pre-start cancellation must be an execution state");
+
+            assert!(matches!(&outcome, ChildExecution::Cancelled(_)));
+            let ChildExecution::Cancelled(cancelled) = outcome else {
+                return;
+            };
+            assert_eq!(cancelled.request(), &request);
+            assert!(cancelled.child().is_none());
+        }
+
+        #[test]
+        fn admits_private_reaped_child_transition_only_after_cancellation() {
+            let request = request("echo", &["admitted"]);
+            let cancellation = Cancellation::new();
+            let child = ChildResult {
+                completion: Completion::Succeeded,
+                observation: Observation::blank(),
+            };
+
+            assert!(
+                CancelledChild::started_and_reaped(request.clone(), child.clone(), &cancellation,)
+                    .is_none()
+            );
+
+            let outcome: ChildExecution<ChildResult, CancelledChild> = {
+                cancellation.request();
+                ChildExecution::Cancelled(
+                    CancelledChild::started_and_reaped(
+                        request.clone(),
+                        child.clone(),
+                        &cancellation,
+                    )
+                    .expect("the injected cancellation must be requested"),
+                )
+            };
+
+            assert!(matches!(&outcome, ChildExecution::Cancelled(_)));
+            let ChildExecution::Cancelled(cancelled) = outcome else {
+                return;
+            };
+            assert_eq!(cancelled.request(), &request);
+            assert_eq!(cancelled.child(), Some(&child));
+            assert!(cancellation.requested());
         }
 
         #[test]

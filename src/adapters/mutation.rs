@@ -26,9 +26,10 @@ use crate::model::task::{
 };
 use crate::plan::{MutationPlan, task_root_name};
 use crate::process::{
-    self, ArtifactExecutor, ArtifactRequest, Cancellation, ChildRequest, ChildResult, Completion,
-    GeneratedArtifactRequest, GeneratedArtifactResult, OwnedArtifactPath, ProcessArtifactExecutor,
-    StdoutCapture, cargo_environment,
+    self, ArtifactExecutor, ArtifactRequest, Cancellation, ChildExecution, ChildRequest,
+    ChildResult, Completion, GeneratedArtifactCancellation, GeneratedArtifactRequest,
+    GeneratedArtifactResult, OwnedArtifactPath, ProcessArtifactExecutor, StdoutCapture,
+    cargo_environment,
 };
 use crate::scheduler::{RunnerFailure, TaskRunner, run_all};
 use core::error;
@@ -838,6 +839,43 @@ impl Execution {
     }
 }
 
+/// Exact evidence from one admitted mutation task that observed cancellation.
+#[derive(Debug)]
+enum ExecutionCancellation {
+    /// Cancellation won before an empty or nonempty task minted a request.
+    BeforeRequest {
+        /// The exact admitted task that started no child.
+        task: TaskId,
+    },
+    /// A minted one-shot generated request reached cancellation.
+    Generated {
+        /// The exact admitted task that minted the request.
+        task: TaskId,
+        /// The consumed request, child, artifact, and budget evidence.
+        evidence: Box<GeneratedArtifactCancellation>,
+    },
+}
+
+/// One cancellable generated-artifact execution boundary.
+type GeneratedExecution = fn(
+    &ProcessArtifactExecutor,
+    GeneratedArtifactRequest,
+    &Cancellation,
+) -> Result<
+    ChildExecution<GeneratedArtifactResult, GeneratedArtifactCancellation>,
+    process::Error,
+>;
+
+impl ExecutionCancellation {
+    /// Whether this evidence belongs to the admitted task and executor.
+    fn belongs_to(&self, expected: &TaskId, executor: &ProcessArtifactExecutor) -> bool {
+        match self {
+            Self::BeforeRequest { task } => task == expected,
+            Self::Generated { task, evidence } => task == expected && evidence.belongs_to(executor),
+        }
+    }
+}
+
 /// One planned class bound to its raw, parsed, and judged evidence.
 ///
 /// This carrier deliberately does not implement [`Clone`]. Its sole
@@ -1137,14 +1175,12 @@ fn run_mutation_task(
     task: &Task,
     cancellation: &Cancellation,
 ) -> Result<TerminalState, RunnerFailure> {
-    if cancellation.requested() {
-        return Ok(TerminalState::Withheld {
-            reason: Withheld::Cancelled,
-        });
-    }
     let input = execution_input(&runner.plan, task.id()).map_err(|error| runner_failure(&error))?;
-    let analysis = match input.run_and_analyze(&runner.executor, &runner.workspace) {
-        Ok(analysis) => analysis,
+    let analysis = match input.run_and_analyze(&runner.executor, &runner.workspace, cancellation) {
+        Ok(ChildExecution::Completed(analysis)) => analysis,
+        Ok(ChildExecution::Cancelled(evidence)) => {
+            return cancelled_terminal(task.id(), &runner.executor, &evidence);
+        }
         Err(error) => return observed_error(&error),
     };
     retain_analysis(&runner.analyses, task.id(), analysis)
@@ -1228,6 +1264,23 @@ fn analysis_store_failure() -> RunnerFailure {
         FailureClass::Internal,
         "the mutation analysis lock was poisoned",
     )
+}
+
+/// Projects exact admitted cancellation evidence into the scheduler state.
+fn cancelled_terminal(
+    expected: &TaskId,
+    executor: &ProcessArtifactExecutor,
+    evidence: &ExecutionCancellation,
+) -> Result<TerminalState, RunnerFailure> {
+    if !evidence.belongs_to(expected, executor) {
+        return Err(RunnerFailure::new(
+            FailureClass::Internal,
+            "mutation cancellation evidence lost task or executor authority",
+        ));
+    }
+    Ok(TerminalState::Withheld {
+        reason: Withheld::Cancelled,
+    })
 }
 
 /// Converts one mutation refusal that has no complete observation.
@@ -1330,19 +1383,53 @@ impl ExecutionInput<'_> {
         &self,
         executor: &ProcessArtifactExecutor,
         workspace: &AbsolutePath,
-    ) -> Result<Execution, Error> {
+        cancellation: &Cancellation,
+    ) -> Result<ChildExecution<Execution, ExecutionCancellation>, Error> {
+        self.run_with(
+            executor,
+            workspace,
+            cancellation,
+            |artifact_executor, request, cancellation_token| {
+                artifact_executor.execute_generated_cancellable(request, cancellation_token)
+            },
+        )
+    }
+
+    /// Runs through one exact generated execution boundary.
+    fn run_with(
+        &self,
+        executor: &ProcessArtifactExecutor,
+        workspace: &AbsolutePath,
+        cancellation: &Cancellation,
+        execute: GeneratedExecution,
+    ) -> Result<ChildExecution<Execution, ExecutionCancellation>, Error> {
+        if cancellation.requested() {
+            return Ok(ChildExecution::Cancelled(
+                ExecutionCancellation::BeforeRequest {
+                    task: self.task.id().clone(),
+                },
+            ));
+        }
         let Some(request) = self.request(executor, workspace)? else {
-            return Ok(Execution::Empty {
-                task: self.task.id().clone(),
-            });
+            return Ok(empty_execution(self.task.id(), cancellation));
         };
-        let result = executor
-            .execute_generated(request)
-            .map_err(|source| Error::Process { source })?;
-        Ok(Execution::Completed {
+        let result = match execute(executor, request, cancellation)
+            .map_err(|source| Error::Process { source })?
+        {
+            ChildExecution::Completed(result) => result,
+            ChildExecution::Cancelled(cancellation_evidence) => {
+                return Ok(ChildExecution::Cancelled(
+                    ExecutionCancellation::Generated {
+                        task: self.task.id().clone(),
+                        evidence: Box::new(cancellation_evidence),
+                    },
+                ));
+            }
+        };
+        Ok(ChildExecution::Completed(Execution::Completed {
             task: Box::new(self.task.id().clone()),
             result: Box::new(result),
-        })
+        }))
     }
 
     /// Runs and analyzes this exact sealed plan input without exposing
@@ -1357,9 +1444,15 @@ impl ExecutionInput<'_> {
         &self,
         executor: &ProcessArtifactExecutor,
         workspace: &AbsolutePath,
-    ) -> Result<Analysis, Error> {
-        let execution = self.run(executor, workspace)?;
-        self.analyze(execution)
+        cancellation: &Cancellation,
+    ) -> Result<ChildExecution<Analysis, ExecutionCancellation>, Error> {
+        let execution = match self.run(executor, workspace, cancellation)? {
+            ChildExecution::Completed(execution) => execution,
+            ChildExecution::Cancelled(evidence) => {
+                return Ok(ChildExecution::Cancelled(evidence));
+            }
+        };
+        self.analyze(execution).map(ChildExecution::Completed)
     }
 
     /// Seals raw execution, total accounting, and verdict to this task.
@@ -1396,6 +1489,19 @@ impl ExecutionInput<'_> {
             report,
         })
     }
+}
+
+/// Retains an empty task or cancellation observed after request construction.
+fn empty_execution(
+    task: &TaskId,
+    cancellation: &Cancellation,
+) -> ChildExecution<Execution, ExecutionCancellation> {
+    if cancellation.requested() {
+        return ChildExecution::Cancelled(ExecutionCancellation::BeforeRequest {
+            task: task.clone(),
+        });
+    }
+    ChildExecution::Completed(Execution::Empty { task: task.clone() })
 }
 
 /// Seals one planned class task to its filter and candidate proof.
@@ -4494,8 +4600,9 @@ mod tests {
     mod plan_mutation {
         use super::super::{
             AccountedOutcome, AccountedOutcomes, AccountedSummary, AnalysisEvidence, ClassReport,
-            Listing, MutationRunner, Outcomes, TargetProof, TargetSelection, TargetSelections,
-            judge, observed_error, retain_analysis, run_mutation_task, take_analyses,
+            ExecutionCancellation, Listing, MutationRunner, Outcomes, TargetProof, TargetSelection,
+            TargetSelections, cancelled_terminal, empty_execution, judge, observed_error,
+            retain_analysis, run_mutation_task, take_analyses,
         };
         use super::{
             Execution, MutationError, ONE_OUTCOME, OUTCOMES, OutcomeSummary, account,
@@ -4530,8 +4637,9 @@ mod tests {
         use crate::pipeline::{mutation_dispatch, summarize_mutation};
         use crate::plan::{MutationPlan, plan_default, task_root_name};
         use crate::process::{
-            ArtifactCause, ArtifactRequest, Cancellation, ChildRequest, ChildResult, Completion,
-            Error as ProcessError, GeneratedArtifactRequest, OwnedArtifactPath,
+            ArtifactCause, ArtifactExecutor as _, ArtifactRequest, Cancellation, ChildExecution,
+            ChildRequest, ChildResult, Completion, Error as ProcessError,
+            GeneratedArtifactCancellation, GeneratedArtifactRequest, OwnedArtifactPath,
             ProcessArtifactExecutor, StdoutCapture,
         };
         use crate::scheduler::RunnerFailure;
@@ -6968,9 +7076,13 @@ fn main() {
             let task = plan.plan().tasks().first().expect("the unit task");
             let input = execution_input(&plan, task.id()).expect("the input must build");
 
-            let analysis = input
-                .run_and_analyze(&executor, &workspace_path)
+            let execution_state = input
+                .run_and_analyze(&executor, &workspace_path, &Cancellation::new())
                 .expect("the complete generated outcome must parse");
+            assert!(matches!(&execution_state, ChildExecution::Completed(_)));
+            let ChildExecution::Completed(analysis) = execution_state else {
+                return;
+            };
 
             assert!(
                 matches!(&analysis.evidence, AnalysisEvidence::Completed { .. }),
@@ -7089,8 +7201,9 @@ fn main() {
             let expected_inventory = listing_root_inventory();
             assert_eq!(root_inventory(owned.path()), expected_inventory);
 
-            let result = input.run_and_analyze(&reopened, &workspace_path);
-            let empty_result = empty_input.run_and_analyze(&reopened, &workspace_path);
+            let result = input.run_and_analyze(&reopened, &workspace_path, &Cancellation::new());
+            let empty_result =
+                empty_input.run_and_analyze(&reopened, &workspace_path, &Cancellation::new());
 
             assert!(matches!(result, Err(MutationError::ArtifactPath { detail })
                 if detail == "mutation listing artifact mutation/listings/initial.json belongs to another executor instance"));
@@ -7205,9 +7318,13 @@ fn main() {
             let listing = input.authority.source().attributed().listing();
             let listing_bytes = executor.used_bytes();
 
-            let analysis = input
-                .run_and_analyze(&executor, &workspace_path)
+            let execution_state = input
+                .run_and_analyze(&executor, &workspace_path, &Cancellation::new())
                 .expect("the generated outcomes must parse after the listing");
+            assert!(matches!(&execution_state, ChildExecution::Completed(_)));
+            let ChildExecution::Completed(analysis) = execution_state else {
+                return;
+            };
 
             assert!(
                 matches!(&analysis.evidence, AnalysisEvidence::Completed { .. }),
@@ -7252,7 +7369,7 @@ fn main() {
                 super::super::LISTING_AGGREGATE_LIMIT_BYTES.wrapping_sub(1),
             );
 
-            let result = input.run_and_analyze(&executor, &workspace);
+            let result = input.run_and_analyze(&executor, &workspace, &Cancellation::new());
 
             assert!(matches!(
                 result,
@@ -7384,9 +7501,13 @@ fn main() {
             let expected_inventory = listing_root_inventory();
             assert_eq!(root_inventory(owned.path()), expected_inventory);
 
-            let analysis = input
-                .run_and_analyze(&executor, &workspace)
+            let execution_state = input
+                .run_and_analyze(&executor, &workspace, &Cancellation::new())
                 .expect("the empty task must seal");
+            assert!(matches!(&execution_state, ChildExecution::Completed(_)));
+            let ChildExecution::Completed(analysis) = execution_state else {
+                return;
+            };
 
             assert_eq!(analysis.task(), task.id());
             assert!(analysis.passed());
@@ -7403,6 +7524,168 @@ fn main() {
             assert_ne!(observation, Observation::blank());
             assert!(matches!(analysis.evidence, AnalysisEvidence::Empty { .. }));
             assert_eq!(root_inventory(owned.path()), expected_inventory);
+        }
+
+        #[test]
+        fn retains_cancellation_observed_after_an_empty_request() {
+            let targets = vec![target("double_until"), target("untouched")];
+            let plan = mutation_plan_fixture(&targets);
+            let task = plan.plan().tasks().get(2).expect("the empty unit task");
+            let cancellation = Cancellation::new();
+            cancellation.request();
+
+            let execution = empty_execution(task.id(), &cancellation);
+
+            assert!(matches!(
+                execution,
+                ChildExecution::Cancelled(ExecutionCancellation::BeforeRequest { task: found })
+                    if found == *task.id()
+            ));
+        }
+
+        #[cfg(unix)]
+        fn assert_foreign_cancellation_authority_refuses(
+            plan: &MutationPlan,
+            owned: &TempDir,
+            executor: &ProcessArtifactExecutor,
+            expected: &TaskId,
+            evidence: &ExecutionCancellation,
+        ) {
+            let foreign_task = plan.plan().tasks().get(1).expect("the property task").id();
+            let expected_failure = RunnerFailure::new(
+                FailureClass::Internal,
+                "mutation cancellation evidence lost task or executor authority",
+            );
+            assert_eq!(
+                cancelled_terminal(foreign_task, executor, evidence)
+                    .expect_err("a foreign task must not accept cancellation evidence"),
+                expected_failure
+            );
+            let root = AbsolutePath::parse(
+                owned
+                    .path()
+                    .to_str()
+                    .expect("the owned root path must be UTF-8"),
+            )
+            .expect("the owned root must parse");
+            let reopened = ProcessArtifactExecutor::new(
+                root,
+                NonZeroU64::new(super::super::LISTING_AGGREGATE_LIMIT_BYTES)
+                    .expect("the listing aggregate limit must be non-zero"),
+            )
+            .expect("the same physical root must reopen with a fresh token");
+            assert_eq!(
+                cancelled_terminal(expected, &reopened, evidence)
+                    .expect_err("a reopened root token must not accept foreign evidence"),
+                expected_failure
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn accepts_event_snapshot_after_same_executor_budget_drifts() {
+            let workspace = cargo_alias_workspace();
+            let workspace_path = AbsolutePath::parse(
+                workspace
+                    .path()
+                    .to_str()
+                    .expect("the workspace path must be UTF-8"),
+            )
+            .expect("the workspace path must parse");
+            let (owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture_on(&targets, &executor, workspace.path());
+            let task = plan.plan().tasks().first().expect("the unit task");
+            let input = execution_input(&plan, task.id()).expect("the input must build");
+            let budget_before = executor.used_bytes();
+            let cancellation = Cancellation::new();
+
+            let outcome = input
+                .run_with(
+                    &executor,
+                    &workspace_path,
+                    &cancellation,
+                    |artifact_executor, request, cancellation_token| {
+                        assert!(artifact_executor.owns(request.output()));
+                        cancellation_token.request();
+                        let cancellation_evidence =
+                            GeneratedArtifactCancellation::started_and_reaped(
+                                request,
+                                ChildResult {
+                                    completion: Completion::Succeeded,
+                                    observation: Observation::blank(),
+                                },
+                                None,
+                                0,
+                                artifact_executor.used_bytes(),
+                                cancellation_token,
+                            )
+                            .expect("the injected evidence must bind one exact executor request");
+                        Ok(ChildExecution::Cancelled(cancellation_evidence))
+                    },
+                )
+                .expect("injected cancellation must remain an execution state");
+
+            assert!(matches!(&outcome, ChildExecution::Cancelled(_)));
+            let ChildExecution::Cancelled(evidence) = outcome else {
+                return;
+            };
+            assert_foreign_cancellation_authority_refuses(
+                &plan,
+                &owned,
+                &executor,
+                task.id(),
+                &evidence,
+            );
+            let sibling = executor.request(
+                ChildRequest {
+                    program: "printf".to_owned(),
+                    arguments: vec!["sibling".to_owned()],
+                    directory: workspace.path().to_path_buf(),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                },
+                RepositoryPath::parse("sibling-output")
+                    .expect("the sibling artifact path must parse"),
+                NonZeroU64::new(7).expect("the sibling artifact limit must be non-zero"),
+            );
+            let sibling_result = executor
+                .execute_artifact(&sibling)
+                .expect("the same executor must charge a sibling artifact");
+            assert_eq!(sibling_result.stdout().total_bytes(), 7);
+            assert_eq!(executor.used_bytes(), budget_before + 7);
+            assert_eq!(
+                cancelled_terminal(task.id(), &executor, &evidence)
+                    .expect("exact evidence must project"),
+                TerminalState::Withheld {
+                    reason: Withheld::Cancelled,
+                }
+            );
+            assert!(matches!(&evidence, ExecutionCancellation::Generated { .. }));
+            let ExecutionCancellation::Generated {
+                task: retained_task,
+                evidence: generated_evidence,
+            } = evidence
+            else {
+                return;
+            };
+            assert_eq!(retained_task, *task.id());
+            assert!(executor.owns(generated_evidence.request().output()));
+            assert_eq!(
+                generated_evidence.child().map(|child| &child.observation),
+                Some(&Observation::blank())
+            );
+            assert!(generated_evidence.partial().is_none());
+            assert_eq!(generated_evidence.aggregate_used_bytes(), budget_before);
+            assert!(executor.used_bytes() > generated_evidence.aggregate_used_bytes());
+            assert_eq!(
+                fs::read(owned.path().join("sibling-output"))
+                    .expect("the sibling artifact must remain readable"),
+                b"sibling"
+            );
+            assert!(!generated_evidence.request().output().path().exists());
+            assert!(cancellation.requested());
         }
 
         #[test]
@@ -7794,11 +8077,13 @@ fn main() {
             assert_eq!(root_inventory(owned.path()), expected_inventory);
 
             let execution = input
-                .run(&executor, &workspace)
+                .run(&executor, &workspace, &Cancellation::new())
                 .expect("the empty task needs no child");
 
-            assert!(matches!(execution, Execution::Empty { task: found }
-                if found == *task.id()));
+            assert!(
+                matches!(execution, ChildExecution::Completed(Execution::Empty { task: found })
+                if found == *task.id())
+            );
             assert_eq!(root_inventory(owned.path()), expected_inventory);
         }
 
@@ -7817,7 +8102,7 @@ fn main() {
                 AbsolutePath::parse(missing.to_str().expect("the missing path must be UTF-8"))
                     .expect("the missing path must parse");
 
-            let result = input.run(&executor, &workspace);
+            let result = input.run(&executor, &workspace, &Cancellation::new());
 
             assert!(
                 matches!(

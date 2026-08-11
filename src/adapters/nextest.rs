@@ -52,8 +52,8 @@ use crate::model::task::{
     FailedExit, MAX_STRUCTURED_CAPTURE_BYTES, Task, TaskFailure, TaskScope, TerminalState, Withheld,
 };
 use crate::process::{
-    self, Cancellation, ChildRequest, ChildResult, Completion, Executor, StdoutCapture,
-    cargo_environment,
+    self, Cancellation, CancelledChild, ChildExecution, ChildRequest, ChildResult, Completion,
+    Executor, StdoutCapture, cargo_environment, execute_cancellable,
 };
 use core::error;
 use core::fmt;
@@ -70,6 +70,13 @@ pub const NO_TESTS_CODE: u8 = 4;
 /// An injectable projection from exact test identities to one filterset.
 type SelectionRenderer<'renderer> =
     dyn FnMut(&[&TestId]) -> Result<String, selection::Error> + 'renderer;
+
+/// One cancellable ordinary-child execution boundary.
+type CancellableExecution<'execution> = dyn FnMut(
+        &ChildRequest,
+        &Cancellation,
+    ) -> Result<ChildExecution<ChildResult, CancelledChild>, process::Error>
+    + 'execution;
 
 /// One failure while running a task's tests.
 #[expect(
@@ -263,20 +270,33 @@ pub fn list(
         ..context.request(selection::list_arguments(filterset).to_vec())
     };
     let result = executor.execute(&request)?;
-    match result.completion {
+    parse_list_result(context, &request, result)
+}
+
+/// Parses one completed listing child through the pinned inventory schema.
+fn parse_list_result(
+    context: &Context,
+    request: &ChildRequest,
+    result: ChildResult,
+) -> Result<TestInventory, Error> {
+    let ChildResult {
+        completion,
+        observation,
+    } = result;
+    match completion {
         Completion::Succeeded => {
-            let document = result.observation.stdout();
+            let document = observation.stdout();
             if document.is_truncated() {
                 return Err(Error::InventoryTruncated {
                     limit: MAX_STRUCTURED_CAPTURE_BYTES,
                     total: document.total_bytes(),
                 });
             }
-            Ok(inventory::parse(document.retained(), &context.runner)?)
+            inventory::parse(document.retained(), &context.runner).map_err(Error::from)
         }
         Completion::Failed { .. } => Err(Error::ListFailed {
             command: request.rendered(),
-            detail: result.observation.stderr().retained().to_owned(),
+            detail: observation.stderr().retained().to_owned(),
         }),
     }
 }
@@ -295,16 +315,19 @@ pub fn verified_run(
     task: &Task,
     cancellation: &Cancellation,
 ) -> Result<TerminalState, Error> {
-    verified_run_with(executor, context, task, cancellation, &mut render)
+    let mut execute = |request: &ChildRequest, cancellation_token: &Cancellation| {
+        execute_cancellable(executor, request, cancellation_token)
+    };
+    verified_run_with(context, task, cancellation, &mut render, &mut execute)
 }
 
-/// Runs one task with an injectable exact-selection renderer.
+/// Runs one task through injectable selection and cancellable-child boundaries.
 fn verified_run_with(
-    executor: &dyn Executor,
     context: &Context,
     task: &Task,
     cancellation: &Cancellation,
     project: &mut SelectionRenderer<'_>,
+    execute: &mut CancellableExecution<'_>,
 ) -> Result<TerminalState, Error> {
     let TaskScope::Test { unit, property } = task.scope() else {
         return Err(Error::ForeignScope {
@@ -316,13 +339,55 @@ fn verified_run_with(
     }
     let intended: Vec<&TestId> = union(unit, property);
     let filterset = project(&intended)?;
-    let listed = list(executor, context, &filterset)?;
+    let ChildExecution::Completed(listed) =
+        list_cancellable(context, &filterset, cancellation, execute)?
+    else {
+        return Ok(cancelled());
+    };
     verify(&intended, &listed)?;
     if cancellation.requested() {
         return Ok(cancelled());
     }
-    let result = executor.execute(&context.request(run_arguments(&filterset)))?;
+    let ChildExecution::Completed(result) =
+        execute(&context.request(run_arguments(&filterset)), cancellation)?
+    else {
+        return Ok(cancelled());
+    };
     Ok(terminal_state(result))
+}
+
+/// Lists one admitted selection through the cancellable child boundary.
+fn list_cancellable(
+    context: &Context,
+    filterset: &str,
+    cancellation: &Cancellation,
+    execute: &mut CancellableExecution<'_>,
+) -> Result<ChildExecution<TestInventory, CancelledChild>, Error> {
+    let request = ChildRequest {
+        stdout_capture: StdoutCapture::Structured,
+        ..context.request(selection::list_arguments(filterset).to_vec())
+    };
+    finish_cancellable_list(context, &request, execute(&request, cancellation))
+}
+
+/// Projects one attempted cancellable listing into inventory or cancellation.
+#[expect(
+    clippy::return_and_then,
+    reason = "the success closure is the observable cancellable-list projection"
+)]
+fn finish_cancellable_list(
+    context: &Context,
+    request: &ChildRequest,
+    execution: Result<ChildExecution<ChildResult, CancelledChild>, process::Error>,
+) -> Result<ChildExecution<TestInventory, CancelledChild>, Error> {
+    execution
+        .map_err(Error::from)
+        .and_then(|attempt| match attempt {
+            ChildExecution::Completed(result) => {
+                parse_list_result(context, request, result).map(ChildExecution::Completed)
+            }
+            ChildExecution::Cancelled(cancelled) => Ok(ChildExecution::Cancelled(cancelled)),
+        })
 }
 
 /// The terminal state of a task cancelled before it started a child.
@@ -379,7 +444,10 @@ mod tests {
     };
     use crate::model::repository::{RepositoryPath, Version};
     use crate::model::task::{Capture, Observation, Task, TaskScope};
-    use crate::process::{ChildRequest, ChildResult, Completion, Error as ProcessError, Executor};
+    use crate::process::{
+        Cancellation, CancelledChild, ChildExecution, ChildRequest, ChildResult, Completion,
+        Error as ProcessError, Executor,
+    };
     use core::cell::RefCell;
     use core::fmt;
     use std::path::PathBuf;
@@ -404,6 +472,8 @@ mod tests {
         results: RefCell<Vec<Result<ChildResult, ProcessError>>>,
         /// Every request the adapter issued.
         requests: RefCell<Vec<ChildRequest>>,
+        /// The zero-based admitted child that observes cancellation.
+        cancel_at: Option<usize>,
     }
 
     impl fmt::Debug for Replay {
@@ -418,7 +488,44 @@ mod tests {
             Self {
                 results: RefCell::new(results),
                 requests: RefCell::new(Vec::new()),
+                cancel_at: None,
             }
+        }
+
+        /// A replay whose named admitted child is cancelled after reaping.
+        fn cancelling(results: Vec<Result<ChildResult, ProcessError>>, cancel_at: usize) -> Self {
+            Self {
+                results: RefCell::new(results),
+                requests: RefCell::new(Vec::new()),
+                cancel_at: Some(cancel_at),
+            }
+        }
+
+        /// Executes through the injected cancellable boundary.
+        fn execute_cancellable(
+            &self,
+            request: &ChildRequest,
+            cancellation: &Cancellation,
+        ) -> Result<ChildExecution<ChildResult, CancelledChild>, ProcessError> {
+            let index = self.requests.borrow().len();
+            if self.cancel_at != Some(index) {
+                return self.execute(request).map(ChildExecution::Completed);
+            }
+            self.requests.borrow_mut().push(request.clone());
+            let mut results = self.results.borrow_mut();
+            let child = if results.is_empty() {
+                return Err(ProcessError::Spawn {
+                    command: request.rendered(),
+                    detail: "the replay ran out of cancellation evidence".to_owned(),
+                });
+            } else {
+                results.remove(0)?
+            };
+            cancellation.request();
+            Ok(ChildExecution::Cancelled(
+                CancelledChild::started_and_reaped(request.clone(), child, cancellation)
+                    .expect("the injected cancellation must be requested"),
+            ))
         }
     }
 
@@ -554,8 +661,9 @@ mod tests {
             Capture, ChildResult, Completion, Observation, Replay, context, matching_list, result,
         };
         use crate::adapters::nextest::Error;
-        use crate::model::task::MAX_CAPTURE_BYTES;
+        use crate::model::task::{FailedExit, MAX_CAPTURE_BYTES};
         use crate::process::Error as ProcessError;
+        use core::num::NonZeroU8;
 
         #[test]
         fn reports_a_truncated_inventory_before_parsing_it() {
@@ -611,6 +719,23 @@ mod tests {
                 list(&executor, &context(), "all()").expect_err("a child failure must propagate");
 
             assert!(matches!(error, Error::Child { .. }));
+        }
+
+        #[test]
+        fn retains_an_unsuccessful_listing_result() {
+            let executor = Replay::new(vec![Ok(result(
+                "",
+                Completion::Failed {
+                    exit: FailedExit::Code {
+                        code: NonZeroU8::MIN,
+                    },
+                },
+            ))]);
+
+            let error = list(&executor, &context(), "all()")
+                .expect_err("an unsuccessful listing must refuse");
+
+            assert!(matches!(error, Error::ListFailed { .. }));
         }
 
         #[test]
@@ -936,16 +1061,81 @@ mod tests {
         #[test]
         fn retains_a_selection_rendering_failure() {
             let mut refuse = |_tests: &[&TestId]| Err(selection::Error::EmptySelection);
+            let executor = Replay::new(Vec::new());
+            let mut execute = |request: &ChildRequest, cancellation: &Cancellation| {
+                executor.execute_cancellable(request, cancellation)
+            };
             let error = verified_run_with(
-                &Replay::new(Vec::new()),
                 &context(),
                 &task(),
                 &Cancellation::new(),
                 &mut refuse,
+                &mut execute,
             )
             .expect_err("a rendering failure must propagate");
 
             assert!(matches!(error, Error::Selection { .. }));
+        }
+
+        #[test]
+        fn withholds_an_admitted_list_cancelled_after_constructive_reap() {
+            let executor =
+                Replay::cancelling(vec![Ok(result(&matching_list(), Completion::Succeeded))], 0);
+            let cancellation = Cancellation::new();
+            let mut execute = |request: &ChildRequest, token: &Cancellation| {
+                executor.execute_cancellable(request, token)
+            };
+
+            let state = verified_run_with(
+                &context(),
+                &task(),
+                &cancellation,
+                &mut selection::render,
+                &mut execute,
+            )
+            .expect("admitted list cancellation must remain a terminal state");
+
+            assert!(matches!(
+                state,
+                TerminalState::Withheld {
+                    reason: Withheld::Cancelled
+                }
+            ));
+            assert_eq!(executor.requests.borrow().len(), 1);
+            assert!(cancellation.requested());
+        }
+
+        #[test]
+        fn withholds_an_admitted_run_cancelled_after_constructive_reap() {
+            let executor = Replay::cancelling(
+                vec![
+                    Ok(result(&matching_list(), Completion::Succeeded)),
+                    Ok(result("cancelled output", Completion::Succeeded)),
+                ],
+                1,
+            );
+            let cancellation = Cancellation::new();
+            let mut execute = |request: &ChildRequest, token: &Cancellation| {
+                executor.execute_cancellable(request, token)
+            };
+
+            let state = verified_run_with(
+                &context(),
+                &task(),
+                &cancellation,
+                &mut selection::render,
+                &mut execute,
+            )
+            .expect("admitted run cancellation must remain a terminal state");
+
+            assert!(matches!(
+                state,
+                TerminalState::Withheld {
+                    reason: Withheld::Cancelled
+                }
+            ));
+            assert_eq!(executor.requests.borrow().len(), 2);
+            assert!(cancellation.requested());
         }
     }
 }

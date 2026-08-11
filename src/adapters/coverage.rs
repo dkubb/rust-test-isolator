@@ -54,8 +54,8 @@ use crate::model::task::{
 };
 use crate::plan::{CoveragePlan, task_root_name};
 use crate::process::{
-    self, Cancellation, ChildRequest, ChildResult, Completion, Executor, StdoutCapture,
-    cargo_environment,
+    self, Cancellation, CancelledChild, ChildExecution, ChildRequest, ChildResult, Completion,
+    Executor, StdoutCapture, cargo_environment, execute_cancellable,
 };
 use crate::scheduler::{RunnerFailure, TaskRunner, run_all};
 use core::error;
@@ -875,6 +875,31 @@ pub fn run(
     task: &Task,
     cancellation: &Cancellation,
 ) -> Result<Run, Error> {
+    run_with(executor, context, task, cancellation, execute_cancellable)
+}
+
+/// Runs one coverage task through an explicit cancellable child boundary.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the public coverage operation is the sole production caller"
+    )
+)]
+fn run_with<E>(
+    executor: &E,
+    context: &Context,
+    task: &Task,
+    cancellation: &Cancellation,
+    execute: impl Fn(
+        &E,
+        &ChildRequest,
+        &Cancellation,
+    ) -> Result<ChildExecution<ChildResult, CancelledChild>, process::Error>,
+) -> Result<Run, Error>
+where
+    E: Executor + ?Sized,
+{
     let tests = class_tests(task)?;
     if cancellation.requested() {
         return Ok(Run::Withheld {
@@ -892,7 +917,24 @@ pub fn run(
         stdout_capture: StdoutCapture::Diagnostic,
     };
     let command = request.rendered();
-    let result = executor.execute(&request)?;
+    finish_run(command, report, execute(executor, &request, cancellation))
+}
+
+/// Projects one attempted cancellable child into its exact coverage run.
+#[expect(
+    clippy::single_call_fn,
+    reason = "the non-generic completion seam unifies production and injected cancellation evidence"
+)]
+fn finish_run(
+    command: String,
+    report: PathBuf,
+    execution: Result<ChildExecution<ChildResult, CancelledChild>, process::Error>,
+) -> Result<Run, Error> {
+    let ChildExecution::Completed(result) = execution? else {
+        return Ok(Run::Withheld {
+            reason: Withheld::Cancelled,
+        });
+    };
     match result.completion {
         Completion::Succeeded => match fs::read_to_string(&report) {
             Ok(export) => Ok(Run::Exported {
@@ -1092,6 +1134,27 @@ mod tests {
             Err(ProcessError::Spawn {
                 command: request.rendered(),
                 detail: "injected child refusal".to_owned(),
+            })
+        }
+    }
+
+    /// An executor injecting cancellation after one child was admitted.
+    struct Cancelling {
+        /// Every exact request admitted before cancellation.
+        requests: RefCell<Vec<ChildRequest>>,
+    }
+
+    impl fmt::Debug for Cancelling {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("Cancelling")
+        }
+    }
+
+    impl Executor for Cancelling {
+        fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+            Err(ProcessError::Spawn {
+                command: request.rendered(),
+                detail: "the injected executor requires cancellation".to_owned(),
             })
         }
     }
@@ -1315,12 +1378,15 @@ mod tests {
     }
 
     mod run {
-        use super::super::{Error, Run, run};
+        use super::super::{Error, Run, run, run_with};
         use super::{
-            Failing, Fixed, context, expected_request, foreign_task, observation, succeeding, task,
+            Cancelling, Failing, Fixed, context, expected_request, foreign_task, observation,
+            succeeding, task,
         };
         use crate::model::task::{FailedExit, Withheld};
-        use crate::process::{Cancellation, ChildResult, Completion};
+        use crate::process::{
+            Cancellation, CancelledChild, ChildExecution, ChildResult, Completion,
+        };
         use core::cell::RefCell;
         use core::num::NonZeroU8;
         use std::fs;
@@ -1498,6 +1564,55 @@ mod tests {
                 .expect_err("a child execution refusal must propagate");
 
             assert!(matches!(error, Error::Child { .. }));
+        }
+
+        #[test]
+        fn withholds_an_admitted_child_cancelled_after_constructive_reap() {
+            let root = tempdir().expect("the temporary root must build");
+            let owned = context(root.path().join("unit"));
+            let executor = Cancelling {
+                requests: RefCell::new(Vec::new()),
+            };
+            let cancellation = Cancellation::new();
+
+            let outcome = run_with(
+                &executor,
+                &owned,
+                &task(true),
+                &cancellation,
+                |cancelling_executor, request, cancellation_token| {
+                    cancelling_executor
+                        .requests
+                        .borrow_mut()
+                        .push(request.clone());
+                    cancellation_token.request();
+                    Ok(ChildExecution::Cancelled(
+                        CancelledChild::started_and_reaped(
+                            request.clone(),
+                            ChildResult {
+                                completion: Completion::Succeeded,
+                                observation: observation(),
+                            },
+                            cancellation_token,
+                        )
+                        .expect("the injected cancellation must be requested"),
+                    ))
+                },
+            )
+            .expect("admitted cancellation must remain a terminal state");
+
+            assert_eq!(
+                outcome,
+                Run::Withheld {
+                    reason: Withheld::Cancelled
+                }
+            );
+            assert_eq!(
+                executor.requests.borrow().as_slice(),
+                [expected_request(&owned, "tests::double::doubles_two")]
+            );
+            assert!(cancellation.requested());
+            assert!(owned.target_directory().is_dir() && owned.report_directory().is_dir());
         }
     }
 
