@@ -63,7 +63,6 @@ use std::panic::{catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
-#[cfg(unix)]
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
 
@@ -124,34 +123,144 @@ pub(crate) fn cargo_environment(target_directory: &Path) -> Vec<(String, String)
     ]
 }
 
-/// The shared request to stop starting new children.
+/// The shared request to stop starting children and stop admitted children.
 ///
-/// Fail-fast cancellation is cooperative and explicit: the scheduler
-/// requests it once, and every adapter checks it before it starts the
-/// next child. A task that observes the request before spawning is
-/// cancelled rather than failed, because it never produced a verdict.
+/// Fail-fast cancellation is explicit: the scheduler requests it once, every
+/// adapter checks it before its next start, and a process-owning executor
+/// retains one notification registration through reap and both drain joins.
 #[derive(Debug, Default)]
-pub struct Cancellation(AtomicBool);
+pub struct Cancellation {
+    /// The one-way public cancellation fact.
+    requested: AtomicBool,
+    /// Every admitted owned child still able to receive the request.
+    registrations: Mutex<Vec<RegisteredCancellation>>,
+}
+
+/// One active child notification retained by the shared cancellation token.
+#[derive(Debug)]
+struct RegisteredCancellation {
+    /// The unforgeable identity of this registration lifetime.
+    token: Arc<CancellationRegistrationToken>,
+    /// The exact owned-child lifecycle receiving cancellation.
+    sender: mpsc::Sender<DrainMessage>,
+}
+
+/// The unforgeable identity of one active cancellation registration.
+#[derive(Debug)]
+struct CancellationRegistrationToken;
+
+/// One affine active-child registration removed when its lifecycle returns.
+#[derive(Debug)]
+struct CancellationRegistration<'cancellation> {
+    /// The exact shared cancellation authority.
+    cancellation: &'cancellation Cancellation,
+    /// The unforgeable identity retained in the authority's active set.
+    token: Arc<CancellationRegistrationToken>,
+}
+
+/// Whether cancellation admitted one exact owned child start.
+enum CancellationAdmission<'cancellation, Started> {
+    /// Cancellation was already requested, so no child may start.
+    BeforeStart,
+    /// The started child and registration retained through reap and joins.
+    Started {
+        /// The exact authority created at the linearized start boundary.
+        started: Started,
+        /// The exact active registration retained through reap and both joins.
+        registration: CancellationRegistration<'cancellation>,
+    },
+}
 
 impl Cancellation {
     /// A cancellation nobody has requested yet.
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
-        Self(AtomicBool::new(false))
+        Self {
+            requested: AtomicBool::new(false),
+            registrations: Mutex::new(Vec::new()),
+        }
     }
 
     /// Requests that no further child start.
     #[inline]
     pub fn request(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        let mut registrations = self.registrations();
+        if self.requested.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        notify_registered(&mut registrations);
     }
 
     /// Whether cancellation has been requested.
     #[inline]
     #[must_use]
     pub fn requested(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.requested.load(Ordering::SeqCst)
+    }
+
+    /// Linearizes registration and one owned child start under the same lock.
+    fn admit<Started, Failure>(
+        &self,
+        sender: mpsc::Sender<DrainMessage>,
+        start: impl FnOnce() -> Result<Started, Failure>,
+    ) -> Result<CancellationAdmission<'_, Started>, Failure> {
+        let mut registrations = self.registrations();
+        if self.requested() {
+            return Ok(CancellationAdmission::BeforeStart);
+        }
+        let token = Arc::new(CancellationRegistrationToken);
+        registrations.push(RegisteredCancellation {
+            token: Arc::clone(&token),
+            sender,
+        });
+        let started = match start() {
+            Ok(started) => started,
+            Err(failure) => {
+                registrations.retain(|registered| !Arc::ptr_eq(&registered.token, &token));
+                return Err(failure);
+            }
+        };
+        drop(registrations);
+        Ok(CancellationAdmission::Started {
+            started,
+            registration: CancellationRegistration {
+                cancellation: self,
+                token,
+            },
+        })
+    }
+
+    /// Locks the registration set, treating poison as cancellation.
+    fn registrations(&self) -> MutexGuard<'_, Vec<RegisteredCancellation>> {
+        match self.registrations.lock() {
+            Ok(registrations) => registrations,
+            Err(poisoned) => {
+                self.requested.store(true, Ordering::SeqCst);
+                let mut registrations = poisoned.into_inner();
+                notify_registered(&mut registrations);
+                registrations
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the compiler-owned pin_drop default is not a callable stable surface"
+)]
+impl Drop for CancellationRegistration<'_> {
+    fn drop(&mut self) {
+        self.cancellation
+            .registrations()
+            .retain(|registered| !Arc::ptr_eq(&registered.token, &self.token));
+    }
+}
+
+/// Notifies and consumes every child registered at cancellation time.
+fn notify_registered(registrations: &mut Vec<RegisteredCancellation>) {
+    for registered in registrations.drain(..) {
+        let _send_result = registered.sender.send(DrainMessage::CancellationRequested);
     }
 }
 
@@ -2961,6 +3070,39 @@ pub(crate) enum ChildExecution<Completed, Cancelled> {
     Cancelled(Cancelled),
 }
 
+/// One unforgeable result from a public executor's cancellation boundary.
+///
+/// Construction and exact cancellation evidence stay private. Public callers
+/// may observe whether the child completed without gaining authority to mint
+/// a started-and-reaped cancellation state.
+#[derive(Debug)]
+pub struct CancellableChildExecution(ChildExecution<ChildResult, CancelledChild>);
+
+impl CancellableChildExecution {
+    /// Whether cancellation prevented or stopped this exact child.
+    #[inline]
+    #[must_use]
+    pub const fn is_cancelled(&self) -> bool {
+        matches!(self.0, ChildExecution::Cancelled(_))
+    }
+
+    /// The completed child result, absent only when cancellation won.
+    #[inline]
+    #[must_use]
+    pub const fn completed(&self) -> Option<&ChildResult> {
+        match &self.0 {
+            ChildExecution::Completed(child) => Some(child),
+            ChildExecution::Cancelled(_cancelled) => None,
+        }
+    }
+
+    /// Restores the exact private evidence carrier inside this crate.
+    #[inline]
+    fn into_execution(self) -> ChildExecution<ChildResult, CancelledChild> {
+        self.0
+    }
+}
+
 /// Exact private evidence from one cancelled ordinary child.
 #[derive(Debug)]
 pub(crate) struct CancelledChild {
@@ -2969,13 +3111,35 @@ pub(crate) struct CancelledChild {
         not(test),
         expect(
             dead_code,
-            reason = "the active-child successor will consume retained cancellation evidence"
+            reason = "the artifact successor will project retained cancellation evidence"
         )
     )]
     request: ChildRequest,
-    /// The exact constructively reaped child from an injected test lifecycle.
-    #[cfg(test)]
-    child: Option<ChildResult>,
+    /// The sole constructively valid cancellation transition.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the artifact successor will project retained cancellation evidence"
+        )
+    )]
+    state: CancelledChildState,
+}
+
+/// The two exact ordinary-child cancellation transitions.
+#[derive(Debug)]
+enum CancelledChildState {
+    /// Cancellation refused the child before spawn.
+    BeforeStart,
+    /// Cancellation stopped the admitted child after constructive reap.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the artifact successor will project retained cancellation evidence"
+        )
+    )]
+    StartedAndReaped(ChildResult),
 }
 
 impl CancelledChild {
@@ -2984,8 +3148,16 @@ impl CancelledChild {
     const fn before_start(request: ChildRequest) -> Self {
         Self {
             request,
-            #[cfg(test)]
-            child: None,
+            state: CancelledChildState::BeforeStart,
+        }
+    }
+
+    /// Retains one real child only after the owned lifecycle proved reap.
+    #[inline]
+    const fn from_reaped(request: ChildRequest, child: ChildResult) -> Self {
+        Self {
+            request,
+            state: CancelledChildState::StartedAndReaped(child),
         }
     }
 
@@ -2996,10 +3168,9 @@ impl CancelledChild {
         child: ChildResult,
         cancellation: &Cancellation,
     ) -> Option<Self> {
-        cancellation.requested().then_some(Self {
-            request,
-            child: Some(child),
-        })
+        cancellation
+            .requested()
+            .then_some(Self::from_reaped(request, child))
     }
 
     /// The exact request admitted at the cancellable boundary.
@@ -3015,7 +3186,10 @@ impl CancelledChild {
     #[inline]
     #[must_use]
     pub(crate) const fn child(&self) -> Option<&ChildResult> {
-        self.child.as_ref()
+        match &self.state {
+            CancelledChildState::BeforeStart => None,
+            CancelledChildState::StartedAndReaped(child) => Some(child),
+        }
     }
 }
 
@@ -3039,13 +3213,53 @@ pub trait Executor: fmt::Debug {
     /// Returns an error when the child cannot start or its output
     /// cannot be recorded.
     fn execute(&self, request: &ChildRequest) -> Result<ChildResult, Error>;
+
+    /// Runs one child while retaining scheduler cancellation authority.
+    ///
+    /// The default prevents a new start after cancellation. Process-owning
+    /// executors override it to keep an admitted handle through stop, reap,
+    /// and both drain joins.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same spawn, capture, read, or lifecycle refusal as
+    /// [`Self::execute`].
+    #[inline]
+    fn execute_cancellable(
+        &self,
+        request: &ChildRequest,
+        cancellation: &Cancellation,
+    ) -> Result<CancellableChildExecution, Error> {
+        default_execute_cancellable(self, request, cancellation)
+    }
+}
+
+/// Preserves natural completion and pre-start cancellation for injected seams.
+#[inline]
+pub(crate) fn default_execute_cancellable<E>(
+    executor: &E,
+    request: &ChildRequest,
+    cancellation: &Cancellation,
+) -> Result<CancellableChildExecution, Error>
+where
+    E: Executor + ?Sized,
+{
+    if cancellation.requested() {
+        return Ok(CancellableChildExecution(ChildExecution::Cancelled(
+            CancelledChild::before_start(request.clone()),
+        )));
+    }
+    executor
+        .execute(request)
+        .map(ChildExecution::Completed)
+        .map(CancellableChildExecution)
 }
 
 /// Runs one ordinary child through the current cancellation contract.
 ///
-/// This contract atom closes cancellation before a real child start. A real
-/// child admitted before cancellation still completes naturally until the
-/// process-owning successor installs lifecycle notification.
+/// A process-owning executor atomically registers its start and retains the
+/// admitted child through one stop, constructive reap, and both drain joins.
+/// Deterministic injected executors retain the default pre-start boundary.
 pub(crate) fn execute_cancellable<E>(
     executor: &E,
     request: &ChildRequest,
@@ -3054,12 +3268,9 @@ pub(crate) fn execute_cancellable<E>(
 where
     E: Executor + ?Sized,
 {
-    if cancellation.requested() {
-        return Ok(ChildExecution::Cancelled(CancelledChild::before_start(
-            request.clone(),
-        )));
-    }
-    executor.execute(request).map(ChildExecution::Completed)
+    executor
+        .execute_cancellable(request, cancellation)
+        .map(CancellableChildExecution::into_execution)
 }
 
 /// The real child-process executor.
@@ -3074,6 +3285,15 @@ impl Executor for ProcessExecutor {
     #[inline]
     fn execute(&self, request: &ChildRequest) -> Result<ChildResult, Error> {
         execute_with_stdout_limit(request, request.stdout_capture.limit())
+    }
+
+    #[inline]
+    fn execute_cancellable(
+        &self,
+        request: &ChildRequest,
+        cancellation: &Cancellation,
+    ) -> Result<CancellableChildExecution, Error> {
+        execute_process_cancellable(request, cancellation).map(CancellableChildExecution)
     }
 }
 
@@ -3356,6 +3576,15 @@ impl Executor for ProcessArtifactExecutor {
     #[inline]
     fn execute(&self, request: &ChildRequest) -> Result<ChildResult, Error> {
         ProcessExecutor.execute(request)
+    }
+
+    #[inline]
+    fn execute_cancellable(
+        &self,
+        request: &ChildRequest,
+        cancellation: &Cancellation,
+    ) -> Result<CancellableChildExecution, Error> {
+        default_execute_cancellable(self, request, cancellation)
     }
 }
 
@@ -3928,6 +4157,59 @@ fn execute_with_stdout_limit(
     }
 }
 
+/// Runs one real ordinary child under the shared owned cancellation token.
+#[expect(
+    clippy::return_and_then,
+    reason = "the success closure retains child ownership from pipe acquisition through reap"
+)]
+fn execute_process_cancellable(
+    request: &ChildRequest,
+    cancellation: &Cancellation,
+) -> Result<ChildExecution<ChildResult, CancelledChild>, Error> {
+    let (sender, receiver) = mpsc::channel::<DrainMessage>();
+    let admission = cancellation
+        .admit(sender.clone(), || spawn_child(request))
+        .map_err(SpawnFailure::into_error)?;
+    let CancellationAdmission::Started {
+        started: mut child,
+        registration: _registration,
+    } = admission
+    else {
+        return Ok(ChildExecution::Cancelled(CancelledChild::before_start(
+            request.clone(),
+        )));
+    };
+    process_child_pipes(request, take_pipes(&mut child)).and_then(|(stdout_pipe, stderr_pipe)| {
+        let owned = drain_owned_child_with_notices(
+            &mut child,
+            stdout_pipe,
+            stderr_pipe,
+            move |stdout_reader, _notifier| {
+                drain_capture_with_limit(stdout_reader, request.stdout_capture.limit())
+            },
+            |stderr_reader, _notifier| drain_capture(stderr_reader),
+            sender,
+            &receiver,
+        );
+        finish_captured_child(request, owned.drained)
+            .map_err(OrdinaryChildFailure::into_error)
+            .map(|result| match owned.resolution {
+                ChildResolution::Completed => ChildExecution::Completed(result),
+                ChildResolution::Cancelled => {
+                    ChildExecution::Cancelled(CancelledChild::from_reaped(request.clone(), result))
+                }
+            })
+    })
+}
+
+/// Adapts one owned child's required output pipes into process evidence.
+fn process_child_pipes(
+    request: &ChildRequest,
+    pipes: Result<(ChildStdout, ChildStderr), LifecycleFailure>,
+) -> Result<(ChildStdout, ChildStderr), Error> {
+    pipes.map_err(|failure| lifecycle_error(request, failure))
+}
+
 /// Whether an exact configured child never started or became quiescent.
 #[derive(Debug)]
 enum GeneratedChildState<Output> {
@@ -4077,6 +4359,8 @@ enum DrainMessage {
     StopRequested(DrainStream),
     /// The worker retained a panic and requested prompt child stop.
     Panicked(DrainStream),
+    /// The shared scheduler token requested this exact owned child stop.
+    CancellationRequested,
 }
 
 impl DrainMessage {
@@ -4155,6 +4439,23 @@ struct DrainedChild<Stdout = Capture, StdoutFailure = DrainFailure> {
     lifecycle: Option<LifecycleFailure>,
 }
 
+/// Which policy transition owned one otherwise exact reaped child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildResolution {
+    /// A real status was observed before cancellation was accepted.
+    Completed,
+    /// Cancellation was accepted while the owned child was still live.
+    Cancelled,
+}
+
+/// One complete joined drain plus its exact completion policy transition.
+struct OwnedChildDrain<Stdout = Capture, StdoutFailure = DrainFailure> {
+    /// The unchanged joined and constructively reaped child evidence.
+    drained: DrainedChild<Stdout, StdoutFailure>,
+    /// The exact completion/cancellation winner.
+    resolution: ChildResolution,
+}
+
 /// One exact status available only after a successful child wait.
 #[derive(Debug)]
 struct ReapedChild {
@@ -4200,6 +4501,22 @@ trait ChildLifecycle {
     fn kill_child(&mut self) -> io::Result<()>;
 }
 
+/// The owned nonblocking status observation needed for cancellation races.
+trait ObservedChildLifecycle: ChildLifecycle {
+    /// Observes and reaps a naturally completed child without surrendering it.
+    fn try_wait_child(&mut self) -> io::Result<ChildObservation>;
+}
+
+/// One exact nonblocking child status observation.
+enum ChildObservation {
+    /// The child exited with this constructively reaped status.
+    Reaped(ReapedChild),
+    /// The child was still running at the observation boundary.
+    Running,
+    /// The observation established no child status fact.
+    Interrupted,
+}
+
 impl ChildLifecycle for Child {
     fn wait_child(&mut self) -> io::Result<ExitStatus> {
         self.wait()
@@ -4207,6 +4524,27 @@ impl ChildLifecycle for Child {
 
     fn kill_child(&mut self) -> io::Result<()> {
         self.kill()
+    }
+}
+
+impl ObservedChildLifecycle for Child {
+    fn try_wait_child(&mut self) -> io::Result<ChildObservation> {
+        child_observation(self.try_wait())
+    }
+}
+
+/// Classifies one raw nonblocking child status observation.
+fn child_observation(result: io::Result<Option<ExitStatus>>) -> io::Result<ChildObservation> {
+    match result {
+        Ok(Some(status)) => Ok(ChildObservation::Reaped(ReapedChild {
+            status,
+            recovery_failure: None,
+        })),
+        Ok(None) => Ok(ChildObservation::Running),
+        Err(source) if source.kind() == io::ErrorKind::Interrupted => {
+            Ok(ChildObservation::Interrupted)
+        }
+        Err(source) => Err(source),
     }
 }
 
@@ -4233,12 +4571,22 @@ struct LifecycleFailure {
     detail: String,
 }
 
+/// The one constructively reaped terminal state selected by the parent loop.
+struct OwnedChildTerminal {
+    /// The exact successfully reaped child.
+    reaped: ReapedChild,
+    /// The first lifecycle refusal outside the drain workers.
+    lifecycle: Option<LifecycleFailure>,
+    /// The exact natural-completion or cancellation winner.
+    resolution: ChildResolution,
+}
+
 /// Drains both child pipes concurrently, then reaps and joins before
 /// returning any evidence.
 fn drain_owned_child<Stdout, StdoutFailure, StdoutReader, StderrReader>(
     child: &mut Child,
-    mut stdout: StdoutReader,
-    mut stderr: StderrReader,
+    stdout: StdoutReader,
+    stderr: StderrReader,
     drain_stdout: impl FnOnce(&mut StdoutReader, &mut DrainNotifier) -> Result<Stdout, StdoutFailure>
     + Send,
     drain_stderr: impl FnOnce(&mut StderrReader, &mut DrainNotifier) -> Result<Capture, DrainFailure>
@@ -4250,8 +4598,38 @@ where
     StdoutReader: Read + Send,
     StderrReader: Read + Send,
 {
+    let (sender, receiver) = mpsc::channel::<DrainMessage>();
+    drain_owned_child_with_notices(
+        child,
+        stdout,
+        stderr,
+        drain_stdout,
+        drain_stderr,
+        sender,
+        &receiver,
+    )
+    .drained
+}
+
+/// Runs the sole drain/reap/join lifecycle over an existing notice channel.
+fn drain_owned_child_with_notices<Stdout, StdoutFailure, StdoutReader, StderrReader>(
+    child: &mut Child,
+    mut stdout: StdoutReader,
+    mut stderr: StderrReader,
+    drain_stdout: impl FnOnce(&mut StdoutReader, &mut DrainNotifier) -> Result<Stdout, StdoutFailure>
+    + Send,
+    drain_stderr: impl FnOnce(&mut StderrReader, &mut DrainNotifier) -> Result<Capture, DrainFailure>
+    + Send,
+    sender: mpsc::Sender<DrainMessage>,
+    receiver: &mpsc::Receiver<DrainMessage>,
+) -> OwnedChildDrain<Stdout, StdoutFailure>
+where
+    Stdout: Send,
+    StdoutFailure: Send,
+    StdoutReader: Read + Send,
+    StderrReader: Read + Send,
+{
     thread::scope(|scope| {
-        let (sender, receiver) = mpsc::channel::<DrainMessage>();
         let stdout_sender = sender.clone();
         let stdout_thread = scope.spawn(move || {
             let mut notifier = DrainNotifier::new(DrainStream::Stdout, stdout_sender);
@@ -4271,15 +4649,17 @@ where
         });
 
         let mut stop = StopOnce::Available;
-        let lifecycle = receive_drains(child, &receiver, &mut stop);
-        let reaped = reap_child(child, &mut stop);
+        let terminal = receive_owned_child(child, receiver, &mut stop);
         let joined_stdout = flatten_drain_join(stdout_thread.join());
         let joined_stderr = flatten_drain_join(stderr_thread.join());
-        DrainedChild {
-            stdout: joined_stdout,
-            stderr: joined_stderr,
-            reaped,
-            lifecycle,
+        OwnedChildDrain {
+            drained: DrainedChild {
+                stdout: joined_stdout,
+                stderr: joined_stderr,
+                reaped: terminal.reaped,
+                lifecycle: terminal.lifecycle,
+            },
+            resolution: terminal.resolution,
         }
     })
 }
@@ -4311,34 +4691,166 @@ fn flatten_drain_join<Output, Failure>(
     }
 }
 
-/// Receives both drains and requests termination on the first stream
-/// refusal without choosing a race-dependent primary cause.
-fn receive_drains(
-    child: &mut Child,
+/// Receives every owned-child notice and selects one exact terminal state.
+fn receive_owned_child(
+    child: &mut dyn ObservedChildLifecycle,
     receiver: &mpsc::Receiver<DrainMessage>,
     stop: &mut StopOnce,
-) -> Option<LifecycleFailure> {
+) -> OwnedChildTerminal {
     let mut lifecycle = None;
-    for () in [(); 2] {
-        let message = match receiver.recv() {
+    let mut stdout_terminal = false;
+    let mut stderr_terminal = false;
+    let mut reaped = None;
+    let mut resolution = ChildResolution::Completed;
+    let mut cancellation_pending = false;
+    let completed_child = loop {
+        if reaped.is_none() {
+            record_child_observation(
+                observe_child(child, stop, &mut lifecycle),
+                child,
+                stop,
+                &mut lifecycle,
+                &mut reaped,
+                &mut resolution,
+                &mut cancellation_pending,
+            );
+        }
+        if stdout_terminal
+            && stderr_terminal
+            && let Some(completed) = reaped.take()
+        {
+            break completed;
+        }
+        let message = match receiver.recv_timeout(WAIT_RETRY_BACKOFF) {
             Ok(message) => message,
-            Err(source) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if stdout_terminal && stderr_terminal {
+                    thread::sleep(WAIT_RETRY_BACKOFF);
+                    continue;
+                }
                 record_lifecycle(
                     &mut lifecycle,
                     LifecycleFailure {
                         operation: "receive output drain",
-                        detail: source.to_string(),
+                        detail: "the owned-child notice channel disconnected".to_owned(),
                     },
                 );
                 stop.request(child, &mut lifecycle, "kill child");
-                break;
+                stdout_terminal = true;
+                stderr_terminal = true;
+                continue;
             }
         };
-        if message.requests_stop() {
-            stop.request(child, &mut lifecycle, "kill child");
+        match message {
+            DrainMessage::CancellationRequested => {
+                if reaped.is_none() {
+                    cancellation_pending = true;
+                    record_child_observation(
+                        observe_child(child, stop, &mut lifecycle),
+                        child,
+                        stop,
+                        &mut lifecycle,
+                        &mut reaped,
+                        &mut resolution,
+                        &mut cancellation_pending,
+                    );
+                }
+            }
+            DrainMessage::Completed(stream)
+            | DrainMessage::StopRequested(stream)
+            | DrainMessage::Panicked(stream) => {
+                record_drain_terminal(
+                    stream,
+                    &mut stdout_terminal,
+                    &mut stderr_terminal,
+                    &mut lifecycle,
+                );
+                if message.requests_stop() {
+                    stop.request(child, &mut lifecycle, "kill child");
+                }
+            }
         }
+    };
+    OwnedChildTerminal {
+        reaped: completed_child,
+        lifecycle,
+        resolution,
     }
-    lifecycle
+}
+
+/// Applies one exact child observation to the pending cancellation state.
+fn record_child_observation(
+    observation: ChildObservation,
+    child: &mut dyn ChildLifecycle,
+    stop: &mut StopOnce,
+    lifecycle: &mut Option<LifecycleFailure>,
+    reaped: &mut Option<ReapedChild>,
+    resolution: &mut ChildResolution,
+    cancellation_pending: &mut bool,
+) {
+    match observation {
+        ChildObservation::Reaped(observed) => {
+            *reaped = Some(observed);
+            *cancellation_pending = false;
+        }
+        ChildObservation::Running if *cancellation_pending => {
+            *resolution = ChildResolution::Cancelled;
+            *cancellation_pending = false;
+            stop.request(child, lifecycle, "kill cancelled child");
+        }
+        ChildObservation::Running => {}
+        ChildObservation::Interrupted => thread::sleep(WAIT_RETRY_BACKOFF),
+    }
+}
+
+/// Observes natural completion or recovers one refused status observation.
+fn observe_child(
+    child: &mut dyn ObservedChildLifecycle,
+    stop: &mut StopOnce,
+    lifecycle: &mut Option<LifecycleFailure>,
+) -> ChildObservation {
+    match child.try_wait_child() {
+        Ok(observation) => observation,
+        Err(source) => match classify_wait_refusal(&source) {
+            WaitRefusal::Interrupted => ChildObservation::Interrupted,
+            WaitRefusal::Recover => {
+                record_lifecycle(
+                    lifecycle,
+                    LifecycleFailure {
+                        operation: "observe child completion",
+                        detail: source.to_string(),
+                    },
+                );
+                stop.request(child, lifecycle, "kill child after observation refusal");
+                ChildObservation::Reaped(reap_child(child, stop))
+            }
+            WaitRefusal::FailStop => fail_stop_child(child),
+        },
+    }
+}
+
+/// Retains exactly one terminal notice for each drain worker.
+fn record_drain_terminal(
+    stream: DrainStream,
+    stdout_terminal: &mut bool,
+    stderr_terminal: &mut bool,
+    lifecycle: &mut Option<LifecycleFailure>,
+) {
+    let terminal = match stream {
+        DrainStream::Stdout => stdout_terminal,
+        DrainStream::Stderr => stderr_terminal,
+    };
+    if *terminal {
+        record_lifecycle(
+            lifecycle,
+            LifecycleFailure {
+                operation: "receive output drain",
+                detail: format!("the {stream:?} drain sent a duplicate terminal notice"),
+            },
+        );
+    }
+    *terminal = true;
 }
 
 /// Converts one stop result into a refusal, ignoring an already-dead
@@ -6762,8 +7274,9 @@ mod tests {
         use crate::model::task::Observation;
         use crate::process::{
             ArtifactCause, ArtifactExecutor, ArtifactFailure, ArtifactRequest, ArtifactResult,
-            ChildResult, CompleteArtifact, Completion, Error, Executor, GeneratedArtifactFailure,
-            OwnedArtifactRoot, PartialArtifact, ProcessArtifactExecutor,
+            CancellableChildExecution, Cancellation, ChildResult, CompleteArtifact, Completion,
+            Error, Executor, GeneratedArtifactFailure, OwnedArtifactRoot, PartialArtifact,
+            ProcessArtifactExecutor, default_execute_cancellable,
         };
         use core::cell::RefCell;
         use core::error::Error as _;
@@ -6795,6 +7308,15 @@ mod tests {
             fn execute(&self, request: &super::super::ChildRequest) -> Result<ChildResult, Error> {
                 self.ordinary_requests.borrow_mut().push(request.clone());
                 Ok(self.child.clone())
+            }
+
+            #[inline]
+            fn execute_cancellable(
+                &self,
+                request: &super::super::ChildRequest,
+                cancellation: &Cancellation,
+            ) -> Result<CancellableChildExecution, Error> {
+                default_execute_cancellable(self, request, cancellation)
             }
         }
 
@@ -7050,11 +7572,12 @@ mod tests {
         use crate::model::task::{self, FailedExit, Observation};
         use crate::process::{
             ArtifactCause, BorrowedFd, Cancellation, ChildExecution, ChildResult, Completion,
-            Errno, Error, GeneratedArtifactCancellation, GeneratedArtifactChildFailure,
-            GeneratedArtifactFailure, GeneratedArtifactOperations, GeneratedArtifactRequest,
-            GeneratedArtifactSpawnFailure, GeneratedChildState, OrdinaryChildFailure, OwnedFd,
-            PartialArtifact, PreparedArtifactParent, ProcessArtifactExecutor, SpawnFailure, Stat,
-            SystemGeneratedArtifactOperations, artifact_identity, execute_captured_child_state,
+            Errno, Error, Executor as _, GeneratedArtifactCancellation,
+            GeneratedArtifactChildFailure, GeneratedArtifactFailure, GeneratedArtifactOperations,
+            GeneratedArtifactRequest, GeneratedArtifactSpawnFailure, GeneratedChildState,
+            OrdinaryChildFailure, OwnedFd, PartialArtifact, PreparedArtifactParent,
+            ProcessArtifactExecutor, SpawnFailure, Stat, SystemGeneratedArtifactOperations,
+            artifact_identity, execute_captured_child_state,
             finish_generated_artifact_with_operations, finish_generated_artifact_with_transition,
             finish_generated_never_started, finish_generated_prestart_cancellation,
             generated_artifact_child_error, generated_leaf_open_cause,
@@ -7202,6 +7725,20 @@ mod tests {
             let executor = ProcessArtifactExecutor::new(root.clone(), limit(aggregate_limit))
                 .expect("the executor must open the owned root");
             (directory, root, executor)
+        }
+
+        #[test]
+        fn process_artifact_executor_uses_owned_prestart_cancellation() {
+            let (_directory, _root, executor) = executor(64);
+            let cancellation = Cancellation::new();
+            cancellation.request();
+
+            let outcome = executor
+                .execute_cancellable(&request("true", &[]), &cancellation)
+                .expect("the artifact executor cancellation must complete");
+
+            assert!(outcome.is_cancelled());
+            assert!(outcome.completed().is_none());
         }
 
         fn generated_request(
@@ -11323,24 +11860,46 @@ mod tests {
         #[cfg(unix)]
         use crate::process::Errno;
         use crate::process::{
-            CHILD_FAIL_STOP_ENTERED, Cancellation, CancelledChild, ChildExecution, ChildLifecycle,
-            ChildRequest, ChildResult, Completion, DrainFailure, DrainedChild, Error,
-            Executor as _, GeneratedChildState, LifecycleFailure, OrdinaryChildFailure,
-            ProcessExecutor, ReapedChild, StdoutCapture, StopOnce, WAIT_RETRY_BACKOFF, WaitRefusal,
-            classify_wait_refusal, drain_capture, drain_capture_from, drain_capture_with_limit,
-            drain_child, drain_started_owned_child, execute_cancellable,
-            execute_started_captured_child, finish_child, flatten_drain_join, reap_child,
-            receive_drains, record_lifecycle,
+            CHILD_FAIL_STOP_ENTERED, Cancellation, CancellationAdmission,
+            CancellationRegistrationToken, CancelledChild, ChildExecution, ChildLifecycle,
+            ChildObservation, ChildRequest, ChildResolution, ChildResult, Completion, DrainFailure,
+            DrainMessage, DrainStream, DrainedChild, Error, Executor, GeneratedChildState,
+            LifecycleFailure, ObservedChildLifecycle, OrdinaryChildFailure, ProcessExecutor,
+            ReapedChild, RegisteredCancellation, StdoutCapture, StopOnce, WAIT_RETRY_BACKOFF,
+            WaitRefusal, child_observation, classify_wait_refusal, drain_capture,
+            drain_capture_from, drain_capture_with_limit, drain_child, drain_started_owned_child,
+            execute_cancellable, execute_started_captured_child, finish_child, flatten_drain_join,
+            observe_child, process_child_pipes, reap_child, receive_owned_child,
+            record_drain_terminal, record_lifecycle,
         };
         use alloc::collections::VecDeque;
+        use alloc::sync::Arc;
+        use core::convert::Infallible;
         use core::num::NonZeroU8;
+        use core::panic::AssertUnwindSafe;
         use core::sync::atomic::Ordering;
         use std::env;
         use std::io::{self, Read};
-        use std::process::{Child, Command, ExitStatus, Stdio};
+        use std::panic::catch_unwind;
+        use std::path::Path;
+        use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
         use std::sync::mpsc;
         use std::thread;
         use std::time::Instant;
+        use tempfile::tempdir;
+
+        /// One executor deliberately using the public trait default.
+        #[derive(Debug)]
+        struct DefaultExecutor;
+
+        impl Executor for DefaultExecutor {
+            fn execute(&self, _request: &ChildRequest) -> Result<ChildResult, Error> {
+                Ok(ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                })
+            }
+        }
 
         /// A reader that deterministically refuses its first read.
         struct RefusingReader;
@@ -11470,6 +12029,88 @@ mod tests {
             }
         }
 
+        /// One exact nonblocking observation in a controlled child race.
+        enum ObservationStep {
+            /// The child is still running.
+            Running,
+            /// The observation established no child status fact.
+            Interrupted,
+            /// The child has exited with this constructively reaped status.
+            Reaped(ExitStatus),
+        }
+
+        /// One controlled owned child for cancellation winner proofs.
+        struct ObservedWitness {
+            /// Ordered status observations made by the parent lifecycle.
+            observations: VecDeque<ObservationStep>,
+            /// The deterministic result of the sole stop attempt.
+            kill_result: Option<io::Result<()>>,
+            /// The number of nonblocking status observations.
+            try_wait_calls: usize,
+            /// The number of termination attempts.
+            kill_calls: usize,
+        }
+
+        impl ChildLifecycle for ObservedWitness {
+            fn wait_child(&mut self) -> io::Result<ExitStatus> {
+                panic!("the observation witness must complete through try_wait")
+            }
+
+            fn kill_child(&mut self) -> io::Result<()> {
+                self.kill_calls = self.kill_calls.wrapping_add(1);
+                self.kill_result.take().unwrap_or(Ok(()))
+            }
+        }
+
+        impl ObservedChildLifecycle for ObservedWitness {
+            fn try_wait_child(&mut self) -> io::Result<ChildObservation> {
+                self.try_wait_calls = self.try_wait_calls.wrapping_add(1);
+                Ok(match self.observations.pop_front() {
+                    Some(ObservationStep::Running) => ChildObservation::Running,
+                    Some(ObservationStep::Interrupted) => ChildObservation::Interrupted,
+                    Some(ObservationStep::Reaped(status)) => {
+                        ChildObservation::Reaped(ReapedChild {
+                            status,
+                            recovery_failure: None,
+                        })
+                    }
+                    None => panic!("the observation witness ran out of exact states"),
+                })
+            }
+        }
+
+        /// One nonblocking observation refusal with a recoverable wait.
+        struct RefusingObservedWitness {
+            /// The sole nonblocking refusal.
+            refusal: Option<io::Error>,
+            /// The exact status returned by constructive reap.
+            status: Option<ExitStatus>,
+            /// The number of termination attempts.
+            kill_calls: usize,
+        }
+
+        impl ChildLifecycle for RefusingObservedWitness {
+            fn wait_child(&mut self) -> io::Result<ExitStatus> {
+                self.status
+                    .take()
+                    .ok_or_else(|| io::Error::other("the status witness was consumed"))
+            }
+
+            fn kill_child(&mut self) -> io::Result<()> {
+                self.kill_calls = self.kill_calls.wrapping_add(1);
+                Ok(())
+            }
+        }
+
+        impl ObservedChildLifecycle for RefusingObservedWitness {
+            fn try_wait_child(&mut self) -> io::Result<ChildObservation> {
+                Err(self
+                    .refusal
+                    .take()
+                    .unwrap_or_else(|| io::Error::other("the refusal witness was consumed")))
+            }
+        }
+
         #[test]
         fn records_a_successful_child_with_its_output() {
             let executor = ProcessExecutor;
@@ -11483,9 +12124,188 @@ mod tests {
         }
 
         #[test]
+        fn public_default_exposes_completed_and_cancelled_states() {
+            let request = request("true", &[]);
+            let available = Cancellation::new();
+            let completed = DefaultExecutor
+                .execute_cancellable(&request, &available)
+                .expect("the default execution must complete");
+            let cancelled = Cancellation::new();
+            cancelled.request();
+            let withheld = DefaultExecutor
+                .execute_cancellable(&request, &cancelled)
+                .expect("the default cancellation must complete");
+
+            assert!(!completed.is_cancelled());
+            assert!(completed.completed().is_some());
+            assert!(withheld.is_cancelled());
+            assert!(withheld.completed().is_none());
+        }
+
+        #[test]
+        #[expect(
+            clippy::significant_drop_tightening,
+            reason = "the test must panic while holding the registration guard to poison it"
+        )]
+        fn poisoned_cancellation_registrations_fail_closed_and_notify() {
+            let cancellation = Cancellation::new();
+            let (sender, receiver) = mpsc::channel();
+            let poisoned = catch_unwind(AssertUnwindSafe(|| {
+                let mut registrations = cancellation
+                    .registrations
+                    .lock()
+                    .expect("the registration lock must begin usable");
+                registrations.push(RegisteredCancellation {
+                    token: Arc::new(CancellationRegistrationToken),
+                    sender,
+                });
+                panic!("poison the cancellation registration lock");
+            }));
+
+            cancellation.request();
+
+            assert!(poisoned.is_err());
+            assert!(cancellation.requested());
+            assert_eq!(
+                receiver
+                    .recv()
+                    .expect("the poisoned registration must be notified"),
+                DrainMessage::CancellationRequested
+            );
+            assert!(cancellation.registrations().is_empty());
+        }
+
+        #[test]
+        fn classifies_raw_nonblocking_child_observations() {
+            assert!(matches!(
+                child_observation(Ok(Some(success_status()))),
+                Ok(ChildObservation::Reaped(_))
+            ));
+            assert!(matches!(
+                child_observation(Ok(None)),
+                Ok(ChildObservation::Running)
+            ));
+            assert!(matches!(
+                child_observation(Err(io::Error::from(io::ErrorKind::Interrupted))),
+                Ok(ChildObservation::Interrupted)
+            ));
+            assert!(child_observation(Err(io::Error::other("refused"))).is_err());
+        }
+
+        #[test]
+        fn observes_interrupted_and_recoverable_child_refusals() {
+            let mut interrupted = RefusingObservedWitness {
+                refusal: Some(io::Error::from(io::ErrorKind::Interrupted)),
+                status: Some(success_status()),
+                kill_calls: 0,
+            };
+            let mut stop = StopOnce::Available;
+            let mut lifecycle = None;
+
+            let observation = observe_child(&mut interrupted, &mut stop, &mut lifecycle);
+
+            assert!(matches!(observation, ChildObservation::Interrupted));
+            assert!(lifecycle.is_none());
+            assert_eq!(interrupted.kill_calls, 0);
+
+            let mut recoverable = RefusingObservedWitness {
+                refusal: Some(io::Error::other("injected")),
+                status: Some(success_status()),
+                kill_calls: 0,
+            };
+            let mut recover_stop = StopOnce::Available;
+            let mut recover_lifecycle = None;
+
+            let recovered =
+                observe_child(&mut recoverable, &mut recover_stop, &mut recover_lifecycle);
+
+            assert!(matches!(recovered, ChildObservation::Reaped(_)));
+            assert_eq!(
+                recover_lifecycle
+                    .expect("the recoverable refusal must be retained")
+                    .operation,
+                "observe child completion"
+            );
+            assert_eq!(recoverable.kill_calls, 1);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn fail_stops_an_irretrievable_nonblocking_observation() {
+            CHILD_FAIL_STOP_ENTERED.store(false, Ordering::Release);
+            drop(thread::spawn(|| {
+                let mut child = RefusingObservedWitness {
+                    refusal: Some(io::Error::from_raw_os_error(Errno::CHILD.raw_os_error())),
+                    status: Some(success_status()),
+                    kill_calls: 0,
+                };
+                let mut stop = StopOnce::Available;
+                let mut lifecycle = None;
+                let _observation = observe_child(&mut child, &mut stop, &mut lifecycle);
+            }));
+
+            while !CHILD_FAIL_STOP_ENTERED.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+        }
+
+        #[test]
+        fn retains_an_owned_child_pipe_refusal() {
+            let pipes: Result<(ChildStdout, ChildStderr), LifecycleFailure> =
+                Err(LifecycleFailure {
+                    operation: "take child stdout",
+                    detail: "injected".to_owned(),
+                });
+
+            let error = process_child_pipes(&request("probe", &[]), pipes)
+                .expect_err("missing owned pipes must refuse");
+
+            assert!(matches!(error, Error::Lifecycle { .. }));
+        }
+
+        #[test]
+        fn duplicate_drain_terminals_retain_one_lifecycle_refusal() {
+            let mut stdout = false;
+            let mut stderr = false;
+            let mut lifecycle = None;
+
+            record_drain_terminal(
+                DrainStream::Stdout,
+                &mut stdout,
+                &mut stderr,
+                &mut lifecycle,
+            );
+            record_drain_terminal(
+                DrainStream::Stdout,
+                &mut stdout,
+                &mut stderr,
+                &mut lifecycle,
+            );
+
+            assert!(stdout);
+            assert!(!stderr);
+            assert_eq!(
+                lifecycle
+                    .expect("a duplicate terminal must refuse")
+                    .operation,
+                "receive output drain"
+            );
+        }
+
+        #[test]
         fn refuses_a_cancelled_child_before_start_without_fabricating_a_result() {
             let executor = ProcessExecutor;
-            let request = request("echo", &["must not start"]);
+            let directory = tempdir().expect("the pre-start witness must exist");
+            let started = directory.path().join("started");
+            let request = request(
+                "sh",
+                &[
+                    "-c",
+                    "printf started > \"$1\"",
+                    "pre-start-witness",
+                    &started.display().to_string(),
+                ],
+            );
             let cancellation = Cancellation::new();
             cancellation.request();
 
@@ -11498,6 +12318,377 @@ mod tests {
             };
             assert_eq!(cancelled.request(), &request);
             assert!(cancelled.child().is_none());
+            assert!(!started.exists(), "the refused child must never start");
+        }
+
+        #[test]
+        fn cancels_an_admitted_real_child_after_constructive_reap() {
+            let directory = tempdir().expect("the cancellation witness must exist");
+            let admitted = directory.path().join("admitted");
+            let arguments = [
+                "-c".to_owned(),
+                "printf admitted > \"$1\"; while :; do :; done".to_owned(),
+                "cancellation-witness".to_owned(),
+                admitted.display().to_string(),
+            ];
+            let request = ChildRequest {
+                program: "sh".to_owned(),
+                arguments: arguments.to_vec(),
+                directory: directory.path().to_path_buf(),
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Diagnostic,
+            };
+            let cancellation = Cancellation::new();
+
+            let outcome = thread::scope(|scope| {
+                let execution = scope.spawn(|| {
+                    execute_cancellable(&ProcessExecutor, &request, &cancellation)
+                        .expect("the admitted child lifecycle must remain exact")
+                });
+                while !admitted.exists() {
+                    thread::yield_now();
+                }
+                cancellation.request();
+                execution
+                    .join()
+                    .expect("the admitted child lifecycle must join")
+            });
+
+            let ChildExecution::Cancelled(cancelled) = outcome else {
+                panic!("an admitted child must not complete after cancellation")
+            };
+            assert_eq!(cancelled.request(), &request);
+            let child = cancelled
+                .child()
+                .expect("started cancellation must retain the reaped child");
+            assert!(matches!(child.completion, Completion::Failed { .. }));
+            assert_eq!(child.observation, Observation::blank());
+        }
+
+        #[test]
+        fn cancels_a_child_that_closed_both_pipes_before_waiting() {
+            let directory = tempdir().expect("the closed-pipe witness must exist");
+            let admitted = directory.path().join("admitted");
+            let request = ChildRequest {
+                program: "sh".to_owned(),
+                arguments: vec![
+                    "-c".to_owned(),
+                    "printf admitted > \"$1\"; exec 1>&- 2>&-; while :; do :; done".to_owned(),
+                    "closed-pipe-witness".to_owned(),
+                    admitted.display().to_string(),
+                ],
+                directory: directory.path().to_path_buf(),
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Diagnostic,
+            };
+            let cancellation = Cancellation::new();
+
+            let outcome = thread::scope(|scope| {
+                let execution = scope.spawn(|| {
+                    execute_cancellable(&ProcessExecutor, &request, &cancellation)
+                        .expect("closed pipes must retain the owned child")
+                });
+                while !admitted.exists() {
+                    thread::yield_now();
+                }
+                cancellation.request();
+                execution.join().expect("the stopped child must join")
+            });
+
+            let ChildExecution::Cancelled(cancelled) = outcome else {
+                panic!("the admitted closed-pipe child must be cancelled")
+            };
+            assert_eq!(cancelled.request(), &request);
+            let child = cancelled
+                .child()
+                .expect("started cancellation must retain the reaped child");
+            assert!(matches!(child.completion, Completion::Failed { .. }));
+            assert_eq!(child.observation, Observation::blank());
+        }
+
+        #[test]
+        fn one_request_cancels_every_admitted_real_child() {
+            let directory = tempdir().expect("the multiple-child witness must exist");
+            let first_admitted = directory.path().join("first-admitted");
+            let second_admitted = directory.path().join("second-admitted");
+            let build_request = |admitted: &Path| ChildRequest {
+                program: "sh".to_owned(),
+                arguments: vec![
+                    "-c".to_owned(),
+                    "printf admitted > \"$1\"; while :; do :; done".to_owned(),
+                    "multiple-child-witness".to_owned(),
+                    admitted.display().to_string(),
+                ],
+                directory: directory.path().to_path_buf(),
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Diagnostic,
+            };
+            let first_request = build_request(&first_admitted);
+            let second_request = build_request(&second_admitted);
+            let cancellation = Cancellation::new();
+
+            let outcomes = thread::scope(|scope| {
+                let first = scope.spawn(|| {
+                    execute_cancellable(&ProcessExecutor, &first_request, &cancellation)
+                        .expect("the first child lifecycle must remain exact")
+                });
+                let second = scope.spawn(|| {
+                    execute_cancellable(&ProcessExecutor, &second_request, &cancellation)
+                        .expect("the second child lifecycle must remain exact")
+                });
+                while !first_admitted.exists() || !second_admitted.exists() {
+                    thread::yield_now();
+                }
+                cancellation.request();
+                (
+                    first.join().expect("the first child must join"),
+                    second.join().expect("the second child must join"),
+                )
+            });
+
+            assert!(matches!(outcomes.0, ChildExecution::Cancelled(_)));
+            assert!(matches!(outcomes.1, ChildExecution::Cancelled(_)));
+            assert!(cancellation.registrations().is_empty());
+        }
+
+        #[test]
+        fn cancellation_notifies_every_live_registration_exactly_once() {
+            let cancellation = Cancellation::new();
+            let (first_sender, first_receiver) = mpsc::channel();
+            let (second_sender, second_receiver) = mpsc::channel();
+            let first = cancellation
+                .admit(first_sender, || Ok::<_, Infallible>(()))
+                .expect("the first registration cannot fail");
+            let second = cancellation
+                .admit(second_sender, || Ok::<_, Infallible>(()))
+                .expect("the second registration cannot fail");
+            assert_eq!(cancellation.registrations().len(), 2);
+
+            cancellation.request();
+            cancellation.request();
+
+            assert_eq!(
+                first_receiver
+                    .recv()
+                    .expect("the first child must be notified"),
+                DrainMessage::CancellationRequested
+            );
+            assert_eq!(
+                second_receiver
+                    .recv()
+                    .expect("the second child must be notified"),
+                DrainMessage::CancellationRequested
+            );
+            assert_eq!(
+                first_receiver.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            );
+            assert_eq!(
+                second_receiver.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            );
+            assert!(cancellation.registrations().is_empty());
+            drop((first, second));
+        }
+
+        #[test]
+        fn completed_registration_deregisters_without_later_notification() {
+            let cancellation = Cancellation::new();
+            let (sender, receiver) = mpsc::channel();
+            let admission = cancellation
+                .admit(sender, || Ok::<_, Infallible>(()))
+                .expect("the registration cannot fail");
+            assert!(matches!(admission, CancellationAdmission::Started { .. }));
+            assert_eq!(cancellation.registrations().len(), 1);
+
+            drop(admission);
+            cancellation.request();
+
+            assert!(cancellation.registrations().is_empty());
+            assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        }
+
+        #[test]
+        fn preserves_spawn_refusal_after_registration_without_a_child_state() {
+            let cancellation = Cancellation::new();
+            let request = request("missing-cancellation-spawn-witness", &[]);
+
+            let error = execute_cancellable(&ProcessExecutor, &request, &cancellation)
+                .expect_err("spawn refusal must remain an ordinary error");
+
+            let Error::Spawn { command, detail } = error else {
+                panic!("spawn refusal changed class: {error}")
+            };
+            assert_eq!(command, request.rendered());
+            assert!(!detail.is_empty());
+            assert!(!cancellation.requested());
+            assert!(cancellation.registrations().is_empty());
+        }
+
+        #[test]
+        fn natural_status_observed_before_cancellation_acceptance_wins() {
+            let status = success_status();
+            let mut child = ObservedWitness {
+                observations: VecDeque::from([ObservationStep::Reaped(status)]),
+                kill_result: None,
+                try_wait_calls: 0,
+                kill_calls: 0,
+            };
+            let (sender, receiver) = mpsc::channel();
+            sender
+                .send(DrainMessage::CancellationRequested)
+                .expect("the cancellation notice must remain connected");
+            sender
+                .send(DrainMessage::Completed(DrainStream::Stdout))
+                .expect("the stdout notice must remain connected");
+            sender
+                .send(DrainMessage::Completed(DrainStream::Stderr))
+                .expect("the stderr notice must remain connected");
+            let mut stop = StopOnce::Available;
+
+            let terminal = receive_owned_child(&mut child, &receiver, &mut stop);
+
+            assert_eq!(terminal.resolution, ChildResolution::Completed);
+            assert_eq!(terminal.reaped.status, status);
+            assert!(terminal.lifecycle.is_none());
+            assert_eq!(child.try_wait_calls, 1);
+            assert_eq!(child.kill_calls, 0);
+        }
+
+        #[test]
+        fn interrupted_cancellation_observation_preserves_later_natural_completion() {
+            let status = success_status();
+            let mut child = ObservedWitness {
+                observations: VecDeque::from([
+                    ObservationStep::Running,
+                    ObservationStep::Interrupted,
+                    ObservationStep::Reaped(status),
+                ]),
+                kill_result: None,
+                try_wait_calls: 0,
+                kill_calls: 0,
+            };
+            let (sender, receiver) = mpsc::channel();
+            sender
+                .send(DrainMessage::CancellationRequested)
+                .expect("the cancellation notice must remain connected");
+            sender
+                .send(DrainMessage::Completed(DrainStream::Stdout))
+                .expect("the stdout notice must remain connected");
+            sender
+                .send(DrainMessage::Completed(DrainStream::Stderr))
+                .expect("the stderr notice must remain connected");
+            let mut stop = StopOnce::Available;
+
+            let terminal = receive_owned_child(&mut child, &receiver, &mut stop);
+
+            assert_eq!(terminal.resolution, ChildResolution::Completed);
+            assert_eq!(terminal.reaped.status, status);
+            assert!(terminal.lifecycle.is_none());
+            assert_eq!(child.try_wait_calls, 3);
+            assert_eq!(child.kill_calls, 0);
+        }
+
+        #[test]
+        fn interrupted_cancellation_observation_accepts_only_later_running_child() {
+            let status = success_status();
+            let mut child = ObservedWitness {
+                observations: VecDeque::from([
+                    ObservationStep::Running,
+                    ObservationStep::Interrupted,
+                    ObservationStep::Running,
+                    ObservationStep::Reaped(status),
+                ]),
+                kill_result: Some(Ok(())),
+                try_wait_calls: 0,
+                kill_calls: 0,
+            };
+            let (sender, receiver) = mpsc::channel();
+            sender
+                .send(DrainMessage::CancellationRequested)
+                .expect("the cancellation notice must remain connected");
+            sender
+                .send(DrainMessage::Completed(DrainStream::Stdout))
+                .expect("the stdout notice must remain connected");
+            sender
+                .send(DrainMessage::Completed(DrainStream::Stderr))
+                .expect("the stderr notice must remain connected");
+            let mut stop = StopOnce::Available;
+
+            let terminal = receive_owned_child(&mut child, &receiver, &mut stop);
+
+            assert_eq!(terminal.resolution, ChildResolution::Cancelled);
+            assert_eq!(terminal.reaped.status, status);
+            assert!(terminal.lifecycle.is_none());
+            assert_eq!(child.try_wait_calls, 4);
+            assert_eq!(child.kill_calls, 1);
+        }
+
+        #[test]
+        fn initial_interrupted_observation_retries_without_stopping_the_child() {
+            let status = success_status();
+            let mut child = ObservedWitness {
+                observations: VecDeque::from([
+                    ObservationStep::Interrupted,
+                    ObservationStep::Reaped(status),
+                ]),
+                kill_result: None,
+                try_wait_calls: 0,
+                kill_calls: 0,
+            };
+            let (sender, receiver) = mpsc::channel();
+            sender
+                .send(DrainMessage::Completed(DrainStream::Stdout))
+                .expect("the stdout notice must remain connected");
+            sender
+                .send(DrainMessage::Completed(DrainStream::Stderr))
+                .expect("the stderr notice must remain connected");
+            let mut stop = StopOnce::Available;
+
+            let terminal = receive_owned_child(&mut child, &receiver, &mut stop);
+
+            assert_eq!(terminal.resolution, ChildResolution::Completed);
+            assert_eq!(terminal.reaped.status, status);
+            assert!(terminal.lifecycle.is_none());
+            assert_eq!(child.try_wait_calls, 2);
+            assert_eq!(child.kill_calls, 0);
+        }
+
+        #[test]
+        fn exit_between_observation_and_stop_remains_cancelled() {
+            let status = success_status();
+            let mut child = ObservedWitness {
+                observations: VecDeque::from([
+                    ObservationStep::Running,
+                    ObservationStep::Running,
+                    ObservationStep::Reaped(status),
+                ]),
+                kill_result: Some(Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the child exited before the stop",
+                ))),
+                try_wait_calls: 0,
+                kill_calls: 0,
+            };
+            let (sender, receiver) = mpsc::channel();
+            sender
+                .send(DrainMessage::CancellationRequested)
+                .expect("the cancellation notice must remain connected");
+            sender
+                .send(DrainMessage::StopRequested(DrainStream::Stdout))
+                .expect("the stdout notice must remain connected");
+            sender
+                .send(DrainMessage::Completed(DrainStream::Stderr))
+                .expect("the stderr notice must remain connected");
+            let mut stop = StopOnce::Available;
+
+            let terminal = receive_owned_child(&mut child, &receiver, &mut stop);
+
+            assert_eq!(terminal.resolution, ChildResolution::Cancelled);
+            assert_eq!(terminal.reaped.status, status);
+            assert!(terminal.lifecycle.is_none());
+            assert_eq!(child.try_wait_calls, 3);
+            assert_eq!(child.kill_calls, 1);
         }
 
         #[test]
@@ -11776,12 +12967,16 @@ mod tests {
             let (sender, receiver) = mpsc::channel();
             drop(sender);
             let mut stop = StopOnce::Available;
-            let lifecycle = receive_drains(&mut child, &receiver, &mut stop)
-                .expect("a disconnected drain channel must refuse");
-            child.wait().expect("the stopped child must be reaped");
+            let terminal = receive_owned_child(&mut child, &receiver, &mut stop);
 
             drop(flattened.expect_err("the worker panic payload must remain"));
-            assert_eq!(lifecycle.operation, "receive output drain");
+            assert_eq!(
+                terminal
+                    .lifecycle
+                    .expect("a disconnected drain channel must refuse")
+                    .operation,
+                "receive output drain"
+            );
         }
 
         #[test]

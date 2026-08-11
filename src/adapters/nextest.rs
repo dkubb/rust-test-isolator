@@ -445,8 +445,8 @@ mod tests {
     use crate::model::repository::{RepositoryPath, Version};
     use crate::model::task::{Capture, Observation, Task, TaskScope};
     use crate::process::{
-        Cancellation, CancelledChild, ChildExecution, ChildRequest, ChildResult, Completion,
-        Error as ProcessError, Executor,
+        CancellableChildExecution, Cancellation, CancelledChild, ChildExecution, ChildRequest,
+        ChildResult, Completion, Error as ProcessError, Executor, default_execute_cancellable,
     };
     use core::cell::RefCell;
     use core::fmt;
@@ -502,7 +502,7 @@ mod tests {
         }
 
         /// Executes through the injected cancellable boundary.
-        fn execute_cancellable(
+        fn cancel_execution(
             &self,
             request: &ChildRequest,
             cancellation: &Cancellation,
@@ -540,6 +540,15 @@ mod tests {
                 });
             }
             results.remove(0)
+        }
+
+        #[inline]
+        fn execute_cancellable(
+            &self,
+            request: &ChildRequest,
+            cancellation: &Cancellation,
+        ) -> Result<CancellableChildExecution, ProcessError> {
+            default_execute_cancellable(self, request, cancellation)
         }
     }
 
@@ -758,7 +767,8 @@ mod tests {
             FailedExit, Task, TaskFailure, TaskScope, TerminalState, Withheld,
         };
         use crate::process::{
-            Cancellation, ChildRequest, ChildResult, Completion, Error as ProcessError, Executor,
+            CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
+            Error as ProcessError, Executor, default_execute_cancellable,
         };
         use core::num::NonZeroU8;
 
@@ -776,6 +786,15 @@ mod tests {
                 let result = self.replay.execute(request);
                 self.cancellation.request();
                 result
+            }
+
+            #[inline]
+            fn execute_cancellable(
+                &self,
+                request: &ChildRequest,
+                cancellation: &Cancellation,
+            ) -> Result<CancellableChildExecution, ProcessError> {
+                default_execute_cancellable(self, request, cancellation)
             }
         }
 
@@ -1063,7 +1082,7 @@ mod tests {
             let mut refuse = |_tests: &[&TestId]| Err(selection::Error::EmptySelection);
             let executor = Replay::new(Vec::new());
             let mut execute = |request: &ChildRequest, cancellation: &Cancellation| {
-                executor.execute_cancellable(request, cancellation)
+                executor.cancel_execution(request, cancellation)
             };
             let error = verified_run_with(
                 &context(),
@@ -1083,7 +1102,7 @@ mod tests {
                 Replay::cancelling(vec![Ok(result(&matching_list(), Completion::Succeeded))], 0);
             let cancellation = Cancellation::new();
             let mut execute = |request: &ChildRequest, token: &Cancellation| {
-                executor.execute_cancellable(request, token)
+                executor.cancel_execution(request, token)
             };
 
             let state = verified_run_with(
@@ -1116,7 +1135,7 @@ mod tests {
             );
             let cancellation = Cancellation::new();
             let mut execute = |request: &ChildRequest, token: &Cancellation| {
-                executor.execute_cancellable(request, token)
+                executor.cancel_execution(request, token)
             };
 
             let state = verified_run_with(

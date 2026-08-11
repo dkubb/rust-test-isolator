@@ -730,7 +730,8 @@ mod tests {
         use crate::model::repository::RepositoryPath;
         use crate::model::task::{Capture, FailedExit, Observation};
         use crate::process::{
-            ChildRequest, ChildResult, Completion, Error as ProcessError, Executor,
+            CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
+            Error as ProcessError, Executor, default_execute_cancellable,
         };
         use core::cell::RefCell;
         use core::fmt;
@@ -770,6 +771,15 @@ mod tests {
             fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
                 self.requests.borrow_mut().push(request.clone());
                 self.answer.clone()
+            }
+
+            #[inline]
+            fn execute_cancellable(
+                &self,
+                request: &ChildRequest,
+                cancellation: &Cancellation,
+            ) -> Result<CancellableChildExecution, ProcessError> {
+                default_execute_cancellable(self, request, cancellation)
             }
         }
 

@@ -2710,8 +2710,9 @@ mod tests {
     use crate::model::task::{Capture, FailedExit, Observation};
     use crate::plan::plan_mutation;
     use crate::process::{
-        ArtifactExecutor, ArtifactRequest, ArtifactResult, ChildRequest, ChildResult, Completion,
-        Error, Executor, ProcessArtifactExecutor, StdoutCapture,
+        ArtifactExecutor, ArtifactRequest, ArtifactResult, CancellableChildExecution, Cancellation,
+        ChildRequest, ChildResult, Completion, Error, Executor, ProcessArtifactExecutor,
+        StdoutCapture, default_execute_cancellable,
     };
     use core::cell::RefCell;
     use core::num::{NonZeroI32, NonZeroU8, NonZeroU64};
@@ -3159,6 +3160,15 @@ mod tests {
         fn execute(&self, _request: &ChildRequest) -> Result<ChildResult, Error> {
             Ok(self.result())
         }
+
+        #[inline]
+        fn execute_cancellable(
+            &self,
+            request: &ChildRequest,
+            cancellation: &Cancellation,
+        ) -> Result<CancellableChildExecution, Error> {
+            default_execute_cancellable(self, request, cancellation)
+        }
     }
 
     #[expect(
@@ -3232,6 +3242,15 @@ mod tests {
     impl Executor for RefusingFake {
         fn execute(&self, _request: &ChildRequest) -> Result<ChildResult, Error> {
             Err(self.source.clone())
+        }
+
+        #[inline]
+        fn execute_cancellable(
+            &self,
+            request: &ChildRequest,
+            cancellation: &Cancellation,
+        ) -> Result<CancellableChildExecution, Error> {
+            default_execute_cancellable(self, request, cancellation)
         }
     }
 

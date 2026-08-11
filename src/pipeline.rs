@@ -1754,7 +1754,8 @@ mod tests {
         use crate::model::repository::{ToolName, ToolProbe};
         use crate::model::task::{Capture, Observation};
         use crate::process::{
-            ChildRequest, ChildResult, Completion, Error as ProcessError, Executor, StdoutCapture,
+            CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
+            Error as ProcessError, Executor, StdoutCapture, default_execute_cancellable,
         };
         use core::cell::RefCell;
         use std::path::PathBuf;
@@ -1802,6 +1803,15 @@ mod tests {
                         Capture::empty(),
                     ),
                 })
+            }
+
+            #[inline]
+            fn execute_cancellable(
+                &self,
+                request: &ChildRequest,
+                cancellation: &Cancellation,
+            ) -> Result<CancellableChildExecution, ProcessError> {
+                default_execute_cancellable(self, request, cancellation)
             }
         }
 
@@ -3591,7 +3601,8 @@ fn main() {
         use crate::model::repository::{ToolName, ToolVersions, Version};
         use crate::model::task::{Capture, FailedExit, Observation};
         use crate::process::{
-            ChildRequest, ChildResult, Completion, Error as ProcessError, Executor, StdoutCapture,
+            CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
+            Error as ProcessError, Executor, StdoutCapture, default_execute_cancellable,
         };
         use core::cell::RefCell;
         use core::fmt;
@@ -3634,6 +3645,15 @@ fn main() {
                     });
                 }
                 answers.remove(0)
+            }
+
+            #[inline]
+            fn execute_cancellable(
+                &self,
+                request: &ChildRequest,
+                cancellation: &Cancellation,
+            ) -> Result<CancellableChildExecution, ProcessError> {
+                default_execute_cancellable(self, request, cancellation)
             }
         }
 
@@ -3852,7 +3872,8 @@ fn main() {
             Error, Report, Request, finalize_owned, owned_root, prepared_run_inputs, run, run_with,
         };
         use crate::process::{
-            ChildRequest, ChildResult, Completion, Error as ProcessError, Executor, ProcessExecutor,
+            CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
+            Error as ProcessError, Executor, ProcessExecutor, default_execute_cancellable,
         };
         use core::num::NonZeroUsize;
         use fixture_harness::scratch::Repo;
@@ -3976,6 +3997,15 @@ fn main() {
                 fs::write(report, export).expect("the arranged coverage report must be writable");
                 Ok(success(&request.rendered()))
             }
+
+            #[inline]
+            fn execute_cancellable(
+                &self,
+                request: &ChildRequest,
+                cancellation: &Cancellation,
+            ) -> Result<CancellableChildExecution, ProcessError> {
+                default_execute_cancellable(self, request, cancellation)
+            }
         }
 
         #[derive(Debug)]
@@ -3990,6 +4020,15 @@ fn main() {
                     });
                 }
                 ProcessExecutor.execute(request)
+            }
+
+            #[inline]
+            fn execute_cancellable(
+                &self,
+                request: &ChildRequest,
+                cancellation: &Cancellation,
+            ) -> Result<CancellableChildExecution, ProcessError> {
+                default_execute_cancellable(self, request, cancellation)
             }
         }
 

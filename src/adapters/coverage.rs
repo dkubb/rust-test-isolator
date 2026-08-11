@@ -57,6 +57,8 @@ use crate::process::{
     self, Cancellation, CancelledChild, ChildExecution, ChildRequest, ChildResult, Completion,
     Executor, StdoutCapture, cargo_environment, execute_cancellable,
 };
+#[cfg(test)]
+use crate::process::{CancellableChildExecution, default_execute_cancellable};
 use crate::scheduler::{RunnerFailure, TaskRunner, run_all};
 use core::error;
 use core::fmt;
@@ -428,6 +430,15 @@ impl Executor for CoverageFixtureExecutor {
             fs::write(report, export).expect("the arranged export must be writable");
         }
         self.result.clone()
+    }
+
+    #[inline]
+    fn execute_cancellable(
+        &self,
+        request: &ChildRequest,
+        cancellation: &Cancellation,
+    ) -> Result<CancellableChildExecution, process::Error> {
+        default_execute_cancellable(self, request, cancellation)
     }
 }
 
@@ -1039,7 +1050,8 @@ mod tests {
     use crate::model::task::{Capture, JobLimit, Observation, Task, TaskScope};
     use crate::plan::{CoveragePlan, plan_coverage};
     use crate::process::{
-        ChildRequest, ChildResult, Completion, Error as ProcessError, Executor, StdoutCapture,
+        CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
+        Error as ProcessError, Executor, StdoutCapture, default_execute_cancellable,
     };
     use core::cell::RefCell;
     use core::fmt;
@@ -1123,6 +1135,15 @@ mod tests {
             }
             Ok(self.result.clone())
         }
+
+        #[inline]
+        fn execute_cancellable(
+            &self,
+            request: &ChildRequest,
+            cancellation: &Cancellation,
+        ) -> Result<CancellableChildExecution, ProcessError> {
+            default_execute_cancellable(self, request, cancellation)
+        }
     }
 
     /// An executor that refuses before a child starts.
@@ -1135,6 +1156,15 @@ mod tests {
                 command: request.rendered(),
                 detail: "injected child refusal".to_owned(),
             })
+        }
+
+        #[inline]
+        fn execute_cancellable(
+            &self,
+            request: &ChildRequest,
+            cancellation: &Cancellation,
+        ) -> Result<CancellableChildExecution, ProcessError> {
+            default_execute_cancellable(self, request, cancellation)
         }
     }
 
@@ -1156,6 +1186,15 @@ mod tests {
                 command: request.rendered(),
                 detail: "the injected executor requires cancellation".to_owned(),
             })
+        }
+
+        #[inline]
+        fn execute_cancellable(
+            &self,
+            request: &ChildRequest,
+            cancellation: &Cancellation,
+        ) -> Result<CancellableChildExecution, ProcessError> {
+            default_execute_cancellable(self, request, cancellation)
         }
     }
 
@@ -2222,7 +2261,8 @@ mod tests {
         };
         use crate::plan::{CoveragePlan, task_root_name};
         use crate::process::{
-            Cancellation, ChildRequest, ChildResult, Completion, Error as ProcessError, Executor,
+            CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
+            Error as ProcessError, Executor, default_execute_cancellable,
         };
         use crate::scheduler::{RunnerFailure, TaskRunner};
         use core::fmt;
@@ -2332,6 +2372,15 @@ mod tests {
                     observation: observation(),
                 })
             }
+
+            #[inline]
+            fn execute_cancellable(
+                &self,
+                request: &ChildRequest,
+                cancellation: &Cancellation,
+            ) -> Result<CancellableChildExecution, ProcessError> {
+                default_execute_cancellable(self, request, cancellation)
+            }
         }
 
         /// A thread-safe executor returning one exact failed child.
@@ -2362,6 +2411,15 @@ mod tests {
                     completion: Completion::Failed { exit: self.exit },
                     observation: observation(),
                 })
+            }
+
+            #[inline]
+            fn execute_cancellable(
+                &self,
+                request: &ChildRequest,
+                cancellation: &Cancellation,
+            ) -> Result<CancellableChildExecution, ProcessError> {
+                default_execute_cancellable(self, request, cancellation)
             }
         }
 
