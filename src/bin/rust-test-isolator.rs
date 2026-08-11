@@ -26,7 +26,7 @@ use core::num::NonZeroUsize;
 use rust_test_isolator::cli::Cli;
 use rust_test_isolator::failure::{ExitStatus, FailureClass, USAGE_EXIT_CODE};
 use rust_test_isolator::model::task::JobLimit;
-use rust_test_isolator::pipeline::{self, Request};
+use rust_test_isolator::pipeline::{self, Report, Request};
 use std::env;
 use std::process::ExitCode;
 use std::thread;
@@ -48,6 +48,48 @@ use tempfile as _;
 
 /// The job limit used when the platform reports no parallelism.
 const SERIAL: NonZeroUsize = NonZeroUsize::MIN;
+
+/// The exact terminal bytes and status emitted by the binary.
+struct OutputProjection {
+    /// Human output followed by any typed diagnostic.
+    diagnostics: String,
+    /// Canonical JSONL for standard output.
+    events: String,
+    /// The process status selected by the typed pipeline result.
+    status: ExitStatus,
+}
+
+/// Projects one typed pipeline result into the binary's two streams.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the private projection boundary has an exact owner-local ordering oracle"
+    )
+)]
+fn project(result: Result<Report, pipeline::Error>) -> OutputProjection {
+    match result {
+        Ok(report) => OutputProjection {
+            events: report.events,
+            diagnostics: report.summary,
+            status: report.status,
+        },
+        Err(failure) => {
+            let (events, mut diagnostics) = failure.terminal_report().map_or_else(
+                || (String::new(), String::new()),
+                |report| (report.events.clone(), report.summary.clone()),
+            );
+            diagnostics.push_str("rust-test-isolator: ");
+            diagnostics.push_str(&failure.to_string());
+            diagnostics.push('\n');
+            OutputProjection {
+                events,
+                diagnostics,
+                status: failure.exit_status(),
+            }
+        }
+    }
+}
 
 fn main() -> ExitCode {
     #[cfg(unix)]
@@ -71,15 +113,45 @@ fn main() -> ExitCode {
         fail_fast: cli.fail_fast,
         verbose: cli.verbose,
     };
-    match pipeline::run(&request, &directory) {
-        Ok(report) => {
-            print!("{}", report.events);
-            eprint!("{}", report.summary);
-            ExitCode::from(report.status.code())
-        }
-        Err(failure) => {
-            eprintln!("rust-test-isolator: {failure}");
-            ExitCode::from(failure.exit_status().code())
-        }
+    let output = project(pipeline::run(&request, &directory));
+    print!("{}", output.events);
+    eprint!("{}", output.diagnostics);
+    ExitCode::from(output.status.code())
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::inline_modules,
+    reason = "the thin binary keeps its single owner-local projection oracle inline"
+)]
+mod tests {
+    use super::project;
+    use rust_test_isolator::failure::{ExitStatus, FailureClass};
+    use rust_test_isolator::pipeline::{Error, Report};
+    use std::path::PathBuf;
+
+    #[test]
+    fn emits_terminal_evidence_before_the_cleanup_diagnostic() {
+        let report = Report {
+            events: "{\"event\":\"run_summary\"}\n".to_owned(),
+            summary: "terminal human report\n".to_owned(),
+            status: ExitStatus::Failed(FailureClass::Repository),
+        };
+        let error = Error::Cleanup {
+            path: PathBuf::from("/tmp/retained"),
+            detail: "denied".to_owned(),
+            report: Box::new(report),
+        };
+
+        let output = project(Err(error));
+
+        assert_eq!(output.events, "{\"event\":\"run_summary\"}\n");
+        assert_eq!(
+            output.diagnostics,
+            "terminal human report\n\
+             rust-test-isolator: the invocation-owned output root \
+             /tmp/retained could not be removed: denied\n"
+        );
+        assert_eq!(output.status, ExitStatus::Failed(FailureClass::Repository));
     }
 }

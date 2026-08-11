@@ -77,7 +77,8 @@ use crate::model::task::{self, JobLimit, RunSummary, Task, TaskId, TaskOutcome, 
 use crate::plan::{self, CoveragePlan, Plan, plan_default, task_root_name};
 use crate::process::{
     ArtifactCause, Cancellation, CancellationCause, CancellationSnapshot, ChildRequest, Completion,
-    Executor, ProcessArtifactExecutor, ProcessExecutor, StdoutCapture, cargo_environment,
+    Executor, OwnedRootIdentity, OwnedRootRetentionError, ProcessArtifactExecutor, ProcessExecutor,
+    StdoutCapture, cargo_environment,
 };
 use crate::scheduler::{RunnerFailure, TaskRunner, run_all_with_cancellation};
 use crate::source::config::{BUILTIN_KEYS, BUILTIN_NAMES, Configuration};
@@ -95,6 +96,131 @@ use tempfile::TempDir;
 
 /// The prefix of every invocation-owned output root.
 pub const OWNED_ROOT_PREFIX: &str = "rust-test-isolator-";
+
+/// One reason a lexical root cannot be reported as retained.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "cleanup retention is closed; new mismatches must break every projection"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CleanupRetentionReason {
+    /// The lexical root no longer exists.
+    Missing,
+    /// The lexical root resolves to another filesystem object.
+    Replaced,
+    /// The lexical root has another filesystem kind.
+    WrongType {
+        /// The observed filesystem kind.
+        actual: &'static str,
+    },
+    /// The lexical root has another owner.
+    WrongOwner {
+        /// The expected effective-user owner.
+        expected: u32,
+        /// The observed owner.
+        actual: u32,
+    },
+    /// The lexical root no longer has exact owner-only permissions.
+    WrongMode {
+        /// The exact owner-only mode.
+        expected: u32,
+        /// The observed mode.
+        actual: u32,
+    },
+    /// Revalidating the lexical entry refused.
+    Inspection {
+        /// The rendered operating-system refusal.
+        detail: String,
+    },
+    /// This platform cannot prove retained lexical-entry identity.
+    UnsupportedPlatform,
+}
+
+impl From<OwnedRootRetentionError> for CleanupRetentionReason {
+    #[inline]
+    fn from(source: OwnedRootRetentionError) -> Self {
+        match source {
+            #[cfg(unix)]
+            OwnedRootRetentionError::Missing => Self::Missing,
+            #[cfg(unix)]
+            OwnedRootRetentionError::Replaced => Self::Replaced,
+            #[cfg(unix)]
+            OwnedRootRetentionError::WrongType { actual } => Self::WrongType { actual },
+            #[cfg(unix)]
+            OwnedRootRetentionError::WrongOwner { expected, actual } => {
+                Self::WrongOwner { expected, actual }
+            }
+            #[cfg(unix)]
+            OwnedRootRetentionError::WrongMode { expected, actual } => {
+                Self::WrongMode { expected, actual }
+            }
+            #[cfg(unix)]
+            OwnedRootRetentionError::Inspection { detail } => Self::Inspection { detail },
+            #[cfg(not(unix))]
+            OwnedRootRetentionError::UnsupportedPlatform => Self::UnsupportedPlatform,
+        }
+    }
+}
+
+impl fmt::Display for CleanupRetentionReason {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => write!(f, "the invocation-owned output root is absent"),
+            Self::Replaced => write!(f, "the invocation-owned output root was replaced"),
+            Self::WrongType { actual } => write!(
+                f,
+                "the invocation-owned output root is a {actual}, not the retained directory"
+            ),
+            Self::WrongOwner { expected, actual } => write!(
+                f,
+                "the invocation-owned output root has owner {actual}, not {expected}"
+            ),
+            Self::WrongMode { expected, actual } => write!(
+                f,
+                "the invocation-owned output root has mode {actual:#o}, not {expected:#o}"
+            ),
+            Self::Inspection { detail } => write!(
+                f,
+                "the invocation-owned output root could not be revalidated: {detail}"
+            ),
+            Self::UnsupportedPlatform => write!(
+                f,
+                "the platform cannot prove the retained invocation-owned output root"
+            ),
+        }
+    }
+}
+
+/// One path-free filesystem refusal from explicit root cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CleanupRefusal {
+    /// The exact portable category of the cleanup refusal.
+    kind: io::ErrorKind,
+}
+
+impl CleanupRefusal {
+    /// Captures only path-free information after retention classification.
+    fn from_error(source: &io::Error) -> Self {
+        Self {
+            kind: source.kind(),
+        }
+    }
+
+    /// The exact portable category of the cleanup refusal.
+    #[inline]
+    #[must_use]
+    pub const fn kind(&self) -> io::ErrorKind {
+        self.kind
+    }
+}
+
+impl fmt::Display for CleanupRefusal {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "cleanup refused: {}", self.kind)
+    }
+}
 
 /// One failure while running the pipeline.
 #[expect(
@@ -193,6 +319,20 @@ pub enum Error {
         path: PathBuf,
         /// The rendered filesystem failure.
         detail: String,
+        /// The terminal report finalized from the refused cleanup.
+        report: Box<Report>,
+    },
+    /// Cleanup refused without proving that the original root remains.
+    CleanupUnverified {
+        /// The exact path-free filesystem cleanup refusal.
+        refusal: CleanupRefusal,
+        /// Why no retained-root report can be emitted.
+        reason: CleanupRetentionReason,
+    },
+    /// Cleanup and an earlier invocation failed without a retained root.
+    CleanupAfterUnverified {
+        /// The non-recursive primary, cleanup, and retention evidence.
+        failure: Box<UnverifiedCleanupAfterFailure>,
     },
     /// Cleanup failed after an earlier invocation refusal.
     CleanupAfterFailure {
@@ -263,6 +403,17 @@ pub struct CleanupAfterFailure {
     primary: PrimaryFailure,
 }
 
+/// One earlier invocation refusal beside unverified cleanup retention.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnverifiedCleanupAfterFailure {
+    /// The exact path-free filesystem cleanup refusal.
+    refusal: CleanupRefusal,
+    /// Why the lexical root cannot be reported as retained.
+    reason: CleanupRetentionReason,
+    /// The exact non-cleanup invocation refusal.
+    primary: PrimaryFailure,
+}
+
 impl Error {
     /// The broad failure class this refusal belongs to.
     #[inline]
@@ -284,6 +435,8 @@ impl Error {
             Self::Tooling { .. } | Self::Evidence { .. } => FailureClass::Tooling,
             Self::OwnedRoot { .. }
             | Self::Cleanup { .. }
+            | Self::CleanupUnverified { .. }
+            | Self::CleanupAfterUnverified { .. }
             | Self::CleanupAfterFailure { .. }
             | Self::Directory { .. } => FailureClass::Repository,
         }
@@ -294,6 +447,63 @@ impl Error {
     #[must_use]
     pub const fn exit_status(&self) -> ExitStatus {
         ExitStatus::Failed(self.class())
+    }
+
+    /// The terminal report retained by a cleanup-only refusal.
+    #[inline]
+    #[must_use]
+    pub const fn terminal_report(&self) -> Option<&Report> {
+        match self {
+            Self::Cleanup { report, .. } => Some(report),
+            Self::Selector { .. }
+            | Self::Preflight { .. }
+            | Self::Resolve { .. }
+            | Self::Workspace { .. }
+            | Self::Discovery { .. }
+            | Self::Inventory { .. }
+            | Self::Contracts { .. }
+            | Self::Plan { .. }
+            | Self::Coverage { .. }
+            | Self::Mutation { .. }
+            | Self::CoverageReports { .. }
+            | Self::MutationReports { .. }
+            | Self::Postflight { .. }
+            | Self::Tooling { .. }
+            | Self::Evidence { .. }
+            | Self::OwnedRoot { .. }
+            | Self::CleanupUnverified { .. }
+            | Self::CleanupAfterUnverified { .. }
+            | Self::CleanupAfterFailure { .. }
+            | Self::Directory { .. } => None,
+        }
+    }
+
+    /// Returns combined cleanup evidence to owner-local tests.
+    #[cfg(test)]
+    const fn cleanup_failure(&self) -> Option<&CleanupAfterFailure> {
+        match self {
+            Self::CleanupAfterFailure { failure } => Some(failure),
+            Self::Selector { .. }
+            | Self::Preflight { .. }
+            | Self::Resolve { .. }
+            | Self::Workspace { .. }
+            | Self::Discovery { .. }
+            | Self::Inventory { .. }
+            | Self::Contracts { .. }
+            | Self::Plan { .. }
+            | Self::Coverage { .. }
+            | Self::Mutation { .. }
+            | Self::CoverageReports { .. }
+            | Self::MutationReports { .. }
+            | Self::Postflight { .. }
+            | Self::Tooling { .. }
+            | Self::Evidence { .. }
+            | Self::OwnedRoot { .. }
+            | Self::Cleanup { .. }
+            | Self::CleanupUnverified { .. }
+            | Self::CleanupAfterUnverified { .. }
+            | Self::Directory { .. } => None,
+        }
     }
 }
 
@@ -318,7 +528,10 @@ impl PrimaryFailure {
             Error::Evidence { source } => PrimaryFailureKind::Evidence(source),
             Error::OwnedRoot { detail } => PrimaryFailureKind::OwnedRoot(detail),
             Error::Directory { directory } => PrimaryFailureKind::Directory(directory),
-            Error::Cleanup { .. } | Error::CleanupAfterFailure { .. } => return Err(error),
+            Error::Cleanup { .. }
+            | Error::CleanupUnverified { .. }
+            | Error::CleanupAfterUnverified { .. }
+            | Error::CleanupAfterFailure { .. } => return Err(error),
         };
         Ok(Self(kind))
     }
@@ -364,6 +577,29 @@ impl CleanupAfterFailure {
     #[must_use]
     pub fn detail(&self) -> &str {
         &self.detail
+    }
+
+    /// The exact non-cleanup invocation refusal.
+    #[inline]
+    #[must_use]
+    pub const fn primary(&self) -> &PrimaryFailure {
+        &self.primary
+    }
+}
+
+impl UnverifiedCleanupAfterFailure {
+    /// The exact path-free filesystem cleanup refusal.
+    #[inline]
+    #[must_use]
+    pub const fn refusal(&self) -> &CleanupRefusal {
+        &self.refusal
+    }
+
+    /// Why the lexical root cannot be reported as retained.
+    #[inline]
+    #[must_use]
+    pub const fn reason(&self) -> &CleanupRetentionReason {
+        &self.reason
     }
 
     /// The exact non-cleanup invocation refusal.
@@ -434,10 +670,18 @@ impl fmt::Display for Error {
                 f,
                 "the invocation-owned output root could not be created: {detail}"
             ),
-            Self::Cleanup { path, detail } => write!(
+            Self::Cleanup { path, detail, .. } => write!(
                 f,
                 "the invocation-owned output root {} could not be removed: {detail}",
                 path.display()
+            ),
+            Self::CleanupUnverified { refusal, reason } => {
+                write!(f, "{refusal}, but {reason}")
+            }
+            Self::CleanupAfterUnverified { failure } => write!(
+                f,
+                "the invocation failed and {}; {}",
+                failure.refusal, failure.reason
             ),
             Self::CleanupAfterFailure { failure } => write!(
                 f,
@@ -461,6 +705,7 @@ impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::CleanupAfterFailure { failure } => Some(&failure.primary),
+            Self::CleanupAfterUnverified { failure } => Some(&failure.primary),
             Self::Selector { .. }
             | Self::Preflight { .. }
             | Self::Resolve { .. }
@@ -478,6 +723,7 @@ impl error::Error for Error {
             | Self::Evidence { .. }
             | Self::OwnedRoot { .. }
             | Self::Cleanup { .. }
+            | Self::CleanupUnverified { .. }
             | Self::Directory { .. } => None,
         }
     }
@@ -816,16 +1062,36 @@ where
 }
 
 /// Runs one injected invocation under caller-owned cancellation authority.
+fn run_with_cancellation<E>(
+    executor: E,
+    request: &Request,
+    directory: &Path,
+    cancellation: &Cancellation,
+) -> Result<Report, Error>
+where
+    E: Executor + Sync,
+{
+    run_with_cleanup(
+        executor,
+        request,
+        directory,
+        cancellation,
+        Box::new(TempDir::close),
+    )
+}
+
+/// Runs one injected invocation through one explicit cleanup operation.
 #[expect(
     clippy::too_many_lines,
     clippy::return_and_then,
     reason = "the flat result chain makes every phase transition explicit and branch-free"
 )]
-fn run_with_cancellation<E>(
+fn run_with_cleanup<E>(
     initial_executor: E,
     request: &Request,
     directory: &Path,
     cancellation: &Cancellation,
+    cleanup_fn: Box<dyn FnOnce(TempDir) -> io::Result<()> + '_>,
 ) -> Result<Report, Error>
 where
     E: Executor + Sync,
@@ -918,19 +1184,24 @@ where
                     )
                 },
             );
-        finalize_owned_result(owned, result)
+        finalize_owned_result_with(owned, result, cleanup_fn)
             .and_then(|finalized| terminalize(finalized, cancellation))
-            .map(|terminalized| {
-                let (selector, discovery, summary, stability) = terminalized.value;
-                render(
+            .and_then(|terminalized| {
+                let Terminalized {
+                    value: (selector, discovery, summary, stability),
+                    cleanup,
+                    termination,
+                } = terminalized;
+                let report = render(
                     &selector,
                     request,
                     discovery.discovery(),
                     summary,
                     stability,
-                    &terminalized.removed,
-                    terminalized.termination,
-                )
+                    &cleanup,
+                    termination,
+                );
+                finalize_terminal_report(cleanup, report)
             })
     })
 }
@@ -961,13 +1232,14 @@ const fn resolve_error(source: normalize::Error) -> Error {
     Error::Resolve { source }
 }
 
-/// One successful cleanup paired with its immutable cancellation snapshot.
+/// One completed cleanup attempt paired with its immutable cancellation
+/// snapshot.
 #[derive(Debug)]
 struct Terminalized<T> {
     /// The unchanged successful phase result.
     value: T,
-    /// The exact former path after successful explicit cleanup.
-    removed: PathBuf,
+    /// The exact terminal cleanup state.
+    cleanup: CleanupEvidence,
     /// The terminal cause observed after cleanup and before rendering.
     termination: RunTermination,
 }
@@ -977,12 +1249,20 @@ fn terminalize<T>(
     finalized: Finalized<T>,
     cancellation: &Cancellation,
 ) -> Result<Terminalized<T>, Error> {
-    let termination = terminal_termination(cancellation)?;
-    Ok(Terminalized {
-        value: finalized.value,
-        removed: finalized.removed,
-        termination,
-    })
+    let Finalized { value, cleanup } = finalized;
+    match terminal_termination(cancellation) {
+        Ok(termination) => Ok(Terminalized {
+            value,
+            cleanup,
+            termination,
+        }),
+        Err(primary) => match cleanup {
+            CleanupEvidence::Removed { .. } => Err(primary),
+            CleanupEvidence::Retained(refusal) => {
+                Err(cleanup_after_failure(refusal.path, refusal.detail, primary))
+            }
+        },
+    }
 }
 
 /// Projects one atomic post-cleanup cancellation snapshot.
@@ -1002,10 +1282,11 @@ fn terminal_termination(cancellation: &Cancellation) -> Result<RunTermination, E
 }
 
 /// Creates one owner-only invocation root before any child can observe it.
-fn owned_root() -> Result<TempDir, Error> {
+fn owned_root() -> Result<OwnedRoot, Error> {
     TempDir::with_prefix(OWNED_ROOT_PREFIX)
         .map_err(owned_root_error)
         .and_then(owner_only)
+        .and_then(OwnedRoot::capture)
 }
 
 /// Restricts one created invocation root to its owner.
@@ -1030,18 +1311,109 @@ fn prepared_run_inputs(
     Ok((versions?, owned_root?))
 }
 
-/// One successful phase result paired with its explicitly removed root.
+/// One invocation-owned root with its pre-cleanup identity authority.
+#[derive(Debug)]
+struct OwnedRoot {
+    /// The lexical cleanup owner consumed by the one close attempt.
+    directory: TempDir,
+    /// The descriptor-pinned identity captured before any cleanup attempt.
+    identity: OwnedRootIdentity,
+}
+
+impl OwnedRoot {
+    /// Captures immutable root authority before cleanup can consume it.
+    fn capture(directory: TempDir) -> Result<Self, Error> {
+        OwnedRootIdentity::capture(directory.path())
+            .map_err(artifact_executor_error)
+            .map(|identity| Self {
+                directory,
+                identity,
+            })
+    }
+
+    /// The invocation root's lexical path.
+    fn path(&self) -> &Path {
+        self.directory.path()
+    }
+}
+
+/// One cleanup refusal after a successful invocation phase.
+#[derive(Debug)]
+struct RetainedCleanupRefusal {
+    /// The exact lexical root whose cleanup refused.
+    path: PathBuf,
+    /// The canonical presentation of the retained root.
+    retained: AbsolutePath,
+    /// The rendered operating-system refusal.
+    detail: String,
+}
+
+/// The closed outcomes of one completed cleanup attempt.
+#[derive(Debug)]
+enum CleanupEvidence {
+    /// The exact former path after successful explicit cleanup.
+    Removed {
+        /// The removed root's former lexical path.
+        path: PathBuf,
+    },
+    /// The exact retained root after cleanup refused.
+    Retained(RetainedCleanupRefusal),
+}
+
+/// The closed outcomes of the sole explicit cleanup attempt.
+#[derive(Debug)]
+enum CleanupAttempt {
+    /// Explicit cleanup removed the invocation root.
+    Removed,
+    /// Explicit cleanup refused and root retention was revalidated.
+    Refused {
+        /// The structured filesystem refusal awaiting classification.
+        source: io::Error,
+        /// Whether the exact descriptor-pinned root remains.
+        retention: Result<(), OwnedRootRetentionError>,
+    },
+}
+
+#[cfg(test)]
+impl CleanupEvidence {
+    /// Consumes successful cleanup evidence into its removed path.
+    fn into_removed(self) -> Result<PathBuf, Self> {
+        match self {
+            Self::Removed { path } => Ok(path),
+            retained @ Self::Retained(_) => Err(retained),
+        }
+    }
+
+    /// Consumes refused cleanup evidence into its retained refusal.
+    fn into_retained(self) -> Result<RetainedCleanupRefusal, Self> {
+        match self {
+            Self::Retained(refusal) => Ok(refusal),
+            removed @ Self::Removed { .. } => Err(removed),
+        }
+    }
+
+    /// Borrows the removed path when cleanup succeeded.
+    fn removed_path(&self) -> Option<&Path> {
+        match self {
+            Self::Removed { path } => Some(path),
+            Self::Retained(_) => None,
+        }
+    }
+}
+
+/// One successful phase result paired with its completed cleanup attempt.
 #[derive(Debug)]
 struct Finalized<T> {
     /// The unchanged successful phase result.
     value: T,
-    /// The exact former path after successful explicit cleanup.
-    removed: PathBuf,
+    /// The exact terminal cleanup evidence.
+    cleanup: CleanupEvidence,
 }
 
 /// Explicitly removes one invocation root after any phase result.
+#[cfg(test)]
 fn finalize_owned_result<T>(
-    owned: TempDir,
+    owned: OwnedRoot,
     result: Result<T, Error>,
 ) -> Result<Finalized<T>, Error> {
     finalize_owned_result_with(owned, result, Box::new(TempDir::close))
@@ -1049,32 +1421,117 @@ fn finalize_owned_result<T>(
 
 /// Applies one deterministic cleanup operation after any phase result.
 fn finalize_owned_result_with<T>(
-    owned: TempDir,
+    owned: OwnedRoot,
     result: Result<T, Error>,
     cleanup_fn: Box<dyn FnOnce(TempDir) -> io::Result<()> + '_>,
 ) -> Result<Finalized<T>, Error> {
-    let path = owned.path().to_path_buf();
-    let cleanup_result = cleanup_fn(owned);
-    match (result, cleanup_result) {
-        (Ok(value), Ok(())) => Ok(Finalized {
-            value,
-            removed: path,
-        }),
-        (Err(primary), Ok(())) => Err(primary),
-        (Ok(_value), Err(source)) => Err(Error::Cleanup {
-            path,
-            detail: source.to_string(),
-        }),
-        (Err(primary), Err(source)) => match PrimaryFailure::from_error(primary) {
-            Ok(retained) => Err(Error::CleanupAfterFailure {
-                failure: Box::new(CleanupAfterFailure {
-                    path,
-                    detail: source.to_string(),
-                    primary: retained,
-                }),
-            }),
-            Err(original) => Err(original),
+    let OwnedRoot {
+        directory,
+        identity,
+    } = owned;
+    let path = directory.path().to_path_buf();
+    let cleanup = match cleanup_fn(directory) {
+        Ok(()) => CleanupAttempt::Removed,
+        Err(source) => CleanupAttempt::Refused {
+            source,
+            retention: identity.revalidate(&path),
         },
+    };
+    finalized_result(path, result, cleanup)
+}
+
+/// Combines one primary result with one completed cleanup attempt.
+fn finalized_result<T>(
+    path: PathBuf,
+    result: Result<T, Error>,
+    cleanup: CleanupAttempt,
+) -> Result<Finalized<T>, Error> {
+    match (result, cleanup) {
+        (Ok(value), CleanupAttempt::Removed) => Ok(Finalized {
+            value,
+            cleanup: CleanupEvidence::Removed { path },
+        }),
+        (Err(primary), CleanupAttempt::Removed) => Err(primary),
+        (
+            Ok(value),
+            CleanupAttempt::Refused {
+                source,
+                retention: Ok(()),
+            },
+        ) => {
+            let detail = source.to_string();
+            match absolute_directory(&path) {
+                Ok(retained) => Ok(Finalized {
+                    value,
+                    cleanup: CleanupEvidence::Retained(RetainedCleanupRefusal {
+                        path,
+                        retained,
+                        detail,
+                    }),
+                }),
+                Err(primary) => Err(cleanup_after_failure(path, detail, primary)),
+            }
+        }
+        (
+            Ok(_value),
+            CleanupAttempt::Refused {
+                source,
+                retention: Err(reason),
+            },
+        ) => Err(Error::CleanupUnverified {
+            refusal: CleanupRefusal::from_error(&source),
+            reason: reason.into(),
+        }),
+        (
+            Err(primary),
+            CleanupAttempt::Refused {
+                source,
+                retention: Ok(()),
+            },
+        ) => Err(cleanup_after_failure(path, source.to_string(), primary)),
+        (
+            Err(primary),
+            CleanupAttempt::Refused {
+                source,
+                retention: Err(reason),
+            },
+        ) => Err(cleanup_after_unverified_failure(
+            CleanupRefusal::from_error(&source),
+            reason.into(),
+            primary,
+        )),
+    }
+}
+
+/// Preserves one primary refusal beside its exact cleanup sibling.
+fn cleanup_after_failure(path: PathBuf, detail: String, primary: Error) -> Error {
+    match PrimaryFailure::from_error(primary) {
+        Ok(retained) => Error::CleanupAfterFailure {
+            failure: Box::new(CleanupAfterFailure {
+                path,
+                detail,
+                primary: retained,
+            }),
+        },
+        Err(original) => original,
+    }
+}
+
+/// Preserves one primary refusal without naming an unverified root entry.
+fn cleanup_after_unverified_failure(
+    refusal: CleanupRefusal,
+    reason: CleanupRetentionReason,
+    primary: Error,
+) -> Error {
+    match PrimaryFailure::from_error(primary) {
+        Ok(retained) => Error::CleanupAfterUnverified {
+            failure: Box::new(UnverifiedCleanupAfterFailure {
+                refusal,
+                reason,
+                primary: retained,
+            }),
+        },
+        Err(original) => original,
     }
 }
 
@@ -1691,32 +2148,40 @@ fn render(
     discovery: &Discovery,
     mode_summary: ModeSummary,
     stability: InputStability,
-    removed: &Path,
+    cleanup: &CleanupEvidence,
     termination: RunTermination,
 ) -> Report {
     let (summary, mode_human) = mode_summary.into_render_parts();
     let verdict = summary.verdict();
     let count = summary.count();
     let status = ExitStatus::of_summary(&summary, stability);
-    let evidence = Run::new(
+    let run_evidence = Run::new(
         selector.clone(),
         RunOptions {
             jobs: request.jobs,
             fail_fast: request.fail_fast,
         },
         summary,
-    )
-    .after_cleanup(termination);
-    let events = evidence
+    );
+    let terminal_evidence = match cleanup {
+        CleanupEvidence::Removed { .. } => run_evidence.after_cleanup(termination),
+        CleanupEvidence::Retained(refusal) => {
+            run_evidence.after_cleanup_refusal(termination, refusal.retained.clone())
+        }
+    };
+    let events = terminal_evidence
         .render()
         .expect("known evidence keys compose an infallible JSON document");
     let mut human = format!(
-        "{mode_human}rust-test-isolator: selector {} resolved to {count} task(s); verdict {}\n\
-         rust-test-isolator: invocation-owned artifacts removed from {}\n",
+        "{mode_human}rust-test-isolator: selector {} resolved to {count} task(s); verdict {}\n",
         selector.original(),
         verdict.name(),
-        removed.display()
     );
+    if let CleanupEvidence::Removed { path } = cleanup {
+        human.push_str("rust-test-isolator: invocation-owned artifacts removed from ");
+        human.push_str(&path.display().to_string());
+        human.push('\n');
+    }
     if request.verbose {
         for construct in discovery.skipped() {
             human.push_str("rust-test-isolator: skipped ");
@@ -1736,6 +2201,22 @@ fn render(
         events,
         summary: human,
         status,
+    }
+}
+
+/// Projects one rendered report through its exact cleanup result.
+fn finalize_terminal_report(cleanup: CleanupEvidence, rendered: Report) -> Result<Report, Error> {
+    match cleanup {
+        CleanupEvidence::Removed { .. } => Ok(rendered),
+        CleanupEvidence::Retained(refusal) => {
+            let mut report = rendered;
+            report.status = ExitStatus::Failed(FailureClass::Repository);
+            Err(Error::Cleanup {
+                path: refusal.path,
+                detail: refusal.detail,
+                report: Box::new(report),
+            })
+        }
     }
 }
 
@@ -3693,7 +4174,7 @@ fn main() {
         use crate::failure::{ExitStatus, FailureClass};
         use crate::git::{normalize, postflight, snapshot};
         use crate::model::selector;
-        use crate::pipeline::{Error, PrimaryFailure};
+        use crate::pipeline::{Error, PrimaryFailure, Report};
         use crate::plan;
         use crate::process::ArtifactCause;
         use crate::scheduler::RunnerFailure;
@@ -3779,6 +4260,11 @@ fn main() {
                 Error::Cleanup {
                     path: "/owned/refused".into(),
                     detail: "read only".to_owned(),
+                    report: Box::new(Report {
+                        events: String::new(),
+                        summary: String::new(),
+                        status: ExitStatus::Failed(FailureClass::Repository),
+                    }),
                 },
                 Error::Directory {
                     directory: "relative".to_owned(),
@@ -3809,6 +4295,7 @@ fn main() {
                 assert_eq!(error.exit_status(), ExitStatus::Failed(class));
                 assert!(!error.to_string().is_empty());
                 assert!(error.source().is_none());
+                assert!(error.cleanup_failure().is_none());
                 match PrimaryFailure::from_error(error.clone()) {
                     Ok(primary) => {
                         assert_eq!(primary.class(), class);
@@ -4044,6 +4531,90 @@ fn main() {
 
     /// The colliding library's changed body line.
     const COLLIDING_CHANGE: &str = "\x20       \"ALPHA\"";
+
+    mod class {
+        use crate::adapters::coverage::Error as CoverageError;
+        use crate::failure::{ExitStatus, FailureClass};
+        use crate::pipeline::{Error, Report};
+        use crate::scheduler::RunnerFailure;
+        use std::path::PathBuf;
+
+        #[test]
+        fn reports_a_cleanup_refusal_as_a_repository_failure() {
+            let error = Error::Cleanup {
+                path: PathBuf::from("/owned/refused"),
+                detail: "refused".to_owned(),
+                report: Box::new(Report {
+                    events: String::new(),
+                    summary: String::new(),
+                    status: ExitStatus::Failed(FailureClass::Repository),
+                }),
+            };
+
+            assert_eq!(error.class(), FailureClass::Repository);
+        }
+
+        #[test]
+        fn preserves_each_coverage_refusal_class() {
+            let coverage = Error::Coverage {
+                source: CoverageError::InputPath {
+                    path: "relative".to_owned(),
+                    detail: "not absolute".to_owned(),
+                },
+            };
+            let reports = Error::CoverageReports {
+                source: RunnerFailure::new(FailureClass::Internal, "poisoned reports"),
+            };
+
+            assert_eq!(coverage.class(), FailureClass::Internal);
+            assert_eq!(reports.class(), FailureClass::Internal);
+        }
+    }
+
+    mod error_display {
+        use crate::adapters::coverage::Error as CoverageError;
+        use crate::failure::{ExitStatus, FailureClass};
+        use crate::pipeline::{Error, Report};
+        use crate::scheduler::RunnerFailure;
+        use std::path::PathBuf;
+
+        #[test]
+        fn renders_the_exact_cleanup_path_and_detail() {
+            let error = Error::Cleanup {
+                path: PathBuf::from("/owned/refused"),
+                detail: "refused".to_owned(),
+                report: Box::new(Report {
+                    events: String::new(),
+                    summary: String::new(),
+                    status: ExitStatus::Failed(FailureClass::Repository),
+                }),
+            };
+
+            assert_eq!(
+                error.to_string(),
+                "the invocation-owned output root /owned/refused could not be removed: refused"
+            );
+        }
+
+        #[test]
+        fn renders_each_coverage_refusal_detail() {
+            let coverage = Error::Coverage {
+                source: CoverageError::InputPath {
+                    path: "relative".to_owned(),
+                    detail: "not absolute".to_owned(),
+                },
+            };
+            let reports = Error::CoverageReports {
+                source: RunnerFailure::new(FailureClass::Internal, "poisoned reports"),
+            };
+
+            assert_eq!(
+                coverage.to_string(),
+                "coverage input path relative is unusable: not absolute"
+            );
+            assert_eq!(reports.to_string(), "poisoned reports");
+        }
+    }
 
     mod helper_boundaries {
         use super::super::{
@@ -4323,15 +4894,17 @@ fn main() {
         use crate::model::task::{Capture, JobLimit, Observation};
         use crate::pipeline::{
             Error, Report, Request, finalize_owned_result, owned_root, prepared_run_inputs, run,
-            run_cancellable, run_with, run_with_cancellation,
+            run_cancellable, run_with, run_with_cancellation, run_with_cleanup,
         };
         use crate::process::{
             CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
             Error as ProcessError, Executor, ProcessExecutor, default_execute_cancellable,
         };
         use core::num::NonZeroUsize;
+        use core::slice;
         use fixture_harness::scratch::Repo;
         use std::fs;
+        use std::io;
         #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt as _;
         use std::path::Path;
@@ -4703,7 +5276,10 @@ fn main() {
 
         /// The exact complete JSONL document for a nonempty mutation run.
         #[cfg(unix)]
-        fn mutation_events(expected: &MutationExpectation) -> String {
+        fn mutation_events(
+            expected: &MutationExpectation,
+            retained_artifacts: &[String],
+        ) -> String {
             let unit = mutation_task_event(
                 expected,
                 "unit",
@@ -4725,7 +5301,7 @@ fn main() {
                 "head":expected.head.to_string(),
                 "jobs":JSON_TWO,
                 "mode":"mutation",
-                "retained_artifacts":[],
+                "retained_artifacts":retained_artifacts,
                 "run_id":expected.run_id.to_string(),
                 "schema_version":JSON_TWO,
                 "selector":"HEAD",
@@ -5070,8 +5646,12 @@ fn main() {
                 finalize_owned_result(owned, Ok(())).expect("the invocation root must be removed");
 
             assert_eq!(mode, 0o700);
-            assert_eq!(finalized.removed, path);
-            assert!(!finalized.removed.exists());
+            let removed = finalized
+                .cleanup
+                .into_removed()
+                .expect("successful cleanup must record a removed root");
+            assert_eq!(removed, path);
+            assert!(!removed.exists());
         }
 
         #[test]
@@ -5122,7 +5702,7 @@ fn main() {
             );
 
             assert_eq!(report.status, ExitStatus::Success);
-            assert_eq!(report.events, mutation_events(&expected));
+            assert_eq!(report.events, mutation_events(&expected, &[]));
             assert_eq!(report.summary, expected_human);
             assert_eq!(
                 fs::read(repo.path().join(".cargo/listing-runs"))
@@ -5135,6 +5715,99 @@ fn main() {
                 b"run\nrun\n"
             );
             assert!(!expected.owned.exists());
+        }
+
+        /// Refuses cleanup after relinquishing the exact owned root.
+        #[cfg(unix)]
+        fn retain_owned_root(owned: TempDir) -> io::Result<()> {
+            drop(owned.keep());
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the terminal cleanup witness refused removal",
+            ))
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn attaches_terminal_evidence_when_cleanup_refuses() {
+            let repo = mutation_witness();
+            write(&repo, &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE));
+            let seed = mutation_expectation_seed(&repo);
+            let cancellation = Cancellation::new();
+
+            let error = run_with_cleanup(
+                ProcessExecutor,
+                &mutation_request(),
+                repo.path(),
+                &cancellation,
+                Box::new(retain_owned_root),
+            )
+            .expect_err("the cleanup refusal must fail the invocation");
+            let root = outcome_root_evidence(&repo);
+            let expected = bind_mutation_expectation(seed, root.path);
+            let expected_human = format!(
+                "rust-test-isolator: mutation after tree {} produced 2 report(s) for 2 task(s)\n\
+                 rust-test-isolator: mutation task double#mutation-unit\n\
+                 rust-test-isolator: mutation command cargo mutants --package witness --test-tool nextest --timeout 10 --output {}/task-17910218d0c8a3992a1891b1257dcb1f/output --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=tests::double::doubles_two))\n\
+                 rust-test-isolator: mutation outcomes {}/task-17910218d0c8a3992a1891b1257dcb1f/output/mutants.out/outcomes.json (727 bytes)\n\
+                 rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
+                 rust-test-isolator: mutation task double#mutation-property\n\
+                 rust-test-isolator: mutation command cargo mutants --package witness --test-tool nextest --timeout 10 --output {}/task-c290ccfac94686383c961f121653e28c/output --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=proptests::double::doubles_every_small_value))\n\
+                 rust-test-isolator: mutation outcomes {}/task-c290ccfac94686383c961f121653e28c/output/mutants.out/outcomes.json (727 bytes)\n\
+                 rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
+                 rust-test-isolator: selector HEAD resolved to 2 task(s); verdict passed\n",
+                expected.checkout,
+                expected.owned.display(),
+                expected.owned.display(),
+                expected.owned.display(),
+                expected.owned.display(),
+            );
+            let (path, detail, report) = match &error {
+                Error::Cleanup {
+                    path,
+                    detail,
+                    report,
+                } => Some((path, detail, report)),
+                Error::Selector { .. }
+                | Error::Preflight { .. }
+                | Error::Resolve { .. }
+                | Error::Workspace { .. }
+                | Error::Discovery { .. }
+                | Error::Inventory { .. }
+                | Error::Contracts { .. }
+                | Error::Plan { .. }
+                | Error::Coverage { .. }
+                | Error::Mutation { .. }
+                | Error::CoverageReports { .. }
+                | Error::MutationReports { .. }
+                | Error::Postflight { .. }
+                | Error::Tooling { .. }
+                | Error::Evidence { .. }
+                | Error::OwnedRoot { .. }
+                | Error::CleanupUnverified { .. }
+                | Error::CleanupAfterUnverified { .. }
+                | Error::CleanupAfterFailure { .. }
+                | Error::Directory { .. } => None,
+            }
+            .expect("the cleanup refusal must retain its terminal report");
+
+            assert_eq!(path.as_path(), expected.owned.as_path());
+            assert_eq!(detail, "the terminal cleanup witness refused removal");
+            assert_eq!(
+                report.events,
+                mutation_events(
+                    &expected,
+                    slice::from_ref(&expected.owned.display().to_string()),
+                )
+            );
+            assert_eq!(report.summary, expected_human);
+            assert_eq!(report.status, ExitStatus::Failed(FailureClass::Repository));
+            assert_eq!(error.exit_status(), report.status);
+            assert_eq!(error.terminal_report(), Some(report.as_ref()));
+            assert!(expected.owned.exists());
+
+            fs::remove_dir_all(&expected.owned)
+                .expect("the retained fixture root must be removable");
         }
 
         #[cfg(unix)]
@@ -5890,16 +6563,38 @@ fn main() {
     }
 
     mod finalize_owned_result_with {
-        use crate::failure::FailureClass;
+        use crate::failure::{ExitStatus, FailureClass};
         use crate::git::{command, snapshot};
+        #[cfg(unix)]
+        use crate::pipeline::CleanupRetentionReason;
         use crate::pipeline::{
-            CleanupAfterFailure, Error, PrimaryFailure, finalize_owned_result_with,
+            CleanupAfterFailure, CleanupAttempt, CleanupEvidence, CleanupRefusal, Error, OwnedRoot,
+            PrimaryFailure, Report, cleanup_after_unverified_failure, finalize_owned_result_with,
+            finalize_terminal_report, finalized_result,
         };
+        #[cfg(unix)]
+        use crate::process::OwnedRootRetentionError;
         use core::cell::Cell;
         use core::error::{self, Error as _};
         use core::ptr;
+        #[cfg(unix)]
+        use std::fs;
         use std::io;
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::path::{Path, PathBuf};
         use tempfile::{Builder, TempDir};
+
+        /// Opens one descriptor-pinned fixture root.
+        fn owned_fixture(parent: &Path) -> OwnedRoot {
+            let directory = Builder::new()
+                .tempdir_in(parent)
+                .expect("the owned root must exist");
+            #[cfg(unix)]
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                .expect("the owned root must have owner-only permissions");
+            OwnedRoot::capture(directory).expect("the owned root identity must be captured")
+        }
 
         /// A deterministic cleanup refusal after relinquishing the
         /// owned fixture directory.
@@ -5911,36 +6606,206 @@ fn main() {
             ))
         }
 
+        /// Deletes the lexical root before the real cleanup attempt.
+        #[cfg(unix)]
+        fn delete_then_refuse_cleanup(owned: TempDir) -> io::Result<()> {
+            let path = owned.path().to_path_buf();
+            fs::remove_dir(&path)?;
+            owned.close()
+        }
+
+        /// Replaces the lexical root before the real cleanup attempt.
+        #[cfg(unix)]
+        fn replace_then_refuse_cleanup(owned: TempDir) -> io::Result<()> {
+            let path = owned.path().to_path_buf();
+            fs::remove_dir(&path)?;
+            fs::write(&path, b"foreign replacement")?;
+            owned.close()
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn maps_and_renders_every_retention_refusal() {
+            let converted: [CleanupRetentionReason; 6] = [
+                OwnedRootRetentionError::Missing.into(),
+                OwnedRootRetentionError::Replaced.into(),
+                OwnedRootRetentionError::WrongType {
+                    actual: "regular file",
+                }
+                .into(),
+                OwnedRootRetentionError::WrongOwner {
+                    expected: 10,
+                    actual: 20,
+                }
+                .into(),
+                OwnedRootRetentionError::WrongMode {
+                    expected: 0o700,
+                    actual: 0o755,
+                }
+                .into(),
+                OwnedRootRetentionError::Inspection {
+                    detail: "descriptor closed".to_owned(),
+                }
+                .into(),
+            ];
+            let expected = [
+                "the invocation-owned output root is absent",
+                "the invocation-owned output root was replaced",
+                "the invocation-owned output root is a regular file, not the retained directory",
+                "the invocation-owned output root has owner 20, not 10",
+                "the invocation-owned output root has mode 0o755, not 0o700",
+                "the invocation-owned output root could not be revalidated: descriptor closed",
+            ];
+
+            assert_eq!(converted.map(|reason| reason.to_string()), expected);
+            assert_eq!(
+                CleanupRetentionReason::UnsupportedPlatform.to_string(),
+                "the platform cannot prove the retained invocation-owned output root"
+            );
+        }
+
         #[test]
         fn reports_the_exact_refused_path_and_detail() {
             let parent = tempfile::tempdir().expect("the fixture parent must exist");
-            let owned = Builder::new()
-                .tempdir_in(parent.path())
-                .expect("the owned root must exist");
+            let owned = owned_fixture(parent.path());
             let path = owned.path().to_path_buf();
 
-            let error = finalize_owned_result_with(owned, Ok(()), Box::new(refuse_cleanup))
-                .expect_err("a refused cleanup must fail the invocation");
+            let finalized = finalize_owned_result_with(owned, Ok(()), Box::new(refuse_cleanup))
+                .expect("a completed value must remain available for terminal evidence");
+            let refusal = finalized
+                .cleanup
+                .into_retained()
+                .expect("a refused cleanup must retain its exact root");
 
-            assert_eq!(
-                error,
-                Error::Cleanup {
-                    path: path.clone(),
-                    detail: "the cleanup witness refused removal".to_owned(),
-                }
-            );
+            assert_eq!(refusal.path, path);
+            assert_eq!(refusal.retained.to_string(), path.display().to_string());
+            assert_eq!(refusal.detail, "the cleanup witness refused removal");
             assert!(
                 path.exists(),
                 "a refused cleanup must leave the exact reported path"
             );
         }
 
+        #[cfg(unix)]
+        #[test]
+        fn refuses_to_report_a_root_deleted_before_cleanup_refusal() {
+            let parent = tempfile::tempdir().expect("the fixture parent must exist");
+            let owned = owned_fixture(parent.path());
+            let path = owned.path().to_path_buf();
+
+            let error =
+                finalize_owned_result_with(owned, Ok(()), Box::new(delete_then_refuse_cleanup))
+                    .expect_err("an absent root cannot become retained evidence");
+
+            assert_eq!(error.class(), FailureClass::Repository);
+            assert_eq!(
+                error.to_string(),
+                "cleanup refused: entity not found, but the invocation-owned output root is \
+                 absent"
+            );
+            assert!(error.terminal_report().is_none());
+            assert!(matches!(&error, Error::CleanupUnverified { .. }));
+            if let Error::CleanupUnverified { refusal, reason } = &error {
+                assert_eq!(refusal.kind(), io::ErrorKind::NotFound);
+                assert_eq!(reason, &CleanupRetentionReason::Missing);
+            }
+            assert!(!path.exists());
+            assert!(!error.to_string().contains(&path.display().to_string()));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_to_report_a_file_replacing_the_owned_root() {
+            let parent = tempfile::tempdir().expect("the fixture parent must exist");
+            let owned = owned_fixture(parent.path());
+            let path = owned.path().to_path_buf();
+
+            let error =
+                finalize_owned_result_with(owned, Ok(()), Box::new(replace_then_refuse_cleanup))
+                    .expect_err("a replacement file cannot become retained evidence");
+
+            assert_eq!(error.class(), FailureClass::Repository);
+            assert_eq!(
+                error.to_string(),
+                "cleanup refused: not a directory, but the invocation-owned output root is a \
+                 regular file, not the retained directory"
+            );
+            assert!(error.terminal_report().is_none());
+            assert!(matches!(&error, Error::CleanupUnverified { .. }));
+            if let Error::CleanupUnverified { refusal, reason } = &error {
+                assert_eq!(refusal.kind(), io::ErrorKind::NotADirectory);
+                assert_eq!(
+                    reason,
+                    &CleanupRetentionReason::WrongType {
+                        actual: "regular file",
+                    }
+                );
+            }
+            assert_eq!(
+                fs::read(&path).expect("the replacement must remain readable"),
+                b"foreign replacement"
+            );
+            assert!(!error.to_string().contains(&path.display().to_string()));
+            fs::remove_file(path).expect("the replacement fixture must be removable");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_to_name_a_deleted_root_beside_a_primary_refusal() {
+            let parent = tempfile::tempdir().expect("the fixture parent must exist");
+            let owned = owned_fixture(parent.path());
+            let path = owned.path().to_path_buf();
+            let primary = Error::Preflight {
+                source: snapshot::Error::Git {
+                    source: command::Error::Spawn {
+                        arguments: vec!["status".to_owned()],
+                        detail: "the nested git witness refused".to_owned(),
+                    },
+                },
+            };
+
+            let error = finalize_owned_result_with::<()>(
+                owned,
+                Err(primary.clone()),
+                Box::new(delete_then_refuse_cleanup),
+            )
+            .expect_err("neither refusal may name the deleted root");
+
+            assert_eq!(error.class(), FailureClass::Repository);
+            assert_eq!(
+                error.to_string(),
+                "the invocation failed and cleanup refused: entity not found; the \
+                 invocation-owned output root is absent"
+            );
+            let source = error.source().expect("the primary must remain the source");
+            assert_eq!(source.to_string(), primary.to_string());
+            let outer: &dyn error::Error = &error;
+            assert!(!ptr::eq(outer, source));
+            assert!(source.source().is_none());
+            assert_eq!(
+                [error.to_string(), source.to_string()],
+                [
+                    "the invocation failed and cleanup refused: entity not found; the \
+                     invocation-owned output root is absent"
+                        .to_owned(),
+                    "git status could not run: the nested git witness refused".to_owned(),
+                ]
+            );
+            assert!(error.terminal_report().is_none());
+            assert!(matches!(&error, Error::CleanupAfterUnverified { .. }));
+            if let Error::CleanupAfterUnverified { failure } = &error {
+                assert_eq!(failure.refusal().kind(), io::ErrorKind::NotFound);
+                assert_eq!(failure.reason(), &CleanupRetentionReason::Missing);
+                assert_eq!(failure.primary().class(), primary.class());
+            }
+            assert!(!error.to_string().contains(&path.display().to_string()));
+            assert!(!path.exists());
+        }
+
         #[test]
         fn retains_a_precompletion_refusal_when_cleanup_also_refuses() {
             let parent = tempfile::tempdir().expect("the fixture parent must exist");
-            let owned = Builder::new()
-                .tempdir_in(parent.path())
-                .expect("the owned root must exist");
+            let owned = owned_fixture(parent.path());
             let path = owned.path().to_path_buf();
             let primary = Error::Preflight {
                 source: snapshot::Error::Git {
@@ -5998,11 +6863,62 @@ fn main() {
         }
 
         #[test]
+        fn combines_a_retained_path_construction_refusal_with_cleanup() {
+            let error = finalized_result(
+                PathBuf::from("relative"),
+                Ok(()),
+                CleanupAttempt::Refused {
+                    source: io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+                    retention: Ok(()),
+                },
+            )
+            .expect_err("a relative retained root must fail closed");
+
+            let failure = error
+                .cleanup_failure()
+                .expect("the retained-path refusal must remain combined");
+            assert_eq!(failure.path(), PathBuf::from("relative"));
+            assert_eq!(failure.detail(), "denied");
+            assert_eq!(failure.primary().class(), FailureClass::Repository);
+            assert_eq!(
+                failure.primary().to_string(),
+                "the directory relative is not a usable absolute path"
+            );
+            assert!(error.terminal_report().is_none());
+        }
+
+        #[test]
+        fn attaches_a_retained_cleanup_refusal_to_the_terminal_report() {
+            let parent = tempfile::tempdir().expect("the fixture parent must exist");
+            let owned = owned_fixture(parent.path());
+            let path = owned.path().to_path_buf();
+            let finalized = finalize_owned_result_with(owned, Ok(()), Box::new(refuse_cleanup))
+                .expect("cleanup refusal must retain terminal inputs");
+            let report = Report {
+                events: "terminal evidence\n".to_owned(),
+                summary: "terminal summary\n".to_owned(),
+                status: ExitStatus::Success,
+            };
+
+            let error = finalize_terminal_report(finalized.cleanup, report)
+                .expect_err("retained cleanup must fail with terminal evidence");
+
+            assert!(matches!(&error, Error::Cleanup { path: actual, .. } if actual == &path));
+            let terminal = error
+                .terminal_report()
+                .expect("cleanup refusal must expose terminal evidence");
+            assert_eq!(terminal.events, "terminal evidence\n");
+            assert_eq!(terminal.summary, "terminal summary\n");
+            assert_eq!(
+                terminal.status,
+                ExitStatus::Failed(FailureClass::Repository)
+            );
+        }
+
+        #[test]
         fn returns_the_success_only_after_one_successful_cleanup() {
             let parent = tempfile::tempdir().expect("the fixture parent must exist");
-            let owned = Builder::new()
-                .tempdir_in(parent.path())
-                .expect("the owned root must exist");
+            let owned = owned_fixture(parent.path());
             let path = owned.path().to_path_buf();
             let calls = Cell::<u8>::new(0);
 
@@ -6017,20 +6933,26 @@ fn main() {
             .expect("successful phases and cleanup must finalize");
 
             assert_eq!(finalized.value, "report");
-            assert_eq!(finalized.removed, path);
+            let removed = finalized
+                .cleanup
+                .into_removed()
+                .expect("successful cleanup must record a removed root");
+            assert_eq!(removed, path);
             assert_eq!(calls.get(), 1);
             assert!(
                 !path.exists(),
                 "the successful cleanup must remove the root"
             );
+            assert!(matches!(
+                CleanupEvidence::Removed { path }.into_retained(),
+                Err(CleanupEvidence::Removed { .. })
+            ));
         }
 
         #[test]
         fn returns_the_primary_only_after_one_successful_cleanup() {
             let parent = tempfile::tempdir().expect("the fixture parent must exist");
-            let owned = Builder::new()
-                .tempdir_in(parent.path())
-                .expect("the owned root must exist");
+            let owned = owned_fixture(parent.path());
             let path = owned.path().to_path_buf();
             let calls = Cell::<u8>::new(0);
             let primary = Error::Directory {
@@ -6071,15 +6993,18 @@ fn main() {
                 Error::Cleanup {
                     path: "/owned/cleanup".into(),
                     detail: "cleanup refused".to_owned(),
+                    report: Box::new(Report {
+                        events: String::new(),
+                        summary: String::new(),
+                        status: ExitStatus::Failed(FailureClass::Repository),
+                    }),
                 },
                 recursive,
             ];
 
             for primary in primaries {
                 let parent = tempfile::tempdir().expect("the fixture parent must exist");
-                let owned = Builder::new()
-                    .tempdir_in(parent.path())
-                    .expect("the owned root must exist");
+                let owned = owned_fixture(parent.path());
 
                 let error = finalize_owned_result_with::<()>(
                     owned,
@@ -6089,34 +7014,63 @@ fn main() {
                 .expect_err("cleanup failures must not nest recursively");
 
                 assert_eq!(error, primary);
+
+                let unverified = cleanup_after_unverified_failure(
+                    CleanupRefusal::from_error(&io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "refused",
+                    )),
+                    CleanupRetentionReason::Missing,
+                    primary.clone(),
+                );
+                assert_eq!(unverified, primary);
             }
         }
 
         #[test]
-        fn suppresses_rendering_when_cleanup_refuses() {
+        fn permits_rendering_only_after_cleanup_refuses() {
             let parent = tempfile::tempdir().expect("the fixture parent must exist");
-            let owned = Builder::new()
-                .tempdir_in(parent.path())
-                .expect("the owned root must exist");
-            let rendered = Cell::new(false);
+            let owned = owned_fixture(parent.path());
+            let cleanup_complete = Cell::new(false);
 
-            let result = finalize_owned_result_with(owned, Ok(()), Box::new(refuse_cleanup))
-                .map(|_finalized| rendered.set(true));
+            let finalized = finalize_owned_result_with(
+                owned,
+                Ok(()),
+                Box::new(|root| {
+                    cleanup_complete.set(true);
+                    refuse_cleanup(root)
+                }),
+            )
+            .expect("a cleanup-only refusal must retain the completed value");
 
-            assert!(matches!(result, Err(Error::Cleanup { .. })));
-            assert!(
-                !rendered.get(),
-                "rendering must follow successful cleanup only"
-            );
+            assert!(cleanup_complete.get());
+            assert!(finalized.cleanup.removed_path().is_none());
+            assert!(matches!(
+                finalized.cleanup.into_removed(),
+                Err(CleanupEvidence::Retained(_))
+            ));
         }
     }
 
     mod terminalize {
         use crate::evidence::RunTermination;
+        use crate::failure::FailureClass;
         use crate::pipeline::{
-            Error, finalize_owned_result, owned_root, terminal_termination, terminalize,
+            Error, finalize_owned_result, finalize_owned_result_with, owned_root,
+            terminal_termination, terminalize,
         };
         use crate::process::{Cancellation, materialize_cancellation_poison};
+        use std::fs;
+        use std::io;
+
+        /// Retains one owned root while reporting a cleanup refusal.
+        fn refuse_cleanup(root: tempfile::TempDir) -> io::Result<()> {
+            drop(root.keep());
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "terminal cleanup refused",
+            ))
+        }
 
         #[test]
         fn maps_the_closed_cancellation_states_without_relabeling_fail_fast() {
@@ -6158,7 +7112,11 @@ fn main() {
 
             assert_eq!(terminalized.value, "complete");
             assert_eq!(terminalized.termination, RunTermination::Completed);
-            assert!(!terminalized.removed.exists());
+            let path = terminalized
+                .cleanup
+                .into_removed()
+                .expect("successful cleanup must remain removed");
+            assert!(!path.exists());
             assert!(cancellation.interrupted());
         }
 
@@ -6169,7 +7127,11 @@ fn main() {
             materialize_cancellation_poison(&cancellation);
             let finalized = finalize_owned_result(owned, Ok(()))
                 .expect("cleanup must complete before terminalization");
-            let removed = finalized.removed.clone();
+            let removed = finalized
+                .cleanup
+                .removed_path()
+                .expect("successful cleanup must remain removed")
+                .to_path_buf();
 
             let error = terminalize(finalized, &cancellation)
                 .expect_err("poisoned cancellation must refuse terminal evidence");
@@ -6181,6 +7143,56 @@ fn main() {
                 }
             );
             assert!(!removed.exists());
+        }
+
+        #[test]
+        fn keeps_a_post_snapshot_interrupt_out_of_retained_evidence() {
+            let owned = owned_root().expect("the invocation root must build");
+            let path = owned.path().to_path_buf();
+            let cancellation = Cancellation::new();
+            let finalized =
+                finalize_owned_result_with(owned, Ok("complete"), Box::new(refuse_cleanup))
+                    .expect("the retained value must remain terminalizable");
+
+            let terminalized =
+                terminalize(finalized, &cancellation).expect("open cancellation must terminalize");
+            cancellation.interrupt();
+
+            assert_eq!(terminalized.value, "complete");
+            assert_eq!(terminalized.termination, RunTermination::Completed);
+            let refusal = terminalized
+                .cleanup
+                .into_retained()
+                .expect("cleanup refusal must remain retained");
+            assert_eq!(refusal.path, path);
+            assert!(cancellation.interrupted());
+            fs::remove_dir_all(path).expect("the retained fixture root must be removable");
+        }
+
+        #[test]
+        fn combines_poisoned_terminalization_with_retained_cleanup() {
+            let owned = owned_root().expect("the invocation root must build");
+            let path = owned.path().to_path_buf();
+            let cancellation = Cancellation::new();
+            materialize_cancellation_poison(&cancellation);
+            let finalized = finalize_owned_result_with(owned, Ok(()), Box::new(refuse_cleanup))
+                .expect("the retained value must reach terminalization");
+
+            let error = terminalize(finalized, &cancellation)
+                .expect_err("poisoned cancellation must fail closed beside cleanup");
+
+            let failure = error
+                .cleanup_failure()
+                .expect("the poisoned cleanup refusal must remain combined");
+            assert_eq!(failure.path(), path);
+            assert_eq!(failure.detail(), "terminal cleanup refused");
+            assert_eq!(failure.primary().class(), FailureClass::Tooling);
+            assert_eq!(
+                failure.primary().to_string(),
+                "the invocation cancellation authority is poisoned"
+            );
+            assert!(error.terminal_report().is_none());
+            fs::remove_dir_all(path).expect("the retained fixture root must be removable");
         }
     }
 }

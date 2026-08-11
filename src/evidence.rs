@@ -259,6 +259,16 @@ impl RunFinalization {
         }
     }
 
+    /// One exact root retained by a refused cleanup attempt.
+    #[inline]
+    #[must_use]
+    fn retained(termination: RunTermination, artifact: AbsolutePath) -> Self {
+        Self {
+            termination,
+            retained_artifacts: BTreeSet::from([artifact]),
+        }
+    }
+
     /// Constructs unreachable schema states for evidence-boundary tests.
     ///
     /// Production construction stays closed until the pipeline owner can
@@ -447,6 +457,22 @@ impl Run {
     #[must_use]
     pub(crate) fn after_cleanup(mut self, termination: RunTermination) -> Self {
         self.finalization = RunFinalization::removed(termination);
+        self
+    }
+
+    /// Attaches one root proven retained by a refused cleanup attempt.
+    ///
+    /// This boundary admits exactly one presentation path. Descriptor,
+    /// root-token, reader, child, and budget authority stay with the
+    /// invocation owner.
+    #[inline]
+    #[must_use]
+    pub(crate) fn after_cleanup_refusal(
+        mut self,
+        termination: RunTermination,
+        retained: AbsolutePath,
+    ) -> Self {
+        self.finalization = RunFinalization::retained(termination, retained);
         self
     }
 
@@ -1834,6 +1860,31 @@ mod tests {
                  \"schema_version\":2,\"selector\":\"HEAD\",\
                  \"selector_kind\":\"current-change\",\"task_count\":0,\
                  \"tasks\":[],\"termination\":\"completed\",\
+                 \"tools\":[{\"name\":\"rustc\",\"version\":\"1.97.0\"}],\
+                 \"verdict\":\"empty_selection\"}\n"
+            );
+        }
+
+        #[test]
+        fn cleanup_refusal_renders_exactly_one_retained_root() {
+            let retained =
+                AbsolutePath::parse("/tmp/retained").expect("the fixture path must parse");
+            let rendered = run("HEAD", 'a', &[])
+                .after_cleanup_refusal(RunTermination::Interrupted, retained)
+                .render()
+                .expect("the retained fixture evidence composes");
+
+            assert_eq!(
+                rendered,
+                "{\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                 \"event\":\"run_summary\",\"fail_fast\":false,\
+                 \"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                 \"jobs\":4,\"mode\":\"test\",\"retained_artifacts\":[\
+                 \"/tmp/retained\"],\
+                 \"run_id\":\"4d5e81416bb13da36160d8245aa4d4a8\",\
+                 \"schema_version\":2,\"selector\":\"HEAD\",\
+                 \"selector_kind\":\"current-change\",\"task_count\":0,\
+                 \"tasks\":[],\"termination\":\"interrupted\",\
                  \"tools\":[{\"name\":\"rustc\",\"version\":\"1.97.0\"}],\
                  \"verdict\":\"empty_selection\"}\n"
             );

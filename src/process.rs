@@ -72,7 +72,7 @@ use std::thread;
 use rustix::fd::OwnedFd;
 #[cfg(unix)]
 use rustix::fs::{
-    AtFlags, FileType, Mode, OFlags, Stat, fchmod, fstat, lstat, major, minor, mkdirat, open,
+    AtFlags, CWD, FileType, Mode, OFlags, Stat, fchmod, fstat, lstat, major, minor, mkdirat, open,
     openat, statat, unlinkat,
 };
 #[cfg(unix)]
@@ -829,6 +829,177 @@ struct ArtifactIdentity {
     inode: u64,
     /// The owning user identifier.
     owner: u32,
+}
+
+/// One immutable invocation-root identity retained across cleanup.
+#[derive(Debug)]
+pub(crate) struct OwnedRootIdentity {
+    /// The open descriptor pinning the original filesystem object.
+    #[cfg(unix)]
+    directory: OwnedFd,
+    /// The exact device, inode, and owner captured before cleanup.
+    #[cfg(unix)]
+    identity: ArtifactIdentity,
+    /// The exact owner-only mode captured before cleanup.
+    #[cfg(unix)]
+    mode: u32,
+}
+
+/// Why a refused cleanup cannot prove that its original root remains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OwnedRootRetentionError {
+    /// The lexical root no longer exists.
+    #[cfg(unix)]
+    Missing,
+    /// The lexical root resolves to another filesystem object.
+    #[cfg(unix)]
+    Replaced,
+    /// The lexical root has another filesystem kind.
+    #[cfg(unix)]
+    WrongType {
+        /// The observed filesystem kind.
+        actual: &'static str,
+    },
+    /// The lexical root has another owner.
+    #[cfg(unix)]
+    WrongOwner {
+        /// The effective user captured before cleanup.
+        expected: u32,
+        /// The owner observed after cleanup refused.
+        actual: u32,
+    },
+    /// The lexical root no longer has its exact owner-only mode.
+    #[cfg(unix)]
+    WrongMode {
+        /// The owner-only mode captured before cleanup.
+        expected: u32,
+        /// The mode observed after cleanup refused.
+        actual: u32,
+    },
+    /// Root revalidation itself refused.
+    #[cfg(unix)]
+    Inspection {
+        /// The rendered operating-system refusal.
+        detail: String,
+    },
+    /// This platform cannot prove retained lexical-entry identity.
+    #[cfg(not(unix))]
+    UnsupportedPlatform,
+}
+
+impl OwnedRootIdentity {
+    /// Captures one no-follow descriptor and its complete root invariants.
+    #[cfg(unix)]
+    pub(crate) fn capture(path: &Path) -> Result<Self, ArtifactCause> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        open(path, flags, Mode::empty())
+            .map_err(|source| root_open_cause(path, source))
+            .and_then(|directory| verify_cloexec(&directory, path).map(|()| directory))
+            .and_then(|directory| {
+                fstat(&directory)
+                    .map_err(root_inspection_cause)
+                    .map(|stat| (directory, stat))
+            })
+            .and_then(|(directory, stat)| {
+                verify_directory(path, &stat, u32::from(ARTIFACT_DIRECTORY_MODE))
+                    .map(|()| (directory, stat))
+            })
+            .map(|(directory, stat)| Self {
+                directory,
+                identity: artifact_identity(&stat),
+                mode: artifact_mode(&stat),
+            })
+    }
+
+    /// Retains a portable fail-closed marker when Unix proof is unavailable.
+    #[cfg(not(unix))]
+    pub(crate) const fn capture(_path: &Path) -> Result<Self, ArtifactCause> {
+        Ok(Self {})
+    }
+
+    /// Revalidates the no-follow lexical entry against the pinned root.
+    #[cfg(unix)]
+    #[expect(
+        clippy::return_and_then,
+        reason = "the flat result chain keeps every retention transition injectable and branch-free"
+    )]
+    pub(crate) fn revalidate(&self, path: &Path) -> Result<(), OwnedRootRetentionError> {
+        fstat(&self.directory)
+            .map_err(root_retention_inspection)
+            .and_then(|pinned| revalidate_root_stat(self, &pinned))
+            .and_then(|()| observed_root_stat(statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW)))
+            .and_then(|observed| revalidate_root_stat(self, &observed).map(|()| observed))
+            .and_then(|observed| {
+                if artifact_identity(&observed) == self.identity {
+                    Ok(())
+                } else {
+                    Err(OwnedRootRetentionError::Replaced)
+                }
+            })
+    }
+
+    /// Refuses unprovable retention rather than weakening the contract.
+    #[cfg(not(unix))]
+    pub(crate) const fn revalidate(&self, _path: &Path) -> Result<(), OwnedRootRetentionError> {
+        Err(OwnedRootRetentionError::UnsupportedPlatform)
+    }
+}
+
+/// Adapts one descriptor inspection refusal while capturing root authority.
+#[cfg(unix)]
+fn root_inspection_cause(source: Errno) -> ArtifactCause {
+    ArtifactCause::Io {
+        operation: "inspect invocation root",
+        detail: source.to_string(),
+    }
+}
+
+/// Adapts one descriptor inspection refusal while revalidating root authority.
+#[cfg(unix)]
+fn root_retention_inspection(source: Errno) -> OwnedRootRetentionError {
+    OwnedRootRetentionError::Inspection {
+        detail: source.to_string(),
+    }
+}
+
+/// Classifies one no-follow lexical-root inspection.
+#[cfg(unix)]
+fn observed_root_stat(observed: Result<Stat, Errno>) -> Result<Stat, OwnedRootRetentionError> {
+    match observed {
+        Ok(stat) => Ok(stat),
+        Err(Errno::NOENT) => Err(OwnedRootRetentionError::Missing),
+        Err(source) => Err(OwnedRootRetentionError::Inspection {
+            detail: source.to_string(),
+        }),
+    }
+}
+
+/// Verifies one root snapshot against every captured invariant.
+#[cfg(unix)]
+fn revalidate_root_stat(
+    expected: &OwnedRootIdentity,
+    actual: &Stat,
+) -> Result<(), OwnedRootRetentionError> {
+    let actual_kind = FileType::from_raw_mode(actual.st_mode);
+    if actual_kind != FileType::Directory {
+        return Err(OwnedRootRetentionError::WrongType {
+            actual: artifact_kind(actual_kind),
+        });
+    }
+    if actual.st_uid != expected.identity.owner {
+        return Err(OwnedRootRetentionError::WrongOwner {
+            expected: expected.identity.owner,
+            actual: actual.st_uid,
+        });
+    }
+    let mode = artifact_mode(actual);
+    if mode != expected.mode {
+        return Err(OwnedRootRetentionError::WrongMode {
+            expected: expected.mode,
+            actual: mode,
+        });
+    }
+    Ok(())
 }
 
 /// One unforgeable root-instance identity.
@@ -5903,6 +6074,112 @@ mod tests {
             directory: env::temp_dir(),
             environment: Vec::new(),
             stdout_capture: super::StdoutCapture::Diagnostic,
+        }
+    }
+
+    #[cfg(unix)]
+    mod owned_root_identity {
+        use crate::process::{
+            ArtifactCause, OwnedRootIdentity, OwnedRootRetentionError, observed_root_stat,
+            revalidate_root_stat, root_inspection_cause, root_retention_inspection,
+        };
+        use rustix::fs::fstat;
+        use rustix::io::Errno;
+        use std::fs::{self, File};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fn captured_root() -> (tempfile::TempDir, OwnedRootIdentity) {
+            let directory = tempfile::tempdir().expect("the root must exist");
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                .expect("the root must be owner-only");
+            let identity = OwnedRootIdentity::capture(directory.path())
+                .expect("the root identity must be captured");
+            (directory, identity)
+        }
+
+        #[test]
+        fn classifies_capture_and_inspection_refusals() {
+            let parent = tempfile::tempdir().expect("the fixture parent must exist");
+            let missing = parent.path().join("missing");
+
+            let capture = OwnedRootIdentity::capture(&missing)
+                .expect_err("a missing root cannot yield identity authority");
+            let inspection = root_inspection_cause(Errno::BADF);
+            let retention = root_retention_inspection(Errno::BADF);
+
+            assert!(matches!(capture, ArtifactCause::Io { .. }));
+            assert!(matches!(inspection, ArtifactCause::Io { .. }));
+            assert!(matches!(
+                retention,
+                OwnedRootRetentionError::Inspection { .. }
+            ));
+        }
+
+        #[test]
+        fn classifies_every_root_stat_invariant() {
+            let (directory, identity) = captured_root();
+            let actual = fstat(&identity.directory).expect("the pinned root must be inspectable");
+            assert_eq!(revalidate_root_stat(&identity, &actual), Ok(()));
+
+            let file_path = directory.path().join("regular");
+            let file = File::create(file_path).expect("the regular-file fixture must exist");
+            let regular = fstat(&file).expect("the regular file must be inspectable");
+            assert!(matches!(
+                revalidate_root_stat(&identity, &regular),
+                Err(OwnedRootRetentionError::WrongType {
+                    actual: "regular file"
+                })
+            ));
+
+            let mut wrong_owner = actual;
+            wrong_owner.st_uid = wrong_owner.st_uid.wrapping_add(1);
+            assert!(matches!(
+                revalidate_root_stat(&identity, &wrong_owner),
+                Err(OwnedRootRetentionError::WrongOwner { .. })
+            ));
+
+            let mut wrong_mode = actual;
+            wrong_mode.st_mode ^= 0o100;
+            assert!(matches!(
+                revalidate_root_stat(&identity, &wrong_mode),
+                Err(OwnedRootRetentionError::WrongMode { .. })
+            ));
+        }
+
+        #[test]
+        fn classifies_lexical_inspection_and_replacement() {
+            let (directory, identity) = captured_root();
+            let actual = fstat(&identity.directory).expect("the pinned root must be inspectable");
+
+            observed_root_stat(Ok(actual)).expect("a captured stat must remain accepted");
+            assert!(matches!(
+                observed_root_stat(Err(Errno::NOENT)),
+                Err(OwnedRootRetentionError::Missing)
+            ));
+            assert!(matches!(
+                observed_root_stat(Err(Errno::BADF)),
+                Err(OwnedRootRetentionError::Inspection { .. })
+            ));
+            assert_eq!(identity.revalidate(directory.path()), Ok(()));
+
+            let parent = tempfile::tempdir().expect("the fixture parent must exist");
+            let root = parent.path().join("root");
+            let replacement = parent.path().join("replacement");
+            fs::create_dir_all(&root).expect("the original root must exist");
+            fs::create_dir_all(&replacement).expect("the replacement root must exist");
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+                .expect("the original root must be owner-only");
+            fs::set_permissions(&replacement, fs::Permissions::from_mode(0o700))
+                .expect("the replacement root must be owner-only");
+            let replacement_identity =
+                OwnedRootIdentity::capture(&root).expect("the original identity must be captured");
+            fs::remove_dir(&root).expect("the original lexical root must be removed");
+            fs::rename(&replacement, &root).expect("the distinct root must replace it");
+
+            assert_eq!(
+                replacement_identity.revalidate(&root),
+                Err(OwnedRootRetentionError::Replaced)
+            );
         }
     }
 
