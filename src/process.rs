@@ -3536,22 +3536,8 @@ impl CancellableChildExecution {
 #[derive(Debug)]
 pub(crate) struct CancelledChild {
     /// The exact request admitted at the cancellable boundary.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the artifact successor will project retained cancellation evidence"
-        )
-    )]
     request: ChildRequest,
     /// The sole constructively valid cancellation transition.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the artifact successor will project retained cancellation evidence"
-        )
-    )]
     state: CancelledChildState,
 }
 
@@ -3561,13 +3547,6 @@ enum CancelledChildState {
     /// Cancellation refused the child before spawn.
     BeforeStart,
     /// Cancellation stopped the admitted child after constructive reap.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the artifact successor will project retained cancellation evidence"
-        )
-    )]
     StartedAndReaped(ChildResult),
 }
 
@@ -3603,7 +3582,6 @@ impl CancelledChild {
     }
 
     /// The exact request admitted at the cancellable boundary.
-    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) const fn request(&self) -> &ChildRequest {
@@ -3611,7 +3589,6 @@ impl CancelledChild {
     }
 
     /// The exact reaped child, absent only when cancellation prevented start.
-    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) const fn child(&self) -> Option<&ChildResult> {

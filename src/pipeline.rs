@@ -76,9 +76,10 @@ use crate::model::selector::{self, ResolvedChange, Selector};
 use crate::model::task::{self, JobLimit, RunSummary, Task, TaskId, TaskOutcome, TerminalState};
 use crate::plan::{self, CoveragePlan, Plan, plan_default, task_root_name};
 use crate::process::{
-    ArtifactCause, Cancellation, CancellationCause, CancellationSnapshot, ChildRequest, Completion,
-    Executor, OwnedRootIdentity, OwnedRootRetentionError, ProcessArtifactExecutor, ProcessExecutor,
-    StdoutCapture, cargo_environment,
+    ArtifactCause, Cancellation, CancellationCause, CancellationSnapshot, CancelledChild,
+    ChildExecution, ChildRequest, ChildResult, Completion, Executor, OwnedRootIdentity,
+    OwnedRootRetentionError, ProcessArtifactExecutor, ProcessExecutor, StdoutCapture,
+    cargo_environment, execute_cancellable,
 };
 use crate::scheduler::{RunnerFailure, TaskRunner, run_all_with_cancellation};
 use crate::source::config::{BUILTIN_KEYS, BUILTIN_NAMES, Configuration};
@@ -92,6 +93,7 @@ use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tempfile::TempDir;
 
 /// The prefix of every invocation-owned output root.
@@ -222,6 +224,109 @@ impl fmt::Display for CleanupRefusal {
     }
 }
 
+/// Why one pipeline-owned pre-plan child stopped.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the pre-plan cancellation cause is closed by the invocation authority"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrePlanCancellationCause {
+    /// Fail-fast cancellation closed child admission.
+    FailFast,
+    /// Caller interruption closed child admission.
+    Interrupt,
+    /// Cancellation registration poison forced fail-closed admission.
+    Poisoned,
+}
+
+impl fmt::Display for PrePlanCancellationCause {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FailFast => write!(f, "fail-fast cancellation"),
+            Self::Interrupt => write!(f, "interruption"),
+            Self::Poisoned => write!(f, "poisoned cancellation authority"),
+        }
+    }
+}
+
+/// Exact shared evidence from one cancelled pipeline-owned pre-plan child.
+///
+/// Clones share one affine process evidence object. Public callers can inspect
+/// its exact request and optional constructively reaped child, but cannot
+/// construct or pair cancellation evidence independently.
+#[derive(Debug, Clone)]
+pub struct PrePlanCancellation {
+    /// The exact cause observed immediately after the lifecycle returned.
+    cause: PrePlanCancellationCause,
+    /// The sole process-owned cancellation evidence object.
+    evidence: Arc<CancelledChild>,
+}
+
+impl PrePlanCancellation {
+    /// Binds one cancelled child to the immediate post-lifecycle snapshot.
+    #[expect(
+        clippy::unreachable,
+        reason = "the cancelled lifecycle constructively proves that cancellation is closed"
+    )]
+    fn new(evidence: CancelledChild, snapshot: CancellationSnapshot) -> Self {
+        let cause = match snapshot {
+            CancellationSnapshot::Requested(CancellationCause::FailFast) => {
+                PrePlanCancellationCause::FailFast
+            }
+            CancellationSnapshot::Requested(CancellationCause::Interrupt) => {
+                PrePlanCancellationCause::Interrupt
+            }
+            CancellationSnapshot::Poisoned => PrePlanCancellationCause::Poisoned,
+            CancellationSnapshot::Open => {
+                unreachable!("cancelled child evidence requires closed cancellation")
+            }
+        };
+        Self {
+            cause,
+            evidence: Arc::new(evidence),
+        }
+    }
+
+    /// The exact typed cause observed for this cancellation.
+    #[inline]
+    #[must_use]
+    pub const fn cause(&self) -> PrePlanCancellationCause {
+        self.cause
+    }
+
+    /// The exact request admitted to the cancellable child boundary.
+    #[inline]
+    #[must_use]
+    pub fn request(&self) -> &ChildRequest {
+        self.evidence.request()
+    }
+
+    /// The constructively reaped child, absent only before start.
+    #[inline]
+    #[must_use]
+    pub fn child(&self) -> Option<&ChildResult> {
+        self.evidence.child()
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "inequality is exactly the negation of shared cancellation-evidence identity"
+)]
+impl PartialEq for PrePlanCancellation {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cause == other.cause && Arc::ptr_eq(&self.evidence, &other.evidence)
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the marker methods add no behavior to cancellation-evidence identity"
+)]
+impl Eq for PrePlanCancellation {}
+
 /// One failure while running the pipeline.
 #[expect(
     clippy::error_impl_error,
@@ -302,6 +407,11 @@ pub enum Error {
     Tooling {
         /// The rendered probe failure.
         detail: String,
+    },
+    /// A pipeline-owned pre-plan child was cancelled with exact evidence.
+    PrePlanCancelled {
+        /// The shared affine cancellation evidence and typed cause.
+        failure: PrePlanCancellation,
     },
     /// The evidence could not be composed.
     Evidence {
@@ -384,6 +494,8 @@ enum PrimaryFailureKind {
     Postflight(postflight::Error),
     /// Tooling refused without a typed source.
     Tooling(String),
+    /// A pipeline-owned pre-plan child was cancelled.
+    PrePlanCancelled(PrePlanCancellation),
     /// Evidence composition refused.
     Evidence(evidence::Error),
     /// An invocation-root capability refused after root creation.
@@ -432,7 +544,9 @@ impl Error {
             Self::Mutation { source } => source.class(),
             Self::CoverageReports { source } | Self::MutationReports { source } => source.class,
             Self::Postflight { source } => source.class(),
-            Self::Tooling { .. } | Self::Evidence { .. } => FailureClass::Tooling,
+            Self::Tooling { .. } | Self::PrePlanCancelled { .. } | Self::Evidence { .. } => {
+                FailureClass::Tooling
+            }
             Self::OwnedRoot { .. }
             | Self::Cleanup { .. }
             | Self::CleanupUnverified { .. }
@@ -469,6 +583,7 @@ impl Error {
             | Self::MutationReports { .. }
             | Self::Postflight { .. }
             | Self::Tooling { .. }
+            | Self::PrePlanCancelled { .. }
             | Self::Evidence { .. }
             | Self::OwnedRoot { .. }
             | Self::CleanupUnverified { .. }
@@ -497,6 +612,7 @@ impl Error {
             | Self::MutationReports { .. }
             | Self::Postflight { .. }
             | Self::Tooling { .. }
+            | Self::PrePlanCancelled { .. }
             | Self::Evidence { .. }
             | Self::OwnedRoot { .. }
             | Self::Cleanup { .. }
@@ -525,6 +641,7 @@ impl PrimaryFailure {
             Error::MutationReports { source } => PrimaryFailureKind::MutationReports(source),
             Error::Postflight { source } => PrimaryFailureKind::Postflight(source),
             Error::Tooling { detail } => PrimaryFailureKind::Tooling(detail),
+            Error::PrePlanCancelled { failure } => PrimaryFailureKind::PrePlanCancelled(failure),
             Error::Evidence { source } => PrimaryFailureKind::Evidence(source),
             Error::OwnedRoot { detail } => PrimaryFailureKind::OwnedRoot(detail),
             Error::Directory { directory } => PrimaryFailureKind::Directory(directory),
@@ -554,9 +671,9 @@ impl PrimaryFailure {
             PrimaryFailureKind::CoverageReports(source)
             | PrimaryFailureKind::MutationReports(source) => source.class,
             PrimaryFailureKind::Postflight(source) => source.class(),
-            PrimaryFailureKind::Tooling(_) | PrimaryFailureKind::Evidence(_) => {
-                FailureClass::Tooling
-            }
+            PrimaryFailureKind::Tooling(_)
+            | PrimaryFailureKind::PrePlanCancelled(_)
+            | PrimaryFailureKind::Evidence(_) => FailureClass::Tooling,
             PrimaryFailureKind::OwnedRoot(_) | PrimaryFailureKind::Directory(_) => {
                 FailureClass::Repository
             }
@@ -628,6 +745,12 @@ impl fmt::Display for PrimaryFailure {
             | PrimaryFailureKind::MutationReports(source) => write!(f, "{}", source.detail),
             PrimaryFailureKind::Postflight(source) => write!(f, "{source}"),
             PrimaryFailureKind::Tooling(detail) => write!(f, "{detail}"),
+            PrimaryFailureKind::PrePlanCancelled(failure) => write!(
+                f,
+                "the pre-plan child {} was cancelled after {}",
+                failure.request().rendered(),
+                failure.cause()
+            ),
             PrimaryFailureKind::Evidence(source) => write!(f, "{source}"),
             PrimaryFailureKind::OwnedRoot(detail) => write!(
                 f,
@@ -665,6 +788,12 @@ impl fmt::Display for Error {
             }
             Self::Postflight { source } => write!(f, "{source}"),
             Self::Tooling { detail } => write!(f, "{detail}"),
+            Self::PrePlanCancelled { failure } => write!(
+                f,
+                "the pre-plan child {} was cancelled after {}",
+                failure.request().rendered(),
+                failure.cause()
+            ),
             Self::Evidence { source } => write!(f, "{source}"),
             Self::OwnedRoot { detail } => write!(
                 f,
@@ -720,6 +849,7 @@ impl error::Error for Error {
             | Self::MutationReports { .. }
             | Self::Postflight { .. }
             | Self::Tooling { .. }
+            | Self::PrePlanCancelled { .. }
             | Self::Evidence { .. }
             | Self::OwnedRoot { .. }
             | Self::Cleanup { .. }
@@ -1113,7 +1243,7 @@ where
             })
             .and_then(|(executor, selector, root, inputs)| {
                 prepared_run_inputs(
-                    preflight_tool_versions(request.mode, &executor, directory),
+                    preflight_tool_versions(request.mode, &executor, directory, cancellation),
                     absolute_directory(owned.path()),
                 )
                 .map(|(versions, owned_root)| {
@@ -1121,7 +1251,7 @@ where
                 })
             })
             .and_then(|(executor, selector, root, inputs, versions, owned_root)| {
-                build_configuration(&executor, directory).map(|configuration| {
+                build_configuration(&executor, directory, cancellation).map(|configuration| {
                     (
                         executor,
                         selector,
@@ -1165,23 +1295,29 @@ where
             )
             .and_then(
                 |(executor, selector, root, inputs, versions, owned_root, snapshot, change)| {
-                    discovered(&initial_git, &executor, directory, &root, &change).and_then(
-                        |discovery| {
-                            mode_summary(
-                                executor,
-                                &discovery,
-                                &versions,
-                                &root,
-                                &owned_root,
-                                snapshot,
-                                RunControl::new(request, cancellation),
-                            )
-                            .and_then(|summary| {
-                                stability(&initial_git, inputs)
-                                    .map(|stability| (selector, discovery, summary, stability))
-                            })
-                        },
+                    discovered(
+                        &initial_git,
+                        &executor,
+                        directory,
+                        &root,
+                        &change,
+                        cancellation,
                     )
+                    .and_then(|discovery| {
+                        mode_summary(
+                            executor,
+                            &discovery,
+                            &versions,
+                            &root,
+                            &owned_root,
+                            snapshot,
+                            RunControl::new(request, cancellation),
+                        )
+                        .and_then(|summary| {
+                            stability(&initial_git, inputs)
+                                .map(|stability| (selector, discovery, summary, stability))
+                        })
+                    })
                 },
             );
         finalize_owned_result_with(owned, result, cleanup_fn)
@@ -1571,6 +1707,7 @@ fn discovered<'runner>(
     directory: &Path,
     root: &AbsolutePath,
     change: &ResolvedChange,
+    cancellation: &Cancellation,
 ) -> Result<CapturedDiscovery<'runner>, Error> {
     let context = metadata::acquire(executor, directory, Path::new(&root.to_string()))
         .map_err(|source| Error::Workspace { source })?;
@@ -1578,23 +1715,25 @@ fn discovered<'runner>(
     let before = snapshot_tree(dispatch.before());
     let after = after_tree(dispatch.after());
     let snapshot = TreeSources::new(git, before, after);
-    configurations(executor, directory, &context.features).and_then(|configurations| {
-        let index = ModuleIndex::from_sources(
-            context.index.targets().cloned().collect(),
-            &|path| snapshot.before(path),
-            &|path| snapshot.after(path),
-            &|package| configurations.get(package),
-        )
-        .map_err(|source| Error::Workspace {
-            source: metadata::Error::Index { source },
-        })?;
-        discover(change.changes(), &index, &snapshot, &configurations)
-            .map_err(discovery_error)
-            .map(|discovery| CapturedDiscovery {
-                discovery,
-                snapshot,
-            })
-    })
+    configurations(executor, directory, &context.features, cancellation).and_then(
+        |configurations| {
+            let index = ModuleIndex::from_sources(
+                context.index.targets().cloned().collect(),
+                &|path| snapshot.before(path),
+                &|path| snapshot.after(path),
+                &|package| configurations.get(package),
+            )
+            .map_err(|source| Error::Workspace {
+                source: metadata::Error::Index { source },
+            })?;
+            discover(change.changes(), &index, &snapshot, &configurations)
+                .map_err(discovery_error)
+                .map(|discovery| CapturedDiscovery {
+                    discovery,
+                    snapshot,
+                })
+        },
+    )
 }
 
 /// Adapts one changed-target discovery refusal.
@@ -1824,6 +1963,7 @@ fn mutation_summary(
                 Path::new(&workspace_text),
                 Path::new(&owned.to_string()),
                 versions,
+                cancellation,
             )
             .map(|inventory| (executor, inventory))
         })
@@ -1899,7 +2039,13 @@ where
         )
         .map(ModeDispatch::Test)?,
         Mode::Coverage => {
-            let inventory = inventory(&executor, workspace_directory, owned_directory, versions)?;
+            let inventory = inventory(
+                &executor,
+                workspace_directory,
+                owned_directory,
+                versions,
+                control.cancellation,
+            )?;
             dispatch_mode(
                 executor, captured, &inventory, versions, workspace, owned, control,
             )?
@@ -1939,7 +2085,7 @@ where
     if discovery.targets().targets().next().is_none() {
         return Ok(Vec::new());
     }
-    inventory(&executor, directory, owned, versions).and_then(|inventory| {
+    inventory(&executor, directory, owned, versions, cancellation).and_then(|inventory| {
         verified_test(
             executor,
             directory,
@@ -2103,6 +2249,7 @@ fn inventory(
     directory: &Path,
     owned: &Path,
     versions: &ToolVersions,
+    cancellation: &Cancellation,
 ) -> Result<TestInventory, Error> {
     let pinned = versions
         .version(ToolName::CargoNextest)
@@ -2123,6 +2270,7 @@ fn inventory(
         arguments,
         cargo_environment(&owned.join("inventory")),
         StdoutCapture::Structured,
+        cancellation,
     )?;
     inventory::parse(&output, pinned).map_err(|source| Error::Inventory { source })
 }
@@ -2233,12 +2381,14 @@ fn absolute_directory(directory: &Path) -> Result<AbsolutePath, Error> {
 fn build_configuration(
     executor: &dyn Executor,
     directory: &Path,
+    cancellation: &Cancellation,
 ) -> Result<BuildConfiguration, Error> {
     let output = probe(
         executor,
         directory,
         "rustc",
         vec!["--print".to_owned(), "host-tuple".to_owned()],
+        cancellation,
     )?;
     let triple = TargetTriple::parse(output.trim()).map_err(|source| Error::Tooling {
         detail: format!("rustc reported an unusable host triple: {source}"),
@@ -2262,12 +2412,14 @@ fn configurations(
     executor: &dyn Executor,
     directory: &Path,
     features: &BTreeMap<PackageName, Vec<String>>,
+    cancellation: &Cancellation,
 ) -> Result<Configurations, Error> {
     let output = probe(
         executor,
         directory,
         "rustc",
         vec!["--print".to_owned(), "cfg".to_owned()],
+        cancellation,
     )?;
     let mut names: Vec<&str> = Vec::new();
     let mut pairs: Vec<(&str, &str)> = Vec::new();
@@ -2311,13 +2463,18 @@ fn configurations_from(
 }
 
 /// The pinned external-tool versions of IDEA Section 7.
-fn tool_versions(executor: &dyn Executor, directory: &Path) -> Result<ToolVersions, Error> {
+fn tool_versions(
+    executor: &dyn Executor,
+    directory: &Path,
+    cancellation: &Cancellation,
+) -> Result<ToolVersions, Error> {
     let compiler = version_token(
         executor,
         directory,
         "rustc",
         vec!["--version".to_owned()],
         "rustc",
+        cancellation,
     )?;
     let runner = version_token(
         executor,
@@ -2325,6 +2482,7 @@ fn tool_versions(executor: &dyn Executor, directory: &Path) -> Result<ToolVersio
         "cargo",
         vec!["nextest".to_owned(), "--version".to_owned()],
         "cargo-nextest",
+        cancellation,
     )?;
     Ok(pinned_versions(compiler, runner))
 }
@@ -2346,6 +2504,7 @@ fn pinned_versions(compiler: Version, runner: Version) -> ToolVersions {
 fn coverage_tool_versions(
     executor: &dyn Executor,
     directory: &Path,
+    cancellation: &Cancellation,
 ) -> Result<ToolVersions, Error> {
     let probes = vec![
         exact_tool_probe(
@@ -2354,6 +2513,7 @@ fn coverage_tool_versions(
             "rustc",
             vec!["--version".to_owned()],
             ToolName::Rustc,
+            cancellation,
         )?,
         exact_tool_probe(
             executor,
@@ -2361,6 +2521,7 @@ fn coverage_tool_versions(
             "cargo",
             vec!["nextest".to_owned(), "--version".to_owned()],
             ToolName::CargoNextest,
+            cancellation,
         )?,
         exact_tool_probe(
             executor,
@@ -2368,6 +2529,7 @@ fn coverage_tool_versions(
             "cargo",
             vec!["llvm-cov".to_owned(), "--version".to_owned()],
             ToolName::CargoLlvmCov,
+            cancellation,
         )?,
         exact_tool_probe(
             executor,
@@ -2380,6 +2542,7 @@ fn coverage_tool_versions(
                 "--version".to_owned(),
             ],
             ToolName::RustcBranchCoverage,
+            cancellation,
         )?,
     ];
     exact_tool_versions(probes, "coverage")
@@ -2396,6 +2559,7 @@ fn exact_tool_versions(probes: Vec<ToolProbe>, mode: &str) -> Result<ToolVersion
 fn mutation_tool_versions(
     executor: &dyn Executor,
     directory: &Path,
+    cancellation: &Cancellation,
 ) -> Result<ToolVersions, Error> {
     let probes = vec![
         exact_tool_probe(
@@ -2404,6 +2568,7 @@ fn mutation_tool_versions(
             "rustc",
             vec!["--version".to_owned()],
             ToolName::Rustc,
+            cancellation,
         )?,
         exact_tool_probe(
             executor,
@@ -2411,6 +2576,7 @@ fn mutation_tool_versions(
             "cargo",
             vec!["nextest".to_owned(), "--version".to_owned()],
             ToolName::CargoNextest,
+            cancellation,
         )?,
         exact_tool_probe(
             executor,
@@ -2418,6 +2584,7 @@ fn mutation_tool_versions(
             "cargo",
             vec!["mutants".to_owned(), "--version".to_owned()],
             ToolName::CargoMutants,
+            cancellation,
         )?,
     ];
     exact_tool_versions(probes, "mutation")
@@ -2428,11 +2595,12 @@ fn preflight_tool_versions(
     mode: Mode,
     executor: &dyn Executor,
     directory: &Path,
+    cancellation: &Cancellation,
 ) -> Result<ToolVersions, Error> {
     match mode {
-        Mode::Test => tool_versions(executor, directory),
-        Mode::Coverage => coverage_tool_versions(executor, directory),
-        Mode::Mutation => mutation_tool_versions(executor, directory),
+        Mode::Test => tool_versions(executor, directory, cancellation),
+        Mode::Coverage => coverage_tool_versions(executor, directory, cancellation),
+        Mode::Mutation => mutation_tool_versions(executor, directory, cancellation),
     }
 }
 
@@ -2443,8 +2611,9 @@ fn exact_tool_probe(
     program: &str,
     arguments: Vec<String>,
     tool: ToolName,
+    cancellation: &Cancellation,
 ) -> Result<ToolProbe, Error> {
-    let output = probe(executor, directory, program, arguments)?;
+    let output = probe(executor, directory, program, arguments, cancellation)?;
     ToolProbe::parse(tool, &output).map_err(|source| Error::Tooling {
         detail: format!("{tool} reported an unusable exact identity: {source}"),
     })
@@ -2457,8 +2626,9 @@ fn version_token(
     program: &str,
     arguments: Vec<String>,
     tool: &str,
+    cancellation: &Cancellation,
 ) -> Result<Version, Error> {
-    let output = probe(executor, directory, program, arguments)?;
+    let output = probe(executor, directory, program, arguments, cancellation)?;
     let line = output.lines().next().unwrap_or_default();
     let mut tokens = line.split_whitespace();
     let (Some(_name), Some(token)) = (tokens.next(), tokens.next()) else {
@@ -2477,6 +2647,7 @@ fn probe(
     directory: &Path,
     program: &str,
     arguments: Vec<String>,
+    cancellation: &Cancellation,
 ) -> Result<String, Error> {
     probe_with_capture(
         executor,
@@ -2484,6 +2655,7 @@ fn probe(
         program,
         arguments,
         StdoutCapture::Diagnostic,
+        cancellation,
     )
 }
 
@@ -2495,6 +2667,7 @@ fn probe_with_capture(
     program: &str,
     arguments: Vec<String>,
     stdout_capture: StdoutCapture,
+    cancellation: &Cancellation,
 ) -> Result<String, Error> {
     probe_with_capture_environment(
         executor,
@@ -2503,6 +2676,7 @@ fn probe_with_capture(
         arguments,
         Vec::new(),
         stdout_capture,
+        cancellation,
     )
 }
 
@@ -2515,6 +2689,7 @@ fn probe_with_capture_environment(
     arguments: Vec<String>,
     environment: Vec<(String, String)>,
     stdout_capture: StdoutCapture,
+    cancellation: &Cancellation,
 ) -> Result<String, Error> {
     let request = ChildRequest {
         program: program.to_owned(),
@@ -2523,11 +2698,18 @@ fn probe_with_capture_environment(
         environment,
         stdout_capture,
     };
-    let result = executor
-        .execute(&request)
-        .map_err(|source| Error::Tooling {
+    let execution =
+        execute_cancellable(executor, &request, cancellation).map_err(|source| Error::Tooling {
             detail: source.to_string(),
         })?;
+    let result = match execution {
+        ChildExecution::Completed(result) => result,
+        ChildExecution::Cancelled(cancelled) => {
+            return Err(Error::PrePlanCancelled {
+                failure: PrePlanCancellation::new(cancelled, cancellation.snapshot()),
+            });
+        }
+    };
     match result.completion {
         Completion::Succeeded => {
             let stdout = result.observation.stdout();
@@ -2574,17 +2756,26 @@ mod tests {
     )]
     mod coverage_tool_versions {
         use super::super::{
-            Error, exact_tool_versions, mutation_tool_versions, preflight_tool_versions,
+            Error, PrePlanCancellation, PrePlanCancellationCause, build_configuration,
+            configurations, exact_tool_versions, inventory, mutation_tool_versions,
+            preflight_tool_versions, probe_with_capture,
         };
         use crate::cli::Mode;
-        use crate::model::repository::{ToolName, ToolProbe};
+        use crate::model::repository::{ToolName, ToolProbe, ToolVersions};
         use crate::model::task::{Capture, Observation};
         use crate::process::{
-            CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
-            Error as ProcessError, Executor, StdoutCapture, default_execute_cancellable,
+            CancellableChildExecution, Cancellation, CancellationSnapshot, ChildExecution,
+            ChildRequest, ChildResult, Completion, Error as ProcessError, Executor,
+            ProcessExecutor, StdoutCapture, default_execute_cancellable, execute_cancellable,
+            materialize_cancellation_poison,
         };
         use core::cell::RefCell;
+        use std::collections::BTreeMap;
+        use std::fs;
+        use std::io;
         use std::path::PathBuf;
+        use std::thread;
+        use tempfile::tempdir;
 
         /// A strict probe boundary recording every exact request.
         #[derive(Debug)]
@@ -2641,6 +2832,25 @@ mod tests {
             }
         }
 
+        /// Extracts one exact pre-plan cancellation from the public error.
+        fn pre_plan(error: Error) -> PrePlanCancellation {
+            let Error::PrePlanCancelled { failure } = error else {
+                panic!("the refusal must retain typed pre-plan cancellation");
+            };
+            failure
+        }
+
+        /// The exact stable probes required by inventory acquisition.
+        fn inventory_versions() -> ToolVersions {
+            ToolVersions::from_probes(vec![
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                    .expect("the compiler probe must parse"),
+                ToolProbe::parse(ToolName::CargoNextest, "cargo-nextest 0.9.122")
+                    .expect("the runner probe must parse"),
+            ])
+            .expect("the inventory tool table must build")
+        }
+
         #[test]
         fn retains_each_exact_probe_from_its_exact_command() {
             let directory = PathBuf::from("/workspace");
@@ -2685,8 +2895,13 @@ mod tests {
                 },
             ];
 
-            let versions = preflight_tool_versions(Mode::Coverage, &executor, &directory)
-                .expect("the exact probes must build a table");
+            let versions = preflight_tool_versions(
+                Mode::Coverage,
+                &executor,
+                &directory,
+                &Cancellation::new(),
+            )
+            .expect("the exact probes must build a table");
 
             assert_eq!(executor.requests.into_inner(), expected_requests);
             assert!(versions.exact(ToolName::Rustc).is_some());
@@ -2735,8 +2950,9 @@ mod tests {
                 },
             ];
 
-            let versions = preflight_tool_versions(Mode::Test, &executor, &directory)
-                .expect("the existing test probes must build a table");
+            let versions =
+                preflight_tool_versions(Mode::Test, &executor, &directory, &Cancellation::new())
+                    .expect("the existing test probes must build a table");
 
             assert_eq!(executor.requests.into_inner(), expected_requests);
             assert!(versions.version(ToolName::Rustc).is_some());
@@ -2777,8 +2993,13 @@ mod tests {
                 },
             ];
 
-            let versions = preflight_tool_versions(Mode::Mutation, &executor, &directory)
-                .expect("the exact mutation probes must build a table");
+            let versions = preflight_tool_versions(
+                Mode::Mutation,
+                &executor,
+                &directory,
+                &Cancellation::new(),
+            )
+            .expect("the exact mutation probes must build a table");
 
             assert_eq!(executor.requests.into_inner(), expected_requests);
             assert!(versions.exact(ToolName::Rustc).is_some());
@@ -2795,8 +3016,13 @@ mod tests {
                 refuses: None,
             };
 
-            let error = preflight_tool_versions(Mode::Coverage, &executor, &directory)
-                .expect_err("a malformed exact identity must refuse the preflight");
+            let error = preflight_tool_versions(
+                Mode::Coverage,
+                &executor,
+                &directory,
+                &Cancellation::new(),
+            )
+            .expect_err("a malformed exact identity must refuse the preflight");
 
             assert!(matches!(error, Error::Tooling { .. }));
             assert_eq!(executor.requests.into_inner().len(), 1);
@@ -2834,6 +3060,7 @@ mod tests {
                     Mode::Coverage,
                     &executor,
                     &PathBuf::from("/workspace"),
+                    &Cancellation::new(),
                 )
                 .expect_err("the arranged process refusal must stop preflight");
 
@@ -2857,12 +3084,226 @@ mod tests {
                     refuses: Some(command),
                 };
 
-                let error = mutation_tool_versions(&executor, &PathBuf::from("/workspace"))
-                    .expect_err("the arranged process refusal must stop preflight");
+                let error = mutation_tool_versions(
+                    &executor,
+                    &PathBuf::from("/workspace"),
+                    &Cancellation::new(),
+                )
+                .expect_err("the arranged process refusal must stop preflight");
 
                 assert!(matches!(error, Error::Tooling { .. }));
                 assert_eq!(executor.requests.into_inner().len(), index + 1);
             }
+        }
+
+        #[test]
+        fn interruption_starts_no_real_probe_child() {
+            let directory = tempdir().expect("the probe directory must build");
+            let sentinel = directory.path().join("started");
+            let arguments = vec![
+                "-c".to_owned(),
+                "printf started > \"$1\"; printf output".to_owned(),
+                "probe".to_owned(),
+                sentinel.display().to_string(),
+            ];
+            let expected_command = format!("sh {}", arguments.join(" "));
+            let cancellation = Cancellation::new();
+            cancellation.interrupt();
+
+            let error = probe_with_capture(
+                &ProcessExecutor,
+                directory.path(),
+                "sh",
+                arguments,
+                StdoutCapture::Diagnostic,
+                &cancellation,
+            )
+            .expect_err("interruption must refuse the first real probe before start");
+
+            let failure = pre_plan(error);
+            assert_eq!(failure.cause(), PrePlanCancellationCause::Interrupt);
+            assert_eq!(failure.request().rendered(), expected_command);
+            assert!(failure.child().is_none());
+            assert!(!sentinel.exists());
+            let missing =
+                fs::read(&sentinel).expect_err("the cancelled child must leave no sentinel bytes");
+            assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        }
+
+        #[test]
+        fn interruption_reaps_one_admitted_real_probe() {
+            let directory = tempdir().expect("the probe directory must build");
+            let admitted = directory.path().join("admitted");
+            let arguments = vec![
+                "-c".to_owned(),
+                "printf admitted > \"$1\"; while :; do :; done".to_owned(),
+                "probe".to_owned(),
+                admitted.display().to_string(),
+            ];
+            let expected_command = format!("sh {}", arguments.join(" "));
+            let cancellation = Cancellation::new();
+
+            let error = thread::scope(|scope| {
+                let execution = scope.spawn(|| {
+                    probe_with_capture(
+                        &ProcessExecutor,
+                        directory.path(),
+                        "sh",
+                        arguments,
+                        StdoutCapture::Diagnostic,
+                        &cancellation,
+                    )
+                    .expect_err("interruption must stop the admitted probe")
+                });
+                while !admitted.exists() {
+                    thread::yield_now();
+                }
+                cancellation.interrupt();
+                execution.join().expect("the probe lifecycle must join")
+            });
+
+            let failure = pre_plan(error);
+            assert_eq!(failure.cause(), PrePlanCancellationCause::Interrupt);
+            assert_eq!(failure.request().rendered(), expected_command);
+            let child = failure
+                .child()
+                .expect("admitted cancellation must retain the reaped child");
+            assert!(matches!(child.completion, Completion::Failed { .. }));
+        }
+
+        #[test]
+        fn carries_the_same_cancellation_through_every_pipeline_probe_family() {
+            /// One exact pipeline-owned pre-plan probe family.
+            enum ProbeFamily {
+                /// Required tool versions.
+                ToolVersions,
+                /// Compiler host tuple.
+                BuildConfiguration,
+                /// Effective compiler configuration.
+                EffectiveConfiguration,
+                /// Structured test inventory.
+                StructuredInventory,
+            }
+
+            let directory = PathBuf::from("/workspace");
+            let owned = PathBuf::from("/owned");
+            let cases = [
+                (ProbeFamily::ToolVersions, "rustc --version"),
+                (ProbeFamily::BuildConfiguration, "rustc --print host-tuple"),
+                (ProbeFamily::EffectiveConfiguration, "rustc --print cfg"),
+                (
+                    ProbeFamily::StructuredInventory,
+                    "cargo nextest list --message-format json --ignore-default-filter",
+                ),
+            ];
+
+            for (case, command) in cases {
+                let executor = Probes {
+                    requests: RefCell::new(Vec::new()),
+                    rustc: "rustc 1.97.0 (2d8144b78 2026-07-07)\n",
+                    refuses: None,
+                };
+                let cancellation = Cancellation::new();
+                cancellation.interrupt();
+                let result = match case {
+                    ProbeFamily::ToolVersions => {
+                        preflight_tool_versions(Mode::Test, &executor, &directory, &cancellation)
+                            .map(|_versions| ())
+                    }
+                    ProbeFamily::BuildConfiguration => {
+                        build_configuration(&executor, &directory, &cancellation)
+                            .map(|_configuration| ())
+                    }
+                    ProbeFamily::EffectiveConfiguration => {
+                        configurations(&executor, &directory, &BTreeMap::new(), &cancellation)
+                            .map(|_configurations| ())
+                    }
+                    ProbeFamily::StructuredInventory => inventory(
+                        &executor,
+                        &directory,
+                        &owned,
+                        &inventory_versions(),
+                        &cancellation,
+                    )
+                    .map(|_inventory| ()),
+                };
+
+                let failure = pre_plan(result.expect_err("pre-requested probes must refuse"));
+                assert_eq!(failure.cause(), PrePlanCancellationCause::Interrupt);
+                assert_eq!(failure.request().rendered(), command);
+                assert!(failure.child().is_none());
+                assert!(executor.requests.borrow().is_empty());
+            }
+        }
+
+        #[test]
+        fn preserves_each_prestart_cause_without_copying_evidence() {
+            let causes = [
+                (PrePlanCancellationCause::FailFast, Cancellation::new()),
+                (PrePlanCancellationCause::Interrupt, Cancellation::new()),
+                (PrePlanCancellationCause::Poisoned, Cancellation::new()),
+            ];
+
+            for (expected, cancellation) in causes {
+                match expected {
+                    PrePlanCancellationCause::FailFast => cancellation.request(),
+                    PrePlanCancellationCause::Interrupt => cancellation.interrupt(),
+                    PrePlanCancellationCause::Poisoned => {
+                        materialize_cancellation_poison(&cancellation);
+                    }
+                }
+                let executor = Probes {
+                    requests: RefCell::new(Vec::new()),
+                    rustc: "rustc 1.97.0 (2d8144b78 2026-07-07)\n",
+                    refuses: None,
+                };
+
+                let error = preflight_tool_versions(
+                    Mode::Test,
+                    &executor,
+                    &PathBuf::from("/workspace"),
+                    &cancellation,
+                )
+                .expect_err("closed admission must refuse the first tool probe");
+
+                assert_eq!(
+                    error.to_string(),
+                    format!("the pre-plan child rustc --version was cancelled after {expected}")
+                );
+                let failure = pre_plan(error);
+                let shared = failure.clone();
+                assert_eq!(failure.cause(), expected);
+                assert_eq!(failure, shared);
+                assert_eq!(failure.request().rendered(), "rustc --version");
+                assert!(failure.child().is_none());
+                assert!(executor.requests.borrow().is_empty());
+            }
+        }
+
+        #[test]
+        #[should_panic(expected = "cancelled child evidence requires closed cancellation")]
+        fn rejects_open_cancellation_beside_cancelled_child_evidence() {
+            let cancellation = Cancellation::new();
+            cancellation.request();
+            let request = ChildRequest {
+                program: "probe".to_owned(),
+                arguments: Vec::new(),
+                directory: PathBuf::from("/workspace"),
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Diagnostic,
+            };
+            let executor = Probes {
+                requests: RefCell::new(Vec::new()),
+                rustc: "unused",
+                refuses: None,
+            };
+            let execution = execute_cancellable(&executor, &request, &cancellation)
+                .expect("pre-start cancellation must complete");
+            let ChildExecution::Cancelled(cancelled) = execution else {
+                panic!("pre-start cancellation must retain exact evidence");
+            };
+
+            let _invalid = PrePlanCancellation::new(cancelled, CancellationSnapshot::Open);
         }
 
         #[test]
@@ -2897,7 +3338,7 @@ mod tests {
                 },
             ];
 
-            let versions = mutation_tool_versions(&executor, &directory)
+            let versions = mutation_tool_versions(&executor, &directory, &Cancellation::new())
                 .expect("the exact mutation probes must build a table");
 
             assert_eq!(*executor.requests.borrow(), expected_requests);
@@ -3067,8 +3508,15 @@ mod tests {
             let inputs = snapshot::read(&git).expect("the repository inputs must read");
             let change =
                 resolved_change(&git, &selector, inputs).expect("the non-Rust change must resolve");
-            let captured = discovered(&git, &executor, repo.path(), &root, &change)
-                .expect("the empty discovery must complete");
+            let captured = discovered(
+                &git,
+                &executor,
+                repo.path(),
+                &root,
+                &change,
+                &Cancellation::new(),
+            )
+            .expect("the empty discovery must complete");
             assertion(&captured, &root)
         }
 
@@ -3096,8 +3544,15 @@ mod tests {
             let inputs = snapshot::read(&git).expect("the repository inputs must read");
             let change =
                 resolved_change(&git, &selector, inputs).expect("the Rust change must resolve");
-            let captured = discovered(&git, &executor, repo.path(), &root, &change)
-                .expect("the changed discovery must complete");
+            let captured = discovered(
+                &git,
+                &executor,
+                repo.path(),
+                &root,
+                &change,
+                &Cancellation::new(),
+            )
+            .expect("the changed discovery must complete");
             assertion(&captured, &root)
         }
 
@@ -4708,6 +5163,7 @@ fn main() {
         #[test]
         fn probe_classifies_every_child_outcome_and_capture_shape() {
             let directory = Path::new("/workspace");
+            let cancellation = Cancellation::new();
             let success = Replay::new(vec![Ok(success("answer\n"))]);
             let answer = probe_with_capture(
                 &success,
@@ -4715,6 +5171,7 @@ fn main() {
                 "probe",
                 Vec::new(),
                 StdoutCapture::Diagnostic,
+                &cancellation,
             )
             .expect("successful output must return");
             assert_eq!(answer, "answer\n");
@@ -4730,6 +5187,7 @@ fn main() {
                     "probe",
                     Vec::new(),
                     StdoutCapture::Diagnostic,
+                    &cancellation,
                 ),
                 Err(Error::Tooling { .. })
             ));
@@ -4741,6 +5199,7 @@ fn main() {
                 "probe",
                 Vec::new(),
                 StdoutCapture::Diagnostic,
+                &cancellation,
             )
             .expect_err("truncated output must refuse");
             assert!(bound.to_string().contains("capture bound"));
@@ -4760,6 +5219,7 @@ fn main() {
                 "probe",
                 Vec::new(),
                 StdoutCapture::Diagnostic,
+                &cancellation,
             )
             .expect_err("an unsuccessful child must refuse");
             assert!(exit.to_string().contains("failure"));
@@ -4768,6 +5228,7 @@ fn main() {
         #[test]
         fn version_and_configuration_helpers_retain_invalid_reports() {
             let directory = Path::new("/workspace");
+            let cancellation = Cancellation::new();
             let unavailable = || {
                 Err(ProcessError::Spawn {
                     command: "probe".to_owned(),
@@ -4780,40 +5241,60 @@ fn main() {
                     directory,
                     "rustc",
                     Vec::new(),
-                    "rustc"
+                    "rustc",
+                    &cancellation,
                 ),
                 Err(Error::Tooling { .. })
             ));
             let missing = Replay::new(vec![Ok(success("rustc\n"))]);
             assert!(matches!(
-                version_token(&missing, directory, "rustc", Vec::new(), "rustc"),
+                version_token(
+                    &missing,
+                    directory,
+                    "rustc",
+                    Vec::new(),
+                    "rustc",
+                    &cancellation,
+                ),
                 Err(Error::Tooling { .. })
             ));
 
             let invalid = Replay::new(vec![Ok(success("rustc not-a-version\n"))]);
             assert!(matches!(
-                version_token(&invalid, directory, "rustc", Vec::new(), "rustc"),
+                version_token(
+                    &invalid,
+                    directory,
+                    "rustc",
+                    Vec::new(),
+                    "rustc",
+                    &cancellation,
+                ),
                 Err(Error::Tooling { .. })
             ));
 
             let triple = Replay::new(vec![Ok(success("not a target\n"))]);
             assert!(matches!(
-                build_configuration(&triple, directory),
+                build_configuration(&triple, directory, &cancellation),
                 Err(Error::Tooling { .. })
             ));
             assert!(matches!(
-                build_configuration(&Replay::new(vec![unavailable()]), directory),
+                build_configuration(&Replay::new(vec![unavailable()]), directory, &cancellation,),
                 Err(Error::Tooling { .. })
             ));
 
             let valid = Replay::new(vec![Ok(success("unix\ntarget_arch=\"aarch64\"\ncustom\n"))]);
             let package = PackageName::parse("alpha").expect("the package must parse");
             let features = BTreeMap::from([(package.clone(), vec!["extra".to_owned()])]);
-            let configured = configurations(&valid, directory, &features)
+            let configured = configurations(&valid, directory, &features, &cancellation)
                 .expect("built-in atoms must configure");
             assert!(configured.get(&package).is_some());
             assert!(matches!(
-                configurations(&Replay::new(vec![unavailable()]), directory, &features),
+                configurations(
+                    &Replay::new(vec![unavailable()]),
+                    directory,
+                    &features,
+                    &cancellation,
+                ),
                 Err(Error::Tooling { .. })
             ));
         }
@@ -4821,6 +5302,7 @@ fn main() {
         #[test]
         fn tool_and_inventory_helpers_require_their_pins_and_schema() {
             let directory = Path::new("/workspace");
+            let cancellation = Cancellation::new();
             let unavailable = || {
                 Err(ProcessError::Spawn {
                     command: "probe".to_owned(),
@@ -4828,13 +5310,14 @@ fn main() {
                 })
             };
             assert!(matches!(
-                tool_versions(&Replay::new(vec![unavailable()]), directory),
+                tool_versions(&Replay::new(vec![unavailable()]), directory, &cancellation,),
                 Err(Error::Tooling { .. })
             ));
             assert!(matches!(
                 tool_versions(
                     &Replay::new(vec![Ok(success("rustc 1.97.0\n")), unavailable()]),
-                    directory
+                    directory,
+                    &cancellation,
                 ),
                 Err(Error::Tooling { .. })
             ));
@@ -4842,7 +5325,8 @@ fn main() {
                 Ok(success("rustc 1.97.0\n")),
                 Ok(success("cargo-nextest 0.9.115\n")),
             ]);
-            let versions = tool_versions(&tools, directory).expect("both tools must pin");
+            let versions =
+                tool_versions(&tools, directory, &cancellation).expect("both tools must pin");
             assert!(versions.version(ToolName::Rustc).is_some());
 
             let missing = ToolVersions::new(vec![(
@@ -4851,12 +5335,18 @@ fn main() {
             )])
             .expect("the table must build");
             let owned = Path::new("/owned");
-            let no_runner = inventory(&Replay::new(Vec::new()), directory, owned, &missing)
-                .expect_err("inventory requires a nextest pin");
+            let no_runner = inventory(
+                &Replay::new(Vec::new()),
+                directory,
+                owned,
+                &missing,
+                &cancellation,
+            )
+            .expect_err("inventory requires a nextest pin");
             assert!(matches!(no_runner, Error::Tooling { .. }));
 
             let malformed = Replay::new(vec![Ok(success("not inventory"))]);
-            let invalid = inventory(&malformed, directory, owned, &versions)
+            let invalid = inventory(&malformed, directory, owned, &versions, &cancellation)
                 .expect_err("an invalid inventory must refuse");
             assert!(matches!(invalid, Error::Inventory { .. }));
 
@@ -4865,6 +5355,7 @@ fn main() {
                 directory,
                 owned,
                 &versions,
+                &cancellation,
             )
             .expect_err("an inventory process failure must refuse");
             assert!(matches!(inaccessible, Error::Tooling { .. }));
@@ -4893,8 +5384,9 @@ fn main() {
         use crate::model::repository::{AbsolutePath, ToolName, ToolVersions, Version};
         use crate::model::task::{Capture, JobLimit, Observation};
         use crate::pipeline::{
-            Error, Report, Request, finalize_owned_result, owned_root, prepared_run_inputs, run,
-            run_cancellable, run_with, run_with_cancellation, run_with_cleanup,
+            Error, PrePlanCancellationCause, Report, Request, finalize_owned_result, owned_root,
+            prepared_run_inputs, run, run_cancellable, run_with, run_with_cancellation,
+            run_with_cleanup,
         };
         use crate::process::{
             CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
@@ -5115,10 +5607,16 @@ fn main() {
             let git = ProcessRunner::new(repo.path().to_path_buf());
             let repository = snapshot::root(&git).expect("the repository root must resolve");
             let inputs = snapshot::read(&git).expect("the repository inputs must be captured");
-            let configuration = build_configuration(&ProcessExecutor, repo.path())
-                .expect("the build configuration must be independently probed");
-            let tools = preflight_tool_versions(Mode::Mutation, &ProcessExecutor, repo.path())
-                .expect("the mutation tools must be independently probed");
+            let configuration =
+                build_configuration(&ProcessExecutor, repo.path(), &Cancellation::new())
+                    .expect("the build configuration must be independently probed");
+            let tools = preflight_tool_versions(
+                Mode::Mutation,
+                &ProcessExecutor,
+                repo.path(),
+                &Cancellation::new(),
+            )
+            .expect("the mutation tools must be independently probed");
             let alias = ProcessExecutor
                 .execute(&ChildRequest {
                     program: "cargo".to_owned(),
@@ -5314,93 +5812,6 @@ fn main() {
                 "termination":"completed",
                 "tools":mutation_tools_json(),
                 "verdict":"passed"
-            });
-            let mut rendered = [unit, property, summary]
-                .into_iter()
-                .map(|event| serde_json::to_string(&event).expect("the expected event must render"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            rendered.push('\n');
-            rendered
-        }
-
-        /// One complete withheld task event with no invented observation.
-        #[cfg(unix)]
-        fn interrupted_mutation_task_event(
-            expected: &MutationExpectation,
-            class: &str,
-            prefix: &str,
-            task_id: &str,
-            task_kind: &str,
-        ) -> Value {
-            json!({
-                "checkout":expected.checkout.to_string(),
-                "contracts":[{"class":class,"prefix":prefix,"test_count":1}],
-                "event":"task_observation",
-                "fail_fast":false,
-                "head":expected.head.to_string(),
-                "jobs":JSON_TWO,
-                "mode":"mutation",
-                "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_TWO,
-                "selector":"HEAD",
-                "selector_kind":"current-change",
-                "state":"unstarted",
-                "target":"double",
-                "target_detail":{
-                    "cargo_target":"witness",
-                    "file":"src/lib.rs",
-                    "function_kind":"free-function",
-                    "module_path":"",
-                    "package":"witness",
-                    "span_end":155,
-                    "span_start":60,
-                    "target_kind":"lib",
-                    "visibility":"public"
-                },
-                "task_id":task_id,
-                "task_kind":task_kind,
-                "tools":mutation_tools_json()
-            })
-        }
-
-        /// The exact complete JSONL document for a pre-interrupted run.
-        #[cfg(unix)]
-        fn interrupted_mutation_events(expected: &MutationExpectation) -> String {
-            let unit = interrupted_mutation_task_event(
-                expected,
-                "unit",
-                "tests::double",
-                "double#mutation-unit",
-                "mutation-unit",
-            );
-            let property = interrupted_mutation_task_event(
-                expected,
-                "property",
-                "proptests::double",
-                "double#mutation-property",
-                "mutation-property",
-            );
-            let summary = json!({
-                "checkout":expected.checkout.to_string(),
-                "event":"run_summary",
-                "fail_fast":false,
-                "head":expected.head.to_string(),
-                "jobs":JSON_TWO,
-                "mode":"mutation",
-                "retained_artifacts":[],
-                "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_TWO,
-                "selector":"HEAD",
-                "selector_kind":"current-change",
-                "task_count":JSON_TWO,
-                "tasks":[
-                    {"state":"unstarted","task_id":"double#mutation-unit","task_kind":"mutation-unit"},
-                    {"state":"unstarted","task_id":"double#mutation-property","task_kind":"mutation-property"}
-                ],
-                "termination":"interrupted",
-                "tools":mutation_tools_json(),
-                "verdict":"failed"
             });
             let mut rendered = [unit, property, summary]
                 .into_iter()
@@ -5782,6 +6193,7 @@ fn main() {
                 | Error::MutationReports { .. }
                 | Error::Postflight { .. }
                 | Error::Tooling { .. }
+                | Error::PrePlanCancelled { .. }
                 | Error::Evidence { .. }
                 | Error::OwnedRoot { .. }
                 | Error::CleanupUnverified { .. }
@@ -5812,89 +6224,53 @@ fn main() {
 
         #[cfg(unix)]
         #[test]
-        fn interrupts_public_mutation_before_outcome_children_start() {
+        fn refuses_public_mutation_before_the_first_pre_plan_child() {
             let repo = mutation_witness();
             write(&repo, &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE));
-            let seed = mutation_expectation_seed(&repo);
             let cancellation = Cancellation::new();
             cancellation.interrupt();
 
-            let report = run_cancellable(&mutation_request(), repo.path(), &cancellation)
-                .expect("the interrupted public mutation invocation must complete");
-            let removed = empty_removed_root(&report.summary);
-            let expected = bind_mutation_expectation(seed, removed);
-            let expected_human = format!(
-                "rust-test-isolator: mutation after tree {} produced 0 report(s) for 2 task(s)\n\
-                 rust-test-isolator: selector HEAD resolved to 2 task(s); verdict failed\n\
-                 rust-test-isolator: invocation-owned artifacts removed from {}\n",
-                expected.checkout,
-                expected.owned.display(),
-            );
+            let error = run_cancellable(&mutation_request(), repo.path(), &cancellation)
+                .expect_err("pre-plan interruption must return no terminal report");
 
-            assert_eq!(
-                report.status,
-                ExitStatus::Failed(FailureClass::Verification)
-            );
-            assert_eq!(report.events, interrupted_mutation_events(&expected));
-            assert_eq!(report.summary, expected_human);
-            assert_eq!(
-                fs::read(repo.path().join(".cargo/listing-runs"))
-                    .expect("the listing ledger must remain readable"),
-                b"run\nrun\nrun\n"
-            );
+            assert!(matches!(&error, Error::PrePlanCancelled { .. }));
+            if let Error::PrePlanCancelled { failure } = &error {
+                assert_eq!(failure.cause(), PrePlanCancellationCause::Interrupt);
+                assert_eq!(failure.request().rendered(), "rustc --version");
+                assert!(failure.child().is_none());
+            }
+            assert_eq!(error.class(), FailureClass::Tooling);
+            assert!(error.terminal_report().is_none());
+            assert!(!repo.path().join(".cargo/listing-runs").exists());
             assert!(!repo.path().join(".cargo/outcome-runs").exists());
             assert!(!repo.path().join(".cargo/outcome-requests").exists());
-            assert!(!expected.owned.exists());
         }
 
         #[test]
-        fn interrupts_public_coverage_before_report_children_start() {
+        fn refuses_public_coverage_before_the_first_pre_plan_child() {
             let repo = witness();
             write(&repo, &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE));
             let executor = PublicCoverage::default();
             let cancellation = Cancellation::new();
             cancellation.interrupt();
 
-            let report = run_with_cancellation(
+            let error = run_with_cancellation(
                 executor.clone(),
                 &coverage_request(),
                 repo.path(),
                 &cancellation,
             )
-            .expect("the interrupted coverage invocation must complete");
-            let removed = empty_removed_root(&report.summary);
-            let events = report.events.lines().collect::<Vec<_>>();
+            .expect_err("pre-plan interruption must return no terminal report");
 
-            assert_eq!(
-                report.status,
-                ExitStatus::Failed(FailureClass::Verification)
-            );
-            assert_eq!(events.len(), 3);
-            assert!(
-                events
-                    .iter()
-                    .all(|event| event.starts_with('{') && event.ends_with('}'))
-            );
-            assert_eq!(report.events.matches("\"state\":\"unstarted\"").count(), 4);
-            assert_eq!(
-                report
-                    .events
-                    .matches("\"termination\":\"interrupted\"")
-                    .count(),
-                1
-            );
-            assert_eq!(
-                report.events.matches("\"retained_artifacts\":[]").count(),
-                1
-            );
-            assert!(report.events.contains("\"task_kind\":\"coverage-unit\""));
-            assert!(
-                report
-                    .events
-                    .contains("\"task_kind\":\"coverage-property\"")
-            );
+            assert!(matches!(&error, Error::PrePlanCancelled { .. }));
+            if let Error::PrePlanCancelled { failure } = &error {
+                assert_eq!(failure.cause(), PrePlanCancellationCause::Interrupt);
+                assert_eq!(failure.request().rendered(), "rustc --version");
+                assert!(failure.child().is_none());
+            }
+            assert_eq!(error.class(), FailureClass::Tooling);
+            assert!(error.terminal_report().is_none());
             assert!(executor.requests().is_empty());
-            assert!(!removed.exists());
         }
 
         #[cfg(unix)]
@@ -6570,10 +6946,11 @@ fn main() {
         use crate::pipeline::{
             CleanupAfterFailure, CleanupAttempt, CleanupEvidence, CleanupRefusal, Error, OwnedRoot,
             PrimaryFailure, Report, cleanup_after_unverified_failure, finalize_owned_result_with,
-            finalize_terminal_report, finalized_result,
+            finalize_terminal_report, finalized_result, probe_with_capture,
         };
         #[cfg(unix)]
         use crate::process::OwnedRootRetentionError;
+        use crate::process::{Cancellation, ProcessExecutor, StdoutCapture};
         use core::cell::Cell;
         use core::error::{self, Error as _};
         use core::ptr;
@@ -6664,6 +7041,21 @@ fn main() {
             );
         }
 
+        /// One exact pre-start cancellation primary for cleanup controls.
+        fn pre_plan_refusal() -> Error {
+            let cancellation = Cancellation::new();
+            cancellation.interrupt();
+            probe_with_capture(
+                &ProcessExecutor,
+                Path::new("/workspace"),
+                "sh",
+                vec!["-c".to_owned(), "exit 0".to_owned()],
+                StdoutCapture::Diagnostic,
+                &cancellation,
+            )
+            .expect_err("pre-start cancellation must refuse the child")
+        }
+
         #[test]
         fn reports_the_exact_refused_path_and_detail() {
             let parent = tempfile::tempdir().expect("the fixture parent must exist");
@@ -6684,6 +7076,53 @@ fn main() {
                 path.exists(),
                 "a refused cleanup must leave the exact reported path"
             );
+        }
+
+        #[test]
+        fn finalizes_pre_plan_cancellation_once_without_terminal_evidence() {
+            let parent = tempfile::tempdir().expect("the fixture parent must exist");
+            let removed_owned = owned_fixture(parent.path());
+            let removed_path = removed_owned.path().to_path_buf();
+            let primary = pre_plan_refusal();
+            let cleanup_calls: Cell<usize> = Cell::new(0);
+
+            let removed = finalize_owned_result_with::<()>(
+                removed_owned,
+                Err(primary.clone()),
+                Box::new(|directory| {
+                    cleanup_calls.set(cleanup_calls.get() + 1);
+                    directory.close()
+                }),
+            )
+            .expect_err("pre-plan cancellation must remain the primary");
+
+            assert_eq!(removed, primary);
+            assert_eq!(cleanup_calls.get(), 1);
+            assert!(!removed_path.exists());
+            assert!(removed.terminal_report().is_none());
+
+            let retained_owned = owned_fixture(parent.path());
+            let retained_path = retained_owned.path().to_path_buf();
+            let combined = finalize_owned_result_with::<()>(
+                retained_owned,
+                Err(primary),
+                Box::new(refuse_cleanup),
+            )
+            .expect_err("cleanup refusal must combine with cancellation");
+
+            assert!(matches!(&combined, Error::CleanupAfterFailure { .. }));
+            if let Error::CleanupAfterFailure { failure } = &combined {
+                assert_eq!(failure.path(), retained_path);
+                assert_eq!(failure.primary().class(), FailureClass::Tooling);
+                assert!(
+                    failure
+                        .primary()
+                        .to_string()
+                        .contains("was cancelled after interruption")
+                );
+            }
+            assert!(combined.terminal_report().is_none());
+            assert!(retained_path.exists());
         }
 
         #[cfg(unix)]
