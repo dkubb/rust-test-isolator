@@ -78,6 +78,15 @@ type CancellableExecution<'execution> = dyn FnMut(
     ) -> Result<ChildExecution<ChildResult, CancelledChild>, process::Error>
     + 'execution;
 
+/// One executor-specific cancellable child seam for owner-local tests.
+#[cfg(test)]
+type TestCancellableExecution<E> =
+    fn(
+        &E,
+        &ChildRequest,
+        &Cancellation,
+    ) -> Result<ChildExecution<ChildResult, CancelledChild>, process::Error>;
+
 /// One failure while running a task's tests.
 #[expect(
     clippy::error_impl_error,
@@ -253,6 +262,60 @@ pub fn run_arguments(filterset: &str) -> Vec<String> {
     ]
 }
 
+/// One affine result from a cancellable nextest listing.
+///
+/// Construction and exact cancellation evidence stay private. Public callers
+/// can distinguish completion from cancellation and borrow the completed
+/// inventory without gaining authority to fabricate a cancellation state.
+///
+/// The carrier is affine and cannot be duplicated:
+///
+/// ```compile_fail
+/// use rust_test_isolator::adapters::nextest::CancellableListingExecution;
+///
+/// fn duplicate(execution: CancellableListingExecution) {
+///     let _duplicate = execution.clone();
+/// }
+/// ```
+///
+/// Its private representation cannot be destructured by callers:
+///
+/// ```compile_fail
+/// use rust_test_isolator::adapters::nextest::CancellableListingExecution;
+///
+/// fn unwrap(execution: CancellableListingExecution) {
+///     let CancellableListingExecution(_private) = execution;
+/// }
+/// ```
+#[derive(Debug)]
+pub struct CancellableListingExecution(ChildExecution<TestInventory, CancelledChild>);
+
+impl CancellableListingExecution {
+    /// Whether cancellation prevented or stopped this exact listing.
+    #[inline]
+    #[must_use]
+    pub const fn is_cancelled(&self) -> bool {
+        matches!(self.0, ChildExecution::Cancelled(_))
+    }
+
+    /// The parsed inventory, absent only when cancellation won.
+    #[inline]
+    #[must_use]
+    pub const fn completed(&self) -> Option<&TestInventory> {
+        match &self.0 {
+            ChildExecution::Completed(inventory) => Some(inventory),
+            ChildExecution::Cancelled(_cancelled) => None,
+        }
+    }
+
+    /// Restores the exact private evidence carrier inside this module.
+    #[inline]
+    #[cfg(test)]
+    fn into_execution(self) -> ChildExecution<TestInventory, CancelledChild> {
+        self.0
+    }
+}
+
 /// Lists exactly one rendered selection and parses the inventory.
 ///
 /// # Errors
@@ -264,13 +327,13 @@ pub fn list(
     executor: &dyn Executor,
     context: &Context,
     filterset: &str,
-) -> Result<TestInventory, Error> {
-    let request = ChildRequest {
-        stdout_capture: StdoutCapture::Structured,
-        ..context.request(selection::list_arguments(filterset).to_vec())
+    cancellation: &Cancellation,
+) -> Result<CancellableListingExecution, Error> {
+    let mut execute = |request: &ChildRequest, cancellation_token: &Cancellation| {
+        execute_cancellable(executor, request, cancellation_token)
     };
-    let result = executor.execute(&request)?;
-    parse_list_result(context, &request, result)
+    list_cancellable(context, filterset, cancellation, &mut execute)
+        .map(CancellableListingExecution)
 }
 
 /// Parses one completed listing child through the pinned inventory schema.
@@ -299,6 +362,21 @@ fn parse_list_result(
             detail: observation.stderr().retained().to_owned(),
         }),
     }
+}
+
+/// Lists exactly one selection through an ordinary injected executor.
+#[cfg(test)]
+fn list_ordinary(
+    executor: &dyn Executor,
+    context: &Context,
+    filterset: &str,
+) -> Result<TestInventory, Error> {
+    let request = ChildRequest {
+        stdout_capture: StdoutCapture::Structured,
+        ..context.request(selection::list_arguments(filterset).to_vec())
+    };
+    let result = executor.execute(&request)?;
+    parse_list_result(context, &request, result)
 }
 
 /// Runs one task's proven selection and reports its terminal state.
@@ -388,6 +466,21 @@ fn finish_cancellable_list(
             }
             ChildExecution::Cancelled(cancelled) => Ok(ChildExecution::Cancelled(cancelled)),
         })
+}
+
+/// Lists through one executor-specific cancellation seam in owner-local tests.
+#[cfg(test)]
+fn list_with<E>(
+    executor: &E,
+    context: &Context,
+    filterset: &str,
+    cancellation: &Cancellation,
+    execute_fn: TestCancellableExecution<E>,
+) -> Result<CancellableListingExecution, Error> {
+    let mut execute =
+        |request: &ChildRequest, token: &Cancellation| execute_fn(executor, request, token);
+    list_cancellable(context, filterset, cancellation, &mut execute)
+        .map(CancellableListingExecution)
 }
 
 /// The terminal state of a task cancelled before it started a child.
@@ -665,14 +758,116 @@ mod tests {
     }
 
     mod list {
-        use super::super::list;
+        use super::super::{Error, list, list_ordinary, list_with};
         use super::{
-            Capture, ChildResult, Completion, Observation, Replay, context, matching_list, result,
+            Capture, ChildExecution, ChildResult, Completion, Observation, Replay, context,
+            matching_list, result,
         };
-        use crate::adapters::nextest::Error;
+        use crate::contracts::selection;
         use crate::model::task::{FailedExit, MAX_CAPTURE_BYTES};
-        use crate::process::Error as ProcessError;
+        use crate::process::{Cancellation, ChildRequest, Error as ProcessError, StdoutCapture};
         use core::num::NonZeroU8;
+
+        /// The exact structured-list request for one filterset.
+        fn expected_request(filterset: &str) -> ChildRequest {
+            ChildRequest {
+                stdout_capture: StdoutCapture::Structured,
+                ..context().request(selection::list_arguments(filterset).to_vec())
+            }
+        }
+
+        #[test]
+        fn exposes_the_affine_cancellable_listing_boundary() {
+            let executor = Replay::new(vec![Ok(super::result(
+                &matching_list(),
+                Completion::Succeeded,
+            ))]);
+            let cancellation = Cancellation::new();
+
+            let execution = list(&executor, &context(), "all()", &cancellation)
+                .expect("the complete structured document must parse");
+
+            assert!(!execution.is_cancelled());
+            assert_eq!(
+                execution
+                    .completed()
+                    .expect("the completed listing must be retained")
+                    .entries()
+                    .len(),
+                2
+            );
+            assert_eq!(executor.requests.borrow().len(), 1);
+        }
+
+        #[test]
+        fn retains_a_prestart_cancellation_without_spawning_or_parsing() {
+            let executor = Replay::new(Vec::new());
+            let cancellation = Cancellation::new();
+            cancellation.request();
+
+            let execution = list(&executor, &context(), "invalid(", &cancellation)
+                .expect("prestart cancellation must retain evidence");
+
+            assert!(execution.is_cancelled());
+            assert!(execution.completed().is_none());
+            assert!(matches!(&execution.0, ChildExecution::Cancelled(_evidence)));
+            let ChildExecution::Cancelled(evidence) = execution.into_execution() else {
+                return;
+            };
+            assert_eq!(evidence.request(), &expected_request("invalid("));
+            assert_eq!(evidence.child(), None);
+            assert!(executor.requests.borrow().is_empty());
+        }
+
+        #[test]
+        fn retains_an_admitted_reaped_cancellation_without_parsing() {
+            let child = result("not valid JSON", Completion::Succeeded);
+            let executor = Replay::cancelling(vec![Ok(child.clone())], 0);
+            let cancellation = Cancellation::new();
+
+            let execution = list_with(
+                &executor,
+                &context(),
+                "all()",
+                &cancellation,
+                Replay::cancel_execution,
+            )
+            .expect("admitted cancellation must retain evidence");
+
+            assert!(execution.is_cancelled());
+            assert!(execution.completed().is_none());
+            assert!(matches!(&execution.0, ChildExecution::Cancelled(_evidence)));
+            let ChildExecution::Cancelled(evidence) = execution.into_execution() else {
+                return;
+            };
+            assert_eq!(evidence.request(), &expected_request("all()"));
+            assert_eq!(evidence.child(), Some(&child));
+            assert_eq!(
+                executor.requests.borrow().as_slice(),
+                [expected_request("all()")]
+            );
+            assert!(cancellation.requested());
+        }
+
+        #[test]
+        fn preserves_an_exact_process_refusal_without_cancelling() {
+            let source = ProcessError::Spawn {
+                command: expected_request("all()").rendered(),
+                detail: "injected spawn refusal".to_owned(),
+            };
+            let executor = Replay::new(vec![Err(source.clone())]);
+            let cancellation = Cancellation::new();
+
+            let error = list(&executor, &context(), "all()", &cancellation)
+                .expect_err("a process refusal must remain authoritative");
+
+            assert_eq!(error, Error::Child { source });
+            assert_eq!(
+                executor.requests.borrow().as_slice(),
+                [expected_request("all()")]
+            );
+            assert!(!cancellation.requested());
+        }
 
         #[test]
         fn reports_a_truncated_inventory_before_parsing_it() {
@@ -685,7 +880,7 @@ mod tests {
             };
             let executor = Replay::new(vec![Ok(result)]);
 
-            let error = list(&executor, &context(), "all()")
+            let error = list(&executor, &context(), "all()", &Cancellation::new())
                 .expect_err("a truncated inventory must refuse before parsing");
 
             assert!(
@@ -711,8 +906,11 @@ mod tests {
             };
             let executor = Replay::new(vec![Ok(result)]);
 
-            let inventory = list(&executor, &context(), "all()")
+            let execution = list(&executor, &context(), "all()", &Cancellation::new())
                 .expect("the complete structured document must parse");
+            let inventory = execution
+                .completed()
+                .expect("the listing must complete naturally");
 
             assert_eq!(inventory.entries().len(), 2);
         }
@@ -724,8 +922,8 @@ mod tests {
                 detail: "injected".to_owned(),
             })]);
 
-            let error =
-                list(&executor, &context(), "all()").expect_err("a child failure must propagate");
+            let error = list_ordinary(&executor, &context(), "all()")
+                .expect_err("a child failure must propagate");
 
             assert!(matches!(error, Error::Child { .. }));
         }
@@ -741,7 +939,7 @@ mod tests {
                 },
             ))]);
 
-            let error = list(&executor, &context(), "all()")
+            let error = list_ordinary(&executor, &context(), "all()")
                 .expect_err("an unsuccessful listing must refuse");
 
             assert!(matches!(error, Error::ListFailed { .. }));
@@ -751,8 +949,8 @@ mod tests {
         fn refuses_an_invalid_inventory_document() {
             let executor = Replay::new(vec![Ok(result("not json", Completion::Succeeded))]);
 
-            let error =
-                list(&executor, &context(), "all()").expect_err("an invalid inventory must refuse");
+            let error = list_ordinary(&executor, &context(), "all()")
+                .expect_err("an invalid inventory must refuse");
 
             assert!(matches!(error, Error::Inventory { .. }));
         }
