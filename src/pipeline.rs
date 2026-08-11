@@ -194,11 +194,73 @@ pub enum Error {
         /// The rendered filesystem failure.
         detail: String,
     },
+    /// Cleanup failed after an earlier invocation refusal.
+    CleanupAfterFailure {
+        /// The exact non-recursive primary and cleanup evidence.
+        failure: Box<CleanupAfterFailure>,
+    },
     /// The invocation ran in a directory the model cannot name.
     Directory {
         /// The refused directory.
         directory: String,
     },
+}
+
+/// One invocation refusal retained beside a later cleanup refusal.
+///
+/// The private closed kind excludes cleanup errors, so a combined cleanup
+/// failure cannot recursively contain another combined cleanup failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrimaryFailure(PrimaryFailureKind);
+
+/// The closed set of failures that can precede invocation-root cleanup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrimaryFailureKind {
+    /// The selector text was invalid.
+    Selector(selector::Error),
+    /// Repository preflight refused.
+    Preflight(snapshot::Error),
+    /// Change resolution refused.
+    Resolve(normalize::Error),
+    /// Workspace acquisition refused.
+    Workspace(metadata::Error),
+    /// Changed-function discovery refused.
+    Discovery(Box<targets::Error>),
+    /// Runner inventory refused.
+    Inventory(inventory::Error),
+    /// Contract mapping refused.
+    Contracts(map::Error),
+    /// Plan construction refused.
+    Plan(plan::Error),
+    /// Coverage preparation or execution refused.
+    Coverage(coverage_adapter::Error),
+    /// Mutation preparation or execution refused.
+    Mutation(mutation_adapter::Error),
+    /// Completed coverage reports refused.
+    CoverageReports(RunnerFailure),
+    /// Completed mutation reports refused.
+    MutationReports(RunnerFailure),
+    /// Postflight stability refused.
+    Postflight(postflight::Error),
+    /// Tooling refused without a typed source.
+    Tooling(String),
+    /// Evidence composition refused.
+    Evidence(evidence::Error),
+    /// An invocation-root capability refused after root creation.
+    OwnedRoot(String),
+    /// The current directory was unusable.
+    Directory(String),
+}
+
+/// One cleanup refusal paired with its exact earlier invocation refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupAfterFailure {
+    /// The exact root whose explicit close refused.
+    path: PathBuf,
+    /// The rendered operating-system cleanup refusal.
+    detail: String,
+    /// The exact non-cleanup invocation refusal.
+    primary: PrimaryFailure,
 }
 
 impl Error {
@@ -220,9 +282,10 @@ impl Error {
             Self::CoverageReports { source } | Self::MutationReports { source } => source.class,
             Self::Postflight { source } => source.class(),
             Self::Tooling { .. } | Self::Evidence { .. } => FailureClass::Tooling,
-            Self::OwnedRoot { .. } | Self::Cleanup { .. } | Self::Directory { .. } => {
-                FailureClass::Repository
-            }
+            Self::OwnedRoot { .. }
+            | Self::Cleanup { .. }
+            | Self::CleanupAfterFailure { .. }
+            | Self::Directory { .. } => FailureClass::Repository,
         }
     }
 
@@ -233,6 +296,119 @@ impl Error {
         ExitStatus::Failed(self.class())
     }
 }
+
+impl PrimaryFailure {
+    /// Narrows one pre-cleanup pipeline error into the non-recursive carrier.
+    fn from_error(error: Error) -> Result<Self, Error> {
+        let kind = match error {
+            Error::Selector { source } => PrimaryFailureKind::Selector(source),
+            Error::Preflight { source } => PrimaryFailureKind::Preflight(source),
+            Error::Resolve { source } => PrimaryFailureKind::Resolve(source),
+            Error::Workspace { source } => PrimaryFailureKind::Workspace(source),
+            Error::Discovery { source } => PrimaryFailureKind::Discovery(source),
+            Error::Inventory { source } => PrimaryFailureKind::Inventory(source),
+            Error::Contracts { source } => PrimaryFailureKind::Contracts(source),
+            Error::Plan { source } => PrimaryFailureKind::Plan(source),
+            Error::Coverage { source } => PrimaryFailureKind::Coverage(source),
+            Error::Mutation { source } => PrimaryFailureKind::Mutation(source),
+            Error::CoverageReports { source } => PrimaryFailureKind::CoverageReports(source),
+            Error::MutationReports { source } => PrimaryFailureKind::MutationReports(source),
+            Error::Postflight { source } => PrimaryFailureKind::Postflight(source),
+            Error::Tooling { detail } => PrimaryFailureKind::Tooling(detail),
+            Error::Evidence { source } => PrimaryFailureKind::Evidence(source),
+            Error::OwnedRoot { detail } => PrimaryFailureKind::OwnedRoot(detail),
+            Error::Directory { directory } => PrimaryFailureKind::Directory(directory),
+            Error::Cleanup { .. } | Error::CleanupAfterFailure { .. } => return Err(error),
+        };
+        Ok(Self(kind))
+    }
+
+    /// The broad class of the retained primary refusal.
+    #[inline]
+    #[must_use]
+    pub const fn class(&self) -> FailureClass {
+        match &self.0 {
+            PrimaryFailureKind::Selector(_) => FailureClass::Selector,
+            PrimaryFailureKind::Preflight(source) => source.class(),
+            PrimaryFailureKind::Resolve(source) => source.class(),
+            PrimaryFailureKind::Workspace(source) => source.class(),
+            PrimaryFailureKind::Discovery(source) => source.class(),
+            PrimaryFailureKind::Inventory(source) => source.class(),
+            PrimaryFailureKind::Contracts(source) => source.class(),
+            PrimaryFailureKind::Plan(source) => source.class(),
+            PrimaryFailureKind::Coverage(source) => source.class(),
+            PrimaryFailureKind::Mutation(source) => source.class(),
+            PrimaryFailureKind::CoverageReports(source)
+            | PrimaryFailureKind::MutationReports(source) => source.class,
+            PrimaryFailureKind::Postflight(source) => source.class(),
+            PrimaryFailureKind::Tooling(_) | PrimaryFailureKind::Evidence(_) => {
+                FailureClass::Tooling
+            }
+            PrimaryFailureKind::OwnedRoot(_) | PrimaryFailureKind::Directory(_) => {
+                FailureClass::Repository
+            }
+        }
+    }
+}
+
+impl CleanupAfterFailure {
+    /// The exact root whose explicit close refused.
+    #[inline]
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The rendered operating-system cleanup refusal.
+    #[inline]
+    #[must_use]
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+
+    /// The exact non-cleanup invocation refusal.
+    #[inline]
+    #[must_use]
+    pub const fn primary(&self) -> &PrimaryFailure {
+        &self.primary
+    }
+}
+
+impl fmt::Display for PrimaryFailure {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            PrimaryFailureKind::Selector(source) => write!(f, "{source}"),
+            PrimaryFailureKind::Preflight(source) => write!(f, "{source}"),
+            PrimaryFailureKind::Resolve(source) => write!(f, "{source}"),
+            PrimaryFailureKind::Workspace(source) => write!(f, "{source}"),
+            PrimaryFailureKind::Discovery(source) => write!(f, "{source}"),
+            PrimaryFailureKind::Inventory(source) => write!(f, "{source}"),
+            PrimaryFailureKind::Contracts(source) => write!(f, "{source}"),
+            PrimaryFailureKind::Plan(source) => write!(f, "{source}"),
+            PrimaryFailureKind::Coverage(source) => write!(f, "{source}"),
+            PrimaryFailureKind::Mutation(source) => write!(f, "{source}"),
+            PrimaryFailureKind::CoverageReports(source)
+            | PrimaryFailureKind::MutationReports(source) => write!(f, "{}", source.detail),
+            PrimaryFailureKind::Postflight(source) => write!(f, "{source}"),
+            PrimaryFailureKind::Tooling(detail) => write!(f, "{detail}"),
+            PrimaryFailureKind::Evidence(source) => write!(f, "{source}"),
+            PrimaryFailureKind::OwnedRoot(detail) => write!(
+                f,
+                "the invocation-owned output root could not be created: {detail}"
+            ),
+            PrimaryFailureKind::Directory(directory) => {
+                write!(f, "the directory {directory} is not a usable absolute path")
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the provided defaults for the remaining methods are correct for this error"
+)]
+impl error::Error for PrimaryFailure {}
 
 impl fmt::Display for Error {
     #[inline]
@@ -263,6 +439,12 @@ impl fmt::Display for Error {
                 "the invocation-owned output root {} could not be removed: {detail}",
                 path.display()
             ),
+            Self::CleanupAfterFailure { failure } => write!(
+                f,
+                "the invocation failed and its output root {} also could not be removed: {}",
+                failure.path.display(),
+                failure.detail
+            ),
             Self::Directory { directory } => {
                 write!(f, "the directory {directory} is not a usable absolute path")
             }
@@ -274,7 +456,32 @@ impl fmt::Display for Error {
     clippy::missing_trait_methods,
     reason = "the provided defaults for the remaining methods are correct for this error"
 )]
-impl error::Error for Error {}
+impl error::Error for Error {
+    #[inline]
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::CleanupAfterFailure { failure } => Some(&failure.primary),
+            Self::Selector { .. }
+            | Self::Preflight { .. }
+            | Self::Resolve { .. }
+            | Self::Workspace { .. }
+            | Self::Discovery { .. }
+            | Self::Inventory { .. }
+            | Self::Contracts { .. }
+            | Self::Plan { .. }
+            | Self::Coverage { .. }
+            | Self::Mutation { .. }
+            | Self::CoverageReports { .. }
+            | Self::MutationReports { .. }
+            | Self::Postflight { .. }
+            | Self::Tooling { .. }
+            | Self::Evidence { .. }
+            | Self::OwnedRoot { .. }
+            | Self::Cleanup { .. }
+            | Self::Directory { .. } => None,
+        }
+    }
+}
 
 /// One rendered invocation result.
 #[expect(
@@ -565,7 +772,6 @@ pub fn run(request: &Request, directory: &Path) -> Result<Report, Error> {
 
 /// Runs one invocation through an injected child-process boundary.
 #[expect(
-    clippy::too_many_lines,
     clippy::return_and_then,
     reason = "the flat result chain makes every phase transition explicit and branch-free"
 )]
@@ -574,41 +780,33 @@ where
     E: Executor + Sync,
 {
     let initial_git = ProcessRunner::new(directory.to_path_buf());
-    owned_root()
-        .map(|owned| (initial_executor, initial_git, owned))
-        .and_then(|(executor, git, owned)| {
-            Selector::parse(&request.selector)
-                .map_err(selector_error)
-                .map(|selector| (executor, git, owned, selector))
-        })
-        .and_then(|(executor, git, owned, selector)| {
-            snapshot::root(&git)
-                .map_err(preflight_error)
-                .map(|root| (executor, git, owned, selector, root))
-        })
-        .and_then(|(executor, git, owned, selector, root)| {
-            snapshot::read(&git)
-                .map_err(preflight_error)
-                .map(|inputs| (executor, git, owned, selector, root, inputs))
-        })
-        .and_then(|(executor, git, owned, selector, root, inputs)| {
-            prepared_run_inputs(
-                preflight_tool_versions(request.mode, &executor, directory),
-                absolute_directory(owned.path()),
-            )
-            .map(|(versions, owned_root)| {
-                (
-                    executor, git, owned, selector, root, inputs, versions, owned_root,
-                )
+    owned_root().and_then(|owned| {
+        let result = Selector::parse(&request.selector)
+            .map_err(selector_error)
+            .map(|selector| (initial_executor, selector))
+            .and_then(|(executor, selector)| {
+                snapshot::root(&initial_git)
+                    .map_err(preflight_error)
+                    .map(|root| (executor, selector, root))
             })
-        })
-        .and_then(
-            |(executor, git, owned, selector, root, inputs, versions, owned_root)| {
+            .and_then(|(executor, selector, root)| {
+                snapshot::read(&initial_git)
+                    .map_err(preflight_error)
+                    .map(|inputs| (executor, selector, root, inputs))
+            })
+            .and_then(|(executor, selector, root, inputs)| {
+                prepared_run_inputs(
+                    preflight_tool_versions(request.mode, &executor, directory),
+                    absolute_directory(owned.path()),
+                )
+                .map(|(versions, owned_root)| {
+                    (executor, selector, root, inputs, versions, owned_root)
+                })
+            })
+            .and_then(|(executor, selector, root, inputs, versions, owned_root)| {
                 build_configuration(&executor, directory).map(|configuration| {
                     (
                         executor,
-                        git,
-                        owned,
                         selector,
                         root,
                         inputs,
@@ -617,89 +815,70 @@ where
                         configuration,
                     )
                 })
-            },
-        )
-        .and_then(
-            |(
-                executor,
-                git,
-                owned,
-                selector,
-                root,
-                inputs,
-                versions,
-                owned_root,
-                configuration,
-            )| {
-                inputs
-                    .into_snapshot(
-                        root.clone(),
-                        Subdirectory::Root,
-                        configuration,
-                        BTreeSet::from([owned_root.clone()]),
-                        versions.clone(),
-                    )
-                    .map_err(preflight_error)
-                    .map(|snapshot| {
-                        (
-                            executor, git, owned, selector, root, inputs, versions, owned_root,
-                            snapshot,
+            })
+            .and_then(
+                |(executor, selector, root, inputs, versions, owned_root, configuration)| {
+                    inputs
+                        .into_snapshot(
+                            root.clone(),
+                            Subdirectory::Root,
+                            configuration,
+                            BTreeSet::from([owned_root.clone()]),
+                            versions.clone(),
                         )
-                    })
-            },
-        )
-        .and_then(
-            |(executor, git, owned, selector, root, inputs, versions, owned_root, snapshot)| {
-                resolved_change(&git, &selector, inputs)
-                    .map_err(resolve_error)
-                    .map(|change| {
-                        (
-                            executor, git, owned, selector, root, inputs, versions, owned_root,
-                            snapshot, change,
-                        )
-                    })
-            },
-        )
-        .and_then(
-            |(
-                executor,
-                git,
-                owned,
-                selector,
-                root,
-                inputs,
-                versions,
-                owned_root,
-                snapshot,
-                change,
-            )| {
-                discovered(&git, &executor, directory, &root, &change).and_then(|discovery| {
-                    mode_summary(
-                        executor,
-                        &discovery,
-                        &versions,
-                        &root,
-                        &owned_root,
-                        snapshot,
-                        request,
-                    )
-                    .and_then(|summary| {
-                        stability(&git, inputs).and_then(|stability| {
-                            finalize_owned(owned).map(|removed| {
-                                render(
-                                    &selector,
-                                    request,
-                                    discovery.discovery(),
-                                    summary,
-                                    stability,
-                                    &removed,
-                                )
-                            })
+                        .map_err(preflight_error)
+                        .map(|snapshot| {
+                            (
+                                executor, selector, root, inputs, versions, owned_root, snapshot,
+                            )
                         })
-                    })
-                })
-            },
-        )
+                },
+            )
+            .and_then(
+                |(executor, selector, root, inputs, versions, owned_root, snapshot)| {
+                    resolved_change(&initial_git, &selector, inputs)
+                        .map_err(resolve_error)
+                        .map(|change| {
+                            (
+                                executor, selector, root, inputs, versions, owned_root, snapshot,
+                                change,
+                            )
+                        })
+                },
+            )
+            .and_then(
+                |(executor, selector, root, inputs, versions, owned_root, snapshot, change)| {
+                    discovered(&initial_git, &executor, directory, &root, &change).and_then(
+                        |discovery| {
+                            mode_summary(
+                                executor,
+                                &discovery,
+                                &versions,
+                                &root,
+                                &owned_root,
+                                snapshot,
+                                request,
+                            )
+                            .and_then(|summary| {
+                                stability(&initial_git, inputs)
+                                    .map(|stability| (selector, discovery, summary, stability))
+                            })
+                        },
+                    )
+                },
+            );
+        finalize_owned_result(owned, result).map(|finalized| {
+            let (selector, discovery, summary, stability) = finalized.value;
+            render(
+                &selector,
+                request,
+                discovery.discovery(),
+                summary,
+                stability,
+                &finalized.removed,
+            )
+        })
+    })
 }
 
 /// Adapts one invocation-owned directory creation failure.
@@ -757,24 +936,52 @@ fn prepared_run_inputs(
     Ok((versions?, owned_root?))
 }
 
-/// Explicitly removes one invocation-owned root and returns its exact
-/// former path only after cleanup succeeds.
-fn finalize_owned(owned: TempDir) -> Result<PathBuf, Error> {
-    finalize_owned_with(owned, TempDir::close)
+/// One successful phase result paired with its explicitly removed root.
+#[derive(Debug)]
+struct Finalized<T> {
+    /// The unchanged successful phase result.
+    value: T,
+    /// The exact former path after successful explicit cleanup.
+    removed: PathBuf,
 }
 
-/// Applies the owned-root cleanup operation through a deterministic
-/// refusal seam.
-fn finalize_owned_with(
+/// Explicitly removes one invocation root after any phase result.
+fn finalize_owned_result<T>(
     owned: TempDir,
-    cleanup: fn(TempDir) -> io::Result<()>,
-) -> Result<PathBuf, Error> {
+    result: Result<T, Error>,
+) -> Result<Finalized<T>, Error> {
+    finalize_owned_result_with(owned, result, Box::new(TempDir::close))
+}
+
+/// Applies one deterministic cleanup operation after any phase result.
+fn finalize_owned_result_with<T>(
+    owned: TempDir,
+    result: Result<T, Error>,
+    cleanup_fn: Box<dyn FnOnce(TempDir) -> io::Result<()> + '_>,
+) -> Result<Finalized<T>, Error> {
     let path = owned.path().to_path_buf();
-    cleanup(owned).map_err(|source| Error::Cleanup {
-        path: path.clone(),
-        detail: source.to_string(),
-    })?;
-    Ok(path)
+    let cleanup_result = cleanup_fn(owned);
+    match (result, cleanup_result) {
+        (Ok(value), Ok(())) => Ok(Finalized {
+            value,
+            removed: path,
+        }),
+        (Err(primary), Ok(())) => Err(primary),
+        (Ok(_value), Err(source)) => Err(Error::Cleanup {
+            path,
+            detail: source.to_string(),
+        }),
+        (Err(primary), Err(source)) => match PrimaryFailure::from_error(primary) {
+            Ok(retained) => Err(Error::CleanupAfterFailure {
+                failure: Box::new(CleanupAfterFailure {
+                    path,
+                    detail: source.to_string(),
+                    primary: retained,
+                }),
+            }),
+            Err(original) => Err(original),
+        },
+    }
 }
 
 /// One discovery result and the exact after snapshot it read.
@@ -3258,7 +3465,7 @@ fn main() {
             artifact_executor_error, coverage_error, discovery_error, nextest_runner_failure,
             owned_root_error, postflight_error, task_root,
         };
-        use crate::adapters::{coverage, nextest};
+        use crate::adapters::{coverage, mutation, nextest};
         use crate::cargo::metadata;
         use crate::contracts::{inventory, map};
         use crate::discover::targets;
@@ -3266,13 +3473,18 @@ fn main() {
         use crate::failure::{ExitStatus, FailureClass};
         use crate::git::{normalize, postflight, snapshot};
         use crate::model::selector;
-        use crate::pipeline::Error;
+        use crate::pipeline::{Error, PrimaryFailure};
         use crate::plan;
         use crate::process::ArtifactCause;
         use crate::scheduler::RunnerFailure;
+        use core::error::Error as _;
         use std::io;
 
         #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "one exhaustive table proves the closed pipeline error boundary"
+        )]
         fn errors_retain_their_classes_statuses_and_renderings() {
             let errors = [
                 Error::Selector {
@@ -3317,8 +3529,16 @@ fn main() {
                         detail: "not absolute".to_owned(),
                     },
                 },
+                Error::Mutation {
+                    source: mutation::Error::ArtifactPath {
+                        detail: "not absolute".to_owned(),
+                    },
+                },
                 Error::CoverageReports {
                     source: RunnerFailure::new(FailureClass::Internal, "poisoned reports"),
+                },
+                Error::MutationReports {
+                    source: RunnerFailure::new(FailureClass::Verification, "invalid outcomes"),
                 },
                 Error::Postflight {
                     source: postflight::Error::Snapshot {
@@ -3355,6 +3575,8 @@ fn main() {
                 FailureClass::Tooling,
                 FailureClass::Internal,
                 FailureClass::Internal,
+                FailureClass::Internal,
+                FailureClass::Verification,
                 FailureClass::Repository,
                 FailureClass::Tooling,
                 FailureClass::Tooling,
@@ -3366,6 +3588,17 @@ fn main() {
                 assert_eq!(error.class(), class);
                 assert_eq!(error.exit_status(), ExitStatus::Failed(class));
                 assert!(!error.to_string().is_empty());
+                assert!(error.source().is_none());
+                match PrimaryFailure::from_error(error.clone()) {
+                    Ok(primary) => {
+                        assert_eq!(primary.class(), class);
+                        assert_eq!(primary.to_string(), error.to_string());
+                    }
+                    Err(rejected) => {
+                        assert!(matches!(error, Error::Cleanup { .. }));
+                        assert_eq!(rejected, error);
+                    }
+                }
             }
         }
 
@@ -3869,7 +4102,8 @@ fn main() {
         use crate::model::repository::{AbsolutePath, ToolName, ToolVersions, Version};
         use crate::model::task::{Capture, JobLimit, Observation};
         use crate::pipeline::{
-            Error, Report, Request, finalize_owned, owned_root, prepared_run_inputs, run, run_with,
+            Error, Report, Request, finalize_owned_result, owned_root, prepared_run_inputs, run,
+            run_with,
         };
         use crate::process::{
             CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
@@ -4524,11 +4758,12 @@ fn main() {
                 .permissions()
                 .mode()
                 & 0o777;
-            let removed = finalize_owned(owned).expect("the invocation root must be removed");
+            let finalized =
+                finalize_owned_result(owned, Ok(())).expect("the invocation root must be removed");
 
             assert_eq!(mode, 0o700);
-            assert_eq!(removed, path);
-            assert!(!removed.exists());
+            assert_eq!(finalized.removed, path);
+            assert!(!finalized.removed.exists());
         }
 
         #[test]
@@ -5259,8 +5494,15 @@ fn main() {
         }
     }
 
-    mod finalize_owned_with {
-        use crate::pipeline::{Error, finalize_owned_with};
+    mod finalize_owned_result_with {
+        use crate::failure::FailureClass;
+        use crate::git::{command, snapshot};
+        use crate::pipeline::{
+            CleanupAfterFailure, Error, PrimaryFailure, finalize_owned_result_with,
+        };
+        use core::cell::Cell;
+        use core::error::{self, Error as _};
+        use core::ptr;
         use std::io;
         use tempfile::{Builder, TempDir};
 
@@ -5282,7 +5524,7 @@ fn main() {
                 .expect("the owned root must exist");
             let path = owned.path().to_path_buf();
 
-            let error = finalize_owned_with(owned, refuse_cleanup)
+            let error = finalize_owned_result_with(owned, Ok(()), Box::new(refuse_cleanup))
                 .expect_err("a refused cleanup must fail the invocation");
 
             assert_eq!(
@@ -5295,6 +5537,181 @@ fn main() {
             assert!(
                 path.exists(),
                 "a refused cleanup must leave the exact reported path"
+            );
+        }
+
+        #[test]
+        fn retains_a_precompletion_refusal_when_cleanup_also_refuses() {
+            let parent = tempfile::tempdir().expect("the fixture parent must exist");
+            let owned = Builder::new()
+                .tempdir_in(parent.path())
+                .expect("the owned root must exist");
+            let path = owned.path().to_path_buf();
+            let primary = Error::Preflight {
+                source: snapshot::Error::Git {
+                    source: command::Error::Spawn {
+                        arguments: vec!["status".to_owned()],
+                        detail: "the nested git witness refused".to_owned(),
+                    },
+                },
+            };
+
+            let error = finalize_owned_result_with::<()>(
+                owned,
+                Err(primary.clone()),
+                Box::new(refuse_cleanup),
+            )
+            .expect_err("both refusals must be retained");
+
+            assert_eq!(error.class(), FailureClass::Repository);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "the invocation failed and its output root {} also could not be removed: \
+                     the cleanup witness refused removal",
+                    path.display()
+                )
+            );
+            let source = error.source().expect("the primary must remain the source");
+            assert_eq!(source.to_string(), primary.to_string());
+            let outer: &dyn error::Error = &error;
+            assert!(!ptr::eq(outer, source));
+            assert!(source.source().is_none());
+            let reporter_chain = [error.to_string(), source.to_string()];
+            assert_eq!(
+                reporter_chain,
+                [
+                    format!(
+                        "the invocation failed and its output root {} also could not be removed: \
+                         the cleanup witness refused removal",
+                        path.display()
+                    ),
+                    "git status could not run: the nested git witness refused".to_owned(),
+                ]
+            );
+            if let Error::CleanupAfterFailure { failure } = &error {
+                assert_eq!(failure.path(), path);
+                assert_eq!(failure.detail(), "the cleanup witness refused removal");
+                assert_eq!(failure.primary().class(), primary.class());
+                assert_eq!(failure.primary().to_string(), primary.to_string());
+            }
+            assert!(matches!(error, Error::CleanupAfterFailure { .. }));
+            assert!(
+                path.exists(),
+                "the refused root must remain at its exact path"
+            );
+        }
+
+        #[test]
+        fn returns_the_success_only_after_one_successful_cleanup() {
+            let parent = tempfile::tempdir().expect("the fixture parent must exist");
+            let owned = Builder::new()
+                .tempdir_in(parent.path())
+                .expect("the owned root must exist");
+            let path = owned.path().to_path_buf();
+            let calls = Cell::<u8>::new(0);
+
+            let finalized = finalize_owned_result_with(
+                owned,
+                Ok("report"),
+                Box::new(|root| {
+                    assert_eq!(calls.replace(1), 0);
+                    root.close()
+                }),
+            )
+            .expect("successful phases and cleanup must finalize");
+
+            assert_eq!(finalized.value, "report");
+            assert_eq!(finalized.removed, path);
+            assert_eq!(calls.get(), 1);
+            assert!(
+                !path.exists(),
+                "the successful cleanup must remove the root"
+            );
+        }
+
+        #[test]
+        fn returns_the_primary_only_after_one_successful_cleanup() {
+            let parent = tempfile::tempdir().expect("the fixture parent must exist");
+            let owned = Builder::new()
+                .tempdir_in(parent.path())
+                .expect("the owned root must exist");
+            let path = owned.path().to_path_buf();
+            let calls = Cell::<u8>::new(0);
+            let primary = Error::Directory {
+                directory: "relative".to_owned(),
+            };
+
+            let error = finalize_owned_result_with::<()>(
+                owned,
+                Err(primary.clone()),
+                Box::new(|root| {
+                    assert_eq!(calls.replace(1), 0);
+                    root.close()
+                }),
+            )
+            .expect_err("the primary refusal must survive successful cleanup");
+
+            assert_eq!(error, primary);
+            assert_eq!(calls.get(), 1);
+            assert!(
+                !path.exists(),
+                "the successful cleanup must remove the root"
+            );
+        }
+
+        #[test]
+        fn refuses_to_nest_cleanup_failures() {
+            let recursive = Error::CleanupAfterFailure {
+                failure: Box::new(CleanupAfterFailure {
+                    path: "/owned/first".into(),
+                    detail: "first cleanup refused".to_owned(),
+                    primary: PrimaryFailure::from_error(Error::Directory {
+                        directory: "relative".to_owned(),
+                    })
+                    .expect("a directory refusal can precede cleanup"),
+                }),
+            };
+            let primaries = [
+                Error::Cleanup {
+                    path: "/owned/cleanup".into(),
+                    detail: "cleanup refused".to_owned(),
+                },
+                recursive,
+            ];
+
+            for primary in primaries {
+                let parent = tempfile::tempdir().expect("the fixture parent must exist");
+                let owned = Builder::new()
+                    .tempdir_in(parent.path())
+                    .expect("the owned root must exist");
+
+                let error = finalize_owned_result_with::<()>(
+                    owned,
+                    Err(primary.clone()),
+                    Box::new(refuse_cleanup),
+                )
+                .expect_err("cleanup failures must not nest recursively");
+
+                assert_eq!(error, primary);
+            }
+        }
+
+        #[test]
+        fn suppresses_rendering_when_cleanup_refuses() {
+            let parent = tempfile::tempdir().expect("the fixture parent must exist");
+            let owned = Builder::new()
+                .tempdir_in(parent.path())
+                .expect("the owned root must exist");
+            let rendered = Cell::new(false);
+
+            let result = finalize_owned_result_with(owned, Ok(()), Box::new(refuse_cleanup))
+                .map(|_finalized| rendered.set(true));
+
+            assert!(matches!(result, Err(Error::Cleanup { .. })));
+            assert!(
+                !rendered.get(),
+                "rendering must follow successful cleanup only"
             );
         }
     }
