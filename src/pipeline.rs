@@ -1709,8 +1709,21 @@ fn discovered<'runner>(
     change: &ResolvedChange,
     cancellation: &Cancellation,
 ) -> Result<CapturedDiscovery<'runner>, Error> {
-    let context = metadata::acquire(executor, directory, Path::new(&root.to_string()))
-        .map_err(|source| Error::Workspace { source })?;
+    let metadata = metadata::acquire_cancellable(
+        executor,
+        directory,
+        Path::new(&root.to_string()),
+        cancellation,
+    )
+    .map_err(|source| Error::Workspace { source })?;
+    let context = match metadata {
+        ChildExecution::Completed(context) => context,
+        ChildExecution::Cancelled(cancelled) => {
+            return Err(Error::PrePlanCancelled {
+                failure: PrePlanCancellation::new(cancelled, cancellation.snapshot()),
+            });
+        }
+    };
     let dispatch = change.dispatch();
     let before = snapshot_tree(dispatch.before());
     let after = after_tree(dispatch.after());
@@ -1867,11 +1880,12 @@ fn compose_mutation_dispatch(
     let contracts = map_all(&targets, captured.discovery().module_functions(), inventory)
         .map_err(|source| Error::Contracts { source })?;
     let workspace_text = workspace.to_string();
-    let selections = mutation_adapter::acquire_selections(
+    let selections = mutation_adapter::acquire_selections_cancellable(
         &executor,
         Path::new(&workspace_text),
         &targets,
         captured.snapshot(),
+        cancellation,
     )
     .map_err(mutation_error)?;
     let plan = plan::plan_mutation(
@@ -3462,8 +3476,8 @@ mod tests {
 
     mod verified_coverage {
         use super::super::{
-            CapturedDiscovery, Error, ModeDispatch, Request, RunControl, discovered, dispatch_mode,
-            mode_summary, verified, verified_coverage,
+            CapturedDiscovery, Error, ModeDispatch, PrePlanCancellationCause, Request, RunControl,
+            discovered, dispatch_mode, mode_summary, verified, verified_coverage,
         };
         use super::coverage_dispatch::versions;
         use super::{CORRECT_CHANGE, LIBRARY, MANIFEST, ORIGINAL_BODY};
@@ -3554,6 +3568,47 @@ mod tests {
             )
             .expect("the changed discovery must complete");
             assertion(&captured, &root)
+        }
+
+        #[test]
+        fn interruption_closes_metadata_before_discovery() {
+            let repo = Repo::init().expect("the repository must initialize");
+            repo.write_file("Cargo.toml", MANIFEST)
+                .expect("the manifest must be written");
+            repo.write_file("src/lib.rs", LIBRARY)
+                .expect("the library must be written");
+            repo.commit_all("Add the witness package")
+                .expect("the commit must apply");
+            repo.write_file("README.md", "changed documentation\n")
+                .expect("the non-Rust change must be written");
+            let git = ProcessRunner::new(repo.path().to_path_buf());
+            let selector = Selector::parse("HEAD").expect("the selector must parse");
+            let root = snapshot::root(&git).expect("the repository root must resolve");
+            let inputs = snapshot::read(&git).expect("the repository inputs must read");
+            let change = resolved_change(&git, &selector, inputs).expect("the change must resolve");
+            let cancellation = Cancellation::new();
+            cancellation.interrupt();
+
+            let error = discovered(
+                &git,
+                &ProcessExecutor,
+                repo.path(),
+                &root,
+                &change,
+                &cancellation,
+            )
+            .expect_err("interruption must close metadata admission");
+
+            assert!(matches!(&error, Error::PrePlanCancelled { .. }));
+            let Error::PrePlanCancelled { failure } = error else {
+                return;
+            };
+            assert_eq!(failure.cause(), PrePlanCancellationCause::Interrupt);
+            assert_eq!(
+                failure.request().rendered(),
+                "cargo metadata --format-version 1 --no-deps"
+            );
+            assert!(failure.child().is_none());
         }
 
         /// An empty inventory for an empty target selection.
@@ -3927,7 +3982,9 @@ mod tests {
         use super::verified_coverage::{
             contract_inventory, inventory, with_changed_discovery, with_empty_discovery,
         };
-        use crate::adapters::mutation::{Error as MutationError, LISTING_AGGREGATE_LIMIT_BYTES};
+        use crate::adapters::mutation::{
+            Error as MutationError, LISTING_AGGREGATE_LIMIT_BYTES, ListingCancellationCause,
+        };
         use crate::cli::Mode;
         use crate::failure::FailureClass;
         use crate::model::repository::{AbsolutePath, ToolName, ToolProbe, ToolVersions};
@@ -4249,6 +4306,52 @@ fn main() {
                 };
                 assert_eq!(error.to_string(), source.to_string());
                 assert_eq!(error.class(), FailureClass::Internal);
+                assert_eq!(
+                    fs::read_dir(owned.path())
+                        .expect("the owned root must remain readable")
+                        .count(),
+                    0
+                );
+            });
+        }
+
+        #[test]
+        fn preserves_listing_cancellation_before_plan_or_task_execution() {
+            with_changed_discovery(|captured, workspace| {
+                let (owned, executor) = executor(LISTING_AGGREGATE_LIMIT_BYTES);
+                let cancellation = Cancellation::new();
+                cancellation.interrupt();
+
+                let error = compose_mutation_dispatch(
+                    executor,
+                    captured,
+                    &contract_inventory(),
+                    &versions(),
+                    workspace,
+                    &request(),
+                    &cancellation,
+                )
+                .expect_err("listing cancellation must stop before plan sealing");
+
+                assert!(matches!(
+                    &error,
+                    Error::Mutation {
+                        source: MutationError::Cancelled { .. }
+                    }
+                ));
+                if let Error::Mutation {
+                    source: MutationError::Cancelled { failure },
+                } = error
+                {
+                    assert_eq!(failure.cause(), ListingCancellationCause::Interrupt);
+                    assert_eq!(
+                        failure.request().child().rendered(),
+                        "cargo mutants --list --json"
+                    );
+                    assert!(failure.child().is_none());
+                    assert!(failure.partial().is_none());
+                    assert_eq!(failure.aggregate_used_bytes(), 0);
+                }
                 assert_eq!(
                     fs::read_dir(owned.path())
                         .expect("the owned root must remain readable")

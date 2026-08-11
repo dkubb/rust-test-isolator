@@ -3454,6 +3454,146 @@ impl GeneratedArtifactCancellation {
     }
 }
 
+/// Exact evidence from one streamed artifact execution that was cancelled.
+///
+/// Before-start evidence retains a validated root-bound request without a
+/// filesystem or budget mutation. Started evidence also retains the reaped
+/// child and its descriptor-authorized committed prefix.
+#[derive(Debug)]
+pub(crate) struct ArtifactCancellation {
+    /// The exact request admitted at the cancellable boundary.
+    request: ArtifactRequest,
+    /// The sole constructively valid cancellation transition.
+    state: ArtifactCancellationState,
+    /// The executor's aggregate charge after cancellation finalization.
+    aggregate_used_bytes: u64,
+}
+
+/// The two constructively valid streamed-artifact cancellation transitions.
+#[derive(Debug)]
+enum ArtifactCancellationState {
+    /// Cancellation closed admission before descriptor creation and spawn.
+    BeforeStart,
+    /// An admitted child was stopped, reaped, joined, and finalized.
+    #[cfg(any(test, unix))]
+    StartedAndReaped(Box<StartedArtifactCancellation>),
+}
+
+/// Exact evidence retained after one streamed artifact child was reaped.
+#[cfg(any(test, unix))]
+#[derive(Debug)]
+struct StartedArtifactCancellation {
+    /// The exact constructively reaped child evidence.
+    child: ChildResult,
+    /// The descriptor-authorized committed stdout prefix.
+    partial: RetainedPartialArtifact,
+}
+
+impl ArtifactCancellation {
+    /// Retains one validated request cancelled before any setup mutation.
+    #[inline]
+    #[must_use]
+    const fn before_start(request: ArtifactRequest, aggregate_used_bytes: u64) -> Self {
+        Self {
+            request,
+            state: ArtifactCancellationState::BeforeStart,
+            aggregate_used_bytes,
+        }
+    }
+
+    /// Converts one finalized cancelled child into exact partial evidence.
+    #[cfg(any(test, unix))]
+    fn from_reaped(
+        request: ArtifactRequest,
+        result: ArtifactResult,
+        aggregate_used_bytes: u64,
+    ) -> Self {
+        let ArtifactResult { child, stdout } = result;
+        let CompleteArtifact {
+            path,
+            total_bytes,
+            reader,
+        } = stdout;
+        Self {
+            request,
+            state: ArtifactCancellationState::StartedAndReaped(Box::new(
+                StartedArtifactCancellation {
+                    child,
+                    partial: RetainedPartialArtifact {
+                        evidence: PartialArtifact::new(path, total_bytes),
+                        reader,
+                    },
+                },
+            )),
+            aggregate_used_bytes,
+        }
+    }
+
+    /// The exact request admitted at the cancellable boundary.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn request(&self) -> &ArtifactRequest {
+        &self.request
+    }
+
+    /// The reaped child, absent only when cancellation prevented start.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn child(&self) -> Option<&ChildResult> {
+        match &self.state {
+            ArtifactCancellationState::BeforeStart => None,
+            #[cfg(any(test, unix))]
+            ArtifactCancellationState::StartedAndReaped(evidence) => Some(&evidence.child),
+        }
+    }
+
+    /// The descriptor-authorized prefix, absent only before start.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn partial(&self) -> Option<&PartialArtifact> {
+        match &self.state {
+            ArtifactCancellationState::BeforeStart => None,
+            #[cfg(any(test, unix))]
+            ArtifactCancellationState::StartedAndReaped(evidence) => {
+                Some(&evidence.partial.evidence)
+            }
+        }
+    }
+
+    /// The retained prefix descriptor at offset zero, absent before start.
+    #[inline]
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) const fn partial_reader(&self) -> Option<&File> {
+        match &self.state {
+            ArtifactCancellationState::BeforeStart => None,
+            ArtifactCancellationState::StartedAndReaped(evidence) => Some(&evidence.partial.reader),
+        }
+    }
+
+    /// The aggregate charge retained after cancellation finalization.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn aggregate_used_bytes(&self) -> u64 {
+        self.aggregate_used_bytes
+    }
+
+    /// Whether this evidence retains this exact executor's stable authority.
+    #[inline]
+    #[cfg(test)]
+    pub(crate) fn belongs_to(&self, executor: &ProcessArtifactExecutor) -> bool {
+        executor.owns(self.request.stdout())
+            && match &self.state {
+                ArtifactCancellationState::BeforeStart => true,
+                #[cfg(any(test, unix))]
+                ArtifactCancellationState::StartedAndReaped(evidence) => {
+                    evidence.partial.evidence.path == *self.request.stdout()
+                        && evidence.partial.evidence.total_bytes <= self.aggregate_used_bytes
+                }
+            }
+    }
+}
+
 /// One child result plus its complete standard-output artifact.
 #[derive(Debug)]
 pub struct ArtifactResult {
@@ -3661,6 +3801,32 @@ where
         .map(CancellableChildExecution)
 }
 
+/// Preserves natural completion and pre-start cancellation for injected
+/// streamed-artifact seams.
+///
+/// The production `ProcessArtifactExecutor` does not use this fallback: its
+/// concrete method owns registration, setup, spawn, stop, reap, and joins.
+#[inline]
+#[cfg(test)]
+pub(crate) fn default_execute_artifact_cancellable<E>(
+    executor: &E,
+    request: &ArtifactRequest,
+    cancellation: &Cancellation,
+    aggregate_used_bytes: u64,
+) -> Result<ChildExecution<ArtifactResult, ArtifactCancellation>, Error>
+where
+    E: ArtifactExecutor + ?Sized,
+{
+    if cancellation.requested() {
+        return Ok(ChildExecution::Cancelled(
+            ArtifactCancellation::before_start(request.clone(), aggregate_used_bytes),
+        ));
+    }
+    executor
+        .execute_artifact(request)
+        .map(ChildExecution::Completed)
+}
+
 /// Runs one ordinary child through the current cancellation contract.
 ///
 /// A process-owning executor atomically registers its start and retains the
@@ -3716,12 +3882,49 @@ pub struct ProcessArtifactExecutor {
 type GeneratedChildExecution<'operation> =
     Box<dyn FnOnce(&ChildRequest) -> GeneratedChildState<ChildResult> + 'operation>;
 
+/// Binds one fallible setup result to its exact streamed-artifact request.
+fn artifact_setup_result<T>(
+    request: &ArtifactRequest,
+    result: Result<T, ArtifactCause>,
+) -> Result<T, Error> {
+    result.map_err(|cause| Error::ArtifactSetup {
+        request: Box::new(request.clone()),
+        cause,
+    })
+}
+
+/// Binds one fallible lifecycle result to its exact child request.
+fn artifact_lifecycle_result<T>(
+    request: &ChildRequest,
+    result: Result<T, LifecycleFailure>,
+) -> Result<T, Error> {
+    result.map_err(|failure| lifecycle_error(request, failure))
+}
+
 impl ProcessArtifactExecutor {
     /// The Cargo environment confined beneath this executor's owned root.
     #[inline]
     #[must_use]
     pub(crate) fn cargo_environment(&self) -> Vec<(String, String)> {
         cargo_environment(&PathBuf::from(self.root.path.to_string()).join("target"))
+    }
+
+    /// Validates one streamed request before cancellation may skip setup.
+    #[cfg(unix)]
+    fn validate_artifact_cancellation_request(
+        &self,
+        request: &ArtifactRequest,
+    ) -> Result<(), Error> {
+        if !self.root.owns(request.stdout()) {
+            return Err(Error::ArtifactSetup {
+                request: Box::new(request.clone()),
+                cause: ArtifactCause::ForeignRoot {
+                    expected: PathBuf::from(self.root.path.to_string()),
+                    actual: PathBuf::from(request.stdout().root().to_string()),
+                },
+            });
+        }
+        artifact_setup_result(request, self.root.revalidate_root())
     }
 
     /// Consumes and validates one exact generated cancellation request.
@@ -3835,6 +4038,69 @@ impl ProcessArtifactExecutor {
             parent: GeneratedParent::ChildCreated,
             token: Arc::new(GeneratedRequestToken::new()),
         })
+    }
+
+    /// Streams one artifact under the invocation's cancellation authority.
+    ///
+    /// Registration precedes descriptor creation and spawn. An admitted child
+    /// uses the sole owned lifecycle and existing artifact finalizer before a
+    /// cancellation result may retain its descriptor-authorized prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns the existing setup, spawn, stream, descriptor, diagnostic,
+    /// lifecycle, wait, or panic behavior without relabelling it cancellation.
+    #[cfg(unix)]
+    #[expect(
+        clippy::return_and_then,
+        reason = "result chaining preserves the structurally unreachable pipe-refusal edge without an uncovered local branch"
+    )]
+    pub(crate) fn execute_artifact_cancellable(
+        &self,
+        request: &ArtifactRequest,
+        cancellation: &Cancellation,
+    ) -> Result<ChildExecution<ArtifactResult, ArtifactCancellation>, Error> {
+        self.validate_artifact_cancellation_request(request)?;
+        let (sender, receiver) = mpsc::channel::<DrainMessage>();
+        let admission = cancellation.admit(sender.clone(), || {
+            let writer = artifact_setup_result(request, self.root.create_new(request.stdout()))?;
+            let child = spawn_child(request.child()).map_err(SpawnFailure::into_error)?;
+            Ok::<_, Error>((child, writer))
+        })?;
+        let CancellationAdmission::Started {
+            started: (mut child, writer),
+            registration: _registration,
+        } = admission
+        else {
+            return Ok(ChildExecution::Cancelled(
+                ArtifactCancellation::before_start(request.clone(), self.used_bytes()),
+            ));
+        };
+        artifact_lifecycle_result(request.child(), take_pipes(&mut child)).and_then(
+            |(stdout, stderr)| {
+                let owned = drain_owned_child_with_notices(
+                    &mut child,
+                    stdout,
+                    stderr,
+                    move |stdout_reader, notifier| {
+                        drain_artifact(stdout_reader, writer, request, &self.budget, notifier)
+                    },
+                    drain_artifact_stderr,
+                    sender,
+                    &receiver,
+                );
+                finish_artifact_child(request, owned.drained).map(|result| match owned.resolution {
+                    ChildResolution::Completed => ChildExecution::Completed(result),
+                    ChildResolution::Cancelled => {
+                        ChildExecution::Cancelled(ArtifactCancellation::from_reaped(
+                            request.clone(),
+                            result,
+                            self.used_bytes(),
+                        ))
+                    }
+                })
+            },
+        )
     }
 
     /// Runs one generated request while preserving exact cancellation evidence.
@@ -4034,6 +4300,22 @@ impl ProcessArtifactExecutor {
         _cancellation: &Cancellation,
     ) -> Result<ChildExecution<GeneratedArtifactResult, GeneratedArtifactCancellation>, Error> {
         self.execute_generated(request)
+            .map(ChildExecution::Completed)
+    }
+
+    /// Refuses streamed artifact setup off Unix without weakening confinement.
+    #[cfg(not(unix))]
+    pub(crate) fn execute_artifact_cancellable(
+        &self,
+        request: &ArtifactRequest,
+        cancellation: &Cancellation,
+    ) -> Result<ChildExecution<ArtifactResult, ArtifactCancellation>, Error> {
+        if cancellation.requested() && self.owns(request.stdout()) {
+            return Ok(ChildExecution::Cancelled(
+                ArtifactCancellation::before_start(request.clone(), self.used_bytes()),
+            ));
+        }
+        self.execute_artifact(request)
             .map(ChildExecution::Completed)
     }
 }
@@ -10757,16 +11039,18 @@ mod tests {
         use crate::model::repository::{AbsolutePath, RepositoryPath};
         use crate::model::task::{Capture, FailedExit, MAX_CAPTURE_BYTES};
         use crate::process::{
-            ArtifactCause, ArtifactExecutor as _, Completion, DrainFailure, DrainMessage,
-            DrainNotifier, DrainStream, DrainedArtifact, DrainedChild, Error, Executor as _,
-            LifecycleFailure, ProcessArtifactExecutor, ReapedChild, RefusedArtifact,
-            STREAM_FAIL_STOP_ENTERED, StreamFailure, StreamProgress, artifact_join,
-            capture_artifact, drain_artifact_capture, drain_artifact_capture_from, drain_capture,
-            drain_owned_child, finish_artifact_child,
+            ArtifactCause, ArtifactExecutor as _, Cancellation, ChildExecution, Completion,
+            DrainFailure, DrainMessage, DrainNotifier, DrainStream, DrainedArtifact, DrainedChild,
+            Error, Executor as _, LifecycleFailure, ProcessArtifactExecutor, ReapedChild,
+            RefusedArtifact, STREAM_FAIL_STOP_ENTERED, StreamFailure, StreamProgress,
+            artifact_join, artifact_lifecycle_result, artifact_setup_result, capture_artifact,
+            drain_artifact_capture, drain_artifact_capture_from, drain_capture, drain_owned_child,
+            finish_artifact_child, wait_for_process_identity,
         };
         use core::num::{NonZeroU8, NonZeroU64};
         use core::panic::AssertUnwindSafe;
         use core::sync::atomic::Ordering;
+        use core::time::Duration;
         use std::fs::{self, OpenOptions};
         use std::io::Cursor;
         use std::io::{self, Read, Seek, SeekFrom, Write as _, copy};
@@ -11123,6 +11407,228 @@ mod tests {
                     .count(),
                 1
             );
+        }
+
+        #[test]
+        fn cancels_an_admitted_artifact_with_exact_partial_evidence() {
+            const ADMISSION_ATTEMPTS: usize = 1_000;
+            const STOP_ATTEMPTS: usize = 100;
+
+            let (_directory, _root, executor) = executor(64);
+            let fixture = tempfile::tempdir().expect("the cancellation fixture must exist");
+            let sentinel = fixture.path().join("admitted.pid");
+            let release = fixture.path().join("release");
+            let mut child = request(
+                "sh",
+                &[
+                    "-c",
+                    concat!(
+                        "printf partial; ",
+                        "printf '%s' \"$$\" > \"${SENTINEL}.tmp\"; ",
+                        "mv \"${SENTINEL}.tmp\" \"$SENTINEL\"; ",
+                        "while [ ! -e \"$RELEASE\" ]; do sleep 0.01; done"
+                    ),
+                ],
+            );
+            child.directory = fixture.path().to_path_buf();
+            child.environment = vec![
+                (
+                    "SENTINEL".to_owned(),
+                    sentinel.to_string_lossy().into_owned(),
+                ),
+                ("RELEASE".to_owned(), release.to_string_lossy().into_owned()),
+            ];
+            let request = artifact_request(&executor, child, "cancelled", 8);
+            let cancellation = Cancellation::new();
+
+            let (execution, stopped) = thread::scope(|scope| {
+                let execution =
+                    scope.spawn(|| executor.execute_artifact_cancellable(&request, &cancellation));
+                let pid = wait_for_process_identity(&sentinel, &release, ADMISSION_ATTEMPTS)
+                    .expect("the process identity wait must release or publish");
+                cancellation.interrupt();
+                let mut stopped = false;
+                if let Some(process_id) = pid.as_deref() {
+                    for _attempt in 0..STOP_ATTEMPTS {
+                        let status = Command::new("kill")
+                            .args(["-0", process_id])
+                            .status()
+                            .expect("the process observation must execute");
+                        if !status.success() {
+                            stopped = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                if !stopped && pid.is_some() {
+                    fs::write(&release, b"release")
+                        .expect("the bounded Red escape must release natural completion");
+                }
+                let outcome = execution
+                    .join()
+                    .expect("the artifact execution worker must not panic");
+                (outcome, stopped)
+            });
+            let outcome = execution.expect("artifact cancellation must not refuse");
+
+            let ChildExecution::Cancelled(cancelled) = outcome else {
+                panic!("the admitted artifact child must retain cancellation evidence");
+            };
+            assert!(stopped, "the admitted child must be stopped before return");
+            assert_eq!(cancelled.request(), &request);
+            assert!(cancelled.child().is_some());
+            assert_eq!(
+                cancelled
+                    .partial()
+                    .expect("an admitted streamed child must retain its leaf")
+                    .total_bytes(),
+                7
+            );
+            let mut reader = cancelled
+                .partial_reader()
+                .expect("an admitted streamed child must retain its descriptor");
+            let mut bytes = Vec::new();
+            copy(&mut reader, &mut bytes)
+                .expect("the cancelled prefix reader must start at byte zero");
+            assert_eq!(bytes, b"partial");
+            assert_eq!(cancelled.aggregate_used_bytes(), 7);
+            assert_eq!(executor.used_bytes(), 7);
+            assert!(cancelled.belongs_to(&executor));
+            assert!(!release.exists());
+        }
+
+        #[test]
+        fn cancels_an_artifact_before_setup_without_mutating_budget() {
+            let (directory, _root, executor) = executor(8);
+            let request = artifact_request(&executor, request("printf", &["ignored"]), "early", 8);
+            let cancellation = Cancellation::new();
+            cancellation.interrupt();
+
+            let outcome = executor
+                .execute_artifact_cancellable(&request, &cancellation)
+                .expect("pre-start cancellation must remain typed");
+
+            let ChildExecution::Cancelled(cancelled) = outcome else {
+                panic!("a closed admission must not execute its child");
+            };
+            assert_eq!(cancelled.request(), &request);
+            assert!(cancelled.child().is_none());
+            assert!(cancelled.partial().is_none());
+            assert!(cancelled.partial_reader().is_none());
+            assert_eq!(cancelled.aggregate_used_bytes(), 0);
+            assert_eq!(executor.used_bytes(), 0);
+            assert!(cancelled.belongs_to(&executor));
+            assert!(!directory.path().join("early").exists());
+        }
+
+        #[test]
+        fn refuses_a_foreign_root_before_cancellable_setup() {
+            let (_directory, _root, owner) = executor(8);
+            let (_foreign_directory, _foreign_root, foreign) = executor(8);
+            let request = artifact_request(&foreign, request("printf", &["unused"]), "foreign", 8);
+
+            let error = owner
+                .execute_artifact_cancellable(&request, &Cancellation::new())
+                .expect_err("a foreign root must refuse before admission");
+
+            assert!(matches!(
+                error,
+                Error::ArtifactSetup {
+                    cause: ArtifactCause::ForeignRoot { .. },
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn refuses_cancellable_setup_before_starting_the_child() {
+            let (directory, _root, executor) = executor(8);
+            let artifact = directory.path().join("existing-cancellable");
+            fs::write(&artifact, b"original").expect("the existing artifact must be present");
+            let request = artifact_request(
+                &executor,
+                request("printf", &["unused"]),
+                "existing-cancellable",
+                8,
+            );
+
+            let error = executor
+                .execute_artifact_cancellable(&request, &Cancellation::new())
+                .expect_err("an existing artifact must refuse cancellable setup");
+
+            assert!(matches!(error, Error::ArtifactSetup { .. }));
+            assert_eq!(read(&artifact), b"original");
+            assert_eq!(executor.used_bytes(), 0);
+        }
+
+        #[test]
+        fn retains_an_empty_artifact_when_cancellable_spawn_refuses() {
+            let (_directory, _root, executor) = executor(8);
+            let request = artifact_request(
+                &executor,
+                request("/definitely/missing/cancellable-artifact-child", &[]),
+                "unstarted-cancellable",
+                8,
+            );
+
+            let error = executor
+                .execute_artifact_cancellable(&request, &Cancellation::new())
+                .expect_err("a missing program must refuse cancellable spawn");
+
+            assert!(matches!(error, Error::Spawn { .. }));
+            assert_eq!(read(request.stdout().path()), b"");
+            assert_eq!(executor.used_bytes(), 0);
+        }
+
+        #[test]
+        fn binds_setup_and_lifecycle_refusals_to_their_requests() {
+            let (_directory, _root, executor) = executor(8);
+            let request = artifact_request(&executor, request("printf", &["unused"]), "bound", 8);
+            let setup = artifact_setup_result::<()>(
+                &request,
+                Err(ArtifactCause::Io {
+                    operation: "prepare injected artifact",
+                    detail: "refused".to_owned(),
+                }),
+            )
+            .expect_err("the setup refusal must bind its artifact request");
+            let lifecycle = artifact_lifecycle_result::<()>(
+                request.child(),
+                Err(LifecycleFailure {
+                    operation: "take injected pipes",
+                    detail: "refused".to_owned(),
+                }),
+            )
+            .expect_err("the lifecycle refusal must bind its child request");
+
+            assert!(matches!(setup, Error::ArtifactSetup { .. }));
+            assert!(matches!(lifecycle, Error::Lifecycle { .. }));
+        }
+
+        #[test]
+        fn preserves_stream_refusal_over_the_cancellable_boundary() {
+            let (_directory, _root, executor) = executor(8);
+            let request = artifact_request(&executor, request("printf", &["12345"]), "limited", 4);
+            let cancellation = Cancellation::new();
+
+            let error = executor
+                .execute_artifact_cancellable(&request, &cancellation)
+                .expect_err("the first extra byte must retain the stream cause");
+
+            let Error::ArtifactExecution { failure } = error else {
+                panic!("the stream cause must not become cancellation: {error}");
+            };
+            assert_eq!(
+                failure.cause(),
+                &ArtifactCause::Limit {
+                    limit: 4,
+                    observed: Some(5),
+                }
+            );
+            assert_eq!(failure.partial().total_bytes(), 4);
+            assert_eq!(executor.used_bytes(), 4);
+            assert!(!cancellation.requested());
         }
 
         #[test]

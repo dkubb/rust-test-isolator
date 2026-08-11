@@ -25,11 +25,13 @@ use crate::model::task::{
     TaskOutcome, TaskScope, TerminalState, Withheld,
 };
 use crate::plan::{MutationPlan, task_root_name};
+#[cfg(test)]
+use crate::process::default_execute_artifact_cancellable;
 use crate::process::{
-    self, ArtifactExecutor, ArtifactRequest, Cancellation, ChildExecution, ChildRequest,
-    ChildResult, Completion, GeneratedArtifactCancellation, GeneratedArtifactRequest,
-    GeneratedArtifactResult, OwnedArtifactPath, ProcessArtifactExecutor, StdoutCapture,
-    cargo_environment,
+    self, ArtifactCancellation, ArtifactExecutor, ArtifactRequest, ArtifactResult, Cancellation,
+    CancellationCause, CancellationSnapshot, ChildExecution, ChildRequest, ChildResult, Completion,
+    GeneratedArtifactCancellation, GeneratedArtifactRequest, GeneratedArtifactResult,
+    OwnedArtifactPath, PartialArtifact, ProcessArtifactExecutor, StdoutCapture, cargo_environment,
 };
 use crate::scheduler::{RunnerFailure, TaskRunner, run_all_with_cancellation};
 use core::error;
@@ -40,7 +42,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// The program every cargo-mutants invocation runs through.
 pub const PROGRAM: &str = "cargo";
@@ -63,6 +65,123 @@ const OUTCOME_ARTIFACT_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
 /// The environment variable that pins the proven stable toolchain.
 pub const TOOLCHAIN_VARIABLE: &str = "RUSTUP_TOOLCHAIN";
 
+/// Why one mutation listing child stopped.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "listing cancellation is closed by the invocation authority"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListingCancellationCause {
+    /// Fail-fast cancellation closed listing admission.
+    FailFast,
+    /// Caller interruption closed listing admission.
+    Interrupt,
+    /// Cancellation poison forced fail-closed listing admission.
+    Poisoned,
+}
+
+impl fmt::Display for ListingCancellationCause {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FailFast => write!(f, "fail-fast cancellation"),
+            Self::Interrupt => write!(f, "interruption"),
+            Self::Poisoned => write!(f, "poisoned cancellation authority"),
+        }
+    }
+}
+
+/// Exact shared evidence from one cancelled mutation listing child.
+///
+/// Clones share one affine process carrier. Public callers can inspect the
+/// request, optional reaped child, partial coordinates, and finalized budget
+/// charge without gaining descriptor, root-token, or construction authority.
+#[derive(Debug, Clone)]
+pub struct ListingCancellation {
+    /// The exact cause observed immediately after lifecycle finalization.
+    cause: ListingCancellationCause,
+    /// The sole process-owned streamed cancellation evidence.
+    evidence: Arc<ArtifactCancellation>,
+}
+
+impl ListingCancellation {
+    /// Binds streamed evidence to the immediate closed cancellation snapshot.
+    #[expect(
+        clippy::unreachable,
+        reason = "a cancelled artifact constructively proves closed cancellation"
+    )]
+    fn new(evidence: ArtifactCancellation, snapshot: CancellationSnapshot) -> Self {
+        let cause = match snapshot {
+            CancellationSnapshot::Requested(CancellationCause::FailFast) => {
+                ListingCancellationCause::FailFast
+            }
+            CancellationSnapshot::Requested(CancellationCause::Interrupt) => {
+                ListingCancellationCause::Interrupt
+            }
+            CancellationSnapshot::Poisoned => ListingCancellationCause::Poisoned,
+            CancellationSnapshot::Open => {
+                unreachable!("cancelled listing evidence requires closed cancellation")
+            }
+        };
+        Self {
+            cause,
+            evidence: Arc::new(evidence),
+        }
+    }
+
+    /// The exact typed cause observed for this cancellation.
+    #[inline]
+    #[must_use]
+    pub const fn cause(&self) -> ListingCancellationCause {
+        self.cause
+    }
+
+    /// The exact root-bound request admitted to the listing boundary.
+    #[inline]
+    #[must_use]
+    pub fn request(&self) -> &ArtifactRequest {
+        self.evidence.request()
+    }
+
+    /// The constructively reaped child, absent only before start.
+    #[inline]
+    #[must_use]
+    pub fn child(&self) -> Option<&ChildResult> {
+        self.evidence.child()
+    }
+
+    /// The descriptor-authorized prefix coordinates, absent before start.
+    #[inline]
+    #[must_use]
+    pub fn partial(&self) -> Option<&PartialArtifact> {
+        self.evidence.partial()
+    }
+
+    /// The aggregate charge retained after cancellation finalization.
+    #[inline]
+    #[must_use]
+    pub fn aggregate_used_bytes(&self) -> u64 {
+        self.evidence.aggregate_used_bytes()
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "inequality is exactly shared cancellation-evidence identity"
+)]
+impl PartialEq for ListingCancellation {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cause == other.cause && Arc::ptr_eq(&self.evidence, &other.evidence)
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the marker methods add no behavior to cancellation identity"
+)]
+impl Eq for ListingCancellation {}
+
 /// One refusal while projecting a machine-readable mutant list.
 #[expect(
     clippy::error_impl_error,
@@ -82,6 +201,11 @@ pub enum Error {
         expected: u64,
         /// The supplied aggregate byte limit.
         found: u64,
+    },
+    /// One mutation listing child was cancelled with exact evidence.
+    Cancelled {
+        /// The typed cause and shared affine artifact evidence.
+        failure: ListingCancellation,
     },
     /// One candidate mapped to more than one target.
     Ambiguous {
@@ -222,7 +346,8 @@ impl Error {
             | Self::InvalidTopology { .. }
             | Self::OutcomeTask { .. }
             | Self::UnplannedTask { .. } => FailureClass::Internal,
-            Self::Failed { .. }
+            Self::Cancelled { .. }
+            | Self::Failed { .. }
             | Self::OutcomeAccounting { .. }
             | Self::OutcomeParse { .. }
             | Self::OutcomeVersion { .. }
@@ -236,6 +361,7 @@ impl Error {
     /// The exact reaped child observation retained by this refusal, if any.
     fn observation(&self) -> Option<Observation> {
         match self {
+            Self::Cancelled { failure } => failure.child().map(listing_child_observation),
             Self::Failed { observation, .. } => Some((**observation).clone()),
             Self::Process {
                 source: process::Error::ArtifactExecution { failure },
@@ -269,6 +395,11 @@ impl Error {
     }
 }
 
+/// Clones the exact observation retained by one reaped listing child.
+fn listing_child_observation(child: &ChildResult) -> Observation {
+    child.observation.clone()
+}
+
 impl fmt::Display for Error {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -289,6 +420,12 @@ impl fmt::Display for Error {
             Self::Candidate { name, detail } => {
                 write!(f, "cargo-mutants candidate `{name}` is invalid: {detail}")
             }
+            Self::Cancelled { failure } => write!(
+                f,
+                "mutation listing {} stopped by {}",
+                failure.request().child().rendered(),
+                failure.cause()
+            ),
             Self::DuplicateSelection { candidate } => {
                 write!(f, "cargo-mutants candidate `{candidate}` is selected twice")
             }
@@ -373,6 +510,7 @@ impl error::Error for Error {
             Self::Ambiguous { .. }
             | Self::ArtifactBudget { .. }
             | Self::ArtifactPath { .. }
+            | Self::Cancelled { .. }
             | Self::Candidate { .. }
             | Self::ContractSelection { .. }
             | Self::DuplicateSelection { .. }
@@ -1758,6 +1896,13 @@ trait ListingExecutor: ArtifactExecutor {
         stdout: RepositoryPath,
         limit: NonZeroU64,
     ) -> ArtifactRequest;
+
+    /// Executes one listing through this port's cancellation boundary.
+    fn execute_listing_cancellable(
+        &self,
+        request: &ArtifactRequest,
+        cancellation: &Cancellation,
+    ) -> Result<ChildExecution<ArtifactResult, ArtifactCancellation>, process::Error>;
 }
 
 impl ListingExecutor for ProcessArtifactExecutor {
@@ -1775,6 +1920,15 @@ impl ListingExecutor for ProcessArtifactExecutor {
     ) -> ArtifactRequest {
         child.environment = self.cargo_environment();
         self.request(child, stdout, limit)
+    }
+
+    #[inline]
+    fn execute_listing_cancellable(
+        &self,
+        request: &ArtifactRequest,
+        cancellation: &Cancellation,
+    ) -> Result<ChildExecution<ArtifactResult, ArtifactCancellation>, process::Error> {
+        self.execute_artifact_cancellable(request, cancellation)
     }
 }
 
@@ -1798,6 +1952,18 @@ pub fn acquire_selections(
     acquire_selections_with(executor, directory, targets, snapshot)
 }
 
+/// Acquires every listing under the caller's exact cancellation authority.
+#[inline]
+pub(crate) fn acquire_selections_cancellable(
+    executor: &ProcessArtifactExecutor,
+    directory: &Path,
+    targets: &[TargetFunction],
+    snapshot: &TreeSources<'_>,
+    cancellation: &Cancellation,
+) -> Result<TargetSelections, Error> {
+    acquire_selections_with_cancellation(executor, directory, targets, snapshot, cancellation)
+}
+
 /// Generic core retained only so deterministic fakes exercise ordering.
 fn acquire_selections_with(
     executor: &dyn ListingExecutor,
@@ -1805,10 +1971,28 @@ fn acquire_selections_with(
     targets: &[TargetFunction],
     snapshot: &TreeSources<'_>,
 ) -> Result<TargetSelections, Error> {
-    let listing = list_with(executor, directory)?;
+    acquire_selections_with_cancellation(
+        executor,
+        directory,
+        targets,
+        snapshot,
+        &Cancellation::new(),
+    )
+}
+
+/// Cancellable generic core retained so deterministic fakes exercise ordering.
+fn acquire_selections_with_cancellation(
+    executor: &dyn ListingExecutor,
+    directory: &Path,
+    targets: &[TargetFunction],
+    snapshot: &TreeSources<'_>,
+    cancellation: &Cancellation,
+) -> Result<TargetSelections, Error> {
+    let listing = list_with_cancellation(executor, directory, cancellation)?;
     let attributed = attribute(listing, targets, snapshot)?;
-    let selection = prove_selection_with(executor, directory, attributed)?;
-    prove_targets_with(executor, directory, selection, targets)
+    let selection =
+        prove_selection_with_cancellation(executor, directory, attributed, cancellation)?;
+    prove_targets_with_cancellation(executor, directory, selection, targets, cancellation)
 }
 
 /// Proves an attributed candidate selection with a second exact list.
@@ -1832,12 +2016,22 @@ fn prove_selection_with(
     directory: &Path,
     attributed: AttributedListing,
 ) -> Result<Selection, Error> {
+    prove_selection_with_cancellation(executor, directory, attributed, &Cancellation::new())
+}
+
+/// Cancellable generic core retained so deterministic fakes exercise projection.
+fn prove_selection_with_cancellation(
+    executor: &dyn ListingExecutor,
+    directory: &Path,
+    attributed: AttributedListing,
+    cancellation: &Cancellation,
+) -> Result<Selection, Error> {
     let names = attributed
         .candidates()
         .map(|(_target, candidate)| candidate.name())
         .collect::<Vec<_>>();
     let regex = exact_regex(&names)?;
-    let proof = acquire(
+    let proof = acquire_cancellable(
         executor,
         ChildRequest {
             program: "cargo".to_owned(),
@@ -1853,6 +2047,7 @@ fn prove_selection_with(
             stdout_capture: StdoutCapture::Diagnostic,
         },
         ListingKind::Global,
+        cancellation,
     )?;
     let intended = attributed
         .candidates()
@@ -1906,6 +2101,17 @@ fn prove_targets_with(
     source: Selection,
     targets: &[TargetFunction],
 ) -> Result<TargetSelections, Error> {
+    prove_targets_with_cancellation(executor, directory, source, targets, &Cancellation::new())
+}
+
+/// Cancellable generic core retained so deterministic fakes exercise projection.
+fn prove_targets_with_cancellation(
+    executor: &dyn ListingExecutor,
+    directory: &Path,
+    source: Selection,
+    targets: &[TargetFunction],
+    cancellation: &Cancellation,
+) -> Result<TargetSelections, Error> {
     let mut requested = BTreeSet::new();
     for target in targets {
         if !requested.insert(target.key()) {
@@ -1943,23 +2149,21 @@ fn prove_targets_with(
         }
         let name_refs = names.iter().map(String::as_str).collect::<Vec<_>>();
         let regex = render_exact_regex(&name_refs);
-        let proof = acquire_target(
-            executor,
-            ChildRequest {
-                program: "cargo".to_owned(),
-                arguments: vec![
-                    "mutants".to_owned(),
-                    "--list".to_owned(),
-                    "--json".to_owned(),
-                    "--re".to_owned(),
-                    regex.clone(),
-                ],
-                directory: directory.to_path_buf(),
-                environment: Vec::new(),
-                stdout_capture: StdoutCapture::Diagnostic,
-            },
-            target_index,
-        )?;
+        let child = ChildRequest {
+            program: "cargo".to_owned(),
+            arguments: vec![
+                "mutants".to_owned(),
+                "--list".to_owned(),
+                "--json".to_owned(),
+                "--re".to_owned(),
+                regex.clone(),
+            ],
+            directory: directory.to_path_buf(),
+            environment: Vec::new(),
+            stdout_capture: StdoutCapture::Diagnostic,
+        };
+        let proof = ListingKind::target(target_index)
+            .and_then(|kind| acquire_cancellable(executor, child, kind, cancellation))?;
         let projected = proof
             .candidates()
             .iter()
@@ -2000,7 +2204,16 @@ pub fn list(executor: &ProcessArtifactExecutor, directory: &Path) -> Result<List
 
 /// Generic core retained only so deterministic fakes exercise acquisition.
 fn list_with(executor: &dyn ListingExecutor, directory: &Path) -> Result<Listing, Error> {
-    acquire(
+    list_with_cancellation(executor, directory, &Cancellation::new())
+}
+
+/// Cancellable generic core retained so deterministic fakes exercise acquisition.
+fn list_with_cancellation(
+    executor: &dyn ListingExecutor,
+    directory: &Path,
+    cancellation: &Cancellation,
+) -> Result<Listing, Error> {
+    acquire_cancellable(
         executor,
         ChildRequest {
             program: "cargo".to_owned(),
@@ -2014,38 +2227,63 @@ fn list_with(executor: &dyn ListingExecutor, directory: &Path) -> Result<Listing
             stdout_capture: StdoutCapture::Diagnostic,
         },
         ListingKind::Initial,
+        cancellation,
     )
 }
 
 /// Executes and projects one exact listing request.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "ordinary generic seam is exercised by unit fakes")
+)]
 fn acquire(
     executor: &dyn ListingExecutor,
     child: ChildRequest,
     kind: ListingKind,
 ) -> Result<Listing, Error> {
-    acquire_with(
-        executor,
-        child,
-        kind.relative(),
-        listing_limit(LISTING_ARTIFACT_LIMIT_BYTES),
-    )
-}
-
-/// Acquires one target listing after narrowing its machine-sized index.
-fn acquire_target(
-    executor: &dyn ListingExecutor,
-    child: ChildRequest,
-    index: usize,
-) -> Result<Listing, Error> {
-    acquire(executor, child, ListingKind::target(index)?)
+    acquire_cancellable(executor, child, kind, &Cancellation::new())
 }
 
 /// Executes one listing from independently proven artifact inputs.
+#[cfg(test)]
 fn acquire_with(
     executor: &dyn ListingExecutor,
     child: ChildRequest,
     artifact_result: Result<RepositoryPath, Error>,
     limit_result: Result<NonZeroU64, Error>,
+) -> Result<Listing, Error> {
+    acquire_with_cancellation(
+        executor,
+        child,
+        artifact_result,
+        limit_result,
+        &Cancellation::new(),
+    )
+}
+
+/// Executes and projects one exact listing request under cancellation.
+fn acquire_cancellable(
+    executor: &dyn ListingExecutor,
+    child: ChildRequest,
+    kind: ListingKind,
+    cancellation: &Cancellation,
+) -> Result<Listing, Error> {
+    acquire_with_cancellation(
+        executor,
+        child,
+        kind.relative(),
+        listing_limit(LISTING_ARTIFACT_LIMIT_BYTES),
+        cancellation,
+    )
+}
+
+/// Executes one listing from independently proven inputs under cancellation.
+fn acquire_with_cancellation(
+    executor: &dyn ListingExecutor,
+    child: ChildRequest,
+    artifact_result: Result<RepositoryPath, Error>,
+    limit_result: Result<NonZeroU64, Error>,
+    cancellation: &Cancellation,
 ) -> Result<Listing, Error> {
     let aggregate_limit = executor.listing_aggregate_limit().get();
     if aggregate_limit != LISTING_AGGREGATE_LIMIT_BYTES {
@@ -2057,9 +2295,17 @@ fn acquire_with(
     let artifact = artifact_result?;
     let limit = limit_result?;
     let request = executor.listing_request(child, artifact, limit);
-    let result = executor
-        .execute_artifact(&request)
+    let execution = executor
+        .execute_listing_cancellable(&request, cancellation)
         .map_err(|source| Error::Process { source })?;
+    let result = match execution {
+        ChildExecution::Completed(result) => result,
+        ChildExecution::Cancelled(cancelled) => {
+            return Err(Error::Cancelled {
+                failure: ListingCancellation::new(cancelled, cancellation.snapshot()),
+            });
+        }
+    };
     if let Completion::Failed { exit } = result.child().completion {
         return Err(Error::Failed {
             exit,
@@ -2724,9 +2970,10 @@ mod tests {
     use crate::model::task::{Capture, FailedExit, Observation};
     use crate::plan::plan_mutation;
     use crate::process::{
-        ArtifactExecutor, ArtifactRequest, ArtifactResult, CancellableChildExecution, Cancellation,
+        ArtifactCancellation, ArtifactExecutor, ArtifactRequest, ArtifactResult,
+        CancellableChildExecution, Cancellation, CancellationSnapshot, ChildExecution,
         ChildRequest, ChildResult, Completion, Error, Executor, ProcessArtifactExecutor,
-        StdoutCapture, default_execute_cancellable,
+        StdoutCapture, default_execute_cancellable, materialize_cancellation_poison,
     };
     use core::cell::RefCell;
     use core::num::{NonZeroI32, NonZeroU8, NonZeroU64};
@@ -2736,6 +2983,7 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use tempfile::{TempDir, tempdir};
 
     const ATTRIBUTION_JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":1,"column":1},"end":{"line":3,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:2:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":2,"column":5},"end":{"line":2,"column":6}}}]"#;
@@ -3084,6 +3332,7 @@ mod tests {
         _fixture: TempDir,
         owned: TempDir,
         executor: ProcessArtifactExecutor,
+        cancellation_ordinal: Option<usize>,
         exit: Option<NonZeroU8>,
         failure_ordinal: usize,
         output: &'static str,
@@ -3110,6 +3359,13 @@ mod tests {
             Self {
                 failure_ordinal: ordinal,
                 ..Self::with_completion(output, stderr, Some(exit))
+            }
+        }
+
+        fn cancelling_at(output: &'static str, ordinal: usize) -> Self {
+            Self {
+                cancellation_ordinal: Some(ordinal),
+                ..Self::new(output)
             }
         }
 
@@ -3144,6 +3400,7 @@ mod tests {
                 _fixture: fixture,
                 owned,
                 executor,
+                cancellation_ordinal: None,
                 exit,
                 failure_ordinal: 0,
                 output,
@@ -3233,6 +3490,22 @@ mod tests {
         ) -> ArtifactRequest {
             self.executor.request(child, stdout, limit)
         }
+
+        fn execute_listing_cancellable(
+            &self,
+            request: &ArtifactRequest,
+            cancellation: &Cancellation,
+        ) -> Result<ChildExecution<ArtifactResult, ArtifactCancellation>, Error> {
+            if self.cancellation_ordinal == Some(self.requests.borrow().len()) {
+                cancellation.request();
+            }
+            super::default_execute_artifact_cancellable(
+                self,
+                request,
+                cancellation,
+                self.executor.used_bytes(),
+            )
+        }
     }
 
     #[derive(Debug)]
@@ -3286,6 +3559,19 @@ mod tests {
             limit: NonZeroU64,
         ) -> ArtifactRequest {
             self.executor.request(child, stdout, limit)
+        }
+
+        fn execute_listing_cancellable(
+            &self,
+            request: &ArtifactRequest,
+            cancellation: &Cancellation,
+        ) -> Result<ChildExecution<ArtifactResult, ArtifactCancellation>, Error> {
+            super::default_execute_artifact_cancellable(
+                self,
+                request,
+                cancellation,
+                self.executor.used_bytes(),
+            )
         }
     }
 
@@ -3510,7 +3796,7 @@ mod tests {
                 .expect("the refused index must fit this target");
             let executor = Fake::new(JSON);
 
-            let result = super::super::acquire_target(&executor, child(), index);
+            let result = super::super::ListingKind::target(index);
 
             assert!(matches!(
                 result,
@@ -3950,6 +4236,73 @@ mod tests {
             .expect("the exact listing must build")
     }
 
+    #[expect(
+        clippy::panic,
+        reason = "the strict cancellation witness must reject every foreign error variant"
+    )]
+    fn cancelled_listing(expected: super::ListingCancellationCause) -> super::ListingCancellation {
+        let cancellation = Cancellation::new();
+        match expected {
+            super::ListingCancellationCause::FailFast => cancellation.request(),
+            super::ListingCancellationCause::Interrupt => cancellation.interrupt(),
+            super::ListingCancellationCause::Poisoned => {
+                materialize_cancellation_poison(&cancellation);
+            }
+        }
+        let error =
+            super::list_with_cancellation(&Fake::new(JSON), Path::new("/workspace"), &cancellation)
+                .expect_err("closed cancellation must refuse listing admission");
+
+        assert!(error.observation().is_none());
+        assert_eq!(
+            error.to_string(),
+            format!("mutation listing cargo mutants --list --json stopped by {expected}")
+        );
+        let MutationError::Cancelled { failure } = error else {
+            panic!("closed cancellation must retain listing evidence");
+        };
+        assert_eq!(failure.cause(), expected);
+        assert_eq!(failure, failure.clone());
+        failure
+    }
+
+    #[test]
+    fn retains_each_listing_cancellation_cause_and_identity() {
+        let causes = [
+            super::ListingCancellationCause::FailFast,
+            super::ListingCancellationCause::Interrupt,
+            super::ListingCancellationCause::Poisoned,
+        ];
+        let failures = causes.map(cancelled_listing);
+        let another_fail_fast = cancelled_listing(super::ListingCancellationCause::FailFast);
+
+        assert_ne!(failures[0], failures[1]);
+        assert_ne!(failures[0], another_fail_fast);
+    }
+
+    #[test]
+    fn projects_a_reaped_listing_child_observation() {
+        let child = ChildResult {
+            completion: Completion::Succeeded,
+            observation: Observation::blank(),
+        };
+
+        assert_eq!(
+            super::listing_child_observation(&child),
+            Observation::blank()
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "cancelled listing evidence requires closed cancellation")]
+    fn rejects_open_cancellation_beside_cancelled_listing_evidence() {
+        let failure = cancelled_listing(super::ListingCancellationCause::FailFast);
+        let evidence = Arc::try_unwrap(failure.evidence)
+            .expect("the unshared cancellation evidence must unwrap");
+
+        let _invalid = super::ListingCancellation::new(evidence, CancellationSnapshot::Open);
+    }
+
     fn tree() -> ObjectId {
         ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").expect("the tree must parse")
     }
@@ -3992,7 +4345,9 @@ mod tests {
         use super::{ATTRIBUTION_JSON, Captured, Fake, MutationError, target, tree};
         use crate::git::blob::TreeSources;
         use crate::model::task::FailedExit;
-        use crate::process::{ArtifactCause, ChildRequest, Error as ProcessError, StdoutCapture};
+        use crate::process::{
+            ArtifactCause, Cancellation, ChildRequest, Error as ProcessError, StdoutCapture,
+        };
         use core::num::NonZeroU8;
         use std::env;
         use std::fs;
@@ -4073,6 +4428,58 @@ mod tests {
                     .expect("the target request must remain")
                     .stdout()
             );
+        }
+
+        #[test]
+        fn cancellation_short_circuits_each_ordered_listing_without_parsing() {
+            let expected_paths = [
+                "mutation/listings/initial.json",
+                "mutation/listings/global.json",
+                "mutation/listings/target-0.json",
+            ];
+            for cancellation_ordinal in 0..expected_paths.len() {
+                let git = Captured;
+                let snapshot = TreeSources::new(&git, tree(), tree());
+                let executor = Fake::cancelling_at(ATTRIBUTION_JSON, cancellation_ordinal);
+                let cancellation = Cancellation::new();
+                let targets = vec![target("double_until")];
+
+                let error = super::super::acquire_selections_with_cancellation(
+                    &executor,
+                    Path::new("/workspace"),
+                    &targets,
+                    &snapshot,
+                    &cancellation,
+                )
+                .expect_err("the selected listing boundary must cancel");
+
+                assert!(matches!(&error, MutationError::Cancelled { .. }));
+                if let MutationError::Cancelled { failure } = error {
+                    assert_eq!(
+                        failure.cause(),
+                        super::super::ListingCancellationCause::FailFast
+                    );
+                    assert_eq!(
+                        failure.request().stdout().relative().to_string(),
+                        *expected_paths
+                            .get(cancellation_ordinal)
+                            .expect("the cancellation ordinal must name one boundary")
+                    );
+                    assert!(failure.child().is_none());
+                    assert!(failure.partial().is_none());
+                    assert_eq!(
+                        failure.aggregate_used_bytes(),
+                        executor.executor.used_bytes()
+                    );
+                }
+                assert_eq!(executor.requests.borrow().len(), cancellation_ordinal);
+                for (ordinal, path) in expected_paths.iter().enumerate() {
+                    assert_eq!(
+                        executor.owned.path().join(path).exists(),
+                        ordinal < cancellation_ordinal
+                    );
+                }
+            }
         }
 
         #[test]

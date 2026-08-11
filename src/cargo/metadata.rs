@@ -55,7 +55,10 @@ use crate::cargo::{self, ModuleIndex, SourceTarget};
 use crate::failure::FailureClass;
 use crate::model::function::{self, CargoTarget, PackageName, TargetKind, TargetName};
 use crate::model::repository::RepositoryPath;
-use crate::process::{self, ChildRequest, Completion, Executor, StdoutCapture};
+use crate::process::{
+    self, Cancellation, CancelledChild, ChildExecution, ChildRequest, ChildResult, Completion,
+    Executor, StdoutCapture, execute_cancellable,
+};
 use core::error;
 use core::fmt;
 use serde::Deserialize;
@@ -291,14 +294,45 @@ pub fn acquire(
     workspace: &Path,
     root: &Path,
 ) -> Result<WorkspaceContext, Error> {
-    let request = ChildRequest {
+    let request = request(workspace);
+    let result = executor.execute(&request)?;
+    project(&result, root)
+}
+
+/// Acquires metadata under the invocation's exact cancellation authority.
+///
+/// # Errors
+///
+/// Returns the same process and metadata refusals as [`acquire`]. Accepted
+/// cancellation retains its exact pre-start or reaped child evidence and
+/// performs no metadata parsing.
+#[inline]
+pub(crate) fn acquire_cancellable(
+    executor: &dyn Executor,
+    workspace: &Path,
+    root: &Path,
+    cancellation: &Cancellation,
+) -> Result<ChildExecution<WorkspaceContext, CancelledChild>, Error> {
+    let request = request(workspace);
+    match execute_cancellable(executor, &request, cancellation)? {
+        ChildExecution::Completed(result) => project(&result, root).map(ChildExecution::Completed),
+        ChildExecution::Cancelled(cancelled) => Ok(ChildExecution::Cancelled(cancelled)),
+    }
+}
+
+/// Constructs the sole pinned cargo metadata request.
+fn request(workspace: &Path) -> ChildRequest {
+    ChildRequest {
         program: PROGRAM.to_owned(),
         arguments: arguments(),
         directory: workspace.to_path_buf(),
         environment: Vec::new(),
         stdout_capture: StdoutCapture::Diagnostic,
-    };
-    let result = executor.execute(&request)?;
+    }
+}
+
+/// Projects one naturally completed metadata child into workspace context.
+fn project(result: &ChildResult, root: &Path) -> Result<WorkspaceContext, Error> {
     if matches!(result.completion, Completion::Failed { .. }) {
         return Err(Error::Failed {
             detail: result.observation.stderr().retained().to_owned(),
@@ -726,12 +760,12 @@ mod tests {
     }
 
     mod acquire {
-        use crate::cargo::metadata::{Error as MetadataError, acquire};
+        use crate::cargo::metadata::{Error as MetadataError, acquire, acquire_cancellable};
         use crate::model::repository::RepositoryPath;
         use crate::model::task::{Capture, FailedExit, Observation};
         use crate::process::{
-            CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
-            Error as ProcessError, Executor, default_execute_cancellable,
+            CancellableChildExecution, Cancellation, ChildExecution, ChildRequest, ChildResult,
+            Completion, Error as ProcessError, Executor, default_execute_cancellable,
         };
         use core::cell::RefCell;
         use core::fmt;
@@ -841,8 +875,16 @@ mod tests {
 
             let error = acquire(&executor, Path::new("/repo"), Path::new("/repo"))
                 .expect_err("a child failure must propagate");
+            let cancellable = acquire_cancellable(
+                &executor,
+                Path::new("/repo"),
+                Path::new("/repo"),
+                &Cancellation::new(),
+            )
+            .expect_err("the cancellable child failure must propagate");
 
             assert!(matches!(error, MetadataError::Child { .. }));
+            assert!(matches!(cancellable, MetadataError::Child { .. }));
         }
 
         #[test]
@@ -891,6 +933,32 @@ mod tests {
             )
             .expect_err("an unresolved feature must refuse");
             assert!(matches!(feature, MetadataError::UnresolvableFeature { .. }));
+        }
+
+        #[test]
+        fn interruption_starts_no_metadata_child_or_parse() {
+            let executor = Fixed::successful("not metadata");
+            let cancellation = Cancellation::new();
+            cancellation.interrupt();
+
+            let execution = acquire_cancellable(
+                &executor,
+                Path::new("/repo"),
+                Path::new("/repo"),
+                &cancellation,
+            )
+            .expect("interruption is exact execution evidence, not a metadata refusal");
+
+            assert!(matches!(&execution, ChildExecution::Cancelled(_)));
+            let ChildExecution::Cancelled(cancelled) = execution else {
+                return;
+            };
+            assert_eq!(
+                cancelled.request().rendered(),
+                "cargo metadata --format-version 1 --no-deps"
+            );
+            assert!(cancelled.child().is_none());
+            assert_eq!(executor.requests.into_inner(), Vec::new());
         }
     }
 }
