@@ -5704,6 +5704,9 @@ fn main() {
         #[cfg(unix)]
         const JSON_TWO: u64 = 2;
 
+        #[cfg(unix)]
+        const JSON_THREE: u64 = 3;
+
         /// Captures every stable expected field before the public run.
         #[cfg(unix)]
         fn mutation_expectation_seed(repo: &Repo) -> MutationExpectationSeed {
@@ -5853,7 +5856,7 @@ fn main() {
                     "stdout":{"retained":"","total_bytes":0,"truncated":false}
                 },
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_TWO,
+                "schema_version":JSON_THREE,
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "state":"passed",
@@ -5904,7 +5907,7 @@ fn main() {
                 "mode":"mutation",
                 "retained_artifacts":retained_artifacts,
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_TWO,
+                "schema_version":JSON_THREE,
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "task_count":JSON_TWO,
@@ -5937,7 +5940,7 @@ fn main() {
                 "mode":"mutation",
                 "retained_artifacts":[],
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_TWO,
+                "schema_version":JSON_THREE,
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "task_count":JSON_ZERO,

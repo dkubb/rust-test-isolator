@@ -107,6 +107,44 @@ pub struct Key(String);
 /// One fixed evidence key whose validity is closed by its variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum KnownKey {
+    /// The total bytes retained across generated artifacts.
+    AggregateUsedBytes,
+    /// One child process argument list.
+    Arguments,
+    /// The stable cause of one pre-plan failure.
+    Cause,
+    /// One bounded child presentation.
+    Child,
+    /// One child completion presentation.
+    Completion,
+    /// One child working directory.
+    Directory,
+    /// One child environment presentation.
+    Environment,
+    /// One request-local artifact limit.
+    LimitBytes,
+    /// One mutation listing kind.
+    Listing,
+    /// One artifact output path.
+    Output,
+    /// One invocation lifecycle phase.
+    Phase,
+    /// One child program.
+    Program,
+    /// One bounded request presentation.
+    Request,
+    /// One pre-plan operation stage.
+    Stage,
+    /// One standard-output capture policy.
+    StdoutCapture,
+    /// One original target index.
+    TargetIndex,
+    /// One environment variable value.
+    Value,
+    /// Whether verbose presentation was requested.
+    Verbose,
+    /// The bytes written before cancellation.
+    WrittenBytes,
     /// One exact tool build suffix.
     Build,
     /// The exact source-level coverage boundary.
@@ -259,6 +297,25 @@ impl From<KnownKey> for Key {
     #[inline]
     fn from(known: KnownKey) -> Self {
         let text = match known {
+            KnownKey::AggregateUsedBytes => "aggregate_used_bytes",
+            KnownKey::Arguments => "arguments",
+            KnownKey::Cause => "cause",
+            KnownKey::Child => "child",
+            KnownKey::Completion => "completion",
+            KnownKey::Directory => "directory",
+            KnownKey::Environment => "environment",
+            KnownKey::LimitBytes => "limit_bytes",
+            KnownKey::Listing => "listing",
+            KnownKey::Output => "output",
+            KnownKey::Phase => "phase",
+            KnownKey::Program => "program",
+            KnownKey::Request => "request",
+            KnownKey::Stage => "stage",
+            KnownKey::StdoutCapture => "stdout_capture",
+            KnownKey::TargetIndex => "target_index",
+            KnownKey::Value => "value",
+            KnownKey::Verbose => "verbose",
+            KnownKey::WrittenBytes => "written_bytes",
             KnownKey::Build => "build",
             KnownKey::Boundary => "boundary",
             KnownKey::CargoTarget => "cargo_target",

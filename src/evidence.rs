@@ -56,15 +56,17 @@ pub mod json;
 use crate::cli::Mode;
 use crate::evidence::digest::{Digest, Encoder};
 use crate::evidence::json::{Key, KnownKey, Object, Value};
+use crate::failure::FailureClass;
 use crate::model::function::TargetFunction;
 use crate::model::mutation::MutationCandidate;
 use crate::model::repository::{AbsolutePath, RepositorySnapshot};
 use crate::model::selector::{Selector, SelectorKind};
 use crate::model::task::{
-    Capture, CoverageClaim, CoverageDimension, JobLimit, MutationEvidence, MutationFailure,
-    MutationFailures, Observation, RunSummary, SourceLocation, SourcePosition, TaskFailure,
-    TaskOutcome, TaskScope, TerminalState, UncoveredItem, UncoveredItems,
+    Capture, CoverageClaim, CoverageDimension, Diagnostic, JobLimit, MutationEvidence,
+    MutationFailure, MutationFailures, Observation, RunSummary, SourceLocation, SourcePosition,
+    TaskFailure, TaskOutcome, TaskScope, TerminalState, UncoveredItem, UncoveredItems,
 };
+use crate::process::{ChildRequest, ChildResult, Completion, StdoutCapture};
 use alloc::collections::BTreeSet;
 use core::error;
 use core::fmt;
@@ -164,11 +166,13 @@ pub enum SchemaVersion {
     V1,
     /// Adds terminal cause and retained invocation-artifact paths.
     V2,
+    /// Adds truthful taskless evidence for failures before a plan exists.
+    V3,
 }
 
 impl SchemaVersion {
     /// The version this build emits.
-    pub const CURRENT: Self = Self::V2;
+    pub const CURRENT: Self = Self::V3;
 
     /// The version number carried on the wire.
     #[inline]
@@ -177,6 +181,7 @@ impl SchemaVersion {
         match self {
             Self::V1 => 1,
             Self::V2 => 2,
+            Self::V3 => 3,
         }
     }
 
@@ -193,6 +198,7 @@ impl SchemaVersion {
         match text {
             "1" => Ok(Self::V1),
             "2" => Ok(Self::V2),
+            "3" => Ok(Self::V3),
             unsupported => Err(Error::UnsupportedSchemaVersion {
                 version: unsupported.to_owned(),
             }),
@@ -281,6 +287,524 @@ impl RunFinalization {
             termination,
             retained_artifacts: retained_artifacts.into_iter().collect(),
         }
+    }
+}
+
+/// The stable terminal cause of one failure before a plan exists.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "schema V3 closes the pre-plan terminal-cause vocabulary"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanlessCause {
+    /// No cancellation was requested; an ordinary refusal ended the invocation.
+    Open,
+    /// Fail-fast cancellation was already requested.
+    FailFast,
+    /// Caller-owned interruption ended the invocation.
+    Interrupt,
+    /// The cancellation authority was poisoned and failed closed.
+    Poisoned,
+}
+
+impl PlanlessCause {
+    /// The stable JSONL name.
+    #[inline]
+    #[must_use]
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::FailFast => "fail_fast",
+            Self::Interrupt => "interrupt",
+            Self::Poisoned => "poisoned",
+        }
+    }
+
+    /// The run termination derived without inventing a verdict.
+    #[inline]
+    #[must_use]
+    const fn termination(self) -> &'static str {
+        match self {
+            Self::Interrupt => "interrupted",
+            Self::Open | Self::FailFast | Self::Poisoned => "failed",
+        }
+    }
+}
+
+/// A cancellation cause that can constructively accompany child evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the direct pipeline successor owns construction from real cancellation causes"
+    )
+)]
+enum PlanlessCancellationCause {
+    /// Fail-fast cancellation was already requested.
+    FailFast,
+    /// Caller-owned interruption ended the invocation.
+    Interrupt,
+    /// The cancellation authority was poisoned and failed closed.
+    Poisoned,
+}
+
+impl From<PlanlessCancellationCause> for PlanlessCause {
+    #[inline]
+    fn from(cause: PlanlessCancellationCause) -> Self {
+        match cause {
+            PlanlessCancellationCause::FailFast => Self::FailFast,
+            PlanlessCancellationCause::Interrupt => Self::Interrupt,
+            PlanlessCancellationCause::Poisoned => Self::Poisoned,
+        }
+    }
+}
+
+/// The pre-plan stage that produced bounded failure evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanlessStage {
+    /// Repository metadata acquisition.
+    Metadata,
+    /// One required tool or platform probe.
+    Probe,
+    /// Mutation listing acquisition.
+    MutationListing,
+}
+
+impl PlanlessStage {
+    /// The stable JSONL name.
+    #[inline]
+    #[must_use]
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Metadata => "metadata",
+            Self::Probe => "probe",
+            Self::MutationListing => "mutation_listing",
+        }
+    }
+}
+
+/// The exact subset of pre-plan stages that may own an ordinary child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the direct pipeline successor owns production child cancellation construction"
+    )
+)]
+enum PlanlessChildStage {
+    /// Repository metadata acquisition.
+    Metadata,
+    /// One required tool or platform probe.
+    Probe,
+}
+
+impl PlanlessChildStage {
+    /// Projects the narrow child domain into the public stage vocabulary.
+    #[inline]
+    #[must_use]
+    const fn planless(self) -> PlanlessStage {
+        match self {
+            Self::Metadata => PlanlessStage::Metadata,
+            Self::Probe => PlanlessStage::Probe,
+        }
+    }
+
+    /// Every constructible child stage, in projection order.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    const fn every() -> [Self; 2] {
+        [Self::Metadata, Self::Probe]
+    }
+}
+
+/// The exact mutation listing requested before plan construction.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the listing path vocabulary is closed by the mutation acquisition contract"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListingKindPresentation {
+    /// The initial repository-wide candidate listing.
+    Initial,
+    /// The global selection-proof listing.
+    Global,
+    /// One target listing preserving the caller's original target index.
+    Target {
+        /// The original target index.
+        index: u64,
+    },
+}
+
+/// A generated listing request stripped of every affine capability.
+///
+/// This presentation contains only the exact child request, absolute output
+/// name, and local limit. It cannot open the artifact, identify an owned-root
+/// token, reserve budget, or execute the child.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactRequestPresentation {
+    /// The exact command that was admitted or refused.
+    child: ChildRequest,
+    /// The root-bound output path stripped to absolute presentation.
+    output: AbsolutePath,
+    /// The request-local byte limit.
+    limit: NonZeroU64,
+}
+
+impl ArtifactRequestPresentation {
+    /// Constructs presentation-only input in evidence-boundary tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    const fn for_test(child: ChildRequest, output: AbsolutePath, limit: NonZeroU64) -> Self {
+        Self {
+            child,
+            output,
+            limit,
+        }
+    }
+}
+
+/// Whether cancellation happened before a child started or after exact reap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the direct pipeline successor owns production construction of child states"
+    )
+)]
+enum PlanlessChildState {
+    /// No child was spawned.
+    BeforeStart,
+    /// The exact child started and was constructively reaped.
+    StartedAndReaped {
+        /// The reaped child's bounded observation.
+        child: ChildResult,
+    },
+}
+
+/// Whether listing cancellation happened before a child or after a committed
+/// artifact prefix was retained.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the direct pipeline successor owns the before-start listing transition"
+    )
+)]
+enum PlanlessListingState {
+    /// No child was spawned and no artifact bytes were written.
+    BeforeStart,
+    /// The child was reaped and an exact committed prefix remains.
+    StartedAndReaped {
+        /// The reaped child's bounded observation.
+        child: ChildResult,
+        /// Bytes committed to the retained artifact and aggregate budget.
+        written_bytes: u64,
+    },
+}
+
+/// The closed bounded failure vocabulary for schema V3 taskless evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the direct pipeline successor owns production construction of bounded failures"
+    )
+)]
+enum PlanlessFailureKind {
+    /// An ordinary pre-plan refusal with no child cancellation.
+    Refusal {
+        /// The stage that refused.
+        stage: PlanlessStage,
+        /// The public failure class.
+        class: FailureClass,
+        /// The bounded human diagnostic.
+        detail: Diagnostic,
+    },
+    /// Metadata or probe cancellation with exact optional reaped evidence.
+    ChildCancellation {
+        /// The metadata or probe stage that was cancelled.
+        stage: PlanlessChildStage,
+        /// The exact child request.
+        request: ChildRequest,
+        /// The closed cancellation cause.
+        cause: PlanlessCancellationCause,
+        /// The public failure class.
+        class: FailureClass,
+        /// The bounded human diagnostic.
+        detail: Diagnostic,
+        /// Exact prestart or reaped state.
+        state: PlanlessChildState,
+    },
+    /// Mutation listing cancellation with bounded artifact presentation.
+    ListingCancellation {
+        /// The deterministic listing identity.
+        listing: ListingKindPresentation,
+        /// The request stripped of affine authority.
+        request: ArtifactRequestPresentation,
+        /// The closed cancellation cause.
+        cause: PlanlessCancellationCause,
+        /// The public failure class.
+        class: FailureClass,
+        /// The bounded human diagnostic.
+        detail: Diagnostic,
+        /// Exact prestart or reaped artifact state.
+        state: PlanlessListingState,
+        /// The aggregate-used snapshot at cancellation observation.
+        aggregate_used_bytes: u64,
+    },
+}
+
+/// One bounded, taskless failure presentation.
+///
+/// Construction remains private because only the pipeline owner can convert a
+/// real refusal or cancellation without fabricating lifecycle evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanlessFailure(PlanlessFailureKind);
+
+impl PlanlessFailure {
+    /// Constructs one ordinary refusal in evidence-boundary tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    fn refusal_for_test(stage: PlanlessStage, class: FailureClass, detail: &str) -> Self {
+        Self(PlanlessFailureKind::Refusal {
+            stage,
+            class,
+            detail: Diagnostic::bounded(detail),
+        })
+    }
+
+    /// Constructs one before-start child cancellation in boundary tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    fn child_before_start_for_test(
+        stage: PlanlessChildStage,
+        request: ChildRequest,
+        cause: PlanlessCancellationCause,
+        class: FailureClass,
+        detail: &str,
+    ) -> Self {
+        Self(PlanlessFailureKind::ChildCancellation {
+            stage,
+            request,
+            cause,
+            class,
+            detail: Diagnostic::bounded(detail),
+            state: PlanlessChildState::BeforeStart,
+        })
+    }
+
+    /// Constructs one started child cancellation in boundary tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    fn child_started_for_test(
+        stage: PlanlessChildStage,
+        request: ChildRequest,
+        cause: PlanlessCancellationCause,
+        class: FailureClass,
+        detail: &str,
+        child: ChildResult,
+    ) -> Self {
+        Self(PlanlessFailureKind::ChildCancellation {
+            stage,
+            request,
+            cause,
+            class,
+            detail: Diagnostic::bounded(detail),
+            state: PlanlessChildState::StartedAndReaped { child },
+        })
+    }
+
+    /// Constructs one before-start listing cancellation in boundary tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    fn listing_before_start_for_test(
+        listing: ListingKindPresentation,
+        request: ArtifactRequestPresentation,
+        cause: PlanlessCancellationCause,
+        class: FailureClass,
+        detail: &str,
+        aggregate_used_bytes: u64,
+    ) -> Self {
+        Self(PlanlessFailureKind::ListingCancellation {
+            listing,
+            request,
+            cause,
+            class,
+            detail: Diagnostic::bounded(detail),
+            state: PlanlessListingState::BeforeStart,
+            aggregate_used_bytes,
+        })
+    }
+
+    /// Constructs one started listing cancellation in boundary tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the final-form test supplies every independent evidence coordinate"
+    )]
+    fn listing_started_for_test(
+        listing: ListingKindPresentation,
+        request: ArtifactRequestPresentation,
+        cause: PlanlessCancellationCause,
+        class: FailureClass,
+        detail: &str,
+        child: ChildResult,
+        written_bytes: u64,
+        aggregate_used_bytes: u64,
+    ) -> Self {
+        Self(PlanlessFailureKind::ListingCancellation {
+            listing,
+            request,
+            cause,
+            class,
+            detail: Diagnostic::bounded(detail),
+            state: PlanlessListingState::StartedAndReaped {
+                child,
+                written_bytes,
+            },
+            aggregate_used_bytes,
+        })
+    }
+
+    /// The terminal cause carried by this bounded presentation.
+    #[inline]
+    #[must_use]
+    const fn cause(&self) -> PlanlessCause {
+        match &self.0 {
+            PlanlessFailureKind::Refusal { .. } => PlanlessCause::Open,
+            PlanlessFailureKind::ChildCancellation { cause, .. }
+            | PlanlessFailureKind::ListingCancellation { cause, .. } => match cause {
+                PlanlessCancellationCause::FailFast => PlanlessCause::FailFast,
+                PlanlessCancellationCause::Interrupt => PlanlessCause::Interrupt,
+                PlanlessCancellationCause::Poisoned => PlanlessCause::Poisoned,
+            },
+        }
+    }
+}
+
+/// Taskless schema V3 evidence for one invocation that failed before planning.
+///
+/// This carrier deliberately has no production constructor in this owner. The
+/// direct pipeline successor may construct it only while projecting an exact
+/// existing refusal; callers cannot fabricate child or artifact lifecycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvocationFailure {
+    /// The caller's exact unnormalized selector input.
+    selector: String,
+    /// The requested verification mode.
+    mode: Mode,
+    /// The requested outer job bound.
+    jobs: JobLimit,
+    /// Whether the caller enabled fail-fast scheduling.
+    fail_fast: bool,
+    /// Whether the caller requested verbose presentation.
+    verbose: bool,
+    /// The closed bounded pre-plan failure.
+    failure: PlanlessFailure,
+    /// Canonical cleanup-proven retained presentation paths.
+    retained_artifacts: BTreeSet<AbsolutePath>,
+}
+
+impl InvocationFailure {
+    /// Constructs currently unreachable projection input in boundary tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    fn for_test(
+        selector: &str,
+        mode: Mode,
+        jobs: JobLimit,
+        fail_fast: bool,
+        verbose: bool,
+        failure: PlanlessFailure,
+        retained_artifacts: Vec<AbsolutePath>,
+    ) -> Self {
+        Self {
+            selector: selector.to_owned(),
+            mode,
+            jobs,
+            fail_fast,
+            verbose,
+            failure,
+            retained_artifacts: retained_artifacts.into_iter().collect(),
+        }
+    }
+
+    /// The sole taskless event for this failed invocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a bounded presentation cannot be composed as
+    /// canonical JSON.
+    #[inline]
+    pub fn event(&self) -> Result<Event, Error> {
+        let cause = self.failure.cause();
+        Ok(Event(Object::from_known(vec![
+            (
+                KnownKey::SchemaVersion.into(),
+                Value::Number(SchemaVersion::V3.number()),
+            ),
+            (
+                KnownKey::Event.into(),
+                Value::Text("invocation_failure".to_owned()),
+            ),
+            (KnownKey::Phase.into(), Value::Text("pre_plan".to_owned())),
+            (
+                KnownKey::Selector.into(),
+                Value::Text(self.selector.clone()),
+            ),
+            (
+                KnownKey::Mode.into(),
+                Value::Text(self.mode.name().to_owned()),
+            ),
+            (
+                KnownKey::Jobs.into(),
+                Value::Number(u64::from(self.jobs.get())),
+            ),
+            (KnownKey::FailFast.into(), Value::Bool(self.fail_fast)),
+            (KnownKey::Verbose.into(), Value::Bool(self.verbose)),
+            (KnownKey::Failure.into(), planless_failure(&self.failure)),
+            (
+                KnownKey::Termination.into(),
+                Value::Text(cause.termination().to_owned()),
+            ),
+            (
+                KnownKey::RetainedArtifacts.into(),
+                Value::Array(
+                    self.retained_artifacts
+                        .iter()
+                        .map(|path| Value::Text(path.to_string()))
+                        .collect(),
+                ),
+            ),
+        ])))
+    }
+
+    /// The canonical one-line taskless JSONL document.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if its sole event cannot be composed.
+    #[inline]
+    pub fn render(&self) -> Result<String, Error> {
+        self.event().map(|event| {
+            let mut rendered = event.render();
+            rendered.push('\n');
+            rendered
+        })
     }
 }
 
@@ -661,7 +1185,7 @@ impl Run {
             KnownKey::TaskCount.into(),
             Value::Number(u64::try_from(self.summary.count()).unwrap_or(u64::MAX)),
         ));
-        if self.schema_version == SchemaVersion::V2 {
+        if matches!(self.schema_version, SchemaVersion::V2 | SchemaVersion::V3) {
             entries.push((
                 KnownKey::Termination.into(),
                 Value::Text(self.finalization.termination.name().to_owned()),
@@ -713,6 +1237,237 @@ impl Run {
         entries.push((KnownKey::Tasks.into(), Value::Array(tasks)));
         Ok(Event(Object::from_known(entries)))
     }
+}
+
+/// One bounded failure before plan construction.
+fn planless_failure(failure: &PlanlessFailure) -> Value {
+    let mut entries = match &failure.0 {
+        PlanlessFailureKind::Refusal {
+            stage,
+            class,
+            detail,
+        } => vec![
+            (KnownKey::Kind.into(), Value::Text("refusal".to_owned())),
+            (KnownKey::Stage.into(), Value::Text(stage.name().to_owned())),
+            (
+                KnownKey::Cause.into(),
+                Value::Text(PlanlessCause::Open.name().to_owned()),
+            ),
+            (KnownKey::Class.into(), Value::Text(class.name().to_owned())),
+            (
+                KnownKey::Detail.into(),
+                Value::Text(detail.text().to_owned()),
+            ),
+        ],
+        PlanlessFailureKind::ChildCancellation {
+            stage,
+            request,
+            cause,
+            class,
+            detail,
+            state,
+        } => vec![
+            (
+                KnownKey::Kind.into(),
+                Value::Text("child_cancellation".to_owned()),
+            ),
+            (
+                KnownKey::Stage.into(),
+                Value::Text(stage.planless().name().to_owned()),
+            ),
+            (
+                KnownKey::Cause.into(),
+                Value::Text(PlanlessCause::from(*cause).name().to_owned()),
+            ),
+            (KnownKey::Class.into(), Value::Text(class.name().to_owned())),
+            (
+                KnownKey::Detail.into(),
+                Value::Text(detail.text().to_owned()),
+            ),
+            (KnownKey::Request.into(), child_request(request)),
+            (KnownKey::State.into(), planless_child_state(state)),
+        ],
+        PlanlessFailureKind::ListingCancellation {
+            listing,
+            request,
+            cause,
+            class,
+            detail,
+            state,
+            aggregate_used_bytes,
+        } => vec![
+            (
+                KnownKey::Kind.into(),
+                Value::Text("listing_cancellation".to_owned()),
+            ),
+            (
+                KnownKey::Stage.into(),
+                Value::Text(PlanlessStage::MutationListing.name().to_owned()),
+            ),
+            (
+                KnownKey::Cause.into(),
+                Value::Text(PlanlessCause::from(*cause).name().to_owned()),
+            ),
+            (KnownKey::Class.into(), Value::Text(class.name().to_owned())),
+            (
+                KnownKey::Detail.into(),
+                Value::Text(detail.text().to_owned()),
+            ),
+            (KnownKey::Listing.into(), listing_kind(*listing)),
+            (KnownKey::Request.into(), artifact_request(request)),
+            (KnownKey::State.into(), planless_listing_state(state)),
+            (
+                KnownKey::AggregateUsedBytes.into(),
+                Value::Number(*aggregate_used_bytes),
+            ),
+        ],
+    };
+    entries.shrink_to_fit();
+    Value::Object(Object::from_known(entries))
+}
+
+/// One exact process request without execution authority.
+fn child_request(request: &ChildRequest) -> Value {
+    let environment = request
+        .environment
+        .iter()
+        .map(|(name, value)| {
+            Value::Object(Object::from_known(vec![
+                (KnownKey::Name.into(), Value::Text(name.clone())),
+                (KnownKey::Value.into(), Value::Text(value.clone())),
+            ]))
+        })
+        .collect();
+    let stdout_capture = match request.stdout_capture {
+        StdoutCapture::Diagnostic => "diagnostic",
+        StdoutCapture::Structured => "structured",
+    };
+    Value::Object(Object::from_known(vec![
+        (
+            KnownKey::Program.into(),
+            Value::Text(request.program.clone()),
+        ),
+        (
+            KnownKey::Arguments.into(),
+            Value::Array(
+                request
+                    .arguments
+                    .iter()
+                    .map(|argument| Value::Text(argument.clone()))
+                    .collect(),
+            ),
+        ),
+        (
+            KnownKey::Directory.into(),
+            Value::Text(request.directory.to_string_lossy().into_owned()),
+        ),
+        (KnownKey::Environment.into(), Value::Array(environment)),
+        (
+            KnownKey::StdoutCapture.into(),
+            Value::Text(stdout_capture.to_owned()),
+        ),
+    ]))
+}
+
+/// One generated artifact request without root, descriptor, or budget authority.
+fn artifact_request(request: &ArtifactRequestPresentation) -> Value {
+    Value::Object(Object::from_known(vec![
+        (KnownKey::Child.into(), child_request(&request.child)),
+        (
+            KnownKey::Output.into(),
+            Value::Text(request.output.to_string()),
+        ),
+        (
+            KnownKey::LimitBytes.into(),
+            Value::Number(request.limit.get()),
+        ),
+    ]))
+}
+
+/// One listing-kind presentation.
+fn listing_kind(kind: ListingKindPresentation) -> Value {
+    let entries = match kind {
+        ListingKindPresentation::Initial => {
+            vec![(KnownKey::Kind.into(), Value::Text("initial".to_owned()))]
+        }
+        ListingKindPresentation::Global => {
+            vec![(KnownKey::Kind.into(), Value::Text("global".to_owned()))]
+        }
+        ListingKindPresentation::Target { index } => vec![
+            (KnownKey::Kind.into(), Value::Text("target".to_owned())),
+            (KnownKey::TargetIndex.into(), Value::Number(index)),
+        ],
+    };
+    Value::Object(Object::from_known(entries))
+}
+
+/// One ordinary child cancellation state.
+fn planless_child_state(state: &PlanlessChildState) -> Value {
+    let entries = match state {
+        PlanlessChildState::BeforeStart => {
+            vec![(
+                KnownKey::Kind.into(),
+                Value::Text("before_start".to_owned()),
+            )]
+        }
+        PlanlessChildState::StartedAndReaped { child } => vec![
+            (
+                KnownKey::Kind.into(),
+                Value::Text("started_and_reaped".to_owned()),
+            ),
+            (KnownKey::Child.into(), child_result(child)),
+        ],
+    };
+    Value::Object(Object::from_known(entries))
+}
+
+/// One artifact listing cancellation state.
+fn planless_listing_state(state: &PlanlessListingState) -> Value {
+    let entries = match state {
+        PlanlessListingState::BeforeStart => {
+            vec![(
+                KnownKey::Kind.into(),
+                Value::Text("before_start".to_owned()),
+            )]
+        }
+        PlanlessListingState::StartedAndReaped {
+            child,
+            written_bytes,
+        } => vec![
+            (
+                KnownKey::Kind.into(),
+                Value::Text("started_and_reaped".to_owned()),
+            ),
+            (KnownKey::Child.into(), child_result(child)),
+            (KnownKey::WrittenBytes.into(), Value::Number(*written_bytes)),
+        ],
+    };
+    Value::Object(Object::from_known(entries))
+}
+
+/// One reaped child's bounded presentation.
+fn child_result(child: &ChildResult) -> Value {
+    let completion = match child.completion {
+        Completion::Succeeded => Value::Object(Object::from_known(vec![(
+            KnownKey::Kind.into(),
+            Value::Text("succeeded".to_owned()),
+        )])),
+        Completion::Failed { exit } => Value::Object(Object::from_known(vec![
+            (KnownKey::Kind.into(), Value::Text("failed".to_owned())),
+            (KnownKey::Exit.into(), Value::Text(exit.to_string())),
+        ])),
+    };
+    Value::Object(Object::from_known(vec![
+        (KnownKey::Completion.into(), completion),
+        (
+            KnownKey::Stdout.into(),
+            captured(child.observation.stdout()),
+        ),
+        (
+            KnownKey::Stderr.into(),
+            captured(child.observation.stderr()),
+        ),
+    ]))
 }
 
 /// The pinned tool versions, as an array because a tool name is not
@@ -1297,10 +2052,10 @@ mod tests {
 
         #[test]
         fn an_unsupported_version_has_no_source() {
-            let error = SchemaVersion::parse("3").expect_err("version three is unsupported");
+            let error = SchemaVersion::parse("4").expect_err("version four is unsupported");
             assert_eq!(
                 error.to_string(),
-                "evidence schema version \"3\" is not supported by this build"
+                "evidence schema version \"4\" is not supported by this build"
             );
             assert!(error.source().is_none());
         }
@@ -1352,6 +2107,11 @@ mod tests {
         }
 
         #[test]
+        fn accepts_the_taskless_failure_version() {
+            assert_eq!(SchemaVersion::parse("3"), Ok(SchemaVersion::V3));
+        }
+
+        #[test]
         fn the_current_version_round_trips_through_its_rendering() {
             let rendered = SchemaVersion::CURRENT.to_string();
             assert_eq!(SchemaVersion::parse(&rendered), Ok(SchemaVersion::CURRENT));
@@ -1360,9 +2120,9 @@ mod tests {
         #[test]
         fn fails_closed_on_a_newer_version() {
             assert_eq!(
-                SchemaVersion::parse("3"),
+                SchemaVersion::parse("4"),
                 Err(Error::UnsupportedSchemaVersion {
-                    version: "3".to_owned()
+                    version: "4".to_owned()
                 })
             );
         }
@@ -1395,6 +2155,285 @@ mod tests {
                     version: "1.0".to_owned()
                 })
             );
+        }
+    }
+
+    /// The `InvocationFailure::render` contract.
+    mod invocation_failure_render {
+        use crate::cli::Mode;
+        use crate::evidence::json::{Key, Value};
+        use crate::evidence::{
+            ArtifactRequestPresentation, InvocationFailure, ListingKindPresentation,
+            PlanlessCancellationCause, PlanlessChildStage, PlanlessFailure, PlanlessStage,
+        };
+        use crate::failure::FailureClass;
+        use crate::model::repository::AbsolutePath;
+        use crate::model::task::{Capture, FailedExit, JobLimit, Observation};
+        use crate::process::{ChildRequest, ChildResult, Completion, StdoutCapture};
+        use core::num::{NonZeroU8, NonZeroU64, NonZeroUsize};
+        use std::path::PathBuf;
+
+        /// One presentation-only child request.
+        fn child_request() -> ChildRequest {
+            ChildRequest {
+                program: "rustc".to_owned(),
+                arguments: vec!["--version".to_owned()],
+                directory: PathBuf::from("/repo"),
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Structured,
+            }
+        }
+
+        /// One successful, constructively reaped child presentation.
+        fn child_result() -> ChildResult {
+            ChildResult {
+                completion: Completion::Succeeded,
+                observation: Observation::captured(
+                    Capture::new("", 0).expect("the empty stdout fixture must build"),
+                    Capture::new("", 0).expect("the empty stderr fixture must build"),
+                ),
+            }
+        }
+
+        /// One taskless invocation around the supplied bounded failure.
+        fn invocation(failure: PlanlessFailure) -> InvocationFailure {
+            InvocationFailure::for_test(
+                "HEAD",
+                Mode::Mutation,
+                JobLimit::new(NonZeroUsize::new(1).expect("one is non-zero"))
+                    .expect("one job must be valid"),
+                false,
+                false,
+                failure,
+                Vec::new(),
+            )
+        }
+
+        /// One exactly rendered top-level event field.
+        fn field(evidence: &InvocationFailure, name: &str) -> String {
+            evidence
+                .event()
+                .expect("the taskless fixture must compose")
+                .object()
+                .get(&Key::parse(name).expect("the field name must parse"))
+                .map(Value::render)
+                .expect("the field must exist")
+        }
+
+        #[test]
+        fn child_cancellation_stage_domain_is_exact() {
+            let stages = PlanlessChildStage::every();
+            let projected = stages.map(PlanlessChildStage::planless);
+
+            assert_eq!(
+                stages,
+                [PlanlessChildStage::Metadata, PlanlessChildStage::Probe]
+            );
+            assert_eq!(projected, [PlanlessStage::Metadata, PlanlessStage::Probe]);
+        }
+
+        #[test]
+        fn renders_one_exact_started_listing_interruption() {
+            let request = ChildRequest {
+                program: "cargo".to_owned(),
+                arguments: vec!["mutants".to_owned(), "--list".to_owned()],
+                directory: PathBuf::from("/repo"),
+                environment: vec![("RUSTUP_TOOLCHAIN".to_owned(), "1.97.0".to_owned())],
+                stdout_capture: StdoutCapture::Diagnostic,
+            };
+            let child = ChildResult {
+                completion: Completion::Failed {
+                    exit: FailedExit::Code {
+                        code: NonZeroU8::new(9).expect("nine is non-zero"),
+                    },
+                },
+                observation: Observation::captured(
+                    Capture::new("abc", 3).expect("the stdout fixture must build"),
+                    Capture::new("warn", 8).expect("the stderr fixture must build"),
+                ),
+            };
+            let failure = PlanlessFailure::listing_started_for_test(
+                ListingKindPresentation::Target { index: 2 },
+                ArtifactRequestPresentation::for_test(
+                    request,
+                    AbsolutePath::parse("/owned/mutation/listings/target-2.json")
+                        .expect("the output fixture must parse"),
+                    NonZeroU64::new(16 * 1024 * 1024).expect("the limit is non-zero"),
+                ),
+                PlanlessCancellationCause::Interrupt,
+                FailureClass::Tooling,
+                "listing cancelled after interruption",
+                child,
+                3,
+                7,
+            );
+            let evidence = InvocationFailure::for_test(
+                "HEAD",
+                Mode::Mutation,
+                JobLimit::new(NonZeroUsize::new(4).expect("four is non-zero"))
+                    .expect("four jobs must be valid"),
+                false,
+                true,
+                failure,
+                vec![
+                    AbsolutePath::parse("/tmp/z").expect("the retained path must parse"),
+                    AbsolutePath::parse("/tmp/a").expect("the retained path must parse"),
+                    AbsolutePath::parse("/tmp/z").expect("the retained path must parse"),
+                ],
+            );
+
+            let rendered = evidence.render().expect("the evidence must compose");
+
+            assert_eq!(
+                rendered,
+                "{\"event\":\"invocation_failure\",\"fail_fast\":false,\
+                 \"failure\":{\"aggregate_used_bytes\":7,\"cause\":\"interrupt\",\
+                 \"class\":\"tooling\",\"detail\":\"listing cancelled after interruption\",\
+                 \"kind\":\"listing_cancellation\",\"listing\":{\"kind\":\"target\",\
+                 \"target_index\":2},\"request\":{\"child\":{\"arguments\":[\"mutants\",\
+                 \"--list\"],\"directory\":\"/repo\",\"environment\":[{\"name\":\
+                 \"RUSTUP_TOOLCHAIN\",\"value\":\"1.97.0\"}],\"program\":\"cargo\",\
+                 \"stdout_capture\":\"diagnostic\"},\"limit_bytes\":16777216,\
+                 \"output\":\"/owned/mutation/listings/target-2.json\"},\"stage\":\
+                 \"mutation_listing\",\"state\":{\"child\":{\"completion\":{\"exit\":\
+                 \"exit code 9\",\"kind\":\"failed\"},\"stderr\":{\"retained\":\"warn\",\
+                 \"total_bytes\":8,\"truncated\":true},\"stdout\":{\"retained\":\"abc\",\
+                 \"total_bytes\":3,\"truncated\":false}},\"kind\":\"started_and_reaped\",\
+                 \"written_bytes\":3}},\"jobs\":4,\"mode\":\"mutation\",\"phase\":\
+                 \"pre_plan\",\"retained_artifacts\":[\"/tmp/a\",\"/tmp/z\"],\
+                 \"schema_version\":3,\"selector\":\"HEAD\",\"termination\":\
+                 \"interrupted\",\"verbose\":true}\n"
+            );
+            for forbidden in [
+                "\"run_id\":",
+                "\"snapshot\":",
+                "\"tools\":",
+                "\"plan\":",
+                "\"tasks\":",
+                "\"outcomes\":",
+                "\"verdict\":",
+                "\"root_token\":",
+                "\"descriptor\":",
+                "\"reader\":",
+                "\"budget\":",
+            ] {
+                assert!(!rendered.contains(forbidden));
+            }
+        }
+
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "one table pins the complete closed failure-state projection"
+        )]
+        fn every_closed_failure_state_has_exact_stage_cause_and_termination() {
+            let artifact = |output: &str| {
+                ArtifactRequestPresentation::for_test(
+                    child_request(),
+                    AbsolutePath::parse(output).expect("the output fixture must parse"),
+                    NonZeroU64::new(16).expect("the limit is non-zero"),
+                )
+            };
+            let cases = [
+                (
+                    PlanlessFailure::refusal_for_test(
+                        PlanlessStage::Metadata,
+                        FailureClass::Repository,
+                        "metadata refused",
+                    ),
+                    "{\"cause\":\"open\",\"class\":\"repository\",\"detail\":\
+                     \"metadata refused\",\"kind\":\"refusal\",\"stage\":\"metadata\"}",
+                    "\"failed\"",
+                ),
+                (
+                    PlanlessFailure::child_before_start_for_test(
+                        PlanlessChildStage::Probe,
+                        child_request(),
+                        PlanlessCancellationCause::FailFast,
+                        FailureClass::Tooling,
+                        "probe cancelled",
+                    ),
+                    "{\"cause\":\"fail_fast\",\"class\":\"tooling\",\"detail\":\
+                     \"probe cancelled\",\"kind\":\"child_cancellation\",\"request\":{\
+                     \"arguments\":[\"--version\"],\"directory\":\"/repo\",\
+                     \"environment\":[],\"program\":\"rustc\",\"stdout_capture\":\
+                     \"structured\"},\"stage\":\"probe\",\"state\":{\"kind\":\
+                     \"before_start\"}}",
+                    "\"failed\"",
+                ),
+                (
+                    PlanlessFailure::child_started_for_test(
+                        PlanlessChildStage::Metadata,
+                        child_request(),
+                        PlanlessCancellationCause::Interrupt,
+                        FailureClass::Tooling,
+                        "metadata interrupted",
+                        child_result(),
+                    ),
+                    "{\"cause\":\"interrupt\",\"class\":\"tooling\",\"detail\":\
+                     \"metadata interrupted\",\"kind\":\"child_cancellation\",\
+                     \"request\":{\"arguments\":[\"--version\"],\"directory\":\"/repo\",\
+                     \"environment\":[],\"program\":\"rustc\",\"stdout_capture\":\
+                     \"structured\"},\"stage\":\"metadata\",\"state\":{\"child\":{\
+                     \"completion\":{\"kind\":\"succeeded\"},\"stderr\":{\"retained\":\
+                     \"\",\"total_bytes\":0,\"truncated\":false},\"stdout\":{\
+                     \"retained\":\"\",\"total_bytes\":0,\"truncated\":false}},\
+                     \"kind\":\"started_and_reaped\"}}",
+                    "\"interrupted\"",
+                ),
+                (
+                    PlanlessFailure::listing_before_start_for_test(
+                        ListingKindPresentation::Initial,
+                        artifact("/owned/initial.json"),
+                        PlanlessCancellationCause::Poisoned,
+                        FailureClass::Internal,
+                        "listing authority poisoned",
+                        5,
+                    ),
+                    "{\"aggregate_used_bytes\":5,\"cause\":\"poisoned\",\"class\":\
+                     \"internal\",\"detail\":\"listing authority poisoned\",\"kind\":\
+                     \"listing_cancellation\",\"listing\":{\"kind\":\"initial\"},\
+                     \"request\":{\"child\":{\"arguments\":[\"--version\"],\
+                     \"directory\":\"/repo\",\"environment\":[],\"program\":\"rustc\",\
+                     \"stdout_capture\":\"structured\"},\"limit_bytes\":16,\"output\":\
+                     \"/owned/initial.json\"},\"stage\":\"mutation_listing\",\"state\":{\
+                     \"kind\":\"before_start\"}}",
+                    "\"failed\"",
+                ),
+                (
+                    PlanlessFailure::listing_before_start_for_test(
+                        ListingKindPresentation::Global,
+                        artifact("/owned/global.json"),
+                        PlanlessCancellationCause::FailFast,
+                        FailureClass::Tooling,
+                        "listing fail fast",
+                        9,
+                    ),
+                    "{\"aggregate_used_bytes\":9,\"cause\":\"fail_fast\",\"class\":\
+                     \"tooling\",\"detail\":\"listing fail fast\",\"kind\":\
+                     \"listing_cancellation\",\"listing\":{\"kind\":\"global\"},\
+                     \"request\":{\"child\":{\"arguments\":[\"--version\"],\
+                     \"directory\":\"/repo\",\"environment\":[],\"program\":\"rustc\",\
+                     \"stdout_capture\":\"structured\"},\"limit_bytes\":16,\"output\":\
+                     \"/owned/global.json\"},\"stage\":\"mutation_listing\",\"state\":{\
+                     \"kind\":\"before_start\"}}",
+                    "\"failed\"",
+                ),
+            ];
+
+            for (failure, expected_failure, expected_termination) in cases {
+                let evidence = invocation(failure);
+                assert_eq!(field(&evidence, "failure"), expected_failure);
+                assert_eq!(field(&evidence, "termination"), expected_termination);
+                assert_eq!(
+                    evidence
+                        .render()
+                        .expect("the evidence must compose")
+                        .lines()
+                        .count(),
+                    1
+                );
+            }
         }
     }
 
@@ -1847,6 +2886,7 @@ mod tests {
         #[test]
         fn ordinary_completion_renders_exact_v2_finalization() {
             let rendered = run("HEAD", 'a', &[])
+                .with_schema_version_for_test(SchemaVersion::V2)
                 .render()
                 .expect("the V2 fixture evidence composes");
 
@@ -1871,6 +2911,7 @@ mod tests {
                 AbsolutePath::parse("/tmp/retained").expect("the fixture path must parse");
             let rendered = run("HEAD", 'a', &[])
                 .after_cleanup_refusal(RunTermination::Interrupted, retained)
+                .with_schema_version_for_test(SchemaVersion::V2)
                 .render()
                 .expect("the retained fixture evidence composes");
 
@@ -1899,6 +2940,7 @@ mod tests {
             ];
             let rendered = run("HEAD", 'a', &[])
                 .with_finalization_for_test(RunTermination::Interrupted, retained)
+                .with_schema_version_for_test(SchemaVersion::V2)
                 .render()
                 .expect("the interrupted fixture evidence composes");
 
@@ -1913,6 +2955,27 @@ mod tests {
                  \"schema_version\":2,\"selector\":\"HEAD\",\
                  \"selector_kind\":\"current-change\",\"task_count\":0,\
                  \"tasks\":[],\"termination\":\"interrupted\",\
+                 \"tools\":[{\"name\":\"rustc\",\"version\":\"1.97.0\"}],\
+                 \"verdict\":\"empty_selection\"}\n"
+            );
+        }
+
+        #[test]
+        fn ordinary_completion_renders_exact_v3_finalization() {
+            let rendered = run("HEAD", 'a', &[])
+                .render()
+                .expect("the V3 fixture evidence composes");
+
+            assert_eq!(
+                rendered,
+                "{\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                 \"event\":\"run_summary\",\"fail_fast\":false,\
+                 \"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                 \"jobs\":4,\"mode\":\"test\",\"retained_artifacts\":[],\
+                 \"run_id\":\"4d5e81416bb13da36160d8245aa4d4a8\",\
+                 \"schema_version\":3,\"selector\":\"HEAD\",\
+                 \"selector_kind\":\"current-change\",\"task_count\":0,\
+                 \"tasks\":[],\"termination\":\"completed\",\
                  \"tools\":[{\"name\":\"rustc\",\"version\":\"1.97.0\"}],\
                  \"verdict\":\"empty_selection\"}\n"
             );
