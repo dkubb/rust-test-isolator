@@ -58,13 +58,14 @@ use crate::evidence::digest::{Digest, Encoder};
 use crate::evidence::json::{Key, KnownKey, Object, Value};
 use crate::model::function::TargetFunction;
 use crate::model::mutation::MutationCandidate;
-use crate::model::repository::RepositorySnapshot;
+use crate::model::repository::{AbsolutePath, RepositorySnapshot};
 use crate::model::selector::{Selector, SelectorKind};
 use crate::model::task::{
     Capture, CoverageClaim, CoverageDimension, JobLimit, MutationEvidence, MutationFailure,
     MutationFailures, Observation, RunSummary, SourceLocation, SourcePosition, TaskFailure,
     TaskOutcome, TaskScope, TerminalState, UncoveredItem, UncoveredItems,
 };
+use alloc::collections::BTreeSet;
 use core::error;
 use core::fmt;
 use core::num::NonZeroU64;
@@ -161,11 +162,13 @@ impl From<json::Error> for Error {
 pub enum SchemaVersion {
     /// The initial schema.
     V1,
+    /// Adds terminal cause and retained invocation-artifact paths.
+    V2,
 }
 
 impl SchemaVersion {
     /// The version this build emits.
-    pub const CURRENT: Self = Self::V1;
+    pub const CURRENT: Self = Self::V2;
 
     /// The version number carried on the wire.
     #[inline]
@@ -173,6 +176,7 @@ impl SchemaVersion {
     pub const fn number(self) -> u64 {
         match self {
             Self::V1 => 1,
+            Self::V2 => 2,
         }
     }
 
@@ -188,9 +192,74 @@ impl SchemaVersion {
     pub fn parse(text: &str) -> Result<Self, Error> {
         match text {
             "1" => Ok(Self::V1),
+            "2" => Ok(Self::V2),
             unsupported => Err(Error::UnsupportedSchemaVersion {
                 version: unsupported.to_owned(),
             }),
+        }
+    }
+}
+
+/// How one invocation reached its terminal summary.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the terminal causes are a closed evidence vocabulary"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunTermination {
+    /// The invocation reached ordinary completion, including fail-fast.
+    Completed,
+    /// The invocation owner requested interruption.
+    Interrupted,
+}
+
+impl RunTermination {
+    /// The stable JSONL name.
+    #[inline]
+    #[must_use]
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
+/// Cleanup presentation attached to one terminal run summary.
+///
+/// The carrier contains cloneable presentation values only. Descriptor,
+/// root-token, reader, child, and aggregate-budget authority remain with the
+/// invocation owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunFinalization {
+    /// The cause that ended the invocation.
+    termination: RunTermination,
+    /// Every cleanup-proven invocation-owned path that remains.
+    retained_artifacts: BTreeSet<AbsolutePath>,
+}
+
+impl RunFinalization {
+    /// Ordinary completion after successful cleanup.
+    #[inline]
+    #[must_use]
+    const fn completed() -> Self {
+        Self {
+            termination: RunTermination::Completed,
+            retained_artifacts: BTreeSet::new(),
+        }
+    }
+
+    /// Constructs unreachable schema states for evidence-boundary tests.
+    ///
+    /// Production construction stays closed until the pipeline owner can
+    /// supply constructive post-cleanup evidence.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    fn for_test(termination: RunTermination, retained_artifacts: Vec<AbsolutePath>) -> Self {
+        Self {
+            termination,
+            retained_artifacts: retained_artifacts.into_iter().collect(),
         }
     }
 }
@@ -337,6 +406,8 @@ pub struct Run {
     options: RunOptions,
     /// The canonical record of the invocation.
     summary: RunSummary,
+    /// The terminal cause and cleanup presentation.
+    finalization: RunFinalization,
 }
 
 /// One injectable coverage-claim evidence boundary.
@@ -354,7 +425,30 @@ impl Run {
             selector,
             options,
             summary,
+            finalization: RunFinalization::completed(),
         }
+    }
+
+    /// Selects one supported schema in evidence-boundary tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    const fn with_schema_version_for_test(mut self, schema_version: SchemaVersion) -> Self {
+        self.schema_version = schema_version;
+        self
+    }
+
+    /// Attaches unreachable finalization input in evidence-boundary tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    fn with_finalization_for_test(
+        mut self,
+        termination: RunTermination,
+        retained_artifacts: Vec<AbsolutePath>,
+    ) -> Self {
+        self.finalization = RunFinalization::for_test(termination, retained_artifacts);
+        self
     }
 
     /// The schema version this evidence is emitted under.
@@ -520,6 +614,22 @@ impl Run {
             KnownKey::TaskCount.into(),
             Value::Number(u64::try_from(self.summary.count()).unwrap_or(u64::MAX)),
         ));
+        if self.schema_version == SchemaVersion::V2 {
+            entries.push((
+                KnownKey::Termination.into(),
+                Value::Text(self.finalization.termination.name().to_owned()),
+            ));
+            entries.push((
+                KnownKey::RetainedArtifacts.into(),
+                Value::Array(
+                    self.finalization
+                        .retained_artifacts
+                        .iter()
+                        .map(|path| Value::Text(path.to_string()))
+                        .collect(),
+                ),
+            ));
+        }
         let mut tasks: Vec<Value> = Vec::new();
         for outcome in self.summary.outcomes() {
             let mut task = vec![
@@ -1140,10 +1250,10 @@ mod tests {
 
         #[test]
         fn an_unsupported_version_has_no_source() {
-            let error = SchemaVersion::parse("2").expect_err("version two is unsupported");
+            let error = SchemaVersion::parse("3").expect_err("version three is unsupported");
             assert_eq!(
                 error.to_string(),
-                "evidence schema version \"2\" is not supported by this build"
+                "evidence schema version \"3\" is not supported by this build"
             );
             assert!(error.source().is_none());
         }
@@ -1190,6 +1300,11 @@ mod tests {
         }
 
         #[test]
+        fn accepts_the_terminal_evidence_version() {
+            assert_eq!(SchemaVersion::parse("2"), Ok(SchemaVersion::V2));
+        }
+
+        #[test]
         fn the_current_version_round_trips_through_its_rendering() {
             let rendered = SchemaVersion::CURRENT.to_string();
             assert_eq!(SchemaVersion::parse(&rendered), Ok(SchemaVersion::CURRENT));
@@ -1198,9 +1313,9 @@ mod tests {
         #[test]
         fn fails_closed_on_a_newer_version() {
             assert_eq!(
-                SchemaVersion::parse("2"),
+                SchemaVersion::parse("3"),
                 Err(Error::UnsupportedSchemaVersion {
-                    version: "2".to_owned()
+                    version: "3".to_owned()
                 })
             );
         }
@@ -1451,13 +1566,13 @@ mod tests {
         };
         use crate::cli::Mode;
         use crate::evidence::json::{Key, Value};
-        use crate::evidence::{Error, Event, Run, SchemaVersion};
+        use crate::evidence::{Error, Event, Run, RunTermination, SchemaVersion};
         use crate::failure::FailureClass;
         use crate::model::contract::{Property, Unit};
         use crate::model::function::{Identifier, PackageName};
         use crate::model::mutation::MutationCandidate;
         use crate::model::repository::{
-            RepositoryPath, RepositorySnapshot, ToolName, ToolVersions,
+            AbsolutePath, RepositoryPath, RepositorySnapshot, ToolName, ToolVersions,
         };
         use crate::model::selector::Selector;
         use crate::model::task::{
@@ -1662,6 +1777,98 @@ mod tests {
         }
 
         #[test]
+        fn v1_schema_bytes_remain_exact() {
+            let rendered = run("HEAD", 'a', &[])
+                .with_schema_version_for_test(SchemaVersion::V1)
+                .render()
+                .expect("the V1 fixture evidence composes");
+
+            assert_eq!(
+                rendered,
+                "{\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                 \"event\":\"run_summary\",\"fail_fast\":false,\
+                 \"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                 \"jobs\":4,\"mode\":\"test\",\
+                 \"run_id\":\"4d5e81416bb13da36160d8245aa4d4a8\",\
+                 \"schema_version\":1,\"selector\":\"HEAD\",\
+                 \"selector_kind\":\"current-change\",\"task_count\":0,\
+                 \"tasks\":[],\"tools\":[{\"name\":\"rustc\",\
+                 \"version\":\"1.97.0\"}],\"verdict\":\"empty_selection\"}\n"
+            );
+        }
+
+        #[test]
+        fn ordinary_completion_renders_exact_v2_finalization() {
+            let rendered = run("HEAD", 'a', &[])
+                .render()
+                .expect("the V2 fixture evidence composes");
+
+            assert_eq!(
+                rendered,
+                "{\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                 \"event\":\"run_summary\",\"fail_fast\":false,\
+                 \"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                 \"jobs\":4,\"mode\":\"test\",\"retained_artifacts\":[],\
+                 \"run_id\":\"4d5e81416bb13da36160d8245aa4d4a8\",\
+                 \"schema_version\":2,\"selector\":\"HEAD\",\
+                 \"selector_kind\":\"current-change\",\"task_count\":0,\
+                 \"tasks\":[],\"termination\":\"completed\",\
+                 \"tools\":[{\"name\":\"rustc\",\"version\":\"1.97.0\"}],\
+                 \"verdict\":\"empty_selection\"}\n"
+            );
+        }
+
+        #[test]
+        fn interruption_canonicalizes_retained_artifact_paths() {
+            let retained = vec![
+                AbsolutePath::parse("/tmp/z").expect("the fixture path must parse"),
+                AbsolutePath::parse("/tmp/a").expect("the fixture path must parse"),
+                AbsolutePath::parse("/tmp/z").expect("the fixture path must parse"),
+            ];
+            let rendered = run("HEAD", 'a', &[])
+                .with_finalization_for_test(RunTermination::Interrupted, retained)
+                .render()
+                .expect("the interrupted fixture evidence composes");
+
+            assert_eq!(
+                rendered,
+                "{\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                 \"event\":\"run_summary\",\"fail_fast\":false,\
+                 \"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                 \"jobs\":4,\"mode\":\"test\",\"retained_artifacts\":[\
+                 \"/tmp/a\",\"/tmp/z\"],\
+                 \"run_id\":\"4d5e81416bb13da36160d8245aa4d4a8\",\
+                 \"schema_version\":2,\"selector\":\"HEAD\",\
+                 \"selector_kind\":\"current-change\",\"task_count\":0,\
+                 \"tasks\":[],\"termination\":\"interrupted\",\
+                 \"tools\":[{\"name\":\"rustc\",\"version\":\"1.97.0\"}],\
+                 \"verdict\":\"empty_selection\"}\n"
+            );
+        }
+
+        #[test]
+        fn terminal_finalization_appears_only_on_the_run_summary() {
+            let events = run("HEAD", 'a', &["double"])
+                .events()
+                .expect("the fixture evidence composes");
+            let task = events.first().expect("the task event must exist");
+            let summary = events.last().expect("the summary event must exist");
+            let termination = Key::parse("termination").expect("the key must parse");
+            let retained = Key::parse("retained_artifacts").expect("the key must parse");
+
+            assert_eq!(task.object().get(&termination), None);
+            assert_eq!(task.object().get(&retained), None);
+            assert_eq!(
+                summary.object().get(&termination).map(Value::render),
+                Some("\"completed\"".to_owned())
+            );
+            assert_eq!(
+                summary.object().get(&retained).map(Value::render),
+                Some("[]".to_owned())
+            );
+        }
+
+        #[test]
         fn an_empty_plan_renders_only_the_summary() {
             let rendered = lines("HEAD", 'a', &[]);
             assert_eq!(rendered.len(), 1);
@@ -1676,7 +1883,7 @@ mod tests {
         fn exposes_its_schema_and_composed_events() {
             let composed = run("HEAD", 'a', &["double"]);
             let events = composed.events().expect("the fixed schema must compose");
-            assert_eq!(composed.schema_version(), SchemaVersion::V1);
+            assert_eq!(composed.schema_version(), SchemaVersion::CURRENT);
             assert_eq!(events.len(), 2);
             assert!(
                 !events

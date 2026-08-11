@@ -4314,9 +4314,6 @@ fn main() {
         const JSON_ZERO: u64 = 0;
 
         #[cfg(unix)]
-        const JSON_ONE: u64 = 1;
-
-        #[cfg(unix)]
         const JSON_TWO: u64 = 2;
 
         /// Captures every stable expected field before the public run.
@@ -4462,7 +4459,7 @@ fn main() {
                     "stdout":{"retained":"","total_bytes":0,"truncated":false}
                 },
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_ONE,
+                "schema_version":JSON_TWO,
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "state":"passed",
@@ -4508,8 +4505,9 @@ fn main() {
                 "head":expected.head.to_string(),
                 "jobs":JSON_TWO,
                 "mode":"mutation",
+                "retained_artifacts":[],
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_ONE,
+                "schema_version":JSON_TWO,
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "task_count":JSON_TWO,
@@ -4517,6 +4515,7 @@ fn main() {
                     {"mutation_evidence":mutation_evidence_json(),"state":"passed","task_id":"double#mutation-unit","task_kind":"mutation-unit"},
                     {"mutation_evidence":mutation_evidence_json(),"state":"passed","task_id":"double#mutation-property","task_kind":"mutation-property"}
                 ],
+                "termination":"completed",
                 "tools":mutation_tools_json(),
                 "verdict":"passed"
             });
@@ -4539,12 +4538,14 @@ fn main() {
                 "head":expected.head.to_string(),
                 "jobs":JSON_TWO,
                 "mode":"mutation",
+                "retained_artifacts":[],
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_ONE,
+                "schema_version":JSON_TWO,
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "task_count":JSON_ZERO,
                 "tasks":[],
+                "termination":"completed",
                 "tools":mutation_tools_json(),
                 "verdict":"empty_selection"
             }))

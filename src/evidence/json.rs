@@ -189,6 +189,8 @@ pub(super) enum KnownKey {
     Prefix,
     /// One retained stream prefix.
     Retained,
+    /// Every cleanup-proven invocation-owned path that remains.
+    RetainedArtifacts,
     /// One mutation replacement text.
     Replacement,
     /// One exact tool's reported executable name.
@@ -231,6 +233,8 @@ pub(super) enum KnownKey {
     TaskKind,
     /// The summary task list.
     Tasks,
+    /// How the invocation reached its terminal summary.
+    Termination,
     /// One contract test count.
     TestCount,
     /// The total produced stream bytes.
@@ -296,6 +300,7 @@ impl From<KnownKey> for Key {
             KnownKey::Package => "package",
             KnownKey::Prefix => "prefix",
             KnownKey::Retained => "retained",
+            KnownKey::RetainedArtifacts => "retained_artifacts",
             KnownKey::Replacement => "replacement",
             KnownKey::ReportedName => "reported_name",
             KnownKey::ReturnType => "return_type",
@@ -317,6 +322,7 @@ impl From<KnownKey> for Key {
             KnownKey::TaskId => "task_id",
             KnownKey::TaskKind => "task_kind",
             KnownKey::Tasks => "tasks",
+            KnownKey::Termination => "termination",
             KnownKey::TestCount => "test_count",
             KnownKey::TotalBytes => "total_bytes",
             KnownKey::Truncated => "truncated",
