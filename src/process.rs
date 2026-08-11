@@ -172,6 +172,21 @@ enum CancellationState {
     Poisoned,
 }
 
+/// One atomic observation of the invocation cancellation authority.
+///
+/// Pipeline terminalization uses this closed snapshot so an interrupt cannot
+/// arrive between separate cause and requested-state reads and masquerade as
+/// poisoned cancellation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancellationSnapshot {
+    /// No cancellation cause has closed admission.
+    Open,
+    /// One typed cause has closed admission.
+    Requested(CancellationCause),
+    /// The registration lock was poisoned, so terminalization must refuse.
+    Poisoned,
+}
+
 impl CancellationState {
     /// Recovers the only states this module writes to the atomic carrier.
     const fn from_byte(value: u8) -> Self {
@@ -288,6 +303,22 @@ impl Cancellation {
     #[must_use]
     pub fn interrupted(&self) -> bool {
         self.cause() == Some(CancellationCause::Interrupt)
+    }
+
+    /// Atomically snapshots the terminal cancellation determinant.
+    #[inline]
+    #[must_use]
+    pub(crate) fn snapshot(&self) -> CancellationSnapshot {
+        match self.state() {
+            CancellationState::Open => CancellationSnapshot::Open,
+            CancellationState::FailFast => {
+                CancellationSnapshot::Requested(CancellationCause::FailFast)
+            }
+            CancellationState::Interrupt => {
+                CancellationSnapshot::Requested(CancellationCause::Interrupt)
+            }
+            CancellationState::Poisoned => CancellationSnapshot::Poisoned,
+        }
     }
 
     /// Applies the monotonic cause transition under the registration lock.

@@ -31,7 +31,7 @@ use crate::process::{
     GeneratedArtifactResult, OwnedArtifactPath, ProcessArtifactExecutor, StdoutCapture,
     cargo_environment,
 };
-use crate::scheduler::{RunnerFailure, TaskRunner, run_all};
+use crate::scheduler::{RunnerFailure, TaskRunner, run_all_with_cancellation};
 use core::error;
 use core::fmt;
 use core::num::NonZeroU64;
@@ -1132,8 +1132,22 @@ impl MutationRunner {
     /// # Errors
     ///
     /// Returns an internal refusal if a worker poisoned the analysis store.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn execute(self) -> Result<MutationRun, RunnerFailure> {
+        self.execute_with_cancellation(&Cancellation::new())
+    }
+
+    /// Runs every task once under one caller-owned cancellation authority.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal refusal if a worker poisoned the analysis store.
+    #[inline]
+    pub(crate) fn execute_with_cancellation(
+        self,
+        cancellation: &Cancellation,
+    ) -> Result<MutationRun, RunnerFailure> {
         /// The sole borrow that can admit tasks to one consuming run.
         #[derive(Debug)]
         struct MutationTaskAdapter<'runner> {
@@ -1152,7 +1166,7 @@ impl MutationRunner {
         }
 
         let adapter = MutationTaskAdapter { runner: &self };
-        let outcomes = run_all(self.plan.plan(), &adapter);
+        let outcomes = run_all_with_cancellation(self.plan.plan(), &adapter, cancellation);
         let Self {
             plan,
             executor,

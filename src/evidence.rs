@@ -249,6 +249,16 @@ impl RunFinalization {
         }
     }
 
+    /// One terminal cause after cleanup proved that no artifact remains.
+    #[inline]
+    #[must_use]
+    const fn removed(termination: RunTermination) -> Self {
+        Self {
+            termination,
+            retained_artifacts: BTreeSet::new(),
+        }
+    }
+
     /// Constructs unreachable schema states for evidence-boundary tests.
     ///
     /// Production construction stays closed until the pipeline owner can
@@ -427,6 +437,17 @@ impl Run {
             summary,
             finalization: RunFinalization::completed(),
         }
+    }
+
+    /// Attaches one terminal cause after explicit cleanup succeeded.
+    ///
+    /// This boundary cannot represent retained paths; cleanup refusal belongs
+    /// to the invocation owner and produces no run evidence in this stage.
+    #[inline]
+    #[must_use]
+    pub(crate) fn after_cleanup(mut self, termination: RunTermination) -> Self {
+        self.finalization = RunFinalization::removed(termination);
+        self
     }
 
     /// Selects one supported schema in evidence-boundary tests.

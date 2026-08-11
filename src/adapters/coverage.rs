@@ -59,7 +59,9 @@ use crate::process::{
 };
 #[cfg(test)]
 use crate::process::{CancellableChildExecution, default_execute_cancellable};
-use crate::scheduler::{RunnerFailure, TaskRunner, run_all};
+#[cfg(test)]
+use crate::scheduler::run_all;
+use crate::scheduler::{RunnerFailure, TaskRunner, run_all_with_cancellation};
 use core::error;
 use core::fmt;
 use std::collections::BTreeMap;
@@ -481,10 +483,21 @@ impl<E> CoverageRunner<E> {
 
 impl<E: Executor + Sync> CoverageRunner<E> {
     /// Runs every task under the sealed plan's scheduling policy.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) fn run_all(&self) -> Vec<TaskOutcome> {
         run_all(self.execution.plan().plan(), self)
+    }
+
+    /// Runs every task under one caller-owned cancellation authority.
+    #[inline]
+    #[must_use]
+    pub(crate) fn run_all_with_cancellation(
+        &self,
+        cancellation: &Cancellation,
+    ) -> Vec<TaskOutcome> {
+        run_all_with_cancellation(self.execution.plan().plan(), self, cancellation)
     }
 }
 
@@ -2913,6 +2926,55 @@ mod tests {
             );
             assert_eq!(reports.len(), 2);
             assert_eq!(actual_reports, expected_reports);
+        }
+
+        #[test]
+        fn preserves_caller_cancellation_without_starting_a_report_child() {
+            let root = tempdir().expect("the temporary root must build");
+            let plan = plan();
+            let roots = [root.path().join("property"), root.path().join("unit")];
+            let entries = inputs(&plan, &roots);
+            let execution =
+                CoverageExecution::new(after_tree(), plan, entries).expect("execution must build");
+            let runner = CoverageRunner::new(
+                execution,
+                Concurrent {
+                    export: COVERED,
+                    requests: Mutex::new(Vec::new()),
+                    overlap: None,
+                },
+            );
+            let cancellation = Cancellation::new();
+            cancellation.interrupt();
+
+            let outcomes = runner.run_all_with_cancellation(&cancellation);
+
+            assert_eq!(
+                outcomes
+                    .iter()
+                    .map(|outcome| &outcome.state)
+                    .collect::<Vec<_>>(),
+                [
+                    &TerminalState::Withheld {
+                        reason: Withheld::Unstarted,
+                    },
+                    &TerminalState::Withheld {
+                        reason: Withheld::Unstarted,
+                    },
+                ]
+            );
+            assert!(
+                runner
+                    .executor
+                    .requests
+                    .lock()
+                    .expect("the request lock must remain readable")
+                    .is_empty()
+            );
+            assert_eq!(
+                runner.reports().expect("the reports must remain readable"),
+                []
+            );
         }
 
         #[test]

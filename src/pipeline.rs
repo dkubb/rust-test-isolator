@@ -59,7 +59,7 @@ use crate::cli::Mode;
 use crate::contracts::inventory::{self, TestInventory};
 use crate::contracts::map::{self, ContractMap, map_all};
 use crate::discover::targets::{self, Configurations, Discovery, Sources as _, discover};
-use crate::evidence::{self, Run, RunOptions};
+use crate::evidence::{self, Run, RunOptions, RunTermination};
 use crate::failure::{ExitStatus, FailureClass, InputStability};
 use crate::git::blob::TreeSources;
 use crate::git::command::{ProcessRunner, Runner};
@@ -76,10 +76,10 @@ use crate::model::selector::{self, ResolvedChange, Selector};
 use crate::model::task::{self, JobLimit, RunSummary, Task, TaskId, TaskOutcome, TerminalState};
 use crate::plan::{self, CoveragePlan, Plan, plan_default, task_root_name};
 use crate::process::{
-    ArtifactCause, Cancellation, ChildRequest, Completion, Executor, ProcessArtifactExecutor,
-    ProcessExecutor, StdoutCapture, cargo_environment,
+    ArtifactCause, Cancellation, CancellationCause, CancellationSnapshot, ChildRequest, Completion,
+    Executor, ProcessArtifactExecutor, ProcessExecutor, StdoutCapture, cargo_environment,
 };
-use crate::scheduler::{RunnerFailure, TaskRunner, run_all};
+use crate::scheduler::{RunnerFailure, TaskRunner, run_all_with_cancellation};
 use crate::source::config::{BUILTIN_KEYS, BUILTIN_NAMES, Configuration};
 use core::error;
 use core::fmt;
@@ -759,6 +759,27 @@ pub struct Request {
     pub verbose: bool,
 }
 
+/// The exact request and cancellation authority governing one schedule.
+#[derive(Debug, Clone, Copy)]
+struct RunControl<'invocation> {
+    /// The immutable public invocation request.
+    request: &'invocation Request,
+    /// The caller-owned authority shared by every scheduled task.
+    cancellation: &'invocation Cancellation,
+}
+
+impl<'invocation> RunControl<'invocation> {
+    /// Binds one request to the cancellation authority that governs it.
+    #[inline]
+    #[must_use]
+    const fn new(request: &'invocation Request, cancellation: &'invocation Cancellation) -> Self {
+        Self {
+            request,
+            cancellation,
+        }
+    }
+}
+
 /// Runs one invocation from the given directory.
 ///
 /// # Errors
@@ -767,15 +788,45 @@ pub struct Request {
 /// including postflight input drift.
 #[inline]
 pub fn run(request: &Request, directory: &Path) -> Result<Report, Error> {
-    run_with(ProcessExecutor, request, directory)
+    run_cancellable(request, directory, &Cancellation::new())
+}
+
+/// Runs one invocation under caller-owned cancellation authority.
+///
+/// # Errors
+///
+/// Returns a typed refusal for every phase that cannot complete, including
+/// poisoned cancellation and postflight input drift.
+#[inline]
+pub fn run_cancellable(
+    request: &Request,
+    directory: &Path,
+    cancellation: &Cancellation,
+) -> Result<Report, Error> {
+    run_with_cancellation(ProcessExecutor, request, directory, cancellation)
 }
 
 /// Runs one invocation through an injected child-process boundary.
+#[cfg(test)]
+fn run_with<E>(executor: E, request: &Request, directory: &Path) -> Result<Report, Error>
+where
+    E: Executor + Sync,
+{
+    run_with_cancellation(executor, request, directory, &Cancellation::new())
+}
+
+/// Runs one injected invocation under caller-owned cancellation authority.
 #[expect(
+    clippy::too_many_lines,
     clippy::return_and_then,
     reason = "the flat result chain makes every phase transition explicit and branch-free"
 )]
-fn run_with<E>(initial_executor: E, request: &Request, directory: &Path) -> Result<Report, Error>
+fn run_with_cancellation<E>(
+    initial_executor: E,
+    request: &Request,
+    directory: &Path,
+    cancellation: &Cancellation,
+) -> Result<Report, Error>
 where
     E: Executor + Sync,
 {
@@ -857,7 +908,7 @@ where
                                 &root,
                                 &owned_root,
                                 snapshot,
-                                request,
+                                RunControl::new(request, cancellation),
                             )
                             .and_then(|summary| {
                                 stability(&initial_git, inputs)
@@ -867,17 +918,20 @@ where
                     )
                 },
             );
-        finalize_owned_result(owned, result).map(|finalized| {
-            let (selector, discovery, summary, stability) = finalized.value;
-            render(
-                &selector,
-                request,
-                discovery.discovery(),
-                summary,
-                stability,
-                &finalized.removed,
-            )
-        })
+        finalize_owned_result(owned, result)
+            .and_then(|finalized| terminalize(finalized, cancellation))
+            .map(|terminalized| {
+                let (selector, discovery, summary, stability) = terminalized.value;
+                render(
+                    &selector,
+                    request,
+                    discovery.discovery(),
+                    summary,
+                    stability,
+                    &terminalized.removed,
+                    terminalized.termination,
+                )
+            })
     })
 }
 
@@ -905,6 +959,46 @@ const fn preflight_error(source: snapshot::Error) -> Error {
 /// Adapts one selector resolution refusal.
 const fn resolve_error(source: normalize::Error) -> Error {
     Error::Resolve { source }
+}
+
+/// One successful cleanup paired with its immutable cancellation snapshot.
+#[derive(Debug)]
+struct Terminalized<T> {
+    /// The unchanged successful phase result.
+    value: T,
+    /// The exact former path after successful explicit cleanup.
+    removed: PathBuf,
+    /// The terminal cause observed after cleanup and before rendering.
+    termination: RunTermination,
+}
+
+/// Snapshots cancellation only after explicit cleanup succeeded.
+fn terminalize<T>(
+    finalized: Finalized<T>,
+    cancellation: &Cancellation,
+) -> Result<Terminalized<T>, Error> {
+    let termination = terminal_termination(cancellation)?;
+    Ok(Terminalized {
+        value: finalized.value,
+        removed: finalized.removed,
+        termination,
+    })
+}
+
+/// Projects one atomic post-cleanup cancellation snapshot.
+fn terminal_termination(cancellation: &Cancellation) -> Result<RunTermination, Error> {
+    match cancellation.snapshot() {
+        CancellationSnapshot::Open
+        | CancellationSnapshot::Requested(CancellationCause::FailFast) => {
+            Ok(RunTermination::Completed)
+        }
+        CancellationSnapshot::Requested(CancellationCause::Interrupt) => {
+            Ok(RunTermination::Interrupted)
+        }
+        CancellationSnapshot::Poisoned => Err(Error::Tooling {
+            detail: "the invocation cancellation authority is poisoned".to_owned(),
+        }),
+    }
 }
 
 /// Creates one owner-only invocation root before any child can observe it.
@@ -1066,6 +1160,7 @@ fn coverage_dispatch<E>(
     workspace: &AbsolutePath,
     owned: &AbsolutePath,
     plan: CoveragePlan,
+    cancellation: &Cancellation,
 ) -> Result<CoverageDispatch, Error>
 where
     E: Executor + Sync,
@@ -1080,6 +1175,7 @@ where
         executor,
         tasks,
         CoverageExecution::from_snapshot(plan, snapshot, workspace, owned),
+        cancellation,
     )
 }
 
@@ -1088,6 +1184,7 @@ fn prepared_coverage_dispatch<E>(
     executor: E,
     tasks: Vec<TaskId>,
     prepared: Result<CoverageExecution, coverage_adapter::Error>,
+    cancellation: &Cancellation,
 ) -> Result<CoverageDispatch, Error>
 where
     E: Executor + Sync,
@@ -1095,7 +1192,7 @@ where
     let execution = prepared.map_err(coverage_error)?;
     let after_tree = execution.after_tree();
     let runner = CoverageRunner::new(execution, executor);
-    let outcomes = runner.run_all();
+    let outcomes = runner.run_all_with_cancellation(cancellation);
     finish_coverage_dispatch(after_tree, tasks, outcomes, runner.reports())
 }
 
@@ -1124,7 +1221,7 @@ fn verified_coverage<E>(
     versions: &ToolVersions,
     workspace: &AbsolutePath,
     owned: &AbsolutePath,
-    request: &Request,
+    control: RunControl<'_>,
 ) -> Result<CoverageDispatch, Error>
 where
     E: Executor + Sync,
@@ -1136,11 +1233,18 @@ where
         &targets,
         &contracts,
         versions,
-        request.jobs,
-        request.fail_fast,
+        control.request.jobs,
+        control.request.fail_fast,
     )
     .map_err(|source| Error::Plan { source })?;
-    coverage_dispatch(executor, captured.snapshot(), workspace, owned, plan)
+    coverage_dispatch(
+        executor,
+        captured.snapshot(),
+        workspace,
+        owned,
+        plan,
+        control.cancellation,
+    )
 }
 
 /// Composes one captured mutation selection through one affine executor.
@@ -1151,6 +1255,7 @@ fn compose_mutation_dispatch(
     versions: &ToolVersions,
     workspace: &AbsolutePath,
     request: &Request,
+    cancellation: &Cancellation,
 ) -> Result<MutationDispatch, Error> {
     let targets = captured
         .discovery()
@@ -1184,7 +1289,7 @@ fn compose_mutation_dispatch(
     .map_err(|source| Error::Plan { source })?;
     MutationRunner::new(plan, executor)
         .map_err(mutation_error)
-        .map(MutationRunner::execute)
+        .map(|runner| runner.execute_with_cancellation(cancellation))
         .and_then(mutation_run)
 }
 
@@ -1211,12 +1316,12 @@ fn dispatch_mode<E>(
     versions: &ToolVersions,
     workspace: &AbsolutePath,
     owned: &AbsolutePath,
-    request: &Request,
+    control: RunControl<'_>,
 ) -> Result<ModeDispatch, Error>
 where
     E: Executor + Sync,
 {
-    match request.mode {
+    match control.request.mode {
         Mode::Test => verified_test(
             executor,
             Path::new(&workspace.to_string()),
@@ -1224,11 +1329,11 @@ where
             captured.discovery(),
             inventory,
             versions,
-            request,
+            control,
         )
         .map(ModeDispatch::Test),
         Mode::Coverage => verified_coverage(
-            executor, captured, inventory, versions, workspace, owned, request,
+            executor, captured, inventory, versions, workspace, owned, control,
         )
         .map(ModeDispatch::Coverage),
         Mode::Mutation => Err(Error::Mutation {
@@ -1252,6 +1357,7 @@ fn mutation_summary(
     owned: &AbsolutePath,
     snapshot: RepositorySnapshot,
     request: &Request,
+    cancellation: &Cancellation,
 ) -> Result<ModeSummary, Error> {
     let workspace_text = workspace.to_string();
     mutation_executor(owned)
@@ -1265,7 +1371,15 @@ fn mutation_summary(
             .map(|inventory| (executor, inventory))
         })
         .and_then(|(executor, inventory)| {
-            compose_mutation_dispatch(executor, captured, &inventory, versions, workspace, request)
+            compose_mutation_dispatch(
+                executor,
+                captured,
+                &inventory,
+                versions,
+                workspace,
+                request,
+                cancellation,
+            )
         })
         .and_then(|dispatch| summarize_mutation(snapshot, dispatch))
 }
@@ -1307,7 +1421,7 @@ fn mode_summary<E>(
     workspace: &AbsolutePath,
     owned: &AbsolutePath,
     snapshot: RepositorySnapshot,
-    request: &Request,
+    control: RunControl<'_>,
 ) -> Result<ModeSummary, Error>
 where
     E: Executor + Sync,
@@ -1316,23 +1430,33 @@ where
     let workspace_directory = Path::new(&workspace_path);
     let owned_path = owned.to_string();
     let owned_directory = Path::new(&owned_path);
-    let dispatch = match request.mode {
-        Mode::Test => ModeDispatch::Test(verified(
+    let dispatch = match control.request.mode {
+        Mode::Test => verified(
             executor,
             workspace_directory,
             owned_directory,
             captured.discovery(),
             versions,
-            request,
-        )?),
+            control.request,
+            control.cancellation,
+        )
+        .map(ModeDispatch::Test)?,
         Mode::Coverage => {
             let inventory = inventory(&executor, workspace_directory, owned_directory, versions)?;
             dispatch_mode(
-                executor, captured, &inventory, versions, workspace, owned, request,
+                executor, captured, &inventory, versions, workspace, owned, control,
             )?
         }
         Mode::Mutation => {
-            return mutation_summary(captured, versions, workspace, owned, snapshot, request);
+            return mutation_summary(
+                captured,
+                versions,
+                workspace,
+                owned,
+                snapshot,
+                control.request,
+                control.cancellation,
+            );
         }
     };
     ModeSummary::new(snapshot, dispatch)
@@ -1350,6 +1474,7 @@ fn verified<E>(
     discovery: &Discovery,
     versions: &ToolVersions,
     request: &Request,
+    cancellation: &Cancellation,
 ) -> Result<Vec<TaskOutcome>, Error>
 where
     E: Executor + Sync,
@@ -1359,7 +1484,13 @@ where
     }
     inventory(&executor, directory, owned, versions).and_then(|inventory| {
         verified_test(
-            executor, directory, owned, discovery, &inventory, versions, request,
+            executor,
+            directory,
+            owned,
+            discovery,
+            &inventory,
+            versions,
+            RunControl::new(request, cancellation),
         )
     })
 }
@@ -1372,7 +1503,7 @@ fn verified_test<E>(
     discovery: &Discovery,
     inventory: &TestInventory,
     versions: &ToolVersions,
-    request: &Request,
+    control: RunControl<'_>,
 ) -> Result<Vec<TaskOutcome>, Error>
 where
     E: Executor + Sync,
@@ -1383,8 +1514,13 @@ where
     }
     let contracts: ContractMap = map_all(&targets, discovery.module_functions(), inventory)
         .map_err(|source| Error::Contracts { source })?;
-    default_plan(&targets, &contracts, versions, request)
-        .map(|plan| run_all(&plan, &tasks(executor, directory, owned, &plan, versions)))
+    default_plan(&targets, &contracts, versions, control.request).map(|plan| {
+        run_all_with_cancellation(
+            &plan,
+            &tasks(executor, directory, owned, &plan, versions),
+            control.cancellation,
+        )
+    })
 }
 
 /// Composes a default plan from contracts produced by the validated
@@ -1556,6 +1692,7 @@ fn render(
     mode_summary: ModeSummary,
     stability: InputStability,
     removed: &Path,
+    termination: RunTermination,
 ) -> Report {
     let (summary, mode_human) = mode_summary.into_render_parts();
     let verdict = summary.verdict();
@@ -1568,7 +1705,8 @@ fn render(
             fail_fast: request.fail_fast,
         },
         summary,
-    );
+    )
+    .after_cleanup(termination);
     let events = evidence
         .render()
         .expect("known evidence keys compose an infallible JSON document");
@@ -2310,7 +2448,7 @@ mod tests {
         };
         use crate::model::task::JobLimit;
         use crate::plan::plan_coverage;
-        use crate::process::ProcessExecutor;
+        use crate::process::{Cancellation, ProcessExecutor};
         use crate::scheduler::RunnerFailure;
         use core::num::NonZeroUsize;
         use std::path::PathBuf;
@@ -2356,8 +2494,15 @@ mod tests {
                 reports: Vec::new(),
             };
 
-            let dispatch = coverage_dispatch(ProcessExecutor, &snapshot, &workspace, &owned, plan)
-                .expect("an empty coverage plan must dispatch without child work");
+            let dispatch = coverage_dispatch(
+                ProcessExecutor,
+                &snapshot,
+                &workspace,
+                &owned,
+                plan,
+                &Cancellation::new(),
+            )
+            .expect("an empty coverage plan must dispatch without child work");
 
             assert_eq!(dispatch, expected);
         }
@@ -2381,8 +2526,13 @@ mod tests {
                 detail: "not absolute".to_owned(),
             });
 
-            let error = prepared_coverage_dispatch(ProcessExecutor, Vec::new(), preparation)
-                .expect_err("unprepared coverage inputs must refuse dispatch");
+            let error = prepared_coverage_dispatch(
+                ProcessExecutor,
+                Vec::new(),
+                preparation,
+                &Cancellation::new(),
+            )
+            .expect_err("unprepared coverage inputs must refuse dispatch");
 
             assert!(matches!(error, Error::Coverage { .. }));
         }
@@ -2390,7 +2540,7 @@ mod tests {
 
     mod verified_coverage {
         use super::super::{
-            CapturedDiscovery, Error, ModeDispatch, Request, discovered, dispatch_mode,
+            CapturedDiscovery, Error, ModeDispatch, Request, RunControl, discovered, dispatch_mode,
             mode_summary, verified, verified_coverage,
         };
         use super::coverage_dispatch::versions;
@@ -2408,7 +2558,7 @@ mod tests {
         use crate::model::selector::Selector;
         use crate::model::task::JobLimit;
         use crate::plan;
-        use crate::process::ProcessExecutor;
+        use crate::process::{Cancellation, ProcessExecutor};
         use core::num::NonZeroUsize;
         use fixture_harness::scratch::Repo;
         use std::collections::BTreeSet;
@@ -2551,7 +2701,7 @@ mod tests {
                     &versions(),
                     root,
                     &owned,
-                    &request(Mode::Coverage),
+                    RunControl::new(&request(Mode::Coverage), &Cancellation::new()),
                 )
                 .expect("exact pre-probed inputs must dispatch");
 
@@ -2574,7 +2724,7 @@ mod tests {
                     &incomplete_versions(),
                     root,
                     &owned,
-                    &request(Mode::Coverage),
+                    RunControl::new(&request(Mode::Coverage), &Cancellation::new()),
                 )
                 .expect_err("missing coverage probes must refuse planning");
 
@@ -2599,7 +2749,7 @@ mod tests {
                     &versions(),
                     root,
                     &owned,
-                    &request(Mode::Coverage),
+                    RunControl::new(&request(Mode::Coverage), &Cancellation::new()),
                 )
                 .expect_err("an unmapped target must refuse coverage planning");
 
@@ -2617,7 +2767,7 @@ mod tests {
                     &versions(),
                     root,
                     root,
-                    &request(Mode::Coverage),
+                    RunControl::new(&request(Mode::Coverage), &Cancellation::new()),
                 )
                 .expect_err("repository-internal artifacts must refuse dispatch");
 
@@ -2637,7 +2787,7 @@ mod tests {
                     &versions(),
                     root,
                     &owned,
-                    &request(Mode::Test),
+                    RunControl::new(&request(Mode::Test), &Cancellation::new()),
                 )
                 .expect("the empty test plan must dispatch");
 
@@ -2651,7 +2801,7 @@ mod tests {
                     root,
                     &owned,
                     summary_snapshot(root, captured.snapshot().after_tree(), &owned),
-                    &request(Mode::Test),
+                    RunControl::new(&request(Mode::Test), &Cancellation::new()),
                 )
                 .expect("the empty test summary must prepare");
                 let (summary, human) = summarized.into_render_parts();
@@ -2681,7 +2831,7 @@ mod tests {
                     &versions(),
                     root,
                     &owned,
-                    &request(Mode::Coverage),
+                    RunControl::new(&request(Mode::Coverage), &Cancellation::new()),
                 )
                 .expect("the empty coverage plan must dispatch");
 
@@ -2702,7 +2852,7 @@ mod tests {
                     root,
                     &owned,
                     summary_snapshot(root, captured.snapshot().after_tree(), &owned),
-                    &request(Mode::Coverage),
+                    RunControl::new(&request(Mode::Coverage), &Cancellation::new()),
                 )
                 .expect("the coverage summary must retain its reports");
                 let (summary, human) = summarized.into_render_parts();
@@ -2730,7 +2880,7 @@ mod tests {
                     &versions(),
                     root,
                     &owned,
-                    &request(Mode::Mutation),
+                    RunControl::new(&request(Mode::Mutation), &Cancellation::new()),
                 )
                 .expect_err("mutation requires its dedicated artifact executor");
 
@@ -2753,7 +2903,7 @@ mod tests {
                     &missing,
                     &owned,
                     summary_snapshot(root, captured.snapshot().after_tree(), &owned),
-                    &request(Mode::Coverage),
+                    RunControl::new(&request(Mode::Coverage), &Cancellation::new()),
                 )
                 .expect_err("an inventory child refusal must stop summarization");
 
@@ -2780,7 +2930,7 @@ mod tests {
                     root,
                     &owned,
                     summary_snapshot(root, captured.snapshot().after_tree(), &owned),
-                    &request(Mode::Coverage),
+                    RunControl::new(&request(Mode::Coverage), &Cancellation::new()),
                 )
                 .expect_err("incomplete coverage probes must stop dispatch");
 
@@ -2801,6 +2951,7 @@ mod tests {
                     captured.discovery(),
                     &versions(),
                     &request(Mode::Test),
+                    &Cancellation::new(),
                 )
                 .expect_err("an inventory child refusal must stop verification");
 
@@ -2825,7 +2976,7 @@ mod tests {
                     &missing_workspace,
                     &owned_root,
                     summary_snapshot(root, captured.snapshot().after_tree(), &owned_root),
-                    &request(Mode::Test),
+                    RunControl::new(&request(Mode::Test), &Cancellation::new()),
                 )
                 .expect_err("an inventory refusal must stop test summary preparation");
 
@@ -2845,7 +2996,7 @@ mod tests {
         use crate::failure::FailureClass;
         use crate::model::repository::{AbsolutePath, ToolName, ToolProbe, ToolVersions};
         use crate::model::task::JobLimit;
-        use crate::process::ProcessArtifactExecutor;
+        use crate::process::{Cancellation, ProcessArtifactExecutor};
         use crate::scheduler::RunnerFailure;
         use core::num::{NonZeroU64, NonZeroUsize};
         use std::fs;
@@ -3031,6 +3182,7 @@ fn main() {
                     &versions(),
                     workspace,
                     &request(),
+                    &Cancellation::new(),
                 )
                 .expect("the exact mutation inputs must compose");
 
@@ -3085,6 +3237,7 @@ fn main() {
                     &versions(),
                     workspace,
                     &request(),
+                    &Cancellation::new(),
                 )
                 .expect("the empty selection must compose without a child");
 
@@ -3114,6 +3267,7 @@ fn main() {
                     &versions(),
                     workspace,
                     &request(),
+                    &Cancellation::new(),
                 )
                 .expect_err("an unmapped contract must stop before listing acquisition");
 
@@ -3140,6 +3294,7 @@ fn main() {
                     &versions(),
                     workspace,
                     &request(),
+                    &Cancellation::new(),
                 )
                 .expect_err("the wrong aggregate budget must stop listing acquisition");
 
@@ -3182,6 +3337,7 @@ fn main() {
                     &incomplete_versions(),
                     workspace,
                     &request(),
+                    &Cancellation::new(),
                 )
                 .expect_err("an incomplete tool table must stop plan sealing");
 
@@ -3209,6 +3365,70 @@ fn main() {
 
             assert_eq!(error.class(), source.class);
             assert_eq!(error.to_string(), source.detail.to_string());
+        }
+    }
+
+    mod verified_test_interruption {
+        use super::super::{Error, RunControl, verified_test};
+        use super::verified_coverage::with_changed_discovery;
+        use crate::cli::Mode;
+        use crate::contracts::inventory::{SUPPORTED_RUNNER, parse};
+        use crate::model::repository::{ToolName, ToolVersions, Version};
+        use crate::model::task::JobLimit;
+        use crate::pipeline::Request;
+        use crate::plan;
+        use crate::process::{Cancellation, ProcessExecutor};
+        use core::num::NonZeroUsize;
+        use std::path::PathBuf;
+
+        #[test]
+        fn refuses_a_plan_without_the_pinned_runner() {
+            with_changed_discovery(|captured, root| {
+                let runner = Version::parse(SUPPORTED_RUNNER)
+                    .expect("the inventory runner version must parse");
+                let inventory = parse(
+                    r#"{"test-count":2,"rust-suites":{"witness":{
+                        "package-name":"witness","binary-id":"witness",
+                        "binary-name":"witness","kind":"lib","status":"listed",
+                        "testcases":{
+                        "tests::double::doubles_two":{"ignored":false,
+                          "filter-match":{"status":"matches"}},
+                        "proptests::double::doubles_every_small_value":{"ignored":false,
+                          "filter-match":{"status":"matches"}}}}}}"#,
+                    &runner,
+                )
+                .expect("the contract inventory must parse");
+                let compiler = Version::parse("1.97.0").expect("the compiler version must parse");
+                let versions = ToolVersions::new(vec![(ToolName::Rustc, compiler)])
+                    .expect("the compiler-only table must build");
+                let directory = PathBuf::from(root.to_string());
+                let owned = directory.join("owned");
+                let request = Request {
+                    selector: "HEAD".to_owned(),
+                    mode: Mode::Test,
+                    jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                    fail_fast: false,
+                    verbose: false,
+                };
+
+                let error = verified_test(
+                    ProcessExecutor,
+                    &directory,
+                    &owned,
+                    captured.discovery(),
+                    &inventory,
+                    &versions,
+                    RunControl::new(&request, &Cancellation::new()),
+                )
+                .expect_err("a plan without cargo-nextest must be refused");
+
+                assert!(matches!(
+                    error,
+                    Error::Plan {
+                        source: plan::Error::Runner { .. }
+                    }
+                ));
+            });
         }
     }
 
@@ -3413,13 +3633,13 @@ fn main() {
     }
 
     mod verified_test {
-        use super::super::{Error, Request, verified_test};
+        use super::super::{Error, Request, RunControl, verified_test};
         use super::verified_coverage::{contract_inventory, with_changed_discovery};
         use crate::cli::Mode;
         use crate::model::repository::{ToolName, ToolVersions, Version};
         use crate::model::task::JobLimit;
         use crate::plan;
-        use crate::process::ProcessExecutor;
+        use crate::process::{Cancellation, ProcessExecutor};
         use core::num::NonZeroUsize;
         use std::path::PathBuf;
 
@@ -3446,7 +3666,7 @@ fn main() {
                     captured.discovery(),
                     &contract_inventory(),
                     &versions,
-                    &request,
+                    RunControl::new(&request, &Cancellation::new()),
                 )
                 .expect_err("a plan without cargo-nextest must be refused");
 
@@ -4103,7 +4323,7 @@ fn main() {
         use crate::model::task::{Capture, JobLimit, Observation};
         use crate::pipeline::{
             Error, Report, Request, finalize_owned_result, owned_root, prepared_run_inputs, run,
-            run_with,
+            run_cancellable, run_with, run_with_cancellation,
         };
         use crate::process::{
             CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
@@ -4528,6 +4748,93 @@ fn main() {
             rendered
         }
 
+        /// One complete withheld task event with no invented observation.
+        #[cfg(unix)]
+        fn interrupted_mutation_task_event(
+            expected: &MutationExpectation,
+            class: &str,
+            prefix: &str,
+            task_id: &str,
+            task_kind: &str,
+        ) -> Value {
+            json!({
+                "checkout":expected.checkout.to_string(),
+                "contracts":[{"class":class,"prefix":prefix,"test_count":1}],
+                "event":"task_observation",
+                "fail_fast":false,
+                "head":expected.head.to_string(),
+                "jobs":JSON_TWO,
+                "mode":"mutation",
+                "run_id":expected.run_id.to_string(),
+                "schema_version":JSON_TWO,
+                "selector":"HEAD",
+                "selector_kind":"current-change",
+                "state":"unstarted",
+                "target":"double",
+                "target_detail":{
+                    "cargo_target":"witness",
+                    "file":"src/lib.rs",
+                    "function_kind":"free-function",
+                    "module_path":"",
+                    "package":"witness",
+                    "span_end":155,
+                    "span_start":60,
+                    "target_kind":"lib",
+                    "visibility":"public"
+                },
+                "task_id":task_id,
+                "task_kind":task_kind,
+                "tools":mutation_tools_json()
+            })
+        }
+
+        /// The exact complete JSONL document for a pre-interrupted run.
+        #[cfg(unix)]
+        fn interrupted_mutation_events(expected: &MutationExpectation) -> String {
+            let unit = interrupted_mutation_task_event(
+                expected,
+                "unit",
+                "tests::double",
+                "double#mutation-unit",
+                "mutation-unit",
+            );
+            let property = interrupted_mutation_task_event(
+                expected,
+                "property",
+                "proptests::double",
+                "double#mutation-property",
+                "mutation-property",
+            );
+            let summary = json!({
+                "checkout":expected.checkout.to_string(),
+                "event":"run_summary",
+                "fail_fast":false,
+                "head":expected.head.to_string(),
+                "jobs":JSON_TWO,
+                "mode":"mutation",
+                "retained_artifacts":[],
+                "run_id":expected.run_id.to_string(),
+                "schema_version":JSON_TWO,
+                "selector":"HEAD",
+                "selector_kind":"current-change",
+                "task_count":JSON_TWO,
+                "tasks":[
+                    {"state":"unstarted","task_id":"double#mutation-unit","task_kind":"mutation-unit"},
+                    {"state":"unstarted","task_id":"double#mutation-property","task_kind":"mutation-property"}
+                ],
+                "termination":"interrupted",
+                "tools":mutation_tools_json(),
+                "verdict":"failed"
+            });
+            let mut rendered = [unit, property, summary]
+                .into_iter()
+                .map(|event| serde_json::to_string(&event).expect("the expected event must render"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            rendered.push('\n');
+            rendered
+        }
+
         /// The exact sole summary event for an empty mutation run.
         #[cfg(unix)]
         fn empty_mutation_events(expected: &MutationExpectation) -> String {
@@ -4828,6 +5135,93 @@ fn main() {
                 b"run\nrun\n"
             );
             assert!(!expected.owned.exists());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn interrupts_public_mutation_before_outcome_children_start() {
+            let repo = mutation_witness();
+            write(&repo, &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE));
+            let seed = mutation_expectation_seed(&repo);
+            let cancellation = Cancellation::new();
+            cancellation.interrupt();
+
+            let report = run_cancellable(&mutation_request(), repo.path(), &cancellation)
+                .expect("the interrupted public mutation invocation must complete");
+            let removed = empty_removed_root(&report.summary);
+            let expected = bind_mutation_expectation(seed, removed);
+            let expected_human = format!(
+                "rust-test-isolator: mutation after tree {} produced 0 report(s) for 2 task(s)\n\
+                 rust-test-isolator: selector HEAD resolved to 2 task(s); verdict failed\n\
+                 rust-test-isolator: invocation-owned artifacts removed from {}\n",
+                expected.checkout,
+                expected.owned.display(),
+            );
+
+            assert_eq!(
+                report.status,
+                ExitStatus::Failed(FailureClass::Verification)
+            );
+            assert_eq!(report.events, interrupted_mutation_events(&expected));
+            assert_eq!(report.summary, expected_human);
+            assert_eq!(
+                fs::read(repo.path().join(".cargo/listing-runs"))
+                    .expect("the listing ledger must remain readable"),
+                b"run\nrun\nrun\n"
+            );
+            assert!(!repo.path().join(".cargo/outcome-runs").exists());
+            assert!(!repo.path().join(".cargo/outcome-requests").exists());
+            assert!(!expected.owned.exists());
+        }
+
+        #[test]
+        fn interrupts_public_coverage_before_report_children_start() {
+            let repo = witness();
+            write(&repo, &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE));
+            let executor = PublicCoverage::default();
+            let cancellation = Cancellation::new();
+            cancellation.interrupt();
+
+            let report = run_with_cancellation(
+                executor.clone(),
+                &coverage_request(),
+                repo.path(),
+                &cancellation,
+            )
+            .expect("the interrupted coverage invocation must complete");
+            let removed = empty_removed_root(&report.summary);
+            let events = report.events.lines().collect::<Vec<_>>();
+
+            assert_eq!(
+                report.status,
+                ExitStatus::Failed(FailureClass::Verification)
+            );
+            assert_eq!(events.len(), 3);
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event.starts_with('{') && event.ends_with('}'))
+            );
+            assert_eq!(report.events.matches("\"state\":\"unstarted\"").count(), 4);
+            assert_eq!(
+                report
+                    .events
+                    .matches("\"termination\":\"interrupted\"")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                report.events.matches("\"retained_artifacts\":[]").count(),
+                1
+            );
+            assert!(report.events.contains("\"task_kind\":\"coverage-unit\""));
+            assert!(
+                report
+                    .events
+                    .contains("\"task_kind\":\"coverage-property\"")
+            );
+            assert!(executor.requests().is_empty());
+            assert!(!removed.exists());
         }
 
         #[cfg(unix)]
@@ -5714,6 +6108,79 @@ fn main() {
                 !rendered.get(),
                 "rendering must follow successful cleanup only"
             );
+        }
+    }
+
+    mod terminalize {
+        use crate::evidence::RunTermination;
+        use crate::pipeline::{
+            Error, finalize_owned_result, owned_root, terminal_termination, terminalize,
+        };
+        use crate::process::{Cancellation, materialize_cancellation_poison};
+
+        #[test]
+        fn maps_the_closed_cancellation_states_without_relabeling_fail_fast() {
+            let open = Cancellation::new();
+            let fail_fast = Cancellation::new();
+            fail_fast.request();
+            let interrupted = Cancellation::new();
+            interrupted.interrupt();
+            let upgraded = Cancellation::new();
+            upgraded.request();
+            upgraded.interrupt();
+
+            assert_eq!(
+                [
+                    terminal_termination(&open),
+                    terminal_termination(&fail_fast),
+                    terminal_termination(&interrupted),
+                    terminal_termination(&upgraded),
+                ],
+                [
+                    Ok(RunTermination::Completed),
+                    Ok(RunTermination::Completed),
+                    Ok(RunTermination::Interrupted),
+                    Ok(RunTermination::Interrupted),
+                ]
+            );
+        }
+
+        #[test]
+        fn keeps_a_post_snapshot_interrupt_out_of_terminal_evidence() {
+            let owned = owned_root().expect("the invocation root must build");
+            let cancellation = Cancellation::new();
+            let finalized = finalize_owned_result(owned, Ok("complete"))
+                .expect("cleanup must complete before terminalization");
+
+            let terminalized =
+                terminalize(finalized, &cancellation).expect("open cancellation must terminalize");
+            cancellation.interrupt();
+
+            assert_eq!(terminalized.value, "complete");
+            assert_eq!(terminalized.termination, RunTermination::Completed);
+            assert!(!terminalized.removed.exists());
+            assert!(cancellation.interrupted());
+        }
+
+        #[test]
+        fn refuses_poisoned_terminalization_only_after_cleanup() {
+            let owned = owned_root().expect("the invocation root must build");
+            let cancellation = Cancellation::new();
+            materialize_cancellation_poison(&cancellation);
+            let finalized = finalize_owned_result(owned, Ok(()))
+                .expect("cleanup must complete before terminalization");
+            let removed = finalized.removed.clone();
+
+            let error = terminalize(finalized, &cancellation)
+                .expect_err("poisoned cancellation must refuse terminal evidence");
+
+            assert_eq!(
+                error,
+                Error::Tooling {
+                    detail: "the invocation cancellation authority is poisoned".to_owned(),
+                }
+            );
+            assert!(!removed.exists());
         }
     }
 }
