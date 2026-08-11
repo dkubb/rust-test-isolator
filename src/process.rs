@@ -42,7 +42,7 @@
 )]
 
 use crate::failure::FailureClass;
-use crate::model::repository::{AbsolutePath, RepositoryPath};
+use crate::model::repository::{AbsolutePath, Error as RepositoryError, RepositoryPath};
 use crate::model::task::{
     self, Capture, FailedExit, MAX_CAPTURE_BYTES, MAX_STRUCTURED_CAPTURE_BYTES, Observation,
 };
@@ -113,6 +113,14 @@ const ARTIFACT_DIRECTORY_MODE: u16 = 0o700;
 /// The exact owner-only mode of an artifact file.
 #[cfg(unix)]
 const ARTIFACT_FILE_MODE: u16 = 0o600;
+
+/// The deterministic prefix of one configured child's complete-output root.
+#[cfg(unix)]
+pub(crate) const CONFIGURED_ARTIFACT_ROOT_PREFIX: &str = "rust-test-isolator-git-";
+
+/// The exact local and aggregate allowance for one configured child.
+#[cfg(unix)]
+pub(crate) const CONFIGURED_ARTIFACT_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The environment variables removed from every child so an inherited
 /// value cannot redirect build output or repository access.
@@ -834,6 +842,8 @@ struct ArtifactIdentity {
 /// One immutable invocation-root identity retained across cleanup.
 #[derive(Debug)]
 pub(crate) struct OwnedRootIdentity {
+    /// The canonical diagnostic path bound when this capability was opened.
+    path: AbsolutePath,
     /// The open descriptor pinning the original filesystem object.
     #[cfg(unix)]
     directory: OwnedFd,
@@ -843,6 +853,12 @@ pub(crate) struct OwnedRootIdentity {
     /// The exact owner-only mode captured before cleanup.
     #[cfg(unix)]
     mode: u32,
+    /// The next unique complete-output child below this invocation root.
+    #[cfg(unix)]
+    next_child: AtomicU64,
+    /// Serializes child-root construction through this exact capability.
+    #[cfg(unix)]
+    child_setup: Mutex<()>,
 }
 
 /// Why a refused cleanup cannot prove that its original root remains.
@@ -890,31 +906,154 @@ pub(crate) enum OwnedRootRetentionError {
 impl OwnedRootIdentity {
     /// Captures one no-follow descriptor and its complete root invariants.
     #[cfg(unix)]
-    pub(crate) fn capture(path: &Path) -> Result<Self, ArtifactCause> {
+    pub(crate) fn capture(path: AbsolutePath) -> Result<Self, ArtifactCause> {
+        let display = PathBuf::from(path.to_string());
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        open(path, flags, Mode::empty())
-            .map_err(|source| root_open_cause(path, source))
-            .and_then(|directory| verify_cloexec(&directory, path).map(|()| directory))
+        open(&display, flags, Mode::empty())
+            .map_err(|source| root_open_cause(&display, source))
+            .and_then(|directory| verify_cloexec(&directory, &display).map(|()| directory))
             .and_then(|directory| {
                 fstat(&directory)
                     .map_err(root_inspection_cause)
                     .map(|stat| (directory, stat))
             })
             .and_then(|(directory, stat)| {
-                verify_directory(path, &stat, u32::from(ARTIFACT_DIRECTORY_MODE))
+                verify_directory(&display, &stat, u32::from(ARTIFACT_DIRECTORY_MODE))
                     .map(|()| (directory, stat))
             })
             .map(|(directory, stat)| Self {
+                path,
                 directory,
                 identity: artifact_identity(&stat),
                 mode: artifact_mode(&stat),
+                next_child: AtomicU64::new(0),
+                child_setup: Mutex::new(()),
             })
     }
 
     /// Retains a portable fail-closed marker when Unix proof is unavailable.
     #[cfg(not(unix))]
-    pub(crate) const fn capture(_path: &Path) -> Result<Self, ArtifactCause> {
-        Ok(Self {})
+    pub(crate) const fn capture(path: AbsolutePath) -> Result<Self, ArtifactCause> {
+        Ok(Self { path })
+    }
+
+    /// The canonical path bound to this exact retained root object.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn path(&self) -> &AbsolutePath {
+        &self.path
+    }
+
+    /// Creates one configured child's executor without pathname reopening.
+    #[cfg(unix)]
+    pub(crate) fn create_artifact_executor(
+        &self,
+    ) -> Result<ProcessArtifactExecutor, ArtifactCause> {
+        self.create_artifact_executor_with_transitions(
+            configured_artifact_path,
+            |_| {},
+            |_| {},
+            |_| {},
+        )
+    }
+
+    /// Refuses configured artifact-root creation without Unix capabilities.
+    #[cfg(not(unix))]
+    pub(crate) const fn create_artifact_executor(
+        &self,
+    ) -> Result<ProcessArtifactExecutor, ArtifactCause> {
+        Err(ArtifactCause::UnsupportedPlatform {
+            operation: "create configured artifact root",
+        })
+    }
+
+    /// Runs deterministic transitions after child creation and identity capture.
+    #[cfg(unix)]
+    fn create_artifact_executor_with_transitions(
+        &self,
+        compose: impl FnOnce(&AbsolutePath, &str) -> Result<AbsolutePath, ArtifactCause>,
+        after_create: impl FnOnce(&Path),
+        after_identify: impl FnOnce(&Path),
+        after_open: impl FnOnce(&OwnedFd),
+    ) -> Result<ProcessArtifactExecutor, ArtifactCause> {
+        let _setup = self
+            .child_setup
+            .lock()
+            .map_err(|source| ArtifactCause::Io {
+                operation: "lock configured artifact-root setup",
+                detail: source.to_string(),
+            })?;
+        let parent = PathBuf::from(self.path.to_string());
+        verify_directory_capability(&self.directory, self.identity, &parent)?;
+        self.revalidate_lexical_creation_root()?;
+        let index = self
+            .next_child
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current.checked_add(1)
+            })
+            .map_err(|_current| ArtifactCause::Io {
+                operation: "allocate configured artifact root",
+                detail: "the child-root sequence is exhausted".to_owned(),
+            })?;
+        let name = format!("{CONFIGURED_ARTIFACT_ROOT_PREFIX}{index}");
+        let path = compose(&self.path, &name)?;
+        let display = PathBuf::from(path.to_string());
+        mkdirat(
+            &self.directory,
+            &name,
+            Mode::from_raw_mode(ARTIFACT_DIRECTORY_MODE),
+        )
+        .map_err(|source| {
+            component_open_cause(
+                self.directory.as_fd(),
+                &name,
+                &display,
+                "create configured artifact root",
+                ArtifactComponent::Parent,
+                source,
+            )
+        })?;
+        after_create(&display);
+        let created = statat(&self.directory, &name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(configured_artifact_identification_cause)?;
+        verify_directory_owner(&display, &created)?;
+        let expected_identity = artifact_identity(&created);
+        after_identify(&display);
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let directory = openat(&self.directory, &name, flags, Mode::empty()).map_err(|source| {
+            component_open_cause(
+                self.directory.as_fd(),
+                &name,
+                &display,
+                "open configured artifact root",
+                ArtifactComponent::Parent,
+                source,
+            )
+        })?;
+        after_open(&directory);
+        let root = OwnedArtifactRoot::from_created(path, directory, expected_identity)?;
+        let limit = NonZeroU64::new(CONFIGURED_ARTIFACT_LIMIT_BYTES).unwrap_or(NonZeroU64::MIN);
+        Ok(ProcessArtifactExecutor {
+            root,
+            budget: ArtifactBudget::new(limit),
+        })
+    }
+
+    /// Refuses a lexical entry that no longer names the retained root.
+    #[cfg(unix)]
+    fn revalidate_lexical_creation_root(&self) -> Result<(), ArtifactCause> {
+        let path = PathBuf::from(self.path.to_string());
+        let stat = statat(CWD, &path, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(configured_artifact_revalidation_cause)?;
+        if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink {
+            return Err(ArtifactCause::Symlink { path });
+        }
+        verify_directory(&path, &stat, u32::from(ARTIFACT_DIRECTORY_MODE))?;
+        if artifact_identity(&stat) == self.identity {
+            Ok(())
+        } else {
+            Err(ArtifactCause::IdentityChanged { path })
+        }
     }
 
     /// Revalidates the no-follow lexical entry against the pinned root.
@@ -923,11 +1062,12 @@ impl OwnedRootIdentity {
         clippy::return_and_then,
         reason = "the flat result chain keeps every retention transition injectable and branch-free"
     )]
-    pub(crate) fn revalidate(&self, path: &Path) -> Result<(), OwnedRootRetentionError> {
+    pub(crate) fn revalidate(&self) -> Result<(), OwnedRootRetentionError> {
+        let path = PathBuf::from(self.path.to_string());
         fstat(&self.directory)
             .map_err(root_retention_inspection)
             .and_then(|pinned| revalidate_root_stat(self, &pinned))
-            .and_then(|()| observed_root_stat(statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW)))
+            .and_then(|()| observed_root_stat(statat(CWD, &path, AtFlags::SYMLINK_NOFOLLOW)))
             .and_then(|observed| revalidate_root_stat(self, &observed).map(|()| observed))
             .and_then(|observed| {
                 if artifact_identity(&observed) == self.identity {
@@ -940,8 +1080,51 @@ impl OwnedRootIdentity {
 
     /// Refuses unprovable retention rather than weakening the contract.
     #[cfg(not(unix))]
-    pub(crate) const fn revalidate(&self, _path: &Path) -> Result<(), OwnedRootRetentionError> {
+    pub(crate) const fn revalidate(&self) -> Result<(), OwnedRootRetentionError> {
         Err(OwnedRootRetentionError::UnsupportedPlatform)
+    }
+}
+
+/// Composes one configured child path without weakening its path grammar.
+#[cfg(unix)]
+fn configured_artifact_path(
+    parent: &AbsolutePath,
+    name: &str,
+) -> Result<AbsolutePath, ArtifactCause> {
+    let relative = RepositoryPath::parse(name).map_err(configured_artifact_composition_cause)?;
+    parent
+        .join(&relative)
+        .map_err(configured_artifact_composition_cause)
+}
+
+/// Adapts one configured child-path composition refusal.
+#[cfg(unix)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Result::map_err passes its owned repository error to the adapter"
+)]
+fn configured_artifact_composition_cause(source: RepositoryError) -> ArtifactCause {
+    ArtifactCause::Io {
+        operation: "compose configured artifact root",
+        detail: source.to_string(),
+    }
+}
+
+/// Adapts one configured child identity inspection refusal.
+#[cfg(unix)]
+fn configured_artifact_identification_cause(source: Errno) -> ArtifactCause {
+    ArtifactCause::Io {
+        operation: "identify configured artifact root",
+        detail: source.to_string(),
+    }
+}
+
+/// Adapts one lexical invocation-root inspection refusal.
+#[cfg(unix)]
+fn configured_artifact_revalidation_cause(source: Errno) -> ArtifactCause {
+    ArtifactCause::Io {
+        operation: "revalidate configured artifact parent",
+        detail: source.to_string(),
     }
 }
 
@@ -1055,6 +1238,59 @@ pub(crate) struct OwnedArtifactRoot {
 }
 
 impl OwnedArtifactRoot {
+    /// Constructs one root from the exact descriptor created by its parent.
+    #[cfg(unix)]
+    fn from_created(
+        path: AbsolutePath,
+        directory: OwnedFd,
+        expected_identity: ArtifactIdentity,
+    ) -> Result<Self, ArtifactCause> {
+        Self::from_created_with_operations(
+            path,
+            directory,
+            expected_identity,
+            &mut |descriptor, display| verify_cloexec(descriptor, display),
+            &mut |descriptor| fstat(descriptor),
+            &mut |descriptor, mode| fchmod(descriptor, mode),
+            &mut |descriptor| fstat(descriptor),
+        )
+    }
+
+    /// Constructs one created root through injectable descriptor operations.
+    #[cfg(unix)]
+    fn from_created_with_operations(
+        path: AbsolutePath,
+        directory: OwnedFd,
+        expected_identity: ArtifactIdentity,
+        inspect_flags: &mut dyn FnMut(&OwnedFd, &Path) -> Result<(), ArtifactCause>,
+        inspect_before: &mut dyn FnMut(&OwnedFd) -> Result<Stat, Errno>,
+        restrict: &mut dyn FnMut(&OwnedFd, Mode) -> Result<(), Errno>,
+        inspect_after: &mut dyn FnMut(&OwnedFd) -> Result<Stat, Errno>,
+    ) -> Result<Self, ArtifactCause> {
+        let display = PathBuf::from(path.to_string());
+        inspect_flags(&directory, &display)?;
+        let before = inspect_before(&directory).map_err(configured_root_inspection_cause)?;
+        if artifact_identity(&before) != expected_identity {
+            return Err(ArtifactCause::IdentityChanged { path: display });
+        }
+        verify_directory_owner(&display, &before)?;
+        restrict(&directory, Mode::from_raw_mode(ARTIFACT_DIRECTORY_MODE))
+            .map_err(configured_root_restriction_cause)?;
+        let after = inspect_after(&directory).map_err(configured_root_reinspection_cause)?;
+        verify_directory(&display, &after, u32::from(ARTIFACT_DIRECTORY_MODE))?;
+        if artifact_identity(&after) != expected_identity {
+            return Err(ArtifactCause::IdentityChanged { path: display });
+        }
+        Ok(Self {
+            path,
+            directory,
+            identity: expected_identity,
+            token: Arc::new(RootToken),
+            ledger: Mutex::new(BTreeMap::new()),
+            setup: Mutex::new(()),
+        })
+    }
+
     /// Opens one owned root as the sole artifact-creation authority.
     ///
     /// # Errors
@@ -1312,6 +1548,33 @@ impl OwnedArtifactRoot {
         ledger.remove(relative);
         drop(ledger);
         Ok(())
+    }
+}
+
+/// Adapts one pre-restriction configured-root inspection refusal.
+#[cfg(unix)]
+fn configured_root_inspection_cause(source: Errno) -> ArtifactCause {
+    ArtifactCause::Io {
+        operation: "inspect configured artifact root",
+        detail: source.to_string(),
+    }
+}
+
+/// Adapts one configured-root restriction refusal.
+#[cfg(unix)]
+fn configured_root_restriction_cause(source: Errno) -> ArtifactCause {
+    ArtifactCause::Io {
+        operation: "restrict configured artifact root",
+        detail: source.to_string(),
+    }
+}
+
+/// Adapts one post-restriction configured-root inspection refusal.
+#[cfg(unix)]
+fn configured_root_reinspection_cause(source: Errno) -> ArtifactCause {
+    ArtifactCause::Io {
+        operation: "reinspect configured artifact root",
+        detail: source.to_string(),
     }
 }
 
@@ -6405,6 +6668,7 @@ mod tests {
 
     #[cfg(unix)]
     mod owned_root_identity {
+        use crate::model::repository::AbsolutePath;
         use crate::process::{
             ArtifactCause, OwnedRootIdentity, OwnedRootRetentionError, observed_root_stat,
             revalidate_root_stat, root_inspection_cause, root_retention_inspection,
@@ -6413,12 +6677,18 @@ mod tests {
         use rustix::io::Errno;
         use std::fs::{self, File};
         use std::os::unix::fs::PermissionsExt as _;
+        use std::path::Path;
+
+        fn absolute(path: &Path) -> AbsolutePath {
+            AbsolutePath::parse(path.to_str().expect("the root path must be UTF-8"))
+                .expect("the root must be absolute")
+        }
 
         fn captured_root() -> (tempfile::TempDir, OwnedRootIdentity) {
             let directory = tempfile::tempdir().expect("the root must exist");
             fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
                 .expect("the root must be owner-only");
-            let identity = OwnedRootIdentity::capture(directory.path())
+            let identity = OwnedRootIdentity::capture(absolute(directory.path()))
                 .expect("the root identity must be captured");
             (directory, identity)
         }
@@ -6428,7 +6698,7 @@ mod tests {
             let parent = tempfile::tempdir().expect("the fixture parent must exist");
             let missing = parent.path().join("missing");
 
-            let capture = OwnedRootIdentity::capture(&missing)
+            let capture = OwnedRootIdentity::capture(absolute(&missing))
                 .expect_err("a missing root cannot yield identity authority");
             let inspection = root_inspection_cause(Errno::BADF);
             let retention = root_retention_inspection(Errno::BADF);
@@ -6474,7 +6744,7 @@ mod tests {
 
         #[test]
         fn classifies_lexical_inspection_and_replacement() {
-            let (directory, identity) = captured_root();
+            let (_directory, identity) = captured_root();
             let actual = fstat(&identity.directory).expect("the pinned root must be inspectable");
 
             observed_root_stat(Ok(actual)).expect("a captured stat must remain accepted");
@@ -6486,7 +6756,7 @@ mod tests {
                 observed_root_stat(Err(Errno::BADF)),
                 Err(OwnedRootRetentionError::Inspection { .. })
             ));
-            assert_eq!(identity.revalidate(directory.path()), Ok(()));
+            assert_eq!(identity.revalidate(), Ok(()));
 
             let parent = tempfile::tempdir().expect("the fixture parent must exist");
             let root = parent.path().join("root");
@@ -6497,13 +6767,13 @@ mod tests {
                 .expect("the original root must be owner-only");
             fs::set_permissions(&replacement, fs::Permissions::from_mode(0o700))
                 .expect("the replacement root must be owner-only");
-            let replacement_identity =
-                OwnedRootIdentity::capture(&root).expect("the original identity must be captured");
+            let replacement_identity = OwnedRootIdentity::capture(absolute(&root))
+                .expect("the original identity must be captured");
             fs::remove_dir(&root).expect("the original lexical root must be removed");
             fs::rename(&replacement, &root).expect("the distinct root must replace it");
 
             assert_eq!(
-                replacement_identity.revalidate(&root),
+                replacement_identity.revalidate(),
                 Err(OwnedRootRetentionError::Replaced)
             );
         }
@@ -6537,24 +6807,29 @@ mod tests {
 
     #[cfg(unix)]
     mod artifact_creation {
-        use crate::model::repository::{AbsolutePath, RepositoryPath};
+        use super::request;
+        use crate::model::repository::{AbsolutePath, MAX_PATH_BYTES, RepositoryPath};
         use crate::process::{
             ARTIFACT_DIRECTORY_MODE, ARTIFACT_FILE_MODE, ArtifactCause, ArtifactComponent,
-            ArtifactIdentity, ArtifactParentOpening, ArtifactRollbackRefusal, CreatedArtifactEntry,
-            OwnedArtifactRoot, ParentCapability, PreparedArtifactParent, artifact_identity,
-            artifact_kind, component_open_cause, push_rollback_refusal, root_open_cause,
-            verify_cloexec, verify_cloexec_with_inspection, verify_directory,
-            verify_directory_capability, verify_directory_capability_with_inspection, verify_leaf,
-            verify_link_count, verify_owner,
+            ArtifactIdentity, ArtifactParentOpening, ArtifactRollbackRefusal,
+            CONFIGURED_ARTIFACT_LIMIT_BYTES, CONFIGURED_ARTIFACT_ROOT_PREFIX, CreatedArtifactEntry,
+            OwnedArtifactRoot, OwnedRootIdentity, ParentCapability, PreparedArtifactParent,
+            ProcessArtifactExecutor, artifact_identity, artifact_kind, component_open_cause,
+            configured_artifact_path, push_rollback_refusal, root_open_cause, verify_cloexec,
+            verify_cloexec_with_inspection, verify_directory, verify_directory_capability,
+            verify_directory_capability_with_inspection, verify_leaf, verify_link_count,
+            verify_owner,
         };
         use alloc::sync::Arc;
+        use core::num::NonZeroU64;
         use core::panic::AssertUnwindSafe;
+        use core::sync::atomic::Ordering;
         use rustix::fs::{AtFlags, FileType, Mode, OFlags, fchmod, fstat, mkdirat, open, statat};
         use rustix::io::{Errno, FdFlags, fcntl_getfd, fcntl_setfd};
         use std::fs;
         use std::io::{Error as IoError, Seek as _, SeekFrom, Write as _, read_to_string};
         use std::os::fd::AsFd as _;
-        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
         use std::panic::catch_unwind;
         use std::path::{Path, PathBuf};
         use std::sync::Barrier;
@@ -6613,6 +6888,535 @@ mod tests {
                 .create_missing_parent(segment, flags, &mut |_| {})
                 .expect("the created parent must open before verification");
             (prepared, opening)
+        }
+
+        fn invocation_capability() -> (tempfile::TempDir, OwnedRootIdentity) {
+            let directory = tempfile::tempdir().expect("the invocation root must exist");
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                .expect("the invocation root must be owner-only");
+            let capability = OwnedRootIdentity::capture(absolute(directory.path()))
+                .expect("the invocation root capability must open");
+            (directory, capability)
+        }
+
+        fn long_absolute() -> AbsolutePath {
+            let mut components = vec!["a".repeat(254); 16];
+            components.push("a".to_owned());
+            let text = format!("/{}", components.join("/"));
+            assert!(text.len() <= MAX_PATH_BYTES);
+            AbsolutePath::parse(&text).expect("the long parent must remain valid")
+        }
+
+        #[derive(Clone, Copy)]
+        enum CreatedRootScenario {
+            Flags,
+            InspectBefore,
+            IdentityBefore,
+            KindBefore,
+            Restrict,
+            InspectAfter,
+            ModeAfter,
+            IdentityAfter,
+        }
+
+        #[expect(
+            clippy::unwrap_in_result,
+            reason = "the test fixture must panic rather than disguise setup failure as product behavior"
+        )]
+        fn created_root_result(
+            scenario: CreatedRootScenario,
+        ) -> Result<OwnedArtifactRoot, ArtifactCause> {
+            let directory = tempfile::tempdir().expect("the created-root fixture must exist");
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                .expect("the created-root fixture must be owner-only");
+            let path = absolute(directory.path());
+            let display = PathBuf::from(path.to_string());
+            let descriptor = open(
+                &display,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("the created-root descriptor must open");
+            let stat = fstat(&descriptor).expect("the created-root identity must remain readable");
+            let regular = fs::File::create(directory.path().join("regular"))
+                .expect("the regular-file stat fixture must exist");
+            let regular_stat =
+                fstat(&regular).expect("the regular-file identity must remain readable");
+            let mut flags = Ok(());
+            let mut before = Ok(stat);
+            let mut restrict = Ok(());
+            let mut after = Ok(stat);
+            let mut expected = artifact_identity(&stat);
+            match scenario {
+                CreatedRootScenario::Flags => {
+                    flags = Err(ArtifactCause::MissingCloseOnExec { path: display });
+                }
+                CreatedRootScenario::InspectBefore => before = Err(Errno::BADF),
+                CreatedRootScenario::IdentityBefore => expected = different(expected),
+                CreatedRootScenario::KindBefore => {
+                    before = Ok(regular_stat);
+                    expected = artifact_identity(&regular_stat);
+                }
+                CreatedRootScenario::Restrict => restrict = Err(Errno::BADF),
+                CreatedRootScenario::InspectAfter => after = Err(Errno::BADF),
+                CreatedRootScenario::ModeAfter => {
+                    let mut wrong_mode = stat;
+                    wrong_mode.st_mode ^= 0o100;
+                    after = Ok(wrong_mode);
+                }
+                CreatedRootScenario::IdentityAfter => {
+                    let mut wrong_identity = stat;
+                    wrong_identity.st_ino = wrong_identity.st_ino.wrapping_add(1);
+                    after = Ok(wrong_identity);
+                }
+            }
+            OwnedArtifactRoot::from_created_with_operations(
+                path,
+                descriptor,
+                expected,
+                &mut |_, _| flags.clone(),
+                &mut |_| before,
+                &mut |_, _| restrict,
+                &mut |_| after,
+            )
+        }
+
+        #[test]
+        fn creates_one_exact_configured_child_executor() {
+            let (directory, capability) = invocation_capability();
+
+            let executor = capability
+                .create_artifact_executor()
+                .expect("the configured child root must be created");
+
+            let expected = directory
+                .path()
+                .join(format!("{CONFIGURED_ARTIFACT_ROOT_PREFIX}0"));
+            let expected_absolute = absolute(&expected);
+            let root_stat =
+                fstat(&executor.root.directory).expect("the child root identity must remain");
+            let metadata = expected
+                .metadata()
+                .expect("the configured child root must remain");
+            assert_eq!(executor.root.path, expected_absolute);
+            assert_eq!(executor.root.identity, artifact_identity(&root_stat));
+            assert!(metadata.is_dir());
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+            assert_eq!(
+                metadata.dev(),
+                u64::try_from(root_stat.st_dev).expect("the device number must fit u64")
+            );
+            assert_eq!(metadata.ino(), root_stat.st_ino);
+            assert!(
+                fcntl_getfd(&executor.root.directory)
+                    .expect("the child root flags must remain readable")
+                    .contains(FdFlags::CLOEXEC)
+            );
+            assert_eq!(
+                executor.aggregate_limit().get(),
+                CONFIGURED_ARTIFACT_LIMIT_BYTES
+            );
+            assert_eq!(executor.used_bytes(), 0);
+            let relative =
+                RepositoryPath::parse("stdout").expect("the configured artifact path must parse");
+            let local = NonZeroU64::new(CONFIGURED_ARTIFACT_LIMIT_BYTES)
+                .expect("the configured artifact limit must be non-zero");
+            let bound = executor.request(request("git", &["status"]), relative, local);
+            assert!(executor.owns(bound.stdout()));
+            let reopened = ProcessArtifactExecutor::new(expected_absolute, local)
+                .expect("the unchanged child root must reopen independently");
+            assert!(!reopened.owns(bound.stdout()));
+        }
+
+        #[test]
+        fn classifies_every_created_root_setup_refusal() {
+            let cases = [
+                (CreatedRootScenario::Flags, "must be close-on-exec"),
+                (
+                    CreatedRootScenario::InspectBefore,
+                    "inspect configured artifact root",
+                ),
+                (
+                    CreatedRootScenario::IdentityBefore,
+                    "changed filesystem identity",
+                ),
+                (CreatedRootScenario::KindBefore, "not a directory"),
+                (
+                    CreatedRootScenario::Restrict,
+                    "restrict configured artifact root",
+                ),
+                (
+                    CreatedRootScenario::InspectAfter,
+                    "reinspect configured artifact root",
+                ),
+                (CreatedRootScenario::ModeAfter, "must have mode"),
+                (
+                    CreatedRootScenario::IdentityAfter,
+                    "changed filesystem identity",
+                ),
+            ];
+
+            for (scenario, expected) in cases {
+                let error = created_root_result(scenario)
+                    .expect_err("the injected created-root setup must refuse");
+                assert!(
+                    error.to_string().contains(expected),
+                    "{error} must contain {expected:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn refuses_invalid_or_overlong_configured_child_paths() {
+            let parent = AbsolutePath::parse("/owned").expect("the parent must parse");
+
+            let malformed = configured_artifact_path(&parent, "../outside")
+                .expect_err("a traversal child name must refuse");
+            let overlong = configured_artifact_path(
+                &long_absolute(),
+                &format!("{CONFIGURED_ARTIFACT_ROOT_PREFIX}0"),
+            )
+            .expect_err("a child beyond the path bound must refuse");
+
+            for error in [malformed, overlong] {
+                assert!(matches!(
+                    error,
+                    ArtifactCause::Io {
+                        operation: "compose configured artifact root",
+                        ..
+                    }
+                ));
+            }
+        }
+
+        #[test]
+        fn refuses_poisoned_or_exhausted_configured_child_allocation() {
+            let (_poisoned_directory, poisoned) = invocation_capability();
+            let panic = catch_unwind(AssertUnwindSafe(|| {
+                let _held = poisoned
+                    .child_setup
+                    .lock()
+                    .expect("the setup lock must begin healthy");
+                panic!("poison the configured child setup lock");
+            }));
+            assert!(panic.is_err());
+            let poisoned_error = poisoned
+                .create_artifact_executor()
+                .expect_err("the poisoned setup lock must refuse");
+
+            let (_exhausted_directory, exhausted) = invocation_capability();
+            exhausted.next_child.store(u64::MAX, Ordering::Release);
+            let exhausted_error = exhausted
+                .create_artifact_executor()
+                .expect_err("the exhausted child sequence must refuse");
+
+            assert!(matches!(
+                poisoned_error,
+                ArtifactCause::Io {
+                    operation: "lock configured artifact-root setup",
+                    ..
+                }
+            ));
+            assert!(matches!(
+                exhausted_error,
+                ArtifactCause::Io {
+                    operation: "allocate configured artifact root",
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn refuses_existing_or_unidentifiable_configured_child_roots() {
+            let (existing_directory, existing) = invocation_capability();
+            let child = existing_directory
+                .path()
+                .join(format!("{CONFIGURED_ARTIFACT_ROOT_PREFIX}0"));
+            fs::create_dir_all(&child).expect("the conflicting child must exist");
+            fs::set_permissions(&child, fs::Permissions::from_mode(0o700))
+                .expect("the conflicting child must be owner-only");
+            let existing_error = existing
+                .create_artifact_executor()
+                .expect_err("an existing configured child must refuse");
+
+            let (removed_directory, removed) = invocation_capability();
+            let removed_child = removed_directory
+                .path()
+                .join(format!("{CONFIGURED_ARTIFACT_ROOT_PREFIX}0"));
+            let identification_error = removed
+                .create_artifact_executor_with_transitions(
+                    configured_artifact_path,
+                    |created| {
+                        fs::remove_dir(created)
+                            .expect("the created child must be removed before inspection");
+                    },
+                    |_| {},
+                    |_| {},
+                )
+                .expect_err("a vanished configured child must refuse inspection");
+
+            assert!(matches!(
+                existing_error,
+                ArtifactCause::Io {
+                    operation: "create configured artifact root",
+                    ..
+                }
+            ));
+            assert!(matches!(
+                identification_error,
+                ArtifactCause::Io {
+                    operation: "identify configured artifact root",
+                    ..
+                }
+            ));
+            assert!(!removed_child.exists());
+        }
+
+        #[test]
+        fn refuses_composition_kind_or_descriptor_drift_before_child_use() {
+            let (_composition_directory, composition) = invocation_capability();
+            let composition_error = composition
+                .create_artifact_executor_with_transitions(
+                    |_, _| {
+                        Err(ArtifactCause::Io {
+                            operation: "compose configured artifact root",
+                            detail: "injected composition refusal".to_owned(),
+                        })
+                    },
+                    |_| {},
+                    |_| {},
+                    |_| {},
+                )
+                .expect_err("a configured child composition refusal must remain exact");
+
+            let (_kind_directory, kind) = invocation_capability();
+            let kind_error = kind
+                .create_artifact_executor_with_transitions(
+                    configured_artifact_path,
+                    |created| {
+                        fs::remove_dir(created).expect("the created directory must be removable");
+                        fs::File::create(created)
+                            .expect("the regular-file replacement must be creatable");
+                    },
+                    |_| {},
+                    |_| {},
+                )
+                .expect_err("a non-directory configured child must refuse");
+
+            let (_flags_directory, flags) = invocation_capability();
+            let flags_error = flags
+                .create_artifact_executor_with_transitions(
+                    configured_artifact_path,
+                    |_| {},
+                    |_| {},
+                    |descriptor| {
+                        fcntl_setfd(descriptor, FdFlags::empty())
+                            .expect("the close-on-exec flag must be removable");
+                    },
+                )
+                .expect_err("a descriptor without close-on-exec must refuse");
+
+            assert!(matches!(
+                composition_error,
+                ArtifactCause::Io {
+                    operation: "compose configured artifact root",
+                    ..
+                }
+            ));
+            assert!(matches!(kind_error, ArtifactCause::NotDirectory { .. }));
+            assert!(matches!(
+                flags_error,
+                ArtifactCause::MissingCloseOnExec { .. }
+            ));
+        }
+
+        #[test]
+        fn retains_created_residue_after_between_create_and_open_replacement() {
+            let (directory, capability) = invocation_capability();
+            let outside = tempfile::tempdir().expect("the outside root must exist");
+            let child = directory
+                .path()
+                .join(format!("{CONFIGURED_ARTIFACT_ROOT_PREFIX}0"));
+            let retained = directory.path().join("retained-created-root");
+
+            let error = capability
+                .create_artifact_executor_with_transitions(
+                    configured_artifact_path,
+                    |_| {},
+                    |created| {
+                        fs::rename(created, &retained)
+                            .expect("the identified child root must move");
+                        symlink(outside.path(), created)
+                            .expect("the replacement must point outside");
+                    },
+                    |_| {},
+                )
+                .expect_err("the replacement must refuse before executor construction");
+
+            assert_eq!(
+                error,
+                ArtifactCause::Symlink {
+                    path: child.clone()
+                }
+            );
+            assert!(retained.is_dir());
+            assert!(child.is_symlink());
+            assert_eq!(
+                outside
+                    .path()
+                    .read_dir()
+                    .expect("the outside inventory must remain readable")
+                    .count(),
+                0
+            );
+        }
+
+        #[test]
+        fn serializes_distinct_configured_child_roots_and_budgets() {
+            let (directory, capability) = invocation_capability();
+            let shared_capability = Arc::new(capability);
+            let start = Arc::new(Barrier::new(3));
+            let mut children = Vec::new();
+            let child_count: usize = 2;
+            for _child in 0..child_count {
+                let child_capability = Arc::clone(&shared_capability);
+                let child_start = Arc::clone(&start);
+                children.push(thread::spawn(move || {
+                    child_start.wait();
+                    let executor = child_capability
+                        .create_artifact_executor()
+                        .expect("the serialized child root must be created");
+                    (
+                        executor.root.path.to_string(),
+                        executor.aggregate_limit().get(),
+                        executor.used_bytes(),
+                    )
+                }));
+            }
+            start.wait();
+            let mut results = children
+                .into_iter()
+                .map(|child| child.join().expect("the creation thread must finish"))
+                .collect::<Vec<_>>();
+            results.sort();
+
+            let child_indices: [usize; 2] = [0, 1];
+            assert_eq!(
+                results,
+                child_indices.map(|index| {
+                    (
+                        absolute(
+                            &directory
+                                .path()
+                                .join(format!("{CONFIGURED_ARTIFACT_ROOT_PREFIX}{index}")),
+                        )
+                        .to_string(),
+                        CONFIGURED_ARTIFACT_LIMIT_BYTES,
+                        0,
+                    )
+                })
+            );
+        }
+
+        #[test]
+        fn refuses_configured_child_creation_after_root_mode_drift() {
+            let (directory, capability) = invocation_capability();
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755))
+                .expect("the invocation root mode must drift");
+
+            let error = capability
+                .create_artifact_executor()
+                .expect_err("the drifted invocation authority must refuse");
+
+            assert_eq!(
+                error,
+                ArtifactCause::WrongMode {
+                    path: directory.path().to_path_buf(),
+                    expected: u32::from(ARTIFACT_DIRECTORY_MODE),
+                    actual: 0o755,
+                }
+            );
+            assert_eq!(
+                directory
+                    .path()
+                    .read_dir()
+                    .expect("the refused root inventory must remain readable")
+                    .count(),
+                0
+            );
+        }
+
+        #[test]
+        fn refuses_missing_or_replaced_lexical_invocation_roots() {
+            let parent = tempfile::tempdir().expect("the fixture parent must exist");
+            let missing = parent.path().join("missing");
+            let retained_missing = parent.path().join("retained-missing");
+            fs::create_dir_all(&missing).expect("the missing fixture root must exist initially");
+            fs::set_permissions(&missing, fs::Permissions::from_mode(0o700))
+                .expect("the missing fixture root must be owner-only");
+            let missing_capability = OwnedRootIdentity::capture(absolute(&missing))
+                .expect("the missing fixture capability must open");
+            fs::rename(&missing, &retained_missing)
+                .expect("the lexical root must move out of place");
+
+            let missing_error = missing_capability
+                .create_artifact_executor()
+                .expect_err("a missing lexical root must refuse");
+
+            let replaced = parent.path().join("replaced");
+            let retained_replaced = parent.path().join("retained-replaced");
+            fs::create_dir_all(&replaced)
+                .expect("the replacement fixture root must exist initially");
+            fs::set_permissions(&replaced, fs::Permissions::from_mode(0o700))
+                .expect("the replacement fixture root must be owner-only");
+            let replaced_capability = OwnedRootIdentity::capture(absolute(&replaced))
+                .expect("the replacement fixture capability must open");
+            fs::rename(&replaced, &retained_replaced)
+                .expect("the original root must move out of place");
+            fs::create_dir_all(&replaced).expect("the distinct replacement root must exist");
+            fs::set_permissions(&replaced, fs::Permissions::from_mode(0o700))
+                .expect("the distinct replacement root must be owner-only");
+
+            let replaced_error = replaced_capability
+                .create_artifact_executor()
+                .expect_err("a distinct lexical replacement must refuse");
+
+            let wrong_mode = parent.path().join("wrong-mode");
+            let retained_wrong_mode = parent.path().join("retained-wrong-mode");
+            fs::create_dir_all(&wrong_mode).expect("the mode fixture root must exist initially");
+            fs::set_permissions(&wrong_mode, fs::Permissions::from_mode(0o700))
+                .expect("the mode fixture root must begin owner-only");
+            let wrong_mode_capability = OwnedRootIdentity::capture(absolute(&wrong_mode))
+                .expect("the mode fixture capability must open");
+            fs::rename(&wrong_mode, &retained_wrong_mode)
+                .expect("the original mode fixture must move out of place");
+            fs::create_dir_all(&wrong_mode).expect("the wrong-mode replacement must exist");
+            fs::set_permissions(&wrong_mode, fs::Permissions::from_mode(0o755))
+                .expect("the lexical replacement mode must drift");
+
+            let wrong_mode_error = wrong_mode_capability
+                .create_artifact_executor()
+                .expect_err("a wrong-mode lexical replacement must refuse");
+
+            assert!(matches!(
+                missing_error,
+                ArtifactCause::Io {
+                    operation: "revalidate configured artifact parent",
+                    ..
+                }
+            ));
+            assert_eq!(
+                replaced_error,
+                ArtifactCause::IdentityChanged { path: replaced }
+            );
+            assert_eq!(
+                wrong_mode_error,
+                ArtifactCause::WrongMode {
+                    path: wrong_mode,
+                    expected: u32::from(ARTIFACT_DIRECTORY_MODE),
+                    actual: 0o755,
+                }
+            );
         }
 
         #[test]
@@ -8269,7 +9073,7 @@ mod tests {
     #[cfg(not(unix))]
     mod artifact_creation {
         use crate::model::repository::AbsolutePath;
-        use crate::process::{ArtifactCause, OwnedArtifactRoot};
+        use crate::process::{ArtifactCause, OwnedArtifactRoot, OwnedRootIdentity};
 
         #[test]
         fn refuses_without_unix_descriptor_confinement() {
@@ -8282,6 +9086,24 @@ mod tests {
                 error,
                 ArtifactCause::UnsupportedPlatform {
                     operation: "open artifact root"
+                }
+            );
+        }
+
+        #[test]
+        fn refuses_configured_child_creation_without_unix_confinement() {
+            let path = AbsolutePath::parse("/owned").expect("the owned root must parse");
+            let capability = OwnedRootIdentity::capture(path)
+                .expect("the portable root marker must remain constructible");
+
+            let error = capability
+                .create_artifact_executor()
+                .expect_err("configured creation must fail closed off Unix");
+
+            assert_eq!(
+                error,
+                ArtifactCause::UnsupportedPlatform {
+                    operation: "create configured artifact root"
                 }
             );
         }

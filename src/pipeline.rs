@@ -1590,7 +1590,7 @@ where
 {
     owned_root().and_then(|owned| {
         let process_git =
-            ProcessRunner::with_artifact_root(directory.to_path_buf(), owned.absolute().clone());
+            ProcessRunner::with_artifact_root(directory.to_path_buf(), owned.identity());
         let git = CancellableRunner::new(&process_git, cancellation);
         let result = Selector::parse(&request.selector)
             .map_err(selector_error)
@@ -2120,27 +2120,20 @@ fn prepared_run_inputs(
 struct OwnedRoot {
     /// The lexical cleanup owner consumed by the one close attempt.
     directory: TempDir,
-    /// The descriptor-pinned identity captured before any cleanup attempt.
-    identity: OwnedRootIdentity,
-    /// The canonical path shared with configured child executors.
-    absolute: AbsolutePath,
+    /// The descriptor-pinned root shared with configured child executors.
+    identity: Arc<OwnedRootIdentity>,
 }
 
 impl OwnedRoot {
     /// Captures immutable root authority before cleanup can consume it.
-    #[expect(
-        clippy::return_and_then,
-        reason = "the branch-free chain keeps identity and canonical-path capture ordered"
-    )]
     fn capture(directory: TempDir) -> Result<Self, Error> {
-        OwnedRootIdentity::capture(directory.path())
-            .map_err(artifact_executor_error)
-            .and_then(|identity| {
-                absolute_directory(directory.path()).map(|absolute| Self {
-                    directory,
-                    identity,
-                    absolute,
-                })
+        absolute_directory(directory.path())
+            .and_then(|absolute| {
+                OwnedRootIdentity::capture(absolute).map_err(artifact_executor_error)
+            })
+            .map(|identity| Self {
+                directory,
+                identity: Arc::new(identity),
             })
     }
 
@@ -2153,8 +2146,15 @@ impl OwnedRoot {
     /// The canonical invocation root bound to every configured child.
     #[inline]
     #[must_use]
-    const fn absolute(&self) -> &AbsolutePath {
-        &self.absolute
+    fn absolute(&self) -> &AbsolutePath {
+        self.identity.path()
+    }
+
+    /// The exact configured-child creation authority.
+    #[inline]
+    #[must_use]
+    fn identity(&self) -> Arc<OwnedRootIdentity> {
+        Arc::clone(&self.identity)
     }
 }
 
@@ -2250,14 +2250,13 @@ fn finalize_owned_result_with<T>(
     let OwnedRoot {
         directory,
         identity,
-        absolute: _absolute,
     } = owned;
     let path = directory.path().to_path_buf();
     let cleanup = match cleanup_fn(directory) {
         Ok(()) => CleanupAttempt::Removed,
         Err(source) => CleanupAttempt::Refused {
             source,
-            retention: identity.revalidate(&path),
+            retention: identity.revalidate(),
         },
     };
     finalized_result(path, result, cleanup)
@@ -2288,14 +2287,13 @@ fn finalize_owned_run_result_with_evidence<T>(
     let OwnedRoot {
         directory,
         identity,
-        absolute: _absolute,
     } = owned;
     let path = directory.path().to_path_buf();
     let cleanup = match cleanup_fn(directory) {
         Ok(()) => CleanupAttempt::Removed,
         Err(source) => CleanupAttempt::Refused {
             source,
-            retention: identity.revalidate(&path),
+            retention: identity.revalidate(),
         },
     };
     match result {

@@ -40,38 +40,30 @@
     reason = "enum patterns bind by reference; the paired ref-patterns lint forbids the alternative"
 )]
 use crate::failure::FailureClass;
-use crate::model::repository::AbsolutePath;
 #[cfg(unix)]
 use crate::model::repository::{Error as RepositoryError, RepositoryPath};
 #[cfg(unix)]
 use crate::model::task::FailedExit;
+#[cfg(all(test, unix))]
+use crate::process::CONFIGURED_ARTIFACT_LIMIT_BYTES;
 use crate::process::{
     ArtifactCancellation, ArtifactCause, Cancellation, CancellationCause, CancellationSnapshot,
-    ChildExecution, Error as ProcessError,
+    ChildExecution, Error as ProcessError, OwnedRootIdentity,
 };
 #[cfg(unix)]
 use crate::process::{
-    ArtifactResult, ChildRequest, ChildResult, Completion as ProcessCompletion,
-    ProcessArtifactExecutor, StdoutCapture,
+    ArtifactResult, ChildRequest, ChildResult, Completion as ProcessCompletion, StdoutCapture,
 };
 use alloc::sync::Arc;
 use core::cell::RefCell;
 use core::error;
 use core::fmt;
 use core::num::NonZeroI32;
-#[cfg(unix)]
-use core::num::NonZeroU64;
-#[cfg(unix)]
-use std::fs;
 use std::io;
 #[cfg(unix)]
 use std::io::Read;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-#[cfg(unix)]
-use tempfile::{Builder as TempBuilder, TempDir};
 
 /// The environment overrides removed from every spawned `git` so an
 /// inherited value can never redirect the adapter at another
@@ -83,16 +75,12 @@ pub const REMOVED_VARIABLES: [&str; 3] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX
 pub const NEUTRAL_CONFIG: &str = "/dev/null";
 
 /// The largest complete output one Git child may produce.
-#[cfg(unix)]
-const OUTPUT_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(all(test, unix))]
+const OUTPUT_LIMIT_BYTES: u64 = CONFIGURED_ARTIFACT_LIMIT_BYTES;
 
 /// The leaf receiving one Git child's complete standard output.
 #[cfg(unix)]
 const OUTPUT_ARTIFACT: &str = "stdout";
-
-/// The invocation-owned directory containing one Git output.
-#[cfg(unix)]
-const OUTPUT_ROOT_PREFIX: &str = "rust-test-isolator-git-";
 
 /// One failure while running a Git command.
 #[expect(
@@ -791,13 +779,35 @@ impl Runner for CancellableRunner<'_> {
 }
 
 /// The real Git process runner.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ProcessRunner {
     /// A directory inside the repository every call runs from.
     directory: PathBuf,
     /// The invocation-owned parent for cancellable Git artifacts.
-    artifact_root: Option<AbsolutePath>,
+    artifact_root: Option<Arc<OwnedRootIdentity>>,
 }
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "runner equality must retain exact root-capability identity"
+)]
+impl PartialEq for ProcessRunner {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.directory == other.directory
+            && match (&self.artifact_root, &other.artifact_root) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                (Some(_), None) | (None, Some(_)) => false,
+            }
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the marker method adds no behavior to exact capability equality"
+)]
+impl Eq for ProcessRunner {}
 
 impl ProcessRunner {
     /// Builds a runner that issues every call from `directory`.
@@ -822,7 +832,7 @@ impl ProcessRunner {
     #[must_use]
     pub(crate) const fn with_artifact_root(
         directory: PathBuf,
-        artifact_root: AbsolutePath,
+        artifact_root: Arc<OwnedRootIdentity>,
     ) -> Self {
         Self {
             directory,
@@ -891,24 +901,19 @@ impl ProcessRunner {
     )]
     fn capture_cancellable(
         &self,
-        artifact_root: &AbsolutePath,
+        artifact_root: &OwnedRootIdentity,
         index_file: Option<&Path>,
         arguments: &[&str],
         cancellation: &Cancellation,
     ) -> Result<CancellableGitExecution, Error> {
-        output_directory(artifact_root, arguments)
-            .and_then(|directory| {
-                restrict_output_directory(directory.path(), arguments).map(|()| directory)
+        artifact_root
+            .create_artifact_executor()
+            .map_err(|source| Error::ArtifactRoot {
+                arguments: owned(arguments),
+                source: Box::new(source),
             })
-            .and_then(|directory| {
-                output_root(directory.path().to_str(), arguments).map(|root| (directory, root))
-            })
-            .and_then(|(directory, root)| {
-                let _kept_root = directory.keep();
-                let limit = NonZeroU64::new(OUTPUT_LIMIT_BYTES).unwrap_or(NonZeroU64::MIN);
-                output_executor(root, limit, arguments).map(|executor| (executor, limit))
-            })
-            .and_then(|(executor, limit)| {
+            .and_then(|executor| {
+                let limit = executor.aggregate_limit();
                 output_artifact(OUTPUT_ARTIFACT, arguments).map(|stdout| (executor, limit, stdout))
             })
             .and_then(|(executor, limit, stdout)| {
@@ -937,7 +942,7 @@ impl ProcessRunner {
     #[cfg(not(unix))]
     fn capture_cancellable(
         &self,
-        _artifact_root: &AbsolutePath,
+        _artifact_root: &OwnedRootIdentity,
         _index_file: Option<&Path>,
         arguments: &[&str],
         _cancellation: &Cancellation,
@@ -976,93 +981,6 @@ impl ProcessRunner {
             stdout_capture: StdoutCapture::Diagnostic,
         }
     }
-}
-
-/// Creates one per-call output directory under the invocation authority.
-#[cfg(unix)]
-#[cfg_attr(
-    not(test),
-    expect(
-        clippy::single_call_fn,
-        reason = "tests also exercise each pre-child refusal directly"
-    )
-)]
-fn output_directory(artifact_root: &AbsolutePath, arguments: &[&str]) -> Result<TempDir, Error> {
-    let mut builder = TempBuilder::new();
-    builder.prefix(OUTPUT_ROOT_PREFIX);
-    builder
-        .tempdir_in(PathBuf::from(artifact_root.to_string()))
-        .map_err(|source| Error::Spawn {
-            arguments: owned(arguments),
-            detail: format!("the complete-output root could not be created: {source}"),
-        })
-}
-
-/// Restricts one generated output directory before opening its authority.
-#[cfg(unix)]
-#[cfg_attr(
-    not(test),
-    expect(
-        clippy::single_call_fn,
-        reason = "tests also exercise each pre-child refusal directly"
-    )
-)]
-fn restrict_output_directory(path: &Path, arguments: &[&str]) -> Result<(), Error> {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|source| {
-        Error::ArtifactRoot {
-            arguments: owned(arguments),
-            source: Box::new(ArtifactCause::Io {
-                operation: "restrict complete Git artifact root",
-                detail: source.to_string(),
-            }),
-        }
-    })
-}
-
-/// Parses one generated output path into its typed authority.
-#[cfg(unix)]
-#[expect(
-    clippy::return_and_then,
-    reason = "the branch-free chain retains each exact output-root refusal"
-)]
-#[cfg_attr(
-    not(test),
-    expect(
-        clippy::single_call_fn,
-        reason = "tests also exercise each pre-child refusal directly"
-    )
-)]
-fn output_root(path: Option<&str>, arguments: &[&str]) -> Result<AbsolutePath, Error> {
-    path.ok_or_else(|| Error::Spawn {
-        arguments: owned(arguments),
-        detail: "the complete-output root is not UTF-8".to_owned(),
-    })
-    .and_then(|text| {
-        AbsolutePath::parse(text).map_err(|source| Error::Spawn {
-            arguments: owned(arguments),
-            detail: format!("the complete-output root is invalid: {source}"),
-        })
-    })
-}
-
-/// Opens the generated output root as the bounded artifact authority.
-#[cfg(unix)]
-#[cfg_attr(
-    not(test),
-    expect(
-        clippy::single_call_fn,
-        reason = "tests also exercise each pre-child refusal directly"
-    )
-)]
-fn output_executor(
-    root: AbsolutePath,
-    limit: NonZeroU64,
-    arguments: &[&str],
-) -> Result<ProcessArtifactExecutor, Error> {
-    ProcessArtifactExecutor::new(root, limit).map_err(|source| Error::ArtifactRoot {
-        arguments: owned(arguments),
-        source: Box::new(source),
-    })
 }
 
 /// Parses the fixed complete-output leaf into its traversal-safe type.
@@ -1511,77 +1429,13 @@ mod tests {
 
     #[cfg(unix)]
     mod owned_boundary_setup {
-        use super::super::{
-            Error, output_artifact, output_directory, output_executor, output_root,
-            restrict_output_directory,
-        };
-        use crate::model::repository::AbsolutePath;
-        use crate::process::ArtifactCause;
-        use core::num::NonZeroU64;
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt as _;
-        use tempfile::tempdir;
+        use super::super::{Error, output_artifact};
 
         #[test]
-        fn retains_output_directory_creation_and_restriction_refusals() {
-            let parent = tempdir().expect("the setup parent must exist");
-            let absent = parent.path().join("absent");
-            let root = AbsolutePath::parse(
-                absent
-                    .to_str()
-                    .expect("the controlled absent path must be UTF-8"),
-            )
-            .expect("the controlled absent path must parse");
-
-            let creation = output_directory(&root, &["status"])
-                .expect_err("an absent parent must refuse output-directory creation");
-            let restriction = restrict_output_directory(&absent.join("output"), &["status"])
-                .expect_err("an absent output directory must refuse restriction");
-
-            assert!(matches!(creation, Error::Spawn { .. }));
-            assert!(matches!(restriction, Error::ArtifactRoot { .. }));
-        }
-
-        #[test]
-        fn retains_non_utf8_and_invalid_output_root_refusals() {
-            let non_utf8 =
-                output_root(None, &["show"]).expect_err("an output path outside UTF-8 must refuse");
-            let invalid = output_root(Some("relative"), &["show"])
-                .expect_err("a relative output root must refuse");
-
-            assert_eq!(
-                non_utf8,
-                Error::Spawn {
-                    arguments: vec!["show".to_owned()],
-                    detail: "the complete-output root is not UTF-8".to_owned(),
-                }
-            );
-            assert!(matches!(invalid, Error::Spawn { .. }));
-        }
-
-        #[test]
-        fn retains_executor_and_output_leaf_refusals() {
-            let directory = tempdir().expect("the invalid authority must exist");
-            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755))
-                .expect("the invalid authority mode must be set");
-            let root = AbsolutePath::parse(
-                directory
-                    .path()
-                    .to_str()
-                    .expect("the invalid authority path must be UTF-8"),
-            )
-            .expect("the invalid authority path must parse");
-            let limit = NonZeroU64::new(64).expect("the test limit must be non-zero");
-
-            let executor = output_executor(root, limit, &["status"])
-                .expect_err("a group-readable authority must refuse");
+        fn retains_invalid_output_leaf_refusal() {
             let leaf = output_artifact("../stdout", &["status"])
                 .expect_err("a traversal output leaf must refuse");
 
-            let Error::ArtifactRoot { source, .. } = executor else {
-                panic!("the executor refusal must retain artifact evidence")
-            };
-            assert!(matches!(*source, ArtifactCause::WrongMode { .. }));
             assert!(matches!(leaf, Error::Spawn { .. }));
         }
     }
@@ -1927,7 +1781,7 @@ mod tests {
     mod run_cancellable {
         use super::super::{GitCancellation, GitCancellationFailure, GitInvocation, Runner};
         #[cfg(unix)]
-        use super::super::{OUTPUT_LIMIT_BYTES, ProcessRunner};
+        use super::super::{OUTPUT_LIMIT_BYTES, OwnedRootIdentity, ProcessRunner};
         use super::{Call, Completion, Error, Replay};
         #[cfg(unix)]
         use super::{Linear, runner};
@@ -1962,7 +1816,7 @@ mod tests {
         #[cfg(unix)]
         use std::io::Seek as _;
         #[cfg(unix)]
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _, symlink};
         use std::path::Path;
         #[cfg(unix)]
         use std::path::PathBuf;
@@ -1980,17 +1834,37 @@ mod tests {
             let artifact_root = tempdir().expect("the artifact root must exist");
             fs::set_permissions(artifact_root.path(), fs::Permissions::from_mode(0o700))
                 .expect("the artifact root must be owner-only");
-            let root = AbsolutePath::parse(
+            let absolute_root = AbsolutePath::parse(
                 artifact_root
                     .path()
                     .to_str()
                     .expect("the artifact root must be UTF-8"),
             )
             .expect("the artifact root must parse");
+            let capability = OwnedRootIdentity::capture(absolute_root)
+                .map(Arc::new)
+                .expect("the artifact root capability must open");
             (
                 artifact_root,
-                ProcessRunner::with_artifact_root(linear.repo.path().to_path_buf(), root),
+                ProcessRunner::with_artifact_root(linear.repo.path().to_path_buf(), capability),
             )
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn compares_process_runners_by_directory_and_exact_root_capability() {
+            let linear = Linear::build().expect("the scenario must build");
+            let plain = runner(&linear.repo);
+            let other_directory = ProcessRunner::new(linear.repo.path().join("other"));
+            let (_root, configured) = configured_runner(&linear);
+            let (_other_root, other_capability) = configured_runner(&linear);
+
+            assert_eq!(plain, plain.clone());
+            assert_ne!(plain, other_directory);
+            assert_eq!(configured, configured.clone());
+            assert_ne!(configured, other_capability);
+            assert_ne!(configured, runner(&linear.repo));
+            assert_ne!(runner(&linear.repo), configured);
         }
 
         #[cfg(unix)]
@@ -2008,6 +1882,79 @@ mod tests {
                     stdout: format!("{}\n", linear.second),
                 })
             );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn lexical_root_replacement_cannot_redirect_complete_output() {
+            let linear = Linear::build().expect("the scenario must build");
+            let fixture = tempdir().expect("the root fixture must exist");
+            let lexical = fixture.path().join("invocation");
+            let retained = fixture.path().join("retained");
+            let outside = fixture.path().join("outside");
+            fs::DirBuilder::new()
+                .recursive(false)
+                .create(&lexical)
+                .expect("the invocation root must exist");
+            fs::DirBuilder::new()
+                .recursive(false)
+                .create(&outside)
+                .expect("the outside directory must exist");
+            fs::set_permissions(&lexical, fs::Permissions::from_mode(0o700))
+                .expect("the invocation root must be owner-only");
+            fs::set_permissions(&outside, fs::Permissions::from_mode(0o700))
+                .expect("the outside directory must be owner-only");
+            let absolute_root =
+                AbsolutePath::parse(lexical.to_str().expect("the invocation root must be UTF-8"))
+                    .expect("the invocation root must parse");
+            let capability = OwnedRootIdentity::capture(absolute_root)
+                .map(Arc::new)
+                .expect("the invocation root capability must open");
+            let runner =
+                ProcessRunner::with_artifact_root(linear.repo.path().to_path_buf(), capability);
+            fs::rename(&lexical, &retained)
+                .expect("the retained invocation root must move atomically");
+            symlink(&outside, &lexical)
+                .expect("the lexical replacement must point outside the retained root");
+            let spawn_sentinel = fixture.path().join("spawned");
+            let alias = format!("alias.probe=!printf spawned > {}", spawn_sentinel.display());
+            let arguments = ["-c", alias.as_str(), "probe"];
+            let cancellation = Cancellation::new();
+
+            let error = runner
+                .run_cancellable(&arguments, &cancellation)
+                .expect_err("the replaced invocation root must refuse before spawn");
+
+            let Error::ArtifactRoot {
+                arguments: actual_arguments,
+                source,
+            } = error
+            else {
+                panic!("the lexical replacement must remain an artifact-root refusal")
+            };
+            assert_eq!(
+                actual_arguments,
+                arguments.map(str::to_owned).into_iter().collect::<Vec<_>>()
+            );
+            assert_eq!(*source, ArtifactCause::Symlink { path: lexical });
+            assert!(!spawn_sentinel.exists());
+            let inventory = |directory: &Path| {
+                let mut names = directory
+                    .read_dir()
+                    .expect("the directory inventory must remain readable")
+                    .map(|entry| {
+                        entry
+                            .expect("every inventory entry must remain readable")
+                            .file_name()
+                            .into_string()
+                            .expect("every inventory name must be UTF-8")
+                    })
+                    .collect::<Vec<_>>();
+                names.sort();
+                names
+            };
+            assert_eq!(inventory(&outside), Vec::<String>::new());
+            assert_eq!(inventory(&retained), Vec::<String>::new());
         }
 
         #[cfg(unix)]
