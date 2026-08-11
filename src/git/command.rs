@@ -40,12 +40,37 @@
     reason = "enum patterns bind by reference; the paired ref-patterns lint forbids the alternative"
 )]
 use crate::failure::FailureClass;
-use crate::process::{Cancellation, CancellationSnapshot, ChildExecution};
+use crate::model::repository::AbsolutePath;
+#[cfg(unix)]
+use crate::model::repository::{Error as RepositoryError, RepositoryPath};
+#[cfg(unix)]
+use crate::model::task::FailedExit;
+use crate::process::{
+    ArtifactCancellation, ArtifactCause, Cancellation, CancellationSnapshot, ChildExecution,
+    Error as ProcessError,
+};
+#[cfg(unix)]
+use crate::process::{
+    ArtifactResult, ChildRequest, ChildResult, Completion as ProcessCompletion,
+    ProcessArtifactExecutor, StdoutCapture,
+};
+use alloc::sync::Arc;
 use core::error;
 use core::fmt;
 use core::num::NonZeroI32;
+#[cfg(unix)]
+use core::num::NonZeroU64;
+#[cfg(unix)]
+use std::fs;
+use std::io;
+#[cfg(unix)]
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+#[cfg(unix)]
+use tempfile::{Builder as TempBuilder, TempDir};
 
 /// The environment overrides removed from every spawned `git` so an
 /// inherited value can never redirect the adapter at another
@@ -56,6 +81,18 @@ pub const REMOVED_VARIABLES: [&str; 3] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX
 /// developer's global configuration.
 pub const NEUTRAL_CONFIG: &str = "/dev/null";
 
+/// The largest complete output one Git child may produce.
+#[cfg(unix)]
+const OUTPUT_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The leaf receiving one Git child's complete standard output.
+#[cfg(unix)]
+const OUTPUT_ARTIFACT: &str = "stdout";
+
+/// The invocation-owned directory containing one Git output.
+#[cfg(unix)]
+const OUTPUT_ROOT_PREFIX: &str = "rust-test-isolator-git-";
+
 /// One failure while running a Git command.
 #[expect(
     clippy::error_impl_error,
@@ -65,7 +102,7 @@ pub const NEUTRAL_CONFIG: &str = "/dev/null";
     clippy::exhaustive_enums,
     reason = "the runner refusal set is closed by this module's contract: adding a refusal must break every match"
 )]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Error {
     /// The command could not be started.
     Spawn {
@@ -87,7 +124,105 @@ pub enum Error {
         /// The argument vector whose output could not be decoded.
         arguments: Vec<String>,
     },
+    /// The retained complete-output descriptor could not be read.
+    DescriptorRead {
+        /// The argument vector whose output could not be read.
+        arguments: Vec<String>,
+        /// The exact retained-descriptor refusal.
+        source: Arc<io::Error>,
+    },
+    /// The invocation-owned artifact root could not be established.
+    ArtifactRoot {
+        /// The argument vector that could not run.
+        arguments: Vec<String>,
+        /// The exact descriptor-confinement refusal.
+        source: Box<ArtifactCause>,
+    },
+    /// The owned child boundary could not complete.
+    Process {
+        /// The argument vector that could not complete.
+        arguments: Vec<String>,
+        /// The exact process or artifact refusal.
+        source: Box<ProcessError>,
+    },
 }
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the default inequality is exactly the negation of this closed equality"
+)]
+impl PartialEq for Error {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Spawn {
+                    arguments: left_arguments,
+                    detail: left_detail,
+                },
+                Self::Spawn {
+                    arguments: right_arguments,
+                    detail: right_detail,
+                },
+            ) => left_arguments == right_arguments && left_detail == right_detail,
+            (
+                Self::Failed {
+                    arguments: left_arguments,
+                    completion: left_completion,
+                },
+                Self::Failed {
+                    arguments: right_arguments,
+                    completion: right_completion,
+                },
+            ) => left_arguments == right_arguments && left_completion == right_completion,
+            (
+                Self::Encoding {
+                    arguments: left_arguments,
+                },
+                Self::Encoding {
+                    arguments: right_arguments,
+                },
+            ) => left_arguments == right_arguments,
+            (
+                Self::DescriptorRead {
+                    arguments: left_arguments,
+                    source: left_source,
+                },
+                Self::DescriptorRead {
+                    arguments: right_arguments,
+                    source: right_source,
+                },
+            ) => left_arguments == right_arguments && Arc::ptr_eq(left_source, right_source),
+            (
+                Self::ArtifactRoot {
+                    arguments: left_arguments,
+                    source: left_source,
+                },
+                Self::ArtifactRoot {
+                    arguments: right_arguments,
+                    source: right_source,
+                },
+            ) => left_arguments == right_arguments && left_source == right_source,
+            (
+                Self::Process {
+                    arguments: left_arguments,
+                    source: left_source,
+                },
+                Self::Process {
+                    arguments: right_arguments,
+                    source: right_source,
+                },
+            ) => left_arguments == right_arguments && left_source == right_source,
+            _ => false,
+        }
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the closed equality above is total over every error variant"
+)]
+impl Eq for Error {}
 
 impl Error {
     /// The broad failure class this refusal belongs to.
@@ -117,6 +252,21 @@ impl fmt::Display for Error {
                 "git {} produced output outside UTF-8",
                 rendered(arguments)
             ),
+            Self::DescriptorRead { arguments, .. } => write!(
+                f,
+                "git {} could not read its complete output",
+                rendered(arguments)
+            ),
+            Self::ArtifactRoot { arguments, .. } => write!(
+                f,
+                "git {} could not establish its artifact root",
+                rendered(arguments)
+            ),
+            Self::Process { arguments, .. } => write!(
+                f,
+                "git {} could not complete its owned child",
+                rendered(arguments)
+            ),
         }
     }
 }
@@ -125,7 +275,19 @@ impl fmt::Display for Error {
     clippy::missing_trait_methods,
     reason = "the provided defaults for the remaining methods are correct for this error"
 )]
-impl error::Error for Error {}
+impl error::Error for Error {
+    #[inline]
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::DescriptorRead { source, .. } => Some(source.as_ref()),
+            Self::Process { source, .. } => Some(source.as_ref()),
+            Self::ArtifactRoot { .. }
+            | Self::Spawn { .. }
+            | Self::Failed { .. }
+            | Self::Encoding { .. } => None,
+        }
+    }
+}
 
 /// The rendered argument vector used in diagnostics.
 fn rendered(arguments: &[String]) -> String {
@@ -239,13 +401,32 @@ enum GitInvocation {
     },
 }
 
-/// Exact private evidence for one Git dispatch refused before start.
-#[derive(Debug, PartialEq, Eq)]
-struct GitCancellation {
-    /// The exact dispatch inputs.
-    invocation: GitInvocation,
-    /// The one atomic cause observation that closed admission.
-    snapshot: CancellationSnapshot,
+/// Exact private evidence for one Git dispatch closed by cancellation.
+#[derive(Debug)]
+#[cfg_attr(
+    any(not(test), not(unix)),
+    expect(
+        dead_code,
+        reason = "the direct pipeline child owns the first evidence projection"
+    )
+)]
+enum GitCancellation {
+    /// Cancellation closed the generic runner boundary before dispatch.
+    BoundaryBeforeStart {
+        /// The exact dispatch inputs.
+        invocation: GitInvocation,
+        /// The one atomic cause observation that closed admission.
+        snapshot: CancellationSnapshot,
+    },
+    /// Cancellation was constructively returned by the owned process.
+    ProcessBacked {
+        /// The exact dispatch inputs.
+        invocation: GitInvocation,
+        /// The one atomic cause observation after lifecycle return.
+        snapshot: CancellationSnapshot,
+        /// The unchanged root, child, partial, and budget evidence.
+        evidence: Box<ArtifactCancellation>,
+    },
 }
 
 /// The Git process boundary.
@@ -284,7 +465,7 @@ pub trait Runner: fmt::Debug {
         let snapshot = cancellation.snapshot();
         if snapshot != CancellationSnapshot::Open {
             return Ok(CancellableGitExecution(ChildExecution::Cancelled(
-                GitCancellation {
+                GitCancellation::BoundaryBeforeStart {
                     invocation: GitInvocation::Repository {
                         arguments: owned(arguments),
                     },
@@ -324,7 +505,7 @@ pub trait Runner: fmt::Debug {
         let snapshot = cancellation.snapshot();
         if snapshot != CancellationSnapshot::Open {
             return Ok(CancellableGitExecution(ChildExecution::Cancelled(
-                GitCancellation {
+                GitCancellation::BoundaryBeforeStart {
                     invocation: GitInvocation::Indexed {
                         index_file: index_file.to_path_buf(),
                         arguments: owned(arguments),
@@ -344,6 +525,8 @@ pub trait Runner: fmt::Debug {
 pub struct ProcessRunner {
     /// A directory inside the repository every call runs from.
     directory: PathBuf,
+    /// The invocation-owned parent for cancellable Git artifacts.
+    artifact_root: Option<AbsolutePath>,
 }
 
 impl ProcessRunner {
@@ -351,7 +534,37 @@ impl ProcessRunner {
     #[inline]
     #[must_use]
     pub const fn new(directory: PathBuf) -> Self {
-        Self { directory }
+        Self {
+            directory,
+            artifact_root: None,
+        }
+    }
+
+    /// Builds one runner under an invocation-owned artifact root.
+    #[inline]
+    #[must_use]
+    #[cfg_attr(
+        any(not(test), not(unix)),
+        expect(
+            dead_code,
+            reason = "the direct pipeline child owns the first production caller"
+        )
+    )]
+    #[cfg_attr(
+        test,
+        expect(
+            clippy::single_call_fn,
+            reason = "the direct pipeline child owns the next production call"
+        )
+    )]
+    pub(crate) const fn with_artifact_root(
+        directory: PathBuf,
+        artifact_root: AbsolutePath,
+    ) -> Self {
+        Self {
+            directory,
+            artifact_root: Some(artifact_root),
+        }
     }
 
     /// The directory every call runs from.
@@ -406,12 +619,205 @@ impl ProcessRunner {
             stderr: trimmed(&String::from_utf8_lossy(&output.stderr)),
         })
     }
+
+    /// Runs one Git child through the bounded owned-process boundary.
+    #[cfg(unix)]
+    #[expect(
+        clippy::return_and_then,
+        reason = "the branch-free chain preserves each exact pre-child refusal"
+    )]
+    fn capture_cancellable(
+        &self,
+        artifact_root: &AbsolutePath,
+        index_file: Option<&Path>,
+        arguments: &[&str],
+        cancellation: &Cancellation,
+    ) -> Result<CancellableGitExecution, Error> {
+        output_directory(artifact_root, arguments)
+            .and_then(|directory| {
+                restrict_output_directory(directory.path(), arguments).map(|()| directory)
+            })
+            .and_then(|directory| {
+                output_root(directory.path().to_str(), arguments).map(|root| (directory, root))
+            })
+            .and_then(|(directory, root)| {
+                let _kept_root = directory.keep();
+                let limit = NonZeroU64::new(OUTPUT_LIMIT_BYTES).unwrap_or(NonZeroU64::MIN);
+                output_executor(root, limit, arguments).map(|executor| (executor, limit))
+            })
+            .and_then(|(executor, limit)| {
+                output_artifact(OUTPUT_ARTIFACT, arguments).map(|stdout| (executor, limit, stdout))
+            })
+            .and_then(|(executor, limit, stdout)| {
+                let invocation = git_invocation(index_file, arguments);
+                let request =
+                    executor.request(self.child_request(index_file, arguments), stdout, limit);
+                match executor
+                    .execute_artifact_cancellable(&request, cancellation)
+                    .map_err(|source| Error::Process {
+                        arguments: owned(arguments),
+                        source: Box::new(source),
+                    })? {
+                    ChildExecution::Completed(result) => complete_artifact(&result, arguments),
+                    ChildExecution::Cancelled(evidence) => Ok(CancellableGitExecution(
+                        ChildExecution::Cancelled(GitCancellation::ProcessBacked {
+                            invocation,
+                            snapshot: cancellation.snapshot(),
+                            evidence: Box::new(evidence),
+                        }),
+                    )),
+                }
+            })
+    }
+
+    /// Refuses configured artifact execution where confinement is absent.
+    #[cfg(not(unix))]
+    fn capture_cancellable(
+        &self,
+        _artifact_root: &AbsolutePath,
+        _index_file: Option<&Path>,
+        arguments: &[&str],
+        _cancellation: &Cancellation,
+    ) -> Result<CancellableGitExecution, Error> {
+        Err(Error::ArtifactRoot {
+            arguments: owned(arguments),
+            source: Box::new(ArtifactCause::UnsupportedPlatform {
+                operation: "execute complete Git artifact",
+            }),
+        })
+    }
+
+    /// Describes one configured Git child without ambient redirection.
+    #[cfg(unix)]
+    fn child_request(&self, index_file: Option<&Path>, arguments: &[&str]) -> ChildRequest {
+        let mut environment = vec![
+            ("GIT_CONFIG_GLOBAL".to_owned(), NEUTRAL_CONFIG.to_owned()),
+            ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+        ];
+        if let Some(owned_index) = index_file {
+            environment.push((
+                "GIT_INDEX_FILE".to_owned(),
+                owned_index.to_string_lossy().into_owned(),
+            ));
+        }
+        let mut child_arguments = vec![
+            "-C".to_owned(),
+            self.directory.to_string_lossy().into_owned(),
+        ];
+        child_arguments.extend(arguments.iter().map(|argument| (*argument).to_owned()));
+        ChildRequest {
+            program: "git".to_owned(),
+            arguments: child_arguments,
+            directory: self.directory.clone(),
+            environment,
+            stdout_capture: StdoutCapture::Diagnostic,
+        }
+    }
 }
 
-#[expect(
-    clippy::missing_trait_methods,
-    reason = "this owner retains the default; admitted-child interruption belongs to the direct child"
+/// Creates one per-call output directory under the invocation authority.
+#[cfg(unix)]
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "tests also exercise each pre-child refusal directly"
+    )
 )]
+fn output_directory(artifact_root: &AbsolutePath, arguments: &[&str]) -> Result<TempDir, Error> {
+    let mut builder = TempBuilder::new();
+    builder.prefix(OUTPUT_ROOT_PREFIX);
+    builder
+        .tempdir_in(PathBuf::from(artifact_root.to_string()))
+        .map_err(|source| Error::Spawn {
+            arguments: owned(arguments),
+            detail: format!("the complete-output root could not be created: {source}"),
+        })
+}
+
+/// Restricts one generated output directory before opening its authority.
+#[cfg(unix)]
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "tests also exercise each pre-child refusal directly"
+    )
+)]
+fn restrict_output_directory(path: &Path, arguments: &[&str]) -> Result<(), Error> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|source| {
+        Error::ArtifactRoot {
+            arguments: owned(arguments),
+            source: Box::new(ArtifactCause::Io {
+                operation: "restrict complete Git artifact root",
+                detail: source.to_string(),
+            }),
+        }
+    })
+}
+
+/// Parses one generated output path into its typed authority.
+#[cfg(unix)]
+#[expect(
+    clippy::return_and_then,
+    reason = "the branch-free chain retains each exact output-root refusal"
+)]
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "tests also exercise each pre-child refusal directly"
+    )
+)]
+fn output_root(path: Option<&str>, arguments: &[&str]) -> Result<AbsolutePath, Error> {
+    path.ok_or_else(|| Error::Spawn {
+        arguments: owned(arguments),
+        detail: "the complete-output root is not UTF-8".to_owned(),
+    })
+    .and_then(|text| {
+        AbsolutePath::parse(text).map_err(|source| Error::Spawn {
+            arguments: owned(arguments),
+            detail: format!("the complete-output root is invalid: {source}"),
+        })
+    })
+}
+
+/// Opens the generated output root as the bounded artifact authority.
+#[cfg(unix)]
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "tests also exercise each pre-child refusal directly"
+    )
+)]
+fn output_executor(
+    root: AbsolutePath,
+    limit: NonZeroU64,
+    arguments: &[&str],
+) -> Result<ProcessArtifactExecutor, Error> {
+    ProcessArtifactExecutor::new(root, limit).map_err(|source| Error::ArtifactRoot {
+        arguments: owned(arguments),
+        source: Box::new(source),
+    })
+}
+
+/// Parses the fixed complete-output leaf into its traversal-safe type.
+#[cfg(unix)]
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "tests also exercise each pre-child refusal directly"
+    )
+)]
+fn output_artifact(text: &str, arguments: &[&str]) -> Result<RepositoryPath, Error> {
+    RepositoryPath::parse(text).map_err(|source: RepositoryError| Error::Spawn {
+        arguments: owned(arguments),
+        detail: format!("the complete-output leaf is invalid: {source}"),
+    })
+}
+
 impl Runner for ProcessRunner {
     #[inline]
     fn run(&self, arguments: &[&str]) -> Result<Completion, Error> {
@@ -419,10 +825,161 @@ impl Runner for ProcessRunner {
     }
 
     #[inline]
+    fn run_cancellable(
+        &self,
+        arguments: &[&str],
+        cancellation: &Cancellation,
+    ) -> Result<CancellableGitExecution, Error> {
+        let snapshot = cancellation.snapshot();
+        if snapshot != CancellationSnapshot::Open {
+            return Ok(CancellableGitExecution(ChildExecution::Cancelled(
+                GitCancellation::BoundaryBeforeStart {
+                    invocation: git_invocation(None, arguments),
+                    snapshot,
+                },
+            )));
+        }
+        self.artifact_root.as_ref().map_or_else(
+            || {
+                self.run(arguments)
+                    .map(ChildExecution::Completed)
+                    .map(CancellableGitExecution)
+            },
+            |artifact_root| self.capture_cancellable(artifact_root, None, arguments, cancellation),
+        )
+    }
+
+    #[inline]
     fn run_with_index(&self, index_file: &Path, arguments: &[&str]) -> Result<Completion, Error> {
         let mut command = self.command(arguments);
         command.env("GIT_INDEX_FILE", index_file);
         Self::capture(&mut command, arguments)
+    }
+
+    #[inline]
+    fn run_with_index_cancellable(
+        &self,
+        index_file: &Path,
+        arguments: &[&str],
+        cancellation: &Cancellation,
+    ) -> Result<CancellableGitExecution, Error> {
+        let snapshot = cancellation.snapshot();
+        if snapshot != CancellationSnapshot::Open {
+            return Ok(CancellableGitExecution(ChildExecution::Cancelled(
+                GitCancellation::BoundaryBeforeStart {
+                    invocation: git_invocation(Some(index_file), arguments),
+                    snapshot,
+                },
+            )));
+        }
+        self.artifact_root.as_ref().map_or_else(
+            || {
+                self.run_with_index(index_file, arguments)
+                    .map(ChildExecution::Completed)
+                    .map(CancellableGitExecution)
+            },
+            |artifact_root| {
+                self.capture_cancellable(artifact_root, Some(index_file), arguments, cancellation)
+            },
+        )
+    }
+}
+
+/// Reconstructs one exact private Git invocation.
+fn git_invocation(index_file: Option<&Path>, arguments: &[&str]) -> GitInvocation {
+    index_file.map_or_else(
+        || GitInvocation::Repository {
+            arguments: owned(arguments),
+        },
+        |owned_index| GitInvocation::Indexed {
+            index_file: owned_index.to_path_buf(),
+            arguments: owned(arguments),
+        },
+    )
+}
+
+/// Parses one complete artifact into the existing Git completion model.
+#[expect(
+    clippy::single_call_fn,
+    reason = "one owned-process completion has one descriptor-backed projection"
+)]
+#[cfg(unix)]
+fn complete_artifact(
+    result: &ArtifactResult,
+    arguments: &[&str],
+) -> Result<CancellableGitExecution, Error> {
+    let mut reader = result.stdout().reader();
+    read_complete_output(&mut reader, arguments)
+        .map(|output| complete_child(result.child(), output))
+}
+
+/// Projects one owned child and its proven-complete output.
+#[cfg(unix)]
+#[expect(
+    clippy::single_call_fn,
+    reason = "one owned-process completion has one typed Git projection"
+)]
+fn complete_child(child: &ChildResult, output: String) -> CancellableGitExecution {
+    let completion = match child.completion {
+        ProcessCompletion::Succeeded => Completion::Succeeded { stdout: output },
+        ProcessCompletion::Failed {
+            exit: FailedExit::Code { code },
+        } => Completion::Refused {
+            code: NonZeroI32::from(code),
+            stderr: bounded_stderr(child),
+        },
+        ProcessCompletion::Failed {
+            exit: FailedExit::Signal { .. },
+        } => Completion::Signalled,
+    };
+    CancellableGitExecution(ChildExecution::Completed(completion))
+}
+
+/// Reads one complete output from the retained descriptor authority.
+#[cfg(unix)]
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "one owned-process completion has one descriptor-backed reader"
+    )
+)]
+fn read_complete_output<Reader>(reader: &mut Reader, arguments: &[&str]) -> Result<String, Error>
+where
+    Reader: Read,
+{
+    let mut output = String::new();
+    reader.read_to_string(&mut output).map_err(|source| {
+        if source.kind() == io::ErrorKind::InvalidData {
+            Error::Encoding {
+                arguments: owned(arguments),
+            }
+        } else {
+            Error::DescriptorRead {
+                arguments: owned(arguments),
+                source: Arc::new(source),
+            }
+        }
+    })?;
+    Ok(output)
+}
+
+/// Renders bounded stderr without hiding a truncated suffix.
+#[expect(
+    clippy::single_call_fn,
+    reason = "one owned-process completion has one stderr projection"
+)]
+#[cfg(unix)]
+fn bounded_stderr(result: &ChildResult) -> String {
+    let capture = result.observation.stderr();
+    if capture.is_truncated() {
+        format!(
+            "{} [truncated; {} bytes total]",
+            capture.retained(),
+            capture.total_bytes()
+        )
+    } else {
+        trimmed(capture.retained())
     }
 }
 
@@ -647,6 +1204,24 @@ mod tests {
         }
 
         #[test]
+        fn compares_each_ordinary_error_by_value() {
+            let errors = [
+                Error::Spawn {
+                    arguments: vec!["status".to_owned()],
+                    detail: "not executable".to_owned(),
+                },
+                Error::Failed {
+                    arguments: vec!["status".to_owned()],
+                    completion: "was terminated".to_owned(),
+                },
+            ];
+            for error in &errors {
+                assert_eq!((*error).clone(), (*error).clone());
+            }
+            assert_ne!(errors[0], errors[1]);
+        }
+
+        #[test]
         fn renders_every_completion() {
             let one: i32 = 1;
             assert_eq!(
@@ -667,6 +1242,190 @@ mod tests {
             assert_eq!(
                 Completion::Signalled.to_string(),
                 "was terminated by a signal"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    mod owned_boundary_setup {
+        use super::super::{
+            Error, output_artifact, output_directory, output_executor, output_root,
+            restrict_output_directory,
+        };
+        use crate::model::repository::AbsolutePath;
+        use crate::process::ArtifactCause;
+        use core::num::NonZeroU64;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+        use tempfile::tempdir;
+
+        #[test]
+        fn retains_output_directory_creation_and_restriction_refusals() {
+            let parent = tempdir().expect("the setup parent must exist");
+            let absent = parent.path().join("absent");
+            let root = AbsolutePath::parse(
+                absent
+                    .to_str()
+                    .expect("the controlled absent path must be UTF-8"),
+            )
+            .expect("the controlled absent path must parse");
+
+            let creation = output_directory(&root, &["status"])
+                .expect_err("an absent parent must refuse output-directory creation");
+            let restriction = restrict_output_directory(&absent.join("output"), &["status"])
+                .expect_err("an absent output directory must refuse restriction");
+
+            assert!(matches!(creation, Error::Spawn { .. }));
+            assert!(matches!(restriction, Error::ArtifactRoot { .. }));
+        }
+
+        #[test]
+        fn retains_non_utf8_and_invalid_output_root_refusals() {
+            let non_utf8 =
+                output_root(None, &["show"]).expect_err("an output path outside UTF-8 must refuse");
+            let invalid = output_root(Some("relative"), &["show"])
+                .expect_err("a relative output root must refuse");
+
+            assert_eq!(
+                non_utf8,
+                Error::Spawn {
+                    arguments: vec!["show".to_owned()],
+                    detail: "the complete-output root is not UTF-8".to_owned(),
+                }
+            );
+            assert!(matches!(invalid, Error::Spawn { .. }));
+        }
+
+        #[test]
+        fn retains_executor_and_output_leaf_refusals() {
+            let directory = tempdir().expect("the invalid authority must exist");
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755))
+                .expect("the invalid authority mode must be set");
+            let root = AbsolutePath::parse(
+                directory
+                    .path()
+                    .to_str()
+                    .expect("the invalid authority path must be UTF-8"),
+            )
+            .expect("the invalid authority path must parse");
+            let limit = NonZeroU64::new(64).expect("the test limit must be non-zero");
+
+            let executor = output_executor(root, limit, &["status"])
+                .expect_err("a group-readable authority must refuse");
+            let leaf = output_artifact("../stdout", &["status"])
+                .expect_err("a traversal output leaf must refuse");
+
+            let Error::ArtifactRoot { source, .. } = executor else {
+                panic!("the executor refusal must retain artifact evidence")
+            };
+            assert!(matches!(*source, ArtifactCause::WrongMode { .. }));
+            assert!(matches!(leaf, Error::Spawn { .. }));
+        }
+    }
+
+    #[cfg(unix)]
+    mod read_complete_output {
+        use super::super::{Error, read_complete_output};
+        use crate::failure::FailureClass;
+        use alloc::sync::Arc;
+        use core::error::Error as _;
+        use core::ptr;
+        use std::io::{self, Read};
+
+        /// One retained descriptor that refuses without producing bytes.
+        struct RefusingReader;
+
+        impl Read for RefusingReader {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "the retained descriptor refused",
+                ))
+            }
+        }
+
+        /// One retained descriptor containing exactly one invalid UTF-8 byte.
+        struct InvalidUtf8Reader {
+            emitted: bool,
+        }
+
+        impl Read for InvalidUtf8Reader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.emitted {
+                    return Ok(0);
+                }
+                let Some(first) = buf.first_mut() else {
+                    return Ok(0);
+                };
+                *first = 0xff;
+                self.emitted = true;
+                Ok(1)
+            }
+        }
+
+        #[test]
+        fn preserves_a_non_encoding_descriptor_refusal() {
+            let error = read_complete_output(&mut RefusingReader, &["show", "HEAD:artifact"])
+                .expect_err("a non-encoding refusal must remain typed");
+
+            let Error::DescriptorRead { arguments, source } = &error else {
+                panic!("a descriptor refusal must not become encoding: {error}")
+            };
+            assert_eq!(arguments, &["show".to_owned(), "HEAD:artifact".to_owned()]);
+            assert_eq!(source.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(source.to_string(), "the retained descriptor refused");
+            assert_eq!(error.class(), FailureClass::Tooling);
+            assert_eq!(
+                error.to_string(),
+                "git show HEAD:artifact could not read its complete output"
+            );
+            let reported_source = error
+                .source()
+                .expect("the exact descriptor refusal must remain the source");
+            let reported_error = reported_source
+                .downcast_ref::<io::Error>()
+                .expect("the reported source must remain the exact I/O error");
+            assert!(ptr::eq(reported_error, source.as_ref()));
+        }
+
+        #[test]
+        fn maps_only_invalid_utf8_to_encoding() {
+            let error = read_complete_output(
+                &mut InvalidUtf8Reader { emitted: false },
+                &["show", "HEAD:artifact"],
+            )
+            .expect_err("invalid UTF-8 must remain an encoding refusal");
+
+            assert_eq!(
+                error,
+                Error::Encoding {
+                    arguments: vec!["show".to_owned(), "HEAD:artifact".to_owned()]
+                }
+            );
+            assert!(error.source().is_none());
+        }
+
+        #[test]
+        fn equality_retains_the_exact_descriptor_source_identity() {
+            let source = Arc::new(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the retained descriptor refused",
+            ));
+            let original = Error::DescriptorRead {
+                arguments: vec!["show".to_owned(), "HEAD:artifact".to_owned()],
+                source: Arc::clone(&source),
+            };
+
+            assert_eq!(original.clone(), original);
+            assert_ne!(
+                Error::DescriptorRead {
+                    arguments: vec!["show".to_owned(), "HEAD:artifact".to_owned()],
+                    source: Arc::new(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "the retained descriptor refused",
+                    )),
+                },
+                original
             );
         }
     }
@@ -761,12 +1520,494 @@ mod tests {
 
     mod run_cancellable {
         use super::super::{GitCancellation, GitInvocation, Runner};
+        #[cfg(unix)]
+        use super::super::{OUTPUT_LIMIT_BYTES, ProcessRunner};
         use super::{Call, Completion, Error, Replay};
+        #[cfg(unix)]
+        use super::{Linear, runner};
+        #[cfg(unix)]
+        use crate::failure::FailureClass;
+        #[cfg(unix)]
+        use crate::model::repository::AbsolutePath;
+        #[cfg(unix)]
+        use crate::model::task::MAX_CAPTURE_BYTES;
+        #[cfg(unix)]
+        use crate::process::{ArtifactCause, Error as ProcessError};
         use crate::process::{
             Cancellation, CancellationCause, CancellationSnapshot, ChildExecution,
             materialize_cancellation_poison,
         };
+        #[cfg(unix)]
+        use core::error::Error as _;
+        #[cfg(unix)]
+        use core::num::NonZeroI32;
+        #[cfg(unix)]
+        use core::ptr;
+        #[cfg(unix)]
+        use core::time::Duration;
+        #[cfg(unix)]
+        use fixture_harness::scenario::modify_tracked;
+        #[cfg(unix)]
+        use rustix::fs::OFlags;
+        #[cfg(unix)]
+        use std::fs::{self, OpenOptions};
+        #[cfg(unix)]
+        use std::io::Seek as _;
+        #[cfg(unix)]
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
         use std::path::Path;
+        #[cfg(unix)]
+        use std::path::PathBuf;
+        #[cfg(unix)]
+        use std::process::Command;
+        #[cfg(unix)]
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        #[cfg(unix)]
+        use std::thread;
+        #[cfg(unix)]
+        use tempfile::{TempDir, tempdir};
+
+        #[cfg(unix)]
+        fn configured_runner(linear: &Linear) -> (TempDir, ProcessRunner) {
+            let artifact_root = tempdir().expect("the artifact root must exist");
+            fs::set_permissions(artifact_root.path(), fs::Permissions::from_mode(0o700))
+                .expect("the artifact root must be owner-only");
+            let root = AbsolutePath::parse(
+                artifact_root
+                    .path()
+                    .to_str()
+                    .expect("the artifact root must be UTF-8"),
+            )
+            .expect("the artifact root must parse");
+            (
+                artifact_root,
+                ProcessRunner::with_artifact_root(linear.repo.path().to_path_buf(), root),
+            )
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn preserves_unconfigured_process_runner_completion() {
+            let linear = Linear::build().expect("the scenario must build");
+
+            let execution = runner(&linear.repo)
+                .run_cancellable(&["rev-parse", "HEAD"], &Cancellation::new())
+                .expect("an unconfigured runner must retain ordinary dispatch");
+
+            assert_eq!(
+                execution.completed(),
+                Some(&Completion::Succeeded {
+                    stdout: format!("{}\n", linear.second),
+                })
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "the real child witness keeps admission, escape, reap, and evidence together"
+        )]
+        fn interrupts_an_admitted_real_git_child_with_exact_evidence() {
+            const ADMISSION_ATTEMPTS: usize = 500;
+            const HANG_GUARD: Duration = Duration::from_secs(2);
+
+            let linear = Linear::build().expect("the scenario must build");
+            let control = tempdir().expect("the admission fixture must exist");
+            let fifo = control.path().join("input.fifo");
+            let status = Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("the FIFO creator must run");
+            assert!(status.success(), "the FIFO creator must succeed");
+            let (artifact_root, runner) = configured_runner(&linear);
+            let cancellation = Cancellation::new();
+            let (admitted_sender, admitted_receiver) = mpsc::channel();
+            let (release_sender, release_receiver) = mpsc::channel();
+            let (execution_sender, execution_receiver) = mpsc::channel();
+
+            let execution = thread::scope(|scope| {
+                scope.spawn(|| {
+                    let result = runner.run_cancellable(
+                        &[
+                            "hash-object",
+                            fifo.to_str().expect("the FIFO path must be UTF-8"),
+                        ],
+                        &cancellation,
+                    );
+                    execution_sender
+                        .send(result)
+                        .expect("the execution result receiver must remain");
+                });
+                let writer_fifo = fifo.clone();
+                scope.spawn(move || {
+                    let mut writer = None;
+                    let mut detail = None;
+                    let nonblock = i32::try_from(OFlags::NONBLOCK.bits())
+                        .expect("the nonblocking flag must fit the platform API");
+                    for _attempt in 0..ADMISSION_ATTEMPTS {
+                        match OpenOptions::new()
+                            .write(true)
+                            .custom_flags(nonblock)
+                            .open(&writer_fifo)
+                        {
+                            Ok(opened) => {
+                                writer = Some(opened);
+                                break;
+                            }
+                            Err(source) => {
+                                detail = Some(source.to_string());
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                        }
+                    }
+                    admitted_sender
+                        .send(detail.filter(|_detail| writer.is_none()))
+                        .expect("the admission receiver must remain");
+                    let Some(opened_writer) = writer else {
+                        return;
+                    };
+                    release_receiver
+                        .recv()
+                        .expect("the writer must receive its release");
+                    drop(opened_writer);
+                });
+                let admission = admitted_receiver
+                    .recv_timeout(HANG_GUARD)
+                    .expect("the real Git child must be admitted");
+                if let Some(detail) = admission {
+                    let result = execution_receiver
+                        .recv_timeout(HANG_GUARD)
+                        .expect("the refused execution must still return");
+                    panic!("Git did not open the FIFO reader: {detail}; {result:?}")
+                }
+                cancellation.interrupt();
+                let result = match execution_receiver.recv_timeout(HANG_GUARD) {
+                    Ok(result) => result,
+                    Err(RecvTimeoutError::Timeout) => {
+                        release_sender
+                            .send(())
+                            .expect("the Red escape must release the FIFO writer");
+                        execution_receiver
+                            .recv_timeout(HANG_GUARD)
+                            .expect("the released Red execution must join")
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        panic!("the execution result sender disconnected")
+                    }
+                };
+                let _released = release_sender.send(());
+                result
+            })
+            .expect("the admitted cancellation boundary must not refuse");
+
+            assert_eq!(cancellation.cause(), Some(CancellationCause::Interrupt));
+            assert!(execution.is_cancelled());
+            assert!(execution.completed().is_none());
+            let ChildExecution::Cancelled(GitCancellation::ProcessBacked {
+                invocation,
+                snapshot,
+                evidence,
+            }) = execution.0
+            else {
+                panic!("the admitted Git child must retain process evidence")
+            };
+            assert_eq!(
+                invocation,
+                GitInvocation::Repository {
+                    arguments: vec![
+                        "hash-object".to_owned(),
+                        fifo.to_string_lossy().into_owned(),
+                    ],
+                }
+            );
+            assert_eq!(
+                snapshot,
+                CancellationSnapshot::Requested(CancellationCause::Interrupt)
+            );
+            assert!(evidence.child().is_some());
+            assert_eq!(
+                evidence
+                    .partial()
+                    .expect("the stopped stdout prefix must remain")
+                    .total_bytes(),
+                0
+            );
+            assert_eq!(evidence.aggregate_used_bytes(), 0);
+            let mut reader = evidence
+                .partial_reader()
+                .expect("the stopped stdout descriptor must remain");
+            assert_eq!(
+                reader
+                    .stream_position()
+                    .expect("the stopped stdout descriptor must remain readable"),
+                0
+            );
+            assert!(
+                evidence
+                    .request()
+                    .stdout()
+                    .path()
+                    .starts_with(artifact_root.path())
+            );
+            assert_eq!(
+                artifact_root
+                    .path()
+                    .read_dir()
+                    .expect("the invocation root must remain readable")
+                    .count(),
+                1
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_prestart_without_artifact_or_budget_mutation() {
+            let linear = Linear::build().expect("the scenario must build");
+            let (artifact_root, runner) = configured_runner(&linear);
+            let cancellation = Cancellation::new();
+            cancellation.request();
+
+            let execution = runner
+                .run_cancellable(&["status"], &cancellation)
+                .expect("prestart cancellation must remain an owned outcome");
+
+            assert!(execution.is_cancelled());
+            assert!(execution.completed().is_none());
+            assert_eq!(
+                artifact_root
+                    .path()
+                    .read_dir()
+                    .expect("the invocation root must remain readable")
+                    .count(),
+                0
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn retains_complete_output_beyond_the_diagnostic_prefix() {
+            let linear = Linear::build().expect("the scenario must build");
+            let output = "x".repeat(MAX_CAPTURE_BYTES + 1);
+            linear
+                .repo
+                .write_file("large.txt", &output)
+                .expect("the large blob must write");
+            linear
+                .repo
+                .commit_all("Add a large blob")
+                .expect("the large blob must commit");
+            let (artifact_root, runner) = configured_runner(&linear);
+
+            let execution = runner
+                .run_cancellable(&["show", "HEAD:large.txt"], &Cancellation::new())
+                .expect("the complete blob must run");
+
+            assert_eq!(
+                execution.completed(),
+                Some(&Completion::Succeeded { stdout: output })
+            );
+            assert_eq!(
+                artifact_root
+                    .path()
+                    .read_dir()
+                    .expect("the invocation root must remain readable")
+                    .count(),
+                1
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn projects_a_controlled_nonzero_exit_with_exact_stderr() {
+            const CONTROLLED_REFUSAL_CODE: i32 = 23;
+
+            let linear = Linear::build().expect("the scenario must build");
+            let (_artifact_root, runner) = configured_runner(&linear);
+
+            let execution = runner
+                .run_cancellable(
+                    &[
+                        "-c",
+                        "alias.refuse=!printf 'fixed git refusal\\n' >&2; exit 23",
+                        "refuse",
+                    ],
+                    &Cancellation::new(),
+                )
+                .expect("the refused Git child must retain a completion");
+
+            assert_eq!(
+                execution.completed(),
+                Some(&Completion::Refused {
+                    code: NonZeroI32::new(CONTROLLED_REFUSAL_CODE)
+                        .expect("the controlled refusal code is nonzero"),
+                    stderr: "fixed git refusal".to_owned(),
+                })
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn projects_a_real_signal_without_fabricating_an_exit_code() {
+            let linear = Linear::build().expect("the scenario must build");
+            let (_artifact_root, runner) = configured_runner(&linear);
+
+            let execution = runner
+                .run_cancellable(
+                    &["-c", "alias.signal=!kill -TERM $PPID", "signal"],
+                    &Cancellation::new(),
+                )
+                .expect("the signalled Git child must retain a completion");
+
+            assert_eq!(execution.completed(), Some(&Completion::Signalled));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn marks_the_exact_bounded_stderr_prefix_and_total() {
+            const ALIAS_REFUSAL_CODE: i32 = 1;
+
+            let linear = Linear::build().expect("the scenario must build");
+            let total = MAX_CAPTURE_BYTES + 3;
+            let prefix = "x".repeat(MAX_CAPTURE_BYTES);
+            linear
+                .repo
+                .write_file("noisy.stderr", &"x".repeat(total))
+                .expect("the stderr fixture must write");
+            let (_artifact_root, runner) = configured_runner(&linear);
+
+            let execution = runner
+                .run_cancellable(
+                    &["-c", "alias.noisy=!cat noisy.stderr >&2; exit 1", "noisy"],
+                    &Cancellation::new(),
+                )
+                .expect("the noisy Git child must retain a completion");
+
+            assert_eq!(
+                execution.completed(),
+                Some(&Completion::Refused {
+                    code: NonZeroI32::new(ALIAS_REFUSAL_CODE)
+                        .expect("the alias refusal code is nonzero"),
+                    stderr: format!("{prefix} [truncated; {total} bytes total]"),
+                })
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn pins_artifact_root_class_display_and_source_contract() {
+            let path = PathBuf::from("/owned/artifact-root");
+            let error = Error::ArtifactRoot {
+                arguments: vec!["status".to_owned()],
+                source: Box::new(ArtifactCause::Symlink { path: path.clone() }),
+            };
+
+            assert_eq!(error.clone(), error);
+            let Error::ArtifactRoot { arguments, source } = &error else {
+                panic!("the root refusal must retain artifact evidence: {error}")
+            };
+            assert_eq!(arguments, &["status".to_owned()]);
+            assert_eq!(source.as_ref(), &ArtifactCause::Symlink { path });
+            assert_eq!(error.class(), FailureClass::Tooling);
+            assert_eq!(
+                error.to_string(),
+                "git status could not establish its artifact root"
+            );
+            assert!(error.source().is_none());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn preserves_the_exact_per_call_output_limit_refusal() {
+            let linear = Linear::build().expect("the scenario must build");
+            let length = usize::try_from(OUTPUT_LIMIT_BYTES + 1)
+                .expect("the output limit must fit the test platform");
+            fs::write(linear.repo.path().join("too-large.txt"), vec![b'x'; length])
+                .expect("the oversized blob must write");
+            linear
+                .repo
+                .commit_all("Add an oversized blob")
+                .expect("the oversized blob must commit");
+            let (artifact_root, runner) = configured_runner(&linear);
+
+            let error = runner
+                .run_cancellable(&["show", "HEAD:too-large.txt"], &Cancellation::new())
+                .expect_err("the one-over output must refuse");
+
+            let Error::Process { source, .. } = &error else {
+                panic!("the output limit must retain process evidence: {error}")
+            };
+            assert_eq!(error.clone(), error);
+            let ProcessError::ArtifactExecution { failure } = source.as_ref() else {
+                panic!("the output limit must retain artifact evidence")
+            };
+            assert_eq!(error.class(), FailureClass::Tooling);
+            assert_eq!(
+                error.to_string(),
+                "git show HEAD:too-large.txt could not complete its owned child"
+            );
+            let reported_source = error
+                .source()
+                .expect("the exact process refusal must remain the source");
+            let reported_error = reported_source
+                .downcast_ref::<ProcessError>()
+                .expect("the reported source must remain the process error");
+            assert!(ptr::eq(reported_error, source.as_ref()));
+            assert_eq!(
+                failure.cause(),
+                &ArtifactCause::Limit {
+                    limit: OUTPUT_LIMIT_BYTES,
+                    observed: Some(OUTPUT_LIMIT_BYTES + 1),
+                }
+            );
+            assert_eq!(failure.partial().total_bytes(), OUTPUT_LIMIT_BYTES);
+            assert_eq!(
+                artifact_root
+                    .path()
+                    .read_dir()
+                    .expect("the invocation root must remain readable")
+                    .count(),
+                1
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn preserves_the_configured_index_without_mutating_the_real_index() {
+            let linear = Linear::build().expect("the scenario must build");
+            modify_tracked(&linear.repo).expect("the mutation must apply");
+            let index_root = tempdir().expect("the index root must exist");
+            let index_file = index_root.path().join("owned-index");
+            linear
+                .repo
+                .git_with_index(&index_file, &["read-tree", "HEAD"])
+                .expect("the owned index must initialize");
+            let (artifact_root, runner) = configured_runner(&linear);
+
+            let execution = runner
+                .run_with_index_cancellable(&index_file, &["write-tree"], &Cancellation::new())
+                .expect("the owned index must remain usable");
+
+            assert!(matches!(
+                execution.completed(),
+                Some(Completion::Succeeded { .. })
+            ));
+            assert_eq!(
+                linear
+                    .repo
+                    .git(&["status", "--porcelain=v1"])
+                    .expect("the real index must remain readable"),
+                " M alpha.txt"
+            );
+            assert_eq!(
+                artifact_root
+                    .path()
+                    .read_dir()
+                    .expect("the invocation root must remain readable")
+                    .count(),
+                1
+            );
+        }
 
         #[test]
         fn refuses_a_prestart_interruption_without_running_git() {
@@ -783,14 +2024,22 @@ mod tests {
             let ChildExecution::Cancelled(evidence) = execution.0 else {
                 panic!("prestart interruption must not complete Git")
             };
+            let GitCancellation::BoundaryBeforeStart {
+                invocation,
+                snapshot,
+            } = evidence
+            else {
+                panic!("prestart interruption must retain boundary evidence")
+            };
             assert_eq!(
-                evidence,
-                GitCancellation {
-                    invocation: GitInvocation::Repository {
-                        arguments: vec!["rev-parse".to_owned(), "HEAD".to_owned()],
-                    },
-                    snapshot: CancellationSnapshot::Requested(CancellationCause::Interrupt),
+                invocation,
+                GitInvocation::Repository {
+                    arguments: vec!["rev-parse".to_owned(), "HEAD".to_owned()],
                 }
+            );
+            assert_eq!(
+                snapshot,
+                CancellationSnapshot::Requested(CancellationCause::Interrupt)
             );
             assert!(runner.calls.borrow().is_empty());
         }
@@ -833,15 +2082,20 @@ mod tests {
                 let ChildExecution::Cancelled(evidence) = execution.0 else {
                     panic!("closed admission must not complete Git")
                 };
+                let GitCancellation::BoundaryBeforeStart {
+                    invocation,
+                    snapshot,
+                } = evidence
+                else {
+                    panic!("closed admission must retain boundary evidence")
+                };
                 assert_eq!(
-                    evidence,
-                    GitCancellation {
-                        invocation: GitInvocation::Repository {
-                            arguments: vec!["status".to_owned()],
-                        },
-                        snapshot: expected,
+                    invocation,
+                    GitInvocation::Repository {
+                        arguments: vec!["status".to_owned()],
                     }
                 );
+                assert_eq!(snapshot, expected);
                 assert!(runner.calls.borrow().is_empty());
             }
         }
@@ -955,7 +2209,7 @@ mod tests {
 
     mod run_with_index_cancellable {
         use super::super::{GitCancellation, GitInvocation, Runner as _};
-        use super::{Call, Completion, Replay};
+        use super::{Call, Completion, Linear, Replay, runner};
         use crate::process::{
             Cancellation, CancellationCause, CancellationSnapshot, ChildExecution,
         };
@@ -975,15 +2229,23 @@ mod tests {
             let ChildExecution::Cancelled(evidence) = execution.0 else {
                 panic!("prestart cancellation must not complete Git")
             };
+            let GitCancellation::BoundaryBeforeStart {
+                invocation,
+                snapshot,
+            } = evidence
+            else {
+                panic!("prestart cancellation must retain boundary evidence")
+            };
             assert_eq!(
-                evidence,
-                GitCancellation {
-                    invocation: GitInvocation::Indexed {
-                        index_file,
-                        arguments: vec!["read-tree".to_owned(), "HEAD".to_owned()],
-                    },
-                    snapshot: CancellationSnapshot::Requested(CancellationCause::FailFast),
+                invocation,
+                GitInvocation::Indexed {
+                    index_file,
+                    arguments: vec!["read-tree".to_owned(), "HEAD".to_owned()],
                 }
+            );
+            assert_eq!(
+                snapshot,
+                CancellationSnapshot::Requested(CancellationCause::FailFast)
             );
             assert!(runner.calls.borrow().is_empty());
         }
@@ -1005,6 +2267,35 @@ mod tests {
                 runner.calls.borrow().as_slice(),
                 [Call::Indexed(index_file, vec!["write-tree".to_owned()])]
             );
+        }
+
+        #[test]
+        fn process_runner_preserves_open_and_closed_indexed_admission() {
+            let linear = Linear::build().expect("the scenario must build");
+            let git = runner(&linear.repo);
+            let index_file = linear.repo.path().join("owned-index");
+
+            let completed = git
+                .run_with_index_cancellable(
+                    &index_file,
+                    &["rev-parse", "HEAD"],
+                    &Cancellation::new(),
+                )
+                .expect("an unconfigured runner must retain ordinary indexed dispatch");
+            let cancellation = Cancellation::new();
+            cancellation.request();
+            let cancelled = git
+                .run_with_index_cancellable(&index_file, &["status"], &cancellation)
+                .expect("closed indexed admission must remain an owned outcome");
+
+            assert_eq!(
+                completed.completed(),
+                Some(&Completion::Succeeded {
+                    stdout: format!("{}\n", linear.second),
+                })
+            );
+            assert!(cancelled.is_cancelled());
+            assert!(cancelled.completed().is_none());
         }
     }
 
