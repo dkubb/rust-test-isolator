@@ -3133,7 +3133,7 @@ mod tests {
     mod run_render {
         use super::super::{coverage_claim, failed};
         use super::{
-            ToolProbe, contracts, key, options, run, snapshot, snapshot_with_tools, target,
+            ToolProbe, contracts, key, options, run, snapshot, snapshot_with_tools, target, task,
         };
         use crate::cli::Mode;
         use crate::evidence::json::{Key, Value};
@@ -3147,12 +3147,12 @@ mod tests {
         };
         use crate::model::selector::Selector;
         use crate::model::task::{
-            BranchSide, Capture, CoverageClaim, CoverageDimension, Diagnostic, MutationEvidence,
-            MutationFailure, MutationFailureKind, MutationFailures, Observation, RunSummary,
-            SourceLocation, SourcePosition, Task, TaskFailure, TaskOutcome, TaskScope,
+            BranchSide, Capture, CoverageClaim, CoverageDimension, Diagnostic, FailedExit,
+            MutationEvidence, MutationFailure, MutationFailureKind, MutationFailures, Observation,
+            RunSummary, SourceLocation, SourcePosition, Task, TaskFailure, TaskOutcome, TaskScope,
             TerminalState, UncoveredItem, UncoveredItems, Withheld,
         };
-        use core::num::NonZeroUsize;
+        use core::num::{NonZeroU8, NonZeroUsize};
 
         /// Canonical JSON for the source-level union boundary.
         const CLAIM_JSON: &str = "{\"boundary\":\"task-target-owned-source-span\",\
@@ -3463,6 +3463,69 @@ mod tests {
                  \"tasks\":[],\"termination\":\"completed\",\
                  \"tools\":[{\"name\":\"rustc\",\"version\":\"1.97.0\"}],\
                  \"verdict\":\"empty_selection\"}\n"
+            );
+        }
+
+        #[test]
+        fn signal_failure_renders_exact_task_and_completed_summary() {
+            let outcome = TaskOutcome {
+                task: task("double"),
+                state: TerminalState::Failed {
+                    observation: Observation::blank(),
+                    failure: TaskFailure::ChildExit {
+                        exit: FailedExit::Signal {
+                            signal: NonZeroU8::new(9).expect("nine is non-zero"),
+                        },
+                    },
+                },
+            };
+            let evidence = Run::new(
+                Selector::parse("HEAD").expect("the fixture selector must parse"),
+                options(),
+                RunSummary::new(snapshot('a'), Mode::Test, vec![outcome])
+                    .expect("the signal outcome must record"),
+            );
+
+            let rendered = evidence.render().expect("the signal evidence must compose");
+
+            assert_eq!(
+                rendered,
+                "{\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                 \"contracts\":[{\"class\":\"unit\",\
+                 \"prefix\":\"model::tests::double\",\"test_count\":1},\
+                 {\"class\":\"property\",\
+                 \"prefix\":\"model::proptests::double\",\"test_count\":1}],\
+                 \"event\":\"task_observation\",\"fail_fast\":false,\
+                 \"failure\":{\"class\":\"verification\",\
+                 \"exit\":\"signal 9\",\"kind\":\"child-exit\"},\
+                 \"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                 \"jobs\":4,\"mode\":\"test\",\"observation\":{\"stderr\":{\
+                 \"retained\":\"\",\"total_bytes\":0,\"truncated\":false},\
+                 \"stdout\":{\"retained\":\"\",\"total_bytes\":0,\
+                 \"truncated\":false}},\
+                 \"run_id\":\"4d5e81416bb13da36160d8245aa4d4a8\",\
+                 \"schema_version\":3,\"selector\":\"HEAD\",\
+                 \"selector_kind\":\"current-change\",\"state\":\"failed\",\
+                 \"target\":\"model::double\",\"target_detail\":{\
+                 \"cargo_target\":\"rust-test-isolator\",\"file\":\"src/lib.rs\",\
+                 \"function_kind\":\"free-function\",\"module_path\":\"model\",\
+                 \"package\":\"rust-test-isolator\",\"span_end\":32,\
+                 \"span_start\":0,\"target_kind\":\"lib\",\
+                 \"visibility\":\"public\"},\"task_id\":\"model::double#test\",\
+                 \"task_kind\":\"test\",\"tools\":[{\"name\":\"rustc\",\
+                 \"version\":\"1.97.0\"}]}\n\
+                 {\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                 \"event\":\"run_summary\",\"fail_fast\":false,\
+                 \"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                 \"jobs\":4,\"mode\":\"test\",\"retained_artifacts\":[],\
+                 \"run_id\":\"4d5e81416bb13da36160d8245aa4d4a8\",\
+                 \"schema_version\":3,\"selector\":\"HEAD\",\
+                 \"selector_kind\":\"current-change\",\"task_count\":1,\
+                 \"tasks\":[{\"failure_class\":\"verification\",\
+                 \"state\":\"failed\",\"task_id\":\"model::double#test\",\
+                 \"task_kind\":\"test\"}],\"termination\":\"completed\",\
+                 \"tools\":[{\"name\":\"rustc\",\"version\":\"1.97.0\"}],\
+                 \"verdict\":\"failed\"}\n"
             );
         }
 
