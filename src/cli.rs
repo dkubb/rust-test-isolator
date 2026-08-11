@@ -190,6 +190,31 @@ mod tests {
         }
 
         #[test]
+        fn separates_skipped_constructs_from_discovery_refusals() {
+            let expected = (
+                concat!(
+                    "Syntactically valid unsupported, inactive, and other non-targeting Rust\n",
+                    "constructs are skipped silently by default. `--verbose` reports those skip\n",
+                    "diagnostics without turning the constructs into targets or failures.\n\n",
+                ),
+                concat!(
+                    "| 5 | `discovery` | source read, parse, or range failure; ambiguity; ",
+                    "or unsafe historical mapping |",
+                ),
+            );
+
+            let actual = (
+                block_between("invent a direct private-test surface.\n\n", "### Test"),
+                block_between(
+                    "| 4 | `selector` | invalid, empty, or unsupported Git meaning |\n",
+                    "\n| 6 | `contract` |",
+                ),
+            );
+
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
         fn limits_descriptor_confinement_to_descriptor_backed_artifacts() {
             let expected_artifacts = concat!(
                 "Each invocation owns one unique mode-0700 temporary root outside the repository;\n",

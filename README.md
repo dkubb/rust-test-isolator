@@ -95,6 +95,10 @@ Public functions use their own contract modules. Private functions are reached
 only through public contracts in the same source module; the tool does not
 invent a direct private-test surface.
 
+Syntactically valid unsupported, inactive, and other non-targeting Rust
+constructs are skipped silently by default. `--verbose` reports those skip
+diagnostics without turning the constructs into targets or failures.
+
 ### Test
 
 The default mode creates one task per changed function and runs the exact union
@@ -164,7 +168,7 @@ remained stable. Stable nonzero classes are:
 | 2 | `usage` | invalid command-line value or combination |
 | 3 | `repository` | missing repository, invalid `HEAD`, input drift, or cleanup refusal |
 | 4 | `selector` | invalid, empty, or unsupported Git meaning |
-| 5 | `discovery` | malformed or ambiguous source, inactive target, or unsafe historical mapping |
+| 5 | `discovery` | source read, parse, or range failure; ambiguity; or unsafe historical mapping |
 | 6 | `contract` | missing or colliding test scope |
 | 7 | `verification` | failing test, uncovered item, or disallowed mutant outcome |
 | 8 | `tooling` | missing or unsupported tool/schema, child, or tool output |
