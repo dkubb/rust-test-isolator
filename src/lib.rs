@@ -40,6 +40,12 @@ pub mod git;
 /// The validated domain types of ARCHITECTURE Section 4.
 pub mod model;
 
+// The process-lifetime signal adapter is binary-private. The library target
+// retains only this dependency acknowledgement because Cargo dependencies are
+// package-targeted rather than binary-targeted.
+#[cfg(unix)]
+use signal_hook as _;
+
 /// Pure task planning and ordering of ARCHITECTURE Section 9.1.
 pub mod plan;
 

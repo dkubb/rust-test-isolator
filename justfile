@@ -83,11 +83,13 @@ coverage:
     # region is uncovered only if every instantiation left it at count
     # zero.
     spans = {}  # (file, span) -> summed function entry count
+    span_is_test_only = {}  # (file, span) -> every instance is test-owned
     regions = {}  # (file, region key) -> summed count
+    region_is_test_only = {}  # (file, region key) -> every instance is test-owned
     for export in coverage["data"]:
         for function in export["functions"]:
             rel = os.path.relpath(function["filenames"][0])
-            if not gated(rel) or is_test_symbol(function["name"]):
+            if not gated(rel):
                 continue
             if not function["regions"]:
                 continue
@@ -97,19 +99,29 @@ coverage:
             )
             key = (rel, span)
             spans[key] = spans.get(key, 0) + function["count"]
+            span_is_test_only[key] = (
+                span_is_test_only.get(key, True)
+                and is_test_symbol(function["name"])
+            )
             for r in function["regions"]:
                 if r[7] != 0:  # code regions only
                     continue
                 rkey = (rel, r[0], r[1], r[2], r[3])
                 regions[rkey] = regions.get(rkey, 0) + r[4]
+                region_is_test_only[rkey] = (
+                    region_is_test_only.get(rkey, True)
+                    and is_test_symbol(function["name"])
+                )
 
     uncovered_functions = sorted(
         f"{rel}:{span[0]}-{span[1]}"
         for (rel, span), count in spans.items()
-        if count == 0
+        if not span_is_test_only[(rel, span)] and count == 0
     )
     uncovered_regions = sorted(
-        rkey for rkey, count in regions.items() if count == 0
+        rkey
+        for rkey, count in regions.items()
+        if not region_is_test_only[rkey] and count == 0
     )
     uncovered_lines = sorted(
         set((rkey[0], rkey[1]) for rkey in uncovered_regions)
@@ -126,7 +138,7 @@ coverage:
                             f"{len(found)}, budget {budget}")
     print(
         "coverage-gate: gated functions"
-        f" {len(spans)}; uncovered"
+        f" {sum(not test_only for test_only in span_is_test_only.values())}; uncovered"
         f" functions {len(uncovered_functions)}/{MAX_UNCOVERED_FUNCTIONS}"
         f" lines {len(uncovered_lines)}/{MAX_UNCOVERED_LINES}"
         f" regions {len(uncovered_regions)}/{MAX_UNCOVERED_REGIONS}"

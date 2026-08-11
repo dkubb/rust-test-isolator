@@ -21,6 +21,9 @@
     reason = "the JSONL contract of IDEA Section 5.8 is stdout"
 )]
 
+#[path = "rust-test-isolator/interrupt.rs"]
+mod interrupt;
+
 use clap::Parser as _;
 use core::num::NonZeroUsize;
 use rust_test_isolator::cli::Cli;
@@ -113,7 +116,7 @@ fn main() -> ExitCode {
         fail_fast: cli.fail_fast,
         verbose: cli.verbose,
     };
-    let output = project(pipeline::run(&request, &directory));
+    let output = project(interrupt::run(&request, &directory));
     print!("{}", output.events);
     eprint!("{}", output.diagnostics);
     ExitCode::from(output.status.code())

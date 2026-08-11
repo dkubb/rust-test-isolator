@@ -35,6 +35,7 @@ proptest = "1.11.0"
 
 [target."cfg(unix)".dependencies]
 rustix = { version = "=1.1.4", features = ["fs", "process"] }
+signal-hook = { version = "=0.3.18", default-features = false, features = ["iterator"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
