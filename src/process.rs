@@ -3479,6 +3479,19 @@ enum ArtifactCancellationState {
     StartedAndReaped(Box<StartedArtifactCancellation>),
 }
 
+/// One borrowed constructively valid streamed-artifact cancellation state.
+pub(crate) enum ArtifactCancellationEvidence<'evidence> {
+    /// Cancellation closed admission before descriptor creation and spawn.
+    BeforeStart,
+    /// An admitted child was reaped with its descriptor-authorized prefix.
+    StartedAndReaped {
+        /// The exact constructively reaped child evidence.
+        child: &'evidence ChildResult,
+        /// The descriptor-authorized committed stdout prefix.
+        partial: &'evidence PartialArtifact,
+    },
+}
+
 /// Exact evidence retained after one streamed artifact child was reaped.
 #[cfg(any(test, unix))]
 #[derive(Debug)]
@@ -3534,6 +3547,22 @@ impl ArtifactCancellation {
     #[must_use]
     pub(crate) const fn request(&self) -> &ArtifactRequest {
         &self.request
+    }
+
+    /// Borrows the sole constructively valid cancellation state.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn evidence(&self) -> ArtifactCancellationEvidence<'_> {
+        match &self.state {
+            ArtifactCancellationState::BeforeStart => ArtifactCancellationEvidence::BeforeStart,
+            #[cfg(any(test, unix))]
+            ArtifactCancellationState::StartedAndReaped(evidence) => {
+                ArtifactCancellationEvidence::StartedAndReaped {
+                    child: &evidence.child,
+                    partial: &evidence.partial.evidence,
+                }
+            }
+        }
     }
 
     /// The reaped child, absent only when cancellation prevented start.

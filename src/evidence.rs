@@ -59,7 +59,7 @@ use crate::evidence::json::{Key, KnownKey, Object, Value};
 use crate::failure::FailureClass;
 use crate::model::function::TargetFunction;
 use crate::model::mutation::MutationCandidate;
-use crate::model::repository::{AbsolutePath, RepositorySnapshot};
+use crate::model::repository::{AbsolutePath, Error as RepositoryError, RepositorySnapshot};
 use crate::model::selector::{Selector, SelectorKind};
 use crate::model::task::{
     Capture, CoverageClaim, CoverageDimension, Diagnostic, JobLimit, MutationEvidence,
@@ -105,6 +105,11 @@ pub enum Error {
         /// The refused platform-sized count.
         value: usize,
     },
+    /// A bounded artifact presentation path could not be composed.
+    ArtifactPath {
+        /// The exact repository-path composition refusal.
+        source: RepositoryError,
+    },
 }
 
 impl fmt::Display for Error {
@@ -126,6 +131,12 @@ impl fmt::Display for Error {
                     "{domain} {value} cannot fit the evidence integer carrier"
                 )
             }
+            Self::ArtifactPath { source } => {
+                write!(
+                    f,
+                    "artifact presentation path could not be composed: {source}"
+                )
+            }
         }
     }
 }
@@ -139,6 +150,7 @@ impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Json { source } => Some(source),
+            Self::ArtifactPath { source } => Some(source),
             Self::UnsupportedSchemaVersion { .. } | Self::IntegerOutOfRange { .. } => None,
         }
     }
@@ -333,14 +345,7 @@ impl PlanlessCause {
 
 /// A cancellation cause that can constructively accompany child evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the direct pipeline successor owns construction from real cancellation causes"
-    )
-)]
-enum PlanlessCancellationCause {
+pub(crate) enum PlanlessCancellationCause {
     /// Fail-fast cancellation was already requested.
     FailFast,
     /// Caller-owned interruption ended the invocation.
@@ -362,7 +367,7 @@ impl From<PlanlessCancellationCause> for PlanlessCause {
 
 /// The pre-plan stage that produced bounded failure evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PlanlessStage {
+pub(crate) enum PlanlessStage {
     /// Repository metadata acquisition.
     Metadata,
     /// One required tool or platform probe.
@@ -386,14 +391,7 @@ impl PlanlessStage {
 
 /// The exact subset of pre-plan stages that may own an ordinary child.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the direct pipeline successor owns production child cancellation construction"
-    )
-)]
-enum PlanlessChildStage {
+pub(crate) enum PlanlessChildStage {
     /// Repository metadata acquisition.
     Metadata,
     /// One required tool or platform probe.
@@ -454,28 +452,28 @@ pub struct ArtifactRequestPresentation {
 }
 
 impl ArtifactRequestPresentation {
-    /// Constructs presentation-only input in evidence-boundary tests.
-    #[cfg(test)]
+    /// Strips one exact root-bound request to presentation-only evidence.
     #[inline]
     #[must_use]
-    const fn for_test(child: ChildRequest, output: AbsolutePath, limit: NonZeroU64) -> Self {
+    pub(crate) const fn new(child: ChildRequest, output: AbsolutePath, limit: NonZeroU64) -> Self {
         Self {
             child,
             output,
             limit,
         }
     }
+
+    /// Constructs presentation-only input in evidence-boundary tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    const fn for_test(child: ChildRequest, output: AbsolutePath, limit: NonZeroU64) -> Self {
+        Self::new(child, output, limit)
+    }
 }
 
 /// Whether cancellation happened before a child started or after exact reap.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the direct pipeline successor owns production construction of child states"
-    )
-)]
 enum PlanlessChildState {
     /// No child was spawned.
     BeforeStart,
@@ -489,13 +487,6 @@ enum PlanlessChildState {
 /// Whether listing cancellation happened before a child or after a committed
 /// artifact prefix was retained.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the direct pipeline successor owns the before-start listing transition"
-    )
-)]
 enum PlanlessListingState {
     /// No child was spawned and no artifact bytes were written.
     BeforeStart,
@@ -510,13 +501,6 @@ enum PlanlessListingState {
 
 /// The closed bounded failure vocabulary for schema V3 taskless evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the direct pipeline successor owns production construction of bounded failures"
-    )
-)]
 enum PlanlessFailureKind {
     /// An ordinary pre-plan refusal with no child cancellation.
     Refusal {
@@ -569,11 +553,10 @@ enum PlanlessFailureKind {
 pub struct PlanlessFailure(PlanlessFailureKind);
 
 impl PlanlessFailure {
-    /// Constructs one ordinary refusal in evidence-boundary tests.
-    #[cfg(test)]
+    /// Constructs one ordinary refusal at its exact source boundary.
     #[inline]
     #[must_use]
-    fn refusal_for_test(stage: PlanlessStage, class: FailureClass, detail: &str) -> Self {
+    pub(crate) fn refusal(stage: PlanlessStage, class: FailureClass, detail: &str) -> Self {
         Self(PlanlessFailureKind::Refusal {
             stage,
             class,
@@ -581,11 +564,10 @@ impl PlanlessFailure {
         })
     }
 
-    /// Constructs one before-start child cancellation in boundary tests.
-    #[cfg(test)]
+    /// Constructs one before-start child cancellation from lifecycle evidence.
     #[inline]
     #[must_use]
-    fn child_before_start_for_test(
+    pub(crate) fn child_before_start(
         stage: PlanlessChildStage,
         request: ChildRequest,
         cause: PlanlessCancellationCause,
@@ -602,11 +584,10 @@ impl PlanlessFailure {
         })
     }
 
-    /// Constructs one started child cancellation in boundary tests.
-    #[cfg(test)]
+    /// Constructs one reaped child cancellation from lifecycle evidence.
     #[inline]
     #[must_use]
-    fn child_started_for_test(
+    pub(crate) fn child_started(
         stage: PlanlessChildStage,
         request: ChildRequest,
         cause: PlanlessCancellationCause,
@@ -624,11 +605,10 @@ impl PlanlessFailure {
         })
     }
 
-    /// Constructs one before-start listing cancellation in boundary tests.
-    #[cfg(test)]
+    /// Constructs one before-start listing cancellation from lifecycle evidence.
     #[inline]
     #[must_use]
-    fn listing_before_start_for_test(
+    pub(crate) fn listing_before_start(
         listing: ListingKindPresentation,
         request: ArtifactRequestPresentation,
         cause: PlanlessCancellationCause,
@@ -647,15 +627,14 @@ impl PlanlessFailure {
         })
     }
 
-    /// Constructs one started listing cancellation in boundary tests.
-    #[cfg(test)]
+    /// Constructs one reaped listing cancellation from lifecycle evidence.
     #[inline]
     #[must_use]
     #[expect(
         clippy::too_many_arguments,
-        reason = "the final-form test supplies every independent evidence coordinate"
+        reason = "the source supplies every independent listing evidence coordinate"
     )]
-    fn listing_started_for_test(
+    pub(crate) fn listing_started(
         listing: ListingKindPresentation,
         request: ArtifactRequestPresentation,
         cause: PlanlessCancellationCause,
@@ -677,6 +656,88 @@ impl PlanlessFailure {
             },
             aggregate_used_bytes,
         })
+    }
+
+    /// Constructs one ordinary refusal in evidence-boundary tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    fn refusal_for_test(stage: PlanlessStage, class: FailureClass, detail: &str) -> Self {
+        Self::refusal(stage, class, detail)
+    }
+
+    /// Constructs one before-start child cancellation in boundary tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    fn child_before_start_for_test(
+        stage: PlanlessChildStage,
+        request: ChildRequest,
+        cause: PlanlessCancellationCause,
+        class: FailureClass,
+        detail: &str,
+    ) -> Self {
+        Self::child_before_start(stage, request, cause, class, detail)
+    }
+
+    /// Constructs one started child cancellation in boundary tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    fn child_started_for_test(
+        stage: PlanlessChildStage,
+        request: ChildRequest,
+        cause: PlanlessCancellationCause,
+        class: FailureClass,
+        detail: &str,
+        child: ChildResult,
+    ) -> Self {
+        Self::child_started(stage, request, cause, class, detail, child)
+    }
+
+    /// Constructs one before-start listing cancellation in boundary tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    fn listing_before_start_for_test(
+        listing: ListingKindPresentation,
+        request: ArtifactRequestPresentation,
+        cause: PlanlessCancellationCause,
+        class: FailureClass,
+        detail: &str,
+        aggregate_used_bytes: u64,
+    ) -> Self {
+        Self::listing_before_start(listing, request, cause, class, detail, aggregate_used_bytes)
+    }
+
+    /// Constructs one started listing cancellation in boundary tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the final-form test supplies every independent evidence coordinate"
+    )]
+    fn listing_started_for_test(
+        listing: ListingKindPresentation,
+        request: ArtifactRequestPresentation,
+        cause: PlanlessCancellationCause,
+        class: FailureClass,
+        detail: &str,
+        child: ChildResult,
+        written_bytes: u64,
+        aggregate_used_bytes: u64,
+    ) -> Self {
+        Self::listing_started(
+            listing,
+            request,
+            cause,
+            class,
+            detail,
+            child,
+            written_bytes,
+            aggregate_used_bytes,
+        )
     }
 
     /// The terminal cause carried by this bounded presentation.
@@ -719,11 +780,10 @@ pub struct InvocationFailure {
 }
 
 impl InvocationFailure {
-    /// Constructs currently unreachable projection input in boundary tests.
-    #[cfg(test)]
+    /// Constructs one exact taskless failure at the pipeline boundary.
     #[inline]
     #[must_use]
-    fn for_test(
+    pub(crate) fn new(
         selector: &str,
         mode: Mode,
         jobs: JobLimit,
@@ -741,6 +801,30 @@ impl InvocationFailure {
             failure,
             retained_artifacts: retained_artifacts.into_iter().collect(),
         }
+    }
+
+    /// Constructs currently unreachable projection input in boundary tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    fn for_test(
+        selector: &str,
+        mode: Mode,
+        jobs: JobLimit,
+        fail_fast: bool,
+        verbose: bool,
+        failure: PlanlessFailure,
+        retained_artifacts: Vec<AbsolutePath>,
+    ) -> Self {
+        Self::new(
+            selector,
+            mode,
+            jobs,
+            fail_fast,
+            verbose,
+            failure,
+            retained_artifacts,
+        )
     }
 
     /// The sole taskless event for this failed invocation.
@@ -2036,6 +2120,7 @@ mod tests {
         use super::super::{coverage_claim_with, evidence_integer};
         use crate::evidence::json;
         use crate::evidence::{Error, SchemaVersion};
+        use crate::model::repository::Error as RepositoryError;
         use crate::model::task::CoverageClaim;
         use core::error::Error as _;
         use core::num::NonZeroUsize;
@@ -2046,6 +2131,23 @@ mod tests {
             assert_eq!(
                 error.to_string(),
                 "evidence could not be composed: an object key must not be empty"
+            );
+            assert!(error.source().is_some());
+        }
+
+        #[test]
+        fn an_artifact_path_error_retains_and_renders_its_source() {
+            let error = Error::ArtifactPath {
+                source: RepositoryError::TooLong {
+                    domain: "path",
+                    limit: 4,
+                    length: 5,
+                },
+            };
+
+            assert_eq!(
+                error.to_string(),
+                "artifact presentation path could not be composed: path is 5 bytes, above the 4-byte limit"
             );
             assert!(error.source().is_some());
         }

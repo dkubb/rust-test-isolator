@@ -59,7 +59,10 @@ use crate::cli::Mode;
 use crate::contracts::inventory::{self, TestInventory};
 use crate::contracts::map::{self, ContractMap, map_all};
 use crate::discover::targets::{self, Configurations, Discovery, Sources as _, discover};
-use crate::evidence::{self, Run, RunOptions, RunTermination};
+use crate::evidence::{
+    self, InvocationFailure, PlanlessCancellationCause, PlanlessChildStage, PlanlessFailure,
+    PlanlessStage, Run, RunOptions, RunTermination,
+};
 use crate::failure::{ExitStatus, FailureClass, InputStability};
 use crate::git::blob::TreeSources;
 use crate::git::command::{ProcessRunner, Runner};
@@ -69,8 +72,9 @@ use crate::git::resolve::{after_tree, snapshot_tree};
 use crate::git::snapshot::{self, RecordedInputs};
 use crate::model::function::{PackageName, TargetFunction};
 use crate::model::repository::{
-    AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile, RepositorySnapshot,
-    Subdirectory, TargetTriple, ToolName, ToolProbe, ToolVersions, Version,
+    AbsolutePath, BuildConfiguration, Error as RepositoryError, FeatureSelection, ObjectId,
+    Profile, RepositoryPath, RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolProbe,
+    ToolVersions, Version,
 };
 use crate::model::selector::{self, ResolvedChange, Selector};
 use crate::model::task::{self, JobLimit, RunSummary, Task, TaskId, TaskOutcome, TerminalState};
@@ -263,6 +267,42 @@ pub struct PrePlanCancellation {
     evidence: Arc<CancelledChild>,
 }
 
+/// Exact source-authored evidence for one failure before plan construction.
+#[derive(Debug)]
+struct BeforeReportFailure {
+    /// The unchanged typed pipeline refusal.
+    primary: Error,
+    /// The bounded source evidence or its exact composition refusal.
+    evidence: Result<PlanlessFailure, evidence::Error>,
+}
+
+/// The two constructively valid phase outcomes before owned-root cleanup.
+#[derive(Debug)]
+enum RunFailure {
+    /// A failure outside the bounded pre-plan evidence domain.
+    Ordinary(Error),
+    /// A source-proven metadata, probe, or listing failure.
+    BeforeReport(Box<BeforeReportFailure>),
+}
+
+impl From<Error> for RunFailure {
+    #[inline]
+    fn from(primary: Error) -> Self {
+        Self::Ordinary(primary)
+    }
+}
+
+impl RunFailure {
+    /// Removes the private source proof for owner-local phase tests.
+    #[cfg(test)]
+    fn into_primary(self) -> Error {
+        match self {
+            Self::Ordinary(primary) => primary,
+            Self::BeforeReport(failure) => failure.primary,
+        }
+    }
+}
+
 impl PrePlanCancellation {
     /// Binds one cancelled child to the immediate post-lifecycle snapshot.
     #[expect(
@@ -449,6 +489,21 @@ pub enum Error {
         /// The exact non-recursive primary and cleanup evidence.
         failure: Box<CleanupAfterFailure>,
     },
+    /// One pre-plan refusal carrying its complete taskless terminal report.
+    ReportedFailure {
+        /// The exact primary refusal and terminal evidence.
+        failure: Box<ReportedFailure>,
+    },
+    /// Cleanup retained a root after one reported pre-plan refusal.
+    CleanupAfterReportedFailure {
+        /// The exact primary, cleanup, and terminal evidence.
+        failure: Box<CleanupAfterReportedFailure>,
+    },
+    /// Terminal evidence composition refused after one pre-plan failure.
+    EvidenceAfterFailure {
+        /// The exact primary, evidence refusal, and path-free cleanup state.
+        failure: Box<EvidenceAfterFailure>,
+    },
     /// The invocation ran in a directory the model cannot name.
     Directory {
         /// The refused directory.
@@ -526,6 +581,48 @@ pub struct UnverifiedCleanupAfterFailure {
     primary: PrimaryFailure,
 }
 
+/// One pre-plan refusal paired with its complete taskless terminal report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportedFailure {
+    /// The exact non-cleanup invocation refusal.
+    primary: PrimaryFailure,
+    /// The sole complete taskless terminal report.
+    report: Report,
+}
+
+/// One verified retained root after a reported pre-plan refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupAfterReportedFailure {
+    /// The exact root whose explicit close refused.
+    path: PathBuf,
+    /// The rendered operating-system cleanup refusal.
+    detail: String,
+    /// The exact non-cleanup invocation refusal.
+    primary: PrimaryFailure,
+    /// The sole complete taskless terminal report.
+    report: Report,
+}
+
+/// Why terminal evidence could not be attached to one pre-plan refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceAfterFailure {
+    /// The exact non-cleanup invocation refusal.
+    primary: PrimaryFailure,
+    /// The exact evidence-composition refusal.
+    evidence: evidence::Error,
+    /// The exact closed cleanup state after evidence composition refused.
+    cleanup: EvidenceFailureCleanup,
+}
+
+/// Path-free cleanup state after evidence composition refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EvidenceFailureCleanup {
+    /// Explicit root removal succeeded.
+    Removed,
+    /// Cleanup refused; its lexical target is deliberately unavailable.
+    Refused(CleanupRefusal),
+}
+
 impl Error {
     /// The broad failure class this refusal belongs to.
     #[inline]
@@ -547,12 +644,18 @@ impl Error {
             Self::Tooling { .. } | Self::PrePlanCancelled { .. } | Self::Evidence { .. } => {
                 FailureClass::Tooling
             }
+            Self::ReportedFailure { failure } => failure.primary.class(),
             Self::OwnedRoot { .. }
             | Self::Cleanup { .. }
             | Self::CleanupUnverified { .. }
             | Self::CleanupAfterUnverified { .. }
             | Self::CleanupAfterFailure { .. }
+            | Self::CleanupAfterReportedFailure { .. }
             | Self::Directory { .. } => FailureClass::Repository,
+            Self::EvidenceAfterFailure { failure } => match failure.cleanup {
+                EvidenceFailureCleanup::Removed => FailureClass::Tooling,
+                EvidenceFailureCleanup::Refused(_) => FailureClass::Repository,
+            },
         }
     }
 
@@ -569,6 +672,8 @@ impl Error {
     pub const fn terminal_report(&self) -> Option<&Report> {
         match self {
             Self::Cleanup { report, .. } => Some(report),
+            Self::ReportedFailure { failure } => Some(&failure.report),
+            Self::CleanupAfterReportedFailure { failure } => Some(&failure.report),
             Self::Selector { .. }
             | Self::Preflight { .. }
             | Self::Resolve { .. }
@@ -589,6 +694,7 @@ impl Error {
             | Self::CleanupUnverified { .. }
             | Self::CleanupAfterUnverified { .. }
             | Self::CleanupAfterFailure { .. }
+            | Self::EvidenceAfterFailure { .. }
             | Self::Directory { .. } => None,
         }
     }
@@ -618,6 +724,9 @@ impl Error {
             | Self::Cleanup { .. }
             | Self::CleanupUnverified { .. }
             | Self::CleanupAfterUnverified { .. }
+            | Self::ReportedFailure { .. }
+            | Self::CleanupAfterReportedFailure { .. }
+            | Self::EvidenceAfterFailure { .. }
             | Self::Directory { .. } => None,
         }
     }
@@ -648,7 +757,10 @@ impl PrimaryFailure {
             Error::Cleanup { .. }
             | Error::CleanupUnverified { .. }
             | Error::CleanupAfterUnverified { .. }
-            | Error::CleanupAfterFailure { .. } => return Err(error),
+            | Error::CleanupAfterFailure { .. }
+            | Error::ReportedFailure { .. }
+            | Error::CleanupAfterReportedFailure { .. }
+            | Error::EvidenceAfterFailure { .. } => return Err(error),
         };
         Ok(Self(kind))
     }
@@ -678,6 +790,64 @@ impl PrimaryFailure {
                 FailureClass::Repository
             }
         }
+    }
+
+    /// The exact pre-plan cancellation retained by this primary, if present.
+    #[inline]
+    #[must_use]
+    pub const fn pre_plan_cancellation(&self) -> Option<&PrePlanCancellation> {
+        match &self.0 {
+            PrimaryFailureKind::PrePlanCancelled(failure) => Some(failure),
+            PrimaryFailureKind::Selector(_)
+            | PrimaryFailureKind::Preflight(_)
+            | PrimaryFailureKind::Resolve(_)
+            | PrimaryFailureKind::Workspace(_)
+            | PrimaryFailureKind::Discovery(_)
+            | PrimaryFailureKind::Inventory(_)
+            | PrimaryFailureKind::Contracts(_)
+            | PrimaryFailureKind::Plan(_)
+            | PrimaryFailureKind::Coverage(_)
+            | PrimaryFailureKind::Mutation(_)
+            | PrimaryFailureKind::CoverageReports(_)
+            | PrimaryFailureKind::MutationReports(_)
+            | PrimaryFailureKind::Postflight(_)
+            | PrimaryFailureKind::Tooling(_)
+            | PrimaryFailureKind::Evidence(_)
+            | PrimaryFailureKind::OwnedRoot(_)
+            | PrimaryFailureKind::Directory(_) => None,
+        }
+    }
+}
+
+impl ReportedFailure {
+    /// The exact refusal that prevented planning.
+    #[inline]
+    #[must_use]
+    pub const fn primary(&self) -> &PrimaryFailure {
+        &self.primary
+    }
+
+    /// The sole complete taskless terminal report.
+    #[inline]
+    #[must_use]
+    pub const fn report(&self) -> &Report {
+        &self.report
+    }
+}
+
+impl CleanupAfterReportedFailure {
+    /// The exact refusal that prevented planning.
+    #[inline]
+    #[must_use]
+    pub const fn primary(&self) -> &PrimaryFailure {
+        &self.primary
+    }
+
+    /// The sole complete taskless terminal report.
+    #[inline]
+    #[must_use]
+    pub const fn report(&self) -> &Report {
+        &self.report
     }
 }
 
@@ -818,6 +988,26 @@ impl fmt::Display for Error {
                 failure.path.display(),
                 failure.detail
             ),
+            Self::ReportedFailure { failure } => write!(f, "{}", failure.primary),
+            Self::CleanupAfterReportedFailure { failure } => write!(
+                f,
+                "the invocation failed and its output root {} also could not be removed: {}",
+                failure.path.display(),
+                failure.detail
+            ),
+            Self::EvidenceAfterFailure { failure } => match &failure.cleanup {
+                EvidenceFailureCleanup::Removed => write!(
+                    f,
+                    "terminal evidence could not be composed: {}",
+                    failure.evidence
+                ),
+                EvidenceFailureCleanup::Refused(refusal) => write!(
+                    f,
+                    "the invocation failed and {refusal}; terminal evidence could not be \
+                     composed: {}",
+                    failure.evidence
+                ),
+            },
             Self::Directory { directory } => {
                 write!(f, "the directory {directory} is not a usable absolute path")
             }
@@ -835,6 +1025,8 @@ impl error::Error for Error {
         match self {
             Self::CleanupAfterFailure { failure } => Some(&failure.primary),
             Self::CleanupAfterUnverified { failure } => Some(&failure.primary),
+            Self::CleanupAfterReportedFailure { failure } => Some(&failure.primary),
+            Self::EvidenceAfterFailure { failure } => Some(&failure.primary),
             Self::Selector { .. }
             | Self::Preflight { .. }
             | Self::Resolve { .. }
@@ -854,6 +1046,7 @@ impl error::Error for Error {
             | Self::OwnedRoot { .. }
             | Self::Cleanup { .. }
             | Self::CleanupUnverified { .. }
+            | Self::ReportedFailure { .. }
             | Self::Directory { .. } => None,
         }
     }
@@ -1230,38 +1423,45 @@ where
     owned_root().and_then(|owned| {
         let result = Selector::parse(&request.selector)
             .map_err(selector_error)
+            .map_err(RunFailure::from)
             .map(|selector| (initial_executor, selector))
             .and_then(|(executor, selector)| {
                 snapshot::root(&initial_git)
                     .map_err(preflight_error)
+                    .map_err(RunFailure::from)
                     .map(|root| (executor, selector, root))
             })
             .and_then(|(executor, selector, root)| {
                 snapshot::read(&initial_git)
                     .map_err(preflight_error)
+                    .map_err(RunFailure::from)
                     .map(|inputs| (executor, selector, root, inputs))
             })
             .and_then(|(executor, selector, root, inputs)| {
-                prepared_run_inputs(
-                    preflight_tool_versions(request.mode, &executor, directory, cancellation),
-                    absolute_directory(owned.path()),
-                )
-                .map(|(versions, owned_root)| {
-                    (executor, selector, root, inputs, versions, owned_root)
-                })
+                preflight_tool_versions(request.mode, &executor, directory, cancellation)
+                    .map_err(before_report_probe)
+                    .and_then(|versions| {
+                        prepared_run_inputs(Ok(versions), absolute_directory(owned.path()))
+                            .map_err(RunFailure::from)
+                    })
+                    .map(|(versions, owned_root)| {
+                        (executor, selector, root, inputs, versions, owned_root)
+                    })
             })
             .and_then(|(executor, selector, root, inputs, versions, owned_root)| {
-                build_configuration(&executor, directory, cancellation).map(|configuration| {
-                    (
-                        executor,
-                        selector,
-                        root,
-                        inputs,
-                        versions,
-                        owned_root,
-                        configuration,
-                    )
-                })
+                build_configuration(&executor, directory, cancellation)
+                    .map_err(before_report_probe)
+                    .map(|configuration| {
+                        (
+                            executor,
+                            selector,
+                            root,
+                            inputs,
+                            versions,
+                            owned_root,
+                            configuration,
+                        )
+                    })
             })
             .and_then(
                 |(executor, selector, root, inputs, versions, owned_root, configuration)| {
@@ -1274,6 +1474,7 @@ where
                             versions.clone(),
                         )
                         .map_err(preflight_error)
+                        .map_err(RunFailure::from)
                         .map(|snapshot| {
                             (
                                 executor, selector, root, inputs, versions, owned_root, snapshot,
@@ -1285,6 +1486,7 @@ where
                 |(executor, selector, root, inputs, versions, owned_root, snapshot)| {
                     resolved_change(&initial_git, &selector, inputs)
                         .map_err(resolve_error)
+                        .map_err(RunFailure::from)
                         .map(|change| {
                             (
                                 executor, selector, root, inputs, versions, owned_root, snapshot,
@@ -1295,7 +1497,7 @@ where
             )
             .and_then(
                 |(executor, selector, root, inputs, versions, owned_root, snapshot, change)| {
-                    discovered(
+                    discovered_for_run(
                         &initial_git,
                         &executor,
                         directory,
@@ -1304,7 +1506,7 @@ where
                         cancellation,
                     )
                     .and_then(|discovery| {
-                        mode_summary(
+                        mode_summary_for_run(
                             executor,
                             &discovery,
                             &versions,
@@ -1315,12 +1517,13 @@ where
                         )
                         .and_then(|summary| {
                             stability(&initial_git, inputs)
+                                .map_err(RunFailure::from)
                                 .map(|stability| (selector, discovery, summary, stability))
                         })
                     })
                 },
             );
-        finalize_owned_result_with(owned, result, cleanup_fn)
+        finalize_owned_run_result_with(owned, result, request, cleanup_fn)
             .and_then(|finalized| terminalize(finalized, cancellation))
             .and_then(|terminalized| {
                 let Terminalized {
@@ -1366,6 +1569,188 @@ const fn preflight_error(source: snapshot::Error) -> Error {
 /// Adapts one selector resolution refusal.
 const fn resolve_error(source: normalize::Error) -> Error {
     Error::Resolve { source }
+}
+
+/// Attaches a source-proven child-stage presentation before error erasure.
+fn before_report_child(stage: PlanlessChildStage, primary: Error) -> RunFailure {
+    let class = primary.class();
+    let detail = primary.to_string();
+    let evidence = match &primary {
+        Error::PrePlanCancelled { failure } => {
+            let cause = match failure.cause() {
+                PrePlanCancellationCause::FailFast => PlanlessCancellationCause::FailFast,
+                PrePlanCancellationCause::Interrupt => PlanlessCancellationCause::Interrupt,
+                PrePlanCancellationCause::Poisoned => PlanlessCancellationCause::Poisoned,
+            };
+            failure.child().map_or_else(
+                || {
+                    PlanlessFailure::child_before_start(
+                        stage,
+                        failure.request().clone(),
+                        cause,
+                        class,
+                        &detail,
+                    )
+                },
+                |child| {
+                    PlanlessFailure::child_started(
+                        stage,
+                        failure.request().clone(),
+                        cause,
+                        class,
+                        &detail,
+                        child.clone(),
+                    )
+                },
+            )
+        }
+        Error::Selector { .. }
+        | Error::Preflight { .. }
+        | Error::Resolve { .. }
+        | Error::Workspace { .. }
+        | Error::Discovery { .. }
+        | Error::Inventory { .. }
+        | Error::Contracts { .. }
+        | Error::Plan { .. }
+        | Error::Coverage { .. }
+        | Error::Mutation { .. }
+        | Error::CoverageReports { .. }
+        | Error::MutationReports { .. }
+        | Error::Postflight { .. }
+        | Error::Tooling { .. }
+        | Error::Evidence { .. }
+        | Error::OwnedRoot { .. }
+        | Error::Cleanup { .. }
+        | Error::CleanupUnverified { .. }
+        | Error::CleanupAfterUnverified { .. }
+        | Error::CleanupAfterFailure { .. }
+        | Error::ReportedFailure { .. }
+        | Error::CleanupAfterReportedFailure { .. }
+        | Error::EvidenceAfterFailure { .. }
+        | Error::Directory { .. } => PlanlessFailure::refusal(
+            match stage {
+                PlanlessChildStage::Metadata => PlanlessStage::Metadata,
+                PlanlessChildStage::Probe => PlanlessStage::Probe,
+            },
+            class,
+            &detail,
+        ),
+    };
+    RunFailure::BeforeReport(Box::new(BeforeReportFailure {
+        primary,
+        evidence: Ok(evidence),
+    }))
+}
+
+/// Attaches source-proven evidence to one required pre-plan probe refusal.
+fn before_report_probe(primary: Error) -> RunFailure {
+    before_report_child(PlanlessChildStage::Probe, primary)
+}
+
+/// Attaches exact listing cancellation evidence at the acquisition boundary.
+fn before_report_listing(source: mutation_adapter::Error) -> RunFailure {
+    before_report_listing_with(source, AbsolutePath::join)
+}
+
+/// Attaches listing evidence through one bounded path projection.
+fn before_report_listing_with(
+    source: mutation_adapter::Error,
+    project: fn(&AbsolutePath, &RepositoryPath) -> Result<AbsolutePath, RepositoryError>,
+) -> RunFailure {
+    let class = source.class();
+    let detail = source.to_string();
+    let evidence = match &source {
+        mutation_adapter::Error::Cancelled { failure } => {
+            let listing = match failure.kind() {
+                mutation_adapter::ListingKind::Initial => {
+                    evidence::ListingKindPresentation::Initial
+                }
+                mutation_adapter::ListingKind::Global => evidence::ListingKindPresentation::Global,
+                mutation_adapter::ListingKind::Target { index } => {
+                    evidence::ListingKindPresentation::Target {
+                        index: u64::from(index),
+                    }
+                }
+            };
+            let request = failure.request();
+            let cause = match failure.cause() {
+                mutation_adapter::ListingCancellationCause::FailFast => {
+                    PlanlessCancellationCause::FailFast
+                }
+                mutation_adapter::ListingCancellationCause::Interrupt => {
+                    PlanlessCancellationCause::Interrupt
+                }
+                mutation_adapter::ListingCancellationCause::Poisoned => {
+                    PlanlessCancellationCause::Poisoned
+                }
+            };
+            project(request.stdout().root(), request.stdout().relative())
+                .map_err(|path_source| evidence::Error::ArtifactPath {
+                    source: path_source,
+                })
+                .map(|output| {
+                    let presentation = evidence::ArtifactRequestPresentation::new(
+                        request.child().clone(),
+                        output,
+                        request.limit(),
+                    );
+                    match failure.state() {
+                        mutation_adapter::ListingCancellationState::StartedAndReaped {
+                            child,
+                            partial,
+                        } => PlanlessFailure::listing_started(
+                            listing,
+                            presentation,
+                            cause,
+                            class,
+                            &detail,
+                            child.clone(),
+                            partial.total_bytes(),
+                            failure.aggregate_used_bytes(),
+                        ),
+                        mutation_adapter::ListingCancellationState::BeforeStart => {
+                            PlanlessFailure::listing_before_start(
+                                listing,
+                                presentation,
+                                cause,
+                                class,
+                                &detail,
+                                failure.aggregate_used_bytes(),
+                            )
+                        }
+                    }
+                })
+        }
+        mutation_adapter::Error::Ambiguous { .. }
+        | mutation_adapter::Error::ArtifactBudget { .. }
+        | mutation_adapter::Error::ArtifactPath { .. }
+        | mutation_adapter::Error::Candidate { .. }
+        | mutation_adapter::Error::ContractSelection { .. }
+        | mutation_adapter::Error::DuplicateSelection { .. }
+        | mutation_adapter::Error::DuplicateTarget { .. }
+        | mutation_adapter::Error::EmptySelection
+        | mutation_adapter::Error::Failed { .. }
+        | mutation_adapter::Error::InvalidTopology { .. }
+        | mutation_adapter::Error::OutcomeAccounting { .. }
+        | mutation_adapter::Error::OutcomeParse { .. }
+        | mutation_adapter::Error::OutcomeTask { .. }
+        | mutation_adapter::Error::OutcomeVersion { .. }
+        | mutation_adapter::Error::Parse { .. }
+        | mutation_adapter::Error::Process { .. }
+        | mutation_adapter::Error::Projection { .. }
+        | mutation_adapter::Error::Source { .. }
+        | mutation_adapter::Error::Target { .. }
+        | mutation_adapter::Error::TargetProjection { .. }
+        | mutation_adapter::Error::Unattributed { .. }
+        | mutation_adapter::Error::UnplannedTask { .. }
+        | mutation_adapter::Error::UnrequestedTarget { .. } => Ok(PlanlessFailure::refusal(
+            PlanlessStage::MutationListing,
+            class,
+            &detail,
+        )),
+    };
+    let primary = Error::Mutation { source };
+    RunFailure::BeforeReport(Box::new(BeforeReportFailure { primary, evidence }))
 }
 
 /// One completed cleanup attempt paired with its immutable cancellation
@@ -1556,6 +1941,7 @@ fn finalize_owned_result<T>(
 }
 
 /// Applies one deterministic cleanup operation after any phase result.
+#[cfg(test)]
 fn finalize_owned_result_with<T>(
     owned: OwnedRoot,
     result: Result<T, Error>,
@@ -1574,6 +1960,214 @@ fn finalize_owned_result_with<T>(
         },
     };
     finalized_result(path, result, cleanup)
+}
+
+/// Applies the same one-close transaction to a source-proven run failure.
+fn finalize_owned_run_result_with<T>(
+    owned: OwnedRoot,
+    result: Result<T, RunFailure>,
+    request: &Request,
+    cleanup_fn: impl FnOnce(TempDir) -> io::Result<()>,
+) -> Result<Finalized<T>, Error> {
+    finalize_owned_run_result_with_evidence(owned, result, request, cleanup_fn, before_report)
+}
+
+/// Applies one cleanup and one injected taskless-evidence composition.
+fn finalize_owned_run_result_with_evidence<T>(
+    owned: OwnedRoot,
+    result: Result<T, RunFailure>,
+    request: &Request,
+    cleanup_fn: impl FnOnce(TempDir) -> io::Result<()>,
+    compose: fn(
+        &Request,
+        &BeforeReportFailure,
+        Vec<AbsolutePath>,
+    ) -> Result<Report, evidence::Error>,
+) -> Result<Finalized<T>, Error> {
+    let OwnedRoot {
+        directory,
+        identity,
+    } = owned;
+    let path = directory.path().to_path_buf();
+    let cleanup = match cleanup_fn(directory) {
+        Ok(()) => CleanupAttempt::Removed,
+        Err(source) => CleanupAttempt::Refused {
+            source,
+            retention: identity.revalidate(&path),
+        },
+    };
+    match result {
+        Ok(value) => finalized_result(path, Ok(value), cleanup),
+        Err(RunFailure::Ordinary(primary)) => finalized_result(path, Err(primary), cleanup),
+        Err(RunFailure::BeforeReport(failure)) => {
+            finalize_before_report_failure(path, *failure, request, cleanup, compose)
+        }
+    }
+}
+
+/// Finalizes one source-proven taskless report after the sole cleanup attempt.
+fn finalize_before_report_failure<T>(
+    path: PathBuf,
+    failure: BeforeReportFailure,
+    request: &Request,
+    cleanup: CleanupAttempt,
+    compose: fn(
+        &Request,
+        &BeforeReportFailure,
+        Vec<AbsolutePath>,
+    ) -> Result<Report, evidence::Error>,
+) -> Result<Finalized<T>, Error> {
+    finalize_before_report_failure_with(
+        path,
+        failure,
+        request,
+        cleanup,
+        compose,
+        absolute_directory,
+    )
+}
+
+/// Finalizes taskless evidence through one injected retained-path projection.
+fn finalize_before_report_failure_with<T>(
+    path: PathBuf,
+    failure: BeforeReportFailure,
+    request: &Request,
+    cleanup: CleanupAttempt,
+    compose: fn(
+        &Request,
+        &BeforeReportFailure,
+        Vec<AbsolutePath>,
+    ) -> Result<Report, evidence::Error>,
+    project: fn(&Path) -> Result<AbsolutePath, Error>,
+) -> Result<Finalized<T>, Error> {
+    match cleanup {
+        CleanupAttempt::Removed => Err(reported_before_report_failure(
+            failure,
+            request,
+            Vec::new(),
+            EvidenceFailureCleanup::Removed,
+            compose,
+        )),
+        CleanupAttempt::Refused {
+            source,
+            retention: Ok(()),
+        } => {
+            let retained = match project(&path) {
+                Ok(retained) => retained,
+                Err(primary) => {
+                    return Err(cleanup_after_failure(path, source.to_string(), primary));
+                }
+            };
+            let detail = source.to_string();
+            let refusal = CleanupRefusal::from_error(&source);
+            Err(reported_before_report_cleanup_failure(
+                path, detail, failure, request, retained, refusal, compose,
+            ))
+        }
+        CleanupAttempt::Refused {
+            source,
+            retention: Err(reason),
+        } => Err(cleanup_after_unverified_failure(
+            CleanupRefusal::from_error(&source),
+            reason.into(),
+            failure.primary,
+        )),
+    }
+}
+
+/// Composes one removed-root terminal report or its exact refusal.
+fn reported_before_report_failure(
+    failure: BeforeReportFailure,
+    request: &Request,
+    retained: Vec<AbsolutePath>,
+    cleanup: EvidenceFailureCleanup,
+    compose: fn(
+        &Request,
+        &BeforeReportFailure,
+        Vec<AbsolutePath>,
+    ) -> Result<Report, evidence::Error>,
+) -> Error {
+    let composed = compose(request, &failure, retained);
+    let primary = match PrimaryFailure::from_error(failure.primary) {
+        Ok(primary) => primary,
+        Err(original) => return original,
+    };
+    match composed {
+        Ok(report) => Error::ReportedFailure {
+            failure: Box::new(ReportedFailure { primary, report }),
+        },
+        Err(evidence) => Error::EvidenceAfterFailure {
+            failure: Box::new(EvidenceAfterFailure {
+                primary,
+                evidence,
+                cleanup,
+            }),
+        },
+    }
+}
+
+/// Composes one retained-root terminal report or a path-free refusal.
+fn reported_before_report_cleanup_failure(
+    path: PathBuf,
+    detail: String,
+    failure: BeforeReportFailure,
+    request: &Request,
+    retained: AbsolutePath,
+    refusal: CleanupRefusal,
+    compose: fn(
+        &Request,
+        &BeforeReportFailure,
+        Vec<AbsolutePath>,
+    ) -> Result<Report, evidence::Error>,
+) -> Error {
+    let composed = compose(request, &failure, vec![retained]);
+    let primary = match PrimaryFailure::from_error(failure.primary) {
+        Ok(primary) => primary,
+        Err(original) => return original,
+    };
+    match composed {
+        Ok(mut report) => {
+            report.status = ExitStatus::Failed(FailureClass::Repository);
+            Error::CleanupAfterReportedFailure {
+                failure: Box::new(CleanupAfterReportedFailure {
+                    path,
+                    detail,
+                    primary,
+                    report,
+                }),
+            }
+        }
+        Err(evidence) => Error::EvidenceAfterFailure {
+            failure: Box::new(EvidenceAfterFailure {
+                primary,
+                evidence,
+                cleanup: EvidenceFailureCleanup::Refused(refusal),
+            }),
+        },
+    }
+}
+
+/// Renders only the bounded facts proven at the refusing source stage.
+fn before_report(
+    request: &Request,
+    failure: &BeforeReportFailure,
+    retained: Vec<AbsolutePath>,
+) -> Result<Report, evidence::Error> {
+    InvocationFailure::new(
+        &request.selector,
+        request.mode,
+        request.jobs,
+        request.fail_fast,
+        request.verbose,
+        failure.evidence.clone()?,
+        retained,
+    )
+    .render()
+    .map(|events| Report {
+        events,
+        summary: "rust-test-isolator: invocation failed before planning\n".to_owned(),
+        status: ExitStatus::Failed(failure.primary.class()),
+    })
 }
 
 /// Combines one primary result with one completed cleanup attempt.
@@ -1697,10 +2291,7 @@ impl CapturedDiscovery<'_> {
 }
 
 /// The discovered targets and captured sources of one resolved change.
-#[expect(
-    clippy::return_and_then,
-    reason = "the success closure is the observable configuration-stage transition"
-)]
+#[cfg(test)]
 fn discovered<'runner>(
     git: &'runner dyn Runner,
     executor: &dyn Executor,
@@ -1709,44 +2300,83 @@ fn discovered<'runner>(
     change: &ResolvedChange,
     cancellation: &Cancellation,
 ) -> Result<CapturedDiscovery<'runner>, Error> {
+    discovered_for_run(git, executor, directory, root, change, cancellation)
+        .map_err(RunFailure::into_primary)
+}
+
+/// Acquires discovery while retaining exact metadata and probe source stages.
+#[expect(
+    clippy::return_and_then,
+    reason = "the result chain preserves probe and metadata source boundaries without uncovered propagation branches"
+)]
+fn discovered_for_run<'runner>(
+    git: &'runner dyn Runner,
+    executor: &dyn Executor,
+    directory: &Path,
+    root: &AbsolutePath,
+    change: &ResolvedChange,
+    cancellation: &Cancellation,
+) -> Result<CapturedDiscovery<'runner>, RunFailure> {
     let metadata = metadata::acquire_cancellable(
         executor,
         directory,
         Path::new(&root.to_string()),
         cancellation,
     )
-    .map_err(|source| Error::Workspace { source })?;
+    .map_err(|source| {
+        before_report_child(PlanlessChildStage::Metadata, Error::Workspace { source })
+    })?;
     let context = match metadata {
         ChildExecution::Completed(context) => context,
         ChildExecution::Cancelled(cancelled) => {
-            return Err(Error::PrePlanCancelled {
-                failure: PrePlanCancellation::new(cancelled, cancellation.snapshot()),
-            });
+            return Err(before_report_child(
+                PlanlessChildStage::Metadata,
+                Error::PrePlanCancelled {
+                    failure: PrePlanCancellation::new(cancelled, cancellation.snapshot()),
+                },
+            ));
         }
     };
     let dispatch = change.dispatch();
     let before = snapshot_tree(dispatch.before());
     let after = after_tree(dispatch.after());
     let snapshot = TreeSources::new(git, before, after);
-    configurations(executor, directory, &context.features, cancellation).and_then(
-        |configurations| {
-            let index = ModuleIndex::from_sources(
+    configurations(executor, directory, &context.features, cancellation)
+        .map_err(before_report_probe)
+        .and_then(|configurations| {
+            ModuleIndex::from_sources(
                 context.index.targets().cloned().collect(),
                 &|path| snapshot.before(path),
                 &|path| snapshot.after(path),
                 &|package| configurations.get(package),
             )
-            .map_err(|source| Error::Workspace {
-                source: metadata::Error::Index { source },
-            })?;
-            discover(change.changes(), &index, &snapshot, &configurations)
-                .map_err(discovery_error)
+            .map_err(|source| {
+                before_report_child(
+                    PlanlessChildStage::Metadata,
+                    Error::Workspace {
+                        source: metadata::Error::Index { source },
+                    },
+                )
+            })
+            .and_then(|index| {
+                checked_discovery(discover(
+                    change.changes(),
+                    &index,
+                    &snapshot,
+                    &configurations,
+                ))
                 .map(|discovery| CapturedDiscovery {
                     discovery,
                     snapshot,
                 })
-        },
-    )
+                .map_err(RunFailure::from)
+            })
+        })
+}
+
+/// Preserves one discovery refusal at the pipeline boundary.
+fn checked_discovery(result: Result<Discovery, targets::Error>) -> Result<Discovery, Error> {
+    result.map_err(discovery_error)
 }
 
 /// Adapts one changed-target discovery refusal.
@@ -1857,6 +2487,7 @@ where
 }
 
 /// Composes one captured mutation selection through one affine executor.
+#[cfg(test)]
 fn compose_mutation_dispatch(
     executor: ProcessArtifactExecutor,
     captured: &CapturedDiscovery<'_>,
@@ -1866,6 +2497,32 @@ fn compose_mutation_dispatch(
     request: &Request,
     cancellation: &Cancellation,
 ) -> Result<MutationDispatch, Error> {
+    compose_mutation_dispatch_for_run(
+        executor,
+        captured,
+        inventory,
+        versions,
+        workspace,
+        request,
+        cancellation,
+    )
+    .map_err(RunFailure::into_primary)
+}
+
+/// Composes mutation dispatch while retaining listing-source evidence.
+#[expect(
+    clippy::return_and_then,
+    reason = "the result chain preserves runner refusals without uncovered propagation branches"
+)]
+fn compose_mutation_dispatch_for_run(
+    executor: ProcessArtifactExecutor,
+    captured: &CapturedDiscovery<'_>,
+    inventory: &TestInventory,
+    versions: &ToolVersions,
+    workspace: &AbsolutePath,
+    request: &Request,
+    cancellation: &Cancellation,
+) -> Result<MutationDispatch, RunFailure> {
     let targets = captured
         .discovery()
         .targets()
@@ -1878,7 +2535,8 @@ fn compose_mutation_dispatch(
         });
     }
     let contracts = map_all(&targets, captured.discovery().module_functions(), inventory)
-        .map_err(|source| Error::Contracts { source })?;
+        .map_err(|source| Error::Contracts { source })
+        .map_err(RunFailure::from)?;
     let workspace_text = workspace.to_string();
     let selections = mutation_adapter::acquire_selections_cancellable(
         &executor,
@@ -1887,7 +2545,7 @@ fn compose_mutation_dispatch(
         captured.snapshot(),
         cancellation,
     )
-    .map_err(mutation_error)?;
+    .map_err(before_report_listing)?;
     let plan = plan::plan_mutation(
         &targets,
         &contracts,
@@ -1896,21 +2554,23 @@ fn compose_mutation_dispatch(
         request.jobs,
         request.fail_fast,
     )
-    .map_err(|source| Error::Plan { source })?;
+    .map_err(|source| Error::Plan { source })
+    .map_err(RunFailure::from)?;
     MutationRunner::new(plan, executor)
         .map_err(mutation_error)
+        .map_err(RunFailure::from)
         .map(|runner| runner.execute_with_cancellation(cancellation))
-        .and_then(mutation_run)
-}
-
-/// Adapts one mutation-input or runner-construction refusal.
-const fn mutation_error(source: mutation_adapter::Error) -> Error {
-    Error::Mutation { source }
+        .and_then(|run| mutation_run(run).map_err(RunFailure::from))
 }
 
 /// Adapts one completed-mutation report refusal.
 const fn mutation_reports_error(source: RunnerFailure) -> Error {
     Error::MutationReports { source }
+}
+
+/// Adapts one mutation-input or runner-construction refusal.
+const fn mutation_error(source: mutation_adapter::Error) -> Error {
+    Error::Mutation { source }
 }
 
 /// Completes one attempted mutation run as a dispatch.
@@ -1954,13 +2614,12 @@ where
     }
 }
 
-/// Acquires inventory and composes one mutation invocation through the same
-/// concrete artifact executor.
+/// Acquires mutation probes and listings with exact source proof.
 #[expect(
     clippy::return_and_then,
     reason = "the result chain exposes each mutation composition boundary without partial state"
 )]
-fn mutation_summary(
+fn mutation_summary_for_run(
     captured: &CapturedDiscovery<'_>,
     versions: &ToolVersions,
     workspace: &AbsolutePath,
@@ -1968,9 +2627,10 @@ fn mutation_summary(
     snapshot: RepositorySnapshot,
     request: &Request,
     cancellation: &Cancellation,
-) -> Result<ModeSummary, Error> {
+) -> Result<ModeSummary, RunFailure> {
     let workspace_text = workspace.to_string();
     mutation_executor(owned)
+        .map_err(RunFailure::from)
         .and_then(|executor| {
             inventory(
                 &executor,
@@ -1979,10 +2639,11 @@ fn mutation_summary(
                 versions,
                 cancellation,
             )
+            .map_err(before_report_probe)
             .map(|inventory| (executor, inventory))
         })
         .and_then(|(executor, inventory)| {
-            compose_mutation_dispatch(
+            compose_mutation_dispatch_for_run(
                 executor,
                 captured,
                 &inventory,
@@ -1992,7 +2653,7 @@ fn mutation_summary(
                 cancellation,
             )
         })
-        .and_then(|dispatch| summarize_mutation(snapshot, dispatch))
+        .and_then(|dispatch| summarize_mutation(snapshot, dispatch).map_err(RunFailure::from))
 }
 
 /// Opens the invocation root as the sole complete-artifact authority.
@@ -2025,6 +2686,7 @@ fn artifact_executor_error(source: ArtifactCause) -> Error {
 }
 
 /// Prepares one mode summary from captured and preflighted inputs.
+#[cfg(test)]
 fn mode_summary<E>(
     executor: E,
     captured: &CapturedDiscovery<'_>,
@@ -2037,12 +2699,31 @@ fn mode_summary<E>(
 where
     E: Executor + Sync,
 {
+    mode_summary_for_run(
+        executor, captured, versions, workspace, owned, snapshot, control,
+    )
+    .map_err(RunFailure::into_primary)
+}
+
+/// Prepares one mode summary while retaining exact pre-plan source proof.
+fn mode_summary_for_run<E>(
+    executor: E,
+    captured: &CapturedDiscovery<'_>,
+    versions: &ToolVersions,
+    workspace: &AbsolutePath,
+    owned: &AbsolutePath,
+    snapshot: RepositorySnapshot,
+    control: RunControl<'_>,
+) -> Result<ModeSummary, RunFailure>
+where
+    E: Executor + Sync,
+{
     let workspace_path = workspace.to_string();
     let workspace_directory = Path::new(&workspace_path);
     let owned_path = owned.to_string();
     let owned_directory = Path::new(&owned_path);
     let dispatch = match control.request.mode {
-        Mode::Test => verified(
+        Mode::Test => verified_for_run(
             executor,
             workspace_directory,
             owned_directory,
@@ -2059,13 +2740,15 @@ where
                 owned_directory,
                 versions,
                 control.cancellation,
-            )?;
+            )
+            .map_err(before_report_probe)?;
             dispatch_mode(
                 executor, captured, &inventory, versions, workspace, owned, control,
-            )?
+            )
+            .map_err(RunFailure::from)?
         }
         Mode::Mutation => {
-            return mutation_summary(
+            return mutation_summary_for_run(
                 captured,
                 versions,
                 workspace,
@@ -2076,14 +2759,11 @@ where
             );
         }
     };
-    ModeSummary::new(snapshot, dispatch)
+    ModeSummary::new(snapshot, dispatch).map_err(RunFailure::from)
 }
 
 /// The terminal states of every planned task.
-#[expect(
-    clippy::return_and_then,
-    reason = "the success closure is the observable inventory-stage transition"
-)]
+#[cfg(test)]
 fn verified<E>(
     executor: E,
     directory: &Path,
@@ -2096,20 +2776,52 @@ fn verified<E>(
 where
     E: Executor + Sync,
 {
+    verified_for_run(
+        executor,
+        directory,
+        owned,
+        discovery,
+        versions,
+        request,
+        cancellation,
+    )
+    .map_err(RunFailure::into_primary)
+}
+
+/// Builds one default plan while retaining exact inventory-probe evidence.
+#[expect(
+    clippy::return_and_then,
+    reason = "the result chain preserves the probe-source boundary without an uncovered propagation branch"
+)]
+fn verified_for_run<E>(
+    executor: E,
+    directory: &Path,
+    owned: &Path,
+    discovery: &Discovery,
+    versions: &ToolVersions,
+    request: &Request,
+    cancellation: &Cancellation,
+) -> Result<Vec<TaskOutcome>, RunFailure>
+where
+    E: Executor + Sync,
+{
     if discovery.targets().targets().next().is_none() {
         return Ok(Vec::new());
     }
-    inventory(&executor, directory, owned, versions, cancellation).and_then(|inventory| {
-        verified_test(
-            executor,
-            directory,
-            owned,
-            discovery,
-            &inventory,
-            versions,
-            RunControl::new(request, cancellation),
-        )
-    })
+    inventory(&executor, directory, owned, versions, cancellation)
+        .map_err(before_report_probe)
+        .and_then(|inventory| {
+            verified_test(
+                executor,
+                directory,
+                owned,
+                discovery,
+                &inventory,
+                versions,
+                RunControl::new(request, cancellation),
+            )
+            .map_err(RunFailure::from)
+        })
 }
 
 /// The terminal states of a default test plan with captured inventory.
@@ -2770,9 +3482,9 @@ mod tests {
     )]
     mod coverage_tool_versions {
         use super::super::{
-            Error, PrePlanCancellation, PrePlanCancellationCause, build_configuration,
-            configurations, exact_tool_versions, inventory, mutation_tool_versions,
-            preflight_tool_versions, probe_with_capture,
+            Error, PrePlanCancellation, PrePlanCancellationCause, RunFailure, before_report_probe,
+            build_configuration, configurations, exact_tool_versions, inventory,
+            mutation_tool_versions, preflight_tool_versions, probe_with_capture,
         };
         use crate::cli::Mode;
         use crate::model::repository::{ToolName, ToolProbe, ToolVersions};
@@ -2848,7 +3560,10 @@ mod tests {
 
         /// Extracts one exact pre-plan cancellation from the public error.
         fn pre_plan(error: Error) -> PrePlanCancellation {
-            let Error::PrePlanCancelled { failure } = error else {
+            let RunFailure::BeforeReport(source_failure) = before_report_probe(error) else {
+                panic!("the probe refusal must retain source-authored evidence");
+            };
+            let Error::PrePlanCancelled { failure } = source_failure.primary else {
                 panic!("the refusal must retain typed pre-plan cancellation");
             };
             failure
@@ -3477,7 +4192,8 @@ mod tests {
     mod verified_coverage {
         use super::super::{
             CapturedDiscovery, Error, ModeDispatch, PrePlanCancellationCause, Request, RunControl,
-            discovered, dispatch_mode, mode_summary, verified, verified_coverage,
+            RunFailure, before_report, discovered, discovered_for_run, dispatch_mode, mode_summary,
+            verified, verified_coverage,
         };
         use super::coverage_dispatch::versions;
         use super::{CORRECT_CHANGE, LIBRARY, MANIFEST, ORIGINAL_BODY};
@@ -3589,7 +4305,7 @@ mod tests {
             let cancellation = Cancellation::new();
             cancellation.interrupt();
 
-            let error = discovered(
+            let error = discovered_for_run(
                 &git,
                 &ProcessExecutor,
                 repo.path(),
@@ -3599,16 +4315,29 @@ mod tests {
             )
             .expect_err("interruption must close metadata admission");
 
-            assert!(matches!(&error, Error::PrePlanCancelled { .. }));
-            let Error::PrePlanCancelled { failure } = error else {
+            assert!(matches!(&error, RunFailure::BeforeReport(_)));
+            let RunFailure::BeforeReport(failure) = error else {
                 return;
             };
-            assert_eq!(failure.cause(), PrePlanCancellationCause::Interrupt);
+            let Error::PrePlanCancelled {
+                failure: child_cancellation,
+            } = &failure.primary
+            else {
+                return;
+            };
             assert_eq!(
-                failure.request().rendered(),
+                child_cancellation.cause(),
+                PrePlanCancellationCause::Interrupt
+            );
+            assert_eq!(
+                child_cancellation.request().rendered(),
                 "cargo metadata --format-version 1 --no-deps"
             );
-            assert!(failure.child().is_none());
+            assert!(child_cancellation.child().is_none());
+            let report = before_report(&request(Mode::Test), &failure, Vec::new())
+                .expect("metadata cancellation evidence must compose");
+            assert!(report.events.contains("\"stage\":\"metadata\""));
+            assert!(report.events.contains("\"cause\":\"interrupt\""));
         }
 
         /// An empty inventory for an empty target selection.
@@ -3978,23 +4707,37 @@ mod tests {
 
     #[cfg(unix)]
     mod compose_mutation_dispatch {
-        use super::super::{Error, Request, compose_mutation_dispatch, mutation_run};
+        use super::super::{
+            Error, EvidenceFailureCleanup, PrimaryFailureKind, Request, RunFailure, before_report,
+            before_report_listing, before_report_listing_with, compose_mutation_dispatch,
+            compose_mutation_dispatch_for_run, finalize_owned_run_result_with, mutation_error,
+            mutation_run, owned_root,
+        };
         use super::verified_coverage::{
             contract_inventory, inventory, with_changed_discovery, with_empty_discovery,
         };
         use crate::adapters::mutation::{
             Error as MutationError, LISTING_AGGREGATE_LIMIT_BYTES, ListingCancellationCause,
+            ListingKind, cancelled_listing_for_test,
         };
         use crate::cli::Mode;
+        use crate::evidence;
         use crate::failure::FailureClass;
-        use crate::model::repository::{AbsolutePath, ToolName, ToolProbe, ToolVersions};
+        use crate::model::repository::{
+            AbsolutePath, Error as RepositoryError, MAX_PATH_BYTES, RepositoryPath, ToolName,
+            ToolProbe, ToolVersions,
+        };
         use crate::model::task::JobLimit;
-        use crate::process::{Cancellation, ProcessArtifactExecutor};
+        use crate::process::{
+            Cancellation, ChildExecution, ChildRequest, ProcessArtifactExecutor, StdoutCapture,
+            materialize_cancellation_poison,
+        };
         use crate::scheduler::RunnerFailure;
         use core::num::{NonZeroU64, NonZeroUsize};
         use std::fs;
         use std::os::unix::fs::PermissionsExt as _;
         use std::path::Path;
+        use std::thread;
         use tempfile::{TempDir, tempdir};
 
         const LISTING: &str = r#"[{"diff":"patch","file":"src/lib.rs","function":{"function_name":"double","return_type":"-> u64","span":{"start":{"line":3,"column":1},"end":{"line":7,"column":2}}},"genre":"FnValue","name":"src/lib.rs:6:5: replace double -> u64 with 0","package":"witness","replacement":"0","span":{"start":{"line":6,"column":5},"end":{"line":6,"column":26}}}]"#;
@@ -4148,6 +4891,23 @@ fn main() {
             )
             .expect("the concrete artifact executor must open");
             (owned, executor)
+        }
+
+        /// Builds the exact root length for the initial-listing boundary.
+        fn one_over_root() -> AbsolutePath {
+            let mut components = vec!["a".repeat(254); 15];
+            components.push("a".repeat(241));
+            RepositoryPath::parse(&components.join("/"))
+                .map(AbsolutePath::from_relative)
+                .expect("the bounded fixture root must parse")
+        }
+
+        /// Projects the real listing relative path one byte past the bound.
+        fn one_over_listing_output(
+            _actual_root: &AbsolutePath,
+            relative: &RepositoryPath,
+        ) -> Result<AbsolutePath, RepositoryError> {
+            one_over_root().join(relative)
         }
 
         fn incomplete_versions() -> ToolVersions {
@@ -4322,7 +5082,7 @@ fn main() {
                 let cancellation = Cancellation::new();
                 cancellation.interrupt();
 
-                let error = compose_mutation_dispatch(
+                let error = compose_mutation_dispatch_for_run(
                     executor,
                     captured,
                     &contract_inventory(),
@@ -4333,28 +5093,270 @@ fn main() {
                 )
                 .expect_err("listing cancellation must stop before plan sealing");
 
+                assert!(matches!(&error, RunFailure::BeforeReport(_)));
+                let RunFailure::BeforeReport(failure) = error else {
+                    return;
+                };
                 assert!(matches!(
-                    &error,
+                    &failure.primary,
                     Error::Mutation {
                         source: MutationError::Cancelled { .. }
                     }
                 ));
                 if let Error::Mutation {
-                    source: MutationError::Cancelled { failure },
-                } = error
+                    source:
+                        MutationError::Cancelled {
+                            failure: cancellation_failure,
+                        },
+                } = &failure.primary
                 {
-                    assert_eq!(failure.cause(), ListingCancellationCause::Interrupt);
                     assert_eq!(
-                        failure.request().child().rendered(),
+                        cancellation_failure.cause(),
+                        ListingCancellationCause::Interrupt
+                    );
+                    assert_eq!(
+                        cancellation_failure.request().child().rendered(),
                         "cargo mutants --list --json"
                     );
-                    assert!(failure.child().is_none());
-                    assert!(failure.partial().is_none());
-                    assert_eq!(failure.aggregate_used_bytes(), 0);
+                    assert!(cancellation_failure.child().is_none());
+                    assert!(cancellation_failure.partial().is_none());
+                    assert_eq!(cancellation_failure.aggregate_used_bytes(), 0);
                 }
+                let report = before_report(&request(), &failure, Vec::new())
+                    .expect("the listing cancellation evidence must compose");
+                assert!(report.events.contains("\"stage\":\"mutation_listing\""));
+                assert!(report.events.contains("\"listing\":{\"kind\":\"initial\"}"));
+                assert!(
+                    report
+                        .events
+                        .contains("\"state\":{\"kind\":\"before_start\"}")
+                );
+                assert!(report.events.contains("\"aggregate_used_bytes\":0"));
+                assert!(report.events.contains("\"retained_artifacts\":[]"));
                 assert_eq!(
                     fs::read_dir(owned.path())
                         .expect("the owned root must remain readable")
+                        .count(),
+                    0
+                );
+            });
+        }
+
+        #[test]
+        fn projects_each_listing_kind_and_cancellation_cause() {
+            let cases = [
+                (
+                    ListingKind::Initial,
+                    ListingCancellationCause::FailFast,
+                    "\"cause\":\"fail_fast\"",
+                    "\"listing\":{\"kind\":\"initial\"}",
+                ),
+                (
+                    ListingKind::Global,
+                    ListingCancellationCause::Interrupt,
+                    "\"cause\":\"interrupt\"",
+                    "\"listing\":{\"kind\":\"global\"}",
+                ),
+                (
+                    ListingKind::Target { index: 2 },
+                    ListingCancellationCause::Poisoned,
+                    "\"cause\":\"poisoned\"",
+                    "\"listing\":{\"kind\":\"target\",\"target_index\":2}",
+                ),
+            ];
+
+            for (kind, expected_cause, cause_json, listing_json) in cases {
+                let (_owned, executor) = executor(LISTING_AGGREGATE_LIMIT_BYTES);
+                let artifact_request = executor.request(
+                    ChildRequest {
+                        program: "printf".to_owned(),
+                        arguments: vec!["unused".to_owned()],
+                        directory: Path::new("/workspace").to_path_buf(),
+                        environment: Vec::new(),
+                        stdout_capture: StdoutCapture::Diagnostic,
+                    },
+                    RepositoryPath::parse("projection.json")
+                        .expect("the projection path must parse"),
+                    NonZeroU64::new(64).expect("the listing limit must be non-zero"),
+                );
+                let cancellation = Cancellation::new();
+                match expected_cause {
+                    ListingCancellationCause::FailFast => cancellation.request(),
+                    ListingCancellationCause::Interrupt => cancellation.interrupt(),
+                    ListingCancellationCause::Poisoned => {
+                        materialize_cancellation_poison(&cancellation);
+                    }
+                }
+                let execution = executor
+                    .execute_artifact_cancellable(&artifact_request, &cancellation)
+                    .expect("closed admission must retain cancellation evidence");
+                let ChildExecution::Cancelled(cancelled) = execution else {
+                    return;
+                };
+                let source = cancelled_listing_for_test(kind, cancelled, &cancellation);
+                let projected = before_report_listing(source);
+                let RunFailure::BeforeReport(failure) = projected else {
+                    return;
+                };
+                let report = before_report(&request(), &failure, Vec::new())
+                    .expect("the projected listing failure must compose");
+
+                assert!(report.events.contains(cause_json));
+                assert!(report.events.contains(listing_json));
+                assert!(
+                    report
+                        .events
+                        .contains("\"state\":{\"kind\":\"before_start\"}")
+                );
+            }
+        }
+
+        #[test]
+        fn projects_one_started_and_reaped_listing_cancellation() {
+            const ADMISSION_ATTEMPTS: usize = 10_000;
+
+            let (_owned, executor) = executor(LISTING_AGGREGATE_LIMIT_BYTES);
+            let fixture = tempdir().expect("the admitted-listing fixture must exist");
+            let sentinel = fixture.path().join("admitted");
+            let artifact_request = executor.request(
+                ChildRequest {
+                    program: "sh".to_owned(),
+                    arguments: vec![
+                        "-c".to_owned(),
+                        "printf partial; printf admitted > \"$1\"; while :; do :; done".to_owned(),
+                        "listing".to_owned(),
+                        sentinel.display().to_string(),
+                    ],
+                    directory: fixture.path().to_path_buf(),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                },
+                RepositoryPath::parse("started.json").expect("the started-listing path must parse"),
+                NonZeroU64::new(64).expect("the listing limit must be non-zero"),
+            );
+            let cancellation = Cancellation::new();
+
+            let execution = thread::scope(|scope| {
+                let running = scope.spawn(|| {
+                    executor.execute_artifact_cancellable(&artifact_request, &cancellation)
+                });
+                let mut admitted = false;
+                for _attempt in 0..ADMISSION_ATTEMPTS {
+                    if sentinel.exists() {
+                        admitted = true;
+                        break;
+                    }
+                    thread::yield_now();
+                }
+                cancellation.interrupt();
+                let execution = running
+                    .join()
+                    .expect("the admitted listing lifecycle must join");
+                (admitted, execution)
+            });
+            assert!(execution.0, "the listing child must reach admission");
+            let ChildExecution::Cancelled(cancelled) = execution
+                .1
+                .expect("admitted cancellation must retain exact evidence")
+            else {
+                return;
+            };
+            let source = cancelled_listing_for_test(ListingKind::Initial, cancelled, &cancellation);
+            let RunFailure::BeforeReport(failure) = before_report_listing(source) else {
+                return;
+            };
+            let report = before_report(&request(), &failure, Vec::new())
+                .expect("the admitted listing failure must compose");
+
+            assert!(
+                report
+                    .events
+                    .contains("\"state\":{\"child\":{\"completion\"")
+            );
+            assert!(report.events.contains("\"kind\":\"started_and_reaped\""));
+            assert!(report.events.contains("\"written_bytes\":7"));
+        }
+
+        #[test]
+        fn preserves_listing_cancellation_when_its_presentation_path_is_too_long() {
+            with_changed_discovery(|captured, workspace| {
+                let (owned, executor) = executor(LISTING_AGGREGATE_LIMIT_BYTES);
+                let cancellation = Cancellation::new();
+                cancellation.interrupt();
+                let initial_failure = compose_mutation_dispatch_for_run(
+                    executor,
+                    captured,
+                    &contract_inventory(),
+                    &versions(),
+                    workspace,
+                    &request(),
+                    &cancellation,
+                )
+                .expect_err("listing cancellation must stop before plan sealing");
+                assert!(matches!(&initial_failure, RunFailure::BeforeReport(_)));
+                let RunFailure::BeforeReport(initial) = initial_failure else {
+                    return;
+                };
+                assert!(matches!(&initial.primary, Error::Mutation { .. }));
+                let Error::Mutation { source } = initial.primary else {
+                    return;
+                };
+                assert!(matches!(&source, MutationError::Cancelled { .. }));
+                let MutationError::Cancelled {
+                    failure: listing_failure,
+                } = &source
+                else {
+                    return;
+                };
+                assert_eq!(
+                    listing_failure.request().stdout().relative().to_string(),
+                    "mutation/listings/initial.json"
+                );
+                assert_eq!(one_over_root().relative().to_string().len(), 4066);
+                let projected = before_report_listing_with(source, one_over_listing_output);
+                let report_root = owned_root().expect("the report root must build");
+
+                let error = finalize_owned_run_result_with::<()>(
+                    report_root,
+                    Err(projected),
+                    &request(),
+                    TempDir::close,
+                )
+                .expect_err("overbound presentation evidence must fail closed");
+
+                assert!(matches!(&error, Error::EvidenceAfterFailure { .. }));
+                let Error::EvidenceAfterFailure {
+                    failure: evidence_failure,
+                } = &error
+                else {
+                    return;
+                };
+                assert_eq!(
+                    evidence_failure.evidence,
+                    evidence::Error::ArtifactPath {
+                        source: RepositoryError::TooLong {
+                            domain: "path",
+                            limit: MAX_PATH_BYTES,
+                            length: MAX_PATH_BYTES + 1,
+                        },
+                    }
+                );
+                assert!(matches!(
+                    evidence_failure.cleanup,
+                    EvidenceFailureCleanup::Removed
+                ));
+                assert!(matches!(
+                    &evidence_failure.primary.0,
+                    PrimaryFailureKind::Mutation(MutationError::Cancelled {
+                        failure: preserved_listing_failure,
+                    }) if preserved_listing_failure.child().is_none()
+                        && preserved_listing_failure.partial().is_none()
+                        && preserved_listing_failure.aggregate_used_bytes() == 0
+                ));
+                assert!(error.terminal_report().is_none());
+                assert_eq!(
+                    fs::read_dir(owned.path())
+                        .expect("the listing root must remain readable")
                         .count(),
                     0
                 );
@@ -4404,6 +5406,17 @@ fn main() {
 
             assert_eq!(error.class(), source.class);
             assert_eq!(error.to_string(), source.detail.to_string());
+        }
+
+        #[test]
+        fn preserves_mutation_adapter_refusal_identity() {
+            let source = MutationError::ArtifactPath {
+                detail: "refused mutation root".to_owned(),
+            };
+
+            let error = mutation_error(source.clone());
+
+            assert_eq!(error, Error::Mutation { source });
         }
     }
 
@@ -5487,9 +6500,9 @@ fn main() {
         use crate::model::repository::{AbsolutePath, ToolName, ToolVersions, Version};
         use crate::model::task::{Capture, JobLimit, Observation};
         use crate::pipeline::{
-            Error, PrePlanCancellationCause, Report, Request, finalize_owned_result, owned_root,
-            prepared_run_inputs, run, run_cancellable, run_with, run_with_cancellation,
-            run_with_cleanup,
+            Error, PrePlanCancellationCause, PrimaryFailureKind, Report, Request,
+            finalize_owned_result, owned_root, prepared_run_inputs, run, run_cancellable, run_with,
+            run_with_cancellation, run_with_cleanup,
         };
         use crate::process::{
             CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
@@ -6178,7 +7191,13 @@ fn main() {
             let error = run_with(RefusingPreflight, &coverage_request(), repo.path())
                 .expect_err("a refused coverage preflight must stop the invocation");
 
-            assert!(matches!(error, Error::Tooling { .. }));
+            assert!(matches!(&error, Error::ReportedFailure { .. }));
+            let Error::ReportedFailure { failure } = error else {
+                return;
+            };
+            assert_eq!(failure.primary().class(), FailureClass::Tooling);
+            assert!(failure.primary().pre_plan_cancellation().is_none());
+            assert!(failure.report().events.contains("\"stage\":\"probe\""));
         }
 
         #[cfg(unix)]
@@ -6305,6 +7324,9 @@ fn main() {
                 | Error::CleanupUnverified { .. }
                 | Error::CleanupAfterUnverified { .. }
                 | Error::CleanupAfterFailure { .. }
+                | Error::ReportedFailure { .. }
+                | Error::CleanupAfterReportedFailure { .. }
+                | Error::EvidenceAfterFailure { .. }
                 | Error::Directory { .. } => None,
             }
             .expect("the cleanup refusal must retain its terminal report");
@@ -6337,16 +7359,49 @@ fn main() {
             cancellation.interrupt();
 
             let error = run_cancellable(&mutation_request(), repo.path(), &cancellation)
-                .expect_err("pre-plan interruption must return no terminal report");
+                .expect_err("pre-plan interruption must return terminal evidence");
 
-            assert!(matches!(&error, Error::PrePlanCancelled { .. }));
-            if let Error::PrePlanCancelled { failure } = &error {
-                assert_eq!(failure.cause(), PrePlanCancellationCause::Interrupt);
-                assert_eq!(failure.request().rendered(), "rustc --version");
-                assert!(failure.child().is_none());
-            }
+            assert!(matches!(&error, Error::ReportedFailure { .. }));
+            let Error::ReportedFailure { failure } = &error else {
+                return;
+            };
+            let child_cancellation = failure
+                .primary()
+                .pre_plan_cancellation()
+                .expect("the primary must retain exact cancellation evidence");
+            assert_eq!(
+                child_cancellation.cause(),
+                PrePlanCancellationCause::Interrupt
+            );
+            assert_eq!(child_cancellation.request().rendered(), "rustc --version");
+            assert!(child_cancellation.child().is_none());
             assert_eq!(error.class(), FailureClass::Tooling);
-            assert!(error.terminal_report().is_none());
+            let report = error
+                .terminal_report()
+                .expect("the planless interruption must carry one terminal report");
+            assert_eq!(
+                report.events,
+                format!(
+                    "{{\"event\":\"invocation_failure\",\"fail_fast\":false,\
+                     \"failure\":{{\"cause\":\"interrupt\",\"class\":\"tooling\",\
+                     \"detail\":\"the pre-plan child rustc --version was cancelled \
+                     after interruption\",\"kind\":\"child_cancellation\",\
+                     \"request\":{{\"arguments\":[\"--version\"],\"directory\":\
+                     \"{}\",\"environment\":[],\"program\":\"rustc\",\
+                     \"stdout_capture\":\"diagnostic\"}},\"stage\":\"probe\",\
+                     \"state\":{{\"kind\":\"before_start\"}}}},\"jobs\":2,\
+                     \"mode\":\"mutation\",\"phase\":\"pre_plan\",\
+                     \"retained_artifacts\":[],\"schema_version\":3,\
+                     \"selector\":\"HEAD\",\"termination\":\"interrupted\",\
+                     \"verbose\":false}}\n",
+                    repo.path().display()
+                )
+            );
+            assert_eq!(
+                report.summary,
+                "rust-test-isolator: invocation failed before planning\n"
+            );
+            assert_eq!(report.status, ExitStatus::Failed(FailureClass::Tooling));
             assert!(!repo.path().join(".cargo/listing-runs").exists());
             assert!(!repo.path().join(".cargo/outcome-runs").exists());
             assert!(!repo.path().join(".cargo/outcome-requests").exists());
@@ -6366,16 +7421,27 @@ fn main() {
                 repo.path(),
                 &cancellation,
             )
-            .expect_err("pre-plan interruption must return no terminal report");
+            .expect_err("pre-plan interruption must return terminal evidence");
 
-            assert!(matches!(&error, Error::PrePlanCancelled { .. }));
-            if let Error::PrePlanCancelled { failure } = &error {
-                assert_eq!(failure.cause(), PrePlanCancellationCause::Interrupt);
-                assert_eq!(failure.request().rendered(), "rustc --version");
-                assert!(failure.child().is_none());
-            }
+            assert!(matches!(&error, Error::ReportedFailure { .. }));
+            let Error::ReportedFailure { failure } = &error else {
+                return;
+            };
+            let child_cancellation = failure
+                .primary()
+                .pre_plan_cancellation()
+                .expect("the primary must retain exact cancellation evidence");
+            assert_eq!(
+                child_cancellation.cause(),
+                PrePlanCancellationCause::Interrupt
+            );
+            assert_eq!(child_cancellation.request().rendered(), "rustc --version");
+            assert!(child_cancellation.child().is_none());
             assert_eq!(error.class(), FailureClass::Tooling);
-            assert!(error.terminal_report().is_none());
+            assert_eq!(
+                error.terminal_report().map(|report| report.status),
+                Some(ExitStatus::Failed(FailureClass::Tooling))
+            );
             assert!(executor.requests().is_empty());
         }
 
@@ -6618,7 +7684,23 @@ fn main() {
                 .expect("the invalid manifest must be written");
             let metadata = run(&request(), invalid_manifest.path())
                 .expect_err("invalid metadata must refuse the workspace");
-            assert!(matches!(metadata, Error::Workspace { .. }));
+            assert!(matches!(&metadata, Error::ReportedFailure { .. }));
+            let Error::ReportedFailure {
+                failure: metadata_failure,
+            } = &metadata
+            else {
+                return;
+            };
+            assert!(matches!(
+                &metadata_failure.primary().0,
+                PrimaryFailureKind::Workspace(_)
+            ));
+            assert!(
+                metadata_failure
+                    .report()
+                    .events
+                    .contains("\"stage\":\"metadata\"")
+            );
 
             let invalid_graph = packaged(
                 MANIFEST,
@@ -6629,7 +7711,23 @@ fn main() {
                 .expect("the non-Rust change must be written");
             let graph = run(&request(), invalid_graph.path())
                 .expect_err("an overridden module path must refuse the workspace");
-            assert!(matches!(graph, Error::Workspace { .. }));
+            assert!(matches!(&graph, Error::ReportedFailure { .. }));
+            let Error::ReportedFailure {
+                failure: graph_failure,
+            } = &graph
+            else {
+                return;
+            };
+            assert!(matches!(
+                &graph_failure.primary().0,
+                PrimaryFailureKind::Workspace(_)
+            ));
+            assert!(
+                graph_failure
+                    .report()
+                    .events
+                    .contains("\"stage\":\"metadata\"")
+            );
         }
 
         #[test]
@@ -7045,20 +8143,30 @@ fn main() {
     }
 
     mod finalize_owned_result_with {
+        use crate::cli::Mode;
+        use crate::evidence;
         use crate::failure::{ExitStatus, FailureClass};
         use crate::git::{command, snapshot};
+        use crate::model::repository::AbsolutePath;
+        use crate::model::task::JobLimit;
         #[cfg(unix)]
         use crate::pipeline::CleanupRetentionReason;
         use crate::pipeline::{
-            CleanupAfterFailure, CleanupAttempt, CleanupEvidence, CleanupRefusal, Error, OwnedRoot,
-            PrimaryFailure, Report, cleanup_after_unverified_failure, finalize_owned_result_with,
-            finalize_terminal_report, finalized_result, probe_with_capture,
+            BeforeReportFailure, CleanupAfterFailure, CleanupAttempt, CleanupEvidence,
+            CleanupRefusal, Error, EvidenceFailureCleanup, OwnedRoot, PrimaryFailure, Report,
+            ReportedFailure, Request, RunFailure, before_report, before_report_probe,
+            cleanup_after_unverified_failure, finalize_before_report_failure_with,
+            finalize_owned_result_with, finalize_owned_run_result_with,
+            finalize_owned_run_result_with_evidence, finalize_terminal_report, finalized_result,
+            probe_with_capture, reported_before_report_cleanup_failure,
+            reported_before_report_failure,
         };
         #[cfg(unix)]
         use crate::process::OwnedRootRetentionError;
         use crate::process::{Cancellation, ProcessExecutor, StdoutCapture};
         use core::cell::Cell;
         use core::error::{self, Error as _};
+        use core::num::NonZeroUsize;
         use core::ptr;
         #[cfg(unix)]
         use std::fs;
@@ -7162,6 +8270,118 @@ fn main() {
             .expect_err("pre-start cancellation must refuse the child")
         }
 
+        /// The raw caller inputs retained by one taskless report.
+        fn request() -> Request {
+            Request {
+                selector: "HEAD".to_owned(),
+                mode: Mode::Mutation,
+                jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                fail_fast: false,
+                verbose: false,
+            }
+        }
+
+        /// One exact source-authored probe failure.
+        fn before_report_failure() -> RunFailure {
+            before_report_probe(pre_plan_refusal())
+        }
+
+        /// Deterministically refuses terminal evidence composition.
+        fn refuse_evidence(
+            _request: &Request,
+            _failure: &BeforeReportFailure,
+            _retained: Vec<AbsolutePath>,
+        ) -> Result<Report, evidence::Error> {
+            Err(evidence::Error::UnsupportedSchemaVersion {
+                version: "refused by the terminal evidence witness".to_owned(),
+            })
+        }
+
+        /// Refuses one retained path projection without reading the filesystem.
+        fn refuse_retained_path(_path: &Path) -> Result<AbsolutePath, Error> {
+            Err(Error::Directory {
+                directory: "refused retained path".to_owned(),
+            })
+        }
+
+        /// One already-terminal error that cannot become a new primary.
+        fn reported_primary() -> Error {
+            let primary = PrimaryFailure::from_error(Error::Directory {
+                directory: "relative".to_owned(),
+            })
+            .expect("the directory refusal must become a primary");
+            Error::ReportedFailure {
+                failure: Box::new(ReportedFailure {
+                    primary,
+                    report: Report {
+                        events: "{\"event\":\"invocation_failure\"}\n".to_owned(),
+                        summary: "fixture report\n".to_owned(),
+                        status: ExitStatus::Failed(FailureClass::Repository),
+                    },
+                }),
+            }
+        }
+
+        /// Replaces one valid source proof with an already-terminal primary.
+        fn nested_before_report_failure() -> Option<BeforeReportFailure> {
+            let RunFailure::BeforeReport(mut failure) = before_report_failure() else {
+                return None;
+            };
+            failure.primary = reported_primary();
+            Some(*failure)
+        }
+
+        #[test]
+        fn preserves_cleanup_when_retained_path_projection_refuses() {
+            let RunFailure::BeforeReport(failure) = before_report_failure() else {
+                return;
+            };
+            let source = io::Error::new(io::ErrorKind::PermissionDenied, "cleanup refused");
+
+            let error = finalize_before_report_failure_with::<()>(
+                PathBuf::from("relative"),
+                *failure,
+                &request(),
+                CleanupAttempt::Refused {
+                    source,
+                    retention: Ok(()),
+                },
+                before_report,
+                refuse_retained_path,
+            )
+            .expect_err("a refused retained-path projection must preserve cleanup");
+
+            assert!(matches!(error, Error::CleanupAfterFailure { .. }));
+        }
+
+        #[test]
+        fn preserves_already_terminal_primaries_at_both_report_boundaries() {
+            let removed = reported_before_report_failure(
+                nested_before_report_failure()
+                    .expect("the removed fixture must carry source-authored evidence"),
+                &request(),
+                Vec::new(),
+                EvidenceFailureCleanup::Removed,
+                before_report,
+            );
+            let retained = reported_before_report_cleanup_failure(
+                PathBuf::from("/retained"),
+                "cleanup refused".to_owned(),
+                nested_before_report_failure()
+                    .expect("the retained fixture must carry source-authored evidence"),
+                &request(),
+                AbsolutePath::parse("/retained").expect("the retained path must parse"),
+                CleanupRefusal::from_error(&io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "cleanup refused",
+                )),
+                before_report,
+            );
+
+            assert!(matches!(removed, Error::ReportedFailure { .. }));
+            assert!(matches!(retained, Error::ReportedFailure { .. }));
+        }
+
         #[test]
         fn reports_the_exact_refused_path_and_detail() {
             let parent = tempfile::tempdir().expect("the fixture parent must exist");
@@ -7228,6 +8448,150 @@ fn main() {
                 );
             }
             assert!(combined.terminal_report().is_none());
+            assert!(retained_path.exists());
+        }
+
+        #[test]
+        fn reports_one_removed_planless_failure_after_exactly_one_close() {
+            let parent = tempfile::tempdir().expect("the fixture parent must exist");
+            let owned = owned_fixture(parent.path());
+            let path = owned.path().to_path_buf();
+            let calls: Cell<u8> = Cell::new(0);
+
+            let error = finalize_owned_run_result_with::<()>(
+                owned,
+                Err(before_report_failure()),
+                &request(),
+                |root| {
+                    assert_eq!(calls.replace(1), 0);
+                    root.close()
+                },
+            )
+            .expect_err("the primary must retain taskless evidence");
+
+            assert!(matches!(&error, Error::ReportedFailure { .. }));
+            let Error::ReportedFailure { failure } = &error else {
+                return;
+            };
+            assert_eq!(calls.get(), 1);
+            assert!(!path.exists());
+            assert_eq!(failure.primary().class(), FailureClass::Tooling);
+            assert!(failure.report().events.contains("\"stage\":\"probe\""));
+            assert!(
+                failure
+                    .report()
+                    .events
+                    .contains("\"retained_artifacts\":[]")
+            );
+            assert_eq!(error.class(), FailureClass::Tooling);
+            assert_eq!(error.terminal_report(), Some(failure.report()));
+            assert_eq!(error.to_string(), failure.primary().to_string());
+        }
+
+        #[test]
+        fn reports_one_verified_retained_root_before_the_cleanup_diagnostic() {
+            let parent = tempfile::tempdir().expect("the fixture parent must exist");
+            let owned = owned_fixture(parent.path());
+            let path = owned.path().to_path_buf();
+
+            let error = finalize_owned_run_result_with::<()>(
+                owned,
+                Err(before_report_failure()),
+                &request(),
+                refuse_cleanup,
+            )
+            .expect_err("verified retention must report before cleanup refusal");
+
+            assert!(matches!(&error, Error::CleanupAfterReportedFailure { .. }));
+            let Error::CleanupAfterReportedFailure { failure } = &error else {
+                return;
+            };
+            assert_eq!(failure.primary().class(), FailureClass::Tooling);
+            assert_eq!(
+                failure.report().status,
+                ExitStatus::Failed(FailureClass::Repository)
+            );
+            assert_eq!(
+                failure
+                    .report()
+                    .events
+                    .matches(&path.display().to_string())
+                    .count(),
+                1
+            );
+            assert_eq!(error.terminal_report(), Some(failure.report()));
+            assert!(error.to_string().contains("also could not be removed"));
+            assert!(error.source().is_some());
+            assert!(path.exists());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn withholds_a_report_when_cleanup_cannot_prove_retention() {
+            let parent = tempfile::tempdir().expect("the fixture parent must exist");
+            let owned = owned_fixture(parent.path());
+            let path = owned.path().to_path_buf();
+
+            let error = finalize_owned_run_result_with::<()>(
+                owned,
+                Err(before_report_failure()),
+                &request(),
+                delete_then_refuse_cleanup,
+            )
+            .expect_err("unverified cleanup must fail without partial evidence");
+
+            assert!(matches!(error, Error::CleanupAfterUnverified { .. }));
+            assert!(error.terminal_report().is_none());
+            assert!(!error.to_string().contains(&path.display().to_string()));
+            assert!(!path.exists());
+        }
+
+        #[test]
+        fn withholds_partial_evidence_when_composition_refuses() {
+            let parent = tempfile::tempdir().expect("the fixture parent must exist");
+            let removed_owned = owned_fixture(parent.path());
+            let removed_path = removed_owned.path().to_path_buf();
+
+            let removed = finalize_owned_run_result_with_evidence::<()>(
+                removed_owned,
+                Err(before_report_failure()),
+                &request(),
+                TempDir::close,
+                refuse_evidence,
+            )
+            .expect_err("evidence refusal must retain the primary");
+
+            assert!(matches!(removed, Error::EvidenceAfterFailure { .. }));
+            assert_eq!(removed.class(), FailureClass::Tooling);
+            assert!(
+                removed
+                    .to_string()
+                    .contains("terminal evidence could not be composed")
+            );
+            assert!(removed.source().is_some());
+            assert!(removed.terminal_report().is_none());
+            assert!(!removed_path.exists());
+
+            let retained_owned = owned_fixture(parent.path());
+            let retained_path = retained_owned.path().to_path_buf();
+            let retained = finalize_owned_run_result_with_evidence::<()>(
+                retained_owned,
+                Err(before_report_failure()),
+                &request(),
+                refuse_cleanup,
+                refuse_evidence,
+            )
+            .expect_err("cleanup and evidence refusals must remain path-free");
+
+            assert!(matches!(retained, Error::EvidenceAfterFailure { .. }));
+            assert_eq!(retained.class(), FailureClass::Repository);
+            assert!(retained.source().is_some());
+            assert!(retained.terminal_report().is_none());
+            assert!(
+                !retained
+                    .to_string()
+                    .contains(&retained_path.display().to_string())
+            );
             assert!(retained_path.exists());
         }
 

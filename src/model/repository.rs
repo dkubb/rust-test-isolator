@@ -45,6 +45,7 @@
     reason = "ARCHITECTURE Section 4.1 names these types; the model keeps the documented spelling"
 )]
 
+use core::convert::identity;
 use core::error;
 use core::fmt;
 use core::iter;
@@ -444,6 +445,40 @@ impl AbsolutePath {
     #[must_use]
     pub const fn relative(&self) -> &RepositoryPath {
         &self.0
+    }
+
+    /// Appends one validated relative path without reparsing lexical text.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the composed path is longer than
+    /// [`MAX_PATH_BYTES`].
+    #[inline]
+    #[expect(
+        clippy::single_call_fn,
+        reason = "the sole listing-evidence caller preserves the path proof across modules"
+    )]
+    pub(crate) fn join(&self, relative: &RepositoryPath) -> Result<Self, Error> {
+        let root_length = self.0.to_string().len();
+        let relative_length = relative.to_string().len();
+        let length = root_length
+            .checked_add(1)
+            .and_then(|length| length.checked_add(relative_length))
+            .map_or(usize::MAX, identity);
+        if length > MAX_PATH_BYTES {
+            return Err(Error::TooLong {
+                domain: "path",
+                limit: MAX_PATH_BYTES,
+                length,
+            });
+        }
+        let mut tail = self.0.tail.clone();
+        tail.push(relative.head.clone());
+        tail.extend(relative.tail.iter().cloned());
+        Ok(Self(RepositoryPath {
+            head: self.0.head.clone(),
+            tail,
+        }))
     }
 
     /// Whether this path lies at or below `prefix`.
@@ -1744,6 +1779,48 @@ mod tests {
             let path = AbsolutePath::from_relative(relative);
 
             assert_eq!(path.to_string(), "/home/user/repo");
+        }
+    }
+
+    /// The `AbsolutePath::join` contract.
+    mod absolute_path_join {
+        use crate::model::repository::{AbsolutePath, Error, MAX_PATH_BYTES, RepositoryPath};
+
+        /// Builds one canonical path with sixteen full fixture components.
+        fn relative(final_length: usize) -> RepositoryPath {
+            let mut components = vec!["a".repeat(254); 16];
+            components.push("a".repeat(final_length));
+            RepositoryPath::parse(&components.join("/"))
+                .expect("the bounded fixture path must parse")
+        }
+
+        #[test]
+        fn accepts_an_aggregate_path_at_the_exact_limit() {
+            let root = AbsolutePath::parse("/a").expect("the root must parse");
+            let relative = relative(14);
+
+            let joined = root
+                .join(&relative)
+                .expect("the exact aggregate path limit must compose");
+
+            assert_eq!(joined.relative().to_string().len(), MAX_PATH_BYTES);
+        }
+
+        #[test]
+        fn rejects_an_aggregate_path_one_byte_past_the_limit() {
+            let root = AbsolutePath::parse("/a").expect("the root must parse");
+            let relative = relative(15);
+
+            let result = root.join(&relative);
+
+            assert_eq!(
+                result,
+                Err(Error::TooLong {
+                    domain: "path",
+                    limit: MAX_PATH_BYTES,
+                    length: MAX_PATH_BYTES + 1,
+                })
+            );
         }
     }
 

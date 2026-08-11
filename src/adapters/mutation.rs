@@ -28,10 +28,11 @@ use crate::plan::{MutationPlan, task_root_name};
 #[cfg(test)]
 use crate::process::default_execute_artifact_cancellable;
 use crate::process::{
-    self, ArtifactCancellation, ArtifactExecutor, ArtifactRequest, ArtifactResult, Cancellation,
-    CancellationCause, CancellationSnapshot, ChildExecution, ChildRequest, ChildResult, Completion,
-    GeneratedArtifactCancellation, GeneratedArtifactRequest, GeneratedArtifactResult,
-    OwnedArtifactPath, PartialArtifact, ProcessArtifactExecutor, StdoutCapture, cargo_environment,
+    self, ArtifactCancellation, ArtifactCancellationEvidence, ArtifactExecutor, ArtifactRequest,
+    ArtifactResult, Cancellation, CancellationCause, CancellationSnapshot, ChildExecution,
+    ChildRequest, ChildResult, Completion, GeneratedArtifactCancellation, GeneratedArtifactRequest,
+    GeneratedArtifactResult, OwnedArtifactPath, PartialArtifact, ProcessArtifactExecutor,
+    StdoutCapture, cargo_environment,
 };
 use crate::scheduler::{RunnerFailure, TaskRunner, run_all_with_cancellation};
 use core::error;
@@ -98,10 +99,25 @@ impl fmt::Display for ListingCancellationCause {
 /// charge without gaining descriptor, root-token, or construction authority.
 #[derive(Debug, Clone)]
 pub struct ListingCancellation {
+    /// The deterministic listing phase that owned this request.
+    kind: ListingKind,
     /// The exact cause observed immediately after lifecycle finalization.
     cause: ListingCancellationCause,
     /// The sole process-owned streamed cancellation evidence.
     evidence: Arc<ArtifactCancellation>,
+}
+
+/// One constructively paired mutation-listing cancellation state.
+pub(crate) enum ListingCancellationState<'evidence> {
+    /// Cancellation closed admission before the listing child started.
+    BeforeStart,
+    /// The listing child was reaped with its descriptor-authorized prefix.
+    StartedAndReaped {
+        /// The exact constructively reaped child evidence.
+        child: &'evidence ChildResult,
+        /// The descriptor-authorized committed stdout prefix.
+        partial: &'evidence PartialArtifact,
+    },
 }
 
 impl ListingCancellation {
@@ -110,7 +126,11 @@ impl ListingCancellation {
         clippy::unreachable,
         reason = "a cancelled artifact constructively proves closed cancellation"
     )]
-    fn new(evidence: ArtifactCancellation, snapshot: CancellationSnapshot) -> Self {
+    fn new(
+        kind: ListingKind,
+        evidence: ArtifactCancellation,
+        snapshot: CancellationSnapshot,
+    ) -> Self {
         let cause = match snapshot {
             CancellationSnapshot::Requested(CancellationCause::FailFast) => {
                 ListingCancellationCause::FailFast
@@ -124,9 +144,17 @@ impl ListingCancellation {
             }
         };
         Self {
+            kind,
             cause,
             evidence: Arc::new(evidence),
         }
+    }
+
+    /// The exact listing phase that owned this cancellation.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn kind(&self) -> ListingKind {
+        self.kind
     }
 
     /// The exact typed cause observed for this cancellation.
@@ -157,11 +185,33 @@ impl ListingCancellation {
         self.evidence.partial()
     }
 
+    /// Borrows the sole constructively paired cancellation state.
+    pub(crate) fn state(&self) -> ListingCancellationState<'_> {
+        match self.evidence.evidence() {
+            ArtifactCancellationEvidence::BeforeStart => ListingCancellationState::BeforeStart,
+            ArtifactCancellationEvidence::StartedAndReaped { child, partial } => {
+                ListingCancellationState::StartedAndReaped { child, partial }
+            }
+        }
+    }
+
     /// The aggregate charge retained after cancellation finalization.
     #[inline]
     #[must_use]
     pub fn aggregate_used_bytes(&self) -> u64 {
         self.evidence.aggregate_used_bytes()
+    }
+}
+
+/// Constructs one source-authored listing cancellation for owner-local tests.
+#[cfg(test)]
+pub(crate) fn cancelled_listing_for_test(
+    kind: ListingKind,
+    evidence: ArtifactCancellation,
+    cancellation: &Cancellation,
+) -> Error {
+    Error::Cancelled {
+        failure: ListingCancellation::new(kind, evidence, cancellation.snapshot()),
     }
 }
 
@@ -172,7 +222,9 @@ impl ListingCancellation {
 impl PartialEq for ListingCancellation {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.cause == other.cause && Arc::ptr_eq(&self.evidence, &other.evidence)
+        self.kind == other.kind
+            && self.cause == other.cause
+            && Arc::ptr_eq(&self.evidence, &other.evidence)
     }
 }
 
@@ -1830,7 +1882,7 @@ pub fn attribute(
 
 /// The closed deterministic artifact name for one listing phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ListingKind {
+pub(crate) enum ListingKind {
     Initial,
     Global,
     Target { index: u32 },
@@ -2255,6 +2307,7 @@ fn acquire_with(
     acquire_with_cancellation(
         executor,
         child,
+        ListingKind::Initial,
         artifact_result,
         limit_result,
         &Cancellation::new(),
@@ -2271,6 +2324,7 @@ fn acquire_cancellable(
     acquire_with_cancellation(
         executor,
         child,
+        kind,
         kind.relative(),
         listing_limit(LISTING_ARTIFACT_LIMIT_BYTES),
         cancellation,
@@ -2281,6 +2335,7 @@ fn acquire_cancellable(
 fn acquire_with_cancellation(
     executor: &dyn ListingExecutor,
     child: ChildRequest,
+    kind: ListingKind,
     artifact_result: Result<RepositoryPath, Error>,
     limit_result: Result<NonZeroU64, Error>,
     cancellation: &Cancellation,
@@ -2302,7 +2357,7 @@ fn acquire_with_cancellation(
         ChildExecution::Completed(result) => result,
         ChildExecution::Cancelled(cancelled) => {
             return Err(Error::Cancelled {
-                failure: ListingCancellation::new(cancelled, cancellation.snapshot()),
+                failure: ListingCancellation::new(kind, cancelled, cancellation.snapshot()),
             });
         }
     };
@@ -4300,7 +4355,11 @@ mod tests {
         let evidence = Arc::try_unwrap(failure.evidence)
             .expect("the unshared cancellation evidence must unwrap");
 
-        let _invalid = super::ListingCancellation::new(evidence, CancellationSnapshot::Open);
+        let _invalid = super::ListingCancellation::new(
+            super::ListingKind::Initial,
+            evidence,
+            CancellationSnapshot::Open,
+        );
     }
 
     fn tree() -> ObjectId {
