@@ -57,6 +57,8 @@ use core::num::{NonZeroU8, NonZeroU64};
 use core::panic::AssertUnwindSafe;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
+#[cfg(test)]
+use std::fs;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::panic::{catch_unwind, resume_unwind};
@@ -82,6 +84,27 @@ use std::os::fd::{AsFd, BorrowedFd};
 
 /// The exit code of a child that succeeded.
 const SUCCESS_CODE: i32 = 0;
+
+/// Waits for one complete positive process identity or releases its waiter.
+#[cfg(test)]
+pub(crate) fn wait_for_process_identity(
+    sentinel: &Path,
+    release: &Path,
+    attempts: usize,
+) -> io::Result<Option<String>> {
+    for _attempt in 0..attempts {
+        if let Ok(identity) = fs::read_to_string(sentinel)
+            && identity
+                .parse::<u32>()
+                .is_ok_and(|process_id| process_id > 0)
+        {
+            return Ok(Some(identity));
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    fs::write(release, b"release")?;
+    Ok(None)
+}
 
 /// The exact owner-only mode of an artifact directory.
 #[cfg(unix)]
@@ -1413,6 +1436,23 @@ impl<'root> PreparedArtifactParent<'root> {
         ))
     }
 
+    /// Opens an optional generated leaf through injectable descriptor operations.
+    fn open_optional_generated_leaf_with(
+        &self,
+        operations: &mut dyn GeneratedArtifactOperations,
+    ) -> Result<Option<(File, GeneratedArtifactSnapshot)>, ArtifactCause> {
+        let leaf = &self.leaf;
+        operations.revalidate(self)?;
+        match operations.inspect_leaf(self.current_parent(), leaf) {
+            Err(Errno::NOENT) => Ok(None),
+            Ok(_stat) => self.open_generated_leaf_with(operations).map(Some),
+            Err(source) => Err(ArtifactCause::Io {
+                operation: "inspect generated artifact leaf",
+                detail: source.to_string(),
+            }),
+        }
+    }
+
     /// Opens or creates one no-follow parent and binds its stable identity.
     fn open_or_create_parent(&mut self, segment: &str) -> Result<(), ArtifactCause> {
         self.open_or_create_parent_with_transition(segment, &mut |_| {})
@@ -1851,6 +1891,36 @@ impl StartedGeneratedParent<'_> {
             return Ok(());
         };
         self.prepared.open_generated_parent(&segment)
+    }
+
+    /// Opens an optional child-created parent after cancellation.
+    fn open_optional_child_parent(&mut self) -> Result<bool, ArtifactCause> {
+        self.open_optional_child_parent_with(&mut |parent, child, flags| {
+            statat(parent, child, flags)
+        })
+    }
+
+    /// Opens an optional delegated parent through injectable inspection.
+    fn open_optional_child_parent_with(
+        &mut self,
+        inspect: &mut dyn FnMut(BorrowedFd<'_>, &str, AtFlags) -> Result<Stat, Errno>,
+    ) -> Result<bool, ArtifactCause> {
+        let Some(segment) = self.child_parent.take() else {
+            return Ok(true);
+        };
+        self.prepared.revalidate_authorities()?;
+        match inspect(
+            self.prepared.current_parent(),
+            &segment,
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Err(Errno::NOENT) => Ok(false),
+            Ok(_stat) => self.prepared.open_generated_parent(&segment).map(|()| true),
+            Err(source) => Err(ArtifactCause::Io {
+                operation: "inspect optional child-created artifact parent",
+                detail: source.to_string(),
+            }),
+        }
     }
 }
 
@@ -2883,13 +2953,6 @@ pub(crate) struct GeneratedArtifactCancellation {
     /// The exact cancellation transition reached by this request.
     state: GeneratedArtifactCancellationState,
     /// The executor's exact aggregate charge at the cancellation event.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the active-child successor will publish this retained event evidence"
-        )
-    )]
     aggregate_used_bytes: u64,
 }
 
@@ -2898,22 +2961,43 @@ pub(crate) struct GeneratedArtifactCancellation {
 enum GeneratedArtifactCancellationState {
     /// Cancellation consumed the request before its child started.
     BeforeStart,
-    /// The admitted child started and was constructively reaped by a test
-    /// lifecycle seam; production construction belongs to the next atom.
-    #[cfg(test)]
+    /// The admitted child started and was constructively reaped.
+    #[cfg(any(test, unix))]
     StartedAndReaped(Box<StartedGeneratedCancellation>),
 }
 
 /// Exact evidence retained after a generated child was reaped.
-#[cfg(test)]
+#[cfg(any(test, unix))]
 #[derive(Debug)]
 struct StartedGeneratedCancellation {
     /// The exact reaped child evidence.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the private carrier retains exact reaped evidence through projection"
+        )
+    )]
     child: ChildResult,
-    /// A verified partial artifact, absent when the child created none.
-    partial: Option<PartialArtifact>,
-    /// Bytes independently reported written by the injected lifecycle.
-    written_bytes: u64,
+    /// A descriptor-authorized partial, absent when the child created none.
+    partial: Option<RetainedPartialArtifact>,
+}
+
+/// One verified incomplete generated artifact with retained read authority.
+#[cfg(any(test, unix))]
+#[derive(Debug)]
+struct RetainedPartialArtifact {
+    /// The root-bound path and exact byte count.
+    evidence: PartialArtifact,
+    /// The verified descriptor retained at reader offset zero.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "retaining the descriptor preserves authority until evidence is dropped"
+        )
+    )]
+    reader: File,
 }
 
 impl GeneratedArtifactCancellation {
@@ -2935,34 +3019,58 @@ impl GeneratedArtifactCancellation {
     #[inline]
     #[must_use]
     #[cfg(test)]
+    #[expect(
+        clippy::expect_used,
+        reason = "the test-only constructor requires an infallible retained descriptor witness"
+    )]
     pub(crate) fn started_and_reaped(
         request: GeneratedArtifactRequest,
         child: ChildResult,
-        partial: Option<PartialArtifact>,
+        partial_artifact: Option<PartialArtifact>,
         written_bytes: u64,
         aggregate_used_bytes: u64,
         cancellation: &Cancellation,
     ) -> Option<Self> {
         if !request.consume()
             || !cancellation.requested()
-            || partial.as_ref().is_some_and(|artifact| {
+            || partial_artifact.as_ref().is_some_and(|artifact| {
                 artifact.path != *request.output() || artifact.total_bytes > aggregate_used_bytes
             })
-            || partial.as_ref().map_or(0, PartialArtifact::total_bytes) != written_bytes
+            || partial_artifact
+                .as_ref()
+                .map_or(0, PartialArtifact::total_bytes)
+                != written_bytes
         {
             return None;
         }
-        Some(Self {
+        let retained_partial = partial_artifact.map(|evidence| RetainedPartialArtifact {
+            evidence,
+            reader: tempfile::tempfile()
+                .expect("the injected retained partial descriptor must open"),
+        });
+        Some(Self::from_reaped(
+            request,
+            child,
+            retained_partial,
+            aggregate_used_bytes,
+        ))
+    }
+
+    /// Binds one constructively reaped child to its verified partial state.
+    #[cfg(any(test, unix))]
+    fn from_reaped(
+        request: GeneratedArtifactRequest,
+        child: ChildResult,
+        partial: Option<RetainedPartialArtifact>,
+        aggregate_used_bytes: u64,
+    ) -> Self {
+        Self {
             request,
             state: GeneratedArtifactCancellationState::StartedAndReaped(Box::new(
-                StartedGeneratedCancellation {
-                    child,
-                    partial,
-                    written_bytes,
-                },
+                StartedGeneratedCancellation { child, partial },
             )),
             aggregate_used_bytes,
-        })
+        }
     }
 
     /// The exact consumed generated request.
@@ -2979,12 +3087,11 @@ impl GeneratedArtifactCancellation {
         executor.owns(self.request.output())
             && match &self.state {
                 GeneratedArtifactCancellationState::BeforeStart => true,
-                #[cfg(test)]
+                #[cfg(any(test, unix))]
                 GeneratedArtifactCancellationState::StartedAndReaped(evidence) => {
                     evidence.partial.as_ref().is_none_or(|artifact| {
-                        artifact.path == *self.request.output()
-                            && artifact.total_bytes == evidence.written_bytes
-                            && evidence.written_bytes <= self.aggregate_used_bytes
+                        artifact.evidence.path == *self.request.output()
+                            && artifact.evidence.total_bytes <= self.aggregate_used_bytes
                     })
                 }
             }
@@ -2997,7 +3104,6 @@ impl GeneratedArtifactCancellation {
     pub(crate) const fn child(&self) -> Option<&ChildResult> {
         match &self.state {
             GeneratedArtifactCancellationState::BeforeStart => None,
-            #[cfg(test)]
             GeneratedArtifactCancellationState::StartedAndReaped(evidence) => Some(&evidence.child),
         }
     }
@@ -3006,12 +3112,24 @@ impl GeneratedArtifactCancellation {
     #[inline]
     #[must_use]
     #[cfg(test)]
-    pub(crate) const fn partial(&self) -> Option<&PartialArtifact> {
+    pub(crate) fn partial(&self) -> Option<&PartialArtifact> {
         match &self.state {
             GeneratedArtifactCancellationState::BeforeStart => None,
-            #[cfg(test)]
             GeneratedArtifactCancellationState::StartedAndReaped(evidence) => {
-                evidence.partial.as_ref()
+                evidence.partial.as_ref().map(|artifact| &artifact.evidence)
+            }
+        }
+    }
+
+    /// The retained partial descriptor, absent before start or without a leaf.
+    #[inline]
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn partial_reader(&self) -> Option<&File> {
+        match &self.state {
+            GeneratedArtifactCancellationState::BeforeStart => None,
+            GeneratedArtifactCancellationState::StartedAndReaped(evidence) => {
+                evidence.partial.as_ref().map(|artifact| &artifact.reader)
             }
         }
     }
@@ -3318,6 +3436,35 @@ impl ProcessArtifactExecutor {
         cargo_environment(&PathBuf::from(self.root.path.to_string()).join("target"))
     }
 
+    /// Consumes and validates one exact generated cancellation request.
+    #[cfg(unix)]
+    fn validate_generated_cancellation_request(
+        &self,
+        request: &GeneratedArtifactRequest,
+    ) -> Result<OwnedArtifactPath, Error> {
+        if !request.consume() {
+            return Err(generated_artifact_setup_error(
+                request,
+                ArtifactCause::ConsumedRequest {
+                    path: request.output().path().to_path_buf(),
+                },
+            ));
+        }
+        if !self.root.owns(request.output()) {
+            return Err(generated_artifact_setup_error(
+                request,
+                ArtifactCause::ForeignRoot {
+                    expected: PathBuf::from(self.root.path.to_string()),
+                    actual: PathBuf::from(request.output().root().to_string()),
+                },
+            ));
+        }
+        self.root
+            .revalidate_root()
+            .map_err(|cause| generated_artifact_setup_error(request, cause))?;
+        Ok(request.output().clone())
+    }
+
     /// Opens one invocation-owned artifact root and starts an empty budget.
     ///
     /// # Errors
@@ -3404,9 +3551,9 @@ impl ProcessArtifactExecutor {
 
     /// Runs one generated request while preserving exact cancellation evidence.
     ///
-    /// This contract atom prevents a new child start after cancellation. A
-    /// real child admitted before cancellation still runs to natural
-    /// completion until the owned-process successor installs notification.
+    /// Registration precedes setup and spawn. Cancellation of an admitted
+    /// child uses the sole owned lifecycle to stop, reap, join both drains,
+    /// and retain any descriptor-authorized partial artifact.
     ///
     /// # Errors
     ///
@@ -3416,38 +3563,85 @@ impl ProcessArtifactExecutor {
     /// mutating the aggregate budget.
     #[cfg(unix)]
     #[inline]
+    #[expect(
+        clippy::return_and_then,
+        reason = "the success closure retains generated-parent authority through finalization"
+    )]
     pub(crate) fn execute_generated_cancellable(
         &self,
         request: GeneratedArtifactRequest,
         cancellation: &Cancellation,
     ) -> Result<ChildExecution<GeneratedArtifactResult, GeneratedArtifactCancellation>, Error> {
-        if !cancellation.requested() {
-            return self
-                .execute_generated(request)
-                .map(ChildExecution::Completed);
-        }
-        if !request.consume() {
-            return Err(generated_artifact_setup_error(
-                &request,
-                ArtifactCause::ConsumedRequest {
-                    path: request.output().path().to_path_buf(),
-                },
+        let output = self.validate_generated_cancellation_request(&request)?;
+        let (sender, receiver) = mpsc::channel::<DrainMessage>();
+        let admission = cancellation.admit(sender.clone(), || {
+            let (prepared, child_parent) = self
+                .root
+                .prepare_generated(&output, request.parent)
+                .map_err(|cause| generated_artifact_setup_error(&request, cause))?;
+            let child = match spawn_child(request.child()) {
+                Ok(child) => child,
+                Err(cause) => {
+                    return Err(finish_generated_never_started(
+                        prepared,
+                        request.clone(),
+                        cause,
+                    ));
+                }
+            };
+            Ok::<_, Error>((
+                child,
+                prepared.commit_started_with_child_parent(child_parent),
+            ))
+        })?;
+        let CancellationAdmission::Started {
+            started: (mut child, mut started_parent),
+            registration: _registration,
+        } = admission
+        else {
+            return Ok(ChildExecution::Cancelled(
+                GeneratedArtifactCancellation::before_start(request, self.used_bytes()),
             ));
-        }
-        if !self.root.owns(request.output()) {
-            return Err(generated_artifact_setup_error(
-                &request,
-                ArtifactCause::ForeignRoot {
-                    expected: PathBuf::from(self.root.path.to_string()),
-                    actual: PathBuf::from(request.output().root().to_string()),
-                },
-            ));
-        }
-        finish_generated_prestart_cancellation(
-            request,
-            self.used_bytes(),
-            self.root.revalidate_root(),
-        )
+        };
+        let drained =
+            drain_cancellable_captured_child(&mut child, request.child(), sender, &receiver);
+        finish_generated_cancellable_drain(&request, drained).and_then(|(result, resolution)| {
+            match resolution {
+                ChildResolution::Completed => {
+                    let artifact = finish_generated_artifact(
+                        &mut started_parent,
+                        &output,
+                        request.limit(),
+                        &self.budget,
+                    )
+                    .map_err(|cause| generated_artifact_error(&request, cause, &result))?;
+                    drop(started_parent);
+                    Ok(ChildExecution::Completed(GeneratedArtifactResult {
+                        request,
+                        child: result,
+                        artifact,
+                    }))
+                }
+                ChildResolution::Cancelled => {
+                    let partial = finish_cancelled_generated_artifact(
+                        &mut started_parent,
+                        &output,
+                        request.limit(),
+                        &self.budget,
+                    )
+                    .map_err(|cause| generated_artifact_error(&request, cause, &result))?;
+                    drop(started_parent);
+                    Ok(ChildExecution::Cancelled(
+                        GeneratedArtifactCancellation::from_reaped(
+                            request,
+                            result,
+                            partial,
+                            self.used_bytes(),
+                        ),
+                    ))
+                }
+            }
+        })
     }
 
     /// Runs one generated-artifact child and reopens its exact output through
@@ -3554,22 +3748,6 @@ impl ProcessArtifactExecutor {
         self.execute_generated(request)
             .map(ChildExecution::Completed)
     }
-}
-
-/// Finishes one consumed generated request after root revalidation.
-fn finish_generated_prestart_cancellation(
-    request: GeneratedArtifactRequest,
-    aggregate_used_bytes: u64,
-    revalidated: Result<(), ArtifactCause>,
-) -> Result<ChildExecution<GeneratedArtifactResult, GeneratedArtifactCancellation>, Error> {
-    revalidated
-        .map_err(|cause| generated_artifact_setup_error(&request, cause))
-        .map(|()| {
-            ChildExecution::Cancelled(GeneratedArtifactCancellation::before_start(
-                request,
-                aggregate_used_bytes,
-            ))
-        })
 }
 
 impl Executor for ProcessArtifactExecutor {
@@ -3714,7 +3892,74 @@ fn finish_generated_artifact_with_operations(
     operations: &mut dyn GeneratedArtifactOperations,
 ) -> Result<CompleteArtifact, ArtifactCause> {
     prepared.open_child_parent()?;
-    let (mut file, snapshot) = prepared.prepared.open_generated_leaf_with(operations)?;
+    let (opened_file, snapshot) = prepared.prepared.open_generated_leaf_with(operations)?;
+    let (verified_file, total_bytes) = verify_opened_generated_artifact_with_operations(
+        prepared,
+        output,
+        limit,
+        budget,
+        (opened_file, snapshot),
+        transition,
+        operations,
+    )?;
+    Ok(CompleteArtifact::new(
+        output.clone(),
+        total_bytes,
+        verified_file,
+    ))
+}
+
+/// Verifies and retains a cancelled child's optional generated prefix.
+#[cfg(unix)]
+#[expect(
+    clippy::return_and_then,
+    reason = "the success closure keeps descriptor operations affine through verification"
+)]
+fn finish_cancelled_generated_artifact(
+    prepared: &mut StartedGeneratedParent<'_>,
+    output: &OwnedArtifactPath,
+    limit: NonZeroU64,
+    budget: &ArtifactBudget,
+) -> Result<Option<RetainedPartialArtifact>, ArtifactCause> {
+    let mut operations = SystemGeneratedArtifactOperations;
+    if !prepared.open_optional_child_parent()? {
+        return Ok(None);
+    }
+    prepared
+        .prepared
+        .open_optional_generated_leaf_with(&mut operations)
+        .and_then(|opened| {
+            let Some((opened_file, snapshot)) = opened else {
+                return Ok(None);
+            };
+            let (verified_file, total_bytes) = verify_opened_generated_artifact_with_operations(
+                prepared,
+                output,
+                limit,
+                budget,
+                (opened_file, snapshot),
+                Box::new(|_file| {}),
+                &mut operations,
+            )?;
+            Ok(Some(RetainedPartialArtifact {
+                evidence: PartialArtifact::new(output.clone(), total_bytes),
+                reader: verified_file,
+            }))
+        })
+}
+
+/// Revalidates one opened generated descriptor and commits its exact charge.
+#[cfg(unix)]
+fn verify_opened_generated_artifact_with_operations(
+    prepared: &StartedGeneratedParent<'_>,
+    output: &OwnedArtifactPath,
+    limit: NonZeroU64,
+    budget: &ArtifactBudget,
+    opened: (File, GeneratedArtifactSnapshot),
+    transition: Box<dyn FnOnce(&mut File) + '_>,
+    operations: &mut dyn GeneratedArtifactOperations,
+) -> Result<(File, u64), ArtifactCause> {
+    let (mut file, snapshot) = opened;
     if snapshot.total_bytes > limit.get() {
         return Err(ArtifactCause::Limit {
             limit: limit.get(),
@@ -3753,11 +3998,7 @@ fn finish_generated_artifact_with_operations(
             detail: source.to_string(),
         })?;
     reservation.commit(snapshot.total_bytes);
-    Ok(CompleteArtifact::new(
-        output.clone(),
-        snapshot.total_bytes,
-        file,
-    ))
+    Ok((file, snapshot.total_bytes))
 }
 
 /// One successfully streamed artifact and its still-open authority.
@@ -4208,6 +4449,43 @@ fn process_child_pipes(
     pipes: Result<(ChildStdout, ChildStderr), LifecycleFailure>,
 ) -> Result<(ChildStdout, ChildStderr), Error> {
     pipes.map_err(|failure| lifecycle_error(request, failure))
+}
+
+/// Projects one generated child's owned drain into exact reaped evidence.
+fn finish_generated_cancellable_drain(
+    request: &GeneratedArtifactRequest,
+    drained: Result<OwnedChildDrain, LifecycleFailure>,
+) -> Result<(ChildResult, ChildResolution), Error> {
+    let owned = drained.map_err(|failure| {
+        generated_artifact_child_error(
+            request.clone(),
+            ordinary_lifecycle_failure(request.child(), failure),
+        )
+    })?;
+    let result = finish_captured_child(request.child(), owned.drained)
+        .map_err(|cause| generated_artifact_child_error(request.clone(), cause))?;
+    Ok((result, owned.resolution))
+}
+
+/// Runs one admitted captured child through the sole owned lifecycle.
+fn drain_cancellable_captured_child(
+    child: &mut Child,
+    request: &ChildRequest,
+    sender: mpsc::Sender<DrainMessage>,
+    receiver: &mpsc::Receiver<DrainMessage>,
+) -> Result<OwnedChildDrain, LifecycleFailure> {
+    let (stdout_pipe, stderr_pipe) = take_pipes(child)?;
+    Ok(drain_owned_child_with_notices(
+        child,
+        stdout_pipe,
+        stderr_pipe,
+        move |stdout_reader, _notifier| {
+            drain_capture_with_limit(stdout_reader, request.stdout_capture.limit())
+        },
+        |stderr_reader, _notifier| drain_capture(stderr_reader),
+        sender,
+        receiver,
+    ))
 }
 
 /// Whether an exact configured child never started or became quiescent.
@@ -7569,29 +7847,36 @@ mod tests {
         use super::request;
         use crate::failure::FailureClass;
         use crate::model::repository::{AbsolutePath, RepositoryPath};
-        use crate::model::task::{self, FailedExit, Observation};
+        use crate::model::task::{self, Capture, FailedExit, Observation};
         use crate::process::{
-            ArtifactCause, BorrowedFd, Cancellation, ChildExecution, ChildResult, Completion,
-            Errno, Error, Executor as _, GeneratedArtifactCancellation,
-            GeneratedArtifactChildFailure, GeneratedArtifactFailure, GeneratedArtifactOperations,
-            GeneratedArtifactRequest, GeneratedArtifactSpawnFailure, GeneratedChildState,
-            OrdinaryChildFailure, OwnedFd, PartialArtifact, PreparedArtifactParent,
-            ProcessArtifactExecutor, SpawnFailure, Stat, SystemGeneratedArtifactOperations,
-            artifact_identity, execute_captured_child_state,
+            ArtifactCause, ArtifactExecutor as _, BorrowedFd, Cancellation, ChildExecution,
+            ChildResolution, ChildResult, Completion, DrainFailure, DrainedChild, Errno, Error,
+            Executor as _, GeneratedArtifactCancellation, GeneratedArtifactChildFailure,
+            GeneratedArtifactFailure, GeneratedArtifactOperations, GeneratedArtifactRequest,
+            GeneratedArtifactSpawnFailure, GeneratedChildState, OrdinaryChildFailure,
+            OwnedChildDrain, OwnedFd, PartialArtifact, PreparedArtifactParent,
+            ProcessArtifactExecutor, ReapedChild, SpawnFailure, Stat,
+            SystemGeneratedArtifactOperations, artifact_identity, drain_cancellable_captured_child,
+            execute_captured_child_state, finish_cancelled_generated_artifact,
             finish_generated_artifact_with_operations, finish_generated_artifact_with_transition,
-            finish_generated_never_started, finish_generated_prestart_cancellation,
-            generated_artifact_child_error, generated_leaf_open_cause,
+            finish_generated_cancellable_drain, finish_generated_never_started,
+            generated_artifact_child_error, generated_leaf_open_cause, spawn_child,
+            wait_for_process_identity,
         };
         use core::error::Error as CoreError;
         use core::num::{NonZeroU8, NonZeroU64};
         use core::ptr;
         use core::sync::atomic::Ordering;
+        use core::time::Duration;
         use rustix::fs::{AtFlags, CWD, Mode, OFlags, fstat, openat, statat};
         use std::fs::{self, File, OpenOptions};
         use std::io::{self, Write as _, copy};
         use std::os::fd::AsFd;
         use std::os::unix::fs::{PermissionsExt as _, symlink};
         use std::path::Path;
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::thread;
 
         fn limit(value: u64) -> NonZeroU64 {
             NonZeroU64::new(value).expect("the artifact limit must be non-zero")
@@ -8148,6 +8433,220 @@ mod tests {
             assert!(matches!(error, ArtifactCause::Io { .. }));
         }
 
+        #[test]
+        fn treats_a_cancelled_child_created_parent_as_optional() {
+            let (directory, _root, executor) = executor(128);
+            let output = executor.root.bind(
+                RepositoryPath::parse("prepared/generated/outcomes.json")
+                    .expect("the generated path must parse"),
+            );
+            let (prepared, segment) = executor
+                .root
+                .prepare_before_child_parent(&output)
+                .expect("the prepared prefix must build");
+            prepared
+                .verify_generated_parent_absent(&segment)
+                .expect("the delegated parent must begin absent");
+            let mut started = prepared.commit_started_with_child_parent(Some(segment));
+
+            let partial = finish_cancelled_generated_artifact(
+                &mut started,
+                &output,
+                limit(64),
+                &executor.budget,
+            )
+            .expect("an absent cancelled parent must be valid");
+
+            assert!(partial.is_none());
+            drop(started);
+
+            let output = executor.root.bind(
+                RepositoryPath::parse("second/generated/outcomes.json")
+                    .expect("the generated path must parse"),
+            );
+            let (prepared, segment) = executor
+                .root
+                .prepare_before_child_parent(&output)
+                .expect("the second prefix must build");
+            let mut started = prepared.commit_started_with_child_parent(Some(segment));
+
+            let inspection_error = started
+                .open_optional_child_parent_with(&mut |_parent, _child, _flags| Err(Errno::IO))
+                .expect_err("an uninspectable optional parent must refuse");
+
+            assert!(matches!(inspection_error, ArtifactCause::Io { .. }));
+            drop(started);
+
+            let output = executor.root.bind(
+                RepositoryPath::parse("third/generated/outcomes.json")
+                    .expect("the generated path must parse"),
+            );
+            let (prepared, segment) = executor
+                .root
+                .prepare_before_child_parent(&output)
+                .expect("the third prefix must build");
+            let mut started = prepared.commit_started_with_child_parent(Some(segment));
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755))
+                .expect("the root mode must widen");
+
+            let revalidation_error = finish_cancelled_generated_artifact(
+                &mut started,
+                &output,
+                limit(64),
+                &executor.budget,
+            )
+            .expect_err("a widened root must refuse optional opening");
+
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                .expect("the root mode must restore");
+            drop(started);
+            assert!(matches!(
+                revalidation_error,
+                ArtifactCause::WrongMode { .. }
+            ));
+        }
+
+        fn cancel_admitted_generated(
+            executor: &ProcessArtifactExecutor,
+            request: GeneratedArtifactRequest,
+            cancellation: &Cancellation,
+            sentinel: &Path,
+            release: &Path,
+        ) -> (
+            Result<
+                ChildExecution<
+                    super::super::GeneratedArtifactResult,
+                    GeneratedArtifactCancellation,
+                >,
+                Error,
+            >,
+            bool,
+        ) {
+            const ADMISSION_ATTEMPTS: usize = 1_000;
+            const STOP_ATTEMPTS: usize = 100;
+
+            thread::scope(|scope| {
+                let execution =
+                    scope.spawn(|| executor.execute_generated_cancellable(request, cancellation));
+                let pid = wait_for_process_identity(sentinel, release, ADMISSION_ATTEMPTS)
+                    .expect("the process identity wait must release or publish");
+                cancellation.request();
+                let mut stopped = false;
+                if let Some(process_id) = pid.as_deref() {
+                    for _attempt in 0..STOP_ATTEMPTS {
+                        let status = Command::new("kill")
+                            .args(["-0", process_id])
+                            .status()
+                            .expect("the process observation must execute");
+                        if !status.success() {
+                            stopped = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                if !stopped && pid.is_some() {
+                    fs::write(release, b"release")
+                        .expect("the bounded Red escape must release natural completion");
+                }
+                let outcome = execution
+                    .join()
+                    .expect("the generated execution worker must not panic");
+                (outcome, stopped)
+            })
+        }
+
+        #[test]
+        fn incomplete_process_identity_releases_and_joins_its_waiter() {
+            let fixture = tempfile::tempdir().expect("the record fixture must exist");
+            let sentinel = fixture.path().join("admitted.pid");
+            let release = fixture.path().join("release");
+            fs::write(&sentinel, b"").expect("the incomplete record must exist");
+
+            let record = thread::scope(|scope| {
+                let waiter = scope.spawn(|| {
+                    while !release.exists() {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                });
+                let record = wait_for_process_identity(&sentinel, &release, 1)
+                    .expect("the incomplete record wait must release");
+                waiter.join().expect("the released waiter must join");
+                record
+            });
+
+            assert_eq!(record, None);
+            assert_eq!(
+                fs::read(release).expect("the release record must remain"),
+                b"release"
+            );
+        }
+
+        #[test]
+        fn incomplete_process_identity_retains_release_refusal() {
+            let fixture = tempfile::tempdir().expect("the record fixture must exist");
+            let sentinel = fixture.path().join("admitted.pid");
+            let release = fixture.path().join("missing/release");
+            fs::write(&sentinel, b"").expect("the incomplete record must exist");
+
+            let error = wait_for_process_identity(&sentinel, &release, 1)
+                .expect_err("the missing release parent must refuse");
+
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            assert!(!release.exists());
+        }
+
+        #[test]
+        fn retains_generated_owned_drain_refusals() {
+            let (directory, _root, executor) = executor(64);
+            let generated =
+                generated_request(&executor, directory.path(), "true", "output.json", 8);
+            let mut child = spawn_child(generated.child()).expect("the drain child must start");
+            drop(child.stdout.take());
+            let (sender, receiver) = mpsc::channel();
+
+            let pipe_failure = match drain_cancellable_captured_child(
+                &mut child,
+                generated.child(),
+                sender,
+                &receiver,
+            ) {
+                Ok(_drained) => panic!("the missing stdout pipe must refuse"),
+                Err(failure) => failure,
+            };
+            child
+                .wait()
+                .expect("the refused child must still be reaped");
+            let lifecycle = finish_generated_cancellable_drain(&generated, Err(pipe_failure))
+                .expect_err("the lifecycle refusal must retain generated evidence");
+
+            assert!(matches!(lifecycle, Error::GeneratedArtifactChild { .. }));
+
+            let empty = Capture::new("", 0).expect("the empty capture must build");
+            let drain = OwnedChildDrain {
+                drained: DrainedChild {
+                    stdout: Ok(Err(DrainFailure {
+                        detail: "injected stdout refusal".to_owned(),
+                        partial: empty.clone(),
+                    })),
+                    stderr: Ok(Ok(empty)),
+                    reaped: ReapedChild {
+                        status: Command::new("true")
+                            .status()
+                            .expect("the status witness must execute"),
+                        recovery_failure: None,
+                    },
+                    lifecycle: None,
+                },
+                resolution: ChildResolution::Completed,
+            };
+
+            let capture = finish_generated_cancellable_drain(&generated, Ok(drain))
+                .expect_err("the stdout refusal must retain generated evidence");
+
+            assert!(matches!(capture, Error::GeneratedArtifactChild { .. }));
+        }
+
         fn generated_failure(error: Error) -> GeneratedArtifactFailure {
             let Error::GeneratedArtifact { failure } = error else {
                 panic!("unexpected generated artifact refusal: {error}");
@@ -8260,6 +8759,33 @@ mod tests {
                     .prepared
                     .open_generated_leaf_with(&mut operations)
                     .expect_err("the injected open operation must refuse");
+
+                assert!(matches!(error, ArtifactCause::Io { .. }));
+            }
+        }
+
+        #[test]
+        #[expect(
+            clippy::significant_drop_tightening,
+            reason = "each injected refusal retains parent authority through observation"
+        )]
+        fn retains_optional_generated_leaf_operation_refusals() {
+            for failure in [FailurePoint::Revalidate(0), FailurePoint::InspectLeaf] {
+                let (directory, _root, executor) = executor(64);
+                let generated =
+                    generated_request(&executor, directory.path(), "true", "output.json", 8);
+                let output = generated.output().clone();
+                let prepared = executor
+                    .root
+                    .prepare_parent(&output)
+                    .expect("the generated parent must prepare")
+                    .commit_started();
+                let mut operations = ScriptedGeneratedOperations::failing(failure);
+
+                let error = prepared
+                    .prepared
+                    .open_optional_generated_leaf_with(&mut operations)
+                    .expect_err("the injected optional-open operation must refuse");
 
                 assert!(matches!(error, ArtifactCause::Io { .. }));
             }
@@ -8681,6 +9207,7 @@ mod tests {
             assert_eq!(cancelled.request(), &evidence);
             assert!(cancelled.child().is_none());
             assert!(cancelled.partial().is_none());
+            assert!(cancelled.partial_reader().is_none());
             assert_eq!(cancelled.aggregate_used_bytes(), 0);
             assert!(cancelled.belongs_to(&executor));
             assert!(!cancelled.request().output().path().exists());
@@ -8696,22 +9223,264 @@ mod tests {
         }
 
         #[test]
-        fn retains_a_prestart_root_revalidation_refusal() {
+        fn cancels_an_admitted_generated_child_with_exact_partial_evidence() {
             let (directory, _root, executor) = executor(64);
-            let request =
-                generated_request(&executor, directory.path(), "true", "cancelled.json", 8);
-            let evidence = request.clone();
-            let cause = ArtifactCause::Io {
-                operation: "revalidate artifact root",
-                detail: "injected".to_owned(),
+            let fixture = tempfile::tempdir().expect("the cancellation fixture must exist");
+            let sentinel = fixture.path().join("admitted.pid");
+            let release = fixture.path().join("release");
+            let output = directory.path().join("cancelled.json");
+            let mut child = request(
+                "sh",
+                &[
+                    "-c",
+                    concat!(
+                        "umask 077; printf partial > \"$OUTPUT\"; ",
+                        "printf '%s' \"$$\" > \"${SENTINEL}.tmp\"; ",
+                        "mv \"${SENTINEL}.tmp\" \"$SENTINEL\"; ",
+                        "while [ ! -e \"$RELEASE\" ]; do sleep 0.01; done"
+                    ),
+                ],
+            );
+            child.directory = fixture.path().to_path_buf();
+            child.environment = vec![
+                ("OUTPUT".to_owned(), output.to_string_lossy().into_owned()),
+                (
+                    "SENTINEL".to_owned(),
+                    sentinel.to_string_lossy().into_owned(),
+                ),
+                ("RELEASE".to_owned(), release.to_string_lossy().into_owned()),
+            ];
+            let generated = executor.generated_request(
+                child,
+                RepositoryPath::parse("cancelled.json")
+                    .expect("the cancelled artifact path must parse"),
+                limit(8),
+            );
+            let evidence = generated.clone();
+            let cancellation = Cancellation::new();
+
+            let (result, stopped) =
+                cancel_admitted_generated(&executor, generated, &cancellation, &sentinel, &release);
+            let outcome = result.expect("the generated cancellation boundary must not refuse");
+
+            let ChildExecution::Cancelled(cancelled) = outcome else {
+                panic!("an admitted generated child must retain active cancellation evidence");
             };
+            assert!(stopped, "the admitted child must be stopped before return");
+            assert_eq!(cancelled.request(), &evidence);
+            assert!(cancelled.child().is_some());
+            assert_eq!(
+                cancelled
+                    .partial()
+                    .expect("the generated prefix must remain")
+                    .total_bytes(),
+                7
+            );
+            let mut reader = cancelled
+                .partial_reader()
+                .expect("the generated prefix must retain descriptor authority");
+            let mut bytes = Vec::new();
+            copy(&mut reader, &mut bytes)
+                .expect("the cancelled prefix reader must start at byte zero");
+            assert_eq!(bytes, b"partial");
+            assert_eq!(
+                fs::read(cancelled.request().output().path())
+                    .expect("the cancelled prefix must remain readable"),
+                b"partial"
+            );
+            assert_eq!(cancelled.aggregate_used_bytes(), 7);
+            assert_eq!(executor.used_bytes(), 7);
+            assert!(!release.exists());
+        }
 
-            let error = finish_generated_prestart_cancellation(request, 0, Err(cause.clone()))
-                .expect_err("a failed root revalidation must refuse cancellation");
-            let (refused, found) = generated_setup(error);
+        #[test]
+        fn cancels_an_admitted_generated_child_before_it_creates_a_leaf() {
+            let (_directory, _root, executor) = executor(64);
+            let fixture = tempfile::tempdir().expect("the cancellation fixture must exist");
+            let sentinel = fixture.path().join("admitted.pid");
+            let release = fixture.path().join("release");
+            let mut child = request(
+                "sh",
+                &[
+                    "-c",
+                    concat!(
+                        "printf '%s' \"$$\" > \"${SENTINEL}.tmp\"; ",
+                        "mv \"${SENTINEL}.tmp\" \"$SENTINEL\"; ",
+                        "while [ ! -e \"$RELEASE\" ]; do sleep 0.01; done"
+                    ),
+                ],
+            );
+            child.directory = fixture.path().to_path_buf();
+            child.environment = vec![
+                (
+                    "SENTINEL".to_owned(),
+                    sentinel.to_string_lossy().into_owned(),
+                ),
+                ("RELEASE".to_owned(), release.to_string_lossy().into_owned()),
+            ];
+            let generated = executor.generated_request(
+                child,
+                RepositoryPath::parse("absent.json").expect("the absent path must parse"),
+                limit(8),
+            );
+            let evidence = generated.clone();
+            let cancellation = Cancellation::new();
 
-            assert_eq!(refused, evidence);
-            assert_eq!(found, cause);
+            let (result, stopped) =
+                cancel_admitted_generated(&executor, generated, &cancellation, &sentinel, &release);
+            let outcome = result.expect("the absent generated leaf must still cancel");
+
+            let ChildExecution::Cancelled(cancelled) = outcome else {
+                panic!("the admitted child must retain cancellation");
+            };
+            assert!(stopped, "the admitted child must be stopped before return");
+            assert_eq!(cancelled.request(), &evidence);
+            assert!(cancelled.child().is_some());
+            assert!(cancelled.partial().is_none());
+            assert!(cancelled.partial_reader().is_none());
+            assert_eq!(cancelled.aggregate_used_bytes(), 0);
+            assert_eq!(executor.used_bytes(), 0);
+            assert!(!evidence.output().path().exists());
+            assert!(!release.exists());
+        }
+
+        #[test]
+        fn completed_cancellable_child_retains_missing_artifact_refusal() {
+            let (directory, _root, executor) = executor(64);
+            let generated =
+                generated_request(&executor, directory.path(), "true", "missing.json", 8);
+
+            let error = executor
+                .execute_generated_cancellable(generated, &Cancellation::new())
+                .expect_err("the completed child must still provide its generated artifact");
+
+            assert!(matches!(error, Error::GeneratedArtifact { .. }));
+            assert_eq!(executor.used_bytes(), 0);
+        }
+
+        #[test]
+        fn cancellation_preserves_local_limit_refusal_without_a_charge() {
+            let (directory, _root, executor) = executor(64);
+            let fixture = tempfile::tempdir().expect("the cancellation fixture must exist");
+            let sentinel = fixture.path().join("admitted.pid");
+            let release = fixture.path().join("release");
+            let output = directory.path().join("crossing.json");
+            let mut child = request(
+                "sh",
+                &[
+                    "-c",
+                    concat!(
+                        "umask 077; printf partial > \"$OUTPUT\"; ",
+                        "printf '%s' \"$$\" > \"${SENTINEL}.tmp\"; ",
+                        "mv \"${SENTINEL}.tmp\" \"$SENTINEL\"; ",
+                        "while [ ! -e \"$RELEASE\" ]; do sleep 0.01; done"
+                    ),
+                ],
+            );
+            child.directory = fixture.path().to_path_buf();
+            child.environment = vec![
+                ("OUTPUT".to_owned(), output.to_string_lossy().into_owned()),
+                (
+                    "SENTINEL".to_owned(),
+                    sentinel.to_string_lossy().into_owned(),
+                ),
+                ("RELEASE".to_owned(), release.to_string_lossy().into_owned()),
+            ];
+            let generated = executor.generated_request(
+                child,
+                RepositoryPath::parse("crossing.json").expect("the crossing path must parse"),
+                limit(6),
+            );
+            let evidence = generated.clone();
+            let cancellation = Cancellation::new();
+
+            let (result, stopped) =
+                cancel_admitted_generated(&executor, generated, &cancellation, &sentinel, &release);
+            let failure = generated_failure(
+                result.expect_err("the cancelled local crossing must remain a refusal"),
+            );
+
+            assert!(stopped, "the crossing child must be stopped before refusal");
+            assert_eq!(failure.request(), &evidence);
+            assert_eq!(
+                failure.cause(),
+                &ArtifactCause::Limit {
+                    limit: 6,
+                    observed: Some(7),
+                }
+            );
+            assert_eq!(failure.child().observation, Observation::blank());
+            assert_eq!(executor.used_bytes(), 0);
+            assert_eq!(
+                fs::read(output).expect("the residue must remain"),
+                b"partial"
+            );
+            assert!(!release.exists());
+        }
+
+        #[test]
+        fn cancellation_refunds_an_aggregate_crossing_after_prior_charge() {
+            let (directory, _root, executor) = executor(6);
+            let prior = executor.request(
+                request("printf", &["used"]),
+                RepositoryPath::parse("prior.bin").expect("the prior path must parse"),
+                limit(4),
+            );
+            executor
+                .execute_artifact(&prior)
+                .expect("the prior exact charge must succeed");
+            let fixture = tempfile::tempdir().expect("the cancellation fixture must exist");
+            let sentinel = fixture.path().join("admitted.pid");
+            let release = fixture.path().join("release");
+            let output = directory.path().join("crossing.json");
+            let mut child = request(
+                "sh",
+                &[
+                    "-c",
+                    concat!(
+                        "umask 077; printf 567 > \"$OUTPUT\"; ",
+                        "printf '%s' \"$$\" > \"${SENTINEL}.tmp\"; ",
+                        "mv \"${SENTINEL}.tmp\" \"$SENTINEL\"; ",
+                        "while [ ! -e \"$RELEASE\" ]; do sleep 0.01; done"
+                    ),
+                ],
+            );
+            child.directory = fixture.path().to_path_buf();
+            child.environment = vec![
+                ("OUTPUT".to_owned(), output.to_string_lossy().into_owned()),
+                (
+                    "SENTINEL".to_owned(),
+                    sentinel.to_string_lossy().into_owned(),
+                ),
+                ("RELEASE".to_owned(), release.to_string_lossy().into_owned()),
+            ];
+            let generated = executor.generated_request(
+                child,
+                RepositoryPath::parse("crossing.json").expect("the crossing path must parse"),
+                limit(3),
+            );
+            let evidence = generated.clone();
+            let cancellation = Cancellation::new();
+
+            let (result, stopped) =
+                cancel_admitted_generated(&executor, generated, &cancellation, &sentinel, &release);
+            let failure = generated_failure(
+                result.expect_err("the cancelled aggregate crossing must remain a refusal"),
+            );
+
+            assert!(stopped, "the crossing child must be stopped before refusal");
+            assert_eq!(failure.request(), &evidence);
+            assert_eq!(
+                failure.cause(),
+                &ArtifactCause::AggregateLimit {
+                    limit: 6,
+                    observed: Some(7),
+                }
+            );
+            assert_eq!(failure.child().observation, Observation::blank());
+            assert_eq!(executor.used_bytes(), 4);
+            assert_eq!(fs::read(output).expect("the residue must remain"), b"567");
+            assert!(!release.exists());
         }
 
         #[test]
@@ -8866,6 +9635,75 @@ mod tests {
             assert!(!directory.path().join("sentinel").exists());
             assert_eq!(second.used_bytes(), 0);
             assert_eq!(reopened.used_bytes(), 0);
+        }
+
+        #[test]
+        fn refuses_a_revalidated_cancellable_root_before_admission() {
+            let (directory, _root, executor) = executor(64);
+            let generated = generated_request(
+                &executor,
+                directory.path(),
+                "printf started > sentinel",
+                "cancelled.json",
+                8,
+            );
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755))
+                .expect("the root mode must widen");
+
+            let error = executor
+                .execute_generated_cancellable(generated, &Cancellation::new())
+                .expect_err("the widened root must refuse before admission");
+
+            assert!(matches!(
+                generated_setup(error).1,
+                ArtifactCause::WrongMode { .. }
+            ));
+            assert!(!directory.path().join("sentinel").exists());
+            assert_eq!(executor.used_bytes(), 0);
+        }
+
+        #[test]
+        fn refuses_cancellable_parent_and_leaf_setup_before_spawn() {
+            let (directory, _root, executor) = executor(64);
+            fs::write(directory.path().join("blocked"), b"not a directory")
+                .expect("the blocking file must exist");
+            let blocked = generated_request(
+                &executor,
+                directory.path(),
+                "printf started > sentinel",
+                "blocked/output.json",
+                8,
+            );
+
+            let blocked_error = executor
+                .execute_generated_cancellable(blocked, &Cancellation::new())
+                .expect_err("the blocking parent must refuse setup");
+
+            assert!(matches!(
+                generated_setup(blocked_error).1,
+                ArtifactCause::NotDirectory { .. }
+            ));
+
+            let existing = generated_request(
+                &executor,
+                directory.path(),
+                "printf started > sentinel",
+                "existing.json",
+                8,
+            );
+            fs::write(existing.output().path(), b"existing")
+                .expect("the existing leaf must be writable");
+
+            let existing_error = executor
+                .execute_generated_cancellable(existing, &Cancellation::new())
+                .expect_err("the existing leaf must refuse setup");
+
+            assert!(matches!(
+                generated_setup(existing_error).1,
+                ArtifactCause::Existing { .. }
+            ));
+            assert!(!directory.path().join("sentinel").exists());
+            assert_eq!(executor.used_bytes(), 0);
         }
 
         #[test]

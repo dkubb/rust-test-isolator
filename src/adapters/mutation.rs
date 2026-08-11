@@ -4659,7 +4659,7 @@ mod tests {
             ArtifactCause, ArtifactExecutor as _, ArtifactRequest, Cancellation, ChildExecution,
             ChildRequest, ChildResult, Completion, Error as ProcessError,
             GeneratedArtifactCancellation, GeneratedArtifactRequest, OwnedArtifactPath,
-            ProcessArtifactExecutor, StdoutCapture,
+            ProcessArtifactExecutor, StdoutCapture, wait_for_process_identity,
         };
         use crate::scheduler::RunnerFailure;
         use core::array;
@@ -4667,11 +4667,12 @@ mod tests {
         use core::num::{NonZeroU8, NonZeroU64, NonZeroUsize};
         use core::ptr;
         use core::slice::from_ref;
+        use core::time::Duration;
         use std::collections::{BTreeMap, BTreeSet};
         #[cfg(unix)]
         use std::ffi::OsString;
         use std::fs;
-        use std::io::{Read as _, Seek as _, Write as _};
+        use std::io::{Read as _, Seek as _, Write as _, copy};
         #[cfg(unix)]
         use std::net::Shutdown;
         #[cfg(unix)]
@@ -4683,6 +4684,7 @@ mod tests {
         #[cfg(unix)]
         use std::os::unix::net::UnixStream;
         use std::path::{Path, PathBuf};
+        use std::process::Command;
         use std::sync::Mutex;
         use std::thread;
         use tempfile::{TempDir, tempdir};
@@ -7024,7 +7026,7 @@ mod tests {
                 workspace.path().join("src/bin/fixture_mutants.rs"),
                 r#"use std::io::{self, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-use std::{env, fs, path::Path};
+use std::{env, fs, path::Path, process, thread, time::Duration};
 
 fn main() {
     let arguments = env::args().collect::<Vec<_>>();
@@ -7054,10 +7056,17 @@ fn main() {
         fs::Permissions::from_mode(0o700),
     )
     .expect("the outcome parent must be owner-only");
-    let mut document = vec![b' '; 65_537];
-    document.extend_from_slice(
-        &fs::read(".cargo/outcomes.json").expect("the outcomes fixture must be readable"),
-    );
+    let cancelling = Path::new(".cargo/cancel").exists();
+    let mut document = if cancelling {
+        b"{".to_vec()
+    } else {
+        vec![b' '; 65_537]
+    };
+    if !cancelling {
+        document.extend_from_slice(
+            &fs::read(".cargo/outcomes.json").expect("the outcomes fixture must be readable"),
+        );
+    }
     let mut artifact = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -7067,6 +7076,15 @@ fn main() {
     artifact
         .write_all(&document)
         .expect("the outcome artifact must be writable");
+    if cancelling {
+        fs::write(".cargo/admitted.pid.tmp", process::id().to_string())
+            .expect("the admitted process identity must be writable");
+        fs::rename(".cargo/admitted.pid.tmp", ".cargo/admitted.pid")
+            .expect("the admitted process identity must publish atomically");
+        while !Path::new(".cargo/release").exists() {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 "#,
             )
@@ -7705,6 +7723,110 @@ fn main() {
             );
             assert!(!generated_evidence.request().output().path().exists());
             assert!(cancellation.requested());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn active_cancellation_withholds_malformed_partial_outcomes() {
+            const ADMISSION_ATTEMPTS: usize = 10_000;
+            const STOP_ATTEMPTS: usize = 100;
+
+            let workspace = cargo_alias_workspace();
+            let workspace_path = AbsolutePath::parse(
+                workspace
+                    .path()
+                    .to_str()
+                    .expect("the workspace path must be UTF-8"),
+            )
+            .expect("the workspace path must parse");
+            let (owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let targets = vec![target("double_until")];
+            let plan = mutation_plan_fixture_on(&targets, &executor, workspace.path());
+            let task = plan.plan().tasks().first().expect("the unit task");
+            let input = execution_input(&plan, task.id()).expect("the input must build");
+            let sentinel = workspace.path().join(".cargo/admitted.pid");
+            let release = workspace.path().join(".cargo/release");
+            fs::write(workspace.path().join(".cargo/cancel"), b"cancel")
+                .expect("the cancellation fixture must be enabled");
+            let budget_before = executor.used_bytes();
+            let cancellation = Cancellation::new();
+
+            let (result, stopped) = thread::scope(|scope| {
+                let execution = scope
+                    .spawn(|| input.run_and_analyze(&executor, &workspace_path, &cancellation));
+                let pid = wait_for_process_identity(&sentinel, &release, ADMISSION_ATTEMPTS)
+                    .expect("the process identity wait must release or publish");
+                cancellation.request();
+                let mut stopped = false;
+                if let Some(process_id) = pid.as_deref() {
+                    for _attempt in 0..STOP_ATTEMPTS {
+                        let status = Command::new("kill")
+                            .args(["-0", process_id])
+                            .status()
+                            .expect("the process observation must execute");
+                        if !status.success() {
+                            stopped = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                if !stopped && pid.is_some() {
+                    fs::write(&release, b"release")
+                        .expect("the bounded escape must release natural completion");
+                }
+                let result = execution
+                    .join()
+                    .expect("the mutation execution worker must not panic");
+                (result, stopped)
+            });
+            let outcome = result.expect("active cancellation must remain a task state");
+
+            assert!(matches!(&outcome, ChildExecution::Cancelled(_)));
+            let ChildExecution::Cancelled(evidence) = outcome else {
+                return;
+            };
+            assert!(stopped);
+            assert_eq!(
+                cancelled_terminal(task.id(), &executor, &evidence)
+                    .expect("the exact cancellation evidence must project"),
+                TerminalState::Withheld {
+                    reason: Withheld::Cancelled,
+                }
+            );
+            let ExecutionCancellation::Generated {
+                task: retained_task,
+                evidence: generated,
+            } = &evidence
+            else {
+                return;
+            };
+            assert_eq!(retained_task, task.id());
+            assert_eq!(
+                generated
+                    .partial()
+                    .expect("the malformed prefix must remain")
+                    .total_bytes(),
+                1
+            );
+            let mut reader = generated
+                .partial_reader()
+                .expect("the malformed prefix must retain its descriptor");
+            let mut bytes = Vec::new();
+            copy(&mut reader, &mut bytes)
+                .expect("the retained partial reader must remain readable");
+            assert_eq!(bytes, b"{");
+            assert_eq!(generated.aggregate_used_bytes(), budget_before + 1);
+            assert_eq!(executor.used_bytes(), budget_before + 1);
+            assert!(executor.owns(generated.request().output()));
+            assert_eq!(
+                fs::read(generated.request().output().path())
+                    .expect("the malformed partial must remain for cleanup"),
+                b"{"
+            );
+            assert!(owned.path().exists());
+            assert!(!release.exists());
         }
 
         #[test]
