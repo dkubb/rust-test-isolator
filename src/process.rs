@@ -55,7 +55,7 @@ use core::fmt;
 use core::iter;
 use core::num::{NonZeroU8, NonZeroU64};
 use core::panic::AssertUnwindSafe;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use core::time::Duration;
 #[cfg(test)]
 use std::fs;
@@ -146,6 +146,54 @@ pub(crate) fn cargo_environment(target_directory: &Path) -> Vec<(String, String)
     ]
 }
 
+/// Why one invocation stopped admitting and running children.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the cancellation cause set is closed; new causes must break every admission policy"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancellationCause {
+    /// A decisive task result activated fail-fast policy.
+    FailFast,
+    /// The invocation owner requested interruption.
+    Interrupt,
+}
+
+/// The private monotonic state of one cancellation authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancellationState {
+    /// No cancellation cause has closed admission.
+    Open,
+    /// Fail-fast policy closed admission.
+    FailFast,
+    /// Caller interruption closed admission and outranks fail-fast.
+    Interrupt,
+    /// The registration lock was poisoned, so operation must fail closed.
+    Poisoned,
+}
+
+impl CancellationState {
+    /// Recovers the only states this module writes to the atomic carrier.
+    const fn from_byte(value: u8) -> Self {
+        match value {
+            0 => Self::Open,
+            1 => Self::FailFast,
+            2 => Self::Interrupt,
+            _ => Self::Poisoned,
+        }
+    }
+
+    /// Encodes the private state without a fallible numeric conversion.
+    const fn byte(self) -> u8 {
+        match self {
+            Self::Open => 0,
+            Self::FailFast => 1,
+            Self::Interrupt => 2,
+            Self::Poisoned => 3,
+        }
+    }
+}
+
 /// The shared request to stop starting children and stop admitted children.
 ///
 /// Fail-fast cancellation is explicit: the scheduler requests it once, every
@@ -153,8 +201,8 @@ pub(crate) fn cargo_environment(target_directory: &Path) -> Vec<(String, String)
 /// retains one notification registration through reap and both drain joins.
 #[derive(Debug, Default)]
 pub struct Cancellation {
-    /// The one-way public cancellation fact.
-    requested: AtomicBool,
+    /// The monotonic typed cancellation state.
+    state: AtomicU8,
     /// Every admitted owned child still able to receive the request.
     registrations: Mutex<Vec<RegisteredCancellation>>,
 }
@@ -200,26 +248,69 @@ impl Cancellation {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            requested: AtomicBool::new(false),
+            state: AtomicU8::new(CancellationState::Open.byte()),
             registrations: Mutex::new(Vec::new()),
         }
     }
 
-    /// Requests that no further child start.
+    /// Requests fail-fast cancellation after a decisive task result.
     #[inline]
     pub fn request(&self) {
-        let mut registrations = self.registrations();
-        if self.requested.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        notify_registered(&mut registrations);
+        self.transition(CancellationCause::FailFast);
+    }
+
+    /// Requests caller-owned interruption of the invocation.
+    #[inline]
+    pub fn interrupt(&self) {
+        self.transition(CancellationCause::Interrupt);
     }
 
     /// Whether cancellation has been requested.
     #[inline]
     #[must_use]
     pub fn requested(&self) -> bool {
-        self.requested.load(Ordering::SeqCst)
+        self.state() != CancellationState::Open
+    }
+
+    /// The typed cause that closed admission, when cancellation was requested.
+    #[inline]
+    #[must_use]
+    pub fn cause(&self) -> Option<CancellationCause> {
+        match self.state() {
+            CancellationState::Open | CancellationState::Poisoned => None,
+            CancellationState::FailFast => Some(CancellationCause::FailFast),
+            CancellationState::Interrupt => Some(CancellationCause::Interrupt),
+        }
+    }
+
+    /// Whether caller-owned interruption closed admission.
+    #[inline]
+    #[must_use]
+    pub fn interrupted(&self) -> bool {
+        self.cause() == Some(CancellationCause::Interrupt)
+    }
+
+    /// Applies the monotonic cause transition under the registration lock.
+    fn transition(&self, cause: CancellationCause) {
+        let mut registrations = self.registrations();
+        let current = self.state();
+        let next = match (current, cause) {
+            (CancellationState::Open, CancellationCause::FailFast) => CancellationState::FailFast,
+            (
+                CancellationState::Open | CancellationState::FailFast,
+                CancellationCause::Interrupt,
+            ) => CancellationState::Interrupt,
+            _ => return,
+        };
+        self.state.store(next.byte(), Ordering::SeqCst);
+        if current == CancellationState::Open {
+            notify_registered(&mut registrations);
+        }
+    }
+
+    /// Loads the private state from the module-owned atomic carrier.
+    fn state(&self) -> CancellationState {
+        CancellationState::from_byte(self.state.load(Ordering::SeqCst))
     }
 
     /// Linearizes registration and one owned child start under the same lock.
@@ -259,7 +350,8 @@ impl Cancellation {
         match self.registrations.lock() {
             Ok(registrations) => registrations,
             Err(poisoned) => {
-                self.requested.store(true, Ordering::SeqCst);
+                self.state
+                    .store(CancellationState::Poisoned.byte(), Ordering::SeqCst);
                 let mut registrations = poisoned.into_inner();
                 notify_registered(&mut registrations);
                 registrations
@@ -285,6 +377,23 @@ fn notify_registered(registrations: &mut Vec<RegisteredCancellation>) {
     for registered in registrations.drain(..) {
         let _send_result = registered.sender.send(DrainMessage::CancellationRequested);
     }
+}
+
+/// Materializes registration-lock poison for deterministic fail-closed tests.
+#[cfg(test)]
+#[expect(
+    clippy::panic,
+    reason = "the private test seam must unwind while holding the lock to create real mutex poison"
+)]
+pub(crate) fn materialize_cancellation_poison(cancellation: &Cancellation) {
+    let _poison = catch_unwind(AssertUnwindSafe(|| {
+        let _guard = match cancellation.registrations.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        panic!("the cancellation poison witness unwinds while owning the lock");
+    }));
+    drop(cancellation.registrations());
 }
 
 /// One failure while running a child process.
@@ -7849,13 +7958,13 @@ mod tests {
         use crate::model::repository::{AbsolutePath, RepositoryPath};
         use crate::model::task::{self, Capture, FailedExit, Observation};
         use crate::process::{
-            ArtifactCause, ArtifactExecutor as _, BorrowedFd, Cancellation, ChildExecution,
-            ChildResolution, ChildResult, Completion, DrainFailure, DrainedChild, Errno, Error,
-            Executor as _, GeneratedArtifactCancellation, GeneratedArtifactChildFailure,
-            GeneratedArtifactFailure, GeneratedArtifactOperations, GeneratedArtifactRequest,
-            GeneratedArtifactSpawnFailure, GeneratedChildState, OrdinaryChildFailure,
-            OwnedChildDrain, OwnedFd, PartialArtifact, PreparedArtifactParent,
-            ProcessArtifactExecutor, ReapedChild, SpawnFailure, Stat,
+            ArtifactCause, ArtifactExecutor as _, BorrowedFd, Cancellation, CancellationCause,
+            ChildExecution, ChildResolution, ChildResult, Completion, DrainFailure, DrainedChild,
+            Errno, Error, Executor as _, GeneratedArtifactCancellation,
+            GeneratedArtifactChildFailure, GeneratedArtifactFailure, GeneratedArtifactOperations,
+            GeneratedArtifactRequest, GeneratedArtifactSpawnFailure, GeneratedChildState,
+            OrdinaryChildFailure, OwnedChildDrain, OwnedFd, PartialArtifact,
+            PreparedArtifactParent, ProcessArtifactExecutor, ReapedChild, SpawnFailure, Stat,
             SystemGeneratedArtifactOperations, artifact_identity, drain_cancellable_captured_child,
             execute_captured_child_state, finish_cancelled_generated_artifact,
             finish_generated_artifact_with_operations, finish_generated_artifact_with_transition,
@@ -9196,6 +9305,7 @@ mod tests {
             let evidence = generated.clone();
             let cancellation = Cancellation::new();
             cancellation.request();
+            assert_eq!(cancellation.cause(), Some(CancellationCause::FailFast));
 
             let outcome = executor
                 .execute_generated_cancellable(generated, &cancellation)
@@ -12698,7 +12808,7 @@ mod tests {
         #[cfg(unix)]
         use crate::process::Errno;
         use crate::process::{
-            CHILD_FAIL_STOP_ENTERED, Cancellation, CancellationAdmission,
+            CHILD_FAIL_STOP_ENTERED, Cancellation, CancellationAdmission, CancellationCause,
             CancellationRegistrationToken, CancelledChild, ChildExecution, ChildLifecycle,
             ChildObservation, ChildRequest, ChildResolution, ChildResult, Completion, DrainFailure,
             DrainMessage, DrainStream, DrainedChild, Error, Executor, GeneratedChildState,
@@ -13204,6 +13314,45 @@ mod tests {
         }
 
         #[test]
+        fn interrupts_an_admitted_real_child_with_a_typed_cause() {
+            let directory = tempdir().expect("the interruption witness must exist");
+            let admitted = directory.path().join("admitted");
+            let request = ChildRequest {
+                program: "sh".to_owned(),
+                arguments: vec![
+                    "-c".to_owned(),
+                    "printf admitted > \"$1\"; while :; do :; done".to_owned(),
+                    "interruption-witness".to_owned(),
+                    admitted.display().to_string(),
+                ],
+                directory: directory.path().to_path_buf(),
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Diagnostic,
+            };
+            let cancellation = Cancellation::new();
+            assert_eq!(cancellation.cause(), None);
+
+            let outcome = thread::scope(|scope| {
+                let execution = scope.spawn(|| {
+                    execute_cancellable(&ProcessExecutor, &request, &cancellation)
+                        .expect("the interrupted child lifecycle must remain exact")
+                });
+                while !admitted.exists() {
+                    thread::yield_now();
+                }
+                cancellation.interrupt();
+                execution.join().expect("the interrupted child must join")
+            });
+
+            assert_eq!(cancellation.cause(), Some(CancellationCause::Interrupt));
+            let ChildExecution::Cancelled(cancelled) = outcome else {
+                panic!("the admitted child must not complete after interruption")
+            };
+            assert_eq!(cancelled.request(), &request);
+            assert!(cancelled.child().is_some());
+        }
+
+        #[test]
         fn cancels_a_child_that_closed_both_pipes_before_waiting() {
             let directory = tempdir().expect("the closed-pipe witness must exist");
             let admitted = directory.path().join("admitted");
@@ -13303,6 +13452,7 @@ mod tests {
             assert_eq!(cancellation.registrations().len(), 2);
 
             cancellation.request();
+            cancellation.interrupt();
             cancellation.request();
 
             assert_eq!(
@@ -13326,7 +13476,53 @@ mod tests {
                 Err(mpsc::TryRecvError::Disconnected)
             );
             assert!(cancellation.registrations().is_empty());
+            assert_eq!(cancellation.cause(), Some(CancellationCause::Interrupt));
             drop((first, second));
+        }
+
+        #[test]
+        fn concurrent_fail_fast_and_interrupt_converge_without_renotifying() {
+            let cancellation = Cancellation::new();
+            let (sender, receiver) = mpsc::channel();
+            let admission = cancellation
+                .admit(sender, || Ok::<_, Infallible>(()))
+                .expect("the registration cannot fail");
+
+            thread::scope(|scope| {
+                scope.spawn(|| cancellation.request());
+                scope.spawn(|| cancellation.interrupt());
+            });
+
+            assert_eq!(cancellation.cause(), Some(CancellationCause::Interrupt));
+            assert_eq!(
+                receiver.recv().expect("the child must be notified"),
+                DrainMessage::CancellationRequested
+            );
+            assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            assert!(cancellation.registrations().is_empty());
+            drop(admission);
+        }
+
+        #[test]
+        fn registration_poison_fails_closed_without_a_public_cause() {
+            let cancellation = Cancellation::new();
+            let (sender, receiver) = mpsc::channel();
+            let admission = cancellation
+                .admit(sender, || Ok::<_, Infallible>(()))
+                .expect("the registration cannot fail");
+
+            super::super::materialize_cancellation_poison(&cancellation);
+            super::super::materialize_cancellation_poison(&cancellation);
+
+            assert!(cancellation.requested());
+            assert_eq!(cancellation.cause(), None);
+            assert_eq!(
+                receiver.recv().expect("the child must be notified"),
+                DrainMessage::CancellationRequested
+            );
+            assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            assert!(cancellation.registrations().is_empty());
+            drop(admission);
         }
 
         #[test]

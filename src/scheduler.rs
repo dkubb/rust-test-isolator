@@ -99,9 +99,23 @@ pub trait TaskRunner: Sync + fmt::Debug {
 #[inline]
 #[must_use]
 pub fn run_all(plan: &Plan, runner: &dyn TaskRunner) -> Vec<TaskOutcome> {
+    run_all_with_cancellation(plan, runner, &Cancellation::new())
+}
+
+/// Runs every planned task under caller-owned cancellation authority.
+///
+/// Interruption closes admission independently of fail-fast policy. The
+/// borrowed authority remains available to the caller and every admitted
+/// task for the complete scoped execution.
+#[inline]
+#[must_use]
+pub fn run_all_with_cancellation(
+    plan: &Plan,
+    runner: &dyn TaskRunner,
+    cancellation: &Cancellation,
+) -> Vec<TaskOutcome> {
     let tasks = plan.tasks();
     let cursor = AtomicUsize::new(0);
-    let cancellation = Cancellation::new();
     let collected: Mutex<Vec<TaskOutcome>> = Mutex::new(Vec::with_capacity(tasks.len()));
     let workers = usize::from(plan.jobs().get()).min(tasks.len().max(1));
     thread::scope(|scope| {
@@ -112,12 +126,12 @@ pub fn run_all(plan: &Plan, runner: &dyn TaskRunner) -> Vec<TaskOutcome> {
                     let Some(task) = tasks.get(index) else {
                         break;
                     };
-                    let state = if plan.fail_fast() && cancellation.requested() {
+                    let state = if cancellation.requested() {
                         TerminalState::Withheld {
                             reason: Withheld::Unstarted,
                         }
                     } else {
-                        observed(runner, task, &cancellation)
+                        observed(runner, task, cancellation)
                     };
                     if plan.fail_fast() && decisive(&state) {
                         cancellation.request();
@@ -286,6 +300,23 @@ mod tests {
         }
     }
 
+    /// A serial fake that injects interruption from its admitted task.
+    #[derive(Debug)]
+    struct Interrupting;
+
+    impl TaskRunner for Interrupting {
+        fn run(
+            &self,
+            _task: &Task,
+            cancellation: &Cancellation,
+        ) -> Result<TerminalState, RunnerFailure> {
+            cancellation.interrupt();
+            Ok(TerminalState::Withheld {
+                reason: Withheld::Cancelled,
+            })
+        }
+    }
+
     /// The parsed fixture inventory.
     fn inventory() -> TestInventory {
         let runner = Version::parse(SUPPORTED_RUNNER).expect("the pinned version must parse");
@@ -344,9 +375,12 @@ mod tests {
     }
 
     mod run_all {
-        use super::{Fixed, Mutex, Ordering, Withholding, collect, plan, planned, run_all};
+        use super::{
+            Fixed, Interrupting, Mutex, Ordering, Withholding, collect, plan, planned, run_all,
+        };
         use crate::failure::FailureClass;
         use crate::model::task::{Observation, TaskFailure, TaskOutcome, TerminalState};
+        use crate::process::{Cancellation, materialize_cancellation_poison};
         use std::thread;
 
         #[test]
@@ -568,6 +602,76 @@ mod tests {
             let outcomes = run_all(&plan, &runner);
 
             assert!(outcomes.is_empty(), "an empty plan schedules no task");
+        }
+
+        #[test]
+        fn closes_admission_after_an_injected_interrupt() {
+            let plan = plan(&["alpha", "beta"], 1);
+            let cancellation = Cancellation::new();
+
+            let outcomes =
+                super::super::run_all_with_cancellation(&plan, &Interrupting, &cancellation);
+
+            let states: Vec<&str> = outcomes
+                .iter()
+                .map(|outcome| outcome.state.name())
+                .collect();
+            assert_eq!(states, vec!["cancelled", "unstarted"]);
+            assert!(cancellation.interrupted());
+        }
+
+        #[test]
+        fn interrupt_closes_admission_without_fail_fast() {
+            let plan = plan(&["alpha", "beta"], 1);
+            let runner = Fixed::new(true);
+            let cancellation = Cancellation::new();
+            cancellation.interrupt();
+
+            let outcomes = super::super::run_all_with_cancellation(&plan, &runner, &cancellation);
+
+            let states: Vec<&str> = outcomes
+                .iter()
+                .map(|outcome| outcome.state.name())
+                .collect();
+            assert_eq!(states, vec!["unstarted", "unstarted"]);
+            assert_eq!(outcomes.len(), 2);
+            assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+        }
+
+        #[test]
+        fn pre_requested_fail_fast_closes_admission_in_continue_mode() {
+            let plan = plan(&["alpha", "beta"], 1);
+            let runner = Fixed::new(true);
+            let cancellation = Cancellation::new();
+            cancellation.request();
+
+            let outcomes = super::super::run_all_with_cancellation(&plan, &runner, &cancellation);
+
+            let states: Vec<&str> = outcomes
+                .iter()
+                .map(|outcome| outcome.state.name())
+                .collect();
+            assert_eq!(states, vec!["unstarted", "unstarted"]);
+            assert_eq!(outcomes.len(), 2);
+            assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+        }
+
+        #[test]
+        fn poisoned_cancellation_closes_admission_in_continue_mode() {
+            let plan = plan(&["alpha", "beta"], 1);
+            let runner = Fixed::new(true);
+            let cancellation = Cancellation::new();
+            materialize_cancellation_poison(&cancellation);
+
+            let outcomes = super::super::run_all_with_cancellation(&plan, &runner, &cancellation);
+
+            let states: Vec<&str> = outcomes
+                .iter()
+                .map(|outcome| outcome.state.name())
+                .collect();
+            assert_eq!(states, vec!["unstarted", "unstarted"]);
+            assert_eq!(outcomes.len(), 2);
+            assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
         }
     }
 }
