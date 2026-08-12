@@ -16000,14 +16000,14 @@ mod tests {
             let executor = ProcessExecutor;
 
             let result = executor
-                .execute(&request("sh", &["-c", "kill -TERM $$"]))
+                .execute(&request("sh", &["-c", "kill -KILL $$"]))
                 .expect("the child must run");
 
             assert_eq!(
                 result.completion,
                 Completion::Failed {
                     exit: FailedExit::Signal {
-                        signal: NonZeroU8::new(15).expect("SIGTERM must be non-zero"),
+                        signal: NonZeroU8::new(9).expect("SIGKILL must be non-zero"),
                     },
                 }
             );
