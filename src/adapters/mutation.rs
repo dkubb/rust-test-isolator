@@ -832,6 +832,7 @@ impl Selection {
 /// One target's explicit empty or independently proven candidate set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetSelection {
+    file: RepositoryPath,
     names: Vec<String>,
     proof: TargetProof,
     target: FunctionKey,
@@ -1571,7 +1572,14 @@ impl ExecutionInput<'_> {
         let limit = limit_result?;
         executor
             .child_parent_generated_request_with(relative, limit, |output| {
-                execution_request(self.task, regex, &self.filterset, workspace, output.root())
+                execution_request(
+                    self.task,
+                    &self.selection.file,
+                    regex,
+                    &self.filterset,
+                    workspace,
+                    output.root(),
+                )
             })
             .map(Some)
     }
@@ -1767,6 +1775,7 @@ fn bind_execution_input<'plan>(
 /// Builds the exact cargo-mutants child for one non-empty plan task.
 fn execution_request(
     task: &Task,
+    file: &RepositoryPath,
     regex: &str,
     filterset: &str,
     workspace: &AbsolutePath,
@@ -1787,6 +1796,8 @@ fn execution_request(
             MUTANT_TIMEOUT_SECONDS.to_string(),
             "--output".to_owned(),
             output.to_string_lossy().into_owned(),
+            "--file".to_owned(),
+            file.to_string(),
             "--re".to_owned(),
             regex.to_owned(),
             "--".to_owned(),
@@ -2100,17 +2111,26 @@ fn prove_selection_with_cancellation(
         .map(|(_target, candidate)| candidate.name())
         .collect::<Vec<_>>();
     let regex = exact_regex(&names)?;
+    let files = attributed
+        .candidates()
+        .map(|(_target, candidate)| candidate.attribution().1)
+        .collect::<BTreeSet<_>>();
+    let mut arguments = vec![
+        "mutants".to_owned(),
+        "--list".to_owned(),
+        "--json".to_owned(),
+    ];
+    for file in files {
+        arguments.push("--file".to_owned());
+        arguments.push(file.to_string());
+    }
+    arguments.push("--re".to_owned());
+    arguments.push(regex.clone());
     let proof = acquire_cancellable(
         executor,
         ChildRequest {
             program: "cargo".to_owned(),
-            arguments: vec![
-                "mutants".to_owned(),
-                "--list".to_owned(),
-                "--json".to_owned(),
-                "--re".to_owned(),
-                regex.clone(),
-            ],
+            arguments,
             directory: directory.to_path_buf(),
             environment: Vec::new(),
             stdout_capture: StdoutCapture::Diagnostic,
@@ -2210,6 +2230,7 @@ fn prove_targets_with_cancellation(
             .collect::<Vec<_>>();
         if names.is_empty() {
             proven.push(TargetSelection {
+                file: target.id().file.clone(),
                 names,
                 proof: TargetProof::Empty,
                 target: target.key().clone(),
@@ -2224,6 +2245,8 @@ fn prove_targets_with_cancellation(
                 "mutants".to_owned(),
                 "--list".to_owned(),
                 "--json".to_owned(),
+                "--file".to_owned(),
+                target.id().file.to_string(),
                 "--re".to_owned(),
                 regex.clone(),
             ],
@@ -2246,6 +2269,7 @@ fn prove_targets_with_cancellation(
             });
         }
         proven.push(TargetSelection {
+            file: target.id().file.clone(),
             names,
             proof: TargetProof::Exact {
                 listing: Box::new(proof),
