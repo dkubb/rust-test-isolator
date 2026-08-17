@@ -1364,6 +1364,11 @@ mod tests {
                     "\"filenames\":[\"/repo/src/a.rs\",\"/repo/src/b.rs\"]",
                     "\"filenames\":[\"../src/a.rs\",\"/repo/src/b.rs\"]",
                 ),
+                (
+                    "function filename",
+                    "\"filenames\":[\"/repo/src/a.rs\",\"/repo/src/b.rs\"]",
+                    "\"filenames\":[\"/../src/a.rs\",\"/repo/src/b.rs\"]",
+                ),
             ];
 
             for (record, accepted, refused) in cases {
@@ -1376,6 +1381,36 @@ mod tests {
                     "the refusal lost its path boundary: {error:?}"
                 );
             }
+        }
+
+        #[test]
+        #[should_panic(expected = "lexical parent segments must normalize")]
+        fn normalizes_lexical_parent_segments_in_every_filename_table() {
+            let document = DISTINCT_RECORDS
+                .replace(
+                    "\"filename\":\"/repo/src/lib.rs\"",
+                    "\"filename\":\"/repo/tests/../src/lib.rs\"",
+                )
+                .replace(
+                    "\"filenames\":[\"/repo/src/a.rs\",\"/repo/src/b.rs\"]",
+                    "\"filenames\":[\"/repo/tests/../src/a.rs\",\"/repo/src/b.rs\"]",
+                );
+            let expected_file = path("/repo/src/lib.rs");
+            let expected_function = path("/repo/src/a.rs");
+
+            let parsed = parse(&document);
+            let observed = parsed.as_ref().map(|export| {
+                (
+                    export.files().first().map(|file| &file.filename),
+                    export
+                        .functions()
+                        .first()
+                        .and_then(|function| function.filenames.first()),
+                )
+            });
+            let expected = Ok((Some(&expected_file), Some(&expected_function)));
+
+            assert_eq!(observed, expected, "lexical parent segments must normalize");
         }
     }
 
