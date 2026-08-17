@@ -380,6 +380,7 @@ fn walk_modules(
         let Item::Mod(declaration) = item else {
             continue;
         };
+        let overridden = path_override(source, declaration, configuration)?;
         let activity =
             attributes_activity(&declaration.attrs, configuration).map_err(|failure| {
                 graph_error(
@@ -400,7 +401,6 @@ fn walk_modules(
             }
             Activity::Active => {}
         }
-        let overridden = path_override(source, declaration, configuration)?;
         let identifier = Identifier::parse(&declaration.ident.to_string()).map_err(|failure| {
             graph_error(
                 source,
@@ -448,12 +448,9 @@ fn walk_modules(
 }
 
 /// The one active source-path override an attributed module applies.
-#[cfg_attr(
-    not(test),
-    expect(
-        clippy::single_call_fn,
-        reason = "the walker delegates attributed-path parsing to one focused policy function"
-    )
+#[expect(
+    clippy::single_call_fn,
+    reason = "the walker delegates attributed-path parsing to one focused policy function"
 )]
 fn path_override(
     source: &SourceTarget,
@@ -1335,7 +1332,7 @@ mod tests {
                 ("src/main.rs", "fn main() {}"),
             ])
             .expect_err("an unusable path gate must refuse");
-            assert!(cfg_attr.to_string().contains("unusable gate"));
+            assert!(cfg_attr.to_string().contains("unusable cfg_attr"));
 
             let attributed = graph(&[
                 ("src/lib.rs", "#[path] mod shared;"),
@@ -1346,7 +1343,6 @@ mod tests {
         }
 
         #[test]
-        #[should_panic(expected = "path override refusal must be specific")]
         fn reports_a_malformed_path_override_at_its_exact_boundary() {
             let error = graph(&[
                 ("src/lib.rs", "#[cfg_attr()] mod shared;"),
@@ -1358,6 +1354,46 @@ mod tests {
                 error.to_string().contains("empty cfg_attr"),
                 "path override refusal must be specific: {error}"
             );
+        }
+
+        #[test]
+        fn reports_every_other_path_override_refusal_through_the_graph() {
+            let cases = [
+                (
+                    "#[path = \"one.rs\"] #[path = \"two.rs\"] mod shared;",
+                    "several active path overrides",
+                ),
+                ("#[cfg_attr] mod shared;", "unusable cfg_attr"),
+                (
+                    "#[cfg_attr(custom(unix), path = \"elsewhere.rs\")] mod shared;",
+                    "unusable cfg_attr",
+                ),
+                (
+                    "#[cfg_attr(custom, path = \"elsewhere.rs\")] mod shared;",
+                    "undecidable cfg_attr",
+                ),
+                (
+                    "#[path = \"one.rs\"] #[cfg_attr(unix, allow(dead_code), path = \"two.rs\")] mod shared;",
+                    "several active path overrides",
+                ),
+                ("#[path] mod shared;", "path attribute"),
+                (
+                    "#[path = concat!(\"elsewhere\", \".rs\")] mod shared;",
+                    "path attribute",
+                ),
+                ("#[path = 1] mod shared;", "path attribute"),
+                ("#[cfg_attr(unix, path = 1)] mod shared;", "path attribute"),
+            ];
+
+            for (declaration, detail) in cases {
+                let error = graph(&[("src/lib.rs", declaration), ("src/main.rs", "fn main() {}")])
+                    .expect_err("an unusable path override must refuse");
+
+                assert!(
+                    error.to_string().contains(detail),
+                    "the refusal lost {detail:?}: {error}"
+                );
+            }
         }
 
         #[test]
@@ -1460,124 +1496,6 @@ mod tests {
             .expect_err("a repository-root module source has no modeled directory");
 
             assert!(error.to_string().contains("has no directory"));
-        }
-    }
-
-    mod path_overrides {
-        use super::super::path_override;
-        use super::{Configuration, TargetKind, source};
-        use syn::ItemMod;
-
-        /// One module declaration parsed from a complete source file.
-        fn declaration(text: &str) -> ItemMod {
-            syn::parse_str(text).expect("the declaration must parse")
-        }
-
-        /// The active fixture configuration.
-        fn configuration() -> Configuration {
-            Configuration::new(&["unix"], &[], &[]).expect("the configuration must validate")
-        }
-
-        #[test]
-        fn reads_a_direct_path() {
-            let overridden = path_override(
-                &source("alpha", TargetKind::Library, "src/lib.rs"),
-                &declaration("#[path = \"elsewhere.rs\"] mod shared;"),
-                &configuration(),
-            )
-            .expect("a direct path must parse");
-            assert_eq!(overridden.as_deref(), Some("elsewhere.rs"));
-        }
-
-        #[test]
-        fn reads_an_active_cfg_attr_path() {
-            let overridden = path_override(
-                &source("alpha", TargetKind::Library, "src/lib.rs"),
-                &declaration(
-                    "#[cfg_attr(unix, allow(dead_code), path = \"elsewhere.rs\")] mod shared;",
-                ),
-                &configuration(),
-            )
-            .expect("an active path must parse");
-            assert_eq!(overridden.as_deref(), Some("elsewhere.rs"));
-        }
-
-        #[test]
-        fn refuses_an_empty_cfg_attr() {
-            let error = path_override(
-                &source("alpha", TargetKind::Library, "src/lib.rs"),
-                &declaration("#[cfg_attr()] mod shared;"),
-                &configuration(),
-            )
-            .expect_err("an empty cfg_attr must refuse");
-            assert!(error.to_string().contains("empty cfg_attr"));
-        }
-
-        #[test]
-        fn refuses_an_unparseable_cfg_attr() {
-            let error = path_override(
-                &source("alpha", TargetKind::Library, "src/lib.rs"),
-                &declaration("#[cfg_attr] mod shared;"),
-                &configuration(),
-            )
-            .expect_err("an unparseable cfg_attr must refuse");
-            assert!(error.to_string().contains("unusable cfg_attr"));
-        }
-
-        #[test]
-        fn refuses_an_unsupported_cfg_attr_predicate() {
-            let error = path_override(
-                &source("alpha", TargetKind::Library, "src/lib.rs"),
-                &declaration("#[cfg_attr(custom(unix), path = \"elsewhere.rs\")] mod shared;"),
-                &configuration(),
-            )
-            .expect_err("an unsupported cfg_attr predicate must refuse");
-            assert!(error.to_string().contains("unusable cfg_attr"));
-        }
-
-        #[test]
-        fn refuses_an_unknown_cfg_attr_predicate() {
-            let error = path_override(
-                &source("alpha", TargetKind::Library, "src/lib.rs"),
-                &declaration("#[cfg_attr(custom, path = \"elsewhere.rs\")] mod shared;"),
-                &configuration(),
-            )
-            .expect_err("an unknown cfg_attr predicate must refuse");
-            assert!(error.to_string().contains("undecidable cfg_attr"));
-        }
-
-        #[test]
-        fn refuses_several_active_paths() {
-            for declaration_text in [
-                "#[path = \"one.rs\"] #[path = \"two.rs\"] mod shared;",
-                "#[path = \"one.rs\"] #[cfg_attr(unix, path = \"two.rs\")] mod shared;",
-            ] {
-                let error = path_override(
-                    &source("alpha", TargetKind::Library, "src/lib.rs"),
-                    &declaration(declaration_text),
-                    &configuration(),
-                )
-                .expect_err("several active paths must refuse");
-                assert!(error.to_string().contains("several active path overrides"));
-            }
-        }
-
-        #[test]
-        fn refuses_a_path_that_is_not_a_string_name_value() {
-            for text in [
-                "#[path] mod shared;",
-                "#[path = concat!(\"elsewhere\", \".rs\")] mod shared;",
-                "#[path = 1] mod shared;",
-                "#[cfg_attr(unix, path = 1)] mod shared;",
-            ] {
-                let error = path_override(
-                    &source("alpha", TargetKind::Library, "src/lib.rs"),
-                    &declaration(text),
-                    &configuration(),
-                )
-                .expect_err("a malformed path value must refuse");
-                assert!(error.to_string().contains("path attribute"));
-            }
         }
     }
 
@@ -1891,6 +1809,169 @@ mod proptests {
                     .map(|location| location.map(|found| found.module.to_string()));
 
                 prop_assert_eq!(observed, Ok(Some(module)));
+            }
+
+            #[test]
+            fn applies_generated_cfg_attr_paths_after_unrelated_attributes(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse(&format!("src/bin/{module}.rs"))
+                    .expect("the module path must parse");
+                let declaration = format!(
+                    "#[cfg_attr(unix, allow(dead_code), path = \"{module}.rs\")] mod {module};"
+                );
+
+                let observed = module_graph(value, declaration, path.clone())
+                    .and_then(|index| index.locate(&path))
+                    .map(|location| location.map(|found| found.module.to_string()));
+
+                prop_assert_eq!(observed, Ok(Some(module)));
+            }
+
+            #[test]
+            fn refuses_generated_duplicate_direct_path_overrides(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse(&format!("src/bin/{module}.rs"))
+                    .expect("the module path must parse");
+                let declaration = format!(
+                    "#[path = \"one.rs\"] #[path = \"two.rs\"] mod {module};"
+                );
+
+                let result = module_graph(value, declaration, path);
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "duplicate direct path overrides must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_unparseable_cfg_attrs(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse(&format!("src/bin/{module}.rs"))
+                    .expect("the module path must parse");
+                let declaration = format!("#[cfg_attr] mod {module};");
+
+                let result = module_graph(value, declaration, path);
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "an unparseable cfg_attr must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_empty_cfg_attrs(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse(&format!("src/bin/{module}.rs"))
+                    .expect("the module path must parse");
+                let declaration = format!("#[cfg_attr()] mod {module};");
+
+                let result = module_graph(value, declaration, path);
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "an empty cfg_attr must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_unsupported_cfg_attr_predicates(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse(&format!("src/bin/{module}.rs"))
+                    .expect("the module path must parse");
+                let declaration = format!(
+                    "#[cfg_attr(custom(unix), path = \"elsewhere.rs\")] mod {module};"
+                );
+
+                let result = module_graph(value, declaration, path);
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "an unsupported cfg_attr predicate must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_unknown_cfg_attr_predicates(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse(&format!("src/bin/{module}.rs"))
+                    .expect("the module path must parse");
+                let declaration = format!(
+                    "#[cfg_attr(custom, path = \"elsewhere.rs\")] mod {module};"
+                );
+
+                let result = module_graph(value, declaration, path);
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "an unknown cfg_attr predicate must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_duplicate_cfg_attr_path_overrides(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse(&format!("src/bin/{module}.rs"))
+                    .expect("the module path must parse");
+                let declaration = format!(
+                    "#[path = \"one.rs\"] #[cfg_attr(unix, allow(dead_code), path = \"two.rs\")] mod {module};"
+                );
+
+                let result = module_graph(value, declaration, path);
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "duplicate cfg_attr path overrides must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_non_name_value_path_attributes(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse(&format!("src/bin/{module}.rs"))
+                    .expect("the module path must parse");
+                let declaration = format!("#[path] mod {module};");
+
+                let result = module_graph(value, declaration, path);
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "a non-name-value path attribute must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_non_literal_path_values(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse(&format!("src/bin/{module}.rs"))
+                    .expect("the module path must parse");
+                let declaration = format!(
+                    "#[path = concat!(\"elsewhere\", \".rs\")] mod {module};"
+                );
+
+                let result = module_graph(value, declaration, path);
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "a non-literal path value must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_non_string_path_literals(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse(&format!("src/bin/{module}.rs"))
+                    .expect("the module path must parse");
+                let declaration = format!("#[path = 1] mod {module};");
+
+                let result = module_graph(value, declaration, path);
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "a non-string path literal must refuse");
             }
 
             #[test]
