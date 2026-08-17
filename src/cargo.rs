@@ -1839,6 +1839,58 @@ mod proptests {
             }
 
             #[test]
+            fn refuses_generated_malformed_root_sources(
+                value in u8::MIN..=31,
+                suffix in "[a-z0-9_]{0,15}",
+            ) {
+                let target = source(value);
+                let malformed = format!("fn {suffix} {{");
+
+                let result = source_graph(target, malformed, BTreeMap::new());
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "a malformed root source must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_repository_root_sources(
+                value in u8::MIN..=31,
+                suffix in "[a-z0-9_]{0,15}",
+            ) {
+                let template = source(value);
+                let target = SourceTarget {
+                    target: template.target,
+                    root: RepositoryPath::parse("lib.rs")
+                        .expect("the repository-root source must parse"),
+                };
+                let source = format!("pub fn value_{suffix}() {{}}");
+
+                let result = source_graph(target, source, BTreeMap::new());
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "a repository-root source must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_non_rust_root_sources(
+                value in u8::MIN..=31,
+                suffix in "[a-z0-9_]{0,15}",
+            ) {
+                let template = source(value);
+                let target = SourceTarget {
+                    target: template.target,
+                    root: RepositoryPath::parse("src/lib.txt")
+                        .expect("the non-Rust root must parse"),
+                };
+                let source = format!("pub fn value_{suffix}() {{}}");
+
+                let result = source_graph(target, source, BTreeMap::new());
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "a non-Rust root source must refuse");
+            }
+
+            #[test]
             fn normalizes_generated_current_directory_path_components(
                 value in u8::MIN..=31,
                 module in "module_[a-z0-9_]{0,15}",
