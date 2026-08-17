@@ -5072,7 +5072,10 @@ mod tests {
             );
             assert_eq!(
                 selection.proof().request().child().rendered(),
-                format!("cargo mutants --list --json --re {}", selection.regex())
+                format!(
+                    "cargo mutants --list --json --file alpha/src/lib.rs --re {}",
+                    selection.regex()
+                )
             );
             assert_eq!(
                 selection.proof().artifact().path().relative().to_string(),
@@ -5175,6 +5178,13 @@ mod tests {
                 "mutation/listings/target-0.json"
             );
             assert_eq!(proof.artifact().path(), proof.request().stdout());
+            assert_eq!(
+                proof.request().child().rendered(),
+                format!(
+                    "cargo mutants --list --json --file alpha/src/lib.rs --re {}",
+                    selected.regex().expect("the target regex must exist")
+                )
+            );
             assert!(empty.names().is_empty());
             assert!(empty.proof().is_none() && empty.regex().is_none());
             assert_eq!(proven.targets().len(), 2);
@@ -7088,6 +7098,8 @@ mod tests {
                         "10".to_owned(),
                         "--output".to_owned(),
                         format!("{root}/output"),
+                        "--file".to_owned(),
+                        "alpha/src/lib.rs".to_owned(),
                         "--re".to_owned(),
                         input
                             .selection()
