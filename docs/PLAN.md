@@ -48,10 +48,10 @@ subject or a passing unit test.
 | 5 | Delivered | Default-mode planning, bounded nextest execution, aggregation, cancellation, and JSONL are exercised end to end. |
 | 6 | Delivered | Coverage tasks, LLVM JSON parsing, source intersection, zero-uncovered verdicts, isolation, and public pipeline dispatch are in the full gate. |
 | 7 | Delivered | Mutation attribution, selection round-trips, isolated class execution, total outcome accounting, and public pipeline dispatch are in the full gate. |
-| 8 | In progress | Hostile-boundary and interruption hardening are implemented. Live dogfood has exposed unresolved self/consumer contract discrepancies, and the workspace-realization proof remains open, so no Stage 8 completion claim is made. |
+| 8 | In progress | Hostile-boundary and interruption hardening are implemented. Default-mode self-dogfood passes, while the consumer contract discrepancy and workspace-realization proof remain open, so no Stage 8 completion claim is made. |
 
 Verification checkpoint: on 2026-08-17, `just ci` passed from a clean `main`
-checkout at `2953817`. The remaining work is described in Stage 8; the
+implementation checkpoint at `63b80bb`. The remaining work is described in Stage 8; the
 Completion Definition is not yet satisfied.
 
 ## Stage 0: Resolve the Constraint Wall
@@ -433,24 +433,22 @@ Current dogfood evidence:
   public contracts that accept runtime inputs but have no matching property
   contract. The zero-input exception does not apply to those functions; this
   is an explained consumer-contract discrepancy, not a passing comparison.
-- Default-mode self-dogfood over `04501b4^..2953817` reaches contract mapping
-  under the repository's pinned Rust 1.97.0 toolchain. It refuses nine targets
-  whose selected public scope has no property contract and one private/public
-  `module_directory` name collision. This is an explained repository-contract
-  discrepancy, not a product-toolchain failure.
-- Coverage and mutation dogfood have not run past the default-mode blockers,
-  so the plan makes no compatibility claim for either mode yet.
+- Default-mode self-dogfood over `04501b4^..63b80bb` passes end to end under
+  the pinned Rust 1.97.0 toolchain. The repair added one runtime-input property
+  contract, disambiguated the private module-directory helper, admitted Cargo's
+  validated package-name dash, and added a property over that exact projection.
+- Coverage and mutation self-dogfood have not run yet. The consumer replays
+  cannot plan either mode until `git-precommit` supplies the required property
+  scope, so the plan makes no compatibility claim for those comparisons yet.
 
 Next executable sequence:
 
-1. Add the smallest missing public property contract and remove the
-   `module_directory` name collision, then capture the self-dogfood regression.
-2. Replay default-mode self-dogfood and the read-only `git-precommit`
-   comparison, resolving product discrepancies before consumer adoption.
-3. Complete the workspace-realization fixture for Architecture open issue 11.
-4. Replay the same comparison in coverage mode, then mutation mode, retaining
-   an end-to-end fixture witness for each complete mode.
-5. Publish installation, supported-version, and JSONL compatibility contracts
+1. Replay self-dogfood in coverage mode, then mutation mode, fixing product
+   discrepancies while retaining an end-to-end witness for each mode.
+2. Complete the workspace-realization fixture for Architecture open issue 11.
+3. Prepare the missing `git-precommit` property scope as a separate reviewed
+   consumer change, then replay default, coverage, and mutation comparisons.
+4. Publish installation, supported-version, and JSONL compatibility contracts
    only after those witnesses agree with the claims above.
 
 Acceptance:
