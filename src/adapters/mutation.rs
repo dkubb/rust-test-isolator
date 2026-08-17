@@ -4234,7 +4234,7 @@ mod tests {
         }
     }
 
-    fn target_with_span(name: &str, start: u32, length: u32) -> TargetFunction {
+    pub(super) fn target_with_span(name: &str, start: u32, length: u32) -> TargetFunction {
         let key = FunctionKey {
             target: CargoTarget {
                 package: PackageName::parse("alpha").expect("the package must parse"),
@@ -4259,7 +4259,7 @@ mod tests {
         .expect("the active target must build")
     }
 
-    fn target(name: &str) -> TargetFunction {
+    pub(super) fn target(name: &str) -> TargetFunction {
         let length = SOURCE
             .len()
             .wrapping_sub(1)
@@ -4326,7 +4326,7 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct Captured;
+    pub(super) struct Captured;
 
     #[expect(
         clippy::missing_trait_methods,
@@ -4349,7 +4349,7 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct Missing;
+    pub(super) struct Missing;
 
     #[expect(
         clippy::missing_trait_methods,
@@ -4372,7 +4372,7 @@ mod tests {
         }
     }
 
-    fn listed() -> super::Listing {
+    pub(super) fn listed() -> super::Listing {
         list(&Fake::new(ATTRIBUTION_JSON), Path::new("/workspace"))
             .expect("the exact listing must build")
     }
@@ -4448,7 +4448,7 @@ mod tests {
         );
     }
 
-    fn tree() -> ObjectId {
+    pub(super) fn tree() -> ObjectId {
         ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").expect("the tree must parse")
     }
 
@@ -4915,19 +4915,15 @@ mod tests {
         }
 
         #[test]
-        fn refuses_a_candidate_with_no_target() {
+        fn skips_a_candidate_outside_the_requested_targets() {
             let git = Captured;
             let snapshot = TreeSources::new(&git, tree(), tree());
 
             let result = attribute(listed(), &[], &snapshot);
 
-            assert_eq!(
-                result,
-                Err(MutationError::Unattributed {
-                    candidate: "alpha/src/lib.rs:2:5: replace double_until -> u64 with 0"
-                        .to_owned(),
-                })
-            );
+            let attributed = result.expect("the unrelated candidate must be skipped");
+            assert_eq!(attributed.candidates().len(), 0);
+            assert!(attributed.listing().candidates().is_empty());
         }
 
         #[test]
@@ -9157,6 +9153,68 @@ fn main() {
 #[cfg(test)]
 /// Generated cargo-mutants listing contracts, grouped by public function.
 mod proptests {
+    mod attribute {
+        use crate::adapters::mutation::tests::{
+            Captured, Missing, listed, target, target_with_span, tree,
+        };
+        use crate::adapters::mutation::{Error as MutationError, attribute};
+        use crate::git::blob::TreeSources;
+        use core::slice::from_ref;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn partitions_every_generated_target_relationship(
+                related in any::<bool>(),
+                matching_span in any::<bool>(),
+                duplicate in any::<bool>(),
+            ) {
+                let git = Captured;
+                let snapshot = TreeSources::new(&git, tree(), tree());
+                let name = if related { "double_until" } else { "unrelated" };
+                let requested = if matching_span {
+                    target(name)
+                } else {
+                    target_with_span(name, 0, 1)
+                };
+                let mut targets = vec![requested.clone()];
+                if duplicate {
+                    targets.push(requested);
+                }
+
+                let observed = attribute(listed(), &targets, &snapshot)
+                    .map(|attributed| attributed.candidates().len());
+
+                if !related {
+                    prop_assert_eq!(observed, Ok(0));
+                } else if !matching_span {
+                    let refused = matches!(observed, Err(MutationError::Unattributed { .. }));
+                    prop_assert!(refused);
+                } else if duplicate {
+                    let refused = matches!(observed, Err(MutationError::Ambiguous { .. }));
+                    prop_assert!(refused);
+                } else {
+                    prop_assert_eq!(observed, Ok(1));
+                }
+            }
+
+            #[test]
+            fn refuses_every_generated_target_without_captured_source(
+                name in "[a-z][a-z0-9_]{0,15}"
+            ) {
+                let git = Missing;
+                let snapshot = TreeSources::new(&git, tree(), tree());
+                let requested = target(&name);
+
+                let observed = attribute(listed(), from_ref(&requested), &snapshot);
+
+                let refused = matches!(observed, Err(MutationError::Source { .. }));
+
+                prop_assert!(refused);
+            }
+        }
+    }
+
     mod parse {
         use crate::adapters::mutation::parse;
         use proptest::prelude::*;
