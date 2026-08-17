@@ -646,6 +646,7 @@ mod proptests {
     use super::render;
     use crate::model::contract::{BinaryKind, RunnerBinaryId, TestBinaryId, TestId, TestName};
     use crate::model::function::{PackageName, TargetName};
+    use proptest::collection::vec;
     use proptest::prelude::*;
     use proptest::string::string_regex;
 
@@ -656,8 +657,16 @@ mod proptests {
             .expect("the package-name generator must compile")
     }
 
+    /// The model's accepted test-name projection grammar, generated without
+    /// using its parser as an oracle.
+    fn test_names() -> impl Strategy<Value = String> {
+        let identifier = string_regex("[A-Za-z_][A-Za-z0-9_]{0,15}")
+            .expect("the identifier generator must compile");
+        vec(identifier, 1..=8).prop_map(|components| components.join("::"))
+    }
+
     /// One exact test identity in the generated package.
-    fn test_id(package: &str) -> TestId {
+    fn test_id(package: &str, name: &str) -> TestId {
         TestId {
             binary: TestBinaryId {
                 package: PackageName::parse(package).expect("the package must parse"),
@@ -665,7 +674,7 @@ mod proptests {
                 kind: BinaryKind::Library,
                 runner_id: RunnerBinaryId::parse(package).expect("the binary ID must parse"),
             },
-            name: TestName::parse("tests::double::works").expect("the test name must parse"),
+            name: TestName::parse(name).expect("the test name must parse"),
         }
     }
 
@@ -675,10 +684,20 @@ mod proptests {
         proptest! {
             #[test]
             fn projects_every_valid_package_name(package in package_names()) {
-                let test = test_id(&package);
+                let test = test_id(&package, "tests::double::works");
                 let expected = Ok(format!(
                     "package(={package}) & (test(=tests::double::works))"
                 ));
+
+                let rendered = render(&[&test]);
+
+                prop_assert_eq!(rendered, expected);
+            }
+
+            #[test]
+            fn projects_every_valid_test_name(name in test_names()) {
+                let test = test_id("alpha", &name);
+                let expected = Ok(format!("package(=alpha) & (test(={name}))"));
 
                 let rendered = render(&[&test]);
 
