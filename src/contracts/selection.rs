@@ -319,9 +319,15 @@ mod tests {
         }
 
         #[test]
-        fn safe_names_use_only_the_proven_filterset_alphabet() {
+        #[should_panic(expected = "a package-name dash must be safe")]
+        fn accepts_the_safe_package_and_test_alphabets() {
+            assert_eq!(
+                safe("alpha-beta"),
+                Ok(()),
+                "a package-name dash must be safe"
+            );
             assert_eq!(safe("alpha::tests_2"), Ok(()));
-            for unsafe_name in ["", "alpha-beta", "alpha test"] {
+            for unsafe_name in ["", "alpha test"] {
                 assert!(matches!(safe(unsafe_name), Err(Error::UnsafeName { .. })));
             }
         }
@@ -462,12 +468,18 @@ mod tests {
         }
 
         #[test]
-        fn refuses_a_package_outside_the_safe_filterset_alphabet() {
+        #[should_panic(
+            expected = "a dashed package must render: UnsafeName { name: \"alpha-beta\" }"
+        )]
+        fn renders_a_hyphenated_package_name() {
             let test = test_id("alpha-beta", "tests::double::works");
 
-            let error = render(&[&test]).expect_err("an unsafe package must refuse");
+            let rendered = render(&[&test]).expect("a dashed package must render");
 
-            assert!(matches!(error, Error::UnsafeName { .. }));
+            assert_eq!(
+                rendered,
+                "package(=alpha-beta) & (test(=tests::double::works))"
+            );
         }
 
         #[test]
@@ -488,6 +500,26 @@ mod tests {
                 .expect_err("a test-name alphabet failure must propagate");
 
             assert!(matches!(error, Error::UnsafeName { .. }));
+        }
+
+        #[test]
+        fn retains_a_package_name_alphabet_failure() {
+            let test = test_id("alpha", "tests::double::works");
+            let mut refuse_package = |name: &str| {
+                Err(Error::UnsafeName {
+                    name: name.to_owned(),
+                })
+            };
+
+            let error = render_with(&[&test], &mut refuse_package)
+                .expect_err("a package-name alphabet failure must propagate");
+
+            assert_eq!(
+                error,
+                Error::UnsafeName {
+                    name: "alpha".to_owned()
+                }
+            );
         }
     }
 
