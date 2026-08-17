@@ -667,12 +667,9 @@ fn parent(path: &RepositoryPath) -> Option<RepositoryPath> {
 }
 
 /// The directory where one source file resolves conventional children.
-#[cfg_attr(
-    not(test),
-    expect(
-        clippy::single_call_fn,
-        reason = "external resolution computes each loaded source's conventional child base once"
-    )
+#[expect(
+    clippy::single_call_fn,
+    reason = "external resolution computes each loaded source's conventional child base once"
 )]
 fn child_module_directory(
     path: &RepositoryPath,
@@ -1122,6 +1119,17 @@ mod tests {
         }
 
         #[test]
+        fn refuses_an_overlong_inline_module_directory() {
+            let root = format!("{}/a.rs", long_path(4091));
+            let files = [(root.as_str(), "mod leaf {}")];
+
+            let error = resolved(vec![source("alpha", TargetKind::Binary, &root)], &files)
+                .expect_err("an overlong inline module directory must refuse");
+
+            assert!(error.to_string().contains("module path"));
+        }
+
+        #[test]
         fn refuses_an_overdeep_logical_module() {
             let depth = MAX_PATH_COMPONENTS + 1;
             let root_text = format!(
@@ -1560,47 +1568,6 @@ mod tests {
         }
     }
 
-    mod resolver_boundaries {
-        use super::super::{ModuleDirectories, child_module_directory, walk_modules};
-        use super::{Configuration, TargetKind, long_path, path, source};
-        use std::collections::BTreeMap;
-        use syn::Item;
-
-        #[test]
-        fn refuses_an_overlong_inline_module_directory() {
-            let items: Vec<Item> = syn::parse_file("mod leaf {}")
-                .expect("the source must parse")
-                .items;
-            let directories = ModuleDirectories {
-                conventional: long_path(4093),
-                attributed: path("src"),
-            };
-            let configuration =
-                Configuration::new(&["unix"], &[], &[]).expect("the configuration must validate");
-
-            let error = walk_modules(
-                &source("alpha", TargetKind::Library, "src/lib.rs"),
-                &items,
-                &directories,
-                &[],
-                &|_path| None,
-                &configuration,
-                &mut BTreeMap::new(),
-            )
-            .expect_err("an overlong inline module directory must refuse");
-
-            assert!(error.to_string().contains("module path"));
-        }
-
-        #[test]
-        fn refuses_an_overlong_attributed_module_directory() {
-            let error = child_module_directory(&path("src/leaf.rs"), &long_path(4093), "leaf")
-                .expect_err("an overlong attributed child directory must refuse");
-
-            assert!(error.to_string().contains("module path"));
-        }
-    }
-
     mod new {
         use super::{ModuleIndex, TargetKind, path, source};
 
@@ -1888,6 +1855,213 @@ mod proptests {
 
                 prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
                     "a non-Rust root source must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_missing_package_configurations(
+                value in u8::MIN..=31,
+                suffix in "[a-z0-9_]{0,15}",
+            ) {
+                let target = source(value);
+                let source = format!("pub fn value_{suffix}() {{}}");
+                let before = |_path: &RepositoryPath| None;
+                let after = |_path: &RepositoryPath| Some(source.clone());
+                let configured = |_package: &PackageName| None;
+
+                let result = ModuleIndex::from_sources(
+                    vec![target],
+                    &before,
+                    &after,
+                    &configured,
+                );
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "a missing package configuration must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_duplicate_source_targets(
+                value in u8::MIN..=31,
+                suffix in "[a-z0-9_]{0,15}",
+            ) {
+                let target = source(value);
+                let source = format!("pub fn value_{suffix}() {{}}");
+                let configuration = configuration();
+                let read = |_path: &RepositoryPath| Some(source.clone());
+                let configured = |_package: &PackageName| Some(&configuration);
+
+                let result = ModuleIndex::from_sources(
+                    vec![target.clone(), target],
+                    &read,
+                    &read,
+                    &configured,
+                );
+
+                prop_assert!(matches!(result, Err(Error::DuplicateTarget { .. })),
+                    "a duplicate source target must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_malformed_historical_roots(
+                value in u8::MIN..=31,
+                suffix in "[a-z0-9_]{0,15}",
+            ) {
+                let target = source(value);
+                let current = format!("pub fn value_{suffix}() {{}}");
+                let configuration = configuration();
+                let before = |_path: &RepositoryPath| Some("fn {".to_owned());
+                let after = |_path: &RepositoryPath| Some(current.clone());
+                let configured = |_package: &PackageName| Some(&configuration);
+
+                let result = ModuleIndex::from_sources(
+                    vec![target],
+                    &before,
+                    &after,
+                    &configured,
+                );
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "a malformed historical root must refuse");
+            }
+
+            #[test]
+            fn resolves_generated_historical_and_current_roots(
+                value in u8::MIN..=31,
+                suffix in "[a-z0-9_]{0,15}",
+            ) {
+                let target = source(value);
+                let historical = format!("pub fn before_{suffix}() {{}}");
+                let current = format!("pub fn after_{suffix}() {{}}");
+                let configuration = configuration();
+                let before = |_path: &RepositoryPath| Some(historical.clone());
+                let after = |_path: &RepositoryPath| Some(current.clone());
+                let configured = |_package: &PackageName| Some(&configuration);
+
+                let result = ModuleIndex::from_sources(
+                    vec![target],
+                    &before,
+                    &after,
+                    &configured,
+                );
+
+                prop_assert!(result.is_ok(),
+                    "valid historical and current roots must resolve");
+            }
+
+            #[test]
+            fn refuses_generated_missing_current_roots(
+                value in u8::MIN..=31,
+                suffix in "[a-z0-9_]{0,15}",
+            ) {
+                let target = source(value);
+                let historical = format!("pub fn before_{suffix}() {{}}");
+                let configuration = configuration();
+                let before = |_path: &RepositoryPath| Some(historical.clone());
+                let after = |_path: &RepositoryPath| None;
+                let configured = |_package: &PackageName| Some(&configuration);
+
+                let result = ModuleIndex::from_sources(
+                    vec![target],
+                    &before,
+                    &after,
+                    &configured,
+                );
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "a missing current root must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_unusable_module_gates(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let target = source(value);
+                let declaration = format!("#[cfg(custom(unix))] mod {module};");
+
+                let result = source_graph(target, declaration, BTreeMap::new());
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "an unusable module gate must refuse");
+            }
+
+            #[test]
+            fn ignores_generated_inactive_modules(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let target = source(value);
+                let declaration = format!("#[cfg(windows)] mod {module};");
+
+                let result = source_graph(target, declaration, BTreeMap::new());
+
+                prop_assert!(result.is_ok(), "an inactive module needs no source");
+            }
+
+            #[test]
+            fn refuses_generated_unknown_module_gates(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let target = source(value);
+                let declaration = format!("#[cfg(custom)] mod {module};");
+
+                let result = source_graph(target, declaration, BTreeMap::new());
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "an unknown module gate must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_raw_module_identities(
+                value in u8::MIN..=31,
+                suffix in "[a-z0-9_]{0,15}",
+            ) {
+                let target = source(value);
+                let declaration = format!("mod r#type {{ pub fn value_{suffix}() {{}} }}");
+
+                let result = source_graph(target, declaration, BTreeMap::new());
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "a raw module identity outside the model grammar must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_overlong_inline_module_directories(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let template = source(value);
+                let root = RepositoryPath::parse(
+                    &format!("{}/a.rs", long_path_text(4091)),
+                )
+                .expect("the maximum-length binary root must parse");
+                let target = SourceTarget {
+                    target: template.target,
+                    root,
+                };
+                let declaration = format!("mod {module} {{}}");
+
+                let result = source_graph(target, declaration, BTreeMap::new());
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "an overlong inline module directory must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_invalid_inline_path_overrides(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let target = source(value);
+                let declaration = format!(
+                    "#[path = \"/outside\"] mod {module} {{}}"
+                );
+
+                let result = source_graph(target, declaration, BTreeMap::new());
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "an invalid inline path override must refuse");
             }
 
             #[test]
