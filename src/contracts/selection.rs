@@ -592,10 +592,6 @@ mod tests {
     clippy::expect_used,
     reason = "property fixtures materialize values from an independent valid grammar"
 )]
-#[expect(
-    clippy::single_call_fn,
-    reason = "named property fixtures keep generation separate from the act under test"
-)]
 mod proptests {
     use super::{Error, render};
     use crate::failure::FailureClass;
@@ -731,6 +727,24 @@ mod proptests {
                 let expected = Ok(format!("package(=alpha) & (test(={name}))"));
 
                 let rendered = render(&[&test]);
+
+                prop_assert_eq!(rendered, expected);
+            }
+
+            #[test]
+            fn refuses_every_generated_mixed_package_selection(
+                package in package_names(),
+                first_name in test_names(),
+                second_name in test_names(),
+            ) {
+                let other_package = format!("{package}-other");
+                let first = test_id(&package, &first_name);
+                let second = test_id(&other_package, &second_name);
+                let mut packages = vec![package, other_package];
+                packages.sort();
+                let expected = Err(Error::MixedPackages { packages });
+
+                let rendered = render(&[&first, &second]);
 
                 prop_assert_eq!(rendered, expected);
             }
