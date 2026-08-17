@@ -649,7 +649,7 @@ fn resolve_external(
     );
     let attributed = parent(&path)
         .ok_or_else(|| graph_error(source, format!("module source {path} has no directory")))?;
-    let conventional = module_directory(&path, &attributed, &declaration.ident.to_string())?;
+    let conventional = child_module_directory(&path, &attributed, &declaration.ident.to_string())?;
     let nested_directories = ModuleDirectories {
         conventional,
         attributed,
@@ -680,7 +680,7 @@ fn parent(path: &RepositoryPath) -> Option<RepositoryPath> {
         reason = "external resolution computes each loaded source's conventional child base once"
     )
 )]
-fn module_directory(
+fn child_module_directory(
     path: &RepositoryPath,
     directory: &RepositoryPath,
     module: &str,
@@ -1548,7 +1548,9 @@ mod tests {
     }
 
     mod resolver_boundaries {
-        use super::super::{ModuleDirectories, module_directory, resolve_external, walk_modules};
+        use super::super::{
+            ModuleDirectories, child_module_directory, resolve_external, walk_modules,
+        };
         use super::{Configuration, TargetKind, graph, path, source};
         use crate::model::function::{Identifier, MAX_PATH_COMPONENTS};
         use crate::model::repository::RepositoryPath;
@@ -1629,7 +1631,7 @@ mod tests {
 
         #[test]
         fn refuses_an_overlong_attributed_module_directory() {
-            let error = module_directory(&path("src/leaf.rs"), &long_path(4093), "leaf")
+            let error = child_module_directory(&path("src/leaf.rs"), &long_path(4093), "leaf")
                 .expect_err("an overlong attributed child directory must refuse");
 
             assert!(error.to_string().contains("module path"));
