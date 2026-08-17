@@ -2147,10 +2147,7 @@ fn prove_selection_with_cancellation(
         .iter()
         .map(|candidate| (candidate.name(), candidate))
         .collect::<BTreeMap<_, _>>();
-    if intended.len() != attributed.candidates().len()
-        || projected.len() != proof.candidates().len()
-        || intended != projected
-    {
+    if projected.len() != proof.candidates().len() || intended != projected {
         return Err(Error::Projection {
             intended: Box::new(attributed),
             proof: Box::new(proof),
