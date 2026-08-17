@@ -797,6 +797,17 @@ mod tests {
         RepositoryPath::parse(text).expect("the path must parse")
     }
 
+    /// One valid repository path with exactly the requested byte length.
+    fn long_path(length: usize) -> RepositoryPath {
+        let full = length.div_euclid(256);
+        let remainder = length.rem_euclid(256);
+        let mut segments = vec!["a".repeat(255); full];
+        if remainder > 0 {
+            segments.push("a".repeat(remainder));
+        }
+        path(&segments.join("/"))
+    }
+
     /// Resolves fixed source graphs with identical historical and
     /// current sides.
     fn resolved(
@@ -990,7 +1001,9 @@ mod tests {
 
     mod from_sources {
         use super::super::Error;
-        use super::{Configuration, ModuleIndex, PackageName, TargetKind, graph, path, source};
+        use super::{
+            Configuration, ModuleIndex, PackageName, TargetKind, graph, long_path, path, source,
+        };
         use crate::failure::FailureClass;
         use crate::model::repository::RepositoryPath;
 
@@ -1065,6 +1078,23 @@ mod tests {
                     .to_string()
                     .contains("no module directory")
             );
+        }
+
+        #[test]
+        fn propagates_an_overlong_attributed_module_directory() {
+            let override_path = format!("{}/f.rs", long_path(4087));
+            let module_path = format!("src/{override_path}");
+            let root = format!("#[path = \"{override_path}\"] mod longleaf;");
+            let files = [
+                ("src/lib.rs", root.as_str()),
+                ("src/main.rs", "fn main() {}"),
+                (module_path.as_str(), "pub fn value() {}"),
+            ];
+
+            let error = graph(&files)
+                .expect_err("an overlong attributed child directory must refuse the graph");
+
+            assert!(error.to_string().contains("module path"));
         }
 
         #[test]
@@ -1551,7 +1581,7 @@ mod tests {
         use super::super::{
             ModuleDirectories, child_module_directory, resolve_external, walk_modules,
         };
-        use super::{Configuration, TargetKind, graph, path, source};
+        use super::{Configuration, TargetKind, long_path, path, source};
         use crate::model::function::{Identifier, MAX_PATH_COMPONENTS};
         use crate::model::repository::RepositoryPath;
         use std::collections::BTreeMap;
@@ -1560,18 +1590,6 @@ mod tests {
         /// One active fixture configuration.
         fn configuration() -> Configuration {
             Configuration::new(&["unix"], &[], &[]).expect("the configuration must validate")
-        }
-
-        /// One valid repository path with exactly the requested byte
-        /// length.
-        fn long_path(length: usize) -> RepositoryPath {
-            let full = length.div_euclid(256);
-            let remainder = length.rem_euclid(256);
-            let mut segments = vec!["a".repeat(255); full];
-            if remainder > 0 {
-                segments.push("a".repeat(remainder));
-            }
-            path(&segments.join("/"))
         }
 
         /// One out-of-file module declaration.
@@ -1633,23 +1651,6 @@ mod tests {
         fn refuses_an_overlong_attributed_module_directory() {
             let error = child_module_directory(&path("src/leaf.rs"), &long_path(4093), "leaf")
                 .expect_err("an overlong attributed child directory must refuse");
-
-            assert!(error.to_string().contains("module path"));
-        }
-
-        #[test]
-        fn propagates_an_overlong_attributed_directory_through_the_graph() {
-            let override_path = format!("{}/f.rs", long_path(4087));
-            let module_path = format!("src/{override_path}");
-            let root = format!("#[path = \"{override_path}\"] mod longleaf;");
-            let files = [
-                ("src/lib.rs", root.as_str()),
-                ("src/main.rs", "fn main() {}"),
-                (module_path.as_str(), "pub fn value() {}"),
-            ];
-
-            let error = graph(&files)
-                .expect_err("an overlong attributed child directory must refuse the graph");
 
             assert!(error.to_string().contains("module path"));
         }
@@ -1792,6 +1793,17 @@ mod proptests {
         Configuration::new(&["unix"], &[], &[]).expect("the configuration must build")
     }
 
+    /// One valid relative path text with exactly the requested byte length.
+    fn long_path_text(length: usize) -> String {
+        let full = length.div_euclid(256);
+        let remainder = length.rem_euclid(256);
+        let mut segments = vec!["a".repeat(255); full];
+        if remainder > 0 {
+            segments.push("a".repeat(remainder));
+        }
+        segments.join("/")
+    }
+
     /// Resolves one generated public module-graph contract.
     fn module_graph(
         value: u8,
@@ -1864,6 +1876,22 @@ mod proptests {
                     .map(|location| location.map(|found| found.module.to_string()));
 
                 prop_assert_eq!(observed, Ok(Some(module)));
+            }
+
+            #[test]
+            fn refuses_generated_overlong_attributed_module_directories(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let override_path = format!("{}/f.rs", long_path_text(4083));
+                let path = RepositoryPath::parse(&format!("src/bin/{override_path}"))
+                    .expect("the maximum-length module path must parse");
+                let declaration = format!("#[path = \"{override_path}\"] mod {module};");
+
+                let result = module_graph(value, declaration, path);
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "an overlong attributed child directory must refuse");
             }
 
             #[test]
