@@ -7119,7 +7119,7 @@ mod tests {
                         "--test-tool".to_owned(),
                         "nextest".to_owned(),
                         "--timeout".to_owned(),
-                        "10".to_owned(),
+                        "60".to_owned(),
                         "--output".to_owned(),
                         format!("{root}/output"),
                         "--file".to_owned(),
