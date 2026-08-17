@@ -402,9 +402,12 @@ a zero-match `nextest run` exits 4. The parser fails closed on any mismatch
 reason outside the proven set (`ignored`, `expression`, `default-filter`).
 
 Execution filters are derived from validated `TestId` values as
-`package(=<pkg>) & (test(=<name>) | ...)` with names validated to the
-`[A-Za-z0-9_:]` charset (unqualified `test(=...)` filters match across
-packages). `--ignore-default-filter` is REQUIRED: a repository
+`package(=<pkg>) & (test(=<name>) | ...)`. `PackageName` admits an ASCII
+letter followed by ASCII alphanumerics, dashes, or underscores; `TestName`
+admits one or more `::`-joined ASCII identifier components. The renderer
+projects those closed types without a second string-validation state
+(unqualified `test(=...)` filters match across packages).
+`--ignore-default-filter` is REQUIRED: a repository
 `.config/nextest.toml` `default-filter` otherwise silently masks an exactly
 selected test. A required test listed `ignored: true` still mismatches with
 reason `ignored`; the adapter refuses before execution rather than passing on

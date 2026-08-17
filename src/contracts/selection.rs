@@ -27,9 +27,12 @@
     clippy::question_mark_used,
     reason = "fallible projection is intentionally expressed with `?` for readability"
 )]
-#![expect(
-    clippy::arbitrary_source_item_ordering,
-    reason = "items follow the projection lifecycle from selection to round-trip"
+#![cfg_attr(
+    test,
+    expect(
+        clippy::arbitrary_source_item_ordering,
+        reason = "tests group by public contract after their shared fixture helpers"
+    )
 )]
 #![expect(
     clippy::pattern_type_mismatch,
@@ -75,11 +78,6 @@ pub enum Error {
         /// The packages the selection names, in canonical order.
         packages: Vec<String>,
     },
-    /// A name lies outside the proven-safe filterset alphabet.
-    UnsafeName {
-        /// The refused name.
-        name: String,
-    },
     /// The runner's matched set is not the intended set.
     Projection {
         /// Intended tests the runner did not match.
@@ -101,7 +99,6 @@ impl Error {
             Self::EmptySelection | Self::Projection { .. } | Self::MixedPackages { .. } => {
                 FailureClass::Contract
             }
-            Self::UnsafeName { .. } => FailureClass::Tooling,
         }
     }
 
@@ -112,7 +109,6 @@ impl Error {
         match *self {
             Self::EmptySelection => "add at least one contract test for the target function",
             Self::MixedPackages { .. } => "verify one package's contracts per task",
-            Self::UnsafeName { .. } => "rename the test to the ASCII identifier alphabet",
             Self::Projection { .. } => {
                 "re-run after the reported tests are added, renamed, or un-ignored"
             }
@@ -122,10 +118,6 @@ impl Error {
 
 impl fmt::Display for Error {
     #[inline]
-    #[expect(
-        clippy::use_debug,
-        reason = "a refused name is untrusted repository text; Debug formatting escapes it"
-    )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptySelection => {
@@ -135,10 +127,6 @@ impl fmt::Display for Error {
                 f,
                 "one selection cannot span the packages {}",
                 packages.join(", ")
-            ),
-            Self::UnsafeName { name } => write!(
-                f,
-                "name {name:?} lies outside the proven-safe filterset alphabet"
             ),
             Self::Projection { missing, extra } => write!(
                 f,
@@ -174,24 +162,13 @@ pub fn union<'set>(
 /// # Errors
 ///
 /// Returns an error when the selection is empty, spans more than one
-/// package, or names a test outside the proven-safe alphabet.
+/// package.
 #[inline]
 pub fn render(tests: &[&TestId]) -> Result<String, Error> {
-    render_with(tests, &mut safe)
-}
-
-/// Renders with an injectable alphabet check for invariant-boundary
-/// tests.
-fn render_with(
-    tests: &[&TestId],
-    accept: &mut dyn FnMut(&str) -> Result<(), Error>,
-) -> Result<String, Error> {
     let package = single_package(tests)?;
-    accept(package.text())?;
     let mut clauses: Vec<String> = Vec::with_capacity(tests.len());
     for test in tests {
         let name = test.name.to_string();
-        accept(&name)?;
         clauses.push(format!("test(={name})"));
     }
     Ok(format!("package(={package}) & ({})", clauses.join(" | ")))
@@ -255,21 +232,6 @@ fn single_package<'set>(tests: &[&'set TestId]) -> Result<&'set PackageName, Err
     }
 }
 
-/// Accepts exactly the proven-safe package-and-test filterset alphabet:
-/// ASCII alphanumerics, dashes, underscores, and colons.
-fn safe(name: &str) -> Result<(), Error> {
-    let accepted = !name.is_empty()
-        && name.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | ':')
-        });
-    if accepted {
-        return Ok(());
-    }
-    Err(Error::UnsafeName {
-        name: name.to_owned(),
-    })
-}
-
 #[cfg(test)]
 /// Projection tests: the rendered filterset, the mandatory flag, and
 /// the round-trip that turns a string back into evidence, grouped by
@@ -280,7 +242,6 @@ fn safe(name: &str) -> Result<(), Error> {
 )]
 mod tests {
     mod boundary_contract {
-        use super::super::safe;
         use crate::contracts::selection::Error;
         use crate::failure::FailureClass;
 
@@ -291,9 +252,6 @@ mod tests {
                 Error::MixedPackages {
                     packages: vec!["alpha".to_owned(), "beta".to_owned()],
                 },
-                Error::UnsafeName {
-                    name: "unsafe-name".to_owned(),
-                },
                 Error::Projection {
                     missing: vec!["alpha::missing".to_owned()],
                     extra: vec!["alpha::extra".to_owned()],
@@ -302,32 +260,17 @@ mod tests {
             let classes = [
                 FailureClass::Contract,
                 FailureClass::Contract,
-                FailureClass::Tooling,
                 FailureClass::Contract,
             ];
             let remedies = [
                 "add at least one contract test for the target function",
                 "verify one package's contracts per task",
-                "rename the test to the ASCII identifier alphabet",
                 "re-run after the reported tests are added, renamed, or un-ignored",
             ];
             for ((error, class), remedy) in errors.into_iter().zip(classes).zip(remedies) {
                 assert_eq!(error.class(), class);
                 assert_eq!(error.remedy(), remedy);
                 assert!(!error.to_string().is_empty());
-            }
-        }
-
-        #[test]
-        fn accepts_the_safe_package_and_test_alphabets() {
-            assert_eq!(
-                safe("alpha-beta"),
-                Ok(()),
-                "a package-name dash must be safe"
-            );
-            assert_eq!(safe("alpha::tests_2"), Ok(()));
-            for unsafe_name in ["", "alpha test"] {
-                assert!(matches!(safe(unsafe_name), Err(Error::UnsafeName { .. })));
             }
         }
     }
@@ -426,7 +369,7 @@ mod tests {
     }
 
     mod render {
-        use super::super::{Error, render, render_with};
+        use super::super::render;
         use super::test_id;
 
         #[test]
@@ -475,46 +418,6 @@ mod tests {
             assert_eq!(
                 rendered,
                 "package(=alpha-beta) & (test(=tests::double::works))"
-            );
-        }
-
-        #[test]
-        fn retains_a_test_name_alphabet_failure() {
-            let test = test_id("alpha", "tests::double::works");
-            let mut calls: u8 = 0;
-            let mut refuse_test = |name: &str| {
-                calls = calls.wrapping_add(1);
-                if calls == 1 {
-                    return Ok(());
-                }
-                Err(Error::UnsafeName {
-                    name: name.to_owned(),
-                })
-            };
-
-            let error = render_with(&[&test], &mut refuse_test)
-                .expect_err("a test-name alphabet failure must propagate");
-
-            assert!(matches!(error, Error::UnsafeName { .. }));
-        }
-
-        #[test]
-        fn retains_a_package_name_alphabet_failure() {
-            let test = test_id("alpha", "tests::double::works");
-            let mut refuse_package = |name: &str| {
-                Err(Error::UnsafeName {
-                    name: name.to_owned(),
-                })
-            };
-
-            let error = render_with(&[&test], &mut refuse_package)
-                .expect_err("a package-name alphabet failure must propagate");
-
-            assert_eq!(
-                error,
-                Error::UnsafeName {
-                    name: "alpha".to_owned()
-                }
             );
         }
     }
