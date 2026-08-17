@@ -241,12 +241,12 @@ fn single_package<'set>(tests: &[&'set TestId]) -> Result<&'set PackageName, Err
     reason = "tests fail by panicking; the harness reports the message"
 )]
 mod tests {
-    mod boundary_contract {
+    mod class {
         use crate::contracts::selection::Error;
         use crate::failure::FailureClass;
 
         #[test]
-        fn errors_retain_their_classes_renderings_and_remedies() {
+        fn classifies_every_selection_refusal_as_a_contract_failure() {
             let errors = [
                 Error::EmptySelection,
                 Error::MixedPackages {
@@ -257,21 +257,72 @@ mod tests {
                     extra: vec!["alpha::extra".to_owned()],
                 },
             ];
-            let classes = [
-                FailureClass::Contract,
-                FailureClass::Contract,
-                FailureClass::Contract,
+
+            let observed: Vec<FailureClass> = errors.iter().map(Error::class).collect();
+
+            assert_eq!(observed, vec![FailureClass::Contract; errors.len()]);
+        }
+    }
+
+    mod remedy {
+        use crate::contracts::selection::Error;
+
+        #[test]
+        fn gives_every_selection_refusal_its_exact_remedy() {
+            let errors = [
+                Error::EmptySelection,
+                Error::MixedPackages {
+                    packages: vec!["alpha".to_owned(), "beta".to_owned()],
+                },
+                Error::Projection {
+                    missing: vec!["alpha::missing".to_owned()],
+                    extra: vec!["alpha::extra".to_owned()],
+                },
             ];
             let remedies = [
                 "add at least one contract test for the target function",
                 "verify one package's contracts per task",
                 "re-run after the reported tests are added, renamed, or un-ignored",
             ];
-            for ((error, class), remedy) in errors.into_iter().zip(classes).zip(remedies) {
-                assert_eq!(error.class(), class);
-                assert_eq!(error.remedy(), remedy);
-                assert!(!error.to_string().is_empty());
-            }
+
+            let observed: Vec<&str> = errors.iter().map(Error::remedy).collect();
+
+            assert_eq!(observed, remedies);
+        }
+    }
+
+    mod fmt {
+        use crate::contracts::selection::Error;
+
+        #[test]
+        fn renders_every_selection_refusal_exactly() {
+            let cases = [
+                (
+                    Error::EmptySelection,
+                    "an exact selection requires at least one test",
+                ),
+                (
+                    Error::MixedPackages {
+                        packages: vec!["alpha".to_owned(), "beta".to_owned()],
+                    },
+                    "one selection cannot span the packages alpha, beta",
+                ),
+                (
+                    Error::Projection {
+                        missing: vec!["alpha::missing".to_owned()],
+                        extra: vec!["alpha::extra".to_owned()],
+                    },
+                    "the rendered selection does not round-trip: missing [alpha::missing], unexpected [alpha::extra]",
+                ),
+            ];
+
+            let observed: Vec<String> = cases
+                .iter()
+                .map(|(error, _expected)| error.to_string())
+                .collect();
+            let expected: Vec<&str> = cases.iter().map(|(_error, expected)| *expected).collect();
+
+            assert_eq!(observed, expected);
         }
     }
 
@@ -546,7 +597,8 @@ mod tests {
     reason = "named property fixtures keep generation separate from the act under test"
 )]
 mod proptests {
-    use super::render;
+    use super::{Error, render};
+    use crate::failure::FailureClass;
     use crate::model::contract::{BinaryKind, RunnerBinaryId, TestBinaryId, TestId, TestName};
     use crate::model::function::{PackageName, TargetName};
     use proptest::collection::vec;
@@ -568,6 +620,16 @@ mod proptests {
         vec(identifier, 1..=8).prop_map(|components| components.join("::"))
     }
 
+    /// Every selection refusal with generated diagnostic payloads.
+    fn errors() -> impl Strategy<Value = Error> {
+        prop_oneof![
+            Just(Error::EmptySelection),
+            vec("[a-z]{1,12}", 1..=4).prop_map(|packages| Error::MixedPackages { packages }),
+            (vec("[a-z:]{1,24}", 0..=4), vec("[a-z:]{1,24}", 0..=4))
+                .prop_map(|(missing, extra)| Error::Projection { missing, extra }),
+        ]
+    }
+
     /// One exact test identity in the generated package.
     fn test_id(package: &str, name: &str) -> TestId {
         TestId {
@@ -578,6 +640,72 @@ mod proptests {
                 runner_id: RunnerBinaryId::parse(package).expect("the binary ID must parse"),
             },
             name: TestName::parse(name).expect("the test name must parse"),
+        }
+    }
+
+    mod class {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn classifies_every_generated_refusal_as_contract(error in errors()) {
+                let observed = error.class();
+
+                prop_assert_eq!(observed, FailureClass::Contract);
+            }
+        }
+    }
+
+    mod remedy {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn maps_every_generated_refusal_to_its_exact_remedy(error in errors()) {
+                let expected = match &error {
+                    Error::EmptySelection => {
+                        "add at least one contract test for the target function"
+                    }
+                    Error::MixedPackages { .. } => {
+                        "verify one package's contracts per task"
+                    }
+                    Error::Projection { .. } => {
+                        "re-run after the reported tests are added, renamed, or un-ignored"
+                    }
+                };
+
+                let observed = error.remedy();
+
+                prop_assert_eq!(observed, expected);
+            }
+        }
+    }
+
+    mod fmt {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn renders_every_generated_refusal_exactly(error in errors()) {
+                let expected = match &error {
+                    Error::EmptySelection => {
+                        "an exact selection requires at least one test".to_owned()
+                    }
+                    Error::MixedPackages { packages } => format!(
+                        "one selection cannot span the packages {}",
+                        packages.join(", ")
+                    ),
+                    Error::Projection { missing, extra } => format!(
+                        "the rendered selection does not round-trip: missing [{}], unexpected [{}]",
+                        missing.join(", "),
+                        extra.join(", ")
+                    ),
+                };
+
+                let observed = error.to_string();
+
+                prop_assert_eq!(observed, expected);
+            }
         }
     }
 
