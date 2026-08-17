@@ -33,6 +33,27 @@ Each stage ends in an executable acceptance witness. A passing unit test for an
 adapter parser is not a substitute for a real-tool contract test, and a real-
 tool happy path is not a substitute for pure edge-case coverage.
 
+## Current Delivery Status
+
+This table records implementation status, not merely the presence of a commit
+subject or a passing unit test.
+
+| Stage | Status | Current evidence |
+| --- | --- | --- |
+| 0 | Delivered | The Git, Rust-source, nextest, coverage, and mutation spikes are captured and ratified, except for the cross-adapter workspace-realization proof retained as Architecture open issue 11. |
+| 1 | Delivered | Validated identities, task states, failure classes, stable exits, and versioned JSONL evidence are in the full gate. |
+| 2 | Delivered | Production selector resolution, snapshot capture, diff normalization, and postflight drift detection replay the Stage 0 fixtures. |
+| 3 | Delivered | Production Cargo/module indexing, cfg evaluation, hunk classification, historical mapping, deduplication, and explicit module paths are in the full gate. |
+| 4 | Delivered | Exact inventory mapping covers public and private contracts, including optional-but-enforced properties for functions without runtime inputs. |
+| 5 | Delivered | Default-mode planning, bounded nextest execution, aggregation, cancellation, and JSONL are exercised end to end. |
+| 6 | Delivered | Coverage tasks, LLVM JSON parsing, source intersection, zero-uncovered verdicts, isolation, and public pipeline dispatch are in the full gate. |
+| 7 | Delivered | Mutation attribution, selection round-trips, isolated class execution, total outcome accounting, and public pipeline dispatch are in the full gate. |
+| 8 | In progress | Hostile-boundary and interruption hardening are implemented. Live dogfood has exposed unresolved workspace-toolchain and consumer-contract discrepancies, so no Stage 8 completion claim is made. |
+
+Verification checkpoint: on 2026-08-17, `just ci` passed from a clean `main`
+checkout at `04501b4`. The remaining work is described in Stage 8; the
+Completion Definition is not yet satisfied.
+
 ## Stage 0: Resolve the Constraint Wall
 
 Goal: turn the architecture's high-risk assumptions into captured evidence and
@@ -40,7 +61,12 @@ ratified decisions before building the product around them.
 
 ### 0.1. Establish the Documentation Baseline
 
-Proposed commit: `Document the Rust Test Isolator design`
+Delivered commits:
+
+1. `Add Rust test isolator idea`
+2. `Add Rust test isolator architecture`
+3. `Add Rust test isolator implementation plan`
+4. `Add Rust test isolator overview`
 
 - Add `README.md` and the three-document authority hierarchy.
 - Record every user decision from the design conversation.
@@ -177,7 +203,7 @@ unimplemented and fail as such.
 Goal: encode identity, validated state, failure taxonomy, and evidence before
 subprocess behavior.
 
-Proposed commits:
+Delivered capabilities, implemented as smaller gate-green commits:
 
 1. `Model repository and selector identity`
 2. `Model Rust function and contract identity`
@@ -205,7 +231,7 @@ Acceptance:
 
 Goal: produce one deterministic, provenance-carrying set of Git hunks.
 
-Proposed commits:
+Delivered capabilities, implemented as smaller gate-green commits:
 
 1. `Read and verify repository snapshots`
 2. `Resolve one Git selector`
@@ -234,7 +260,7 @@ Goal: classify every selected production Rust hunk as one or more unique
 current `FunctionId` targets, a recognized non-targeting skip, or a typed
 failure for invalid or ambiguous evidence before verification.
 
-Proposed commits:
+Delivered capabilities, implemented as smaller gate-green commits:
 
 1. `Index Cargo packages and source modules`
 2. `Index supported Rust function spans`
@@ -269,7 +295,7 @@ Acceptance:
 Goal: construct an exact non-empty unit `ContractSet` and any applicable
 non-empty property `ContractSet` for every target before tests run.
 
-Proposed commits:
+Delivered capabilities, implemented as smaller gate-green commits:
 
 1. `Parse the pinned nextest inventory`
 2. `Map public function contract modules`
@@ -295,7 +321,7 @@ Acceptance:
 Goal: ship the smallest useful end-to-end product: changed functions to scoped
 unit and applicable property results.
 
-Proposed commits:
+Delivered capabilities, implemented as smaller gate-green commits:
 
 1. `Plan default verification tasks`
 2. `Run bounded nextest tasks`
@@ -329,7 +355,7 @@ mutation support unless their stages are complete.
 Goal: prove each changed function independently under every applicable test
 class with zero uncovered target items.
 
-Proposed commits:
+Delivered capabilities, implemented as smaller gate-green commits:
 
 1. `Plan separate coverage-class tasks`
 2. `Run isolated LLVM coverage profiles`
@@ -356,7 +382,7 @@ Acceptance:
 Goal: account for every mutant attributed to a changed function independently
 under each permitted public contract scope.
 
-Proposed commits:
+Delivered capabilities, implemented as smaller gate-green commits:
 
 1. `Add cargo-mutants candidate attribution`
 2. `Add exact mutant selection projection`
@@ -399,6 +425,31 @@ Proposed commits:
 Dogfood begins read-only: compare plans and verdicts with manually scoped
 commands. Adoption into another repository's gate is a separate reviewed
 change after discrepancies are resolved.
+
+Current dogfood evidence:
+
+- The default-mode `git-precommit` replay now passes explicit Rust module-path
+  discovery and reaches contract mapping. It refuses 12 selected `resume`
+  public contracts that accept runtime inputs but have no matching property
+  contract. The zero-input exception does not apply to those functions; this
+  is an explained consumer-contract discrepancy, not a passing comparison.
+- Default-mode self-dogfood at `04501b4` refuses before planning: preflight
+  accepts Rust 1.97.0, but the isolated `cargo nextest` build selects Rust
+  1.96.1 from the host environment. This is direct evidence that Architecture
+  open issue 11 remains unresolved across the inventory/verification boundary.
+- Coverage and mutation dogfood have not run past the default-mode blockers,
+  so the plan makes no compatibility claim for either mode yet.
+
+Next executable sequence:
+
+1. Bind every Cargo child to the compiler/toolchain accepted by preflight and
+   capture the mixed-host-toolchain regression.
+2. Replay default-mode self-dogfood and the read-only `git-precommit`
+   comparison, resolving product discrepancies before consumer adoption.
+3. Replay the same comparison in coverage mode, then mutation mode, retaining
+   an end-to-end fixture witness for each complete mode.
+4. Publish installation, supported-version, and JSONL compatibility contracts
+   only after those witnesses agree with the claims above.
 
 Acceptance:
 
