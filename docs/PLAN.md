@@ -48,10 +48,10 @@ subject or a passing unit test.
 | 5 | Delivered | Default-mode planning, bounded nextest execution, aggregation, cancellation, and JSONL are exercised end to end. |
 | 6 | Delivered | Coverage tasks, LLVM JSON parsing, source intersection, zero-uncovered verdicts, isolation, and public pipeline dispatch are in the full gate. |
 | 7 | Delivered | Mutation attribution, selection round-trips, isolated class execution, total outcome accounting, and public pipeline dispatch are in the full gate. |
-| 8 | In progress | Hostile-boundary and interruption hardening are implemented. Default-mode self-dogfood passes, while the consumer contract discrepancy and workspace-realization proof remain open, so no Stage 8 completion claim is made. |
+| 8 | In progress | Hostile-boundary and interruption hardening are implemented. Default-mode and coverage self-dogfood pass, while mutation self-dogfood, the consumer contract discrepancy, and workspace-realization proof remain open, so no Stage 8 completion claim is made. |
 
 Verification checkpoint: on 2026-08-17, `just ci` passed from a clean `main`
-implementation checkpoint at `63b80bb`. The remaining work is described in Stage 8; the
+implementation checkpoint at `32f755a`. The remaining work is described in Stage 8; the
 Completion Definition is not yet satisfied.
 
 ## Stage 0: Resolve the Constraint Wall
@@ -437,23 +437,23 @@ Current dogfood evidence:
   the pinned Rust 1.97.0 toolchain. The repair added one runtime-input property
   contract, disambiguated the private module-directory helper, admitted Cargo's
   validated package-name dash, and added a property over that exact projection.
-- Coverage self-dogfood over `04501b4^..HEAD` now reaches per-contract
-  verification. Its first replay exposed LLVM filenames containing lexical
-  parent components; the coverage boundary now normalizes those paths without
-  admitting relative, invalid, or above-root paths. The next replay planned 24
-  tasks and exposed 17 reachability gaps: one in the new coverage-path property
-  scope and 16 in earlier Cargo resolver scopes. The exact two-task
-  `coverage::absolute_path` replay passes after adding generated public `parse`
-  properties, while the Cargo gaps remain to be replayed and repaired.
+- Coverage self-dogfood over `04501b4^..32f755a` passes all 30 planned tasks
+  with completed termination. The repair normalized lexical parent components
+  in absolute LLVM source paths, routed private Cargo helpers through their
+  module's public contract scopes, completed exact public-contract mappings,
+  removed redundant selection validation already guaranteed by parsed names,
+  and exercised the generated mixed-package refusal. The replay also confirmed
+  that a combined example test is not evidence for three separately mapped
+  public methods, and that a property class must execute every enforced region
+  independently even when the unit class already covers it.
 - Mutation self-dogfood has not run yet. The consumer replays cannot plan
   either strict mode until `git-precommit` supplies the required property
   scope, so the plan makes no compatibility claim for those comparisons yet.
 
 Next executable sequence:
 
-1. Repair the remaining Cargo resolver reachability gaps, replay complete
-   coverage self-dogfood, then replay mutation self-dogfood while retaining an
-   end-to-end witness for each mode.
+1. Replay mutation self-dogfood and retain its end-to-end witness alongside the
+   passing default and coverage witnesses.
 2. Complete the workspace-realization fixture for Architecture open issue 11.
 3. Prepare the missing `git-precommit` property scope as a separate reviewed
    consumer change, then replay default, coverage, and mutation comparisons.
