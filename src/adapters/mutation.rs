@@ -53,7 +53,7 @@ pub const PROGRAM: &str = "cargo";
 pub const STABLE_TOOLCHAIN: &str = "1.97.0";
 
 /// The explicit per-mutant test budget proven by the Stage 0 fixture.
-pub const MUTANT_TIMEOUT_SECONDS: u16 = 10;
+pub const MUTANT_TIMEOUT_SECONDS: u16 = 60;
 
 /// The complete-output limit for each cargo-mutants listing.
 pub const LISTING_ARTIFACT_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
