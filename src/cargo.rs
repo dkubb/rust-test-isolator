@@ -1830,6 +1830,59 @@ mod proptests {
             }
 
             #[test]
+            fn ignores_generated_unrelated_module_attributes(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse(
+                    &format!("src/bin/tool{value}/{module}.rs"),
+                )
+                .expect("the module path must parse");
+                let declaration = format!("#[allow(dead_code)] mod {module};");
+
+                let observed = module_graph(value, declaration, path.clone())
+                    .and_then(|index| index.locate(&path))
+                    .map(|location| location.map(|found| found.module.to_string()));
+
+                prop_assert_eq!(observed, Ok(Some(module)));
+            }
+
+            #[test]
+            fn ignores_generated_inactive_cfg_attr_path_overrides(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse(
+                    &format!("src/bin/tool{value}/{module}.rs"),
+                )
+                .expect("the module path must parse");
+                let declaration = format!(
+                    "#[cfg_attr(windows, path = \"elsewhere.rs\")] mod {module};"
+                );
+
+                let observed = module_graph(value, declaration, path.clone())
+                    .and_then(|index| index.locate(&path))
+                    .map(|location| location.map(|found| found.module.to_string()));
+
+                prop_assert_eq!(observed, Ok(Some(module)));
+            }
+
+            #[test]
+            fn refuses_generated_invalid_active_cfg_attr_path_values(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse(&format!("src/bin/{module}.rs"))
+                    .expect("the module path must parse");
+                let declaration = format!("#[cfg_attr(unix, path = 1)] mod {module};");
+
+                let result = module_graph(value, declaration, path);
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "an invalid active cfg_attr path value must refuse");
+            }
+
+            #[test]
             fn refuses_generated_duplicate_direct_path_overrides(
                 value in u8::MIN..=31,
                 module in "module_[a-z0-9_]{0,15}",
