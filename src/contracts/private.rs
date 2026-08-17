@@ -32,7 +32,7 @@
 use crate::contracts::inventory::TestInventory;
 use crate::contracts::public::{ContractPair, Error, class_set, prefix_of};
 use crate::model::contract::{Property, Unit};
-use crate::model::function::{FunctionKey, TargetFunction, Visibility};
+use crate::model::function::{ExplicitInputs, FunctionKey, TargetFunction, Visibility};
 
 /// Maps one private target function onto the public contracts of its
 /// own source module.
@@ -49,7 +49,7 @@ use crate::model::function::{FunctionKey, TargetFunction, Visibility};
 #[inline]
 pub fn map_private(
     target: &TargetFunction,
-    module: &[(FunctionKey, Visibility)],
+    module: &[(FunctionKey, Visibility, ExplicitInputs)],
     inventory: &TestInventory,
 ) -> Result<ContractPair, Error> {
     let key = target.key();
@@ -80,7 +80,7 @@ pub fn map_private(
 )]
 fn scope<'module>(
     key: &FunctionKey,
-    module: &'module [(FunctionKey, Visibility)],
+    module: &'module [(FunctionKey, Visibility, ExplicitInputs)],
 ) -> Result<Vec<&'module FunctionKey>, Error> {
     let contracts: Vec<&FunctionKey> = module
         .iter()
@@ -115,8 +115,9 @@ mod tests {
         use crate::contracts::private::map_private;
         use crate::model::contract::TestId;
         use crate::model::function::{
-            CargoTarget, CfgActivity, FunctionId, FunctionKey, Identifier, ModulePath, Owner,
-            PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
+            CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
+            ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName,
+            Visibility,
         };
         use crate::model::repository::{RepositoryPath, Version};
 
@@ -156,16 +157,29 @@ mod tests {
                 file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
                 span: SourceRange::new(0, 32).expect("the span must build"),
             };
-            TargetFunction::new(id, Visibility::PrivateImplementation, &CfgActivity::Active)
-                .expect("an active function must become a target")
+            TargetFunction::new(
+                id,
+                Visibility::PrivateImplementation,
+                ExplicitInputs::Present,
+                &CfgActivity::Active,
+            )
+            .expect("an active function must become a target")
         }
 
         /// The `alpha` module: one public contract plus the private
         /// target itself.
-        fn module() -> Vec<(FunctionKey, Visibility)> {
+        fn module() -> Vec<(FunctionKey, Visibility, ExplicitInputs)> {
             vec![
-                (key("describe"), Visibility::PublicContract),
-                (key("is_large"), Visibility::PrivateImplementation),
+                (
+                    key("describe"),
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                ),
+                (
+                    key("is_large"),
+                    Visibility::PrivateImplementation,
+                    ExplicitInputs::Present,
+                ),
             ]
         }
 
@@ -209,7 +223,11 @@ mod tests {
         #[test]
         fn refuses_a_module_with_no_public_contract() {
             let inventory = inventory();
-            let private_only = vec![(key("is_large"), Visibility::PrivateImplementation)];
+            let private_only = vec![(
+                key("is_large"),
+                Visibility::PrivateImplementation,
+                ExplicitInputs::Present,
+            )];
 
             let error = map_private(&target(), &private_only, &inventory)
                 .expect_err("an empty public scope must refuse");
@@ -224,10 +242,15 @@ mod tests {
         fn refuses_a_public_scope_whose_class_has_no_test() {
             let inventory = inventory();
             let token_only = vec![
-                (key_in("alpha", "issue_token"), Visibility::PublicContract),
+                (
+                    key_in("alpha", "issue_token"),
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                ),
                 (
                     key_in("alpha", "is_large"),
                     Visibility::PrivateImplementation,
+                    ExplicitInputs::Present,
                 ),
             ];
             let alpha_private = {
@@ -236,8 +259,13 @@ mod tests {
                     file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
                     span: SourceRange::new(0, 32).expect("the span must build"),
                 };
-                TargetFunction::new(id, Visibility::PrivateImplementation, &CfgActivity::Active)
-                    .expect("an active function must become a target")
+                TargetFunction::new(
+                    id,
+                    Visibility::PrivateImplementation,
+                    ExplicitInputs::Present,
+                    &CfgActivity::Active,
+                )
+                .expect("an active function must become a target")
             };
 
             let error = map_private(&alpha_private, &token_only, &inventory)
@@ -253,8 +281,16 @@ mod tests {
         fn refuses_a_public_scope_with_no_unit_test() {
             let inventory = inventory();
             let absent = vec![
-                (key("absent"), Visibility::PublicContract),
-                (key("is_large"), Visibility::PrivateImplementation),
+                (
+                    key("absent"),
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                ),
+                (
+                    key("is_large"),
+                    Visibility::PrivateImplementation,
+                    ExplicitInputs::Present,
+                ),
             ];
 
             let error = map_private(&target(), &absent, &inventory)
@@ -269,7 +305,7 @@ mod tests {
             let mut nested = module();
             let mut other = key("describe");
             other.module_path = ModulePath::parse("inner").expect("the module path must parse");
-            nested.push((other, Visibility::PublicContract));
+            nested.push((other, Visibility::PublicContract, ExplicitInputs::Present));
 
             let pair =
                 map_private(&target(), &nested, &inventory).expect("the public scope must map");

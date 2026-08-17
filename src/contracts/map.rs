@@ -47,7 +47,7 @@ use crate::contracts::inventory::TestInventory;
 use crate::contracts::private::map_private;
 use crate::contracts::public::{ContractPair, map_public};
 use crate::failure::FailureClass;
-use crate::model::function::{FunctionKey, TargetFunction, Visibility};
+use crate::model::function::{ExplicitInputs, FunctionKey, TargetFunction, Visibility};
 use core::error;
 use core::fmt;
 use std::collections::BTreeMap;
@@ -191,7 +191,7 @@ impl ContractMap {
 #[inline]
 pub fn map_all(
     targets: &[TargetFunction],
-    module: &[(FunctionKey, Visibility)],
+    module: &[(FunctionKey, Visibility, ExplicitInputs)],
     inventory: &TestInventory,
 ) -> Result<ContractMap, Error> {
     let mut mapped: BTreeMap<FunctionKey, ContractPair> = BTreeMap::new();
@@ -214,7 +214,7 @@ pub fn map_all(
 /// The contracts of one target, or the report entry it earns.
 fn mapped_pair(
     target: &TargetFunction,
-    module: &[(FunctionKey, Visibility)],
+    module: &[(FunctionKey, Visibility, ExplicitInputs)],
     inventory: &TestInventory,
 ) -> Result<ContractPair, Unmapped> {
     let key = target.key();
@@ -241,7 +241,10 @@ fn mapped_pair(
 
 /// The rendering of a function whose contract prefix collides with
 /// this target's, when the module declares one.
-fn collision(key: &FunctionKey, module: &[(FunctionKey, Visibility)]) -> Option<String> {
+fn collision(
+    key: &FunctionKey,
+    module: &[(FunctionKey, Visibility, ExplicitInputs)],
+) -> Option<String> {
     module
         .iter()
         .map(|entry| &entry.0)
@@ -321,8 +324,9 @@ mod tests {
         use crate::contracts::map::map_all;
         use crate::failure::FailureClass;
         use crate::model::function::{
-            CargoTarget, CfgActivity, FunctionId, FunctionKey, Identifier, ModulePath, Owner,
-            PackageName, SourceRange, TargetFunction, TargetKind, TargetName, TypePath, Visibility,
+            CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
+            ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName,
+            TypePath, Visibility,
         };
         use crate::model::repository::{RepositoryPath, Version};
 
@@ -361,15 +365,24 @@ mod tests {
                 file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
                 span: SourceRange::new(0, 32).expect("the span must build"),
             };
-            TargetFunction::new(id, Visibility::PublicContract, &CfgActivity::Active)
-                .expect("an active function must become a target")
+            TargetFunction::new(
+                id,
+                Visibility::PublicContract,
+                ExplicitInputs::Present,
+                &CfgActivity::Active,
+            )
+            .expect("an active function must become a target")
         }
 
         #[test]
         fn maps_every_target_that_has_contracts() {
             let inventory = inventory();
             let targets = vec![public(key("beta", "describe"))];
-            let module = vec![(key("beta", "describe"), Visibility::PublicContract)];
+            let module = vec![(
+                key("beta", "describe"),
+                Visibility::PublicContract,
+                ExplicitInputs::Present,
+            )];
 
             let mapped = map_all(&targets, &module, &inventory).expect("the target must map");
 
@@ -392,7 +405,11 @@ mod tests {
                 public(key("alpha", "issue_token")),
                 public(key("alpha", "absent_function")),
             ];
-            let module = vec![(key("alpha", "issue_token"), Visibility::PublicContract)];
+            let module = vec![(
+                key("alpha", "issue_token"),
+                Visibility::PublicContract,
+                ExplicitInputs::Present,
+            )];
 
             let error =
                 map_all(&targets, &module, &inventory).expect_err("both targets must refuse");
@@ -404,7 +421,11 @@ mod tests {
         fn names_the_corrective_action_for_each_unmapped_target() {
             let inventory = inventory();
             let targets = vec![public(key("alpha", "absent_function"))];
-            let module = vec![(key("alpha", "absent_function"), Visibility::PublicContract)];
+            let module = vec![(
+                key("alpha", "absent_function"),
+                Visibility::PublicContract,
+                ExplicitInputs::Present,
+            )];
 
             let error = map_all(&targets, &module, &inventory).expect_err("the target must refuse");
 
@@ -424,10 +445,15 @@ mod tests {
             };
             let targets = vec![public(key("beta", "describe"))];
             let module = vec![
-                (key("beta", "describe"), Visibility::PublicContract),
+                (
+                    key("beta", "describe"),
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                ),
                 (
                     key_with("beta", "describe", owner),
                     Visibility::PublicContract,
+                    ExplicitInputs::Present,
                 ),
             ];
 
@@ -444,7 +470,11 @@ mod tests {
         fn reports_a_contract_failure_class() {
             let inventory = inventory();
             let targets = vec![public(key("alpha", "absent_function"))];
-            let module = vec![(key("alpha", "absent_function"), Visibility::PublicContract)];
+            let module = vec![(
+                key("alpha", "absent_function"),
+                Visibility::PublicContract,
+                ExplicitInputs::Present,
+            )];
 
             let error = map_all(&targets, &module, &inventory).expect_err("the target must refuse");
 
@@ -459,12 +489,24 @@ mod tests {
                 file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
                 span: SourceRange::new(0, 32).expect("the span must build"),
             };
-            let target =
-                TargetFunction::new(id, Visibility::PrivateImplementation, &CfgActivity::Active)
-                    .expect("an active function must become a target");
+            let target = TargetFunction::new(
+                id,
+                Visibility::PrivateImplementation,
+                ExplicitInputs::Present,
+                &CfgActivity::Active,
+            )
+            .expect("an active function must become a target");
             let module = vec![
-                (key("beta", "describe"), Visibility::PublicContract),
-                (key("beta", "is_large"), Visibility::PrivateImplementation),
+                (
+                    key("beta", "describe"),
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                ),
+                (
+                    key("beta", "is_large"),
+                    Visibility::PrivateImplementation,
+                    ExplicitInputs::Present,
+                ),
             ];
 
             let mapped =

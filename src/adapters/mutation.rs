@@ -3016,8 +3016,8 @@ mod tests {
     use crate::git::blob::TreeSources;
     use crate::git::command::{Completion as GitCompletion, Error as GitError, Runner};
     use crate::model::function::{
-        CargoTarget, CfgActivity, FunctionId, FunctionKey, Identifier, ModulePath, Owner,
-        PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
+        CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier, ModulePath,
+        Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
     };
     use crate::model::repository::{
         AbsolutePath, ObjectId, RepositoryPath, ToolName, ToolProbe, ToolVersions, Version,
@@ -4177,8 +4177,13 @@ mod tests {
             file: RepositoryPath::parse("alpha/src/lib.rs").expect("the path must parse"),
             span: SourceRange::new(start, length).expect("the span must build"),
         };
-        TargetFunction::new(id, Visibility::PublicContract, &CfgActivity::Active)
-            .expect("the active target must build")
+        TargetFunction::new(
+            id,
+            Visibility::PublicContract,
+            ExplicitInputs::Present,
+            &CfgActivity::Active,
+        )
+        .expect("the active target must build")
     }
 
     fn target(name: &str) -> TargetFunction {
@@ -4748,7 +4753,13 @@ mod tests {
         .expect("the inventory must parse");
         let module = targets
             .iter()
-            .map(|target| (target.key().clone(), Visibility::PublicContract))
+            .map(|target| {
+                (
+                    target.key().clone(),
+                    Visibility::PublicContract,
+                    target.explicit_inputs(),
+                )
+            })
             .collect::<Vec<_>>();
         map_all(targets, &module, &inventory).expect("both classes must map")
     }

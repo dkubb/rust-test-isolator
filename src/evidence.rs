@@ -2215,8 +2215,8 @@ mod tests {
         TestId, TestName, Unit,
     };
     use crate::model::function::{
-        CargoTarget, CfgActivity, FunctionId, FunctionKey, Identifier, ModulePath, Owner,
-        PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
+        CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier, ModulePath,
+        Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
     };
     use crate::model::repository::{
         AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile, RepositoryPath,
@@ -2338,6 +2338,7 @@ mod tests {
                 span: SourceRange::new(0, 32).expect("the fixture span must build"),
             },
             Visibility::PublicContract,
+            ExplicitInputs::Present,
             &CfgActivity::Active,
         )
         .expect("an active function is a valid target")

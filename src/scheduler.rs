@@ -207,8 +207,8 @@ mod tests {
     use crate::contracts::map::map_all;
     use crate::failure::FailureClass;
     use crate::model::function::{
-        CargoTarget, CfgActivity, FunctionId, FunctionKey, Identifier, ModulePath, Owner,
-        PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
+        CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier, ModulePath,
+        Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
     };
     use crate::model::repository::{RepositoryPath, ToolName, ToolVersions, Version};
     use crate::model::task::{JobLimit, Observation, Task, TerminalState, Withheld};
@@ -340,8 +340,13 @@ mod tests {
             file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
             span: SourceRange::new(0, 32).expect("the span must build"),
         };
-        TargetFunction::new(id, Visibility::PublicContract, &CfgActivity::Active)
-            .expect("an active function must become a target")
+        TargetFunction::new(
+            id,
+            Visibility::PublicContract,
+            ExplicitInputs::Present,
+            &CfgActivity::Active,
+        )
+        .expect("an active function must become a target")
     }
 
     /// A plan over the named packages with the given job limit.
@@ -353,9 +358,15 @@ mod tests {
     /// fail-fast policy.
     fn planned(packages: &[&str], jobs: usize, fail_fast: bool) -> Plan {
         let targets: Vec<TargetFunction> = packages.iter().map(|name| target(name)).collect();
-        let module: Vec<(FunctionKey, Visibility)> = targets
+        let module: Vec<(FunctionKey, Visibility, ExplicitInputs)> = targets
             .iter()
-            .map(|found| (found.key().clone(), Visibility::PublicContract))
+            .map(|found| {
+                (
+                    found.key().clone(),
+                    Visibility::PublicContract,
+                    found.explicit_inputs(),
+                )
+            })
             .collect();
         let mapped = map_all(&targets, &module, &inventory()).expect("the targets must map");
         let versions = ToolVersions::new(vec![

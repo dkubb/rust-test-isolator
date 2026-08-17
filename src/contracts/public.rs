@@ -344,8 +344,9 @@ mod tests {
         use crate::contracts::public::{Error, class_set_with, map_public, prefix_of};
         use crate::model::contract::{self, TestId, Unit};
         use crate::model::function::{
-            CargoTarget, CfgActivity, FunctionId, FunctionKey, Identifier, ModulePath, Owner,
-            PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
+            CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
+            ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName,
+            Visibility,
         };
         use crate::model::repository::{RepositoryPath, Version};
 
@@ -375,8 +376,13 @@ mod tests {
                 file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
                 span: SourceRange::new(0, 64).expect("the span must build"),
             };
-            TargetFunction::new(id, Visibility::PublicContract, &CfgActivity::Active)
-                .expect("an active function must become a target")
+            TargetFunction::new(
+                id,
+                Visibility::PublicContract,
+                ExplicitInputs::Present,
+                &CfgActivity::Active,
+            )
+            .expect("an active function must become a target")
         }
 
         #[test]
@@ -505,8 +511,9 @@ mod tests {
         use crate::contracts::public::map_public;
         use crate::failure::FailureClass;
         use crate::model::function::{
-            CargoTarget, CfgActivity, FunctionId, FunctionKey, Identifier, ModulePath, Owner,
-            PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
+            CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
+            ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName,
+            Visibility,
         };
         use crate::model::repository::{RepositoryPath, Version};
 
@@ -536,8 +543,13 @@ mod tests {
                 file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
                 span: SourceRange::new(0, 64).expect("the span must build"),
             };
-            TargetFunction::new(id, Visibility::PublicContract, &CfgActivity::Active)
-                .expect("an active function must become a target")
+            TargetFunction::new(
+                id,
+                Visibility::PublicContract,
+                ExplicitInputs::Present,
+                &CfgActivity::Active,
+            )
+            .expect("an active function must become a target")
         }
 
         #[test]

@@ -42,12 +42,14 @@ use crate::cargo::Location;
 use crate::discover::activity::{self, cfg_activity};
 use crate::failure::FailureClass;
 use crate::model::function::{
-    self, CargoTarget, CfgActivity, FunctionId, FunctionKey, Identifier, ModulePath, Owner,
-    SourceRange, TypePath, Visibility,
+    self, CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
+    ModulePath, Owner, SourceRange, TypePath, Visibility,
 };
 use crate::model::repository::RepositoryPath;
 use crate::source::config::Configuration;
-use crate::source::index::{self, Exposure, Function, Index, Owner as IndexOwner};
+use crate::source::index::{
+    self, ExplicitInputs as IndexExplicitInputs, Exposure, Function, Index, Owner as IndexOwner,
+};
 use core::error;
 use core::fmt;
 use core::ops::Range;
@@ -161,6 +163,8 @@ pub struct IndexedFunction {
     pub span: Range<usize>,
     /// The one-based declaration line; corroborating evidence only.
     pub line: usize,
+    /// Whether the signature accepts an explicit runtime input.
+    pub explicit_inputs: ExplicitInputs,
 }
 
 /// One parsed source file: its raw index and its lifted functions.
@@ -287,7 +291,16 @@ fn lift(
         activity,
         span: function.span.clone(),
         line: function.line,
+        explicit_inputs: explicit_inputs(function.explicit_inputs),
     })
+}
+
+/// The model input shape corresponding to one raw index report.
+const fn explicit_inputs(reported: IndexExplicitInputs) -> ExplicitInputs {
+    match reported {
+        IndexExplicitInputs::None => ExplicitInputs::None,
+        IndexExplicitInputs::Present => ExplicitInputs::Present,
+    }
 }
 
 /// The canonical module path: the file's own path extended by the
@@ -392,7 +405,9 @@ mod tests {
     use crate::model::function::{CargoTarget, ModulePath, PackageName, TargetKind, TargetName};
     use crate::model::repository::RepositoryPath;
     use crate::source::config::{Activity, Configuration};
-    use crate::source::index::{Exposure, Function, Identity, Owner};
+    use crate::source::index::{
+        ExplicitInputs as IndexExplicitInputs, Exposure, Function, Identity, Owner,
+    };
     use core::ops::Range;
     use fixture_harness::source::Assembly;
 
@@ -442,6 +457,7 @@ mod tests {
             activity: Activity::Active,
             evidence: None,
             exposure: Exposure::Exported,
+            explicit_inputs: IndexExplicitInputs::Present,
         }
     }
 
@@ -624,7 +640,7 @@ mod tests {
     mod parse {
         use super::super::FileIndex;
         use super::{Assembly, configuration, indexed, location, qualified};
-        use crate::model::function::{FunctionKind, Visibility};
+        use crate::model::function::{ExplicitInputs, FunctionKind, Visibility};
         use crate::model::repository::RepositoryPath;
         use fixture_harness::source::{
             ALPHA_IMPL, FREE_FUNCTION, GENERIC_FUNCTION, NESTED_MODULE, SPEAK_IMPL, TEST_MODULE,
@@ -635,6 +651,27 @@ mod tests {
         fn names_a_free_function_below_the_files_own_module() {
             let index = indexed(&Assembly::new().with(FREE_FUNCTION));
             assert_eq!(qualified(&index), vec!["model::double".to_owned()]);
+        }
+
+        #[test]
+        fn preserves_the_explicit_input_shape() {
+            let with_input = indexed(&Assembly::new().with(FREE_FUNCTION));
+            let without_input = indexed(&Assembly::new().with(NESTED_MODULE));
+
+            assert_eq!(
+                with_input
+                    .functions()
+                    .first()
+                    .map(|function| function.explicit_inputs),
+                Some(ExplicitInputs::Present)
+            );
+            assert_eq!(
+                without_input
+                    .functions()
+                    .first()
+                    .map(|function| function.explicit_inputs),
+                Some(ExplicitInputs::None)
+            );
         }
 
         #[test]

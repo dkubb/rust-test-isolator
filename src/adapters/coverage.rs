@@ -1055,8 +1055,8 @@ mod tests {
         TestName, Unit,
     };
     use crate::model::function::{
-        CargoTarget, CfgActivity, FunctionId, FunctionKey, Identifier, ModulePath, Owner,
-        PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
+        CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier, ModulePath,
+        Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
     };
     use crate::model::repository::{AbsolutePath, RepositoryPath};
     use crate::model::repository::{ToolName, ToolProbe, ToolVersions, Version};
@@ -1281,8 +1281,13 @@ mod tests {
             file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
             span: SourceRange::new(0, 32).expect("the span must build"),
         };
-        let target = TargetFunction::new(id, Visibility::PublicContract, &CfgActivity::Active)
-            .expect("an active function must become a target");
+        let target = TargetFunction::new(
+            id,
+            Visibility::PublicContract,
+            ExplicitInputs::Present,
+            &CfgActivity::Active,
+        )
+        .expect("an active function must become a target");
         let contract = key.name.clone();
         let scope = if unit_class {
             let unit = ContractSet::<Unit>::new(

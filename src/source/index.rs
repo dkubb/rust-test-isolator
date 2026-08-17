@@ -127,6 +127,28 @@ pub enum Owner {
     },
 }
 
+/// Whether a parsed signature accepts an explicit runtime input.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "syn reports either an empty or non-empty signature input list"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplicitInputs {
+    /// The signature has no receiver and no value parameter.
+    None,
+    /// The signature has at least one receiver or value parameter.
+    Present,
+}
+
+impl ExplicitInputs {
+    /// Classifies one parsed signature input list.
+    #[inline]
+    #[must_use]
+    const fn from_empty(empty: bool) -> Self {
+        if empty { Self::None } else { Self::Present }
+    }
+}
+
 /// The combined configuration gate of one item, with the byte span of
 /// the attribute that would decide a non-active outcome.
 ///
@@ -291,6 +313,8 @@ pub struct Function {
     pub evidence: Option<Range<usize>>,
     /// Whether the item's own qualifier exposes it beyond its module.
     pub exposure: Exposure,
+    /// Whether the signature accepts an explicit runtime input.
+    pub explicit_inputs: ExplicitInputs,
 }
 
 /// One classified source range of ARCHITECTURE Section 7.3. Bytes
@@ -423,6 +447,7 @@ fn walk_item(
                 activity: gate.activity,
                 evidence: gate.evidence().cloned(),
                 exposure: exposure_of(&function.vis),
+                explicit_inputs: ExplicitInputs::from_empty(function.sig.inputs.is_empty()),
             }));
             Ok(())
         }
@@ -532,6 +557,7 @@ fn walk_impl(
                     } else {
                         exposure_of(&method.vis)
                     },
+                    explicit_inputs: ExplicitInputs::from_empty(method.sig.inputs.is_empty()),
                 }));
             }
             ImplItem::Macro(invocation) => {
@@ -671,7 +697,7 @@ mod tests {
     }
 
     mod parse {
-        use super::super::{Activity, Entry, Error, Owner};
+        use super::super::{Activity, Entry, Error, ExplicitInputs, Owner};
         use super::{Assembly, Index, function, owned_text, parse, unix_configuration};
         use crate::source::config::{self, Configuration};
         use fixture_harness::source::{
@@ -703,6 +729,26 @@ mod tests {
         }
 
         #[test]
+        fn a_free_function_with_a_value_parameter_has_explicit_inputs() {
+            let (_text, index) = parse(&Assembly::new().with(FREE_FUNCTION));
+
+            assert_eq!(
+                function(&index, "double").explicit_inputs,
+                ExplicitInputs::Present
+            );
+        }
+
+        #[test]
+        fn a_free_function_without_parameters_has_no_explicit_inputs() {
+            let (_text, index) = parse(&Assembly::new().with(CFG_UNIX_FUNCTION));
+
+            assert_eq!(
+                function(&index, "when_unix").explicit_inputs,
+                ExplicitInputs::None
+            );
+        }
+
+        #[test]
         fn a_generic_function_owns_generics_where_clause_and_body() {
             let assembly = Assembly::new().with(GENERIC_FUNCTION);
             let (text, index) = parse(&assembly);
@@ -729,6 +775,19 @@ mod tests {
                 Owner::Inherent {
                     type_name: "Alpha".to_owned()
                 }
+            );
+            assert_eq!(found.explicit_inputs, ExplicitInputs::Present);
+        }
+
+        #[test]
+        fn an_associated_function_without_parameters_has_no_explicit_inputs() {
+            const STATIC_IMPL: &str =
+                "struct Static;\nimpl Static { pub fn build() -> Self { Self } }";
+            let (_text, index) = parse(&Assembly::new().with(STATIC_IMPL));
+
+            assert_eq!(
+                function(&index, "Static::build").explicit_inputs,
+                ExplicitInputs::None
             );
         }
 

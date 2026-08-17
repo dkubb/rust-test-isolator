@@ -70,7 +70,7 @@ use crate::discover::history::{self, map};
 use crate::discover::spans::{self, FileIndex, IndexedFunction};
 use crate::failure::FailureClass;
 use crate::model::function::{
-    self, FunctionKey, PackageName, TargetFunction, TargetSet, Visibility,
+    self, ExplicitInputs, FunctionKey, PackageName, TargetFunction, TargetSet, Visibility,
 };
 use crate::model::repository::RepositoryPath;
 use crate::model::selector::{ChangeKind, ChangeSet, FileChange};
@@ -344,7 +344,7 @@ pub struct Discovery {
     changes: Vec<FunctionChange>,
     /// Every function the changed modules declare, with its
     /// visibility, in canonical identity order.
-    functions: Vec<(FunctionKey, Visibility)>,
+    functions: Vec<(FunctionKey, Visibility, ExplicitInputs)>,
     /// Every recognized non-targeting construct, in canonical order.
     skipped: Vec<SkippedConstruct>,
 }
@@ -372,7 +372,7 @@ impl Discovery {
     /// share one contract prefix.
     #[inline]
     #[must_use]
-    pub fn module_functions(&self) -> &[(FunctionKey, Visibility)] {
+    pub fn module_functions(&self) -> &[(FunctionKey, Visibility, ExplicitInputs)] {
         &self.functions
     }
 
@@ -429,7 +429,7 @@ fn discover_with(
     recorder: &mut Recorder<'_>,
 ) -> Result<Discovery, Error> {
     let mut collected: BTreeMap<FunctionKey, FunctionChange> = BTreeMap::new();
-    let mut declared: BTreeMap<FunctionKey, Visibility> = BTreeMap::new();
+    let mut declared: BTreeMap<FunctionKey, (Visibility, ExplicitInputs)> = BTreeMap::new();
     let mut skipped: Vec<SkippedConstruct> = Vec::new();
     for change in changes.changes() {
         let path = change.kind().key();
@@ -442,7 +442,10 @@ fn discover_with(
         let parsed = current_index(&outcome, change, index, after.as_deref(), configuration)?;
         if let Some(file) = parsed.as_ref() {
             for function in file.functions() {
-                declared.insert(function.id.key.clone(), function.visibility);
+                declared.insert(
+                    function.id.key.clone(),
+                    (function.visibility, function.explicit_inputs),
+                );
             }
         }
         if let Outcome::Selected { functions, .. } = &outcome {
@@ -513,7 +516,10 @@ fn discover_with(
     Ok(Discovery {
         targets,
         changes: discovered,
-        functions: declared.into_iter().collect(),
+        functions: declared
+            .into_iter()
+            .map(|(key, (visibility, explicit_inputs))| (key, visibility, explicit_inputs))
+            .collect(),
         skipped,
     })
 }
@@ -591,7 +597,12 @@ fn record(
         }
         return Ok(());
     }
-    let target = TargetFunction::new(function.id.clone(), function.visibility, &function.activity)?;
+    let target = TargetFunction::new(
+        function.id.clone(),
+        function.visibility,
+        function.explicit_inputs,
+        &function.activity,
+    )?;
     collected.insert(
         function.id.key.clone(),
         FunctionChange {
@@ -665,7 +676,7 @@ mod tests {
             Configurations, Discovery, Error, Side, SkippedConstruct, Sources, discover,
         };
         use crate::model::function::{
-            CargoTarget, PackageName, TargetKind, TargetName, Visibility,
+            CargoTarget, ExplicitInputs, PackageName, TargetKind, TargetName, Visibility,
         };
         use crate::model::repository::RepositoryPath;
         use crate::model::selector::{
@@ -676,7 +687,7 @@ mod tests {
         use core::ops::Range;
         use fixture_harness::source::{
             ALPHA_IMPL, Assembly, CFG_FEATURE_FUNCTION, CFG_WINDOWS_FUNCTION, FREE_FUNCTION,
-            TEST_MODULE, TYPE_ITEMS,
+            NESTED_MODULE, TEST_MODULE, TYPE_ITEMS,
         };
         use std::collections::BTreeMap;
 
@@ -1277,6 +1288,29 @@ mod tests {
                 .map(|entry| entry.0.qualified())
                 .collect::<Vec<String>>();
             assert_eq!(private, vec!["model::Alpha::helper".to_owned()]);
+        }
+
+        #[test]
+        fn records_each_declared_functions_explicit_input_shape() {
+            let text = Assembly::new().with(NESTED_MODULE).text();
+            let change = modified(
+                "src/model.rs",
+                vec![hunk(line_of(&text, "            3"), 1)],
+            );
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+
+            let discovery = discover(
+                &changes,
+                &targets(),
+                &both("src/model.rs", &text),
+                &configuration(),
+            )
+            .expect("the change set must discover");
+
+            assert_eq!(
+                discovery.module_functions().first().map(|entry| entry.2),
+                Some(ExplicitInputs::None)
+            );
         }
 
         #[test]

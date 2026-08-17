@@ -438,6 +438,22 @@ impl FunctionKind {
     }
 }
 
+/// Whether a function signature accepts an explicit runtime input.
+///
+/// A receiver is an explicit input. Generic type and const parameters are
+/// compile-time choices and therefore do not make this shape variable.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a signature either has a receiver or value parameter, or it does not"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExplicitInputs {
+    /// The signature has no receiver and no value parameter.
+    None,
+    /// The signature has at least one receiver or value parameter.
+    Present,
+}
+
 /// Whether a function is part of its module's public contract surface
 /// or a private implementation detail (ARCHITECTURE Section 4.2).
 #[expect(
@@ -869,6 +885,8 @@ pub struct TargetFunction {
     id: FunctionId,
     /// Whether the function is a public contract or a private detail.
     visibility: Visibility,
+    /// Whether the signature accepts an explicit runtime input.
+    explicit_inputs: ExplicitInputs,
 }
 
 impl TargetFunction {
@@ -882,10 +900,15 @@ impl TargetFunction {
     pub fn new(
         id: FunctionId,
         visibility: Visibility,
+        explicit_inputs: ExplicitInputs,
         activity: &CfgActivity,
     ) -> Result<Self, Error> {
         match *activity {
-            CfgActivity::Active => Ok(Self { id, visibility }),
+            CfgActivity::Active => Ok(Self {
+                id,
+                visibility,
+                explicit_inputs,
+            }),
             CfgActivity::Inactive { .. } | CfgActivity::Unsupported { .. } => {
                 Err(Error::NotActive {
                     function: id.key.qualified(),
@@ -914,6 +937,13 @@ impl TargetFunction {
     #[must_use]
     pub const fn visibility(&self) -> Visibility {
         self.visibility
+    }
+
+    /// Whether the signature accepts an explicit runtime input.
+    #[inline]
+    #[must_use]
+    pub const fn explicit_inputs(&self) -> ExplicitInputs {
+        self.explicit_inputs
     }
 }
 
@@ -1758,7 +1788,8 @@ mod tests {
     mod target_function_new {
         use super::{identity, inactive, key};
         use crate::model::function::{
-            CfgActivity, Error, Owner, PredicateEvidence, TargetFunction, Visibility,
+            CfgActivity, Error, ExplicitInputs, Owner, PredicateEvidence, TargetFunction,
+            Visibility,
         };
 
         #[test]
@@ -1766,11 +1797,26 @@ mod tests {
             let target = TargetFunction::new(
                 identity(key("model", Owner::Free, "double")),
                 Visibility::PublicContract,
+                ExplicitInputs::Present,
                 &CfgActivity::Active,
             )
             .expect("an active function is a valid target");
             assert_eq!(target.id().key.qualified(), "model::double");
             assert_eq!(target.visibility(), Visibility::PublicContract);
+            assert_eq!(target.explicit_inputs(), ExplicitInputs::Present);
+        }
+
+        #[test]
+        fn retains_a_function_with_no_explicit_inputs() {
+            let target = TargetFunction::new(
+                identity(key("model", Owner::Free, "version")),
+                Visibility::PublicContract,
+                ExplicitInputs::None,
+                &CfgActivity::Active,
+            )
+            .expect("an active function is a valid target");
+
+            assert_eq!(target.explicit_inputs(), ExplicitInputs::None);
         }
 
         #[test]
@@ -1779,6 +1825,7 @@ mod tests {
                 TargetFunction::new(
                     identity(key("model", Owner::Free, "double")),
                     Visibility::PublicContract,
+                    ExplicitInputs::Present,
                     &inactive(),
                 ),
                 Err(Error::NotActive {
@@ -1798,6 +1845,7 @@ mod tests {
                 TargetFunction::new(
                     identity(key("model", Owner::Free, "double")),
                     Visibility::PrivateImplementation,
+                    ExplicitInputs::Present,
                     &unsupported,
                 ),
                 Err(Error::NotActive {
@@ -1812,8 +1860,8 @@ mod tests {
     mod target_set_new {
         use super::{identity, key};
         use crate::model::function::{
-            CfgActivity, Error, FunctionKey, Owner, SourceRange, TargetFunction, TargetSet,
-            Visibility,
+            CfgActivity, Error, ExplicitInputs, FunctionKey, Owner, SourceRange, TargetFunction,
+            TargetSet, Visibility,
         };
 
         /// An active public target for the given key.
@@ -1821,6 +1869,7 @@ mod tests {
             TargetFunction::new(
                 identity(function),
                 Visibility::PublicContract,
+                ExplicitInputs::Present,
                 &CfgActivity::Active,
             )
             .expect("an active function is a valid target")
@@ -1859,9 +1908,13 @@ mod tests {
             let function = key("model", Owner::Free, "double");
             let mut moved = identity(function.clone());
             moved.span = SourceRange::new(64, 32).expect("the fixture span must build");
-            let shifted =
-                TargetFunction::new(moved, Visibility::PublicContract, &CfgActivity::Active)
-                    .expect("an active function is a valid target");
+            let shifted = TargetFunction::new(
+                moved,
+                Visibility::PublicContract,
+                ExplicitInputs::Present,
+                &CfgActivity::Active,
+            )
+            .expect("an active function is a valid target");
             assert_eq!(
                 TargetSet::new(vec![target(function), shifted]),
                 Err(Error::IdentityConflict {
