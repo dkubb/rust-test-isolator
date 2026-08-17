@@ -2498,6 +2498,13 @@ mod proptests {
         serde_json::to_string(document).expect("the arranged JSON must serialize")
     }
 
+    /// Renders one otherwise-valid document carrying the given file path.
+    fn document_with_filename(filename: String) -> String {
+        let mut document = neutral_document();
+        document["data"][0]["files"][0]["filename"] = Value::String(filename);
+        render(&document)
+    }
+
     /// The mutable record selected from the owned fixture.
     fn record_mut(document: &mut Value, kind: RecordKind) -> &mut Value {
         match kind {
@@ -2615,6 +2622,57 @@ mod proptests {
         use super::*;
 
         proptest! {
+            #[test]
+            fn normalizes_generated_lexical_parent_segments(segment in "[a-z][a-z0-9_-]{0,15}") {
+                let filename = format!("/repo/{segment}/../src/lib.rs");
+                let json = document_with_filename(filename);
+                let expected = AbsolutePath::parse("/repo/src/lib.rs")
+                    .expect("the expected path must parse");
+
+                let export = parse(&json).expect("the lexical path must parse");
+
+                prop_assert_eq!(&export.files()[0].filename, &expected);
+            }
+
+            #[test]
+            fn refuses_generated_relative_source_paths(segment in "[a-z][a-z0-9_-]{0,15}") {
+                let filename = format!("repo/{segment}/src/lib.rs");
+                let json = document_with_filename(filename);
+
+                let result = parse(&json);
+
+                prop_assert!(matches!(
+                    result,
+                    Err(Error::Path { record: "file filename", .. })
+                ), "relative source paths must be refused");
+            }
+
+            #[test]
+            fn refuses_generated_above_root_source_paths(segment in "[a-z][a-z0-9_-]{0,15}") {
+                let filename = format!("/../repo/{segment}/src/lib.rs");
+                let json = document_with_filename(filename);
+
+                let result = parse(&json);
+
+                prop_assert!(matches!(
+                    result,
+                    Err(Error::Path { record: "file filename", .. })
+                ), "above-root source paths must be refused");
+            }
+
+            #[test]
+            fn refuses_generated_invalid_segments_before_parent(segment in "[a-z][a-z0-9_-]{0,15}") {
+                let filename = format!("/repo/{segment}/./../src/lib.rs");
+                let json = document_with_filename(filename);
+
+                let result = parse(&json);
+
+                prop_assert!(matches!(
+                    result,
+                    Err(Error::Path { record: "file filename", .. })
+                ), "invalid segments must not be erased by parent traversal");
+            }
+
             #[test]
             fn retains_generated_record_values(
                 mut region in prop::collection::vec(any::<u64>(), REGION_WIDTH),
