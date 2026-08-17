@@ -255,13 +255,13 @@ fn single_package<'set>(tests: &[&'set TestId]) -> Result<&'set PackageName, Err
     }
 }
 
-/// Accepts exactly the proven-safe filterset alphabet: ASCII
-/// alphanumerics, underscores, and colons.
+/// Accepts exactly the proven-safe package-and-test filterset alphabet:
+/// ASCII alphanumerics, dashes, underscores, and colons.
 fn safe(name: &str) -> Result<(), Error> {
     let accepted = !name.is_empty()
-        && name
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | ':'));
+        && name.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | ':')
+        });
     if accepted {
         return Ok(());
     }
@@ -319,7 +319,6 @@ mod tests {
         }
 
         #[test]
-        #[should_panic(expected = "a package-name dash must be safe")]
         fn accepts_the_safe_package_and_test_alphabets() {
             assert_eq!(
                 safe("alpha-beta"),
@@ -468,9 +467,6 @@ mod tests {
         }
 
         #[test]
-        #[should_panic(
-            expected = "a dashed package must render: UnsafeName { name: \"alpha-beta\" }"
-        )]
         fn renders_a_hyphenated_package_name() {
             let test = test_id("alpha-beta", "tests::double::works");
 
