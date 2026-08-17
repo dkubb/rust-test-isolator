@@ -1745,13 +1745,13 @@ mod tests {
     reason = "named property fixtures keep generation separate from the act under test"
 )]
 mod proptests {
-    use super::{ModuleIndex, SourceTarget};
+    use super::{Error, ModuleIndex, SourceTarget};
     use crate::model::function::{CargoTarget, PackageName, TargetKind, TargetName};
     use crate::model::repository::RepositoryPath;
     use crate::source::config::Configuration;
     use proptest::collection::btree_set;
     use proptest::prelude::*;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     /// One valid source target derived independently from the contract under
     /// test.
@@ -1787,10 +1787,85 @@ mod proptests {
         )
     }
 
+    /// One active configuration for generated module graphs.
+    fn configuration() -> Configuration {
+        Configuration::new(&["unix"], &[], &[]).expect("the configuration must build")
+    }
+
+    /// Resolves one generated public module-graph contract.
+    fn module_graph(
+        value: u8,
+        declaration: String,
+        module_path: RepositoryPath,
+    ) -> Result<ModuleIndex, Error> {
+        let target = source(value);
+        let mut files = BTreeMap::new();
+        files.insert(target.root.clone(), declaration);
+        files.insert(module_path, "pub fn value() {}".to_owned());
+        let configuration = configuration();
+        let before = |_path: &RepositoryPath| None;
+        let after = |path: &RepositoryPath| files.get(path).cloned();
+        let configured = |_package: &PackageName| Some(&configuration);
+
+        ModuleIndex::from_sources(vec![target], &before, &after, &configured)
+    }
+
     mod from_sources {
         use super::*;
 
         proptest! {
+            #[test]
+            fn resolves_every_generated_file_module(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse(
+                    &format!("src/bin/tool{value}/{module}.rs"),
+                )
+                .expect("the module path must parse");
+                let declaration = format!("mod {module};");
+
+                let observed = module_graph(value, declaration, path.clone())
+                    .and_then(|index| index.locate(&path))
+                    .map(|location| location.map(|found| found.module.to_string()));
+
+                prop_assert_eq!(observed, Ok(Some(module)));
+            }
+
+            #[test]
+            fn resolves_every_generated_directory_module(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse(
+                    &format!("src/bin/tool{value}/{module}/mod.rs"),
+                )
+                .expect("the module path must parse");
+                let declaration = format!("mod {module};");
+
+                let observed = module_graph(value, declaration, path.clone())
+                    .and_then(|index| index.locate(&path))
+                    .map(|location| location.map(|found| found.module.to_string()));
+
+                prop_assert_eq!(observed, Ok(Some(module)));
+            }
+
+            #[test]
+            fn resolves_every_generated_attributed_non_rust_module(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse(&format!("src/bin/{module}.txt"))
+                    .expect("the module path must parse");
+                let declaration = format!("#[path = \"{module}.txt\"] mod {module};");
+
+                let observed = module_graph(value, declaration, path.clone())
+                    .and_then(|index| index.locate(&path))
+                    .map(|location| location.map(|found| found.module.to_string()));
+
+                prop_assert_eq!(observed, Ok(Some(module)));
+            }
+
             #[test]
             fn orders_every_target_canonically((input, expected) in target_orders()) {
                 let targets: Vec<SourceTarget> = input.into_iter().map(source).collect();

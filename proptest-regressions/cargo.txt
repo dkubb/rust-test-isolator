@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 3d5ffc57e8672896c45b88ea166eb4e450abd9c767f306133739fca7319b133e # lexical tool10 precedes tool2
+cc 112d0a706d7e2e07dcc1d3d7ed6c02169892b6e451f5576b41761d5beb70cac4 # shrinks to value = 0, module = "do"
