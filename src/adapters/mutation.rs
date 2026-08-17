@@ -3122,8 +3122,8 @@ mod tests {
     use std::sync::Arc;
     use tempfile::{TempDir, tempdir};
 
-    const ATTRIBUTION_JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":1,"column":1},"end":{"line":3,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:2:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":2,"column":5},"end":{"line":2,"column":6}}}]"#;
-    const JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":4,"column":1},"end":{"line":10,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:6:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":6,"column":5},"end":{"line":9,"column":10}}}]"#;
+    pub(super) const ATTRIBUTION_JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":1,"column":1},"end":{"line":3,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:2:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":2,"column":5},"end":{"line":2,"column":6}}}]"#;
+    pub(super) const JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":4,"column":1},"end":{"line":10,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:6:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":6,"column":5},"end":{"line":9,"column":10}}}]"#;
     const NON_FUNCTION_JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":null,"genre":"BinaryOperator","name":"alpha/src/lib.rs:2:16: replace * with +","package":"alpha","replacement":"+","span":{"start":{"line":2,"column":16},"end":{"line":2,"column":17}}}]"#;
     const QUALIFIED_JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"<impl fmt::Display for Error>::fmt","return_type":"-> fmt::Result","span":{"start":{"line":4,"column":1},"end":{"line":10,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:6:5: replace fmt -> fmt::Result with Ok(Default::default())","package":"alpha","replacement":"Ok(Default::default())","span":{"start":{"line":6,"column":5},"end":{"line":9,"column":10}}}]"#;
     const SOURCE: &str = "pub fn double_until() -> u64 {\n    0\n}\n";
@@ -3466,52 +3466,43 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct Fake {
+    pub(super) struct Fake {
         _fixture: TempDir,
         owned: TempDir,
         executor: ProcessArtifactExecutor,
         cancellation_ordinal: Option<usize>,
         exit: Option<NonZeroU8>,
         failure_ordinal: usize,
-        output: &'static str,
+        output: String,
         requests: RefCell<Vec<ArtifactRequest>>,
         source: PathBuf,
-        stderr: &'static str,
+        stderr: String,
     }
 
     impl Fake {
-        fn new(output: &'static str) -> Self {
+        pub(super) fn new(output: &str) -> Self {
             Self::with_completion(output, "", None)
         }
 
-        fn failed(output: &'static str, stderr: &'static str, exit: NonZeroU8) -> Self {
+        fn failed(output: &str, stderr: &str, exit: NonZeroU8) -> Self {
             Self::with_completion(output, stderr, Some(exit))
         }
 
-        fn failing_at(
-            output: &'static str,
-            stderr: &'static str,
-            exit: NonZeroU8,
-            ordinal: usize,
-        ) -> Self {
+        fn failing_at(output: &str, stderr: &str, exit: NonZeroU8, ordinal: usize) -> Self {
             Self {
                 failure_ordinal: ordinal,
                 ..Self::with_completion(output, stderr, Some(exit))
             }
         }
 
-        fn cancelling_at(output: &'static str, ordinal: usize) -> Self {
+        fn cancelling_at(output: &str, ordinal: usize) -> Self {
             Self {
                 cancellation_ordinal: Some(ordinal),
                 ..Self::new(output)
             }
         }
 
-        fn with_completion(
-            output: &'static str,
-            stderr: &'static str,
-            exit: Option<NonZeroU8>,
-        ) -> Self {
+        fn with_completion(output: &str, stderr: &str, exit: Option<NonZeroU8>) -> Self {
             Self::with_limit_and_completion(
                 output,
                 stderr,
@@ -3520,13 +3511,13 @@ mod tests {
             )
         }
 
-        fn with_limit(output: &'static str, limit: u64) -> Self {
+        fn with_limit(output: &str, limit: u64) -> Self {
             Self::with_limit_and_completion(output, "", None, limit)
         }
 
         fn with_limit_and_completion(
-            output: &'static str,
-            stderr: &'static str,
+            output: &str,
+            stderr: &str,
             exit: Option<NonZeroU8>,
             limit: u64,
         ) -> Self {
@@ -3541,10 +3532,10 @@ mod tests {
                 cancellation_ordinal: None,
                 exit,
                 failure_ordinal: 0,
-                output,
+                output: output.to_owned(),
                 requests: RefCell::new(Vec::new()),
                 source,
-                stderr,
+                stderr: stderr.to_owned(),
             }
         }
 
@@ -3558,8 +3549,8 @@ mod tests {
                         exit: FailedExit::Code { code: exit },
                     }),
                 observation: Observation::captured(
-                    Capture::new(self.output, stdout_total).expect("stdout capture must build"),
-                    Capture::new(self.stderr, stderr_total).expect("stderr capture must build"),
+                    Capture::new(&self.output, stdout_total).expect("stdout capture must build"),
+                    Capture::new(&self.stderr, stderr_total).expect("stderr capture must build"),
                 ),
             }
         }
@@ -3600,7 +3591,7 @@ mod tests {
                     "cat \"$1\"; printf '%s' \"$2\" >&2; exit \"$3\"".to_owned(),
                     "listing".to_owned(),
                     self.source.to_string_lossy().into_owned(),
-                    self.stderr.to_owned(),
+                    self.stderr.clone(),
                     exit,
                 ],
                 directory: env::current_dir().expect("the current directory must exist"),
@@ -4489,11 +4480,27 @@ mod tests {
         ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").expect("the tree must parse")
     }
 
-    fn attributed() -> AttributedListing {
+    pub(super) fn attributed() -> AttributedListing {
+        attributed_on(Path::new("/workspace"))
+    }
+
+    /// Builds one exact attributed fixture at the requested workspace.
+    pub(super) fn attributed_on(directory: &Path) -> AttributedListing {
         let git = Captured;
         let snapshot = TreeSources::new(&git, tree(), tree());
-        attribute(listed(), from_ref(&target("double_until")), &snapshot)
+        let listing =
+            list(&Fake::new(ATTRIBUTION_JSON), directory).expect("the exact listing must build");
+        attribute(listing, from_ref(&target("double_until")), &snapshot)
             .expect("the exact candidate must attribute")
+    }
+
+    /// Duplicates the sole candidate in one single-candidate listing.
+    pub(super) fn duplicate_listing(document: &str) -> String {
+        let candidate = document
+            .strip_prefix('[')
+            .and_then(|body| body.strip_suffix(']'))
+            .expect("the listing fixture must be an array");
+        format!("[{candidate},{candidate}]")
     }
 
     fn empty_attributed() -> AttributedListing {
@@ -4504,11 +4511,16 @@ mod tests {
         attribute(listing, &[], &snapshot).expect("the empty attribution must build")
     }
 
-    fn selection() -> super::Selection {
+    pub(super) fn selection() -> super::Selection {
+        selection_on(Path::new("/workspace"))
+    }
+
+    /// Builds one exact global selection at the requested workspace.
+    pub(super) fn selection_on(directory: &Path) -> super::Selection {
         prove_selection(
             &Fake::new(ATTRIBUTION_JSON),
-            Path::new("/workspace"),
-            attributed(),
+            directory,
+            attributed_on(directory),
         )
         .expect("the global selection must prove")
     }
@@ -4521,6 +4533,36 @@ mod tests {
             targets,
         )
         .expect("the target selections must prove")
+    }
+
+    /// Builds one sealed execution request through a single listing authority.
+    pub(super) fn execution_request_at(directory: &Path) -> Result<ChildRequest, MutationError> {
+        let executor = Fake::new(ATTRIBUTION_JSON);
+        let targets = vec![target("double_until")];
+        let git = Captured;
+        let snapshot = TreeSources::new(&git, tree(), tree());
+        let selections = super::acquire_selections_with(&executor, directory, &targets, &snapshot)?;
+        let plan = plan_mutation(
+            &targets,
+            &contracts(&targets),
+            &mutation_versions(),
+            selections,
+            JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+            false,
+        )
+        .expect("the mutation plan must build");
+        let task = plan.plan().tasks().first().expect("the unit task");
+        let input = execution_input(&plan, task.id())?;
+        let workspace = AbsolutePath::parse(
+            directory
+                .to_str()
+                .expect("the generated workspace must be UTF-8"),
+        )
+        .expect("the generated workspace must be absolute");
+        let request = input
+            .request(&executor.executor, &workspace)?
+            .expect("the exact candidate must execute");
+        Ok(request.child().clone())
     }
 
     mod acquire_selections {
@@ -4942,11 +4984,13 @@ mod tests {
 
     mod attribute {
         use super::{
-            ATTRIBUTION_JSON, Captured, Missing, MutationError, SOURCE, attribute, listed, target,
-            target_with_span, tree,
+            ATTRIBUTION_JSON, Candidate, Captured, Missing, MutationError, SOURCE, attribute,
+            listed, raw_candidate, target, target_with_span, tree,
         };
         use crate::git::blob::TreeSources;
         use core::slice::from_ref;
+
+        type CandidateChange = fn(&mut super::super::RawCandidate);
 
         #[test]
         fn retains_one_to_one_attribution_and_provenance() {
@@ -4981,6 +5025,38 @@ mod tests {
             let attributed = result.expect("the unrelated candidate must be skipped");
             assert_eq!(attributed.candidates().len(), 0);
             assert!(attributed.listing().candidates().is_empty());
+        }
+
+        #[test]
+        fn skips_every_partial_target_identity_match() {
+            let git = Captured;
+            let snapshot = TreeSources::new(&git, tree(), tree());
+            let requested = target("double_until");
+            let cases: &[(&str, CandidateChange)] = &[
+                ("file", |raw| raw.file = "alpha/src/other.rs".to_owned()),
+                ("function", |raw| {
+                    raw.function.function_name = "other".to_owned();
+                }),
+            ];
+
+            for (field, change) in cases {
+                let mut raw = raw_candidate();
+                raw.function.span.start.line = 1;
+                raw.function.span.end.line = 3;
+                raw.function.span.end.column = 2;
+                raw.span.start.line = 2;
+                raw.span.end.line = 2;
+                raw.span.end.column = 6;
+                change(&mut raw);
+                let candidate = Candidate::try_from(raw).expect("the candidate must build");
+                let mut listing = listed();
+                listing.candidates = vec![candidate];
+
+                let attributed = attribute(listing, from_ref(&requested), &snapshot)
+                    .expect("a partial identity must be unrelated");
+
+                assert_eq!(attributed.candidates().len(), 0, "field {field}");
+            }
         }
 
         #[test]
@@ -9291,6 +9367,136 @@ mod proptests {
                 let refused = matches!(observed, Err(MutationError::Source { .. }));
 
                 prop_assert!(refused);
+            }
+        }
+    }
+
+    mod prove_selection {
+        use crate::adapters::mutation::prove_selection_with;
+        use crate::adapters::mutation::tests::{
+            ATTRIBUTION_JSON, Fake, JSON, attributed_on, duplicate_listing,
+        };
+        use proptest::prelude::*;
+        use std::path::PathBuf;
+
+        fn workspace(segment: &str) -> PathBuf {
+            PathBuf::from(format!("/workspace/{segment}"))
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4))]
+
+            #[test]
+            fn partitions_every_generated_projection_relationship(
+                segment in "[a-z][a-z0-9]{0,7}"
+            ) {
+                let directory = workspace(&segment);
+                let duplicate = duplicate_listing(ATTRIBUTION_JSON);
+                let cases = [
+                    (ATTRIBUTION_JSON, true),
+                    (duplicate.as_str(), false),
+                    (JSON, false),
+                ];
+
+                for (output, accepted) in cases {
+                    let observed = prove_selection_with(
+                        &Fake::new(output),
+                        &directory,
+                        attributed_on(&directory),
+                    );
+                    prop_assert_eq!(observed.is_ok(), accepted);
+                }
+            }
+        }
+    }
+
+    mod prove_targets {
+        use crate::adapters::mutation::tests::{
+            ATTRIBUTION_JSON, Fake, JSON, duplicate_listing, selection_on, target,
+        };
+        use crate::adapters::mutation::{Error as MutationError, prove_targets_with};
+        use proptest::prelude::*;
+        use std::path::PathBuf;
+
+        fn workspace(segment: &str) -> PathBuf {
+            PathBuf::from(format!("/workspace/{segment}"))
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4))]
+
+            #[test]
+            fn partitions_every_generated_target_relationship(
+                segment in "[a-z][a-z0-9]{0,7}"
+            ) {
+                let directory = workspace(&segment);
+                let duplicate = duplicate_listing(ATTRIBUTION_JSON);
+                for relationship in ["exact", "duplicate", "unrequested", "duplicate-proof", "foreign-proof"] {
+                    let selected = target("double_until");
+                    let (output, targets, expected) = match relationship {
+                        "exact" => (ATTRIBUTION_JSON, vec![selected], "accepted"),
+                        "duplicate" => (
+                            ATTRIBUTION_JSON,
+                            vec![selected.clone(), selected],
+                            "duplicate",
+                        ),
+                        "unrequested" => (
+                            ATTRIBUTION_JSON,
+                            vec![target("untouched")],
+                            "unrequested",
+                        ),
+                        "duplicate-proof" => {
+                            (duplicate.as_str(), vec![selected], "projection")
+                        }
+                        _ => (JSON, vec![selected], "projection"),
+                    };
+                    let observed = prove_targets_with(
+                        &Fake::new(output),
+                        &directory,
+                        selection_on(&directory),
+                        &targets,
+                    );
+                    let classified = match expected {
+                        "accepted" => observed.is_ok(),
+                        "duplicate" => {
+                            matches!(observed, Err(MutationError::DuplicateTarget { .. }))
+                        }
+                        "unrequested" => {
+                            matches!(observed, Err(MutationError::UnrequestedTarget { .. }))
+                        }
+                        "projection" => {
+                            matches!(observed, Err(MutationError::TargetProjection { .. }))
+                        }
+                        _ => false,
+                    };
+
+                    prop_assert!(classified);
+                }
+            }
+        }
+    }
+
+    mod plan_mutation {
+        use crate::adapters::mutation::tests::execution_request_at;
+        use proptest::prelude::*;
+        use std::path::PathBuf;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4))]
+
+            #[test]
+            fn renders_every_generated_workspace_request(segment in "[a-z][a-z0-9]{0,7}") {
+                let workspace = PathBuf::from(format!("/workspace/{segment}"));
+
+                let observed = execution_request_at(&workspace).map(|request| {
+                    let has_timeout = request.arguments.windows(2).any(|pair| {
+                        pair.first().map(String::as_str) == Some("--timeout")
+                            && pair.get(1).map(String::as_str) == Some("60")
+                    });
+                    (request.directory, has_timeout)
+                });
+
+                prop_assert_eq!(observed, Ok((workspace, true)));
             }
         }
     }
