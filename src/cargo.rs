@@ -1346,6 +1346,21 @@ mod tests {
         }
 
         #[test]
+        #[should_panic(expected = "path override refusal must be specific")]
+        fn reports_a_malformed_path_override_at_its_exact_boundary() {
+            let error = graph(&[
+                ("src/lib.rs", "#[cfg_attr()] mod shared;"),
+                ("src/main.rs", "fn main() {}"),
+            ])
+            .expect_err("an empty path override must refuse");
+
+            assert!(
+                error.to_string().contains("empty cfg_attr"),
+                "path override refusal must be specific: {error}"
+            );
+        }
+
+        #[test]
         fn follows_inline_modules_and_refuses_ambiguous_or_malformed_sources() {
             let inline = graph(&[
                 ("src/lib.rs", "mod domain { pub fn value() {} }"),
