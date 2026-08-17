@@ -37,6 +37,7 @@ use crate::process::{
 use crate::scheduler::{RunnerFailure, TaskRunner, run_all_with_cancellation};
 use core::error;
 use core::fmt;
+use core::mem;
 use core::num::NonZeroU64;
 use serde::{Deserialize, Deserializer};
 use std::collections::btree_map::Entry;
@@ -1823,15 +1824,17 @@ fn artifact_root(
     Ok(PathBuf::from(owned.to_string()).join(task_root_name(task.id())))
 }
 
-/// Attributes every listed candidate to exactly one captured target.
+/// Retains each candidate attributed to exactly one requested target.
+/// Candidates for other functions are excluded from the attributed listing.
 ///
 /// # Errors
 ///
-/// Returns an error when captured source is absent, a target span is
-/// invalid, or a candidate maps to zero or multiple targets.
+/// Returns an error when captured source is absent, a target span is invalid,
+/// a candidate claims a requested identity with a different span, or a
+/// candidate maps to multiple requested targets.
 #[inline]
 pub fn attribute(
-    listing: Listing,
+    mut listing: Listing,
     targets: &[TargetFunction],
     snapshot: &TreeSources<'_>,
 ) -> Result<AttributedListing, Error> {
@@ -1857,15 +1860,26 @@ pub fn attribute(
             .location;
         prepared.push((target, location));
     }
-    let mut attributed = Vec::with_capacity(listing.candidates.len());
-    for candidate in &listing.candidates {
+    let candidates = mem::take(&mut listing.candidates);
+    let mut attributed = Vec::with_capacity(candidates.len());
+    let mut retained = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
         let mut matches = prepared
             .iter()
             .filter(|(target, location)| candidate.matches(target, *location));
         let Some((target, _location)) = matches.next() else {
-            return Err(Error::Unattributed {
-                candidate: candidate.name().to_owned(),
+            let (package, file, function, _function_span) = candidate.attribution();
+            let claims_target = prepared.iter().any(|(target, _target_location)| {
+                package == &target.key().target.package
+                    && file == &target.id().file
+                    && function == &target.key().name
             });
+            if claims_target {
+                return Err(Error::Unattributed {
+                    candidate: candidate.name().to_owned(),
+                });
+            }
+            continue;
         };
         if matches.next().is_some() {
             return Err(Error::Ambiguous {
@@ -1873,7 +1887,9 @@ pub fn attribute(
             });
         }
         attributed.push(target.key().clone());
+        retained.push(candidate);
     }
+    listing.candidates = retained;
     Ok(AttributedListing {
         after_tree: snapshot.after_tree(),
         listing,
@@ -4487,7 +4503,9 @@ mod tests {
     }
 
     mod acquire_selections {
-        use super::{ATTRIBUTION_JSON, Captured, Fake, MutationError, target, tree};
+        use super::{
+            ATTRIBUTION_JSON, Captured, Fake, MutationError, target, target_with_span, tree,
+        };
         use crate::git::blob::TreeSources;
         use crate::model::task::FailedExit;
         use crate::process::{
@@ -4670,7 +4688,7 @@ mod tests {
         }
 
         #[test]
-        fn stops_when_the_initial_listing_cannot_be_attributed() {
+        fn stops_after_the_initial_listing_has_no_requested_candidates() {
             let git = Captured;
             let snapshot = TreeSources::new(&git, tree(), tree());
             let executor = Fake::new(ATTRIBUTION_JSON);
@@ -4679,6 +4697,24 @@ mod tests {
                 &executor,
                 Path::new("/workspace"),
                 &[],
+                &snapshot,
+            );
+
+            assert_eq!(result, Err(MutationError::EmptySelection));
+            assert_eq!(executor.requests.borrow().len(), 1);
+        }
+
+        #[test]
+        fn stops_when_the_initial_candidate_claims_a_different_target_span() {
+            let git = Captured;
+            let snapshot = TreeSources::new(&git, tree(), tree());
+            let executor = Fake::new(ATTRIBUTION_JSON);
+            let targets = vec![target_with_span("double_until", 0, 1)];
+
+            let result = super::super::acquire_selections_with(
+                &executor,
+                Path::new("/workspace"),
+                &targets,
                 &snapshot,
             );
 
@@ -4924,6 +4960,17 @@ mod tests {
             let attributed = result.expect("the unrelated candidate must be skipped");
             assert_eq!(attributed.candidates().len(), 0);
             assert!(attributed.listing().candidates().is_empty());
+        }
+
+        #[test]
+        fn refuses_a_candidate_claiming_a_target_with_a_different_span() {
+            let git = Captured;
+            let snapshot = TreeSources::new(&git, tree(), tree());
+            let requested = target_with_span("double_until", 0, 1);
+
+            let result = attribute(listed(), from_ref(&requested), &snapshot);
+
+            assert!(matches!(result, Err(MutationError::Unattributed { .. })));
         }
 
         #[test]
