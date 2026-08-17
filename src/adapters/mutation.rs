@@ -38,7 +38,7 @@ use crate::scheduler::{RunnerFailure, TaskRunner, run_all_with_cancellation};
 use core::error;
 use core::fmt;
 use core::num::NonZeroU64;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek};
@@ -2996,9 +2996,23 @@ struct RawCandidate {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawFunction {
+    #[serde(deserialize_with = "function_item_name")]
     function_name: String,
     return_type: String,
     span: RawSpan,
+}
+
+fn function_item_name<'de, DeserializerType>(
+    deserializer: DeserializerType,
+) -> Result<String, DeserializerType::Error>
+where
+    DeserializerType: Deserializer<'de>,
+{
+    let qualified = String::deserialize(deserializer)?;
+    Ok(qualified
+        .rsplit_once("::")
+        .map_or(qualified.as_str(), |(_owner, item)| item)
+        .to_owned())
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -3074,6 +3088,7 @@ mod tests {
     const ATTRIBUTION_JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":1,"column":1},"end":{"line":3,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:2:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":2,"column":5},"end":{"line":2,"column":6}}}]"#;
     const JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":4,"column":1},"end":{"line":10,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:6:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":6,"column":5},"end":{"line":9,"column":10}}}]"#;
     const NON_FUNCTION_JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":null,"genre":"BinaryOperator","name":"alpha/src/lib.rs:2:16: replace * with +","package":"alpha","replacement":"+","span":{"start":{"line":2,"column":16},"end":{"line":2,"column":17}}}]"#;
+    const QUALIFIED_JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"<impl fmt::Display for Error>::fmt","return_type":"-> fmt::Result","span":{"start":{"line":4,"column":1},"end":{"line":10,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:6:5: replace fmt -> fmt::Result with Ok(Default::default())","package":"alpha","replacement":"Ok(Default::default())","span":{"start":{"line":6,"column":5},"end":{"line":9,"column":10}}}]"#;
     const SOURCE: &str = "pub fn double_until() -> u64 {\n    0\n}\n";
     const INVENTORY: &str = r#"{"test-count":4,"rust-suites":{"alpha":{"package-name":"alpha","binary-id":"alpha","binary-name":"alpha","kind":"lib","status":"listed","testcases":{"tests::double_until::example":{"ignored":false,"filter-match":{"status":"matches"}},"proptests::double_until::holds":{"ignored":false,"filter-match":{"status":"matches"}},"tests::untouched::example":{"ignored":false,"filter-match":{"status":"matches"}},"proptests::untouched::holds":{"ignored":false,"filter-match":{"status":"matches"}}}}}}"#;
     const OUTCOMES: &[u8] = include_bytes!("../../fixture-harness/fixtures/mutants/outcomes.json");
@@ -4023,7 +4038,7 @@ mod tests {
     }
 
     mod parse {
-        use super::{Candidate, JSON, MutationError, NON_FUNCTION_JSON, parse};
+        use super::{Candidate, JSON, MutationError, NON_FUNCTION_JSON, QUALIFIED_JSON, parse};
         use crate::model::task::SourcePosition;
 
         #[test]
@@ -4072,25 +4087,35 @@ mod tests {
         }
 
         #[test]
+        fn refuses_a_non_string_function_name() {
+            let malformed = JSON.replace(
+                r#""function_name":"double_until""#,
+                r#""function_name":null"#,
+            );
+
+            let result = parse(&malformed);
+
+            assert!(matches!(result, Err(MutationError::Parse { .. })));
+        }
+
+        #[test]
         fn skips_a_structurally_valid_non_function_candidate() {
             let candidates = parse(NON_FUNCTION_JSON);
 
             assert_eq!(candidates, Ok(Vec::new()));
         }
+
+        #[test]
+        fn projects_a_trait_method_to_its_item_identifier() {
+            let candidates = parse(QUALIFIED_JSON).expect("the qualified method must project");
+
+            let candidate = candidates.first().expect("one candidate must exist");
+            assert_eq!(candidate.attribution().2.text(), "fmt");
+        }
     }
 
     mod candidate_try_from {
         use super::{Candidate, MutationError, raw_candidate};
-
-        #[test]
-        fn projects_a_trait_method_to_its_item_identifier() {
-            let mut raw = raw_candidate();
-            raw.function.function_name = "<impl fmt::Display for Error>::fmt".to_owned();
-
-            let candidate = Candidate::try_from(raw).expect("the qualified method must project");
-
-            assert_eq!(candidate.attribution().2.text(), "fmt");
-        }
 
         #[test]
         fn refuses_an_invalid_function_span_start() {
@@ -9138,18 +9163,22 @@ mod proptests {
 
         const MIN_LISTING_COUNT: usize = 1;
         const MAX_LISTING_COUNT: usize = 8;
-        const QUALIFIED_CANDIDATE: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"%OWNER%::%METHOD%","return_type":"-> u64","span":{"start":{"line":4,"column":1},"end":{"line":10,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:6:5: replace method -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":6,"column":5},"end":{"line":9,"column":10}}}]"#;
+        const FUNCTION_CANDIDATE: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"%FUNCTION%","return_type":"-> u64","span":{"start":{"line":4,"column":1},"end":{"line":10,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:6:5: replace method -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":6,"column":5},"end":{"line":9,"column":10}}}]"#;
         const NON_FUNCTION_CANDIDATE: &str = r#"{"diff":"patch","file":"alpha/src/lib.rs","function":null,"genre":"BinaryOperator","name":"alpha/src/lib.rs:2:16: replace * with +","package":"alpha","replacement":"+","span":{"start":{"line":2,"column":16},"end":{"line":2,"column":17}}}"#;
 
         proptest! {
             #[test]
-            fn projects_every_generated_qualified_function_to_its_item_identifier(
+            fn projects_every_generated_function_name_to_its_item_identifier(
                 owner in "[A-Z][A-Za-z0-9]{0,15}",
                 method in "[a-z][a-z0-9_]{0,15}",
+                qualified in any::<bool>(),
             ) {
-                let document = QUALIFIED_CANDIDATE
-                    .replace("%OWNER%", &owner)
-                    .replace("%METHOD%", &method);
+                let function = if qualified {
+                    format!("{owner}::{method}")
+                } else {
+                    method.clone()
+                };
+                let document = FUNCTION_CANDIDATE.replace("%FUNCTION%", &function);
 
                 let observed = parse(&document).map(|candidates| {
                     candidates
@@ -9159,6 +9188,18 @@ mod proptests {
                 });
 
                 prop_assert_eq!(observed, Ok(vec![method]));
+            }
+
+            #[test]
+            fn refuses_every_generated_non_string_function_name(value in any::<bool>()) {
+                let document = FUNCTION_CANDIDATE.replace(
+                    r#""%FUNCTION%""#,
+                    &value.to_string(),
+                );
+
+                let rejected = parse(&document).is_err();
+
+                prop_assert!(rejected);
             }
 
             #[test]
