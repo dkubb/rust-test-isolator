@@ -437,14 +437,23 @@ Current dogfood evidence:
   the pinned Rust 1.97.0 toolchain. The repair added one runtime-input property
   contract, disambiguated the private module-directory helper, admitted Cargo's
   validated package-name dash, and added a property over that exact projection.
-- Coverage and mutation self-dogfood have not run yet. The consumer replays
-  cannot plan either mode until `git-precommit` supplies the required property
+- Coverage self-dogfood over `04501b4^..HEAD` now reaches per-contract
+  verification. Its first replay exposed LLVM filenames containing lexical
+  parent components; the coverage boundary now normalizes those paths without
+  admitting relative, invalid, or above-root paths. The next replay planned 24
+  tasks and exposed 17 reachability gaps: one in the new coverage-path property
+  scope and 16 in earlier Cargo resolver scopes. The exact two-task
+  `coverage::absolute_path` replay passes after adding generated public `parse`
+  properties, while the Cargo gaps remain to be replayed and repaired.
+- Mutation self-dogfood has not run yet. The consumer replays cannot plan
+  either strict mode until `git-precommit` supplies the required property
   scope, so the plan makes no compatibility claim for those comparisons yet.
 
 Next executable sequence:
 
-1. Replay self-dogfood in coverage mode, then mutation mode, fixing product
-   discrepancies while retaining an end-to-end witness for each mode.
+1. Repair the remaining Cargo resolver reachability gaps, replay complete
+   coverage self-dogfood, then replay mutation self-dogfood while retaining an
+   end-to-end witness for each mode.
 2. Complete the workspace-realization fixture for Architecture open issue 11.
 3. Prepare the missing `git-precommit` property scope as a separate reviewed
    consumer change, then replay default, coverage, and mutation comparisons.
