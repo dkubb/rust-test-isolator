@@ -631,3 +631,59 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+/// Exact-selection properties, grouped by public contract.
+#[expect(
+    clippy::expect_used,
+    reason = "property fixtures materialize values from an independent valid grammar"
+)]
+#[expect(
+    clippy::single_call_fn,
+    reason = "named property fixtures keep generation separate from the act under test"
+)]
+mod proptests {
+    use super::render;
+    use crate::model::contract::{BinaryKind, RunnerBinaryId, TestBinaryId, TestId, TestName};
+    use crate::model::function::{PackageName, TargetName};
+    use proptest::prelude::*;
+    use proptest::string::string_regex;
+
+    /// Cargo's accepted package-name grammar, bounded below the model's byte
+    /// limit so generation never depends on the parser under test.
+    fn package_names() -> impl Strategy<Value = String> {
+        string_regex("[A-Za-z][A-Za-z0-9_-]{0,31}")
+            .expect("the package-name generator must compile")
+    }
+
+    /// One exact test identity in the generated package.
+    fn test_id(package: &str) -> TestId {
+        TestId {
+            binary: TestBinaryId {
+                package: PackageName::parse(package).expect("the package must parse"),
+                target: TargetName::parse(package).expect("the target must parse"),
+                kind: BinaryKind::Library,
+                runner_id: RunnerBinaryId::parse(package).expect("the binary ID must parse"),
+            },
+            name: TestName::parse("tests::double::works").expect("the test name must parse"),
+        }
+    }
+
+    mod render {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn projects_every_valid_package_name(package in package_names()) {
+                let test = test_id(&package);
+                let expected = Ok(format!(
+                    "package(={package}) & (test(=tests::double::works))"
+                ));
+
+                let rendered = render(&[&test]);
+
+                prop_assert_eq!(rendered, expected);
+            }
+        }
+    }
+}
