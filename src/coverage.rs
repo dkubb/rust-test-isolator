@@ -52,7 +52,7 @@
 )]
 use crate::failure::FailureClass;
 use crate::model::function::SourceRange;
-use crate::model::repository::AbsolutePath;
+use crate::model::repository::{AbsolutePath, PathSegment};
 use crate::model::task::{
     BranchSide, CoverageClaim, CoverageDimension, Error as TaskError, Observation, SourceLocation,
     SourcePosition, TaskFailure, TerminalState, UncoveredItem, UncoveredItems,
@@ -713,7 +713,24 @@ pub fn parse(json: &str) -> Result<Export, Error> {
 
 /// Converts one external path into the shared lexical absolute-path carrier.
 fn absolute_path(value: String, record: &'static str) -> Result<AbsolutePath, Error> {
-    AbsolutePath::parse(&value).map_err(|source| Error::Path {
+    let mut segments = Vec::new();
+    let normalized = value.strip_prefix('/').map(|relative| {
+        for segment in relative.split('/') {
+            if segment == ".." {
+                if segments.pop().is_none() {
+                    return value.clone();
+                }
+            } else if PathSegment::parse(segment).is_err() {
+                return value.clone();
+            } else {
+                segments.push(segment);
+            }
+        }
+        format!("/{}", segments.join("/"))
+    });
+    let path = normalized.as_deref().unwrap_or(&value);
+
+    AbsolutePath::parse(path).map_err(|source| Error::Path {
         record,
         value,
         detail: source.to_string(),
@@ -1369,6 +1386,11 @@ mod tests {
                     "\"filenames\":[\"/repo/src/a.rs\",\"/repo/src/b.rs\"]",
                     "\"filenames\":[\"/../src/a.rs\",\"/repo/src/b.rs\"]",
                 ),
+                (
+                    "function filename",
+                    "\"filenames\":[\"/repo/src/a.rs\",\"/repo/src/b.rs\"]",
+                    "\"filenames\":[\"/repo/./../src/a.rs\",\"/repo/src/b.rs\"]",
+                ),
             ];
 
             for (record, accepted, refused) in cases {
@@ -1384,7 +1406,6 @@ mod tests {
         }
 
         #[test]
-        #[should_panic(expected = "lexical parent segments must normalize")]
         fn normalizes_lexical_parent_segments_in_every_filename_table() {
             let document = DISTINCT_RECORDS
                 .replace(
