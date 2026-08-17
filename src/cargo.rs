@@ -566,12 +566,9 @@ fn path_value(source: &SourceTarget, declaration: &ItemMod, meta: &Meta) -> Resu
     clippy::too_many_arguments,
     reason = "external resolution carries the declaration, both source bases, logical identity, reader, configuration, and claims"
 )]
-#[cfg_attr(
-    not(test),
-    expect(
-        clippy::single_call_fn,
-        reason = "the walker delegates out-of-file declarations to one focused resolver"
-    )
+#[expect(
+    clippy::single_call_fn,
+    reason = "the walker delegates out-of-file declarations to one focused resolver"
 )]
 fn resolve_external(
     source: &SourceTarget,
@@ -999,9 +996,11 @@ mod tests {
     mod from_sources {
         use super::super::Error;
         use super::{
-            Configuration, ModuleIndex, PackageName, TargetKind, graph, long_path, path, source,
+            Configuration, ModuleIndex, PackageName, TargetKind, graph, long_path, path, resolved,
+            source,
         };
         use crate::failure::FailureClass;
+        use crate::model::function::MAX_PATH_COMPONENTS;
         use crate::model::repository::RepositoryPath;
 
         #[test]
@@ -1092,6 +1091,57 @@ mod tests {
                 .expect_err("an overlong attributed child directory must refuse the graph");
 
             assert!(error.to_string().contains("module path"));
+        }
+
+        #[test]
+        fn refuses_a_missing_explicit_module_source() {
+            let error = graph(&[
+                ("src/lib.rs", "#[path = \"missing.rs\"] mod shared;"),
+                ("src/main.rs", "fn main() {}"),
+            ])
+            .expect_err("a missing explicit module source must refuse");
+
+            assert!(error.to_string().contains("does not resolve to"));
+        }
+
+        #[test]
+        fn refuses_each_overlong_conventional_module_projection() {
+            let cases = [
+                (TargetKind::Binary, format!("{}/a.rs", long_path(4091))),
+                (TargetKind::Library, format!("{}/lib.rs", long_path(4089))),
+                (TargetKind::Library, format!("{}/lib.rs", long_path(4086))),
+            ];
+
+            for (kind, root) in cases {
+                let files = [(root.as_str(), "mod leaf;")];
+                let error = resolved(vec![source("alpha", kind, &root)], &files)
+                    .expect_err("an overlong conventional path must refuse");
+
+                assert!(error.to_string().contains("module path"));
+            }
+        }
+
+        #[test]
+        fn refuses_an_overdeep_logical_module() {
+            let depth = MAX_PATH_COMPONENTS + 1;
+            let root_text = format!(
+                "{}mod leaf;{}",
+                "mod nested {".repeat(depth),
+                "}".repeat(depth)
+            );
+            let leaf_path = format!("src/{}leaf.rs", "nested/".repeat(depth));
+            let files = [
+                ("src/lib.rs", root_text.as_str()),
+                (leaf_path.as_str(), "pub fn value() {}"),
+            ];
+
+            let error = resolved(
+                vec![source("alpha", TargetKind::Library, "src/lib.rs")],
+                &files,
+            )
+            .expect_err("an overdeep logical module must refuse");
+
+            assert!(error.to_string().contains("module leaf is unusable"));
         }
 
         #[test]
@@ -1511,24 +1561,10 @@ mod tests {
     }
 
     mod resolver_boundaries {
-        use super::super::{
-            ModuleDirectories, child_module_directory, resolve_external, walk_modules,
-        };
+        use super::super::{ModuleDirectories, child_module_directory, walk_modules};
         use super::{Configuration, TargetKind, long_path, path, source};
-        use crate::model::function::{Identifier, MAX_PATH_COMPONENTS};
-        use crate::model::repository::RepositoryPath;
         use std::collections::BTreeMap;
-        use syn::{Item, ItemMod};
-
-        /// One active fixture configuration.
-        fn configuration() -> Configuration {
-            Configuration::new(&["unix"], &[], &[]).expect("the configuration must validate")
-        }
-
-        /// One out-of-file module declaration.
-        fn declaration() -> ItemMod {
-            syn::parse_str("mod leaf;").expect("the declaration must parse")
-        }
+        use syn::Item;
 
         #[test]
         fn refuses_an_overlong_inline_module_directory() {
@@ -1539,6 +1575,8 @@ mod tests {
                 conventional: long_path(4093),
                 attributed: path("src"),
             };
+            let configuration =
+                Configuration::new(&["unix"], &[], &[]).expect("the configuration must validate");
 
             let error = walk_modules(
                 &source("alpha", TargetKind::Library, "src/lib.rs"),
@@ -1546,7 +1584,7 @@ mod tests {
                 &directories,
                 &[],
                 &|_path| None,
-                &configuration(),
+                &configuration,
                 &mut BTreeMap::new(),
             )
             .expect_err("an overlong inline module directory must refuse");
@@ -1555,67 +1593,11 @@ mod tests {
         }
 
         #[test]
-        fn refuses_each_overlong_conventional_path() {
-            let target = source("alpha", TargetKind::Library, "src/lib.rs");
-            let module = [Identifier::parse("leaf").expect("the identity must parse")];
-            let read = |_path: &RepositoryPath| None;
-
-            for directory in [long_path(4093), long_path(4089), long_path(4086)] {
-                let directories = ModuleDirectories {
-                    conventional: directory,
-                    attributed: path("src"),
-                };
-                let error = resolve_external(
-                    &target,
-                    &declaration(),
-                    &directories,
-                    &module,
-                    &read,
-                    &configuration(),
-                    &mut BTreeMap::new(),
-                    None,
-                )
-                .expect_err("an overlong conventional path must refuse");
-                assert!(error.to_string().contains("module path"));
-            }
-        }
-
-        #[test]
         fn refuses_an_overlong_attributed_module_directory() {
             let error = child_module_directory(&path("src/leaf.rs"), &long_path(4093), "leaf")
                 .expect_err("an overlong attributed child directory must refuse");
 
             assert!(error.to_string().contains("module path"));
-        }
-
-        #[test]
-        fn refuses_an_overdeep_logical_module() {
-            let target = source("alpha", TargetKind::Library, "src/lib.rs");
-            let module = vec![
-                Identifier::parse("nested").expect("the identity must parse");
-                MAX_PATH_COMPONENTS + 1
-            ];
-            let read = |path: &RepositoryPath| {
-                (path.to_string() == "src/leaf.rs").then(|| "pub fn value() {}".to_owned())
-            };
-            let directories = ModuleDirectories {
-                conventional: path("src"),
-                attributed: path("src"),
-            };
-
-            let error = resolve_external(
-                &target,
-                &declaration(),
-                &directories,
-                &module,
-                &read,
-                &configuration(),
-                &mut BTreeMap::new(),
-                None,
-            )
-            .expect_err("an overdeep logical module must refuse");
-
-            assert!(error.to_string().contains("module leaf is unusable"));
         }
     }
 
@@ -1680,7 +1662,9 @@ mod tests {
 )]
 mod proptests {
     use super::{Error, ModuleIndex, SourceTarget};
-    use crate::model::function::{CargoTarget, PackageName, TargetKind, TargetName};
+    use crate::model::function::{
+        CargoTarget, MAX_PATH_COMPONENTS, PackageName, TargetKind, TargetName,
+    };
     use crate::model::repository::RepositoryPath;
     use crate::source::config::Configuration;
     use proptest::collection::btree_set;
@@ -1737,22 +1721,48 @@ mod proptests {
         segments.join("/")
     }
 
-    /// Resolves one generated public module-graph contract.
-    fn module_graph(
-        value: u8,
+    /// Resolves one generated public source graph.
+    fn source_graph(
+        target: SourceTarget,
         declaration: String,
-        module_path: RepositoryPath,
+        mut files: BTreeMap<RepositoryPath, String>,
     ) -> Result<ModuleIndex, Error> {
-        let target = source(value);
-        let mut files = BTreeMap::new();
         files.insert(target.root.clone(), declaration);
-        files.insert(module_path, "pub fn value() {}".to_owned());
         let configuration = configuration();
         let before = |_path: &RepositoryPath| None;
         let after = |path: &RepositoryPath| files.get(path).cloned();
         let configured = |_package: &PackageName| Some(&configuration);
 
         ModuleIndex::from_sources(vec![target], &before, &after, &configured)
+    }
+
+    /// Resolves one generated binary module graph with caller-owned files.
+    fn graph_with_files(
+        value: u8,
+        declaration: String,
+        files: BTreeMap<RepositoryPath, String>,
+    ) -> Result<ModuleIndex, Error> {
+        source_graph(source(value), declaration, files)
+    }
+
+    /// Resolves one generated binary module carrying exact source text.
+    fn module_graph_with_text(
+        value: u8,
+        declaration: String,
+        module_path: RepositoryPath,
+        module_text: &str,
+    ) -> Result<ModuleIndex, Error> {
+        let files = BTreeMap::from([(module_path, module_text.to_owned())]);
+        graph_with_files(value, declaration, files)
+    }
+
+    /// Resolves one generated public module-graph contract.
+    fn module_graph(
+        value: u8,
+        declaration: String,
+        module_path: RepositoryPath,
+    ) -> Result<ModuleIndex, Error> {
+        module_graph_with_text(value, declaration, module_path, "pub fn value() {}")
     }
 
     mod from_sources {
@@ -1809,6 +1819,201 @@ mod proptests {
                     .map(|location| location.map(|found| found.module.to_string()));
 
                 prop_assert_eq!(observed, Ok(Some(module)));
+            }
+
+            #[test]
+            fn refuses_generated_missing_explicit_module_sources(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse("src/bin/present.rs")
+                    .expect("the unrelated path must parse");
+                let declaration = format!(
+                    "#[path = \"missing.rs\"] mod {module};"
+                );
+
+                let result = module_graph(value, declaration, path);
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "a missing explicit module source must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_missing_conventional_module_sources(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let declaration = format!("mod {module};");
+
+                let result = graph_with_files(value, declaration, BTreeMap::new());
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "a missing conventional module source must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_ambiguous_conventional_module_sources(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let flat = RepositoryPath::parse(
+                    &format!("src/bin/tool{value}/{module}.rs"),
+                )
+                .expect("the flat module path must parse");
+                let rooted = RepositoryPath::parse(
+                    &format!("src/bin/tool{value}/{module}/mod.rs"),
+                )
+                .expect("the rooted module path must parse");
+                let files = BTreeMap::from([
+                    (flat, "pub fn flat() {}".to_owned()),
+                    (rooted, "pub fn rooted() {}".to_owned()),
+                ]);
+                let declaration = format!("mod {module};");
+
+                let result = graph_with_files(value, declaration, files);
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "ambiguous conventional module sources must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_malformed_external_module_sources(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse(
+                    &format!("src/bin/tool{value}/{module}.rs"),
+                )
+                .expect("the module path must parse");
+                let declaration = format!("mod {module};");
+
+                let result = module_graph_with_text(value, declaration, path, "fn {");
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "a malformed external module source must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_overdeep_logical_modules(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let depth = MAX_PATH_COMPONENTS + 1;
+                let declaration = format!(
+                    "{}mod {module};{}",
+                    "mod nested {".repeat(depth),
+                    "}".repeat(depth)
+                );
+                let path = RepositoryPath::parse(&format!(
+                    "src/bin/tool{value}/{}{module}.rs",
+                    "nested/".repeat(depth)
+                ))
+                .expect("the deep source path must parse");
+
+                let result = module_graph(value, declaration, path);
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "an overdeep logical module must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_repository_root_module_sources(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let template = source(value);
+                let target = SourceTarget {
+                    target: template.target,
+                    root: RepositoryPath::parse("src/lib.rs")
+                        .expect("the library root must parse"),
+                };
+                let shared = RepositoryPath::parse(&format!("{module}.rs"))
+                    .expect("the repository-root module path must parse");
+                let files = BTreeMap::from([
+                    (shared, "pub fn value() {}".to_owned()),
+                ]);
+                let declaration = format!(
+                    "#[path = \"../{module}.rs\"] mod {module};"
+                );
+
+                let result = source_graph(target, declaration, files);
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "a repository-root module source must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_overlong_conventional_module_projections(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let template = source(value);
+                let root = RepositoryPath::parse(
+                    &format!("{}/lib.rs", long_path_text(4089)),
+                )
+                .expect("the maximum-length library root must parse");
+                let target = SourceTarget {
+                    target: template.target,
+                    root,
+                };
+                let declaration = format!("mod {module};");
+
+                let result = source_graph(target, declaration, BTreeMap::new());
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "an overlong conventional module projection must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_overlong_flat_module_projections(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let template = source(value);
+                let maximum_length: usize = 4095;
+                let directory_length = maximum_length
+                    .checked_sub(module.len())
+                    .expect("a generated module name fits the path bound");
+                let root = RepositoryPath::parse(
+                    &format!("{}/lib.rs", long_path_text(directory_length)),
+                )
+                .expect("the library root must parse");
+                let target = SourceTarget {
+                    target: template.target,
+                    root,
+                };
+                let declaration = format!("mod {module};");
+
+                let result = source_graph(target, declaration, BTreeMap::new());
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "an overlong flat module projection must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_overlong_rooted_module_projections(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let template = source(value);
+                let maximum_length: usize = 4092;
+                let directory_length = maximum_length
+                    .checked_sub(module.len())
+                    .expect("a generated module name fits the path bound");
+                let root = RepositoryPath::parse(
+                    &format!("{}/lib.rs", long_path_text(directory_length)),
+                )
+                .expect("the library root must parse");
+                let target = SourceTarget {
+                    target: template.target,
+                    root,
+                };
+                let declaration = format!("mod {module};");
+
+                let result = source_graph(target, declaration, BTreeMap::new());
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "an overlong rooted module projection must refuse");
             }
 
             #[test]
