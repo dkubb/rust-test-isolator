@@ -8,8 +8,9 @@
 //!
 //! A target owns its exact root plus the source files reached by its
 //! active `mod` declarations. Module-file paths follow rustc's
-//! conventional `name.rs` and `name/mod.rs` rules; declarations that
-//! resolve to neither or both refuse. This graph evidence matters for
+//! conventional `name.rs` and `name/mod.rs` rules or one active
+//! explicit `path` attribute; declarations that do not resolve
+//! uniquely refuse. This graph evidence matters for
 //! ordinary packages with both `src/lib.rs` and `src/main.rs`: sharing
 //! a directory does not mean both targets compile every Rust file in
 //! it.
@@ -45,11 +46,6 @@
     clippy::std_instead_of_alloc,
     reason = "the crate always links std; declaring an alloc dependency for one import adds no value"
 )]
-#![expect(
-    clippy::single_call_fn,
-    reason = "each location step is one named single-call helper so the rules stay reviewable"
-)]
-
 /// Cargo metadata acquisition (ARCHITECTURE Section 7.1).
 #[path = "cargo/metadata.rs"]
 pub mod metadata;
@@ -62,7 +58,7 @@ use core::error;
 use core::fmt;
 use std::collections::BTreeMap;
 use syn::punctuated::Punctuated;
-use syn::{Item, ItemMod, Meta, Token};
+use syn::{Expr, Item, ItemMod, Lit, Meta, Token};
 
 /// The file extension every Rust source file carries.
 pub const RUST_EXTENSION: &str = ".rs";
@@ -242,8 +238,8 @@ impl ModuleIndex {
     /// The current root is mandatory because Cargo reported it for the
     /// current workspace. A missing historical root means the target
     /// did not exist on that side. Every active out-of-file `mod`
-    /// declaration must resolve to exactly one conventional module
-    /// file; unsupported path overrides and undecidable gates refuse.
+    /// declaration must resolve to exactly one conventional or
+    /// explicitly attributed module file; undecidable gates refuse.
     ///
     /// # Errors
     ///
@@ -336,16 +332,24 @@ fn resolve_graph(
             module: ModulePath::default(),
         },
     );
-    let directory = source
+    let attributed = parent(&source.root).ok_or_else(|| Error::ModuleGraph {
+        target: source.target.to_string(),
+        detail: format!("root {} has no source directory", source.root),
+    })?;
+    let conventional = source
         .module_directory()
         .ok_or_else(|| Error::ModuleGraph {
             target,
             detail: format!("root {} has no module directory", source.root),
         })?;
+    let directories = ModuleDirectories {
+        conventional,
+        attributed,
+    };
     walk_modules(
         source,
         &parsed.items,
-        &directory,
+        &directories,
         &[],
         read,
         configuration,
@@ -353,42 +357,24 @@ fn resolve_graph(
     )
 }
 
+/// The two path bases one declaring module carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModuleDirectories {
+    /// The base for conventional `name.rs` and `name/mod.rs` children.
+    conventional: RepositoryPath,
+    /// The source-directory base for an applied `path` attribute.
+    attributed: RepositoryPath,
+}
+
 /// Walks explicit module declarations below one declaring module.
 fn walk_modules(
     source: &SourceTarget,
     items: &[Item],
-    directory: &RepositoryPath,
+    directories: &ModuleDirectories,
     module: &[Identifier],
     read: &dyn Fn(&RepositoryPath) -> Option<String>,
     configuration: &Configuration,
     claims: &mut BTreeMap<RepositoryPath, Vec<Location>>,
-) -> Result<(), Error> {
-    walk_modules_with(
-        source,
-        items,
-        directory,
-        module,
-        read,
-        configuration,
-        claims,
-        &has_path_override,
-    )
-}
-
-/// Walks modules through an injected path-override boundary.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the private test seam adds one behavior without hiding resolver inputs in mutable state"
-)]
-fn walk_modules_with(
-    source: &SourceTarget,
-    items: &[Item],
-    directory: &RepositoryPath,
-    module: &[Identifier],
-    read: &dyn Fn(&RepositoryPath) -> Option<String>,
-    configuration: &Configuration,
-    claims: &mut BTreeMap<RepositoryPath, Vec<Location>>,
-    path_override: &dyn Fn(&SourceTarget, &ItemMod, &Configuration) -> Result<bool, Error>,
 ) -> Result<(), Error> {
     for item in items {
         let Item::Mod(declaration) = item else {
@@ -414,15 +400,7 @@ fn walk_modules_with(
             }
             Activity::Active => {}
         }
-        if path_override(source, declaration, configuration)? {
-            return Err(graph_error(
-                source,
-                format!(
-                    "module {} uses an unsupported path override",
-                    declaration.ident
-                ),
-            ));
-        }
+        let overridden = path_override(source, declaration, configuration)?;
         let identifier = Identifier::parse(&declaration.ident.to_string()).map_err(|failure| {
             graph_error(
                 source,
@@ -434,43 +412,68 @@ fn walk_modules_with(
         })?;
         let mut nested = module.to_vec();
         nested.push(identifier);
-        let nested_directory = joined(directory, &declaration.ident.to_string())?;
         match &declaration.content {
-            Some((_brace, nested_items)) => walk_modules_with(
-                source,
-                nested_items,
-                &nested_directory,
-                &nested,
-                read,
-                configuration,
-                claims,
-                path_override,
-            )?,
+            Some((_brace, nested_items)) => {
+                let nested_directory = overridden.as_deref().map_or_else(
+                    || joined(&directories.conventional, &declaration.ident.to_string()),
+                    |path| resolve_path(&directories.attributed, path),
+                )?;
+                let nested_directories = ModuleDirectories {
+                    conventional: nested_directory.clone(),
+                    attributed: nested_directory,
+                };
+                walk_modules(
+                    source,
+                    nested_items,
+                    &nested_directories,
+                    &nested,
+                    read,
+                    configuration,
+                    claims,
+                )?;
+            }
             None => resolve_external(
                 source,
                 declaration,
-                directory,
+                directories,
                 &nested,
                 read,
                 configuration,
                 claims,
-                path_override,
+                overridden.as_deref(),
             )?,
         }
     }
     Ok(())
 }
 
-/// Whether one active module declaration applies a source-path
-/// override outside the supported conventional resolver.
-fn has_path_override(
+/// The one active source-path override an attributed module applies.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the walker delegates attributed-path parsing to one focused policy function"
+    )
+)]
+fn path_override(
     source: &SourceTarget,
     declaration: &ItemMod,
     configuration: &Configuration,
-) -> Result<bool, Error> {
+) -> Result<Option<String>, Error> {
+    let mut found = None;
     for attribute in &declaration.attrs {
         if attribute.path().is_ident("path") {
-            return Ok(true);
+            if found.is_some() {
+                return Err(graph_error(
+                    source,
+                    format!(
+                        "module {} has several active path overrides",
+                        declaration.ident
+                    ),
+                ));
+            }
+            found = Some(path_value(source, declaration, &attribute.meta)?);
+            continue;
         }
         if !attribute.path().is_ident("cfg_attr") {
             continue;
@@ -486,10 +489,13 @@ fn has_path_override(
                     ),
                 )
             })?;
-        let Some(predicate) = arguments.first() else {
-            continue;
-        };
-        if config::evaluate(predicate, configuration).map_err(|failure| {
+        let predicate = arguments.first().ok_or_else(|| {
+            graph_error(
+                source,
+                format!("module {} has an empty cfg_attr", declaration.ident),
+            )
+        })?;
+        let activity = config::evaluate(predicate, configuration).map_err(|failure| {
             graph_error(
                 source,
                 format!(
@@ -497,58 +503,128 @@ fn has_path_override(
                     declaration.ident
                 ),
             )
-        })? == Activity::Active
-            && arguments
-                .iter()
-                .skip(1)
-                .any(|applied| applied.path().is_ident("path"))
-        {
-            return Ok(true);
+        })?;
+        if activity == Activity::Unknown {
+            return Err(graph_error(
+                source,
+                format!("module {} has an undecidable cfg_attr", declaration.ident),
+            ));
+        }
+        if activity == Activity::Inactive {
+            continue;
+        }
+        for applied in arguments.iter().skip(1) {
+            if !applied.path().is_ident("path") {
+                continue;
+            }
+            if found.is_some() {
+                return Err(graph_error(
+                    source,
+                    format!(
+                        "module {} has several active path overrides",
+                        declaration.ident
+                    ),
+                ));
+            }
+            found = Some(path_value(source, declaration, applied)?);
         }
     }
-    Ok(false)
+    Ok(found)
+}
+
+/// The string literal carried by one `path` attribute.
+fn path_value(source: &SourceTarget, declaration: &ItemMod, meta: &Meta) -> Result<String, Error> {
+    let Meta::NameValue(value) = meta else {
+        return Err(graph_error(
+            source,
+            format!(
+                "module {} has a path attribute that is not a name-value pair",
+                declaration.ident
+            ),
+        ));
+    };
+    let Expr::Lit(expression) = &value.value else {
+        return Err(graph_error(
+            source,
+            format!(
+                "module {} has a path attribute that is not a string literal",
+                declaration.ident
+            ),
+        ));
+    };
+    let Lit::Str(path) = &expression.lit else {
+        return Err(graph_error(
+            source,
+            format!(
+                "module {} has a path attribute that is not a string literal",
+                declaration.ident
+            ),
+        ));
+    };
+    Ok(path.value())
 }
 
 /// Resolves one out-of-file module declaration to exactly one source.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the private test seam adds one behavior without hiding resolver inputs in mutable state"
+    reason = "external resolution carries the declaration, both source bases, logical identity, reader, configuration, and claims"
+)]
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the walker delegates out-of-file declarations to one focused resolver"
+    )
 )]
 fn resolve_external(
     source: &SourceTarget,
     declaration: &ItemMod,
-    directory: &RepositoryPath,
+    directories: &ModuleDirectories,
     module: &[Identifier],
     read: &dyn Fn(&RepositoryPath) -> Option<String>,
     configuration: &Configuration,
     claims: &mut BTreeMap<RepositoryPath, Vec<Location>>,
-    path_override: &dyn Fn(&SourceTarget, &ItemMod, &Configuration) -> Result<bool, Error>,
+    overridden: Option<&str>,
 ) -> Result<(), Error> {
-    let nested_directory = joined(directory, &declaration.ident.to_string())?;
-    let flat = joined(directory, &format!("{}.rs", declaration.ident))?;
-    let rooted = joined(&nested_directory, "mod.rs")?;
-    let flat_text = read(&flat);
-    let rooted_text = read(&rooted);
-    let (path, text) = match (flat_text, rooted_text) {
-        (None, None) => {
-            return Err(graph_error(
+    let (path, text) = if let Some(value) = overridden {
+        let path = resolve_path(&directories.attributed, value)?;
+        let text = read(&path).ok_or_else(|| {
+            graph_error(
                 source,
-                format!(
-                    "module {} resolves to neither {flat} nor {rooted}",
-                    declaration.ident
-                ),
-            ));
-        }
-        (Some(text), None) => (flat, text),
-        (None, Some(text)) => (rooted, text),
-        (Some(_), Some(_)) => {
-            return Err(graph_error(
-                source,
-                format!(
-                    "module {} resolves to both {flat} and {rooted}",
-                    declaration.ident
-                ),
-            ));
+                format!("module {} does not resolve to {path}", declaration.ident),
+            )
+        })?;
+        (path, text)
+    } else {
+        let nested_directory = joined(&directories.conventional, &declaration.ident.to_string())?;
+        let flat = joined(
+            &directories.conventional,
+            &format!("{}.rs", declaration.ident),
+        )?;
+        let rooted = joined(&nested_directory, "mod.rs")?;
+        let flat_text = read(&flat);
+        let rooted_text = read(&rooted);
+        match (flat_text, rooted_text) {
+            (None, None) => {
+                return Err(graph_error(
+                    source,
+                    format!(
+                        "module {} resolves to neither {flat} nor {rooted}",
+                        declaration.ident
+                    ),
+                ));
+            }
+            (Some(text), None) => (flat, text),
+            (None, Some(text)) => (rooted, text),
+            (Some(_), Some(_)) => {
+                return Err(graph_error(
+                    source,
+                    format!(
+                        "module {} resolves to both {flat} and {rooted}",
+                        declaration.ident
+                    ),
+                ));
+            }
         }
     };
     let parsed = syn::parse_file(&text).map_err(|failure| {
@@ -565,22 +641,83 @@ fn resolve_external(
     })?;
     claim(
         claims,
-        path,
+        path.clone(),
         Location {
             target: source.target.clone(),
             module: logical,
         },
     );
-    walk_modules_with(
+    let attributed = parent(&path)
+        .ok_or_else(|| graph_error(source, format!("module source {path} has no directory")))?;
+    let conventional = module_directory(&path, &attributed, &declaration.ident.to_string())?;
+    let nested_directories = ModuleDirectories {
+        conventional,
+        attributed,
+    };
+    walk_modules(
         source,
         &parsed.items,
-        &nested_directory,
+        &nested_directories,
         module,
         read,
         configuration,
         claims,
-        path_override,
     )
+}
+
+/// The directory where one source file resolves an explicit path.
+fn parent(path: &RepositoryPath) -> Option<RepositoryPath> {
+    let mut components: Vec<&str> = path.segments().map(PathSegment::text).collect();
+    let _last = components.pop();
+    RepositoryPath::parse(&components.join("/")).ok()
+}
+
+/// The directory where one source file resolves conventional children.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "external resolution computes each loaded source's conventional child base once"
+    )
+)]
+fn module_directory(
+    path: &RepositoryPath,
+    directory: &RepositoryPath,
+    module: &str,
+) -> Result<RepositoryPath, Error> {
+    match stem(path.last_segment().text()) {
+        Some(name) if DIRECTORY_OWNING_STEMS.contains(&name) => Ok(directory.clone()),
+        Some(_) | None => joined(directory, module),
+    }
+}
+
+/// Resolves a relative attribute path without letting it escape the repository.
+fn resolve_path(directory: &RepositoryPath, path: &str) -> Result<RepositoryPath, Error> {
+    let mut components: Vec<&str> = directory.segments().map(PathSegment::text).collect();
+    if path.starts_with('/') || path.contains('\\') {
+        return Err(Error::ModuleGraph {
+            target: "module resolver".to_owned(),
+            detail: format!("module path {path} is not repository-relative"),
+        });
+    }
+    for component in path.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if components.pop().is_none() {
+                    return Err(Error::ModuleGraph {
+                        target: "module resolver".to_owned(),
+                        detail: format!("module path {path} escapes the repository"),
+                    });
+                }
+            }
+            other => components.push(other),
+        }
+    }
+    RepositoryPath::parse(&components.join("/")).map_err(|failure| Error::ModuleGraph {
+        target: "module resolver".to_owned(),
+        detail: format!("module path {path} is unusable: {failure}"),
+    })
 }
 
 /// Appends one safe repository path component.
@@ -907,12 +1044,27 @@ mod tests {
                     .contains("root src/lib.rs did not parse")
             );
 
-            let no_directory = super::resolved(
+            let no_source_directory = super::resolved(
                 vec![source("alpha", TargetKind::Library, "lib.rs")],
                 &[("lib.rs", "pub fn value() {}")],
             )
-            .expect_err("a repository-root source has no module directory");
-            assert!(no_directory.to_string().contains("no module directory"));
+            .expect_err("a repository-root source has no source directory");
+            assert!(
+                no_source_directory
+                    .to_string()
+                    .contains("no source directory")
+            );
+
+            let no_module_directory = super::resolved(
+                vec![source("alpha", TargetKind::Library, "src/lib.txt")],
+                &[("src/lib.txt", "pub fn value() {}")],
+            )
+            .expect_err("a non-Rust target root has no module directory");
+            assert!(
+                no_module_directory
+                    .to_string()
+                    .contains("no module directory")
+            );
         }
 
         #[test]
@@ -1038,20 +1190,24 @@ mod tests {
         }
 
         #[test]
-        fn refuses_a_path_overridden_module() {
-            let error = graph(&[
-                ("src/lib.rs", "#[path = \"elsewhere.rs\"] mod shared;"),
+        fn resolves_a_path_overridden_module() {
+            let index = graph(&[
+                ("src/lib.rs", "#[path = \"./elsewhere.rs\"] mod shared;"),
                 ("src/main.rs", "fn main() {}"),
                 ("src/elsewhere.rs", "pub fn value() {}"),
             ])
-            .expect_err("an unsupported path override must refuse");
+            .expect("an explicit module path must resolve");
 
-            assert!(error.to_string().contains("unsupported path override"));
+            let location = index
+                .locate(&path("src/elsewhere.rs"))
+                .expect("the explicit path must locate")
+                .expect("the library must own the explicit module");
+            assert_eq!(location.module.to_string(), "shared");
         }
 
         #[test]
-        fn refuses_an_active_cfg_attr_path_override() {
-            let error = graph(&[
+        fn resolves_an_active_cfg_attr_path_override() {
+            let index = graph(&[
                 (
                     "src/lib.rs",
                     "#[cfg_attr(unix, path = \"elsewhere.rs\")] mod shared;",
@@ -1059,9 +1215,73 @@ mod tests {
                 ("src/main.rs", "fn main() {}"),
                 ("src/elsewhere.rs", "pub fn value() {}"),
             ])
-            .expect_err("an active path override must refuse");
+            .expect("an active path override must resolve");
 
-            assert!(error.to_string().contains("unsupported path override"));
+            assert!(
+                index
+                    .locate(&path("src/elsewhere.rs"))
+                    .expect("the explicit path must locate")
+                    .is_some()
+            );
+        }
+
+        #[test]
+        fn resolves_a_path_relative_to_the_declaring_source_file() {
+            let index = graph(&[
+                ("src/lib.rs", "mod model;"),
+                ("src/main.rs", "fn main() {}"),
+                (
+                    "src/model.rs",
+                    "#[path = \"model/witness.rs\"] mod witness;",
+                ),
+                ("src/model/witness.rs", "pub fn value() {}"),
+            ])
+            .expect("the declaring source directory must anchor the explicit path");
+
+            let location = index
+                .locate(&path("src/model/witness.rs"))
+                .expect("the explicit path must locate")
+                .expect("the library must own the explicit module");
+            assert_eq!(location.module.to_string(), "model::witness");
+        }
+
+        #[test]
+        fn normalizes_a_parent_component_inside_the_repository() {
+            let index = graph(&[
+                (
+                    "src/lib.rs",
+                    "#[path = \"model\"] mod nested { #[path = \"../shared.rs\"] mod shared; }",
+                ),
+                ("src/main.rs", "fn main() {}"),
+                ("src/shared.rs", "pub fn value() {}"),
+            ])
+            .expect("an attributed path may move within the repository");
+
+            assert!(
+                index
+                    .locate(&path("src/shared.rs"))
+                    .expect("the normalized path must locate")
+                    .is_some()
+            );
+        }
+
+        #[test]
+        fn resolves_a_path_inside_an_inline_module() {
+            let index = graph(&[
+                (
+                    "src/lib.rs",
+                    "#[path = \"thread_files\"] mod thread { mod local; }",
+                ),
+                ("src/main.rs", "fn main() {}"),
+                ("src/thread_files/local.rs", "pub fn value() {}"),
+            ])
+            .expect("an inline module path must anchor its descendants");
+
+            let location = index
+                .locate(&path("src/thread_files/local.rs"))
+                .expect("the nested path must locate")
+                .expect("the library must own the nested module");
+            assert_eq!(location.module.to_string(), "thread::local");
         }
 
         #[test]
@@ -1086,6 +1306,13 @@ mod tests {
             ])
             .expect_err("an unusable path gate must refuse");
             assert!(cfg_attr.to_string().contains("unusable gate"));
+
+            let attributed = graph(&[
+                ("src/lib.rs", "#[path] mod shared;"),
+                ("src/main.rs", "fn main() {}"),
+            ])
+            .expect_err("an unusable path attribute must refuse through the graph");
+            assert!(attributed.to_string().contains("path attribute"));
         }
 
         #[test]
@@ -1163,10 +1390,36 @@ mod tests {
 
             assert_eq!(location.target.kind, TargetKind::Library);
         }
+
+        #[test]
+        fn refuses_an_attributed_path_outside_the_supported_repository_surface() {
+            for declaration in [
+                "#[path = \"/outside.rs\"] mod shared;",
+                r#"#[path = "else\\where.rs"] mod shared;"#,
+                "#[path = \"../../outside.rs\"] mod shared;",
+                "#[path = \"../\"] mod shared;",
+            ] {
+                let error = graph(&[("src/lib.rs", declaration), ("src/main.rs", "fn main() {}")])
+                    .expect_err("a path outside the repository source model must refuse");
+                assert!(error.to_string().contains("module path"));
+            }
+        }
+
+        #[test]
+        fn refuses_an_attributed_module_source_at_the_repository_root() {
+            let error = graph(&[
+                ("src/lib.rs", "#[path = \"../shared.rs\"] mod shared;"),
+                ("src/main.rs", "fn main() {}"),
+                ("shared.rs", "pub fn value() {}"),
+            ])
+            .expect_err("a repository-root module source has no modeled directory");
+
+            assert!(error.to_string().contains("has no directory"));
+        }
     }
 
     mod path_overrides {
-        use super::super::has_path_override;
+        use super::super::path_override;
         use super::{Configuration, TargetKind, source};
         use syn::ItemMod;
 
@@ -1181,19 +1434,43 @@ mod tests {
         }
 
         #[test]
-        fn ignores_an_empty_cfg_attr() {
-            let overridden = has_path_override(
+        fn reads_a_direct_path() {
+            let overridden = path_override(
+                &source("alpha", TargetKind::Library, "src/lib.rs"),
+                &declaration("#[path = \"elsewhere.rs\"] mod shared;"),
+                &configuration(),
+            )
+            .expect("a direct path must parse");
+            assert_eq!(overridden.as_deref(), Some("elsewhere.rs"));
+        }
+
+        #[test]
+        fn reads_an_active_cfg_attr_path() {
+            let overridden = path_override(
+                &source("alpha", TargetKind::Library, "src/lib.rs"),
+                &declaration(
+                    "#[cfg_attr(unix, allow(dead_code), path = \"elsewhere.rs\")] mod shared;",
+                ),
+                &configuration(),
+            )
+            .expect("an active path must parse");
+            assert_eq!(overridden.as_deref(), Some("elsewhere.rs"));
+        }
+
+        #[test]
+        fn refuses_an_empty_cfg_attr() {
+            let error = path_override(
                 &source("alpha", TargetKind::Library, "src/lib.rs"),
                 &declaration("#[cfg_attr()] mod shared;"),
                 &configuration(),
             )
-            .expect("an empty cfg_attr must parse");
-            assert!(!overridden);
+            .expect_err("an empty cfg_attr must refuse");
+            assert!(error.to_string().contains("empty cfg_attr"));
         }
 
         #[test]
         fn refuses_an_unparseable_cfg_attr() {
-            let error = has_path_override(
+            let error = path_override(
                 &source("alpha", TargetKind::Library, "src/lib.rs"),
                 &declaration("#[cfg_attr] mod shared;"),
                 &configuration(),
@@ -1204,13 +1481,58 @@ mod tests {
 
         #[test]
         fn refuses_an_unsupported_cfg_attr_predicate() {
-            let error = has_path_override(
+            let error = path_override(
                 &source("alpha", TargetKind::Library, "src/lib.rs"),
                 &declaration("#[cfg_attr(custom(unix), path = \"elsewhere.rs\")] mod shared;"),
                 &configuration(),
             )
             .expect_err("an unsupported cfg_attr predicate must refuse");
             assert!(error.to_string().contains("unusable cfg_attr"));
+        }
+
+        #[test]
+        fn refuses_an_unknown_cfg_attr_predicate() {
+            let error = path_override(
+                &source("alpha", TargetKind::Library, "src/lib.rs"),
+                &declaration("#[cfg_attr(custom, path = \"elsewhere.rs\")] mod shared;"),
+                &configuration(),
+            )
+            .expect_err("an unknown cfg_attr predicate must refuse");
+            assert!(error.to_string().contains("undecidable cfg_attr"));
+        }
+
+        #[test]
+        fn refuses_several_active_paths() {
+            for declaration_text in [
+                "#[path = \"one.rs\"] #[path = \"two.rs\"] mod shared;",
+                "#[path = \"one.rs\"] #[cfg_attr(unix, path = \"two.rs\")] mod shared;",
+            ] {
+                let error = path_override(
+                    &source("alpha", TargetKind::Library, "src/lib.rs"),
+                    &declaration(declaration_text),
+                    &configuration(),
+                )
+                .expect_err("several active paths must refuse");
+                assert!(error.to_string().contains("several active path overrides"));
+            }
+        }
+
+        #[test]
+        fn refuses_a_path_that_is_not_a_string_name_value() {
+            for text in [
+                "#[path] mod shared;",
+                "#[path = concat!(\"elsewhere\", \".rs\")] mod shared;",
+                "#[path = 1] mod shared;",
+                "#[cfg_attr(unix, path = 1)] mod shared;",
+            ] {
+                let error = path_override(
+                    &source("alpha", TargetKind::Library, "src/lib.rs"),
+                    &declaration(text),
+                    &configuration(),
+                )
+                .expect_err("a malformed path value must refuse");
+                assert!(error.to_string().contains("path attribute"));
+            }
         }
     }
 
@@ -1226,8 +1548,8 @@ mod tests {
     }
 
     mod resolver_boundaries {
-        use super::super::{Error, has_path_override, resolve_external, walk_modules_with};
-        use super::{Configuration, TargetKind, path, source};
+        use super::super::{ModuleDirectories, module_directory, resolve_external, walk_modules};
+        use super::{Configuration, TargetKind, graph, path, source};
         use crate::model::function::{Identifier, MAX_PATH_COMPONENTS};
         use crate::model::repository::RepositoryPath;
         use std::collections::BTreeMap;
@@ -1256,47 +1578,23 @@ mod tests {
         }
 
         #[test]
-        fn propagates_the_path_override_boundary() {
-            let items: Vec<Item> = syn::parse_file("mod leaf;")
-                .expect("the source must parse")
-                .items;
-            let failure = |_source: &_, _declaration: &_, _configuration: &_| {
-                Err(Error::ModuleGraph {
-                    target: "fixture".to_owned(),
-                    detail: "injected path-override failure".to_owned(),
-                })
-            };
-
-            let error = walk_modules_with(
-                &source("alpha", TargetKind::Library, "src/lib.rs"),
-                &items,
-                &path("src"),
-                &[],
-                &|_path| None,
-                &configuration(),
-                &mut BTreeMap::new(),
-                &failure,
-            )
-            .expect_err("a path-override refusal must propagate");
-
-            assert!(error.to_string().contains("injected path-override failure"));
-        }
-
-        #[test]
         fn refuses_an_overlong_inline_module_directory() {
             let items: Vec<Item> = syn::parse_file("mod leaf {}")
                 .expect("the source must parse")
                 .items;
+            let directories = ModuleDirectories {
+                conventional: long_path(4093),
+                attributed: path("src"),
+            };
 
-            let error = walk_modules_with(
+            let error = walk_modules(
                 &source("alpha", TargetKind::Library, "src/lib.rs"),
                 &items,
-                &long_path(4093),
+                &directories,
                 &[],
                 &|_path| None,
                 &configuration(),
                 &mut BTreeMap::new(),
-                &has_path_override,
             )
             .expect_err("an overlong inline module directory must refuse");
 
@@ -1310,19 +1608,48 @@ mod tests {
             let read = |_path: &RepositoryPath| None;
 
             for directory in [long_path(4093), long_path(4089), long_path(4086)] {
+                let directories = ModuleDirectories {
+                    conventional: directory,
+                    attributed: path("src"),
+                };
                 let error = resolve_external(
                     &target,
                     &declaration(),
-                    &directory,
+                    &directories,
                     &module,
                     &read,
                     &configuration(),
                     &mut BTreeMap::new(),
-                    &has_path_override,
+                    None,
                 )
                 .expect_err("an overlong conventional path must refuse");
                 assert!(error.to_string().contains("module path"));
             }
+        }
+
+        #[test]
+        fn refuses_an_overlong_attributed_module_directory() {
+            let error = module_directory(&path("src/leaf.rs"), &long_path(4093), "leaf")
+                .expect_err("an overlong attributed child directory must refuse");
+
+            assert!(error.to_string().contains("module path"));
+        }
+
+        #[test]
+        fn propagates_an_overlong_attributed_directory_through_the_graph() {
+            let override_path = format!("{}/f.rs", long_path(4087));
+            let module_path = format!("src/{override_path}");
+            let root = format!("#[path = \"{override_path}\"] mod longleaf;");
+            let files = [
+                ("src/lib.rs", root.as_str()),
+                ("src/main.rs", "fn main() {}"),
+                (module_path.as_str(), "pub fn value() {}"),
+            ];
+
+            let error = graph(&files)
+                .expect_err("an overlong attributed child directory must refuse the graph");
+
+            assert!(error.to_string().contains("module path"));
         }
 
         #[test]
@@ -1335,16 +1662,20 @@ mod tests {
             let read = |path: &RepositoryPath| {
                 (path.to_string() == "src/leaf.rs").then(|| "pub fn value() {}".to_owned())
             };
+            let directories = ModuleDirectories {
+                conventional: path("src"),
+                attributed: path("src"),
+            };
 
             let error = resolve_external(
                 &target,
                 &declaration(),
-                &path("src"),
+                &directories,
                 &module,
                 &read,
                 &configuration(),
                 &mut BTreeMap::new(),
-                &has_path_override,
+                None,
             )
             .expect_err("an overdeep logical module must refuse");
 

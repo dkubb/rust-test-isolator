@@ -299,6 +299,14 @@ module index relates source files to logical module paths. A path that belongs
 to several enabled targets is either represented with distinct target
 identities or refused; it is never silently assigned to the first match.
 
+Active out-of-file module declarations follow Rust's conventional
+`name.rs`/`name/mod.rs` search or one explicit `path` attribute. A direct
+attribute is relative to the declaring source file; an attribute inside an
+inline module is relative to that inline module's attributed directory.
+Active `cfg_attr` paths use the same rule. Missing, malformed, escaping,
+multiply active, or configuration-undecidable paths fail closed, while an
+inactive attributed path does not replace conventional resolution.
+
 The ratified parser is `syn` 3.0.3 with full parsing plus proc-macro2
 span locations (Stage 0.4 spike): `Spanned::span().byte_range()` yields
 byte-exact owned spans — outer attributes including documentation comments,
@@ -679,11 +687,12 @@ present and omitted ends; end aliases; invalid, equal, and non-ancestor starts;
 non-`HEAD` ends; renames; deletes; moves; and input drift. Rust fixtures include
 free functions, inherent methods, trait implementations, generics, attributes,
 nested modules, same-named methods, private helpers, macros, test-only hunks,
-structs and fields, and other module-level constants or types. A struct-only
-diff proves successful `empty_selection`; a mixed struct-and-function diff
-proves that only the supported function becomes a target. The same fixtures
-prove default skipped-diagnostic silence, deterministic verbose diagnostics,
-parse refusal, and ambiguous-mapping refusal.
+structs and fields, conventional and explicitly attributed source modules, and
+other module-level constants or types. A struct-only diff proves successful
+`empty_selection`; a mixed struct-and-function diff proves that only the
+supported function becomes a target. The same fixtures prove default
+skipped-diagnostic silence, deterministic verbose diagnostics, parse refusal,
+and ambiguous-mapping refusal.
 
 The fixture workspace adopts the exact `tests`/`proptests` convention. It
 contains deliberate missing modules, empty modules, collisions, ignored tests,
