@@ -32,13 +32,13 @@ use core::num::NonZeroUsize;
 #[derive(Debug, Parser)]
 #[command(name = "rust-test-isolator", disable_help_subcommand = true)]
 pub struct Cli {
-    /// Run unit and property tests in separate isolated coverage tasks
-    /// and require zero uncovered target functions, lines, regions,
-    /// and branches.
+    /// Run each applicable test class in a separate isolated coverage
+    /// task and require zero uncovered target functions, lines,
+    /// regions, and branches.
     #[arg(long, conflicts_with = "mutate")]
     pub coverage: bool,
 
-    /// Run target-scoped mutation testing in separate unit and property tasks.
+    /// Run target-scoped mutation testing in separate applicable-class tasks.
     #[arg(long)]
     pub mutate: bool,
 
@@ -89,7 +89,7 @@ pub enum Mode {
     Test,
     /// Run isolated per-class coverage tasks for each target function.
     Coverage,
-    /// Run target-scoped mutation testing in separate unit and property tasks.
+    /// Run target-scoped mutation testing in separate applicable-class tasks.
     Mutation,
 }
 
@@ -330,10 +330,10 @@ mod tests {
                 "  <SELECTOR>  The change selector: `HEAD`, `<start>..<end>`, or ",
                 "`<start>..`. Selector meaning belongs to the Git adapter, not the shell\n\n",
                 "Options:\n",
-                "      --coverage   Run unit and property tests in separate isolated coverage ",
-                "tasks and require zero uncovered target functions, lines, regions, and branches\n",
-                "      --mutate     Run target-scoped mutation testing in separate unit and ",
-                "property tasks\n",
+                "      --coverage   Run each applicable test class in a separate isolated coverage ",
+                "task and require zero uncovered target functions, lines, regions, and branches\n",
+                "      --mutate     Run target-scoped mutation testing in separate ",
+                "applicable-class tasks\n",
                 "      --jobs <N>   Maximum concurrent verification tasks; defaults to the ",
                 "platform's available CPU count\n",
                 "      --fail-fast  Cancel outstanding tasks after the first failing task\n",

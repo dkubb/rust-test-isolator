@@ -6587,6 +6587,31 @@ fn main() {
         \x20   }\n\
         }\n";
 
+    /// A zero-input function with a unit contract and no property module.
+    const ZERO_INPUT_LIBRARY: &str = "//! Zero-input witness library.\n\
+        \n\
+        /// Returns the fixture value.\n\
+        #[must_use]\n\
+        pub fn double() -> u64 {\n\
+        \x20   2\n\
+        }\n\
+        \n\
+        #[cfg(test)]\n\
+        mod tests {\n\
+        \x20   mod double {\n\
+        \x20       #[test]\n\
+        \x20       fn returns_two() {\n\
+        \x20           assert_eq!(crate::double(), 2);\n\
+        \x20       }\n\
+        \x20   }\n\
+        }\n";
+
+    /// The committed zero-input body line.
+    const ZERO_INPUT_BODY: &str = "\x20   2";
+
+    /// A type-explicit but behavior-preserving zero-input body line.
+    const ZERO_INPUT_CHANGE: &str = "\x20   2_u64";
+
     /// The changed library whose contract still holds.
     const CORRECT_CHANGE: &str = "\x20   value.wrapping_mul(2)";
 
@@ -7124,6 +7149,7 @@ fn main() {
             BROKEN_CHANGE, COLLIDING_BODY, COLLIDING_CHANGE, COLLIDING_LIBRARY, CORRECT_CHANGE,
             FEATURE_LIBRARY, FEATURE_MANIFEST, LIBRARY, MANIFEST, ORIGINAL_BODY, PRIVATE_BODY,
             PRIVATE_CHANGE, PRIVATE_LIBRARY, STRUCT_CHANGE, STRUCT_LIBRARY, UNCOVERED_CHANGE,
+            ZERO_INPUT_BODY, ZERO_INPUT_CHANGE, ZERO_INPUT_LIBRARY,
         };
         use crate::cli::Mode;
         use crate::failure::{ExitStatus, FailureClass};
@@ -7883,6 +7909,24 @@ fn main() {
             assert!(!expected.owned.exists());
         }
 
+        #[cfg(unix)]
+        #[test]
+        fn runs_zero_input_mutation_without_a_property_task() {
+            let repo = zero_input_mutation_witness();
+            write(
+                &repo,
+                &ZERO_INPUT_LIBRARY.replace(ZERO_INPUT_BODY, ZERO_INPUT_CHANGE),
+            );
+
+            let report = run(&mutation_request(), repo.path())
+                .expect("the unit-only mutation invocation must complete");
+
+            assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+            assert!(report.events.contains("\"task_kind\":\"mutation-unit\""));
+            assert!(!report.events.contains("mutation-property"));
+            assert!(report.events.contains("\"task_count\":1"));
+        }
+
         /// Refuses cleanup after relinquishing the exact owned root.
         #[cfg(unix)]
         fn retain_owned_root(owned: TempDir) -> io::Result<()> {
@@ -8165,6 +8209,22 @@ fn main() {
             repo
         }
 
+        /// A committed zero-input package using the mutation fixture alias.
+        #[cfg(unix)]
+        fn zero_input_mutation_witness() -> Repo {
+            let repo = packaged(MANIFEST, ZERO_INPUT_LIBRARY);
+            install_fixture(repo.path());
+            repo.write_file(
+                ".gitignore",
+                "target\nCargo.lock\n.cargo/listing-runs\n.cargo/outcome-runs\n\
+                 .cargo/outcome-requests\n",
+            )
+            .expect("the mutation ignore rules must be written");
+            repo.commit_all("Add the mutation fixture")
+                .expect("the mutation fixture commit must apply");
+            repo
+        }
+
         /// A scratch repository holding the given committed package.
         fn packaged(manifest: &str, library: &str) -> Repo {
             let repo = Repo::init().expect("the repository must initialize");
@@ -8191,7 +8251,17 @@ fn main() {
 
         /// Rewrites the fixture and runs coverage over the dirty checkout.
         fn covered_change(repo: &Repo, body: &str) -> (Report, Vec<ChildRequest>) {
-            write(repo, &LIBRARY.replace(ORIGINAL_BODY, body));
+            covered_rewritten(repo, LIBRARY, ORIGINAL_BODY, body)
+        }
+
+        /// Rewrites one fixture and runs coverage over the dirty checkout.
+        fn covered_rewritten(
+            repo: &Repo,
+            library: &str,
+            from: &str,
+            to: &str,
+        ) -> (Report, Vec<ChildRequest>) {
+            write(repo, &library.replace(from, to));
             let executor = PublicCoverage::default();
             let report = run_with(executor.clone(), &coverage_request(), repo.path())
                 .expect("the coverage invocation must complete");
@@ -8256,6 +8326,24 @@ fn main() {
                 "the passing witness must exit zero: {}",
                 report.events
             );
+        }
+
+        #[test]
+        fn verifies_a_zero_input_function_without_property_tests() {
+            let repo = packaged(MANIFEST, ZERO_INPUT_LIBRARY);
+
+            let report = rewritten(
+                &repo,
+                ZERO_INPUT_LIBRARY,
+                ZERO_INPUT_BODY,
+                ZERO_INPUT_CHANGE,
+            )
+            .expect("the unit-only invocation must complete");
+
+            assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+            assert!(report.events.contains("tests::double::returns_two"));
+            assert!(!report.events.contains("proptests"));
+            assert!(report.events.contains("\"task_count\":1"));
         }
 
         #[test]
@@ -8675,6 +8763,24 @@ fn main() {
             assert_eq!(report_paths.len(), 2);
             assert_ne!(report_paths.first(), report_paths.get(1));
             assert_eq!(requests.len(), 2);
+        }
+
+        #[test]
+        fn verifies_zero_input_coverage_without_a_property_task() {
+            let repo = packaged(MANIFEST, ZERO_INPUT_LIBRARY);
+
+            let (report, requests) = covered_rewritten(
+                &repo,
+                ZERO_INPUT_LIBRARY,
+                ZERO_INPUT_BODY,
+                ZERO_INPUT_CHANGE,
+            );
+
+            assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+            assert_eq!(requests.len(), 1);
+            assert!(report.events.contains("\"task_kind\":\"coverage-unit\""));
+            assert!(!report.events.contains("coverage-property"));
+            assert!(report.events.contains("\"task_count\":1"));
         }
 
         #[test]

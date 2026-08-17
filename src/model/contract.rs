@@ -533,9 +533,10 @@ impl<Class: ClassTag> fmt::Display for ContractPrefix<Class> {
 /// The exact tests that satisfy one target function's contract in one
 /// class (ARCHITECTURE Section 4.3).
 ///
-/// IDEA Section 5.3 makes a missing class a hard contract error, so
-/// the set is non-empty; the keyed carrier makes duplicates
-/// unrepresentable and fixes the canonical selection order.
+/// IDEA Section 5.3 makes every present class non-empty; optional
+/// absence is represented by the enclosing contract shape, never by
+/// this set. The keyed carrier makes duplicates unrepresentable and
+/// fixes the canonical selection order.
 ///
 /// A public target is scoped by exactly one contract prefix — its own
 /// name. A private target is scoped by every public contract prefix in

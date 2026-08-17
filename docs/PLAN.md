@@ -266,8 +266,8 @@ Acceptance:
 
 ## Stage 4: Inventory and Map Test Contracts
 
-Goal: construct exact non-empty unit and property `ContractSet` values for
-every target before tests run.
+Goal: construct an exact non-empty unit `ContractSet` and any applicable
+non-empty property `ContractSet` for every target before tests run.
 
 Proposed commits:
 
@@ -280,7 +280,10 @@ Proposed commits:
 Acceptance:
 
 - package, binary, and exact test identity are retained;
-- every public target requires at least one unit and property test;
+- every public target requires at least one unit test;
+- a receiver or value parameter requires at least one property test, while a
+  function with neither may omit the property class;
+- authored optional property tests remain selected and enforced;
 - private targets select public contract sets in their source module and never
   invent a private contract module;
 - same-named ambiguous methods refuse;
@@ -290,7 +293,7 @@ Acceptance:
 ## Stage 5: Deliver Default Test Isolation
 
 Goal: ship the smallest useful end-to-end product: changed functions to scoped
-unit and property results.
+unit and applicable property results.
 
 Proposed commits:
 
@@ -307,7 +310,7 @@ external build and report paths.
 
 Acceptance:
 
-- one task per changed function runs exactly its planned unit and property
+- one task per changed function runs exactly its planned unit and any property
   tests;
 - `--jobs` bounds admitted work and `--jobs 1` is serial;
 - default parallelism uses available CPU count through an injectable adapter;
@@ -323,8 +326,8 @@ mutation support unless their stages are complete.
 
 ## Stage 6: Add Isolated Coverage
 
-Goal: prove each changed function independently under unit tests and property
-tests with zero uncovered target items.
+Goal: prove each changed function independently under every applicable test
+class with zero uncovered target items.
 
 Proposed commits:
 
@@ -337,7 +340,8 @@ Proposed commits:
 
 Acceptance:
 
-- exactly two coverage tasks exist per target;
+- one unit coverage task exists per target and one property task exists when a
+  property contract set is present;
 - unit and property profiles, target directories, and reports never merge;
 - functions, lines, regions, and branches are checked by absolute zero count;
 - every uncovered item carries file, location, function, class, and count;
@@ -350,7 +354,7 @@ Acceptance:
 ## Stage 7: Add Function-Scoped Mutation
 
 Goal: account for every mutant attributed to a changed function independently
-under its permitted public unit-contract and property-contract scopes.
+under each permitted public contract scope.
 
 Proposed commits:
 
@@ -364,15 +368,16 @@ Proposed commits:
 Acceptance:
 
 - list mode maps every candidate to one structured target or refuses it;
-- exactly two mutation tasks exist per target with the same planned mutant set;
+- one unit mutation task exists per target and one property task exists when a
+  property contract set is present, with the same planned mutant set;
 - unit and property build artifacts, output directories, reports, and verdicts
   never merge;
 - each execution projection round-trips to exactly the planned mutant set;
 - public targets use only their own matching unit or property contracts;
 - private targets use same-module public contracts of the matching test class;
 - every planned mutant has exactly one terminal outcome in each test class;
-- both test classes independently have zero survivors and zero unaccounted
-  mutants;
+- every planned test class independently has zero survivors and zero
+  unaccounted mutants;
 - timeout and unviable outcomes follow the documented Stage 0 policy in each
   class; and
 - mutation success makes no coverage claim.

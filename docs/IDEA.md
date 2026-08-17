@@ -12,13 +12,13 @@ Abstract
 
 This document defines a deterministic Rust command-line tool that selects the
 current change anchored at Git `HEAD`, identifies the Rust functions it
-affects, maps those functions to conventionally named unit and property-test
+affects, maps those functions to conventionally named unit and applicable property-test
 contract modules, and runs the smallest useful verification task for each
 function. The shorthand `HEAD` selects pending checkout changes when they
 exist and otherwise selects the current commit. An explicit range selects a
 strict ancestor through `HEAD`. Verification always executes the current
 checkout, including caller-owned pending changes. The default mode runs the
-scoped tests. Coverage mode runs unit and property tests separately so neither
+scoped tests. Coverage mode runs each applicable test class separately so neither
 class can supply incidental coverage for the other. Mutation mode runs
 function-scoped mutation testing. Every ambiguous mapping, missing required
 test class, uncovered target item, surviving target mutant, or external-tool
@@ -133,13 +133,13 @@ The adopted test convention is:
 
 The tool has three mutually exclusive verification modes:
 
-- default mode: run the scoped unit and property tests for each target
-  function;
-- coverage mode: run unit and property tests in separate isolated coverage
-  tasks for each target function and require zero uncovered target functions,
-  lines, regions, and branches in both classes; and
+- default mode: run the scoped unit tests and any applicable property tests for
+  each target function;
+- coverage mode: run each applicable class in a separate isolated coverage
+  task for each target function and require zero uncovered target functions,
+  lines, regions, and branches in every planned class; and
 - mutation mode: run target-scoped mutation testing in separate isolated unit
-  and property tasks for each target function.
+  and, when applicable, property tasks for each target function.
 
 Coverage mode and mutation mode MUST NOT be selected together. This is a
 command-surface simplification, not a claim that mutation results logically
@@ -157,7 +157,8 @@ The product model contains these concepts:
 - function identity and function span;
 - public contract and private implementation function;
 - test binary and test inventory;
-- unit contract set and property contract set;
+- explicit runtime-input shape;
+- required unit contract set and optional applicable property contract set;
 - verification mode;
 - isolated task;
 - job limit;
@@ -264,12 +265,25 @@ interface before it constructs execution commands. It MUST select by exact
 package, test binary, and validated test name rather than trusting an
 unverified substring to mean what the convention intends.
 
-For a public target function, the unit contract set and property contract set
-MUST each contain at least one test. A missing class is a hard contract error.
+For every public target function, the unit contract set MUST contain at least
+one test. The property contract set MUST contain at least one test when the
+signature accepts an explicit runtime input: a receiver or one or more value
+parameters. Type and const generic parameters are compile-time parameters and
+do not count as explicit runtime inputs.
+
+For a public target function with no receiver and no value parameters, the
+property contract set is OPTIONAL. If matching property tests exist, the tool
+MUST select and enforce them exactly as it would a required property class. If
+none exist, the tool MUST represent the class as not applicable and MUST NOT
+construct an empty contract set or a vacuous property task.
 
 For a private target function, the tool MUST select the containing source
-module's public contract tests according to the adopted review convention. It
-MUST refuse before execution when that public-contract scope is empty or cannot
+module's public contract tests according to the adopted review convention. A
+property class is required when at least one public contract in that scope
+accepts an explicit runtime input; it is optional when every public contract
+in the scope accepts none. An optional property class that exists MUST still
+be selected and enforced. The tool MUST refuse before execution when that
+public-contract scope is empty or cannot
 be proven structurally. Coverage and mutation modes MUST then prove dynamic
 reachability through their respective observations; failure to reach the
 private function is a verification failure. Default mode proves only that the
@@ -280,9 +294,10 @@ cannot distinguish them, the tool MUST report the collision and refuse.
 
 ### 5.4. Default Verification
 
-Default mode MUST create one task per target function. That task MAY run the
-function's unit and property contract sets together because it does not produce
-a coverage or mutation claim.
+Default mode MUST create one task per target function. That task MUST contain
+the unit contract set and MAY also contain an applicable property contract set;
+the two classes may run together because the task does not produce a coverage
+or mutation claim.
 
 Every selected test MUST pass. Zero selected tests, skipped required tests,
 runner startup failure, or an unparseable runner result MUST fail the task.
@@ -295,8 +310,8 @@ verification was performed.
 
 ### 5.5. Coverage Verification
 
-Coverage mode MUST create two tasks per target function: one containing only
-the unit contract set and one containing only the property contract set.
+Coverage mode MUST create one unit task per target function and one property
+task when a property contract set exists. Each task contains only one class.
 Profiles and reports from different tasks MUST NOT be merged.
 
 Coverage MUST use machine-readable LLVM coverage output with branch coverage
@@ -324,16 +339,15 @@ coverage-tool versions MUST be pinned and verified before execution.
 
 ### 5.6. Mutation Verification
 
-Mutation mode MUST create two tasks per target function: one using only the
-function's unit contract set and one using only its property contract set. Both
-tasks MUST scope the same candidate mutants to the target function before
-execution. Their build artifacts, outcome reports, and verdicts MUST remain
-isolated and MUST NOT be merged.
+Mutation mode MUST create one unit task per target function and one property
+task when a property contract set exists. Every planned task MUST scope the
+same candidate mutants to the target function before execution. Their build
+artifacts, outcome reports, and verdicts MUST remain isolated and MUST NOT be
+merged.
 
-The unit and property tasks MUST each independently have zero surviving and
-zero unaccounted in-scope mutants. A passing result from one test class MUST NOT
-compensate for a failing result from the other; property-test mutation
-sensitivity is part of the initial gate.
+Every planned class task MUST independently have zero surviving and zero
+unaccounted in-scope mutants. A passing result from one test class MUST NOT
+compensate for a failing result from another.
 
 For a public target function, only mutants attributed to that function are in
 scope for both tasks. A mutant killed only by another public function's tests

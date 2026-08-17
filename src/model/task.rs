@@ -2514,6 +2514,7 @@ mod tests {
     /// The `Task::new` contract.
     mod task_new {
         use super::{contracts, key, target, test_scope};
+        use crate::cli::Mode;
         use crate::model::contract::{Property, TestClass, Unit};
         use crate::model::task::{Error, Task, TaskDiscriminator, TaskScope};
 
@@ -2538,7 +2539,7 @@ mod tests {
             let built = Task::new(target(function), scope)
                 .expect("a unit-only contract naming its target must build");
 
-            assert_eq!(built.mode(), crate::cli::Mode::Test);
+            assert_eq!(built.mode(), Mode::Test);
             assert_eq!(built.id().discriminator, TaskDiscriminator::Test);
         }
 

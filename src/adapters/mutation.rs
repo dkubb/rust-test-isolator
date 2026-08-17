@@ -3014,6 +3014,7 @@ mod tests {
     };
     use crate::contracts::inventory::{SUPPORTED_RUNNER, parse as parse_inventory};
     use crate::contracts::map::{ContractMap, map_all};
+    use crate::contracts::public::Contracts;
     use crate::git::blob::TreeSources;
     use crate::git::command::{Completion as GitCompletion, Error as GitError, Runner};
     use crate::model::function::{
@@ -3023,7 +3024,7 @@ mod tests {
     use crate::model::repository::{
         AbsolutePath, ObjectId, RepositoryPath, ToolName, ToolProbe, ToolVersions, Version,
     };
-    use crate::model::task::{Capture, FailedExit, Observation};
+    use crate::model::task::{Capture, FailedExit, JobLimit, Observation};
     use crate::plan::plan_mutation;
     use crate::process::{
         ArtifactCancellation, ArtifactExecutor, ArtifactRequest, ArtifactResult,
@@ -3032,7 +3033,7 @@ mod tests {
         StdoutCapture, default_execute_cancellable, materialize_cancellation_poison,
     };
     use core::cell::RefCell;
-    use core::num::{NonZeroI32, NonZeroU8, NonZeroU64};
+    use core::num::{NonZeroI32, NonZeroU8, NonZeroU64, NonZeroUsize};
     use core::slice::from_ref;
     use std::env;
     use std::fs;
@@ -4763,6 +4764,40 @@ mod tests {
             })
             .collect::<Vec<_>>();
         map_all(targets, &module, &inventory).expect("both classes must map")
+    }
+
+    #[test]
+    fn mutation_planning_omits_a_non_applicable_property_task() {
+        let selected_target = target("double_until");
+        let targets = vec![selected_target.clone()];
+        let complete = contracts(&targets);
+        let unit = complete
+            .get(selected_target.key())
+            .expect("the target must map")
+            .unit()
+            .clone();
+        let mapped = ContractMap::fixture(vec![(
+            selected_target.key().clone(),
+            Contracts::UnitOnly { unit },
+        )]);
+
+        let plan = plan_mutation(
+            &targets,
+            &mapped,
+            &mutation_versions(),
+            selections(&targets),
+            JobLimit::new(NonZeroUsize::MIN).expect("one mutation job must be valid"),
+            false,
+        )
+        .expect("the unit-only mutation plan must build");
+
+        let task = plan
+            .plan()
+            .tasks()
+            .first()
+            .expect("one mutation task must be planned");
+        assert_eq!(plan.plan().len(), 1);
+        assert_eq!(task.id().discriminator.name(), "mutation-unit");
     }
 
     fn mutation_versions() -> ToolVersions {

@@ -1902,9 +1902,6 @@ fn target_detail(target: &TargetFunction) -> Value {
 fn contracts(scope: &TaskScope) -> Value {
     let mut sets: Vec<Value> = Vec::new();
     match scope {
-        TaskScope::TestUnit { unit } => {
-            sets.push(contract(unit.class().name(), &unit.scope(), unit.count()));
-        }
         TaskScope::TestUnitAndProperty { unit, property } => {
             sets.push(contract(unit.class().name(), &unit.scope(), unit.count()));
             sets.push(contract(
@@ -1913,7 +1910,9 @@ fn contracts(scope: &TaskScope) -> Value {
                 property.count(),
             ));
         }
-        TaskScope::CoverageUnit { unit } | TaskScope::MutationUnit { unit } => {
+        TaskScope::TestUnit { unit }
+        | TaskScope::CoverageUnit { unit }
+        | TaskScope::MutationUnit { unit } => {
             sets.push(contract(unit.class().name(), &unit.scope(), unit.count()));
         }
         TaskScope::CoverageProperty { property } | TaskScope::MutationProperty { property } => {

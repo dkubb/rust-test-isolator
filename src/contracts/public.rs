@@ -7,9 +7,10 @@
 //! own validated module path and item name, and the tests are selected
 //! from the runner's inventory by exact identity, never by substring.
 //!
-//! Both classes are required. IDEA Section 5.3 makes a missing class a
-//! hard contract error rather than a silent narrowing, so a function
-//! with unit tests and no property tests refuses before anything runs.
+//! Unit contracts are always required. Property contracts are required
+//! when the function accepts a receiver or value parameter and optional
+//! when it accepts no explicit runtime input. An optional property
+//! contract that exists is still selected and enforced.
 //!
 //! A required test that the runner lists as ignored is refused for the
 //! same reason: the Stage 0.5 spike proved an ignored test never
@@ -46,7 +47,7 @@ use crate::failure::FailureClass;
 use crate::model::contract::{
     self, ClassTag, ContractPrefix, ContractSet, Property, TestClass, TestId, Unit,
 };
-use crate::model::function::{FunctionKey, TargetFunction};
+use crate::model::function::{ExplicitInputs, FunctionKey, TargetFunction};
 use core::error;
 use core::fmt;
 
@@ -170,6 +171,10 @@ impl From<contract::Error> for Error {
     clippy::exhaustive_enums,
     reason = "a target has a unit contract and either has or does not have an applicable property contract"
 )]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "both variants directly own validated contract sets; boxing one class would obscure that closed value shape"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Contracts {
     /// Only the unit class applies to this target.
@@ -217,19 +222,29 @@ where
     ContractPrefix::new(key.module_path.clone(), key.name.clone())
 }
 
-/// Maps one public target function onto both required contract sets.
+/// Maps one public target function onto its applicable contract sets.
 ///
 /// # Errors
 ///
-/// Returns a refusal when either class has no test below its prefix,
-/// a required test is ignored, or a selected contract contradicts the
-/// validated model.
+/// Returns a refusal when the unit class is absent, a required
+/// property class is absent, a selected test is ignored, or a selected
+/// contract contradicts the validated model.
 #[inline]
 pub fn map_public(target: &TargetFunction, inventory: &TestInventory) -> Result<Contracts, Error> {
-    Ok(Contracts::UnitAndProperty {
-        unit: class_set::<Unit>(target.key(), &[prefix_of(target.key())], inventory)?,
-        property: class_set::<Property>(target.key(), &[prefix_of(target.key())], inventory)?,
-    })
+    let unit = class_set::<Unit>(target.key(), &[prefix_of(target.key())], inventory)?;
+    let property_prefixes = [prefix_of(target.key())];
+    match target.explicit_inputs() {
+        ExplicitInputs::Present => Ok(Contracts::UnitAndProperty {
+            unit,
+            property: class_set::<Property>(target.key(), &property_prefixes, inventory)?,
+        }),
+        ExplicitInputs::None => {
+            match class_set_optional::<Property>(target.key(), &property_prefixes, inventory)? {
+                Some(property) => Ok(Contracts::UnitAndProperty { unit, property }),
+                None => Ok(Contracts::UnitOnly { unit }),
+            }
+        }
+    }
 }
 
 /// The contract set one target carries in one class, selected by the
@@ -250,6 +265,25 @@ where
     Class: ClassTag,
 {
     class_set_with(key, prefixes, inventory, ContractSet::union)
+}
+
+/// Selects one optional class without representing absence as an
+/// empty contract set.
+pub(crate) fn class_set_optional<Class>(
+    key: &FunctionKey,
+    prefixes: &[ContractPrefix<Class>],
+    inventory: &TestInventory,
+) -> Result<Option<ContractSet<Class>>, Error>
+where
+    Class: ClassTag,
+{
+    let selected = selected(key, prefixes, inventory)?;
+    if selected.is_empty() {
+        return Ok(None);
+    }
+    ContractSet::union(key.clone(), prefixes.to_vec(), selected)
+        .map(Some)
+        .map_err(Error::from)
 }
 
 /// Selects one class with an injectable set constructor for
@@ -275,6 +309,27 @@ where
         Vec<TestId>,
     ) -> Result<ContractSet<Class>, contract::Error>,
 {
+    let selected = selected(key, prefixes, inventory)?;
+    if selected.is_empty() {
+        return Err(Error::MissingClass {
+            qualified: key.qualified(),
+            class: Class::CLASS,
+            prefix: rendered(prefixes),
+        });
+    }
+    build(key.clone(), prefixes.to_vec(), selected).map_err(Error::from)
+}
+
+/// Selects every matching, runnable test without deciding whether an
+/// empty selection is required or not applicable.
+fn selected<Class>(
+    key: &FunctionKey,
+    prefixes: &[ContractPrefix<Class>],
+    inventory: &TestInventory,
+) -> Result<Vec<TestId>, Error>
+where
+    Class: ClassTag,
+{
     let mut selected: Vec<TestId> = Vec::new();
     for entry in inventory.entries() {
         if entry.id.binary.package != key.target.package
@@ -293,14 +348,7 @@ where
         }
         selected.push(entry.id.clone());
     }
-    if selected.is_empty() {
-        return Err(Error::MissingClass {
-            qualified: key.qualified(),
-            class: Class::CLASS,
-            prefix: rendered(prefixes),
-        });
-    }
-    build(key.clone(), prefixes.to_vec(), selected).map_err(Error::from)
+    Ok(selected)
 }
 
 /// The rendered list of one class's prefixes.
@@ -368,7 +416,7 @@ mod tests {
     mod map_public {
         use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
         use crate::contracts::public::{Contracts, Error, class_set_with, map_public, prefix_of};
-        use crate::model::contract::{self, TestId, Unit};
+        use crate::model::contract::{self, ContractSet, Property, TestId, Unit};
         use crate::model::function::{
             CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
             ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName,
@@ -379,6 +427,15 @@ mod tests {
         /// The checked-in unfiltered inventory of the fixture workspace.
         const LIST_ALL: &str = include_str!("../../fixture-harness/fixtures/nextest/list-all.json");
 
+        /// A zero-input contract whose optional property test is ignored.
+        const OPTIONAL_IGNORED: &str = r#"{"test-count":2,"rust-suites":{"alpha":{
+            "package-name":"alpha","binary-id":"alpha","binary-name":"alpha","kind":"lib",
+            "status":"listed","testcases":{
+            "tests::issue_token::preserves_value":{"ignored":false,
+              "filter-match":{"status":"matches"}},
+            "proptests::issue_token::ignored_probe":{"ignored":true,
+              "filter-match":{"status":"mismatch","reason":"ignored"}}}}}}"#;
+
         /// The parsed fixture inventory.
         fn inventory() -> TestInventory {
             let runner = Version::parse(SUPPORTED_RUNNER).expect("the pinned version must parse");
@@ -387,6 +444,15 @@ mod tests {
 
         /// A public root-module target in the given package.
         fn target(package: &str, name: &str) -> TargetFunction {
+            target_with_inputs(package, name, ExplicitInputs::Present)
+        }
+
+        /// A public root-module target with the given explicit-input shape.
+        fn target_with_inputs(
+            package: &str,
+            name: &str,
+            explicit_inputs: ExplicitInputs,
+        ) -> TargetFunction {
             let key = FunctionKey {
                 target: CargoTarget {
                     package: PackageName::parse(package).expect("the package must parse"),
@@ -405,7 +471,7 @@ mod tests {
             TargetFunction::new(
                 id,
                 Visibility::PublicContract,
-                ExplicitInputs::Present,
+                explicit_inputs,
                 &CfgActivity::Active,
             )
             .expect("an active function must become a target")
@@ -489,6 +555,47 @@ mod tests {
                 error.to_string().contains("no property contract"),
                 "unexpected rendering: {error}"
             );
+        }
+
+        #[test]
+        fn accepts_unit_only_for_a_function_without_explicit_inputs() {
+            let contracts = map_public(
+                &target_with_inputs("alpha", "issue_token", ExplicitInputs::None),
+                &inventory(),
+            )
+            .expect("a zero-input target does not require a property class");
+
+            assert!(matches!(contracts, Contracts::UnitOnly { .. }));
+            assert_eq!(contracts.property(), None);
+        }
+
+        #[test]
+        fn retains_optional_properties_when_they_exist() {
+            let contracts = map_public(
+                &target_with_inputs("beta", "describe", ExplicitInputs::None),
+                &inventory(),
+            )
+            .expect("an authored optional property contract must map");
+
+            assert!(matches!(contracts, Contracts::UnitAndProperty { .. }));
+            assert_eq!(
+                contracts.property().map(ContractSet::<Property>::count),
+                Some(1)
+            );
+        }
+
+        #[test]
+        fn refuses_an_ignored_optional_property_when_authored() {
+            let runner = Version::parse(SUPPORTED_RUNNER).expect("the pinned version must parse");
+            let inventory = parse(OPTIONAL_IGNORED, &runner).expect("the inventory must parse");
+
+            let error = map_public(
+                &target_with_inputs("alpha", "issue_token", ExplicitInputs::None),
+                &inventory,
+            )
+            .expect_err("an authored optional property cannot be ignored");
+
+            assert!(matches!(error, Error::IgnoredRequired { .. }));
         }
 
         #[test]

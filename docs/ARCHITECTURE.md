@@ -133,6 +133,8 @@ API.
 - `FunctionId`: package, target, module path, optional owner identity, function
   name, current file, and current source span.
 - `FunctionKind`: free function, inherent method, or supported trait method.
+- `ExplicitInputs`: no receiver or value parameter, or at least one such
+  runtime input; type and const generics do not count.
 - `Visibility`: public-contract surface or private implementation detail.
 - `CfgActivity`: active, inactive, or unsupported under the effective build
   configuration, with the evaluated predicate evidence.
@@ -151,6 +153,8 @@ alone sufficient identity. Owner identity distinguishes same-named methods.
 - `TestClass`: unit or property.
 - `ContractPrefix`: validated module prefix derived from a public contract.
 - `ContractSet`: target function, class, prefix, and non-empty ordered tests.
+- `Contracts`: either a non-empty unit set alone or non-empty unit and property
+  sets; absence is never encoded as an empty set.
 - `TestInventory`: runner version plus all parsed test binaries and test IDs.
 
 ### 4.4. Execution Types
@@ -178,8 +182,8 @@ Preflight records the repository, current checkout inputs, effective Cargo
 configuration, and toolchain. Resolve converts the selector to one normalized
 change set. Discover attributes production hunks to current functions under
 that same configuration and retains recognized non-targeting constructs as
-skipped evidence. Inventory obtains exact runnable tests. Map constructs
-required unit and property contract sets. Plan expands each function into
+skipped evidence. Inventory obtains exact runnable tests. Map constructs the
+required unit set and any applicable property set. Plan expands each function into
 mode-specific tasks. Execute runs bounded child processes. Parse translates
 tool output into domain observations. Judge applies absolute pass criteria.
 Render emits JSONL and, only when requested, skipped diagnostics. Postflight
@@ -404,8 +408,10 @@ set before running tests.
 
 For a public function named `try_new` in module `crate::widget`, accepted unit
 tests have the structural prefix `crate::widget::tests::try_new::`; property
-tests use `crate::widget::proptests::try_new::`. At least one exact leaf in each
-class is required.
+tests use `crate::widget::proptests::try_new::`. At least one exact unit leaf is
+required. At least one property leaf is required when the function accepts a
+receiver or value parameter. For a function with no such input, property tests
+are optional; when present, they remain part of the enforced contract.
 
 Methods with the same name on different owners expose an ambiguity in a
 name-only convention. The mapper refuses unless the repository convention and
@@ -415,10 +421,12 @@ private naming extension silently.
 ### 8.3. Private Functions
 
 A private function does not map to `tests::<private_name>`. The mapper finds
-all public contract modules in the same production source module. Default
-tasks use their unit and property sets together. Coverage and mutation modes
-use separate tasks for the public unit and property sets. Empty public scope is
-a contract failure.
+all public contract modules in the same production source module. Unit scope
+is always required. Property scope is required when any public contract in the
+module accepts an explicit runtime input and optional when all accept none.
+Authored optional properties are still enforced. Default tasks combine the
+applicable sets; coverage and mutation modes isolate each applicable class.
+Empty public scope is a contract failure.
 
 The mapping alone proves only convention scope, not dynamic reachability.
 Coverage and mutation observations supply that proof: the private function must
@@ -433,15 +441,15 @@ claim.
 
 For every deduplicated target:
 
-- test mode creates one task containing the unit and property contract sets;
-- coverage mode creates one unit task and one property task; and
-- mutation mode creates one unit task and one property task.
+- test mode creates one task containing the unit set and any property set;
+- coverage mode creates one unit task and, when present, one property task; and
+- mutation mode creates one unit task and, when present, one property task.
 
 The planner sorts by package, target, module, owner, function, mode, and test
 class. Task IDs and the final summary therefore remain stable across scheduler
 completion orders.
 
-Planning validates that every required contract set is non-empty, every tool
+Planning validates that every present contract set is non-empty, every tool
 version is supported, every external projection round-trips to the intended
 identity, and every output location is uniquely owned. An invalid plan never
 starts.
@@ -477,8 +485,8 @@ deliberately or left by interruption.
 
 ### 10.1. Test Adapter
 
-The default adapter runs cargo-nextest with the prevalidated union of exact unit
-and property `TestId` values for one function. It rejects default filters or
+The default adapter runs cargo-nextest with the prevalidated union of the exact
+unit and any property `TestId` values for one function. It rejects default filters or
 ignored-test behavior that would silently remove a required test. The spike
 must decide whether `--ignore-default-filter` is mandatory and how ignored
 tests appear in the contract.
@@ -525,7 +533,7 @@ escaping breaks selection because the engine reads sequences such as `\<` as
 word-boundary assertions. The mandatory second list operation then proves the
 projection selects exactly the intended set; this round-trip is what caught
 the escaping hazard and it stays a hard requirement.
-For a public function, the task's matching unit or property contract set is the
+For a public function, the task's matching unit or present property contract set is the
 test filter. For a private function, all public contracts of the task's test
 class in the containing module are the filter.
 
@@ -535,7 +543,7 @@ exit codes are lossy (3 with timeouts present, 2 missed-only, 0 clean) and
 never decide verdicts. The outcome vocabulary is closed (`Success` baseline,
 `CaughtMutant`, `MissedMutant`, `Timeout`, `Unviable`); anything else fails
 closed. Test filters forward via `--test-tool nextest -- -E <filterset>`.
-The unit and property tasks run the same planned mutant set, but their build
+The planned unit and property tasks run the same mutant set, but their build
 artifacts, output directories, reports, and verdicts remain isolated. Each
 class independently requires zero missed mutants and zero unaccounted planned
 mutants; one class cannot borrow the other's result, and no merged mutation

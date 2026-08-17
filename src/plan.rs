@@ -3,8 +3,8 @@
 //! Planning is pure and complete: it happens before the first child
 //! process starts, so a late discovery or contract problem can never
 //! leave a misleading partial success. Default mode expands every
-//! deduplicated target into exactly one task carrying both contract
-//! classes, because that task makes no coverage or mutation claim
+//! deduplicated target into exactly one task carrying every applicable
+//! contract class, because that task makes no coverage or mutation claim
 //! (IDEA Section 5.4).
 //!
 //! The plan is canonically ordered by task identity, which is the
@@ -12,8 +12,8 @@
 //! the final summary are therefore stable across scheduler completion
 //! orders without any sorting step at the end.
 //!
-//! Coverage mode expands the same target into exactly two tasks, one
-//! per class, because a unit test must never supply incidental
+//! Coverage mode expands the same target into one task per applicable
+//! class, because a unit test must never supply incidental
 //! coverage for a property claim or the reverse (IDEA Section 5.5).
 //! The two tasks differ by discriminator, so they own distinct output
 //! roots by construction and no profile state can be shared.
@@ -362,14 +362,14 @@ pub fn task_root_name(id: &TaskId) -> String {
 #[inline]
 pub fn plan_default(
     targets: &[TargetFunction],
-    contracts: &ContractMap,
+    contract_map: &ContractMap,
     versions: &ToolVersions,
     jobs: JobLimit,
     fail_fast: bool,
 ) -> Result<Plan, Error> {
-    let mut validate = |contracts: &Contracts| {
-        let mut tests = contracts.unit().tests().collect::<Vec<_>>();
-        if let Some(property) = contracts.property() {
+    let mut validate = |mapped: &Contracts| {
+        let mut tests = mapped.unit().tests().collect::<Vec<_>>();
+        if let Some(property) = mapped.property() {
             tests.extend(property.tests());
         }
         selection::render(&tests).map(drop).map_err(Error::from)
@@ -377,7 +377,7 @@ pub fn plan_default(
     let mut build = |target, scope| Task::new(target, scope).map_err(Error::from);
     plan_default_with(
         targets,
-        contracts,
+        contract_map,
         versions,
         jobs,
         fail_fast,
@@ -395,7 +395,7 @@ type TaskBuilder<'build> = dyn FnMut(TargetFunction, TaskScope) -> Result<Task, 
 /// Default planning with injectable invariant boundaries.
 fn plan_default_with(
     targets: &[TargetFunction],
-    contracts: &ContractMap,
+    contract_map: &ContractMap,
     versions: &ToolVersions,
     jobs: JobLimit,
     fail_fast: bool,
@@ -405,13 +405,13 @@ fn plan_default_with(
     require_runner(versions)?;
     let mut tasks: Vec<Task> = Vec::with_capacity(targets.len());
     for target in targets {
-        let contracts = contracts
+        let mapped = contract_map
             .get(target.key())
             .ok_or_else(|| Error::MissingContracts {
                 qualified: target.key().qualified(),
             })?;
-        validate(contracts)?;
-        let scope = match contracts {
+        validate(mapped)?;
+        let scope = match mapped {
             Contracts::UnitOnly { unit } => TaskScope::TestUnit { unit: unit.clone() },
             Contracts::UnitAndProperty { unit, property } => TaskScope::TestUnitAndProperty {
                 unit: unit.clone(),
@@ -429,7 +429,7 @@ fn plan_default_with(
     })
 }
 
-/// Expands every target into its two coverage-class tasks.
+/// Expands every target into its applicable coverage-class tasks.
 ///
 /// # Errors
 ///
@@ -440,14 +440,14 @@ fn plan_default_with(
 #[inline]
 pub(crate) fn plan_coverage(
     targets: &[TargetFunction],
-    contracts: &ContractMap,
+    contract_map: &ContractMap,
     versions: &ToolVersions,
     jobs: JobLimit,
     fail_fast: bool,
 ) -> Result<CoveragePlan, Error> {
-    let mut validate = |contracts: &Contracts| {
-        selection::render(&contracts.unit().tests().collect::<Vec<_>>())?;
-        if let Some(property) = contracts.property() {
+    let mut validate = |mapped: &Contracts| {
+        selection::render(&mapped.unit().tests().collect::<Vec<_>>())?;
+        if let Some(property) = mapped.property() {
             selection::render(&property.tests().collect::<Vec<_>>())?;
         }
         Ok(())
@@ -455,7 +455,7 @@ pub(crate) fn plan_coverage(
     let mut build = |target, scope| Task::new(target, scope).map_err(Error::from);
     plan_coverage_with(
         targets,
-        contracts,
+        contract_map,
         versions,
         jobs,
         fail_fast,
@@ -467,7 +467,7 @@ pub(crate) fn plan_coverage(
 /// Coverage planning with injectable invariant boundaries.
 fn plan_coverage_with(
     targets: &[TargetFunction],
-    contracts: &ContractMap,
+    contract_map: &ContractMap,
     versions: &ToolVersions,
     jobs: JobLimit,
     fail_fast: bool,
@@ -478,19 +478,19 @@ fn plan_coverage_with(
     let capability = require_coverage_tools(versions)?;
     let mut tasks: Vec<Task> = Vec::new();
     for target in targets {
-        let contracts = contracts
+        let mapped = contract_map
             .get(target.key())
             .ok_or_else(|| Error::MissingContracts {
                 qualified: target.key().qualified(),
             })?;
-        validate(contracts)?;
+        validate(mapped)?;
         tasks.push(build(
             target.clone(),
             TaskScope::CoverageUnit {
-                unit: contracts.unit().clone(),
+                unit: mapped.unit().clone(),
             },
         )?);
-        if let Some(property) = contracts.property() {
+        if let Some(property) = mapped.property() {
             tasks.push(build(
                 target.clone(),
                 TaskScope::CoverageProperty {
@@ -511,7 +511,7 @@ fn plan_coverage_with(
     })
 }
 
-/// Expands every target into two independently selected mutation tasks.
+/// Expands every target into its independently selected mutation tasks.
 ///
 /// # Errors
 ///
@@ -520,7 +520,7 @@ fn plan_coverage_with(
 #[inline]
 pub(crate) fn plan_mutation(
     targets: &[TargetFunction],
-    contracts: &ContractMap,
+    contract_map: &ContractMap,
     versions: &ToolVersions,
     selections: TargetSelections,
     jobs: JobLimit,
@@ -554,22 +554,22 @@ pub(crate) fn plan_mutation(
                 detail: format!("{} was requested without a proof", target.key().qualified()),
             });
         }
-        let contracts = contracts
+        let mapped = contract_map
             .get(target.key())
             .ok_or_else(|| Error::MissingContracts {
                 qualified: target.key().qualified(),
             })?;
-        selection::render(&contracts.unit().tests().collect::<Vec<_>>())?;
-        if let Some(property) = contracts.property() {
+        selection::render(&mapped.unit().tests().collect::<Vec<_>>())?;
+        if let Some(property) = mapped.property() {
             selection::render(&property.tests().collect::<Vec<_>>())?;
         }
         tasks.push(Task::new(
             target.clone(),
             TaskScope::MutationUnit {
-                unit: contracts.unit().clone(),
+                unit: mapped.unit().clone(),
             },
         )?);
-        if let Some(property) = contracts.property() {
+        if let Some(property) = mapped.property() {
             tasks.push(Task::new(
                 target.clone(),
                 TaskScope::MutationProperty {
@@ -716,6 +716,8 @@ mod tests {
 
     use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
     use crate::contracts::map::{ContractMap, map_all};
+    use crate::contracts::public::Contracts;
+    use crate::model::contract::{ClassTag, ContractSet, TestClass};
     use crate::model::function::{
         CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier, ModulePath,
         Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
@@ -723,6 +725,7 @@ mod tests {
     use crate::model::repository::{RepositoryPath, ToolName, ToolVersions, Version};
     use crate::model::task::JobLimit;
     use core::num::NonZeroUsize;
+    use core::slice::from_ref;
 
     /// An inventory in which both fixture packages carry a complete
     /// `describe` contract in both classes.
@@ -791,6 +794,60 @@ mod tests {
         map_all(targets, &module, &inventory()).expect("the targets must map")
     }
 
+    /// A unit-only contract map derived from one complete fixture target.
+    fn unit_only(target: &TargetFunction) -> ContractMap {
+        let complete = contracts(from_ref(target));
+        let unit = complete
+            .get(target.key())
+            .expect("the target must map")
+            .unit()
+            .clone();
+        ContractMap::fixture(vec![(target.key().clone(), Contracts::UnitOnly { unit })])
+    }
+
+    /// A contract map whose requested class spans two packages.
+    fn mixed_packages(target: &TargetFunction, class: TestClass) -> ContractMap {
+        let complete = contracts(from_ref(target));
+        let mapped = complete.get(target.key()).expect("the target must map");
+        let unit = if class == TestClass::Unit {
+            mixed_set(mapped.unit())
+        } else {
+            mapped.unit().clone()
+        };
+        let base_property = mapped
+            .property()
+            .expect("the fixture target must carry properties");
+        let property = if class == TestClass::Property {
+            mixed_set(base_property)
+        } else {
+            base_property.clone()
+        };
+        ContractMap::fixture(vec![(
+            target.key().clone(),
+            Contracts::UnitAndProperty { unit, property },
+        )])
+    }
+
+    /// Duplicates one set's test identity into a foreign package.
+    fn mixed_set<Class>(contract: &ContractSet<Class>) -> ContractSet<Class>
+    where
+        Class: ClassTag,
+    {
+        let local = contract
+            .tests()
+            .next()
+            .expect("the contract set must be non-empty")
+            .clone();
+        let mut foreign = local.clone();
+        foreign.binary.package = PackageName::parse("foreign").expect("the package must parse");
+        ContractSet::union(
+            contract.target().clone(),
+            contract.prefixes().cloned().collect(),
+            vec![local, foreign],
+        )
+        .expect("the cross-package fixture set must build")
+    }
+
     /// The pinned tool table.
     fn versions() -> ToolVersions {
         ToolVersions::new(vec![
@@ -813,12 +870,12 @@ mod tests {
 
     mod plan_default {
         use super::super::{Error, plan_default, plan_default_with};
-        use super::{contracts, jobs, target, versions};
+        use super::{contracts, jobs, target, unit_only, versions};
         use crate::cli::Mode;
         use crate::contracts::selection;
         use crate::failure::FailureClass;
         use crate::model::repository::{ToolName, ToolVersions, Version};
-        use crate::model::task;
+        use crate::model::task::{self, Task, TaskScope};
 
         #[test]
         fn creates_exactly_one_task_per_target() {
@@ -841,6 +898,21 @@ mod tests {
 
             let task = plan.tasks().first().expect("one task must be planned");
             assert_eq!(task.mode(), Mode::Test);
+        }
+
+        #[test]
+        fn carries_unit_only_in_one_default_task() {
+            let selected_target = target("beta", "describe");
+            let mapped = unit_only(&selected_target);
+            let targets = vec![selected_target];
+
+            let plan = plan_default(&targets, &mapped, &versions(), jobs(), false)
+                .expect("the unit-only plan must build");
+
+            assert!(matches!(
+                plan.tasks().first().map(Task::scope),
+                Some(TaskScope::TestUnit { .. })
+            ));
         }
 
         #[test]
@@ -1015,10 +1087,11 @@ mod tests {
 
     mod plan_coverage {
         use super::super::{Error, plan_coverage, plan_coverage_with, require_exact_probe};
-        use super::{contracts, jobs, target, versions};
+        use super::{contracts, jobs, mixed_packages, target, unit_only, versions};
         use crate::cli::Mode;
         use crate::contracts::selection;
         use crate::failure::FailureClass;
+        use crate::model::contract::TestClass;
         use crate::model::repository::{ToolName, ToolProbe, ToolVersions, Version};
         use crate::model::task;
 
@@ -1073,6 +1146,48 @@ mod tests {
 
             assert_eq!(plan.plan().len(), 2);
             let _capability = plan.capability();
+        }
+
+        #[test]
+        fn plans_only_unit_coverage_when_properties_do_not_apply() {
+            let selected_target = target("beta", "describe");
+            let mapped = unit_only(&selected_target);
+            let targets = vec![selected_target];
+
+            let plan = plan_coverage(&targets, &mapped, &covered(), jobs(), false)
+                .expect("the unit-only coverage plan must build");
+
+            let task = plan
+                .plan()
+                .tasks()
+                .first()
+                .expect("one coverage task must be planned");
+            assert_eq!(plan.plan().len(), 1);
+            assert_eq!(task.id().discriminator.name(), "coverage-unit");
+        }
+
+        #[test]
+        fn refuses_an_unprojectable_unit_selection() {
+            let selected_target = target("beta", "describe");
+            let mapped = mixed_packages(&selected_target, TestClass::Unit);
+            let targets = vec![selected_target];
+
+            let error = plan_coverage(&targets, &mapped, &covered(), jobs(), false)
+                .expect_err("a mixed-package unit selection must refuse");
+
+            assert!(matches!(error, Error::Selection { .. }));
+        }
+
+        #[test]
+        fn refuses_an_unprojectable_property_selection() {
+            let selected_target = target("beta", "describe");
+            let mapped = mixed_packages(&selected_target, TestClass::Property);
+            let targets = vec![selected_target];
+
+            let error = plan_coverage(&targets, &mapped, &covered(), jobs(), false)
+                .expect_err("a mixed-package property selection must refuse");
+
+            assert!(matches!(error, Error::Selection { .. }));
         }
 
         #[test]
@@ -1144,6 +1259,36 @@ mod tests {
             )
             .expect_err("a task refusal must propagate");
             assert!(matches!(task, Error::Model { .. }));
+        }
+
+        #[test]
+        fn retains_a_second_task_construction_failure() {
+            let targets = vec![target("beta", "describe")];
+            let mapped = contracts(&targets);
+            let mut validate = |_mapped: &_| Ok(());
+            let mut refuse_property = |selected_target, scope| {
+                if matches!(&scope, task::TaskScope::CoverageProperty { .. }) {
+                    return Err(Error::Model {
+                        source: task::Error::Empty {
+                            domain: "injected property task",
+                        },
+                    });
+                }
+                task::Task::new(selected_target, scope).map_err(Error::from)
+            };
+
+            let error = plan_coverage_with(
+                &targets,
+                &mapped,
+                &covered(),
+                jobs(),
+                false,
+                &mut validate,
+                &mut refuse_property,
+            )
+            .expect_err("the second task failure must propagate");
+
+            assert!(matches!(error, Error::Model { .. }));
         }
 
         #[test]

@@ -30,7 +30,7 @@
 )]
 
 use crate::contracts::inventory::TestInventory;
-use crate::contracts::public::{Contracts, Error, class_set, prefix_of};
+use crate::contracts::public::{Contracts, Error, class_set, class_set_optional, prefix_of};
 use crate::model::contract::{Property, Unit};
 use crate::model::function::{ExplicitInputs, FunctionKey, TargetFunction, Visibility};
 
@@ -44,7 +44,7 @@ use crate::model::function::{ExplicitInputs, FunctionKey, TargetFunction, Visibi
 /// # Errors
 ///
 /// Returns a refusal when the module exposes no public contract, a
-/// scoped class has no test, a required test is ignored, or the
+/// required scoped class has no test, a selected test is ignored, or the
 /// selected scope contradicts the validated model.
 #[inline]
 pub fn map_private(
@@ -54,18 +54,33 @@ pub fn map_private(
 ) -> Result<Contracts, Error> {
     let key = target.key();
     let public = scope(key, module)?;
-    let unit = public
+    let unit_prefixes = public
         .iter()
-        .map(|contract| prefix_of(contract))
+        .map(|contract| prefix_of(contract.0))
         .collect::<Vec<_>>();
-    let property = public
+    let property_prefixes = public
         .iter()
-        .map(|contract| prefix_of(contract))
+        .map(|contract| prefix_of(contract.0))
         .collect::<Vec<_>>();
-    Ok(Contracts::UnitAndProperty {
-        unit: class_set::<Unit>(key, &unit, inventory)?,
-        property: class_set::<Property>(key, &property, inventory)?,
-    })
+    let unit_contracts = class_set::<Unit>(key, &unit_prefixes, inventory)?;
+    if public
+        .iter()
+        .any(|contract| contract.1 == ExplicitInputs::Present)
+    {
+        return Ok(Contracts::UnitAndProperty {
+            unit: unit_contracts,
+            property: class_set::<Property>(key, &property_prefixes, inventory)?,
+        });
+    }
+    match class_set_optional::<Property>(key, &property_prefixes, inventory)? {
+        Some(optional_property) => Ok(Contracts::UnitAndProperty {
+            unit: unit_contracts,
+            property: optional_property,
+        }),
+        None => Ok(Contracts::UnitOnly {
+            unit: unit_contracts,
+        }),
+    }
 }
 
 /// The public contract prefixes of one target's own source module.
@@ -81,8 +96,8 @@ pub fn map_private(
 fn scope<'module>(
     key: &FunctionKey,
     module: &'module [(FunctionKey, Visibility, ExplicitInputs)],
-) -> Result<Vec<&'module FunctionKey>, Error> {
-    let contracts: Vec<&FunctionKey> = module
+) -> Result<Vec<(&'module FunctionKey, ExplicitInputs)>, Error> {
+    let contracts: Vec<(&FunctionKey, ExplicitInputs)> = module
         .iter()
         .filter(|entry| {
             entry.1 == Visibility::PublicContract
@@ -90,7 +105,7 @@ fn scope<'module>(
                 && entry.0.module_path == key.module_path
                 && entry.0 != *key
         })
-        .map(|entry| &entry.0)
+        .map(|entry| (&entry.0, entry.2))
         .collect();
     if contracts.is_empty() {
         return Err(Error::EmptyPublicScope {
@@ -113,6 +128,7 @@ mod tests {
     mod map_private {
         use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
         use crate::contracts::private::map_private;
+        use crate::contracts::public::Contracts;
         use crate::model::contract::TestId;
         use crate::model::function::{
             CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
@@ -123,6 +139,15 @@ mod tests {
 
         /// The checked-in unfiltered inventory of the fixture workspace.
         const LIST_ALL: &str = include_str!("../../fixture-harness/fixtures/nextest/list-all.json");
+
+        /// An all-zero-input public scope with an ignored optional property.
+        const OPTIONAL_IGNORED: &str = r#"{"test-count":2,"rust-suites":{"alpha":{
+            "package-name":"alpha","binary-id":"alpha","binary-name":"alpha","kind":"lib",
+            "status":"listed","testcases":{
+            "tests::issue_token::preserves_value":{"ignored":false,
+              "filter-match":{"status":"matches"}},
+            "proptests::issue_token::ignored_probe":{"ignored":true,
+              "filter-match":{"status":"mismatch","reason":"ignored"}}}}}}"#;
 
         /// The parsed fixture inventory.
         fn inventory() -> TestInventory {
@@ -278,6 +303,103 @@ mod tests {
                 error.to_string().contains("no property contract"),
                 "unexpected rendering: {error}"
             );
+        }
+
+        #[test]
+        fn accepts_unit_only_when_every_public_contract_has_no_explicit_inputs() {
+            let zero_input_scope = vec![
+                (
+                    key_in("alpha", "issue_token"),
+                    Visibility::PublicContract,
+                    ExplicitInputs::None,
+                ),
+                (
+                    key_in("alpha", "is_large"),
+                    Visibility::PrivateImplementation,
+                    ExplicitInputs::Present,
+                ),
+            ];
+            let private = {
+                let id = FunctionId {
+                    key: key_in("alpha", "is_large"),
+                    file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
+                    span: SourceRange::new(0, 32).expect("the span must build"),
+                };
+                TargetFunction::new(
+                    id,
+                    Visibility::PrivateImplementation,
+                    ExplicitInputs::Present,
+                    &CfgActivity::Active,
+                )
+                .expect("an active function must become a target")
+            };
+
+            let contracts = map_private(&private, &zero_input_scope, &inventory())
+                .expect("an all-zero-input public scope needs no property class");
+
+            assert!(matches!(contracts, Contracts::UnitOnly { .. }));
+        }
+
+        #[test]
+        fn retains_properties_for_an_all_zero_input_public_scope_when_authored() {
+            let zero_input_scope = vec![
+                (
+                    key("describe"),
+                    Visibility::PublicContract,
+                    ExplicitInputs::None,
+                ),
+                (
+                    key("is_large"),
+                    Visibility::PrivateImplementation,
+                    ExplicitInputs::Present,
+                ),
+            ];
+
+            let contracts = map_private(&target(), &zero_input_scope, &inventory())
+                .expect("authored optional properties must map");
+
+            assert!(matches!(contracts, Contracts::UnitAndProperty { .. }));
+            let property = contracts
+                .property()
+                .expect("the authored property set must remain");
+            assert_eq!(property.count(), 1);
+        }
+
+        #[test]
+        fn refuses_an_ignored_optional_property_in_a_private_scope() {
+            let runner = Version::parse(SUPPORTED_RUNNER).expect("the pinned version must parse");
+            let inventory = parse(OPTIONAL_IGNORED, &runner).expect("the inventory must parse");
+            let zero_input_scope = vec![
+                (
+                    key_in("alpha", "issue_token"),
+                    Visibility::PublicContract,
+                    ExplicitInputs::None,
+                ),
+                (
+                    key_in("alpha", "is_large"),
+                    Visibility::PrivateImplementation,
+                    ExplicitInputs::Present,
+                ),
+            ];
+            let private = {
+                let id = FunctionId {
+                    key: key_in("alpha", "is_large"),
+                    file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
+                    span: SourceRange::new(0, 32).expect("the span must build"),
+                };
+                TargetFunction::new(
+                    id,
+                    Visibility::PrivateImplementation,
+                    ExplicitInputs::Present,
+                    &CfgActivity::Active,
+                )
+                .expect("an active function must become a target")
+            };
+
+            let error = map_private(&private, &zero_input_scope, &inventory)
+                .expect_err("an authored optional property cannot be ignored");
+
+            assert!(error.to_string().contains("ignored_probe"));
         }
 
         #[test]
