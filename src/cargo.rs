@@ -1839,6 +1839,93 @@ mod proptests {
             }
 
             #[test]
+            fn normalizes_generated_current_directory_path_components(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse(&format!("src/bin/{module}.rs"))
+                    .expect("the module path must parse");
+                let declaration = format!(
+                    "#[path = \"./{module}.rs\"] mod {module};"
+                );
+
+                let observed = module_graph(value, declaration, path.clone())
+                    .and_then(|index| index.locate(&path))
+                    .map(|location| location.map(|found| found.module.to_string()));
+
+                prop_assert_eq!(observed, Ok(Some(module)));
+            }
+
+            #[test]
+            fn refuses_generated_absolute_path_overrides(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse("src/bin/present.rs")
+                    .expect("the unrelated path must parse");
+                let declaration = format!(
+                    "#[path = \"/{module}.rs\"] mod {module};"
+                );
+
+                let result = module_graph(value, declaration, path);
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "an absolute path override must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_backslash_path_overrides(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse("src/bin/present.rs")
+                    .expect("the unrelated path must parse");
+                let declaration = format!(
+                    "#[path = \"folder\\\\{module}.rs\"] mod {module};"
+                );
+
+                let result = module_graph(value, declaration, path);
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "a backslash path override must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_escaping_path_overrides(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse("src/bin/present.rs")
+                    .expect("the unrelated path must parse");
+                let declaration = format!(
+                    "#[path = \"../../../{module}.rs\"] mod {module};"
+                );
+
+                let result = module_graph(value, declaration, path);
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "an escaping path override must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_overlong_path_components(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse("src/bin/present.rs")
+                    .expect("the unrelated path must parse");
+                let component = "a".repeat(256);
+                let declaration = format!(
+                    "#[path = \"{component}\"] mod {module};"
+                );
+
+                let result = module_graph(value, declaration, path);
+
+                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                    "an overlong path component must refuse");
+            }
+
+            #[test]
             fn refuses_generated_missing_conventional_module_sources(
                 value in u8::MIN..=31,
                 module in "module_[a-z0-9_]{0,15}",
