@@ -4083,6 +4083,16 @@ mod tests {
         use super::{Candidate, MutationError, raw_candidate};
 
         #[test]
+        fn projects_a_trait_method_to_its_item_identifier() {
+            let mut raw = raw_candidate();
+            raw.function.function_name = "<impl fmt::Display for Error>::fmt".to_owned();
+
+            let candidate = Candidate::try_from(raw).expect("the qualified method must project");
+
+            assert_eq!(candidate.attribution().2.text(), "fmt");
+        }
+
+        #[test]
         fn refuses_an_invalid_function_span_start() {
             let mut raw = raw_candidate();
             raw.function.span.start.line = 0;
@@ -9128,9 +9138,29 @@ mod proptests {
 
         const MIN_LISTING_COUNT: usize = 1;
         const MAX_LISTING_COUNT: usize = 8;
+        const QUALIFIED_CANDIDATE: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"%OWNER%::%METHOD%","return_type":"-> u64","span":{"start":{"line":4,"column":1},"end":{"line":10,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:6:5: replace method -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":6,"column":5},"end":{"line":9,"column":10}}}]"#;
         const NON_FUNCTION_CANDIDATE: &str = r#"{"diff":"patch","file":"alpha/src/lib.rs","function":null,"genre":"BinaryOperator","name":"alpha/src/lib.rs:2:16: replace * with +","package":"alpha","replacement":"+","span":{"start":{"line":2,"column":16},"end":{"line":2,"column":17}}}"#;
 
         proptest! {
+            #[test]
+            fn projects_every_generated_qualified_function_to_its_item_identifier(
+                owner in "[A-Z][A-Za-z0-9]{0,15}",
+                method in "[a-z][a-z0-9_]{0,15}",
+            ) {
+                let document = QUALIFIED_CANDIDATE
+                    .replace("%OWNER%", &owner)
+                    .replace("%METHOD%", &method);
+
+                let observed = parse(&document).map(|candidates| {
+                    candidates
+                        .into_iter()
+                        .map(|candidate| candidate.attribution().2.to_string())
+                        .collect::<Vec<_>>()
+                });
+
+                prop_assert_eq!(observed, Ok(vec![method]));
+            }
+
             #[test]
             fn skips_every_generated_non_function_listing(
                 count in MIN_LISTING_COUNT..=MAX_LISTING_COUNT
