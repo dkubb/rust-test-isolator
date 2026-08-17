@@ -3045,6 +3045,7 @@ mod tests {
 
     const ATTRIBUTION_JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":1,"column":1},"end":{"line":3,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:2:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":2,"column":5},"end":{"line":2,"column":6}}}]"#;
     const JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":4,"column":1},"end":{"line":10,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:6:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":6,"column":5},"end":{"line":9,"column":10}}}]"#;
+    const NON_FUNCTION_JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":null,"genre":"BinaryOperator","name":"alpha/src/lib.rs:2:16: replace * with +","package":"alpha","replacement":"+","span":{"start":{"line":2,"column":16},"end":{"line":2,"column":17}}}]"#;
     const SOURCE: &str = "pub fn double_until() -> u64 {\n    0\n}\n";
     const INVENTORY: &str = r#"{"test-count":4,"rust-suites":{"alpha":{"package-name":"alpha","binary-id":"alpha","binary-name":"alpha","kind":"lib","status":"listed","testcases":{"tests::double_until::example":{"ignored":false,"filter-match":{"status":"matches"}},"proptests::double_until::holds":{"ignored":false,"filter-match":{"status":"matches"}},"tests::untouched::example":{"ignored":false,"filter-match":{"status":"matches"}},"proptests::untouched::holds":{"ignored":false,"filter-match":{"status":"matches"}}}}}}"#;
     const OUTCOMES: &[u8] = include_bytes!("../../fixture-harness/fixtures/mutants/outcomes.json");
@@ -3994,7 +3995,7 @@ mod tests {
     }
 
     mod parse {
-        use super::{Candidate, JSON, MutationError, parse};
+        use super::{Candidate, JSON, MutationError, NON_FUNCTION_JSON, parse};
         use crate::model::task::SourcePosition;
 
         #[test]
@@ -4040,6 +4041,13 @@ mod tests {
                     detail: "invalid type: map, expected a sequence at line 1 column 1".to_owned(),
                 })
             );
+        }
+
+        #[test]
+        fn skips_a_structurally_valid_non_function_candidate() {
+            let candidates = parse(NON_FUNCTION_JSON);
+
+            assert_eq!(candidates, Ok(Vec::new()));
         }
     }
 
@@ -9079,6 +9087,33 @@ fn main() {
             .expect_err("duplicate targets must not share roots");
 
             assert_eq!(error.class(), FailureClass::Internal);
+        }
+    }
+}
+
+#[cfg(test)]
+/// Generated cargo-mutants listing contracts, grouped by public function.
+mod proptests {
+    mod parse {
+        use crate::adapters::mutation::parse;
+        use proptest::prelude::*;
+
+        const MIN_LISTING_COUNT: usize = 1;
+        const MAX_LISTING_COUNT: usize = 8;
+        const NON_FUNCTION_CANDIDATE: &str = r#"{"diff":"patch","file":"alpha/src/lib.rs","function":null,"genre":"BinaryOperator","name":"alpha/src/lib.rs:2:16: replace * with +","package":"alpha","replacement":"+","span":{"start":{"line":2,"column":16},"end":{"line":2,"column":17}}}"#;
+
+        proptest! {
+            #[test]
+            fn skips_every_generated_non_function_listing(
+                count in MIN_LISTING_COUNT..=MAX_LISTING_COUNT
+            ) {
+                let entries = vec![NON_FUNCTION_CANDIDATE; count].join(",");
+                let document = format!("[{entries}]");
+
+                let candidates = parse(&document);
+
+                prop_assert_eq!(candidates, Ok(Vec::new()));
+            }
         }
     }
 }
