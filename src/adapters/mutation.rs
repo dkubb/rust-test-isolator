@@ -2394,12 +2394,15 @@ pub fn parse(json: &str) -> Result<Vec<Candidate>, Error> {
 
 /// Parses one listing from its complete retained reader capability.
 fn parse_reader(reader: impl Read) -> Result<Vec<Candidate>, Error> {
-    serde_json::from_reader::<_, Vec<RawCandidate>>(reader)
+    serde_json::from_reader::<_, Vec<RawListedCandidate>>(reader)
         .map_err(|source| Error::Parse {
             detail: source.to_string(),
         })?
         .into_iter()
-        .map(Candidate::try_from)
+        .filter_map(|listed| match listed {
+            RawListedCandidate::Attributed(raw) => Some(Candidate::try_from(raw)),
+            RawListedCandidate::NonFunction(_raw) => None,
+        })
         .collect()
 }
 
@@ -2950,6 +2953,31 @@ enum RawProcessStatus {
     Success,
     Timeout,
     Failure(i32),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[serde(untagged)]
+enum RawListedCandidate {
+    Attributed(RawCandidate),
+    NonFunction(RawNonFunctionCandidate),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[expect(
+    dead_code,
+    reason = "unused fields pin the complete non-function schema"
+)]
+struct RawNonFunctionCandidate {
+    diff: String,
+    file: String,
+    function: (),
+    genre: String,
+    name: String,
+    package: String,
+    replacement: String,
+    span: RawSpan,
 }
 
 #[derive(Debug, Deserialize)]
