@@ -30,7 +30,7 @@
 )]
 
 use crate::contracts::inventory::TestInventory;
-use crate::contracts::public::{ContractPair, Error, class_set, prefix_of};
+use crate::contracts::public::{Contracts, Error, class_set, prefix_of};
 use crate::model::contract::{Property, Unit};
 use crate::model::function::{ExplicitInputs, FunctionKey, TargetFunction, Visibility};
 
@@ -51,7 +51,7 @@ pub fn map_private(
     target: &TargetFunction,
     module: &[(FunctionKey, Visibility, ExplicitInputs)],
     inventory: &TestInventory,
-) -> Result<ContractPair, Error> {
+) -> Result<Contracts, Error> {
     let key = target.key();
     let public = scope(key, module)?;
     let unit = public
@@ -62,7 +62,7 @@ pub fn map_private(
         .iter()
         .map(|contract| prefix_of(contract))
         .collect::<Vec<_>>();
-    Ok(ContractPair {
+    Ok(Contracts::UnitAndProperty {
         unit: class_set::<Unit>(key, &unit, inventory)?,
         property: class_set::<Property>(key, &property, inventory)?,
     })
@@ -191,7 +191,10 @@ mod tests {
                 map_private(&target(), &module(), &inventory).expect("the public scope must map");
 
             assert_eq!(
-                pair.unit.tests().map(TestId::to_string).collect::<Vec<_>>(),
+                pair.unit()
+                    .tests()
+                    .map(TestId::to_string)
+                    .collect::<Vec<_>>(),
                 vec!["beta::tests::describe::one_is_small".to_owned()]
             );
         }
@@ -203,7 +206,7 @@ mod tests {
             let pair =
                 map_private(&target(), &module(), &inventory).expect("the public scope must map");
 
-            assert_eq!(pair.unit.scope(), "tests::describe");
+            assert_eq!(pair.unit().scope(), "tests::describe");
         }
 
         #[test]
@@ -214,9 +217,9 @@ mod tests {
                 map_private(&target(), &module(), &inventory).expect("the public scope must map");
 
             assert!(
-                !pair.unit.scope().contains("is_large"),
+                !pair.unit().scope().contains("is_large"),
                 "a private name is never a contract module: {}",
-                pair.unit.scope()
+                pair.unit().scope()
             );
         }
 
@@ -310,7 +313,7 @@ mod tests {
             let pair =
                 map_private(&target(), &nested, &inventory).expect("the public scope must map");
 
-            assert_eq!(pair.unit.scope(), "tests::describe");
+            assert_eq!(pair.unit().scope(), "tests::describe");
         }
     }
 }

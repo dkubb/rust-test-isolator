@@ -840,7 +840,8 @@ pub fn class_tests(task: &Task) -> Result<Vec<&TestId>, Error> {
     match task.scope() {
         TaskScope::CoverageUnit { unit } => Ok(unit.tests().collect()),
         TaskScope::CoverageProperty { property } => Ok(property.tests().collect()),
-        TaskScope::Test { .. }
+        TaskScope::TestUnit { .. }
+        | TaskScope::TestUnitAndProperty { .. }
         | TaskScope::MutationUnit { .. }
         | TaskScope::MutationProperty { .. } => Err(Error::ForeignScope {
             mode: task.mode().name(),

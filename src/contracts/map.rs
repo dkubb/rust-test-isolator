@@ -45,7 +45,7 @@
 
 use crate::contracts::inventory::TestInventory;
 use crate::contracts::private::map_private;
-use crate::contracts::public::{ContractPair, map_public};
+use crate::contracts::public::{Contracts, map_public};
 use crate::failure::FailureClass;
 use crate::model::function::{ExplicitInputs, FunctionKey, TargetFunction, Visibility};
 use core::error;
@@ -139,26 +139,26 @@ impl error::Error for Error {}
 
 /// Every target's contracts, keyed by canonical identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContractMap(BTreeMap<FunctionKey, ContractPair>);
+pub struct ContractMap(BTreeMap<FunctionKey, Contracts>);
 
 impl ContractMap {
     /// Builds an exact map for tests that exercise downstream trust
     /// boundaries independently of the mapper.
     #[cfg(test)]
-    pub(crate) fn fixture(entries: Vec<(FunctionKey, ContractPair)>) -> Self {
+    pub(crate) fn fixture(entries: Vec<(FunctionKey, Contracts)>) -> Self {
         Self(entries.into_iter().collect())
     }
 
     /// The contracts of one target.
     #[inline]
     #[must_use]
-    pub fn get(&self, key: &FunctionKey) -> Option<&ContractPair> {
+    pub fn get(&self, key: &FunctionKey) -> Option<&Contracts> {
         self.0.get(key)
     }
 
     /// Every mapped target in canonical identity order.
     #[inline]
-    pub fn entries(&self) -> impl Iterator<Item = (&FunctionKey, &ContractPair)> {
+    pub fn entries(&self) -> impl Iterator<Item = (&FunctionKey, &Contracts)> {
         self.0.iter()
     }
 
@@ -194,7 +194,7 @@ pub fn map_all(
     module: &[(FunctionKey, Visibility, ExplicitInputs)],
     inventory: &TestInventory,
 ) -> Result<ContractMap, Error> {
-    let mut mapped: BTreeMap<FunctionKey, ContractPair> = BTreeMap::new();
+    let mut mapped: BTreeMap<FunctionKey, Contracts> = BTreeMap::new();
     let mut unmapped: Vec<Unmapped> = Vec::new();
     for target in targets {
         match mapped_pair(target, module, inventory) {
@@ -216,7 +216,7 @@ fn mapped_pair(
     target: &TargetFunction,
     module: &[(FunctionKey, Visibility, ExplicitInputs)],
     inventory: &TestInventory,
-) -> Result<ContractPair, Unmapped> {
+) -> Result<Contracts, Unmapped> {
     let key = target.key();
     if let Some(colliding) = collision(key, module) {
         return Err(Unmapped {
@@ -514,7 +514,7 @@ mod tests {
 
             let scopes: Vec<String> = mapped
                 .entries()
-                .map(|(_key, pair)| pair.unit.scope())
+                .map(|(_key, contracts)| contracts.unit().scope())
                 .collect();
             assert_eq!(scopes, vec!["tests::describe".to_owned()]);
         }

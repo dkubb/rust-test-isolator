@@ -1902,7 +1902,10 @@ fn target_detail(target: &TargetFunction) -> Value {
 fn contracts(scope: &TaskScope) -> Value {
     let mut sets: Vec<Value> = Vec::new();
     match scope {
-        TaskScope::Test { unit, property } => {
+        TaskScope::TestUnit { unit } => {
+            sets.push(contract(unit.class().name(), &unit.scope(), unit.count()));
+        }
+        TaskScope::TestUnitAndProperty { unit, property } => {
             sets.push(contract(unit.class().name(), &unit.scope(), unit.count()));
             sets.push(contract(
                 property.class().name(),
@@ -2349,7 +2352,7 @@ mod tests {
         let function = key(name);
         Task::new(
             target(name),
-            TaskScope::Test {
+            TaskScope::TestUnitAndProperty {
                 unit: contracts::<Unit>(&function),
                 property: contracts::<Property>(&function),
             },
@@ -3627,7 +3630,7 @@ mod tests {
             let function = key("double");
             let failed = rendered_task(
                 Mode::Test,
-                TaskScope::Test {
+                TaskScope::TestUnitAndProperty {
                     unit: contracts::<Unit>(&function),
                     property: contracts::<Property>(&function),
                 },
@@ -3638,7 +3641,7 @@ mod tests {
             );
             let withheld = rendered_task(
                 Mode::Test,
-                TaskScope::Test {
+                TaskScope::TestUnitAndProperty {
                     unit: contracts::<Unit>(&function),
                     property: contracts::<Property>(&function),
                 },

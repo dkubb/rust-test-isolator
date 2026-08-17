@@ -165,17 +165,46 @@ impl From<contract::Error> for Error {
     }
 }
 
-/// Both required contract sets of one target.
+/// The non-empty contract sets of one target.
 #[expect(
-    clippy::exhaustive_structs,
-    reason = "IDEA Section 5.3 requires exactly these two classes: a new class must break every constructor"
+    clippy::exhaustive_enums,
+    reason = "a target has a unit contract and either has or does not have an applicable property contract"
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContractPair {
-    /// The target's unit contracts.
-    pub unit: ContractSet<Unit>,
-    /// The target's property contracts.
-    pub property: ContractSet<Property>,
+pub enum Contracts {
+    /// Only the unit class applies to this target.
+    UnitOnly {
+        /// The target's unit contracts.
+        unit: ContractSet<Unit>,
+    },
+    /// Both unit and property classes apply to this target.
+    UnitAndProperty {
+        /// The target's unit contracts.
+        unit: ContractSet<Unit>,
+        /// The target's property contracts.
+        property: ContractSet<Property>,
+    },
+}
+
+impl Contracts {
+    /// The target's required unit contracts.
+    #[inline]
+    #[must_use]
+    pub const fn unit(&self) -> &ContractSet<Unit> {
+        match self {
+            Self::UnitOnly { unit } | Self::UnitAndProperty { unit, .. } => unit,
+        }
+    }
+
+    /// The target's property contracts, when that class applies.
+    #[inline]
+    #[must_use]
+    pub const fn property(&self) -> Option<&ContractSet<Property>> {
+        match self {
+            Self::UnitOnly { .. } => None,
+            Self::UnitAndProperty { property, .. } => Some(property),
+        }
+    }
 }
 
 /// The contract prefix one public target carries in one class.
@@ -196,11 +225,8 @@ where
 /// a required test is ignored, or a selected contract contradicts the
 /// validated model.
 #[inline]
-pub fn map_public(
-    target: &TargetFunction,
-    inventory: &TestInventory,
-) -> Result<ContractPair, Error> {
-    Ok(ContractPair {
+pub fn map_public(target: &TargetFunction, inventory: &TestInventory) -> Result<Contracts, Error> {
+    Ok(Contracts::UnitAndProperty {
         unit: class_set::<Unit>(target.key(), &[prefix_of(target.key())], inventory)?,
         property: class_set::<Property>(target.key(), &[prefix_of(target.key())], inventory)?,
     })
@@ -341,7 +367,7 @@ mod tests {
 
     mod map_public {
         use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
-        use crate::contracts::public::{Error, class_set_with, map_public, prefix_of};
+        use crate::contracts::public::{Contracts, Error, class_set_with, map_public, prefix_of};
         use crate::model::contract::{self, TestId, Unit};
         use crate::model::function::{
             CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
@@ -394,8 +420,12 @@ mod tests {
 
             assert_eq!(
                 (
-                    pair.unit.tests().map(TestId::to_string).collect::<Vec<_>>(),
-                    pair.property
+                    pair.unit()
+                        .tests()
+                        .map(TestId::to_string)
+                        .collect::<Vec<_>>(),
+                    pair.property()
+                        .expect("the variable-input target must have properties")
                         .tests()
                         .map(TestId::to_string)
                         .collect::<Vec<_>>()
@@ -405,6 +435,18 @@ mod tests {
                     vec!["beta::proptests::describe::classification_is_total".to_owned()]
                 )
             );
+        }
+
+        #[test]
+        fn represents_unit_only_without_an_empty_property_set() {
+            let complete = map_public(&target("beta", "describe"), &inventory())
+                .expect("both classes must map");
+            let contracts = Contracts::UnitOnly {
+                unit: complete.unit().clone(),
+            };
+
+            assert_eq!(contracts.unit().count(), 1);
+            assert_eq!(contracts.property(), None);
         }
 
         #[test]
@@ -428,7 +470,7 @@ mod tests {
                 map_public(&target("beta", "describe"), &inventory).expect("both classes must map");
 
             let packages: Vec<String> = pair
-                .unit
+                .unit()
                 .tests()
                 .map(|test| test.binary.package.to_string())
                 .collect();

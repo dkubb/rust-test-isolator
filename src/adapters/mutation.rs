@@ -1743,7 +1743,8 @@ fn bind_execution_input<'plan>(
     let tests = match task.scope() {
         TaskScope::MutationUnit { unit } => unit.tests().collect::<Vec<_>>(),
         TaskScope::MutationProperty { property } => property.tests().collect::<Vec<_>>(),
-        TaskScope::Test { .. }
+        TaskScope::TestUnit { .. }
+        | TaskScope::TestUnitAndProperty { .. }
         | TaskScope::CoverageUnit { .. }
         | TaskScope::CoverageProperty { .. } => {
             return Err(Error::UnplannedTask {
@@ -5129,7 +5130,7 @@ mod tests {
         };
         use crate::cli::Mode;
         use crate::contracts::map::ContractMap;
-        use crate::contracts::public::{ContractPair, prefix_of};
+        use crate::contracts::public::{Contracts, prefix_of};
         use crate::contracts::selection::{Error as SelectionError, render as render_selection};
         use crate::evidence::{Run, RunOptions};
         use crate::failure::{ExitStatus, FailureClass, InputStability};
@@ -5348,7 +5349,7 @@ mod tests {
         ) -> ContractMap {
             ContractMap::fixture(vec![(
                 key_target.key().clone(),
-                ContractPair {
+                Contracts::UnitAndProperty {
                     unit: contract_set::<Unit>(unit_target, unit_packages),
                     property: contract_set::<Property>(property_target, property_packages),
                 },

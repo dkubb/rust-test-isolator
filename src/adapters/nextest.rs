@@ -407,15 +407,21 @@ fn verified_run_with(
     project: &mut SelectionRenderer<'_>,
     execute: &mut CancellableExecution<'_>,
 ) -> Result<TerminalState, Error> {
-    let TaskScope::Test { unit, property } = task.scope() else {
-        return Err(Error::ForeignScope {
-            mode: task.mode().name(),
-        });
+    let intended: Vec<&TestId> = match task.scope() {
+        TaskScope::TestUnit { unit } => unit.tests().collect(),
+        TaskScope::TestUnitAndProperty { unit, property } => union(unit, property),
+        TaskScope::CoverageUnit { .. }
+        | TaskScope::CoverageProperty { .. }
+        | TaskScope::MutationUnit { .. }
+        | TaskScope::MutationProperty { .. } => {
+            return Err(Error::ForeignScope {
+                mode: task.mode().name(),
+            });
+        }
     };
     if cancellation.requested() {
         return Ok(cancelled());
     }
-    let intended: Vec<&TestId> = union(unit, property);
     let filterset = project(&intended)?;
     let ChildExecution::Completed(listed) =
         list_cancellable(context, &filterset, cancellation, execute)?
@@ -693,7 +699,8 @@ mod tests {
             vec![test_id("proptests::double::holds")],
         )
         .expect("the property contract must build");
-        Task::new(target, TaskScope::Test { unit, property }).expect("the task must build")
+        Task::new(target, TaskScope::TestUnitAndProperty { unit, property })
+            .expect("the task must build")
     }
 
     /// One test identity in the `alpha` package.
@@ -1243,7 +1250,9 @@ mod tests {
         fn refuses_a_foreign_task_scope() {
             let default = task();
             let unit = match default.scope() {
-                TaskScope::Test { unit, .. } => Some(unit.clone()),
+                TaskScope::TestUnit { unit } | TaskScope::TestUnitAndProperty { unit, .. } => {
+                    Some(unit.clone())
+                }
                 TaskScope::CoverageUnit { .. }
                 | TaskScope::CoverageProperty { .. }
                 | TaskScope::MutationUnit { .. }

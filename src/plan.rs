@@ -57,7 +57,7 @@
 use crate::adapters::mutation::{TargetSelection, TargetSelections};
 use crate::contracts::inventory::{SUPPORTED_RUNNER, require_supported};
 use crate::contracts::map::ContractMap;
-use crate::contracts::public::ContractPair;
+use crate::contracts::public::Contracts;
 use crate::contracts::{inventory, selection};
 use crate::evidence::digest::Encoder;
 use crate::failure::FailureClass;
@@ -367,10 +367,12 @@ pub fn plan_default(
     jobs: JobLimit,
     fail_fast: bool,
 ) -> Result<Plan, Error> {
-    let mut validate = |pair: &ContractPair| {
-        selection::render(&selection::union(&pair.unit, &pair.property))
-            .map(drop)
-            .map_err(Error::from)
+    let mut validate = |contracts: &Contracts| {
+        let mut tests = contracts.unit().tests().collect::<Vec<_>>();
+        if let Some(property) = contracts.property() {
+            tests.extend(property.tests());
+        }
+        selection::render(&tests).map(drop).map_err(Error::from)
     };
     let mut build = |target, scope| Task::new(target, scope).map_err(Error::from);
     plan_default_with(
@@ -385,7 +387,7 @@ pub fn plan_default(
 }
 
 /// Selection validation used by the planner.
-type SelectionValidator<'validate> = dyn FnMut(&ContractPair) -> Result<(), Error> + 'validate;
+type SelectionValidator<'validate> = dyn FnMut(&Contracts) -> Result<(), Error> + 'validate;
 
 /// Task construction used by the planner.
 type TaskBuilder<'build> = dyn FnMut(TargetFunction, TaskScope) -> Result<Task, Error> + 'build;
@@ -403,19 +405,20 @@ fn plan_default_with(
     require_runner(versions)?;
     let mut tasks: Vec<Task> = Vec::with_capacity(targets.len());
     for target in targets {
-        let pair = contracts
+        let contracts = contracts
             .get(target.key())
             .ok_or_else(|| Error::MissingContracts {
                 qualified: target.key().qualified(),
             })?;
-        validate(pair)?;
-        tasks.push(build(
-            target.clone(),
-            TaskScope::Test {
-                unit: pair.unit.clone(),
-                property: pair.property.clone(),
+        validate(contracts)?;
+        let scope = match contracts {
+            Contracts::UnitOnly { unit } => TaskScope::TestUnit { unit: unit.clone() },
+            Contracts::UnitAndProperty { unit, property } => TaskScope::TestUnitAndProperty {
+                unit: unit.clone(),
+                property: property.clone(),
             },
-        )?);
+        };
+        tasks.push(build(target.clone(), scope)?);
     }
     tasks.sort_by(|left, right| left.id().cmp(right.id()));
     require_owned_roots(&tasks)?;
@@ -442,11 +445,12 @@ pub(crate) fn plan_coverage(
     jobs: JobLimit,
     fail_fast: bool,
 ) -> Result<CoveragePlan, Error> {
-    let mut validate = |pair: &ContractPair| {
-        selection::render(&pair.unit.tests().collect::<Vec<_>>())
-            .and_then(|_unit| selection::render(&pair.property.tests().collect::<Vec<_>>()))
-            .map(drop)
-            .map_err(Error::from)
+    let mut validate = |contracts: &Contracts| {
+        selection::render(&contracts.unit().tests().collect::<Vec<_>>())?;
+        if let Some(property) = contracts.property() {
+            selection::render(&property.tests().collect::<Vec<_>>())?;
+        }
+        Ok(())
     };
     let mut build = |target, scope| Task::new(target, scope).map_err(Error::from);
     plan_coverage_with(
@@ -474,21 +478,25 @@ fn plan_coverage_with(
     let capability = require_coverage_tools(versions)?;
     let mut tasks: Vec<Task> = Vec::new();
     for target in targets {
-        let pair = contracts
+        let contracts = contracts
             .get(target.key())
             .ok_or_else(|| Error::MissingContracts {
                 qualified: target.key().qualified(),
             })?;
-        validate(pair)?;
-        for scope in [
+        validate(contracts)?;
+        tasks.push(build(
+            target.clone(),
             TaskScope::CoverageUnit {
-                unit: pair.unit.clone(),
+                unit: contracts.unit().clone(),
             },
-            TaskScope::CoverageProperty {
-                property: pair.property.clone(),
-            },
-        ] {
-            tasks.push(build(target.clone(), scope)?);
+        )?);
+        if let Some(property) = contracts.property() {
+            tasks.push(build(
+                target.clone(),
+                TaskScope::CoverageProperty {
+                    property: property.clone(),
+                },
+            )?);
         }
     }
     tasks.sort_by(|left, right| left.id().cmp(right.id()));
@@ -546,25 +554,29 @@ pub(crate) fn plan_mutation(
                 detail: format!("{} was requested without a proof", target.key().qualified()),
             });
         }
-        let pair = contracts
+        let contracts = contracts
             .get(target.key())
             .ok_or_else(|| Error::MissingContracts {
                 qualified: target.key().qualified(),
             })?;
-        selection::render(&pair.unit.tests().collect::<Vec<_>>())?;
-        selection::render(&pair.property.tests().collect::<Vec<_>>())?;
+        selection::render(&contracts.unit().tests().collect::<Vec<_>>())?;
+        if let Some(property) = contracts.property() {
+            selection::render(&property.tests().collect::<Vec<_>>())?;
+        }
         tasks.push(Task::new(
             target.clone(),
             TaskScope::MutationUnit {
-                unit: pair.unit.clone(),
+                unit: contracts.unit().clone(),
             },
         )?);
-        tasks.push(Task::new(
-            target.clone(),
-            TaskScope::MutationProperty {
-                property: pair.property.clone(),
-            },
-        )?);
+        if let Some(property) = contracts.property() {
+            tasks.push(Task::new(
+                target.clone(),
+                TaskScope::MutationProperty {
+                    property: property.clone(),
+                },
+            )?);
+        }
     }
     tasks.sort_by(|left, right| left.id().cmp(right.id()));
     require_owned_roots(&tasks)?;

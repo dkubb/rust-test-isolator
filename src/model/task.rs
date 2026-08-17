@@ -361,9 +361,14 @@ impl fmt::Display for JobLimit {
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskScope {
-    /// Default mode: both classes run together, because the task
-    /// makes no coverage or mutation claim.
-    Test {
+    /// Default mode when only the unit class applies.
+    TestUnit {
+        /// The target's unit contracts.
+        unit: ContractSet<Unit>,
+    },
+    /// Default mode when both classes apply and run together, because
+    /// the task makes no coverage or mutation claim.
+    TestUnitAndProperty {
         /// The target's unit contracts.
         unit: ContractSet<Unit>,
         /// The target's property contracts.
@@ -399,7 +404,7 @@ impl TaskScope {
     #[must_use]
     pub const fn mode(&self) -> Mode {
         match *self {
-            Self::Test { .. } => Mode::Test,
+            Self::TestUnit { .. } | Self::TestUnitAndProperty { .. } => Mode::Test,
             Self::CoverageUnit { .. } | Self::CoverageProperty { .. } => Mode::Coverage,
             Self::MutationUnit { .. } | Self::MutationProperty { .. } => Mode::Mutation,
         }
@@ -411,7 +416,7 @@ impl TaskScope {
     #[must_use]
     pub const fn discriminator(&self) -> TaskDiscriminator {
         match *self {
-            Self::Test { .. } => TaskDiscriminator::Test,
+            Self::TestUnit { .. } | Self::TestUnitAndProperty { .. } => TaskDiscriminator::Test,
             Self::CoverageUnit { .. } => TaskDiscriminator::CoverageUnit,
             Self::CoverageProperty { .. } => TaskDiscriminator::CoverageProperty,
             Self::MutationUnit { .. } => TaskDiscriminator::MutationUnit,
@@ -422,7 +427,8 @@ impl TaskScope {
     /// The target every contract set in this scope must name.
     fn contract_targets(&self) -> Vec<(TestClass, &FunctionKey)> {
         match self {
-            Self::Test { unit, property } => vec![
+            Self::TestUnit { unit } => vec![(TestClass::Unit, unit.target())],
+            Self::TestUnitAndProperty { unit, property } => vec![
                 (TestClass::Unit, unit.target()),
                 (TestClass::Property, property.target()),
             ],
@@ -1842,7 +1848,7 @@ mod tests {
 
     /// A default-mode scope for the given key.
     fn test_scope(function: &FunctionKey) -> TaskScope {
-        TaskScope::Test {
+        TaskScope::TestUnitAndProperty {
             unit: contracts::<Unit>(function),
             property: contracts::<Property>(function),
         }
@@ -2523,6 +2529,20 @@ mod tests {
         }
 
         #[test]
+        fn accepts_a_unit_only_default_contract_for_its_target() {
+            let function = key("version");
+            let scope = TaskScope::TestUnit {
+                unit: contracts::<Unit>(&function),
+            };
+
+            let built = Task::new(target(function), scope)
+                .expect("a unit-only contract naming its target must build");
+
+            assert_eq!(built.mode(), crate::cli::Mode::Test);
+            assert_eq!(built.id().discriminator, TaskDiscriminator::Test);
+        }
+
+        #[test]
         fn accepts_a_unit_coverage_contract_for_its_target() {
             let function = key("double");
             let scope = TaskScope::CoverageUnit {
@@ -2560,7 +2580,7 @@ mod tests {
         #[test]
         fn rejects_a_unit_contract_naming_another_function() {
             let function = key("double");
-            let scope = TaskScope::Test {
+            let scope = TaskScope::TestUnitAndProperty {
                 unit: contracts::<Unit>(&key("triple")),
                 property: contracts::<Property>(&function),
             };
@@ -2577,7 +2597,7 @@ mod tests {
         #[test]
         fn rejects_a_property_contract_naming_another_function() {
             let function = key("double");
-            let scope = TaskScope::Test {
+            let scope = TaskScope::TestUnitAndProperty {
                 unit: contracts::<Unit>(&function),
                 property: contracts::<Property>(&key("triple")),
             };
