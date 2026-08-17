@@ -1729,3 +1729,92 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+/// Workspace-context properties, grouped by public contract.
+#[expect(
+    clippy::expect_used,
+    reason = "property fixtures use fixed values that must remain valid"
+)]
+#[expect(
+    clippy::inline_modules,
+    reason = "property tests live inline with the code under test"
+)]
+#[expect(
+    clippy::single_call_fn,
+    reason = "named property fixtures keep generation separate from the act under test"
+)]
+mod proptests {
+    use super::{ModuleIndex, SourceTarget};
+    use crate::model::function::{CargoTarget, PackageName, TargetKind, TargetName};
+    use crate::model::repository::RepositoryPath;
+    use crate::source::config::Configuration;
+    use proptest::collection::btree_set;
+    use proptest::prelude::*;
+    use std::collections::BTreeSet;
+
+    /// One valid source target derived independently from the contract under
+    /// test.
+    fn source(value: u8) -> SourceTarget {
+        SourceTarget {
+            target: CargoTarget {
+                package: PackageName::parse("alpha").expect("the package must parse"),
+                name: TargetName::parse(&format!("tool{value}"))
+                    .expect("the target name must parse"),
+                kind: TargetKind::Binary,
+            },
+            root: RepositoryPath::parse(&format!("src/bin/tool{value}.rs"))
+                .expect("the source path must parse"),
+        }
+    }
+
+    /// A non-empty target order and its canonical ascending projection.
+    fn target_orders() -> impl Strategy<Value = (Vec<u8>, Vec<String>)> {
+        (btree_set(u8::MIN..=31, 1..=8), any::<bool>()).prop_map(
+            |(values, reversed): (BTreeSet<u8>, bool)| {
+                let mut input: Vec<u8> = values.iter().copied().collect();
+                if reversed {
+                    input.reverse();
+                }
+                let expected: Vec<String> = values
+                    .into_iter()
+                    .map(|value| format!("tool{value}"))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                (input, expected)
+            },
+        )
+    }
+
+    mod from_sources {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn orders_every_target_canonically((input, expected) in target_orders()) {
+                let targets: Vec<SourceTarget> = input.into_iter().map(source).collect();
+                let configuration = Configuration::new(&["unix"], &[], &[])
+                    .expect("the configuration must build");
+                let before = |_path: &RepositoryPath| None;
+                let after = |_path: &RepositoryPath| Some("pub fn value() {}".to_owned());
+                let configured = |_package: &PackageName| Some(&configuration);
+
+                let observed = ModuleIndex::from_sources(
+                    targets,
+                    &before,
+                    &after,
+                    &configured,
+                )
+                .map(|index| {
+                    index
+                        .targets()
+                        .map(|target| target.target.name.text().to_owned())
+                        .collect::<Vec<_>>()
+                });
+
+                prop_assert_eq!(observed, Ok(expected));
+            }
+        }
+    }
+}
