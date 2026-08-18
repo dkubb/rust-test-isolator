@@ -40,7 +40,7 @@ subject or a passing unit test.
 
 | Stage | Status | Current evidence |
 | --- | --- | --- |
-| 0 | Delivered | The Git, Rust-source, nextest, coverage, and mutation spikes are captured and ratified, except for the cross-adapter workspace-realization proof retained as Architecture open issue 11. |
+| 0 | Delivered | The Git, Rust-source, nextest, coverage, mutation, and cross-adapter workspace-realization spikes are captured and ratified. |
 | 1 | Delivered | Validated identities, task states, failure classes, stable exits, and versioned JSONL evidence are in the full gate. |
 | 2 | Delivered | Production selector resolution, snapshot capture, diff normalization, and postflight drift detection replay the Stage 0 fixtures. |
 | 3 | Delivered | Production Cargo/module indexing, cfg evaluation, hunk classification, historical mapping, deduplication, and explicit module paths are in the full gate. |
@@ -48,10 +48,10 @@ subject or a passing unit test.
 | 5 | Delivered | Default-mode planning, bounded nextest execution, aggregation, cancellation, and JSONL are exercised end to end. |
 | 6 | Delivered | Coverage tasks, LLVM JSON parsing, source intersection, zero-uncovered verdicts, isolation, and public pipeline dispatch are in the full gate. |
 | 7 | Delivered | Mutation attribution, selection round-trips, isolated class execution, total outcome accounting, and public pipeline dispatch are in the full gate. |
-| 8 | In progress | Hostile-boundary and interruption hardening are implemented. Default-mode, coverage, and mutation self-dogfood pass, while the consumer contract discrepancy and workspace-realization proof remain open, so no Stage 8 completion claim is made. |
+| 8 | In progress | Hostile-boundary and interruption hardening are implemented. Default-mode, coverage, mutation, and workspace-realization witnesses pass, while the consumer contract discrepancy remains open, so no Stage 8 completion claim is made. |
 
 Verification checkpoint: on 2026-08-17, `just ci` passed from a clean `main`
-implementation checkpoint at `3493fbe`. The remaining work is described in
+implementation checkpoint at `0cae9ce`. The remaining work is described in
 Stage 8; the Completion Definition is not yet satisfied.
 
 ## Stage 0: Resolve the Constraint Wall
@@ -456,16 +456,22 @@ Current dogfood evidence:
   replay also exposed that a private helper cannot invent its own contract
   module: its unit and property witnesses now live under the public
   `acquire_selections` contract and enter the helper's inherited module union.
+- The workspace-realization witness reuses one canonical dirty checkout across
+  default, coverage, and mutation public pipelines. Its changed function is
+  enabled by a default Cargo feature; the runs retain the test profile, host
+  target, owning package and source target, and contain no feature, profile, or
+  target override. The same witness observes a host built-in cfg as active,
+  the default feature cfg as active, and an unsupported custom cfg as unknown.
+  Architecture open issue 11 is therefore ratified rather than deferred.
 - The consumer replays cannot plan either strict mode until `git-precommit`
   supplies the required property scope, so the plan makes no compatibility
   claim for those comparisons yet.
 
 Next executable sequence:
 
-1. Complete the workspace-realization fixture for Architecture open issue 11.
-2. Prepare the missing `git-precommit` property scope as a separate reviewed
+1. Prepare the missing `git-precommit` property scope as a separate reviewed
    consumer change, then replay default, coverage, and mutation comparisons.
-3. Publish installation, supported-version, and JSONL compatibility contracts
+2. Publish installation, supported-version, and JSONL compatibility contracts
    only after those witnesses agree with the claims above.
 
 Acceptance:

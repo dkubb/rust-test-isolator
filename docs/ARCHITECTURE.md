@@ -811,10 +811,16 @@ The following are blockers, ordered before broad implementation:
 10. **Mutation policy.** RATIFIED by the Stage 0.5 spike (Section 10.3):
     unviable is accounted, non-gating, mandatorily reported; timeout is a
     distinct gating failure under an explicit deterministic `--timeout`.
-11. **Workspace realization.** Prove that Cargo metadata, test inventory, and
-    every verification adapter use the IDEA-defined default features, host
-    target, test profile, and owning package/target without configuration
-    drift; include built-in, feature, and unsupported custom cfg fixtures.
+11. **Workspace realization.** RATIFIED by the cross-adapter public-pipeline
+    witness: one canonical dirty checkout whose changed function is enabled by
+    a default Cargo feature passes default, coverage, and mutation modes under
+    the same host target and test profile. Real Cargo metadata and nextest
+    inventory feed all three runs; coverage is intercepted only at its report
+    boundary, while mutation uses a deterministic cargo-mutants alias with a
+    second package-owned binary target. The witness proves the owning package
+    filters and mutation source file, refuses every feature/profile/target
+    override flag, and evaluates a real host built-in cfg as active, the
+    default feature as active, and an unsupported custom cfg as unknown.
 12. **Snapshot mechanics.** RATIFIED by the Stage 0.3 spike: capture is a
     tree object written under an invocation-owned index (Section 6.1), proven
     deterministic, untracked-inclusive, ignored-exclusive, index-exclusive,
