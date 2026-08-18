@@ -48,11 +48,11 @@ subject or a passing unit test.
 | 5 | Delivered | Default-mode planning, bounded nextest execution, aggregation, cancellation, and JSONL are exercised end to end. |
 | 6 | Delivered | Coverage tasks, LLVM JSON parsing, source intersection, zero-uncovered verdicts, isolation, and public pipeline dispatch are in the full gate. |
 | 7 | Delivered | Mutation attribution, selection round-trips, isolated class execution, total outcome accounting, and public pipeline dispatch are in the full gate. |
-| 8 | In progress | Hostile-boundary and interruption hardening are implemented. Default-mode and coverage self-dogfood pass, while mutation self-dogfood, the consumer contract discrepancy, and workspace-realization proof remain open, so no Stage 8 completion claim is made. |
+| 8 | In progress | Hostile-boundary and interruption hardening are implemented. Default-mode, coverage, and mutation self-dogfood pass, while the consumer contract discrepancy and workspace-realization proof remain open, so no Stage 8 completion claim is made. |
 
 Verification checkpoint: on 2026-08-17, `just ci` passed from a clean `main`
-implementation checkpoint at `32f755a`. The remaining work is described in Stage 8; the
-Completion Definition is not yet satisfied.
+implementation checkpoint at `3493fbe`. The remaining work is described in
+Stage 8; the Completion Definition is not yet satisfied.
 
 ## Stage 0: Resolve the Constraint Wall
 
@@ -446,18 +446,26 @@ Current dogfood evidence:
   that a combined example test is not evidence for three separately mapped
   public methods, and that a property class must execute every enforced region
   independently even when the unit class already covers it.
-- Mutation self-dogfood has not run yet. The consumer replays cannot plan
-  either strict mode until `git-precommit` supplies the required property
-  scope, so the plan makes no compatibility claim for those comparisons yet.
+- Mutation self-dogfood over `04501b4^..3493fbe` passes all 44 planned tasks
+  with completed termination. The repair skips structurally valid non-function
+  cargo-mutants candidates, normalizes qualified function display names for
+  attribution, filters unrelated candidates while refusing same-identity span
+  drift, constrains listing and execution by source file as well as exact
+  regex, and uses an explicit 60-second mutant timeout after the original
+  10-second budget rejected a valid module-wide private contract baseline. The
+  replay also exposed that a private helper cannot invent its own contract
+  module: its unit and property witnesses now live under the public
+  `acquire_selections` contract and enter the helper's inherited module union.
+- The consumer replays cannot plan either strict mode until `git-precommit`
+  supplies the required property scope, so the plan makes no compatibility
+  claim for those comparisons yet.
 
 Next executable sequence:
 
-1. Replay mutation self-dogfood and retain its end-to-end witness alongside the
-   passing default and coverage witnesses.
-2. Complete the workspace-realization fixture for Architecture open issue 11.
-3. Prepare the missing `git-precommit` property scope as a separate reviewed
+1. Complete the workspace-realization fixture for Architecture open issue 11.
+2. Prepare the missing `git-precommit` property scope as a separate reviewed
    consumer change, then replay default, coverage, and mutation comparisons.
-4. Publish installation, supported-version, and JSONL compatibility contracts
+3. Publish installation, supported-version, and JSONL compatibility contracts
    only after those witnesses agree with the claims above.
 
 Acceptance:

@@ -536,7 +536,14 @@ summary. It does not claim per-monomorphization coverage.
 
 Mutation planning first invokes cargo-mutants list mode with JSON. The parser
 maps each reported mutant's structured file and function span back to the
-target `FunctionId`. Only mapped candidates enter the task.
+target `FunctionId`. A structurally valid candidate with `function: null` is a
+recognized non-function candidate and is skipped. Cargo-mutants may render an
+associated function as an owner-qualified display name; the adapter projects
+that display to the final item identifier for target matching while retaining
+package, file, function span, mutation span, and full candidate name as the
+attribution authority. Unrelated listed functions are filtered, but a
+candidate claiming a requested identity with a different function span fails
+closed. Only mapped candidates enter the task.
 
 Execution selection renders an anchored alternation (`^(?:...|...)$`) from the
 validated candidate names, escaping ONLY the regex metacharacter set — blanket
@@ -544,6 +551,10 @@ escaping breaks selection because the engine reads sequences such as `\<` as
 word-boundary assertions. The mandatory second list operation then proves the
 projection selects exactly the intended set; this round-trip is what caught
 the escaping hazard and it stays a hard requirement.
+The initial listing, global proof listing, target proof listing, and execution
+also carry the exact source file constraint. Regex and file constraints are
+therefore conjunctive at every cargo-mutants boundary; a tool-side regex match
+outside the requested file cannot enter either proof or execution.
 For a public function, the task's matching unit or present property contract set is the
 test filter. For a private function, all public contracts of the task's test
 class in the containing module are the filter.
@@ -563,8 +574,11 @@ verdict exists.
 The ratified policy: unviable mutants are accounted, non-gating, and
 mandatorily reported (they measure the type's constructibility, not test
 strength); timed-out mutants are a distinct outcome and FAIL (the verdict is
-budget-dependent, so the adapter always passes an explicit `--timeout` to
-make the budget deterministic).
+budget-dependent, so the adapter always passes an explicit 60-second
+`--timeout` to make the budget deterministic). The original 10-second spike
+budget was insufficient for a valid self-dogfood baseline that ran 44 tests
+for a private function's module-wide public contract; the 60-second value is
+the smallest tested deterministic budget that preserves that valid baseline.
 
 The mutation adapter does not imply the coverage verdict. That is why coverage
 and mutation remain exclusive user-selected modes with distinct claims.
