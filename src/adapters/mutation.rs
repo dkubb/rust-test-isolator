@@ -4567,7 +4567,8 @@ mod tests {
 
     mod acquire_selections {
         use super::{
-            ATTRIBUTION_JSON, Captured, Fake, MutationError, target, target_with_span, tree,
+            ATTRIBUTION_JSON, Captured, Fake, MutationError, execution_request_at, target,
+            target_with_span, tree,
         };
         use crate::git::blob::TreeSources;
         use crate::model::task::FailedExit;
@@ -4579,6 +4580,12 @@ mod tests {
         use std::fs;
         use std::path::Path;
         use tempfile::tempdir;
+
+        #[test]
+        fn carries_the_exact_aggregate_budget_into_execution_requests() {
+            execution_request_at(Path::new("/workspace"))
+                .expect("the acquired authority must mint an execution request");
+        }
 
         #[test]
         fn production_entry_refuses_the_wrong_aggregate_budget() {
@@ -9309,6 +9316,27 @@ fn main() {
 #[cfg(test)]
 /// Generated cargo-mutants listing contracts, grouped by public function.
 mod proptests {
+    mod acquire_selections {
+        use crate::adapters::mutation::tests::execution_request_at;
+        use proptest::prelude::*;
+        use std::path::PathBuf;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4))]
+
+            #[test]
+            fn carries_the_exact_aggregate_budget_through_every_generated_workspace(
+                segment in "[a-z][a-z0-9]{0,7}"
+            ) {
+                let workspace = PathBuf::from(format!("/workspace/{segment}"));
+
+                let observed = execution_request_at(&workspace);
+
+                prop_assert!(observed.is_ok());
+            }
+        }
+    }
+
     mod attribute {
         use crate::adapters::mutation::tests::{
             Captured, Missing, listed, target, target_with_span, tree,
