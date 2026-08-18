@@ -138,6 +138,14 @@ After command-line parsing succeeds, standard output is reserved for JSONL.
 Human progress, summaries, skipped-construct diagnostics, and refusal details
 go to standard error.
 
+This release emits JSONL schema version `3`. The schema number, event names,
+field meanings, and exit-status table are compatibility surface. Consumers
+must inspect `schema_version` and reject any version they do not implement;
+they must not guess that a newer document preserves an older meaning. Schema
+V3 has two document shapes: planned reports contain `task_observation` events
+followed by `run_summary`, while a source-proven refusal before planning emits
+one `invocation_failure` event.
+
 Successful report construction for a planned invocation emits one current-schema
 task observation per planned task in canonical order, followed by one canonical
 `run_summary`. A primary refusal after planning can instead return only its typed

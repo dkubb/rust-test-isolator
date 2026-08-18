@@ -168,6 +168,13 @@ mod tests {
         #[test]
         fn makes_planned_jsonl_conditional_on_terminal_report_construction() {
             let expected = concat!(
+                "This release emits JSONL schema version `3`. The schema number, event names,\n",
+                "field meanings, and exit-status table are compatibility surface. Consumers\n",
+                "must inspect `schema_version` and reject any version they do not implement;\n",
+                "they must not guess that a newer document preserves an older meaning. Schema\n",
+                "V3 has two document shapes: planned reports contain `task_observation` events\n",
+                "followed by `run_summary`, while a source-proven refusal before planning emits\n",
+                "one `invocation_failure` event.\n\n",
                 "Successful report construction for a planned invocation emits one current-schema\n",
                 "task observation per planned task in canonical order, followed by one canonical\n",
                 "`run_summary`. A primary refusal after planning can instead return only its typed\n",

@@ -48,11 +48,12 @@ subject or a passing unit test.
 | 5 | Delivered | Default-mode planning, bounded nextest execution, aggregation, cancellation, and JSONL are exercised end to end. |
 | 6 | Delivered | Coverage tasks, LLVM JSON parsing, source intersection, zero-uncovered verdicts, isolation, and public pipeline dispatch are in the full gate. |
 | 7 | Delivered | Mutation attribution, selection round-trips, isolated class execution, total outcome accounting, and public pipeline dispatch are in the full gate. |
-| 8 | In progress | Hostile-boundary and interruption hardening are implemented. Default-mode, coverage, mutation, and workspace-realization witnesses pass, while the consumer contract discrepancy remains open, so no Stage 8 completion claim is made. |
+| 8 | Delivered | Hostile-boundary and interruption hardening, all three self-dogfood modes, workspace realization, completed consumer comparisons, and the published install/JSONL compatibility contract are in the clean full gate. |
 
 Verification checkpoint: on 2026-08-17, `just ci` passed from a clean `main`
-implementation checkpoint at `0cae9ce`. The remaining work is described in
-Stage 8; the Completion Definition is not yet satisfied.
+implementation checkpoint at `0cae9ce`. The later documentation and read-back
+delivery commits preserve shipped behavior, and the Completion Definition is
+satisfied.
 
 ## Stage 0: Resolve the Constraint Wall
 
@@ -428,11 +429,6 @@ change after discrepancies are resolved.
 
 Current dogfood evidence:
 
-- The default-mode `git-precommit` replay now passes explicit Rust module-path
-  discovery and reaches contract mapping. It refuses 12 selected `resume`
-  public contracts that accept runtime inputs but have no matching property
-  contract. The zero-input exception does not apply to those functions; this
-  is an explained consumer-contract discrepancy, not a passing comparison.
 - Default-mode self-dogfood over `04501b4^..63b80bb` passes end to end under
   the pinned Rust 1.97.0 toolchain. The repair added one runtime-input property
   contract, disambiguated the private module-directory helper, admitted Cargo's
@@ -463,16 +459,33 @@ Current dogfood evidence:
   target override. The same witness observes a host built-in cfg as active,
   the default feature cfg as active, and an unsupported custom cfg as unknown.
   Architecture open issue 11 is therefore ratified rather than deferred.
-- The consumer replays cannot plan either strict mode until `git-precommit`
-  supplies the required property scope, so the plan makes no compatibility
-  claim for those comparisons yet.
+- A separate reviewable `git-precommit` consumer change adds sibling property
+  contracts for resume, abort, retry, and start; disambiguates the private
+  recovery-id helper; and enables a hermetic binary dispatch contract. At
+  consumer checkpoint `e916ba8`, default mode over `7541430^..HEAD` passes all
+  35 isolated tasks with completed termination and no retained artifacts.
+- The same consumer checkpoint completes all 70 coverage tasks. Twenty-one
+  pass and 49 fail with exact uncovered source evidence: 15 unit tasks expose
+  existing example-test gaps and 34 property tasks expose narrow generated
+  scopes, concentrated in `resume`. This is consumer coverage debt, not an
+  unexplained target, contract, or tool difference.
+- The mutation comparison also completes all 70 tasks. Fifty-eight pass and 12
+  fail: three unit tasks and nine property tasks retain 25 mutants. The run
+  reports 23 caught and 102 unviable task-class outcomes, with zero timed-out
+  or unaccounted outcomes. Every survivor is bound to an exact function,
+  class, source location, and mutation operator; the strict failure therefore
+  agrees with the coverage diagnosis.
+- `README.md` publishes the exact stable and coverage toolchains, Cargo-tool
+  pins, supported report schema, schema-V3 document shapes, stable exit table,
+  mode claims, cleanup behavior, and trust boundary.
 
 Next executable sequence:
 
-1. Prepare the missing `git-precommit` property scope as a separate reviewed
-   consumer change, then replay default, coverage, and mutation comparisons.
-2. Publish installation, supported-version, and JSONL compatibility contracts
-   only after those witnesses agree with the claims above.
+1. The initial product has no remaining implementation stage.
+2. `git-precommit` gate adoption remains a separate consumer decision. If it
+   adopts the strict modes, expand its unit and generated contracts until the
+   recorded 70-task coverage and mutation comparisons pass; do not weaken this
+   tool's class-independent claims to make adoption easier.
 
 Acceptance:
 
@@ -507,3 +520,7 @@ mode claims are supported by end-to-end fixtures, every architecture proof
 spike is either ratified or explicitly deferred outside those claims, the full
 gate leaves a clean checkout, and the documentation matches the shipped JSONL
 and CLI compatibility surfaces.
+
+That definition is satisfied as of 2026-08-17. Consumer adoption debt remains
+outside this repository and does not weaken or expand the completed product's
+claims.
