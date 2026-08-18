@@ -5466,6 +5466,29 @@ fn main() {
 "#;
 
         pub(super) fn install_fixture(workspace: &Path) {
+            install_fixture_with(workspace, LISTING, OUTCOMES);
+        }
+
+        /// Installs the same external-tool fixture for the default-feature
+        /// source layout used by the public cross-adapter witness.
+        pub(super) fn install_feature_fixture(workspace: &Path) {
+            let listing = feature_document(LISTING);
+            let outcomes = feature_document(OUTCOMES);
+            install_fixture_with(workspace, &listing, &outcomes);
+        }
+
+        /// Shifts the base function and mutation spans by the feature gate's
+        /// one additional source line.
+        fn feature_document(document: &str) -> String {
+            document
+                .replace("\"line\":7", "\"line\":8")
+                .replace("src/lib.rs:6:5", "src/lib.rs:7:5")
+                .replace("\"line\":6", "\"line\":7")
+        }
+
+        /// Installs one exact listing and outcomes pair behind the Cargo
+        /// alias used by public mutation tests.
+        fn install_fixture_with(workspace: &Path, listing: &str, outcomes: &str) {
             fs::create_dir_all(workspace.join(".cargo"))
                 .expect("the Cargo configuration directory must build");
             fs::create_dir_all(workspace.join("src/bin"))
@@ -5475,9 +5498,9 @@ fn main() {
                 "[alias]\nmutants = \"run --quiet --bin fixture_mutants --\"\n",
             )
             .expect("the Cargo alias must be writable");
-            fs::write(workspace.join(".cargo/listing.json"), LISTING)
+            fs::write(workspace.join(".cargo/listing.json"), listing)
                 .expect("the listing fixture must be writable");
-            fs::write(workspace.join(".cargo/outcomes.json"), OUTCOMES)
+            fs::write(workspace.join(".cargo/outcomes.json"), outcomes)
                 .expect("the outcome fixture must be writable");
             fs::write(
                 workspace.join("src/bin/fixture_mutants.rs"),
@@ -7176,7 +7199,7 @@ fn main() {
         use tempfile::TempDir;
 
         #[cfg(unix)]
-        use super::compose_mutation_dispatch::install_fixture;
+        use super::compose_mutation_dispatch::{install_feature_fixture, install_fixture};
         #[cfg(unix)]
         use crate::evidence::{RunId, RunOptions};
         #[cfg(unix)]
@@ -7184,19 +7207,24 @@ fn main() {
         #[cfg(unix)]
         use crate::git::snapshot;
         #[cfg(unix)]
+        use crate::model::function::PackageName;
+        #[cfg(unix)]
         use crate::model::repository::{
-            BuildConfiguration, ObjectId, RepositorySnapshot, Subdirectory,
+            BuildConfiguration, FeatureSelection, ObjectId, Profile, RepositorySnapshot,
+            Subdirectory,
         };
         #[cfg(unix)]
         use crate::model::selector::Selector;
         #[cfg(unix)]
-        use crate::pipeline::{build_configuration, preflight_tool_versions};
+        use crate::pipeline::{build_configuration, configurations, preflight_tool_versions};
         #[cfg(unix)]
         use crate::process::StdoutCapture;
         #[cfg(unix)]
+        use crate::source::config::Activity;
+        #[cfg(unix)]
         use serde_json::{Value, json};
         #[cfg(unix)]
-        use std::collections::BTreeSet;
+        use std::collections::{BTreeMap, BTreeSet};
         #[cfg(unix)]
         use std::env;
         #[cfg(unix)]
@@ -8209,6 +8237,23 @@ fn main() {
             repo
         }
 
+        /// A committed default-feature package using the mutation fixture
+        /// whose candidate spans match [`FEATURE_LIBRARY`].
+        #[cfg(unix)]
+        fn feature_mutation_witness() -> Repo {
+            let repo = packaged(FEATURE_MANIFEST, FEATURE_LIBRARY);
+            install_feature_fixture(repo.path());
+            repo.write_file(
+                ".gitignore",
+                "target\nCargo.lock\n.cargo/listing-runs\n.cargo/outcome-runs\n\
+                 .cargo/outcome-requests\n",
+            )
+            .expect("the mutation ignore rules must be written");
+            repo.commit_all("Add the default-feature mutation fixture")
+                .expect("the mutation fixture commit must apply");
+            repo
+        }
+
         /// A committed zero-input package using the mutation fixture alias.
         #[cfg(unix)]
         fn zero_input_mutation_witness() -> Repo {
@@ -8575,6 +8620,89 @@ fn main() {
                 "the gated function must be discovered: {}",
                 report.events
             );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn realizes_one_default_workspace_configuration_across_every_mode() {
+            let repo = feature_mutation_witness();
+            let canonical_repo =
+                fs::canonicalize(repo.path()).expect("the fixture repository must canonicalize");
+            write(
+                &repo,
+                &FEATURE_LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE),
+            );
+            let cancellation = Cancellation::new();
+            let configuration = build_configuration(&ProcessExecutor, repo.path(), &cancellation)
+                .expect("the host build configuration must resolve");
+            let package = PackageName::parse("witness").expect("the package must parse");
+            let features = BTreeMap::from([(
+                package.clone(),
+                vec!["default".to_owned(), "extra".to_owned()],
+            )]);
+            let configured =
+                configurations(&ProcessExecutor, repo.path(), &features, &cancellation)
+                    .expect("the host cfg set must resolve");
+            let effective = configured
+                .require(&package)
+                .expect("the owning package must have one configuration");
+
+            let default = run(&request(), repo.path())
+                .expect("the default invocation must use the shared configuration");
+            let coverage_executor = PublicCoverage::default();
+            let coverage = run_with(coverage_executor.clone(), &coverage_request(), repo.path())
+                .expect("the coverage invocation must use the shared configuration");
+            let mutation = run(&mutation_request(), repo.path())
+                .expect("the mutation invocation must use the shared configuration");
+            let coverage_requests = coverage_executor.requests();
+            let override_flags = [
+                "--all-features",
+                "--features",
+                "--no-default-features",
+                "--profile",
+                "--release",
+                "--target",
+            ];
+
+            assert_eq!(configuration.profile, Profile::Test);
+            assert_eq!(configuration.features, FeatureSelection::Default);
+            assert!(!configuration.target.text().is_empty());
+            assert_eq!(effective.name_activity("unix"), Activity::Active);
+            assert_eq!(
+                effective.pair_activity("feature", "extra"),
+                Activity::Active
+            );
+            assert_eq!(
+                effective.name_activity("has_vendored_ssl"),
+                Activity::Unknown
+            );
+            assert_eq!(default.status, ExitStatus::Success, "{}", default.events);
+            assert_eq!(coverage.status, ExitStatus::Success, "{}", coverage.events);
+            assert_eq!(mutation.status, ExitStatus::Success, "{}", mutation.events);
+            assert_eq!(coverage_requests.len(), 2);
+            assert!(
+                coverage_requests.iter().all(|child| {
+                    child.directory == canonical_repo
+                        && child
+                            .arguments
+                            .iter()
+                            .all(|argument| !override_flags.contains(&argument.as_str()))
+                        && child
+                            .arguments
+                            .last()
+                            .is_some_and(|filter| filter.contains("package(=witness)"))
+                }),
+                "unexpected coverage requests: {coverage_requests:#?}"
+            );
+            assert!([&default, &coverage, &mutation].iter().all(|report| {
+                report.events.contains("\"target\":\"double\"")
+                    && report
+                        .summary
+                        .split_whitespace()
+                        .all(|token| !override_flags.contains(&token))
+            }));
+            assert_eq!(mutation.summary.matches("--package witness").count(), 2);
+            assert_eq!(mutation.summary.matches("--file src/lib.rs").count(), 2);
         }
 
         #[test]
