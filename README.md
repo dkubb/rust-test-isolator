@@ -135,7 +135,9 @@ targets use same-module public contracts.
 Each class must account for every planned mutant with zero surviving and zero
 unaccounted mutants. Timed-out mutants fail. Unviable mutants are non-gating
 but always reported. Mutation success makes no coverage claim and does not show
-that a wider test suite would observe every interaction.
+that a wider test suite would observe every interaction. The public `--jobs`
+limit bounds outer mutation tasks; every cargo-mutants execution also receives
+an explicit inner `--jobs 1` limit.
 
 ## Output, Interruption, and Exit Status
 
@@ -168,7 +170,9 @@ structured function identity and exact contract classes, retains the relevant
 exact tool table, and gives the next useful corrective action. If a child
 reached the process boundary, `command` retains its program and argument
 boundaries with state `attempted`; a refusal before that boundary records state
-`not-observed` instead of fabricating a command.
+`not-observed` instead of fabricating a command. The structured target includes
+the canonical function `name` and a closed `owner` object: free, inherent with
+`type_path`, or trait with `trait_path` and `type_path`.
 Nextest list observations remain attached through inventory parsing and exact
 selection comparison. Cargo-mutants execution observations likewise remain
 attached through outcome parsing and total accounting, so either post-child
@@ -186,8 +190,11 @@ that no function verification ran. A source-proven refusal before a plan exists
 emits one schema-V7 `invocation_failure` instead: it has no fabricated run ID,
 task, outcome, or verdict. It names the exact pre-plan stage; when a child
 completed before a later refusal, it also retains the exact request and bounded
-child result. A refusal without enough bounded source evidence emits no partial
-JSONL document.
+child result. Metadata, workspace, compiler, exact-tool, and inventory
+projections all preserve that completed evidence. Current-directory and
+invocation-root creation failures emit the same taskless document with an empty
+retained-artifact set because no root existed. Failures before a valid request
+model exists, such as command-line parsing, emit no partial JSONL document.
 
 During an active CLI invocation, Ctrl-C requests cooperative interruption.
 Cancellation before admission starts no child. An admitted child is stopped at
@@ -275,8 +282,11 @@ typed causes without retrying cleanup or fabricating a task observation.
 The command is not a sandbox. Cargo, Git, and the external verification tools
 compile, execute, and inspect repository content with the invoking user's
 authority, just as the equivalent selected commands would. Repository content
-is never interpolated through an extra shell. Descriptor confinement for
-mutation and Git artifacts proves opened object identity, not protection from
+is never interpolated through an extra shell. Evidence records each logical
+program and ordered argument boundary, its exact reported version identity, and
+the inherited-environment fingerprint that resolves it; it does not claim a
+separately resolved executable pathname or file digest. Descriptor confinement
+for mutation and Git artifacts proves opened object identity, not protection from
 continuously racing unrelated same-UID namespace or content actors. Those actors
 must remain quiescent while descriptor authority is established and through
 immediate consumption of a retained reader.

@@ -492,6 +492,22 @@ impl PartialEq for PrePlanCancellation {
 )]
 impl Eq for PrePlanCancellation {}
 
+/// One ordinary pre-plan refusal that occurred after its exact child completed.
+///
+/// The fields are private so callers cannot pair an arbitrary refusal with an
+/// unrelated request or observation. The pipeline constructs this carrier only
+/// at the completed process boundary and consumes it while composing taskless
+/// evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedChildRefusal {
+    /// The unchanged refusal produced while validating the completed child.
+    primary: Error,
+    /// The exact request admitted at the process boundary.
+    request: ChildRequest,
+    /// The bounded completed child result.
+    child: ChildResult,
+}
+
 /// One failure while running the pipeline.
 #[expect(
     clippy::error_impl_error,
@@ -578,6 +594,11 @@ pub enum Error {
         /// The shared affine cancellation evidence and typed cause.
         failure: PrePlanCancellation,
     },
+    /// A pre-plan child completed before its result was refused.
+    CompletedChild {
+        /// The constructively paired request, result, and projection refusal.
+        failure: Box<CompletedChildRefusal>,
+    },
     /// A pre-plan Git dispatch was cancelled with exact shared evidence.
     PrePlanGitCancelled {
         /// The logical invocation and optional configured-process evidence.
@@ -653,6 +674,11 @@ pub enum Error {
         /// The refused directory.
         directory: String,
     },
+    /// The process current directory could not be acquired at all.
+    CurrentDirectory {
+        /// The path-free operating-system failure category.
+        detail: String,
+    },
 }
 
 /// One invocation refusal retained beside a later cleanup refusal.
@@ -703,6 +729,8 @@ enum PrimaryFailureKind {
     OwnedRoot(String),
     /// The current directory was unusable.
     Directory(String),
+    /// The current directory could not be acquired.
+    CurrentDirectory(String),
 }
 
 /// One cleanup refusal paired with its exact earlier invocation refusal.
@@ -774,6 +802,8 @@ pub struct EvidenceAfterFailure {
 /// Path-free cleanup state after evidence composition refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum EvidenceFailureCleanup {
+    /// No invocation root existed, so there was nothing to clean.
+    NotCreated,
     /// Explicit root removal succeeded.
     Removed,
     /// Cleanup refused; its lexical target is deliberately unavailable.
@@ -802,6 +832,7 @@ impl Error {
             | Self::PrePlanCancelled { .. }
             | Self::PrePlanGitCancelled { .. }
             | Self::Evidence { .. } => FailureClass::Tooling,
+            Self::CompletedChild { failure } => failure.primary.class(),
             Self::ReportedFailure { failure } => failure.primary.class(),
             Self::ReportedRunFailure { failure } => failure.class(),
             Self::OwnedRoot { .. }
@@ -811,9 +842,12 @@ impl Error {
             | Self::CleanupAfterUnverified { .. }
             | Self::CleanupAfterFailure { .. }
             | Self::CleanupAfterReportedFailure { .. }
-            | Self::Directory { .. } => FailureClass::Repository,
+            | Self::Directory { .. }
+            | Self::CurrentDirectory { .. } => FailureClass::Repository,
             Self::EvidenceAfterFailure { failure } => match failure.cleanup {
-                EvidenceFailureCleanup::Removed => FailureClass::Tooling,
+                EvidenceFailureCleanup::NotCreated | EvidenceFailureCleanup::Removed => {
+                    FailureClass::Tooling
+                }
                 EvidenceFailureCleanup::Refused(_) => FailureClass::Repository,
             },
         }
@@ -852,6 +886,7 @@ impl Error {
             | Self::Postflight { .. }
             | Self::Tooling { .. }
             | Self::PrePlanCancelled { .. }
+            | Self::CompletedChild { .. }
             | Self::PrePlanGitCancelled { .. }
             | Self::Evidence { .. }
             | Self::OwnedRoot { .. }
@@ -859,7 +894,8 @@ impl Error {
             | Self::CleanupAfterUnverified { .. }
             | Self::CleanupAfterFailure { .. }
             | Self::EvidenceAfterFailure { .. }
-            | Self::Directory { .. } => None,
+            | Self::Directory { .. }
+            | Self::CurrentDirectory { .. } => None,
         }
     }
 
@@ -883,6 +919,7 @@ impl Error {
             | Self::Postflight { .. }
             | Self::Tooling { .. }
             | Self::PrePlanCancelled { .. }
+            | Self::CompletedChild { .. }
             | Self::PrePlanGitCancelled { .. }
             | Self::Evidence { .. }
             | Self::OwnedRoot { .. }
@@ -894,7 +931,8 @@ impl Error {
             | Self::ReportedRunFailure { .. }
             | Self::CleanupAfterReportedFailure { .. }
             | Self::EvidenceAfterFailure { .. }
-            | Self::Directory { .. } => None,
+            | Self::Directory { .. }
+            | Self::CurrentDirectory { .. } => None,
         }
     }
 }
@@ -918,12 +956,16 @@ impl PrimaryFailure {
             Error::Postflight { source } => PrimaryFailureKind::Postflight(source),
             Error::Tooling { detail } => PrimaryFailureKind::Tooling(detail),
             Error::PrePlanCancelled { failure } => PrimaryFailureKind::PrePlanCancelled(failure),
+            Error::CompletedChild { failure } => {
+                return Self::from_error(failure.primary);
+            }
             Error::PrePlanGitCancelled { failure } => {
                 PrimaryFailureKind::PrePlanGitCancelled(failure)
             }
             Error::Evidence { source } => PrimaryFailureKind::Evidence(source),
             Error::OwnedRoot { detail } => PrimaryFailureKind::OwnedRoot(detail),
             Error::Directory { directory } => PrimaryFailureKind::Directory(directory),
+            Error::CurrentDirectory { detail } => PrimaryFailureKind::CurrentDirectory(detail),
             Error::Cleanup { .. }
             | Error::CleanupUnverified { .. }
             | Error::CleanupUnverifiedReported { .. }
@@ -959,9 +1001,9 @@ impl PrimaryFailure {
             | PrimaryFailureKind::PrePlanCancelled(_)
             | PrimaryFailureKind::PrePlanGitCancelled(_)
             | PrimaryFailureKind::Evidence(_) => FailureClass::Tooling,
-            PrimaryFailureKind::OwnedRoot(_) | PrimaryFailureKind::Directory(_) => {
-                FailureClass::Repository
-            }
+            PrimaryFailureKind::OwnedRoot(_)
+            | PrimaryFailureKind::Directory(_)
+            | PrimaryFailureKind::CurrentDirectory(_) => FailureClass::Repository,
         }
     }
 
@@ -988,7 +1030,8 @@ impl PrimaryFailure {
             | PrimaryFailureKind::PrePlanGitCancelled(_)
             | PrimaryFailureKind::Evidence(_)
             | PrimaryFailureKind::OwnedRoot(_)
-            | PrimaryFailureKind::Directory(_) => None,
+            | PrimaryFailureKind::Directory(_)
+            | PrimaryFailureKind::CurrentDirectory(_) => None,
         }
     }
 
@@ -1015,7 +1058,8 @@ impl PrimaryFailure {
             | PrimaryFailureKind::PrePlanCancelled(_)
             | PrimaryFailureKind::Evidence(_)
             | PrimaryFailureKind::OwnedRoot(_)
-            | PrimaryFailureKind::Directory(_) => None,
+            | PrimaryFailureKind::Directory(_)
+            | PrimaryFailureKind::CurrentDirectory(_) => None,
         }
     }
 }
@@ -1156,6 +1200,9 @@ impl fmt::Display for PrimaryFailure {
             PrimaryFailureKind::Directory(directory) => {
                 write!(f, "the directory {directory} is not a usable absolute path")
             }
+            PrimaryFailureKind::CurrentDirectory(detail) => {
+                write!(f, "the current directory could not be read: {detail}")
+            }
         }
     }
 }
@@ -1191,6 +1238,7 @@ impl fmt::Display for Error {
                 failure.request().rendered(),
                 failure.cause()
             ),
+            Self::CompletedChild { failure } => write!(f, "{}", failure.primary),
             Self::PrePlanGitCancelled { failure } => write!(
                 f,
                 "git {} was cancelled after {}",
@@ -1238,6 +1286,11 @@ impl fmt::Display for Error {
                 failure.detail
             ),
             Self::EvidenceAfterFailure { failure } => match &failure.cleanup {
+                EvidenceFailureCleanup::NotCreated => write!(
+                    f,
+                    "terminal evidence could not be composed before an invocation root existed: {}",
+                    failure.evidence
+                ),
                 EvidenceFailureCleanup::Removed => write!(
                     f,
                     "terminal evidence could not be composed: {}",
@@ -1252,6 +1305,9 @@ impl fmt::Display for Error {
             },
             Self::Directory { directory } => {
                 write!(f, "the directory {directory} is not a usable absolute path")
+            }
+            Self::CurrentDirectory { detail } => {
+                write!(f, "the current directory could not be read: {detail}")
             }
         }
     }
@@ -1269,6 +1325,7 @@ impl error::Error for Error {
             Self::CleanupAfterUnverified { failure } => Some(&failure.primary),
             Self::CleanupAfterReportedFailure { failure } => Some(&failure.primary),
             Self::EvidenceAfterFailure { failure } => Some(&failure.primary),
+            Self::CompletedChild { failure } => Some(&failure.primary),
             Self::Selector { .. }
             | Self::Preflight { .. }
             | Self::Resolve { .. }
@@ -1292,7 +1349,8 @@ impl error::Error for Error {
             | Self::CleanupUnverifiedReported { .. }
             | Self::ReportedFailure { .. }
             | Self::ReportedRunFailure { .. }
-            | Self::Directory { .. } => None,
+            | Self::Directory { .. }
+            | Self::CurrentDirectory { .. } => None,
         }
     }
 }
@@ -1721,6 +1779,19 @@ pub fn run_cancellable(
     run_with_cancellation(ProcessExecutor, request, directory, cancellation)
 }
 
+/// Builds the one taskless terminal refusal for a current-directory lookup
+/// that failed before an invocation root could exist.
+#[inline]
+#[must_use]
+pub fn current_directory_failure(request: &Request, kind: io::ErrorKind) -> Error {
+    report_without_owned_root(
+        request,
+        Error::CurrentDirectory {
+            detail: kind.to_string(),
+        },
+    )
+}
+
 /// Runs one invocation through an injected child-process boundary.
 #[cfg(test)]
 fn run_with<E>(executor: E, request: &Request, directory: &Path) -> Result<Report, Error>
@@ -1750,11 +1821,6 @@ where
 }
 
 /// Runs one injected invocation through one explicit cleanup operation.
-#[expect(
-    clippy::too_many_lines,
-    clippy::return_and_then,
-    reason = "the flat result chain makes every phase transition explicit and branch-free"
-)]
 fn run_with_cleanup<E>(
     initial_executor: E,
     request: &Request,
@@ -1765,105 +1831,148 @@ fn run_with_cleanup<E>(
 where
     E: Executor + Sync,
 {
-    owned_root().and_then(|owned_directory| {
-        let process_git =
-            ProcessRunner::with_artifact_root(directory.to_path_buf(), owned_directory.identity());
-        let git = CancellableRunner::new(&process_git, cancellation);
-        let result = Selector::parse(&request.selector)
-            .map_err(selector_error)
-            .map_err(|primary| before_report_refusal(PlanlessStage::Selector, primary))
-            .map(|selector| (initial_executor, selector))
-            .and_then(|(executor, selector)| {
-                git_stage(
-                    PlanlessGitStage::Preflight,
-                    &git,
-                    snapshot::root(&git)
-                        .map_err(preflight_error)
-                        .map_err(RunFailure::from),
-                )
-                .map(|root| (executor, selector, root))
-            })
-            .and_then(|(executor, selector, root)| {
-                git_stage(
-                    PlanlessGitStage::Preflight,
-                    &git,
-                    snapshot::read(&git)
-                        .map_err(preflight_error)
-                        .map_err(RunFailure::from),
-                )
-                .map(|inputs| (executor, selector, root, inputs))
-            })
-            .and_then(|(executor, selector, root, inputs)| {
-                let owned_root = owned_directory.absolute().clone();
-                configuration::InheritedEnvironment::capture(&REMOVED_VARIABLES)
-                    .map_err(configuration_snapshot_error)
+    let root = owned_root();
+    run_with_cleanup_and_root(
+        initial_executor,
+        request,
+        directory,
+        cancellation,
+        cleanup_fn,
+        root,
+    )
+}
+
+/// Runs one invocation from an explicitly acquired or refused root capability.
+#[expect(
+    clippy::too_many_lines,
+    clippy::return_and_then,
+    reason = "the flat result chain makes every phase transition explicit and branch-free"
+)]
+fn run_with_cleanup_and_root<E>(
+    initial_executor: E,
+    request: &Request,
+    directory: &Path,
+    cancellation: &Cancellation,
+    cleanup_fn: Box<dyn FnOnce(TempDir) -> io::Result<()> + '_>,
+    owned_root_result: Result<OwnedRoot, Error>,
+) -> Result<Report, Error>
+where
+    E: Executor + Sync,
+{
+    let owned_directory = match owned_root_result {
+        Ok(owned_directory) => owned_directory,
+        Err(primary) => return Err(report_without_owned_root(request, primary)),
+    };
+    let process_git =
+        ProcessRunner::with_artifact_root(directory.to_path_buf(), owned_directory.identity());
+    let git = CancellableRunner::new(&process_git, cancellation);
+    let result = Selector::parse(&request.selector)
+        .map_err(selector_error)
+        .map_err(|primary| before_report_refusal(PlanlessStage::Selector, primary))
+        .map(|selector| (initial_executor, selector))
+        .and_then(|(executor, selector)| {
+            git_stage(
+                PlanlessGitStage::Preflight,
+                &git,
+                snapshot::root(&git)
                     .map_err(preflight_error)
-                    .map_err(before_report_preflight)
-                    .and_then(|environment| {
-                        exact_cargo_version(&executor, directory, cancellation)
-                            .map_err(before_report_probe)
-                            .map(|()| environment)
-                    })
-                    .and_then(|environment| {
-                        cargo_workspace(&executor, directory, &root, &owned_root, cancellation)
-                            .map_err(before_report_probe)
-                            .map(|workspace| (workspace, environment))
-                    })
-                    .and_then(|(workspace, environment)| {
-                        let workspace_path = PathBuf::from(workspace.absolute.to_string());
-                        cargo_configuration_inputs(
-                            &workspace_path,
-                            &workspace.absolute,
-                            environment,
-                        )
+                    .map_err(RunFailure::from),
+            )
+            .map(|root| (executor, selector, root))
+        })
+        .and_then(|(executor, selector, root)| {
+            git_stage(
+                PlanlessGitStage::Preflight,
+                &git,
+                snapshot::read(&git)
+                    .map_err(preflight_error)
+                    .map_err(RunFailure::from),
+            )
+            .map(|inputs| (executor, selector, root, inputs))
+        })
+        .and_then(|(executor, selector, root, inputs)| {
+            let owned_root = owned_directory.absolute().clone();
+            configuration::InheritedEnvironment::capture(&REMOVED_VARIABLES)
+                .map_err(configuration_snapshot_error)
+                .map_err(preflight_error)
+                .map_err(before_report_preflight)
+                .and_then(|environment| {
+                    exact_cargo_version(&executor, directory, cancellation)
+                        .map_err(before_report_probe)
+                        .map(|()| environment)
+                })
+                .and_then(|environment| {
+                    cargo_workspace(&executor, directory, &root, &owned_root, cancellation)
+                        .map_err(before_report_probe)
+                        .map(|workspace| (workspace, environment))
+                })
+                .and_then(|(workspace, environment)| {
+                    let workspace_path = PathBuf::from(workspace.absolute.to_string());
+                    cargo_configuration_inputs(&workspace_path, &workspace.absolute, environment)
                         .map_err(preflight_error)
                         .map_err(before_report_preflight)
                         .map(|cargo_inputs| (workspace, cargo_inputs))
-                    })
-                    .and_then(|(workspace, cargo_inputs)| {
-                        let workspace_path = PathBuf::from(workspace.absolute.to_string());
-                        prepare_cargo_lockfile(
-                            &executor,
-                            &workspace_path,
-                            &owned_root,
-                            &cargo_inputs.configuration,
-                            cancellation,
-                        )
-                        .map_err(before_report_probe)
-                        .and_then(|()| {
-                            nextest::prepare_isolated_configuration(Path::new(
-                                &owned_root.to_string(),
-                            ))
+                })
+                .and_then(|(workspace, cargo_inputs)| {
+                    let workspace_path = PathBuf::from(workspace.absolute.to_string());
+                    prepare_cargo_lockfile(
+                        &executor,
+                        &workspace_path,
+                        &owned_root,
+                        &cargo_inputs.configuration,
+                        cancellation,
+                    )
+                    .map_err(before_report_probe)
+                    .and_then(|()| {
+                        nextest::prepare_isolated_configuration(Path::new(&owned_root.to_string()))
                             .map(|_path| ())
                             .map_err(nextest_configuration_error)
+                    })
+                    .map(|()| (workspace, cargo_inputs))
+                })
+                .and_then(|(workspace, cargo_inputs)| {
+                    let workspace_path = PathBuf::from(workspace.absolute.to_string());
+                    let owned_path = PathBuf::from(owned_root.to_string());
+                    let environment = cargo_environment(
+                        &owned_path.join("probe-target"),
+                        &owned_path.join("Cargo.lock"),
+                    );
+                    preflight_tool_versions(
+                        request.mode,
+                        &executor,
+                        &workspace_path,
+                        &environment,
+                        cancellation,
+                    )
+                    .map_err(before_report_probe)
+                    .map(|versions| (workspace, cargo_inputs, versions))
+                })
+                .and_then(|(workspace, cargo_inputs, tool_versions)| {
+                    prepared_run_inputs(Ok(tool_versions), Ok(owned_root))
+                        .map_err(before_report_preflight)
+                        .map(|(prepared_versions, prepared_root)| {
+                            (workspace, cargo_inputs, prepared_versions, prepared_root)
                         })
-                        .map(|()| (workspace, cargo_inputs))
-                    })
-                    .and_then(|(workspace, cargo_inputs)| {
-                        let workspace_path = PathBuf::from(workspace.absolute.to_string());
-                        let owned_path = PathBuf::from(owned_root.to_string());
-                        let environment = cargo_environment(
-                            &owned_path.join("probe-target"),
-                            &owned_path.join("Cargo.lock"),
-                        );
-                        preflight_tool_versions(
-                            request.mode,
-                            &executor,
-                            &workspace_path,
-                            &environment,
-                            cancellation,
-                        )
-                        .map_err(before_report_probe)
-                        .map(|versions| (workspace, cargo_inputs, versions))
-                    })
-                    .and_then(|(workspace, cargo_inputs, tool_versions)| {
-                        prepared_run_inputs(Ok(tool_versions), Ok(owned_root))
-                            .map_err(before_report_preflight)
-                            .map(|(prepared_versions, prepared_root)| {
-                                (workspace, cargo_inputs, prepared_versions, prepared_root)
-                            })
-                    })
-                    .map(|(workspace, cargo_inputs, versions, prepared_owned_root)| {
+                })
+                .map(|(workspace, cargo_inputs, versions, prepared_owned_root)| {
+                    (
+                        executor,
+                        selector,
+                        root,
+                        workspace,
+                        cargo_inputs,
+                        inputs,
+                        versions,
+                        prepared_owned_root,
+                    )
+                })
+        })
+        .and_then(
+            |(executor, selector, root, workspace, cargo_inputs, inputs, versions, owned_root)| {
+                let workspace_path = PathBuf::from(workspace.absolute.to_string());
+                build_configuration(&executor, &workspace_path, cancellation)
+                    .map_err(before_report_probe)
+                    .map(|configuration| {
                         (
                             executor,
                             selector,
@@ -1872,97 +1981,36 @@ where
                             cargo_inputs,
                             inputs,
                             versions,
-                            prepared_owned_root,
+                            owned_root,
+                            configuration,
                         )
                     })
-            })
-            .and_then(
-                |(
-                    executor,
-                    selector,
-                    root,
-                    workspace,
-                    cargo_inputs,
-                    inputs,
-                    versions,
-                    owned_root,
-                )| {
-                    let workspace_path = PathBuf::from(workspace.absolute.to_string());
-                    build_configuration(&executor, &workspace_path, cancellation)
-                        .map_err(before_report_probe)
-                        .map(|configuration| {
-                            (
-                                executor,
-                                selector,
-                                root,
-                                workspace,
-                                cargo_inputs,
-                                inputs,
-                                versions,
-                                owned_root,
-                                configuration,
-                            )
-                        })
-                },
-            )
-            .and_then(
-                |(
-                    executor,
-                    selector,
-                    root,
-                    workspace,
-                    cargo_inputs,
-                    inputs,
-                    versions,
-                    owned_root,
-                    configuration,
-                )| {
-                    inputs
-                        .into_snapshot(
-                            root.clone(),
-                            workspace.relative.clone(),
-                            configuration,
-                            cargo_inputs.identity,
-                            BTreeSet::from([owned_root.clone()]),
-                            versions.clone(),
-                        )
-                        .map_err(preflight_error)
-                        .map_err(before_report_preflight)
-                        .map(|snapshot| {
-                            (
-                                executor,
-                                selector,
-                                root,
-                                workspace,
-                                cargo_inputs,
-                                inputs,
-                                versions,
-                                owned_root,
-                                snapshot,
-                            )
-                        })
-                },
-            )
-            .and_then(
-                |(
-                    executor,
-                    selector,
-                    root,
-                    workspace,
-                    cargo_inputs,
-                    inputs,
-                    versions,
-                    owned_root,
-                    snapshot,
-                )| {
-                    git_stage(
-                        PlanlessGitStage::Resolve,
-                        &git,
-                        resolved_change(&git, &selector, inputs)
-                            .map_err(resolve_error)
-                            .map_err(RunFailure::from),
+            },
+        )
+        .and_then(
+            |(
+                executor,
+                selector,
+                root,
+                workspace,
+                cargo_inputs,
+                inputs,
+                versions,
+                owned_root,
+                configuration,
+            )| {
+                inputs
+                    .into_snapshot(
+                        root.clone(),
+                        workspace.relative.clone(),
+                        configuration,
+                        cargo_inputs.identity,
+                        BTreeSet::from([owned_root.clone()]),
+                        versions.clone(),
                     )
-                    .map(|change| {
+                    .map_err(preflight_error)
+                    .map_err(before_report_preflight)
+                    .map(|snapshot| {
                         (
                             executor,
                             selector,
@@ -1973,83 +2021,112 @@ where
                             versions,
                             owned_root,
                             snapshot,
-                            change,
                         )
                     })
-                },
-            )
-            .and_then(
-                |(
-                    executor,
-                    selector,
-                    root,
-                    workspace,
-                    cargo_inputs,
-                    inputs,
-                    versions,
-                    owned_root,
-                    snapshot,
-                    change,
-                )| {
-                    let workspace_path = PathBuf::from(workspace.absolute.to_string());
-                    git_stage(
-                        PlanlessGitStage::Discovery,
-                        &git,
-                        discovered_for_run(
-                            &git,
-                            &executor,
-                            &workspace_path,
-                            DiscoveryContext::new(
-                                &root,
-                                &owned_root,
-                                snapshot.build_configuration(),
-                            ),
-                            &change,
-                            cancellation,
-                        ),
+            },
+        )
+        .and_then(
+            |(
+                executor,
+                selector,
+                root,
+                workspace,
+                cargo_inputs,
+                inputs,
+                versions,
+                owned_root,
+                snapshot,
+            )| {
+                git_stage(
+                    PlanlessGitStage::Resolve,
+                    &git,
+                    resolved_change(&git, &selector, inputs)
+                        .map_err(resolve_error)
+                        .map_err(RunFailure::from),
+                )
+                .map(|change| {
+                    (
+                        executor,
+                        selector,
+                        root,
+                        workspace,
+                        cargo_inputs,
+                        inputs,
+                        versions,
+                        owned_root,
+                        snapshot,
+                        change,
                     )
-                    .and_then(|discovery| {
-                        mode_attempt_for_run(
-                            executor,
-                            &discovery,
-                            &versions,
-                            &workspace.absolute,
-                            &owned_root,
-                            snapshot,
-                            RunControl::new(request, cancellation),
-                        )
-                        .map(|attempt| {
-                            let stability = stability_for_run(
-                                &git,
-                                inputs,
-                                &cargo_inputs.configuration,
-                                &cargo_inputs.environment,
-                            );
-                            (selector, discovery, attempt, stability)
-                        })
+                })
+            },
+        )
+        .and_then(
+            |(
+                executor,
+                selector,
+                root,
+                workspace,
+                cargo_inputs,
+                inputs,
+                versions,
+                owned_root,
+                snapshot,
+                change,
+            )| {
+                let workspace_path = PathBuf::from(workspace.absolute.to_string());
+                git_stage(
+                    PlanlessGitStage::Discovery,
+                    &git,
+                    discovered_for_run(
+                        &git,
+                        &executor,
+                        &workspace_path,
+                        DiscoveryContext::new(&root, &owned_root, snapshot.build_configuration()),
+                        &change,
+                        cancellation,
+                    ),
+                )
+                .and_then(|discovery| {
+                    mode_attempt_for_run(
+                        executor,
+                        &discovery,
+                        &versions,
+                        &workspace.absolute,
+                        &owned_root,
+                        snapshot,
+                        RunControl::new(request, cancellation),
+                    )
+                    .map(|attempt| {
+                        let stability = stability_for_run(
+                            &git,
+                            inputs,
+                            &cargo_inputs.configuration,
+                            &cargo_inputs.environment,
+                        );
+                        (selector, discovery, attempt, stability)
                     })
-                },
+                })
+            },
+        );
+    finalize_owned_run_result_with(owned_directory, result, request, cleanup_fn)
+        .map(|finalized| terminalize(finalized, cancellation))
+        .and_then(|terminalized| {
+            let Terminalized {
+                value: (selector, discovery, attempt, stability),
+                cleanup,
+                termination,
+            } = terminalized;
+            let report = render(
+                &selector,
+                request,
+                discovery.discovery(),
+                attempt,
+                stability,
+                &cleanup,
+                termination,
             );
-        finalize_owned_run_result_with(owned_directory, result, request, cleanup_fn)
-            .map(|finalized| terminalize(finalized, cancellation))
-            .and_then(|terminalized| {
-                let Terminalized {
-                    value: (selector, discovery, attempt, stability),
-                    cleanup,
-                    termination,
-                } = terminalized;
-                let report = render(
-                    &selector,
-                    request,
-                    discovery.discovery(),
-                    attempt,
-                    stability,
-                    &cleanup,
-                    termination,
-                );
-                finalize_terminal_report(cleanup, report)
-            })
-    })
+            finalize_terminal_report(cleanup, report)
+        })
 }
 
 /// Adapts one invocation-owned directory creation failure.
@@ -2095,10 +2172,18 @@ const fn resolve_error(source: normalize::Error) -> Error {
 }
 
 /// Attaches a source-proven child-stage presentation before error erasure.
-fn before_report_child(stage: PlanlessChildStage, primary: Error) -> RunFailure {
-    let class = primary.class();
-    let detail = primary.to_string();
-    let evidence = match &primary {
+fn before_report_child(stage: PlanlessChildStage, failure_source: Error) -> RunFailure {
+    if let Error::CompletedChild { failure } = failure_source {
+        let CompletedChildRefusal {
+            primary,
+            request,
+            child,
+        } = *failure;
+        return before_report_observed_child(stage, primary, request, child);
+    }
+    let class = failure_source.class();
+    let detail = failure_source.to_string();
+    let evidence = match &failure_source {
         Error::PrePlanCancelled { failure } => {
             let cause = match failure.cause() {
                 PrePlanCancellationCause::FailFast => PlanlessCancellationCause::FailFast,
@@ -2141,6 +2226,7 @@ fn before_report_child(stage: PlanlessChildStage, primary: Error) -> RunFailure 
         | Error::MutationReports { .. }
         | Error::Postflight { .. }
         | Error::Tooling { .. }
+        | Error::CompletedChild { .. }
         | Error::PrePlanGitCancelled { .. }
         | Error::Evidence { .. }
         | Error::OwnedRoot { .. }
@@ -2153,7 +2239,8 @@ fn before_report_child(stage: PlanlessChildStage, primary: Error) -> RunFailure 
         | Error::ReportedRunFailure { .. }
         | Error::CleanupAfterReportedFailure { .. }
         | Error::EvidenceAfterFailure { .. }
-        | Error::Directory { .. } => PlanlessFailure::refusal(
+        | Error::Directory { .. }
+        | Error::CurrentDirectory { .. } => PlanlessFailure::refusal(
             match stage {
                 PlanlessChildStage::Metadata => PlanlessStage::Metadata,
                 PlanlessChildStage::Probe => PlanlessStage::Probe,
@@ -2163,7 +2250,7 @@ fn before_report_child(stage: PlanlessChildStage, primary: Error) -> RunFailure 
         ),
     };
     RunFailure::BeforeReport(Box::new(BeforeReportFailure {
-        primary,
+        primary: failure_source,
         evidence: Ok(evidence),
     }))
 }
@@ -2897,6 +2984,21 @@ fn before_report(
     })
 }
 
+/// Composes one taskless terminal report when no invocation root was created.
+fn report_without_owned_root(request: &Request, primary_failure: Error) -> Error {
+    let failure = match before_report_preflight(primary_failure) {
+        RunFailure::BeforeReport(failure) => *failure,
+        RunFailure::Ordinary(ordinary_failure) => return ordinary_failure,
+    };
+    reported_before_report_failure(
+        failure,
+        request,
+        Vec::new(),
+        EvidenceFailureCleanup::NotCreated,
+        before_report,
+    )
+}
+
 /// Combines one primary result with one completed cleanup attempt.
 fn finalized_result<T>(
     path: PathBuf,
@@ -3082,8 +3184,22 @@ fn discovered_for_run<'runner>(
         ),
         cancellation,
     )
-    .map_err(|source| {
-        before_report_child(PlanlessChildStage::Metadata, Error::Workspace { source })
+    .map_err(|metadata_error| match metadata_error.into_observed() {
+        Ok(observed) => {
+            let (request, child, underlying) = observed.into_parts();
+            before_report_observed_child(
+                PlanlessChildStage::Metadata,
+                Error::Workspace { source: underlying },
+                request,
+                child,
+            )
+        }
+        Err(ordinary_error) => before_report_child(
+            PlanlessChildStage::Metadata,
+            Error::Workspace {
+                source: ordinary_error,
+            },
+        ),
     })?;
     let workspace_context = match metadata {
         ChildExecution::Completed(completed) => completed,
@@ -4002,7 +4118,7 @@ fn inventory(
         configuration.profile.name().to_owned(),
         "--locked".to_owned(),
     ];
-    let output = probe_with_capture_environment(
+    let output = completed_probe_with_capture_environment(
         executor,
         directory,
         "cargo",
@@ -4011,7 +4127,9 @@ fn inventory(
         StdoutCapture::Structured,
         cancellation,
     )?;
-    inventory::parse(&output, pinned).map_err(|source| Error::Inventory { source })
+    output.project(|stdout| {
+        inventory::parse(stdout, pinned).map_err(|source| Error::Inventory { source })
+    })
 }
 
 /// Keeps the legacy owner-local inventory projection available to tests while
@@ -4129,7 +4247,7 @@ fn cargo_workspace(
     cancellation: &Cancellation,
 ) -> Result<CargoWorkspace, Error> {
     let owned_path = PathBuf::from(owned.to_string());
-    let output = probe_with_capture_environment(
+    let output = completed_probe_with_capture_environment(
         executor,
         directory,
         "cargo",
@@ -4146,7 +4264,7 @@ fn cargo_workspace(
         StdoutCapture::Diagnostic,
         cancellation,
     )?;
-    cargo_workspace_from_manifest(repository, output.trim())
+    output.project(|stdout| cargo_workspace_from_manifest(repository, stdout.trim()))
 }
 
 /// Validates Cargo's workspace manifest path against the Git repository.
@@ -4481,15 +4599,19 @@ fn build_configuration(
     directory: &Path,
     cancellation: &Cancellation,
 ) -> Result<BuildConfiguration, Error> {
-    let output = probe(
+    let output = completed_probe_with_capture_environment(
         executor,
         directory,
         "rustc",
         vec!["--print".to_owned(), "host-tuple".to_owned()],
+        Vec::new(),
+        StdoutCapture::Diagnostic,
         cancellation,
     )?;
-    let triple = TargetTriple::parse(output.trim()).map_err(|source| Error::Tooling {
-        detail: format!("rustc reported an unusable host triple: {source}"),
+    let triple = output.project(|stdout| {
+        TargetTriple::parse(stdout.trim()).map_err(|source| Error::Tooling {
+            detail: format!("rustc reported an unusable host triple: {source}"),
+        })
     })?;
     Ok(BuildConfiguration {
         target: triple,
@@ -4554,7 +4676,7 @@ fn configurations(
     );
     let mut packages: BTreeMap<PackageName, (Configuration, String)> = BTreeMap::new();
     for target in targets {
-        let output = probe_with_capture_environment(
+        let output = completed_probe_with_capture_environment(
             executor,
             directory,
             "cargo",
@@ -4563,15 +4685,15 @@ fn configurations(
             StdoutCapture::Diagnostic,
             cancellation,
         )?;
-        let configured = configuration_from(&output);
+        let configured = configuration_from(output.stdout());
         let rendered = target.target.to_string();
         if let Some((existing, first)) = packages.get(&target.target.package) {
             if existing != &configured {
-                return Err(Error::Tooling {
+                return output.project(|_stdout| Err(Error::Tooling {
                     detail: format!(
                         "Cargo targets {first} and {rendered} reported different effective configurations"
                     ),
-                });
+                }));
             }
         } else {
             packages.insert(target.target.package.clone(), (configured, rendered));
@@ -4774,23 +4896,27 @@ fn exact_cargo_version(
     directory: &Path,
     cancellation: &Cancellation,
 ) -> Result<(), Error> {
-    let found = probe(
+    let found = completed_probe_with_capture_environment(
         executor,
         directory,
         "cargo",
         vec!["--version".to_owned()],
+        Vec::new(),
+        StdoutCapture::Diagnostic,
         cancellation,
     )?;
-    if found.lines().next() == Some(plan::SUPPORTED_CARGO) {
-        Ok(())
-    } else {
-        Err(Error::Tooling {
-            detail: format!(
-                "Cargo has an unsupported exact identity; expected {}",
-                plan::SUPPORTED_CARGO
-            ),
-        })
-    }
+    found.project(|stdout| {
+        if stdout.lines().next() == Some(plan::SUPPORTED_CARGO) {
+            Ok(())
+        } else {
+            Err(Error::Tooling {
+                detail: format!(
+                    "Cargo has an unsupported exact identity; expected {}",
+                    plan::SUPPORTED_CARGO
+                ),
+            })
+        }
+    })
 }
 
 /// The exact raw tool evidence mutation planning will require.
@@ -4870,7 +4996,7 @@ fn exact_tool_probe(
     environment: &[(String, String)],
     cancellation: &Cancellation,
 ) -> Result<ToolProbe, Error> {
-    let output = probe_with_capture_environment(
+    let output = completed_probe_with_capture_environment(
         executor,
         directory,
         program,
@@ -4879,31 +5005,16 @@ fn exact_tool_probe(
         StdoutCapture::Diagnostic,
         cancellation,
     )?;
-    ToolProbe::parse(tool, &output).map_err(|source| Error::Tooling {
-        detail: format!("{tool} reported an unusable exact identity: {source}"),
+    output.project(|stdout| {
+        ToolProbe::parse(tool, stdout).map_err(|source| Error::Tooling {
+            detail: format!("{tool} reported an unusable exact identity: {source}"),
+        })
     })
-}
-
-/// The standard output of one child that must succeed.
-fn probe(
-    executor: &dyn Executor,
-    directory: &Path,
-    program: &str,
-    arguments: Vec<String>,
-    cancellation: &Cancellation,
-) -> Result<String, Error> {
-    probe_with_capture(
-        executor,
-        directory,
-        program,
-        arguments,
-        StdoutCapture::Diagnostic,
-        cancellation,
-    )
 }
 
 /// The complete standard output of one child under an explicit
 /// bounded retention policy.
+#[cfg(test)]
 fn probe_with_capture(
     executor: &dyn Executor,
     directory: &Path,
@@ -4934,6 +5045,57 @@ fn probe_with_capture_environment(
     stdout_capture: StdoutCapture,
     cancellation: &Cancellation,
 ) -> Result<String, Error> {
+    completed_probe_with_capture_environment(
+        executor,
+        directory,
+        program,
+        arguments,
+        environment,
+        stdout_capture,
+        cancellation,
+    )
+    .map(CompletedProbe::into_stdout)
+}
+
+/// One completed successful probe whose exact lifecycle remains available to
+/// every later projection boundary.
+#[derive(Debug)]
+struct CompletedProbe {
+    /// The exact admitted request.
+    request: ChildRequest,
+    /// The bounded successful child result.
+    child: ChildResult,
+}
+
+impl CompletedProbe {
+    /// Borrows the complete retained stdout after exit and truncation checks.
+    fn stdout(&self) -> &str {
+        self.child.observation.stdout().retained()
+    }
+
+    /// Releases accepted output only when no later projection can refuse.
+    fn into_stdout(self) -> String {
+        self.child.observation.stdout().retained().to_owned()
+    }
+
+    /// Projects one completed child without losing its evidence on refusal.
+    fn project<T>(self, project: impl FnOnce(&str) -> Result<T, Error>) -> Result<T, Error> {
+        let projected = project(self.stdout());
+        projected.map_err(|primary| completed_child_refusal(primary, self.request, self.child))
+    }
+}
+
+/// Runs one probe and retains its exact completed request/result through every
+/// later parse or identity projection.
+fn completed_probe_with_capture_environment(
+    executor: &dyn Executor,
+    directory: &Path,
+    program: &str,
+    arguments: Vec<String>,
+    environment: Vec<(String, String)>,
+    stdout_capture: StdoutCapture,
+    cancellation: &Cancellation,
+) -> Result<CompletedProbe, Error> {
     let request = ChildRequest {
         program: program.to_owned(),
         arguments,
@@ -4957,23 +5119,41 @@ fn probe_with_capture_environment(
         Completion::Succeeded => {
             let stdout = result.observation.stdout();
             if stdout.is_truncated() {
-                return Err(Error::Tooling {
+                let primary = Error::Tooling {
                     detail: format!(
                         "{} stdout exceeded its capture bound of {} bytes: produced {} bytes",
                         request.rendered(),
                         stdout_capture.limit(),
                         stdout.total_bytes()
                     ),
-                });
+                };
+                return Err(completed_child_refusal(primary, request, result));
             }
-            Ok(stdout.retained().to_owned())
+            Ok(CompletedProbe {
+                request,
+                child: result,
+            })
         }
-        Completion::Failed { exit } => Err(Error::Tooling {
-            detail: format!(
-                "{} exited with {exit}: {}",
-                request.rendered(),
-                result.observation.stderr().retained()
-            ),
+        Completion::Failed { exit } => {
+            let primary = Error::Tooling {
+                detail: format!(
+                    "{} exited with {exit}: {}",
+                    request.rendered(),
+                    result.observation.stderr().retained()
+                ),
+            };
+            Err(completed_child_refusal(primary, request, result))
+        }
+    }
+}
+
+/// Pairs one post-completion refusal with the exact request and child result.
+fn completed_child_refusal(primary: Error, request: ChildRequest, child: ChildResult) -> Error {
+    Error::CompletedChild {
+        failure: Box::new(CompletedChildRefusal {
+            primary,
+            request,
+            child,
         }),
     }
 }
@@ -5680,7 +5860,11 @@ mod tests {
             )
             .expect_err("a malformed exact identity must refuse the preflight");
 
-            assert!(matches!(error, Error::Tooling { .. }));
+            assert!(matches!(
+                &error,
+                Error::CompletedChild { failure }
+                    if matches!(&failure.primary, Error::Tooling { .. })
+            ));
             assert_eq!(executor.requests.into_inner().len(), 2);
         }
 
@@ -8704,11 +8888,12 @@ fn main() {
     mod helper_boundaries {
         use super::super::{
             Error, Request, RunFailure, absolute_directory, before_report, before_report_discovery,
-            before_report_mode, before_report_preflight, build_configuration,
+            before_report_mode, before_report_preflight, before_report_probe, build_configuration,
             captured_cargo_inputs, cargo_configuration_inputs, cargo_workspace,
             cargo_workspace_absolute, cargo_workspace_from_manifest, cargo_workspace_subdirectory,
-            configuration_snapshot_error, configurations, exact_cargo_version, inventory,
-            inventory_for_run, prepare_cargo_lockfile, probe_with_capture, tool_versions,
+            configuration_snapshot_error, configurations, current_directory_failure,
+            exact_cargo_version, inventory, inventory_for_run, prepare_cargo_lockfile,
+            probe_with_capture, run_with_cleanup_and_root, tool_versions,
         };
         #[cfg(unix)]
         use crate::cargo::configuration::fixture_configuration_with_source;
@@ -8727,16 +8912,17 @@ fn main() {
         use crate::plan::Error as PlanError;
         use crate::process::{
             CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
-            Error as ProcessError, Executor, REMOVED_VARIABLES, StdoutCapture,
+            Error as ProcessError, Executor, ProcessExecutor, REMOVED_VARIABLES, StdoutCapture,
             default_execute_cancellable,
         };
-        use core::cell::RefCell;
+        use core::cell::{Cell, RefCell};
         use core::error::Error as _;
         use core::fmt;
         use core::num::{NonZeroU8, NonZeroUsize};
         #[cfg(unix)]
         use std::ffi::OsString;
         use std::fs;
+        use std::io;
         #[cfg(unix)]
         use std::os::unix::ffi::OsStringExt as _;
         #[cfg(unix)]
@@ -8917,6 +9103,104 @@ fn main() {
         }
 
         #[test]
+        fn source_proven_probe_projection_retains_the_completed_child() {
+            let source = tool_versions(
+                &Replay::new(vec![Ok(success("cargo not-a-version\n"))]),
+                Path::new("/workspace"),
+                &[],
+                &Cancellation::new(),
+            )
+            .expect_err("an invalid exact identity must refuse after completion");
+            assert!(matches!(source, Error::CompletedChild { .. }));
+            let RunFailure::BeforeReport(failure) = before_report_probe(source) else {
+                return;
+            };
+            let request = Request {
+                selector: "HEAD".to_owned(),
+                mode: Mode::Test,
+                jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                fail_fast: false,
+                verbose: false,
+            };
+
+            let report = before_report(&request, &failure, Vec::new())
+                .expect("completed probe evidence must compose");
+            let event: serde_json::Value =
+                serde_json::from_str(report.events.trim()).expect("the taskless event must parse");
+
+            let observed = [
+                "/failure/kind",
+                "/failure/stage",
+                "/failure/request/program",
+                "/failure/child/completion/kind",
+            ]
+            .map(|pointer| event.pointer(pointer).and_then(serde_json::Value::as_str));
+            assert_eq!(
+                observed,
+                [
+                    Some("child_refusal"),
+                    Some("probe"),
+                    Some("cargo"),
+                    Some("succeeded"),
+                ]
+            );
+        }
+
+        #[test]
+        fn rootless_preflight_refusals_emit_one_taskless_document_without_cleanup() {
+            let request = Request {
+                selector: "HEAD".to_owned(),
+                mode: Mode::Test,
+                jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                fail_fast: false,
+                verbose: false,
+            };
+            let cleanup_called = Cell::new(false);
+            let root = run_with_cleanup_and_root(
+                ProcessExecutor,
+                &request,
+                Path::new("/workspace"),
+                &Cancellation::new(),
+                Box::new(|_owned| {
+                    cleanup_called.set(true);
+                    Ok(())
+                }),
+                Err(Error::OwnedRoot {
+                    detail: "permission denied".to_owned(),
+                }),
+            )
+            .expect_err("root creation refusal must report before cleanup");
+            let current = current_directory_failure(&request, io::ErrorKind::NotFound);
+
+            for error in [&root, &current] {
+                let report = error
+                    .terminal_report()
+                    .expect("a rootless refusal must retain terminal evidence");
+                let event: serde_json::Value = serde_json::from_str(report.events.trim())
+                    .expect("the rootless event must parse");
+                let observed = ["/event", "/failure/stage", "/failure/class"]
+                    .map(|pointer| event.pointer(pointer).and_then(serde_json::Value::as_str));
+                assert_eq!(
+                    observed,
+                    [
+                        Some("invocation_failure"),
+                        Some("preflight"),
+                        Some("repository"),
+                    ]
+                );
+                assert!(
+                    event
+                        .get("retained_artifacts")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(Vec::is_empty)
+                );
+                assert!(event.get("run_id").is_none());
+                assert!(event.get("task_id").is_none());
+            }
+            assert!(!cleanup_called.get());
+        }
+
+        #[test]
         fn configuration_helpers_retain_invalid_reports() {
             let directory = Path::new("/workspace");
             let cancellation = Cancellation::new();
@@ -8929,7 +9213,8 @@ fn main() {
             let triple = Replay::new(vec![Ok(success("not a target\n"))]);
             assert!(matches!(
                 build_configuration(&triple, directory, &cancellation),
-                Err(Error::Tooling { .. })
+                Err(Error::CompletedChild { failure })
+                    if matches!(&failure.primary, Error::Tooling { .. })
             ));
             assert!(matches!(
                 build_configuration(&Replay::new(vec![unavailable()]), directory, &cancellation,),
@@ -9088,7 +9373,11 @@ fn main() {
                 &cancellation,
             )
             .expect_err("an invalid inventory must refuse");
-            assert!(matches!(invalid, Error::Inventory { .. }));
+            assert!(matches!(
+                &invalid,
+                Error::CompletedChild { failure }
+                    if matches!(&failure.primary, Error::Inventory { .. })
+            ));
 
             let inaccessible = inventory(
                 &Replay::new(vec![unavailable()]),
@@ -9402,7 +9691,11 @@ fn main() {
             let process_error = exact_cargo_version(&unavailable, directory, &cancellation)
                 .expect_err("a Cargo probe process failure must refuse");
 
-            assert!(matches!(mismatch_error, Error::Tooling { .. }));
+            assert!(matches!(
+                &mismatch_error,
+                Error::CompletedChild { failure }
+                    if matches!(&failure.primary, Error::Tooling { .. })
+            ));
             assert!(
                 mismatch_error
                     .to_string()
@@ -10187,6 +10480,8 @@ fn main() {
                     "file":"src/lib.rs",
                     "function_kind":"free-function",
                     "module_path":"",
+                    "name":"double",
+                    "owner":{"kind":"free"},
                     "package":"witness",
                     "span_end":155,
                     "span_start":60,
@@ -10594,11 +10889,11 @@ fn main() {
             let expected_human = format!(
                 "rust-test-isolator: mutation after tree {} produced 2 report(s) for 2 task(s)\n\
                  rust-test-isolator: mutation task double#mutation-unit\n\
-                 rust-test-isolator: mutation command cargo mutants --no-config --profile test --cargo-arg=--target={} --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {} --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- --config-file {}/rust-test-isolator-nextest.toml --ignore-default-filter -E package(=witness) & ((binary_id(=witness) & test(=tests::double::doubles_two)))\n\
+                 rust-test-isolator: mutation command cargo mutants --no-config --profile test --cargo-arg=--target={} --cargo-arg=--locked --jobs 1 --package witness --test-tool nextest --timeout 60 --output {} --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- --config-file {}/rust-test-isolator-nextest.toml --ignore-default-filter -E package(=witness) & ((binary_id(=witness) & test(=tests::double::doubles_two)))\n\
                  rust-test-isolator: mutation outcomes {}/mutants.out/outcomes.json (727 bytes)\n\
                  rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
                  rust-test-isolator: mutation task double#mutation-property\n\
-                 rust-test-isolator: mutation command cargo mutants --no-config --profile test --cargo-arg=--target={} --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {} --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- --config-file {}/rust-test-isolator-nextest.toml --ignore-default-filter -E package(=witness) & ((binary_id(=witness) & test(=proptests::double::doubles_every_small_value)))\n\
+                 rust-test-isolator: mutation command cargo mutants --no-config --profile test --cargo-arg=--target={} --cargo-arg=--locked --jobs 1 --package witness --test-tool nextest --timeout 60 --output {} --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- --config-file {}/rust-test-isolator-nextest.toml --ignore-default-filter -E package(=witness) & ((binary_id(=witness) & test(=proptests::double::doubles_every_small_value)))\n\
                  rust-test-isolator: mutation outcomes {}/mutants.out/outcomes.json (727 bytes)\n\
                  rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
                  rust-test-isolator: selector HEAD resolved to 2 task(s); verdict passed\n\
@@ -10680,11 +10975,11 @@ fn main() {
             let expected_human = format!(
                 "rust-test-isolator: mutation after tree {} produced 2 report(s) for 2 task(s)\n\
                  rust-test-isolator: mutation task double#mutation-unit\n\
-                 rust-test-isolator: mutation command cargo mutants --no-config --profile test --cargo-arg=--target={} --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {}/task-17910218d0c8a3992a1891b1257dcb1f/output --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- --config-file {}/rust-test-isolator-nextest.toml --ignore-default-filter -E package(=witness) & ((binary_id(=witness) & test(=tests::double::doubles_two)))\n\
+                 rust-test-isolator: mutation command cargo mutants --no-config --profile test --cargo-arg=--target={} --cargo-arg=--locked --jobs 1 --package witness --test-tool nextest --timeout 60 --output {}/task-17910218d0c8a3992a1891b1257dcb1f/output --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- --config-file {}/rust-test-isolator-nextest.toml --ignore-default-filter -E package(=witness) & ((binary_id(=witness) & test(=tests::double::doubles_two)))\n\
                  rust-test-isolator: mutation outcomes {}/task-17910218d0c8a3992a1891b1257dcb1f/output/mutants.out/outcomes.json (727 bytes)\n\
                  rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
                  rust-test-isolator: mutation task double#mutation-property\n\
-                 rust-test-isolator: mutation command cargo mutants --no-config --profile test --cargo-arg=--target={} --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {}/task-c290ccfac94686383c961f121653e28c/output --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- --config-file {}/rust-test-isolator-nextest.toml --ignore-default-filter -E package(=witness) & ((binary_id(=witness) & test(=proptests::double::doubles_every_small_value)))\n\
+                 rust-test-isolator: mutation command cargo mutants --no-config --profile test --cargo-arg=--target={} --cargo-arg=--locked --jobs 1 --package witness --test-tool nextest --timeout 60 --output {}/task-c290ccfac94686383c961f121653e28c/output --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- --config-file {}/rust-test-isolator-nextest.toml --ignore-default-filter -E package(=witness) & ((binary_id(=witness) & test(=proptests::double::doubles_every_small_value)))\n\
                  rust-test-isolator: mutation outcomes {}/task-c290ccfac94686383c961f121653e28c/output/mutants.out/outcomes.json (727 bytes)\n\
                  rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
                  rust-test-isolator: selector HEAD resolved to 2 task(s); verdict passed\n",
@@ -10719,6 +11014,7 @@ fn main() {
                 | Error::Postflight { .. }
                 | Error::Tooling { .. }
                 | Error::PrePlanCancelled { .. }
+                | Error::CompletedChild { .. }
                 | Error::PrePlanGitCancelled { .. }
                 | Error::Evidence { .. }
                 | Error::OwnedRoot { .. }
@@ -10730,7 +11026,8 @@ fn main() {
                 | Error::ReportedRunFailure { .. }
                 | Error::CleanupAfterReportedFailure { .. }
                 | Error::EvidenceAfterFailure { .. }
-                | Error::Directory { .. } => None,
+                | Error::Directory { .. }
+                | Error::CurrentDirectory { .. } => None,
             }
             .expect("the cleanup refusal must retain its terminal report");
 

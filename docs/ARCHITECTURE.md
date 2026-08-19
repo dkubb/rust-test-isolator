@@ -95,8 +95,10 @@ scheduling and cancellation, not the definition of a passing task.
 standard error; without it, those diagnostics are silent.
 
 The first release has no implicit configuration file and accepts no Cargo
-feature, target-triple, profile, or package-selection overrides. Tool paths and
-version requirements are discovered during preflight and recorded in evidence.
+feature, target-triple, profile, or package-selection overrides. Preflight
+records each logical program boundary, exact reported tool identity, and the
+fingerprint of the inherited environment that resolves it. The first release
+does not separately claim a resolved executable pathname or file digest.
 The validated effective configuration uses default features, the host target,
 the test profile, and the Cargo package and target that own each changed
 function. Default-filter mechanics remain open only insofar as they cannot
@@ -239,7 +241,8 @@ The impure shell is deliberately thin:
 - filesystem access reads source and owns temporary directories;
 - Git resolves revisions and emits diffs and historical file bytes;
 - the process runner owns child handles, output limits, and cancellation;
-- environment adapters supply available parallelism and supported tool paths;
+- environment adapters supply available parallelism and the captured inherited
+  lookup environment;
 - a renderer writes already validated event objects.
 
 All normalization, range intersection, identity, mapping, task expansion,
@@ -521,8 +524,9 @@ The scheduler maintains a bounded queue and owns every child handle. A task
 receives a unique, permission-restricted temporary root and bounded output
 buffers. Coverage tasks also receive distinct LLVM profile, target, and report
 paths. Mutation tasks receive distinct build, output, and report paths for each
-test class. Mutation may delegate inner parallelism to cargo-mutants; outer and
-inner limits must be made explicit so the effective process count is
+test class. The outer scheduler obeys the requested `--jobs` limit, while every
+cargo-mutants execution receives the explicit fixed inner limit `--jobs 1`.
+The two limits are independently visible, so the effective process count is
 understandable.
 
 Every child receives task-owned build and report paths outside the repository,
@@ -683,6 +687,9 @@ Every planned stdout line is a self-contained schema-V7 object with at least:
 Every planned-task failure object also carries what was checked and found, an
 embedded structured target identity, its exact contract classes, the exact
 relevant tool table, and the next useful corrective action required by IDEA.
+The structured identity includes the canonical function `name` and a closed
+`owner`: free, inherent with `type_path`, or trait with `trait_path` and
+`type_path`. Rendered target names remain presentation only.
 An observed child retains its exact program and argument boundaries with
 command state `attempted`; a refusal before the process boundary records
 `not-observed` rather than a fabricated command. The deterministic `run_id`
@@ -711,8 +718,12 @@ an unverified state carries a path-free failure. Before planning, bounded
 source proof instead emits one schema-V7 `invocation_failure` without a
 fabricated run ID, task, outcome, or verdict. It records the exact pre-plan
 stage. When a completed child is the source for a later parse or projection
-refusal, it retains both the exact request and bounded child result. Unknown
-schema versions are rejected by consumers.
+refusal, it retains both the exact request and bounded child result. This rule
+applies to metadata, workspace and compiler probes, tool-identity probes, and
+inventory. Current-directory and invocation-root creation failures occur before
+a root exists, so they emit the same taskless document with no fabricated
+cleanup path and an empty retained-artifact set. Unknown schema versions are
+rejected by consumers.
 
 Child stdout and stderr are never copied unbounded into events. The observation
 records an explicit truncation marker and a retained-artifact path when
@@ -938,6 +949,13 @@ The following are blockers, ordered before broad implementation:
     and real-index-preserving; postflight drift detection over the recorded
     (`HEAD` OID, snapshot tree OID) pair is fixtured, including the
     index-only-staging non-drift corollary.
+13. **Tool command identity.** RATIFIED by the V7 provenance repair: evidence
+    records the logical program and ordered arguments, exact reported tool
+    identity, explicit environment overrides, and the non-secret inherited-
+    environment fingerprint. It does not claim a resolved executable pathname
+    or digest. A physical-file identity would require a new schema plus PATH,
+    symlink, replacement, and subcommand-resolution semantics; IDEA requires
+    the recorded command boundary and exact version, not that larger claim.
 
 No affected stage should be marked implemented merely because a happy-path
 command worked once. Each spike ends in a captured fixture, a documented

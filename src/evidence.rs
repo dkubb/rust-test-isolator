@@ -53,7 +53,7 @@ use crate::cli::Mode;
 use crate::evidence::json::{Key, KnownKey, Object, Value};
 use crate::failure::FailureClass;
 use crate::model::digest::{Digest, Encoder};
-use crate::model::function::TargetFunction;
+use crate::model::function::{Owner, TargetFunction};
 use crate::model::mutation::MutationCandidate;
 use crate::model::repository::{AbsolutePath, Error as RepositoryError, RepositorySnapshot};
 use crate::model::selector::{Selector, SelectorKind};
@@ -1577,7 +1577,7 @@ impl Run {
         ));
         entries.push((
             KnownKey::TargetDetail.into(),
-            target_detail(outcome.task.target()),
+            target_detail(self.schema_version, outcome.task.target()),
         ));
         entries.push((KnownKey::Contracts.into(), contracts(outcome.task.scope())));
         entries.push((
@@ -2138,9 +2138,9 @@ fn cargo_execution_inputs(snapshot: &RepositorySnapshot) -> Value {
 }
 
 /// One target function's structured evidence.
-fn target_detail(target: &TargetFunction) -> Value {
+fn target_detail(schema_version: SchemaVersion, target: &TargetFunction) -> Value {
     let identity = target.id();
-    Value::Object(Object::from_known(vec![
+    let mut entries = vec![
         (
             KnownKey::Package.into(),
             Value::Text(identity.key.target.package.to_string()),
@@ -2177,7 +2177,46 @@ fn target_detail(target: &TargetFunction) -> Value {
             KnownKey::SpanEnd.into(),
             Value::Number(u64::from(identity.span.end())),
         ),
-    ]))
+    ];
+    if schema_version >= SchemaVersion::V7 {
+        entries.extend([
+            (
+                KnownKey::Name.into(),
+                Value::Text(identity.key.name.to_string()),
+            ),
+            (KnownKey::Owner.into(), owner(&identity.key.owner)),
+        ]);
+    }
+    Value::Object(Object::from_known(entries))
+}
+
+/// One function owner's closed structured evidence.
+fn owner(owner: &Owner) -> Value {
+    let fields = match owner {
+        Owner::Free => vec![(KnownKey::Kind.into(), Value::Text("free".to_owned()))],
+        Owner::Inherent { type_path } => vec![
+            (KnownKey::Kind.into(), Value::Text("inherent".to_owned())),
+            (
+                KnownKey::TypePath.into(),
+                Value::Text(type_path.to_string()),
+            ),
+        ],
+        Owner::Trait {
+            trait_path,
+            type_path,
+        } => vec![
+            (KnownKey::Kind.into(), Value::Text("trait".to_owned())),
+            (
+                KnownKey::TraitPath.into(),
+                Value::Text(trait_path.to_string()),
+            ),
+            (
+                KnownKey::TypePath.into(),
+                Value::Text(type_path.to_string()),
+            ),
+        ],
+    };
+    Value::Object(Object::from_known(fields))
 }
 
 /// One task scope's contract evidence.
@@ -2365,7 +2404,10 @@ fn task_failure(
     ]);
     if schema_version >= SchemaVersion::V7 {
         entries.extend([
-            (KnownKey::TargetDetail.into(), target_detail(task.target())),
+            (
+                KnownKey::TargetDetail.into(),
+                target_detail(schema_version, task.target()),
+            ),
             (KnownKey::Contracts.into(), contracts(task.scope())),
         ]);
     }
@@ -2414,7 +2456,10 @@ fn task_refusal(
     ]);
     if schema_version >= SchemaVersion::V7 {
         entries.extend([
-            (KnownKey::TargetDetail.into(), target_detail(task.target())),
+            (
+                KnownKey::TargetDetail.into(),
+                target_detail(schema_version, task.target()),
+            ),
             (KnownKey::Contracts.into(), contracts(task.scope())),
         ]);
     }
@@ -2789,7 +2834,8 @@ mod tests {
     };
     use crate::model::function::{
         CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier, ModulePath,
-        Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
+        Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName, TypePath,
+        Visibility,
     };
     use crate::model::repository::{
         AbsolutePath, BuildConfiguration, CargoExecutionInputs, FeatureSelection, ObjectId,
@@ -2945,6 +2991,46 @@ mod tests {
             },
         )
         .expect("a scope naming its own target builds a task")
+    }
+
+    /// A default-mode method task for the given name and owner.
+    pub(super) fn task_with_owner(name: &str, owner: Owner) -> Task {
+        let mut function = key(name);
+        function.owner = owner;
+        let target = TargetFunction::new(
+            FunctionId {
+                key: function.clone(),
+                file: RepositoryPath::parse("src/lib.rs").expect("the fixture path must parse"),
+                span: SourceRange::new(0, 32).expect("the fixture span must build"),
+            },
+            Visibility::PublicContract,
+            ExplicitInputs::Present,
+            &CfgActivity::Active,
+        )
+        .expect("an active method is a valid target");
+        Task::new(
+            target,
+            TaskScope::TestUnitAndProperty {
+                unit: contracts::<Unit>(&function),
+                property: contracts::<Property>(&function),
+            },
+        )
+        .expect("a scope naming its own method builds a task")
+    }
+
+    /// The inherent-method owner used by structured-identity fixtures.
+    pub(super) fn inherent_owner() -> Owner {
+        Owner::Inherent {
+            type_path: TypePath::parse("Worker").expect("the fixture type path must parse"),
+        }
+    }
+
+    /// The trait-method owner used by structured-identity fixtures.
+    pub(super) fn trait_owner() -> Owner {
+        Owner::Trait {
+            trait_path: TypePath::parse("Execute").expect("the fixture trait path must parse"),
+            type_path: TypePath::parse("Worker").expect("the fixture type path must parse"),
+        }
     }
 
     /// A passing terminal state.
@@ -4116,7 +4202,7 @@ mod tests {
     /// The `task_failure` contract.
     mod task_failure {
         use super::super::task_failure;
-        use super::{snapshot, task};
+        use super::{inherent_owner, snapshot, task, task_with_owner, trait_owner};
         use crate::evidence::SchemaVersion;
         use crate::model::task::{Observation, TaskFailure};
 
@@ -4136,6 +4222,8 @@ mod tests {
                 "/checked",
                 "/found",
                 "/target_detail/package",
+                "/target_detail/name",
+                "/target_detail/owner/kind",
                 "/contracts/0/class",
                 "/contracts/1/class",
             ]
@@ -4148,9 +4236,70 @@ mod tests {
                     Some("the exact task selection contained at least one runnable test"),
                     Some("zero selected tests"),
                     Some("rust-test-isolator"),
+                    Some("double"),
+                    Some("free"),
                     Some("unit"),
                     Some("property"),
                 ]
+            );
+        }
+
+        #[test]
+        fn v7_distinguishes_same_named_inherent_and_trait_methods() {
+            let failure = TaskFailure::ZeroTestsSelected;
+            let observation = Observation::blank();
+            let tasks = [
+                task_with_owner("execute", inherent_owner()),
+                task_with_owner("execute", trait_owner()),
+            ];
+            let snapshot = snapshot('a');
+
+            let observed = tasks.map(|task| {
+                let rendered =
+                    task_failure(SchemaVersion::V7, &failure, &observation, &task, &snapshot)
+                        .render();
+                let value: serde_json::Value =
+                    serde_json::from_str(&rendered).expect("the failure object must parse");
+                let identity = value
+                    .pointer("/target_detail")
+                    .expect("the V7 failure must carry target identity");
+                [
+                    identity
+                        .pointer("/name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    identity
+                        .pointer("/owner/kind")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    identity
+                        .pointer("/owner/type_path")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    identity
+                        .pointer("/owner/trait_path")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                ]
+            });
+            let expected = [
+                [
+                    Some("execute".to_owned()),
+                    Some("inherent".to_owned()),
+                    Some("Worker".to_owned()),
+                    None,
+                ],
+                [
+                    Some("execute".to_owned()),
+                    Some("trait".to_owned()),
+                    Some("Worker".to_owned()),
+                    Some("Execute".to_owned()),
+                ],
+            ];
+
+            assert_eq!(
+                observed, expected,
+                "V7 failed-task identity must retain the canonical method owner"
             );
         }
     }
@@ -4158,7 +4307,7 @@ mod tests {
     /// The `task_refusal` contract.
     mod task_refusal {
         use super::super::task_refusal;
-        use super::{snapshot, task};
+        use super::{inherent_owner, snapshot, task, task_with_owner, trait_owner};
         use crate::evidence::SchemaVersion;
         use crate::failure::FailureClass;
         use crate::model::task::Diagnostic;
@@ -4184,6 +4333,8 @@ mod tests {
                 "/detail",
                 "/command/state",
                 "/target_detail/package",
+                "/target_detail/name",
+                "/target_detail/owner/kind",
                 "/contracts/0/class",
                 "/contracts/1/class",
             ]
@@ -4196,9 +4347,74 @@ mod tests {
                     Some("runner setup refused"),
                     Some("not-observed"),
                     Some("rust-test-isolator"),
+                    Some("double"),
+                    Some("free"),
                     Some("unit"),
                     Some("property"),
                 ]
+            );
+        }
+
+        #[test]
+        fn v7_distinguishes_same_named_inherent_and_trait_methods() {
+            let detail = Diagnostic::bounded("runner setup refused");
+            let tasks = [
+                task_with_owner("execute", inherent_owner()),
+                task_with_owner("execute", trait_owner()),
+            ];
+            let snapshot = snapshot('a');
+
+            let observed = tasks.map(|task| {
+                let rendered = task_refusal(
+                    SchemaVersion::V7,
+                    FailureClass::Tooling,
+                    &detail,
+                    &task,
+                    &snapshot,
+                )
+                .render();
+                let value: serde_json::Value =
+                    serde_json::from_str(&rendered).expect("the refusal object must parse");
+                let identity = value
+                    .pointer("/target_detail")
+                    .expect("the V7 refusal must carry target identity");
+                [
+                    identity
+                        .pointer("/name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    identity
+                        .pointer("/owner/kind")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    identity
+                        .pointer("/owner/type_path")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    identity
+                        .pointer("/owner/trait_path")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                ]
+            });
+            let expected = [
+                [
+                    Some("execute".to_owned()),
+                    Some("inherent".to_owned()),
+                    Some("Worker".to_owned()),
+                    None,
+                ],
+                [
+                    Some("execute".to_owned()),
+                    Some("trait".to_owned()),
+                    Some("Worker".to_owned()),
+                    Some("Execute".to_owned()),
+                ],
+            ];
+
+            assert_eq!(
+                observed, expected,
+                "V7 refused-task identity must retain the canonical method owner"
             );
         }
     }
@@ -5581,6 +5797,7 @@ mod tests {
                     "\"coverage-unit\"".to_owned(),
                     "{\"cargo_target\":\"rust-test-isolator\",\"file\":\"src/lib.rs\",\
                      \"function_kind\":\"free-function\",\"module_path\":\"model\",\
+                     \"name\":\"double\",\"owner\":{\"kind\":\"free\"},\
                      \"package\":\"rust-test-isolator\",\"span_end\":32,\"span_start\":0,\
                      \"target_kind\":\"lib\",\"visibility\":\"public\"}"
                         .to_owned(),
@@ -5933,11 +6150,14 @@ mod proptests {
         reason = "the generated schema witness must construct only valid fixture states"
     )]
     mod events {
-        use super::super::tests::{contracts, key, options, snapshot, target, task};
+        use super::super::tests::{
+            contracts, key, options, snapshot, target, task, task_with_owner,
+        };
         use crate::cli::Mode;
         use crate::evidence::{Error, Run, SchemaVersion, coverage_claim};
         use crate::failure::FailureClass;
         use crate::model::contract::Unit;
+        use crate::model::function::{Owner, TypePath};
         use crate::model::selector::Selector;
         use crate::model::task::{
             CoverageClaim, Diagnostic, MutationEvidence, Observation, RunSummary, Task,
@@ -5993,6 +6213,96 @@ mod proptests {
         }
 
         proptest! {
+            #[test]
+            fn v7_distinguishes_every_same_named_inherent_and_trait_method_in_failures_and_refusals(
+                name in "[a-z]{1,24}",
+                type_name in "[A-Z][a-z]{0,12}",
+                trait_name in "[A-Z][a-z]{0,12}",
+                detail in "[a-z]{1,24}",
+            ) {
+                let type_path = TypePath::parse(&type_name)
+                    .expect("the generated type path must parse");
+                let trait_path = TypePath::parse(&trait_name)
+                    .expect("the generated trait path must parse");
+                let tasks = [
+                    task_with_owner(
+                        &name,
+                        Owner::Inherent {
+                            type_path: type_path.clone(),
+                        },
+                    ),
+                    task_with_owner(
+                        &name,
+                        Owner::Trait {
+                            trait_path,
+                            type_path,
+                        },
+                    ),
+                ];
+                let failed = tasks.clone().map(|task| TaskOutcome {
+                    task,
+                    state: TerminalState::Failed {
+                        observation: Observation::blank(),
+                        failure: TaskFailure::ZeroTestsSelected,
+                    },
+                });
+                let refused = tasks.map(|task| TaskOutcome {
+                    task,
+                    state: TerminalState::Refused {
+                        class: FailureClass::Tooling,
+                        detail: Diagnostic::bounded(&detail),
+                    },
+                });
+
+                let events = [
+                    run(Mode::Test, Vec::from(failed))
+                        .with_schema_version_for_test(SchemaVersion::V7)
+                        .events()
+                        .expect("the generated failures must compose"),
+                    run(Mode::Test, Vec::from(refused))
+                        .with_schema_version_for_test(SchemaVersion::V7)
+                        .events()
+                        .expect("the generated refusals must compose"),
+                ];
+                let observed = events
+                    .iter()
+                    .flat_map(|run_events| run_events.iter().take(2))
+                    .map(|event| {
+                        let parsed: serde_json::Value = serde_json::from_str(&event.render())
+                            .expect("the generated terminal event must parse");
+                        [
+                            "/failure/target_detail/name",
+                            "/failure/target_detail/owner/kind",
+                            "/failure/target_detail/owner/type_path",
+                            "/failure/target_detail/owner/trait_path",
+                        ]
+                        .map(|pointer| {
+                            parsed
+                                .pointer(pointer)
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let identities = [
+                    [
+                        Some(name.clone()),
+                        Some("inherent".to_owned()),
+                        Some(type_name.clone()),
+                        None,
+                    ],
+                    [
+                        Some(name),
+                        Some("trait".to_owned()),
+                        Some(type_name),
+                        Some(trait_name),
+                    ],
+                ];
+                let expected = [identities.clone(), identities].concat();
+
+                prop_assert_eq!(observed, expected);
+            }
+
             #[test]
             fn renders_every_schema_and_terminal_state(detail in "[a-z]{1,24}") {
                 let versions = [
@@ -6062,6 +6372,19 @@ mod proptests {
                         prop_assert_eq!(failure.get("checked").is_some(), extended);
                         prop_assert_eq!(failure.get("target_detail").is_some(), structured);
                         prop_assert_eq!(failure.get("contracts").is_some(), structured);
+                        let target_detail = failure.get("target_detail");
+                        prop_assert_eq!(
+                            target_detail
+                                .and_then(|identity| identity.get("name"))
+                                .is_some(),
+                            structured
+                        );
+                        prop_assert_eq!(
+                            target_detail
+                                .and_then(|identity| identity.get("owner"))
+                                .is_some(),
+                            structured
+                        );
                     }
 
                     prop_assert!(rendered.contains(&detail));

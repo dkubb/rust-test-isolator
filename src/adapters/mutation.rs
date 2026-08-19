@@ -56,6 +56,9 @@ pub const STABLE_TOOLCHAIN: &str = "1.97.0";
 /// The explicit per-mutant test budget proven by the Stage 0 fixture.
 pub const MUTANT_TIMEOUT_SECONDS: u16 = 60;
 
+/// The fixed cargo-mutants concurrency inside each scheduled mutation task.
+const INNER_JOB_LIMIT: &str = "1";
+
 /// The common cargo-mutants axes every listing and execution reproduces.
 fn cargo_mutants_arguments(configuration: &BuildConfiguration) -> Vec<String> {
     vec![
@@ -1876,6 +1879,8 @@ fn execution_request(
     let nextest_configuration = nextest::isolated_configuration_path(Path::new(&owned.to_string()));
     let mut arguments = cargo_mutants_arguments(configuration);
     arguments.extend([
+        "--jobs".to_owned(),
+        INNER_JOB_LIMIT.to_owned(),
         "--package".to_owned(),
         task.id().target.target.package.text().to_owned(),
         "--test-tool".to_owned(),
@@ -7509,6 +7514,8 @@ mod tests {
                         "test".to_owned(),
                         "--cargo-arg=--target=x86_64-unknown-linux-gnu".to_owned(),
                         "--cargo-arg=--locked".to_owned(),
+                        "--jobs".to_owned(),
+                        "1".to_owned(),
                         "--package".to_owned(),
                         "alpha".to_owned(),
                         "--test-tool".to_owned(),
@@ -7551,6 +7558,63 @@ mod tests {
                     "{}/output/mutants.out/outcomes.json",
                     task_root_name(task.id())
                 )
+            );
+        }
+
+        #[test]
+        fn renders_the_exact_property_child_with_serial_inner_jobs() {
+            let targets = vec![target("double_until")];
+            let listing_workspace = cargo_alias_workspace();
+            let (owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let plan = mutation_plan_fixture_on(&targets, &executor, listing_workspace.path());
+            let task = plan.plan().tasks().get(1).expect("the property task");
+            let input = execution_input(&plan, task.id()).expect("the input must build");
+            let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
+            let owned_path =
+                AbsolutePath::parse(owned.path().to_str().expect("the owned root must be UTF-8"))
+                    .expect("the owned root must parse");
+
+            let request = input
+                .request(&executor, &workspace)
+                .expect("the topology must be valid")
+                .expect("the selected task must run");
+
+            let root = format!("{owned_path}/{}", task_root_name(task.id()));
+            assert_eq!(
+                request.child().arguments,
+                vec![
+                    "mutants".to_owned(),
+                    "--no-config".to_owned(),
+                    "--profile".to_owned(),
+                    "test".to_owned(),
+                    "--cargo-arg=--target=x86_64-unknown-linux-gnu".to_owned(),
+                    "--cargo-arg=--locked".to_owned(),
+                    "--jobs".to_owned(),
+                    "1".to_owned(),
+                    "--package".to_owned(),
+                    "alpha".to_owned(),
+                    "--test-tool".to_owned(),
+                    "nextest".to_owned(),
+                    "--timeout".to_owned(),
+                    "60".to_owned(),
+                    "--output".to_owned(),
+                    format!("{root}/output"),
+                    "--file".to_owned(),
+                    "alpha/src/lib.rs".to_owned(),
+                    "--re".to_owned(),
+                    input
+                        .selection()
+                        .regex()
+                        .expect("the exact regex")
+                        .to_owned(),
+                    "--".to_owned(),
+                    "--config-file".to_owned(),
+                    format!("{owned_path}/rust-test-isolator-nextest.toml"),
+                    "--ignore-default-filter".to_owned(),
+                    "-E".to_owned(),
+                    input.filterset().to_owned(),
+                ]
             );
         }
 
@@ -8120,6 +8184,11 @@ fn main() {
             .expect("the listing must be writable");
         return;
     }
+    let jobs = arguments
+        .windows(2)
+        .find_map(|pair| (pair[0] == "--jobs").then_some(pair[1].as_str()))
+        .expect("the inner job limit must exist");
+    assert_eq!(jobs, "1", "the inner job limit must remain serial");
     fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -9298,15 +9367,26 @@ fn main() {
                 .collect::<Vec<_>>();
             let unit = requests.first().expect("the unit request");
             let property = requests.get(1).expect("the property request");
+            let unit_output = unit
+                .child()
+                .arguments
+                .windows(2)
+                .find(|pair| pair.first().is_some_and(|argument| argument == "--output"))
+                .and_then(|pair| pair.get(1))
+                .expect("the unit output argument must follow its flag");
+            let property_output = property
+                .child()
+                .arguments
+                .windows(2)
+                .find(|pair| pair.first().is_some_and(|argument| argument == "--output"))
+                .and_then(|pair| pair.get(1))
+                .expect("the property output argument must follow its flag");
 
             assert_ne!(
                 unit.child().environment.first(),
                 property.child().environment.first()
             );
-            assert_ne!(
-                unit.child().arguments.get(13),
-                property.child().arguments.get(13)
-            );
+            assert_ne!(unit_output, property_output);
             assert_ne!(
                 unit.child().arguments.last(),
                 property.child().arguments.last()

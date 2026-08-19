@@ -245,6 +245,8 @@ pub(super) enum KnownKey {
     Items,
     /// One package name.
     Package,
+    /// One function's canonical owner.
+    Owner,
     /// One contract prefix.
     Prefix,
     /// One retained stream prefix.
@@ -289,6 +291,8 @@ pub(super) enum KnownKey {
     TargetDetail,
     /// One target kind.
     TargetKind,
+    /// One trait path in a trait-method owner.
+    TraitPath,
     /// The number of planned tasks.
     TaskCount,
     /// The task identity.
@@ -315,6 +319,8 @@ pub(super) enum KnownKey {
     Version,
     /// One function visibility.
     Visibility,
+    /// One type path in a method owner.
+    TypePath,
     /// One one-based source column.
     Column,
 }
@@ -396,6 +402,7 @@ impl From<KnownKey> for Key {
             KnownKey::Observation => "observation",
             KnownKey::Items => "items",
             KnownKey::Package => "package",
+            KnownKey::Owner => "owner",
             KnownKey::Prefix => "prefix",
             KnownKey::Retained => "retained",
             KnownKey::Remedy => "remedy",
@@ -418,6 +425,7 @@ impl From<KnownKey> for Key {
             KnownKey::Target => "target",
             KnownKey::TargetDetail => "target_detail",
             KnownKey::TargetKind => "target_kind",
+            KnownKey::TraitPath => "trait_path",
             KnownKey::TaskCount => "task_count",
             KnownKey::TaskId => "task_id",
             KnownKey::TaskKind => "task_kind",
@@ -431,6 +439,7 @@ impl From<KnownKey> for Key {
             KnownKey::Verdict => "verdict",
             KnownKey::Version => "version",
             KnownKey::Visibility => "visibility",
+            KnownKey::TypePath => "type_path",
             KnownKey::Column => "column",
         };
         Self(text.to_owned())

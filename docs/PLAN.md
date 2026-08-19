@@ -554,11 +554,19 @@ refusals. Adapter and boundary tests prove both paths produce observed failed
 tasks with their exact attempted commands.
 Schema V7 embeds the structured target identity and exact contract-class set
 inside each planned-task failure rather than requiring a consumer to infer
-them from surrounding fields. It also closes the taskless pre-plan surface:
+them from surrounding fields. The identity includes the canonical function
+name and closed free, inherent, or trait owner representation, so same-named
+methods never rely on a display string. It also closes the taskless pre-plan surface:
 selector, repository, resolution, discovery, contract-mapping, planning,
 metadata, probe, and mutation-listing refusals name their exact stage. A child
-that completed before later inventory parsing refused retains both its exact
-request and bounded result; an unobserved child is never fabricated.
+that completed before later metadata, workspace, compiler, exact-tool, or
+inventory projection refused retains both its exact request and bounded result;
+an unobserved child is never fabricated. Current-directory and invocation-root
+creation refusals emit taskless evidence without inventing cleanup. Mutation
+execution fixes cargo-mutants' inner limit at `--jobs 1`, independently of the
+outer scheduler. Tool evidence deliberately records logical command boundaries,
+exact reported identities, and the inherited-environment fingerprint rather
+than claiming an unproved physical executable pathname.
 
 Acceptance:
 

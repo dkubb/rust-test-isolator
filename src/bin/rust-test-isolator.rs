@@ -27,10 +27,12 @@ mod interrupt;
 use clap::Parser as _;
 use core::num::NonZeroUsize;
 use rust_test_isolator::cli::Cli;
-use rust_test_isolator::failure::{ExitStatus, FailureClass, USAGE_EXIT_CODE};
+use rust_test_isolator::failure::{ExitStatus, USAGE_EXIT_CODE};
 use rust_test_isolator::model::task::JobLimit;
 use rust_test_isolator::pipeline::{self, Report, Request};
 use std::env;
+use std::io;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 // The source-discovery dependencies are library concerns; the thin
@@ -95,6 +97,24 @@ fn project(result: Result<Report, pipeline::Error>) -> OutputProjection {
     }
 }
 
+/// Runs from one explicitly acquired or refused process current directory.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the seam permits an exact current-directory refusal oracle in tests"
+    )
+)]
+fn run_from_current_directory(
+    request: &Request,
+    directory: io::Result<PathBuf>,
+) -> Result<Report, pipeline::Error> {
+    directory.map_or_else(
+        |source| Err(pipeline::current_directory_failure(request, source.kind())),
+        |current_directory| interrupt::run(request, &current_directory),
+    )
+}
+
 fn main() -> ExitCode {
     #[cfg(unix)]
     let _previous_creation_mask = umask(FileMode::from_raw_mode(0o077));
@@ -106,10 +126,6 @@ fn main() -> ExitCode {
         eprintln!("rust-test-isolator: --jobs {jobs} is outside the supported range");
         return ExitCode::from(USAGE_EXIT_CODE);
     };
-    let Ok(directory) = env::current_dir() else {
-        eprintln!("rust-test-isolator: the current directory could not be read");
-        return ExitCode::from(ExitStatus::Failed(FailureClass::Repository).code());
-    };
     let request = Request {
         selector: cli.selector.clone(),
         mode: cli.mode(),
@@ -117,7 +133,8 @@ fn main() -> ExitCode {
         fail_fast: cli.fail_fast,
         verbose: cli.verbose,
     };
-    let output = project(interrupt::run(&request, &directory));
+    let result = run_from_current_directory(&request, env::current_dir());
+    let output = project(result);
     print!("{}", output.events);
     eprint!("{}", output.diagnostics);
     ExitCode::from(output.status.code())
@@ -128,10 +145,18 @@ fn main() -> ExitCode {
     clippy::inline_modules,
     reason = "the thin binary keeps its single owner-local projection oracle inline"
 )]
+#[expect(
+    clippy::expect_used,
+    reason = "tests fail by panicking; the harness reports the invariant"
+)]
 mod tests {
-    use super::project;
+    use super::{project, run_from_current_directory};
+    use core::num::NonZeroUsize;
+    use rust_test_isolator::cli::Mode;
     use rust_test_isolator::failure::{ExitStatus, FailureClass};
-    use rust_test_isolator::pipeline::{Error, Report};
+    use rust_test_isolator::model::task::JobLimit;
+    use rust_test_isolator::pipeline::{Error, Report, Request};
+    use std::io;
     use std::path::PathBuf;
 
     #[test]
@@ -155,6 +180,42 @@ mod tests {
             "terminal human report\n\
              rust-test-isolator: the invocation-owned output root \
              /tmp/retained could not be removed: denied\n"
+        );
+        assert_eq!(output.status, ExitStatus::Failed(FailureClass::Repository));
+    }
+
+    #[test]
+    fn emits_taskless_json_when_the_current_directory_cannot_be_read() {
+        let request = Request {
+            selector: "HEAD".to_owned(),
+            mode: Mode::Test,
+            jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+            fail_fast: false,
+            verbose: false,
+        };
+
+        let output = project(run_from_current_directory(
+            &request,
+            Err(io::Error::from(io::ErrorKind::NotFound)),
+        ));
+        let event: serde_json::Value = serde_json::from_str(output.events.trim())
+            .expect("the taskless current-directory event must parse");
+
+        let observed = ["/event", "/failure/stage", "/failure/class"]
+            .map(|pointer| event.pointer(pointer).and_then(serde_json::Value::as_str));
+        assert_eq!(
+            observed,
+            [
+                Some("invocation_failure"),
+                Some("preflight"),
+                Some("repository"),
+            ]
+        );
+        assert!(
+            event
+                .get("retained_artifacts")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(Vec::is_empty)
         );
         assert_eq!(output.status, ExitStatus::Failed(FailureClass::Repository));
     }

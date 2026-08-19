@@ -80,6 +80,98 @@ pub const DEPENDENCY_PREFIX: &str = "dep:";
 /// package.
 pub const FOREIGN_SEPARATOR: char = '/';
 
+/// One completed metadata child paired with the exact later refusal.
+///
+/// The fields and constructor are private, so downstream crates can inspect
+/// real observations but cannot manufacture one from unrelated values. The
+/// underlying error is always an ordinary metadata refusal produced by the
+/// private projection boundary; an observed failure cannot contain another
+/// observed failure.
+///
+/// Downstream crates cannot fabricate completed-child evidence:
+///
+/// ```compile_fail
+/// use rust_test_isolator::cargo::metadata::{Error, ObservedFailure};
+/// use rust_test_isolator::process::{ChildRequest, ChildResult};
+///
+/// fn fabricate(
+///     request: ChildRequest,
+///     child: ChildResult,
+///     source: Error,
+/// ) -> ObservedFailure {
+///     ObservedFailure {
+///         request,
+///         child,
+///         source: Box::new(source),
+///     }
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedFailure {
+    /// The exact request admitted to the child-process boundary.
+    request: ChildRequest,
+    /// The constructively reaped child's bounded result.
+    child: ChildResult,
+    /// The exact metadata refusal observed after completion.
+    source: Box<Error>,
+}
+
+impl ObservedFailure {
+    /// Binds one naturally completed child to its later projection refusal.
+    fn new(request: ChildRequest, child: ChildResult, source: Error) -> Self {
+        Self {
+            request,
+            child,
+            source: Box::new(source),
+        }
+    }
+
+    /// The exact request admitted to the child-process boundary.
+    #[inline]
+    #[must_use]
+    pub const fn request(&self) -> &ChildRequest {
+        &self.request
+    }
+
+    /// The constructively reaped child's bounded result.
+    #[inline]
+    #[must_use]
+    pub const fn child(&self) -> &ChildResult {
+        &self.child
+    }
+
+    /// The exact ordinary metadata refusal observed after completion.
+    #[inline]
+    #[must_use]
+    pub const fn underlying(&self) -> &Error {
+        &self.source
+    }
+
+    /// Consumes the carrier for the pipeline's exact evidence projection.
+    #[inline]
+    pub(crate) fn into_parts(self) -> (ChildRequest, ChildResult, Error) {
+        (self.request, self.child, *self.source)
+    }
+}
+
+impl fmt::Display for ObservedFailure {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.source)
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the provided defaults for the remaining methods are correct for this error"
+)]
+impl error::Error for ObservedFailure {
+    #[inline]
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
 /// One failure while acquiring workspace metadata.
 #[expect(
     clippy::error_impl_error,
@@ -100,6 +192,13 @@ pub enum Error {
     Failed {
         /// The runner's captured diagnostics.
         detail: String,
+    },
+    /// The metadata document exceeded its bounded stdout capture.
+    Truncated {
+        /// The maximum retained byte count.
+        limit: usize,
+        /// The exact byte count the child produced.
+        total: u64,
     },
     /// The document did not match the accepted format.
     Schema {
@@ -133,6 +232,11 @@ pub enum Error {
         /// The underlying workspace failure.
         source: cargo::Error,
     },
+    /// A child completed before metadata projection refused.
+    Observed {
+        /// The inseparable request, result, and ordinary refusal.
+        failure: Box<ObservedFailure>,
+    },
 }
 
 impl Error {
@@ -143,10 +247,37 @@ impl Error {
         match self {
             Self::Child { source } => source.class(),
             Self::Index { source } => source.class(),
-            Self::Failed { .. } | Self::Schema { .. } => FailureClass::Tooling,
+            Self::Observed { failure } => failure.underlying().class(),
+            Self::Failed { .. } | Self::Truncated { .. } | Self::Schema { .. } => {
+                FailureClass::Tooling
+            }
             Self::Identity { .. } | Self::ForeignRoot { .. } | Self::UnresolvableFeature { .. } => {
                 FailureClass::Discovery
             }
+        }
+    }
+
+    /// Consumes an observed refusal without weakening ordinary failures into
+    /// optional evidence.
+    #[inline]
+    pub(crate) fn into_observed(self) -> Result<ObservedFailure, Self> {
+        match self {
+            Self::Observed { failure } => Ok(*failure),
+            source @ (Self::Child { .. }
+            | Self::Failed { .. }
+            | Self::Truncated { .. }
+            | Self::Schema { .. }
+            | Self::Identity { .. }
+            | Self::ForeignRoot { .. }
+            | Self::UnresolvableFeature { .. }
+            | Self::Index { .. }) => Err(source),
+        }
+    }
+
+    /// Attaches exact completed-child evidence to one projection refusal.
+    fn observed(request: ChildRequest, child: ChildResult, source: Self) -> Self {
+        Self::Observed {
+            failure: Box::new(ObservedFailure::new(request, child, source)),
         }
     }
 }
@@ -157,6 +288,10 @@ impl fmt::Display for Error {
         match self {
             Self::Child { source } => write!(f, "{source}"),
             Self::Failed { detail } => write!(f, "cargo metadata failed: {detail}"),
+            Self::Truncated { limit, total } => write!(
+                f,
+                "cargo metadata stdout exceeded its capture bound of {limit} bytes: produced {total} bytes"
+            ),
             Self::Schema { detail } => {
                 write!(f, "cargo metadata returned an unusable document: {detail}")
             }
@@ -175,6 +310,7 @@ impl fmt::Display for Error {
                 f,
                 "package {package} enables the unknown entry {entry} through feature {feature}"
             ),
+            Self::Observed { failure } => write!(f, "{failure}"),
         }
     }
 }
@@ -190,7 +326,9 @@ impl error::Error for Error {
             Self::Child { source } => Some(source),
             Self::Identity { source, .. } => Some(source),
             Self::Index { source } => Some(source),
+            Self::Observed { failure } => Some(failure.as_ref()),
             Self::Failed { .. }
+            | Self::Truncated { .. }
             | Self::Schema { .. }
             | Self::ForeignRoot { .. }
             | Self::UnresolvableFeature { .. } => None,
@@ -286,7 +424,7 @@ pub fn acquire(
 ) -> Result<WorkspaceContext, Error> {
     let request = request(workspace, Vec::new());
     let result = executor.execute(&request)?;
-    project(&result, root)
+    project(&result, root).map_err(|source| Error::observed(request, result, source))
 }
 
 /// Acquires metadata under the invocation's exact cancellation authority.
@@ -306,7 +444,9 @@ pub(crate) fn acquire_cancellable(
 ) -> Result<ChildExecution<WorkspaceContext, CancelledChild>, Error> {
     let request = request(workspace, environment);
     match execute_cancellable(executor, &request, cancellation)? {
-        ChildExecution::Completed(result) => project(&result, root).map(ChildExecution::Completed),
+        ChildExecution::Completed(result) => project(&result, root)
+            .map(ChildExecution::Completed)
+            .map_err(|source| Error::observed(request, result, source)),
         ChildExecution::Cancelled(cancelled) => Ok(ChildExecution::Cancelled(cancelled)),
     }
 }
@@ -329,7 +469,15 @@ fn project(result: &ChildResult, root: &Path) -> Result<WorkspaceContext, Error>
             detail: result.observation.stderr().retained().to_owned(),
         });
     }
-    let document = result.observation.stdout().retained();
+    let stdout = result.observation.stdout();
+    if stdout.is_truncated() {
+        return Err(Error::Truncated {
+            limit: StdoutCapture::Diagnostic.limit(),
+            total: stdout.total_bytes(),
+        });
+    }
+    let document = stdout.retained();
+    let _effective_features = features(document)?;
     Ok(WorkspaceContext {
         index: ModuleIndex::new(parse(document, root)?)?,
     })
@@ -481,6 +629,10 @@ mod tests {
                 Error::Failed {
                     detail: "failed".to_owned(),
                 },
+                Error::Truncated {
+                    limit: 0x8000,
+                    total: 0x8001,
+                },
                 Error::Schema {
                     detail: "invalid JSON".to_owned(),
                 },
@@ -506,6 +658,7 @@ mod tests {
                 FailureClass::Tooling,
                 FailureClass::Tooling,
                 FailureClass::Tooling,
+                FailureClass::Tooling,
                 FailureClass::Discovery,
                 FailureClass::Discovery,
                 FailureClass::Discovery,
@@ -513,7 +666,7 @@ mod tests {
             ];
             for (position, (error, class)) in errors.into_iter().zip(classes).enumerate() {
                 assert_eq!(error.class(), class);
-                assert_eq!(error.source().is_some(), matches!(position, 0 | 3 | 6));
+                assert_eq!(error.source().is_some(), matches!(position, 0 | 4 | 7));
                 assert!(!error.to_string().is_empty());
             }
         }
@@ -750,12 +903,15 @@ mod tests {
     }
 
     mod acquire {
-        use crate::cargo::metadata::{Error as MetadataError, acquire, acquire_cancellable};
+        use crate::cargo::metadata::{acquire, acquire_cancellable};
+        use crate::cargo::{self, metadata::Error as MetadataError};
+        use crate::model::function;
         use crate::model::repository::RepositoryPath;
         use crate::model::task::{Capture, FailedExit, Observation};
         use crate::process::{
             CancellableChildExecution, Cancellation, ChildExecution, ChildRequest, ChildResult,
-            Completion, Error as ProcessError, Executor, default_execute_cancellable,
+            Completion, Error as ProcessError, Executor, StdoutCapture,
+            default_execute_cancellable,
         };
         use core::cell::RefCell;
         use core::fmt;
@@ -809,8 +965,18 @@ mod tests {
 
         /// One completed child with fixed captures.
         fn child(stdout: &str, stderr: &str, completion: Completion) -> ChildResult {
-            let stdout_total = u64::try_from(stdout.len()).unwrap_or(u64::MAX);
-            let stderr_total = u64::try_from(stderr.len()).unwrap_or(u64::MAX);
+            let stdout_total = u64::try_from(stdout.len()).expect("stdout length must fit");
+            child_with_total(stdout, stdout_total, stderr, completion)
+        }
+
+        /// One completed child with an explicit stdout total.
+        fn child_with_total(
+            stdout: &str,
+            stdout_total: u64,
+            stderr: &str,
+            completion: Completion,
+        ) -> ChildResult {
+            let stderr_total = u64::try_from(stderr.len()).expect("stderr length must fit");
             ChildResult {
                 completion,
                 observation: Observation::captured(
@@ -818,6 +984,22 @@ mod tests {
                     Capture::new(stderr, stderr_total)
                         .expect("the fixture diagnostics must record"),
                 ),
+            }
+        }
+
+        /// The exact metadata request expected from the adapter.
+        fn metadata_request(environment: Vec<(String, String)>) -> ChildRequest {
+            ChildRequest {
+                program: "cargo".to_owned(),
+                arguments: vec![
+                    "metadata".to_owned(),
+                    "--format-version".to_owned(),
+                    "1".to_owned(),
+                    "--no-deps".to_owned(),
+                ],
+                directory: Path::new("/repo").to_path_buf(),
+                environment,
+                stdout_capture: StdoutCapture::Diagnostic,
             }
         }
 
@@ -857,62 +1039,200 @@ mod tests {
         }
 
         #[test]
-        fn retains_a_child_execution_failure() {
-            let executor = Fixed::returning(Err(ProcessError::Spawn {
+        fn keeps_an_ordinary_acquisition_spawn_distinct_from_observed_failure() {
+            let source = ProcessError::Spawn {
                 command: "cargo metadata".to_owned(),
                 detail: "injected".to_owned(),
-            }));
+            };
+            let executor = Fixed::returning(Err(source.clone()));
 
-            let error = acquire(&executor, Path::new("/repo"), Path::new("/repo"))
-                .expect_err("a child failure must propagate");
-            let cancellable = acquire_cancellable(
+            let result = acquire(&executor, Path::new("/repo"), Path::new("/repo"));
+            let expected = Some(MetadataError::Child { source });
+
+            assert_eq!(result.err(), expected);
+            assert_eq!(
+                executor.requests.into_inner(),
+                vec![metadata_request(Vec::new())]
+            );
+        }
+
+        #[test]
+        fn keeps_a_cancellable_spawn_distinct_from_observed_failure() {
+            let source = ProcessError::Spawn {
+                command: "cargo metadata".to_owned(),
+                detail: "injected".to_owned(),
+            };
+            let executor = Fixed::returning(Err(source.clone()));
+
+            let result = acquire_cancellable(
                 &executor,
                 Path::new("/repo"),
                 Path::new("/repo"),
                 Vec::new(),
                 &Cancellation::new(),
-            )
-            .expect_err("the cancellable child failure must propagate");
+            );
+            let expected = Some(MetadataError::Child { source });
 
-            assert!(matches!(error, MetadataError::Child { .. }));
-            assert!(matches!(cancellable, MetadataError::Child { .. }));
+            assert_eq!(result.err(), expected);
+            assert_eq!(
+                executor.requests.into_inner(),
+                vec![metadata_request(Vec::new())]
+            );
         }
 
         #[test]
-        fn refuses_an_unsuccessful_metadata_query() {
+        fn retains_a_failed_exit_with_its_exact_completed_child() {
             let code = NonZeroU8::new(1).expect("one is non-zero");
-            let executor = Fixed::returning(Ok(child(
+            let completed = child(
                 "",
                 "metadata failed",
                 Completion::Failed {
                     exit: FailedExit::Code { code },
                 },
-            )));
+            );
+            let executor = Fixed::returning(Ok(completed.clone()));
 
-            let error = acquire(&executor, Path::new("/repo"), Path::new("/repo"))
-                .expect_err("a failed query must refuse");
+            let result = acquire(&executor, Path::new("/repo"), Path::new("/repo"));
+            let expected = Some(MetadataError::observed(
+                metadata_request(Vec::new()),
+                completed,
+                MetadataError::Failed {
+                    detail: "metadata failed".to_owned(),
+                },
+            ));
 
-            assert!(matches!(error, MetadataError::Failed { .. }));
-            assert!(error.to_string().contains("metadata failed"));
+            assert_eq!(result.err(), expected);
         }
 
         #[test]
-        fn retains_each_context_composition_failure() {
-            let invalid_schema = Fixed::successful("{}");
-            let schema = acquire(&invalid_schema, Path::new("/repo"), Path::new("/repo"))
-                .expect_err("an invalid document must refuse");
-            assert!(matches!(schema, MetadataError::Schema { .. }));
+        fn retains_truncation_with_its_exact_completed_child() {
+            let total = u64::try_from(StdoutCapture::Diagnostic.limit())
+                .expect("the diagnostic limit must fit")
+                .checked_add(1)
+                .expect("the truncated total must fit");
+            let completed = child_with_total("{}", total, "", Completion::Succeeded);
+            let environment = vec![("CARGO_HOME".to_owned(), "/cargo".to_owned())];
+            let executor = Fixed::returning(Ok(completed.clone()));
 
-            let duplicates = r#"{"packages":[{"name":"alpha","targets":[
+            let result = acquire_cancellable(
+                &executor,
+                Path::new("/repo"),
+                Path::new("/repo"),
+                environment.clone(),
+                &Cancellation::new(),
+            );
+            let expected = Some(MetadataError::observed(
+                metadata_request(environment),
+                completed,
+                MetadataError::Truncated {
+                    limit: StdoutCapture::Diagnostic.limit(),
+                    total,
+                },
+            ));
+
+            assert_eq!(result.err(), expected);
+        }
+
+        #[test]
+        fn retains_malformed_json_with_its_exact_completed_child() {
+            let completed = child("{}", "", Completion::Succeeded);
+            let executor = Fixed::returning(Ok(completed.clone()));
+
+            let result = acquire(&executor, Path::new("/repo"), Path::new("/repo"));
+            let expected = Some(MetadataError::observed(
+                metadata_request(Vec::new()),
+                completed,
+                MetadataError::Schema {
+                    detail: "missing field `packages` at line 1 column 2".to_owned(),
+                },
+            ));
+
+            assert_eq!(result.err(), expected);
+        }
+
+        #[test]
+        fn retains_identity_projection_with_its_exact_completed_child() {
+            let document = r#"{"packages":[{"name":"alpha","targets":[
+                {"name":"9alpha","kind":["lib"],"src_path":"/repo/src/lib.rs"}]}]}"#;
+            let completed = child(document, "", Completion::Succeeded);
+            let executor = Fixed::returning(Ok(completed.clone()));
+
+            let result = acquire(&executor, Path::new("/repo"), Path::new("/repo"));
+            let expected = Some(MetadataError::observed(
+                metadata_request(Vec::new()),
+                completed,
+                MetadataError::Identity {
+                    component: "target name 9alpha".to_owned(),
+                    source: function::Error::Malformed {
+                        domain: "target name",
+                        detail: "a name starts with an ASCII letter".to_owned(),
+                    },
+                },
+            ));
+
+            assert_eq!(result.err(), expected);
+        }
+
+        #[test]
+        fn retains_foreign_root_projection_with_its_exact_completed_child() {
+            let document = r#"{"packages":[{"name":"alpha","targets":[
+                {"name":"alpha","kind":["lib"],"src_path":"/elsewhere/src/lib.rs"}]}]}"#;
+            let completed = child(document, "", Completion::Succeeded);
+            let executor = Fixed::returning(Ok(completed.clone()));
+
+            let result = acquire(&executor, Path::new("/repo"), Path::new("/repo"));
+            let expected = Some(MetadataError::observed(
+                metadata_request(Vec::new()),
+                completed,
+                MetadataError::ForeignRoot {
+                    root: "/elsewhere/src/lib.rs".to_owned(),
+                },
+            ));
+
+            assert_eq!(result.err(), expected);
+        }
+
+        #[test]
+        fn retains_feature_projection_with_its_exact_completed_child() {
+            let document = r#"{"packages":[{"name":"alpha","targets":[],
+                "features":{"default":["absent"]}}]}"#;
+            let completed = child(document, "", Completion::Succeeded);
+            let executor = Fixed::returning(Ok(completed.clone()));
+
+            let result = acquire(&executor, Path::new("/repo"), Path::new("/repo"));
+            let expected = Some(MetadataError::observed(
+                metadata_request(Vec::new()),
+                completed,
+                MetadataError::UnresolvableFeature {
+                    package: "alpha".to_owned(),
+                    feature: "default".to_owned(),
+                    entry: "absent".to_owned(),
+                },
+            ));
+
+            assert_eq!(result.err(), expected);
+        }
+
+        #[test]
+        fn retains_index_projection_with_its_exact_completed_child() {
+            let document = r#"{"packages":[{"name":"alpha","targets":[
                 {"name":"alpha","kind":["lib"],"src_path":"/repo/src/lib.rs"},
                 {"name":"alpha","kind":["lib"],"src_path":"/repo/src/other.rs"}]}]}"#;
-            let index = acquire(
-                &Fixed::successful(duplicates),
-                Path::new("/repo"),
-                Path::new("/repo"),
-            )
-            .expect_err("duplicate targets must refuse");
-            assert!(matches!(index, MetadataError::Index { .. }));
+            let completed = child(document, "", Completion::Succeeded);
+            let executor = Fixed::returning(Ok(completed.clone()));
+
+            let result = acquire(&executor, Path::new("/repo"), Path::new("/repo"));
+            let expected = Some(MetadataError::observed(
+                metadata_request(Vec::new()),
+                completed,
+                MetadataError::Index {
+                    source: cargo::Error::DuplicateTarget {
+                        target: "alpha:lib:alpha".to_owned(),
+                    },
+                },
+            ));
+
+            assert_eq!(result.err(), expected);
         }
 
         #[test]
@@ -940,6 +1260,170 @@ mod tests {
             );
             assert!(cancelled.child().is_none());
             assert_eq!(executor.requests.into_inner(), Vec::new());
+        }
+    }
+}
+
+#[cfg(test)]
+/// Property tests for completed-child evidence preservation.
+#[expect(
+    clippy::expect_used,
+    reason = "generated fixtures are materialized during arrangement"
+)]
+mod proptests {
+    mod acquire {
+        use crate::cargo::metadata::{
+            Error as MetadataError, ObservedFailure, RawMetadata, acquire,
+        };
+        use crate::model::task::{Capture, FailedExit, Observation};
+        use crate::process::{
+            CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
+            Error as ProcessError, Executor, StdoutCapture, default_execute_cancellable,
+        };
+        use core::num::NonZeroU8;
+        use proptest::prelude::*;
+        use std::path::Path;
+
+        /// An executor replaying one naturally completed child.
+        #[derive(Debug)]
+        struct Fixed(ChildResult);
+
+        impl Executor for Fixed {
+            fn execute(&self, _request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                Ok(self.0.clone())
+            }
+
+            #[inline]
+            fn execute_cancellable(
+                &self,
+                request: &ChildRequest,
+                cancellation: &Cancellation,
+            ) -> Result<CancellableChildExecution, ProcessError> {
+                default_execute_cancellable(self, request, cancellation)
+            }
+        }
+
+        /// One exact metadata request.
+        fn metadata_request() -> ChildRequest {
+            ChildRequest {
+                program: "cargo".to_owned(),
+                arguments: vec![
+                    "metadata".to_owned(),
+                    "--format-version".to_owned(),
+                    "1".to_owned(),
+                    "--no-deps".to_owned(),
+                ],
+                directory: Path::new("/repo").to_path_buf(),
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Diagnostic,
+            }
+        }
+
+        /// One exact completed child with explicit stdout accounting.
+        fn child(
+            stdout: &str,
+            stdout_total: u64,
+            stderr: &str,
+            completion: Completion,
+        ) -> ChildResult {
+            let stderr_total = u64::try_from(stderr.len()).expect("stderr length must fit");
+            ChildResult {
+                completion,
+                observation: Observation::captured(
+                    Capture::new(stdout, stdout_total).expect("stdout must be representable"),
+                    Capture::new(stderr, stderr_total).expect("stderr must be representable"),
+                ),
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn retains_every_generated_failed_exit(
+                code in 1..=u8::MAX,
+                detail in "[a-z]{0,32}",
+            ) {
+                let exit = FailedExit::Code {
+                    code: NonZeroU8::new(code).expect("generated code is non-zero"),
+                };
+                let completed = child("", 0, &detail, Completion::Failed { exit });
+                let executor = Fixed(completed.clone());
+                let expected = Some(Ok(ObservedFailure::new(
+                    metadata_request(),
+                    completed,
+                    MetadataError::Failed { detail },
+                )));
+
+                let result = acquire(&executor, Path::new("/repo"), Path::new("/repo"));
+                let observed = result.err().map(MetadataError::into_observed);
+
+                prop_assert_eq!(observed, expected);
+            }
+
+            #[test]
+            fn retains_every_generated_truncation(
+                excess in 1..=u16::MAX,
+                retained in "[a-z]{0,32}",
+            ) {
+                let limit = StdoutCapture::Diagnostic.limit();
+                let total = u64::try_from(limit)
+                    .expect("the diagnostic limit must fit")
+                    .checked_add(u64::from(excess))
+                    .expect("the generated total must fit");
+                let completed = child(&retained, total, "", Completion::Succeeded);
+                let executor = Fixed(completed.clone());
+                let expected = Some(Ok(ObservedFailure::new(
+                    metadata_request(),
+                    completed,
+                    MetadataError::Truncated { limit, total },
+                )));
+
+                let result = acquire(&executor, Path::new("/repo"), Path::new("/repo"));
+                let observed = result.err().map(MetadataError::into_observed);
+
+                prop_assert_eq!(observed, expected);
+            }
+
+            #[test]
+            fn retains_every_generated_scalar_schema_refusal(token in "[a-z]{1,32}") {
+                let document = format!("\"{token}\"");
+                let total = u64::try_from(document.len()).expect("document length must fit");
+                let completed = child(&document, total, "", Completion::Succeeded);
+                let executor = Fixed(completed.clone());
+                let detail = serde_json::from_str::<RawMetadata>(&document)
+                    .expect_err("a JSON scalar is not metadata")
+                    .to_string();
+                let expected = Some(Ok(ObservedFailure::new(
+                    metadata_request(),
+                    completed,
+                    MetadataError::Schema { detail },
+                )));
+
+                let result = acquire(&executor, Path::new("/repo"), Path::new("/repo"));
+                let observed = result.err().map(MetadataError::into_observed);
+
+                prop_assert_eq!(observed, expected);
+            }
+
+            #[test]
+            fn retains_every_generated_foreign_root_projection(segment in "[a-z]{1,16}") {
+                let root = format!("/outside/{segment}/lib.rs");
+                let document = format!(
+                    "{{\"packages\":[{{\"name\":\"alpha\",\"targets\":[{{\"name\":\"alpha\",\"kind\":[\"lib\"],\"src_path\":\"{root}\"}}]}}]}}"
+                );
+                let total = u64::try_from(document.len()).expect("document length must fit");
+                let completed = child(&document, total, "", Completion::Succeeded);
+                let executor = Fixed(completed.clone());
+                let expected = Some(Ok(ObservedFailure::new(
+                    metadata_request(),
+                    completed,
+                    MetadataError::ForeignRoot { root },
+                )));
+
+                let result = acquire(&executor, Path::new("/repo"), Path::new("/repo"));
+                let observed = result.err().map(MetadataError::into_observed);
+
+                prop_assert_eq!(observed, expected);
+            }
         }
     }
 }
