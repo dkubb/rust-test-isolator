@@ -10298,6 +10298,16 @@ fn main() {
         path = \"src/bin/disabled.rs\"\n\
         required-features = [\"disabled\"]\n";
 
+    /// A fixture manifest whose library root is the repository-root
+    /// `lib.rs` file.
+    const ROOT_LIBRARY_MANIFEST: &str = "[package]\n\
+        name = \"witness\"\n\
+        version = \"0.1.0\"\n\
+        edition = \"2021\"\n\
+        \n\
+        [lib]\n\
+        path = \"lib.rs\"\n";
+
     /// The fixture library, following the adopted test convention in
     /// both classes.
     const LIBRARY: &str = "//! Witness library following the adopted test convention.\n\
@@ -11770,8 +11780,8 @@ fn main() {
             BROKEN_CHANGE, CDYLIB_MANIFEST, COLLIDING_BODY, COLLIDING_CHANGE, COLLIDING_LIBRARY,
             CORRECT_CHANGE, FEATURE_LIBRARY, FEATURE_MANIFEST, LIBRARY, MANIFEST, ORIGINAL_BODY,
             PRIVATE_BODY, PRIVATE_CHANGE, PRIVATE_LIBRARY, REQUIRED_FEATURE_MANIFEST,
-            STRUCT_CHANGE, STRUCT_LIBRARY, UNCOVERED_CHANGE, ZERO_INPUT_BODY, ZERO_INPUT_CHANGE,
-            ZERO_INPUT_LIBRARY,
+            ROOT_LIBRARY_MANIFEST, STRUCT_CHANGE, STRUCT_LIBRARY, UNCOVERED_CHANGE,
+            ZERO_INPUT_BODY, ZERO_INPUT_CHANGE, ZERO_INPUT_LIBRARY,
         };
         use crate::cli::Mode;
         use crate::failure::{ExitStatus, FailureClass};
@@ -13059,10 +13069,16 @@ fn main() {
 
         /// A scratch repository holding the given committed package.
         fn packaged(manifest: &str, library: &str) -> Repo {
+            packaged_at(manifest, "src/lib.rs", library)
+        }
+
+        /// A scratch repository holding the given committed package and exact
+        /// library root.
+        fn packaged_at(manifest: &str, library_path: &str, library: &str) -> Repo {
             let repo = Repo::init().expect("the repository must initialize");
             repo.write_file("Cargo.toml", manifest)
                 .expect("the manifest must be written");
-            repo.write_file("src/lib.rs", library)
+            repo.write_file(library_path, library)
                 .expect("the library must be written");
             // A library crate conventionally ignores its lock file,
             // and the runner writes one; an ignored path is not
@@ -13191,6 +13207,19 @@ fn main() {
             assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
             assert!(report.events.contains("\"task_count\":1"));
             assert!(!report.events.contains("disabled"));
+        }
+
+        #[test]
+        fn verifies_a_changed_function_in_a_repository_root_library() {
+            let repo = packaged_at(ROOT_LIBRARY_MANIFEST, "lib.rs", LIBRARY);
+            repo.write_file("lib.rs", &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE))
+                .expect("the root library change must be written");
+
+            let report = run(&request(), repo.path()).expect("the root library run must complete");
+
+            assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+            assert!(report.events.contains("\"file\":\"lib.rs\""));
+            assert!(report.events.contains("\"task_count\":1"));
         }
 
         #[test]

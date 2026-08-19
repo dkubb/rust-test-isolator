@@ -384,6 +384,19 @@ impl RepositoryPath {
         self.tail.last().unwrap_or(&self.head)
     }
 
+    /// The canonical parent directory, or repository root for a single
+    /// component path.
+    #[inline]
+    #[must_use]
+    pub(crate) fn parent(&self) -> Option<Self> {
+        let mut tail = self.tail.clone();
+        let _last = tail.pop()?;
+        Some(Self {
+            head: self.head.clone(),
+            tail,
+        })
+    }
+
     /// Whether every component of `prefix` starts this path.
     #[inline]
     #[must_use]

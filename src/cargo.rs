@@ -190,11 +190,19 @@ pub struct SourceTarget {
 impl SourceTarget {
     /// The directory whose Rust files are this target's modules.
     ///
-    /// `None` names the repository root, which no target can own
-    /// because a root file always sits inside at least one directory.
+    /// `None` names the repository root.
     #[inline]
     #[must_use]
     pub fn module_directory(&self) -> Option<RepositoryPath> {
+        match self.module_base()? {
+            ModuleBase::RepositoryRoot => None,
+            ModuleBase::Directory(path) => Some(path),
+        }
+    }
+
+    /// The exact repository-root or directory base for conventional child
+    /// modules.
+    fn module_base(&self) -> Option<ModuleBase> {
         let parent_count = self.root.segments().skip(1).count();
         let stem = stem(self.root.last_segment().text())?;
         let mut components: Vec<&str> = self
@@ -206,7 +214,30 @@ impl SourceTarget {
         if !DIRECTORY_OWNING_STEMS.contains(&stem) {
             components.push(stem);
         }
-        RepositoryPath::parse(&components.join("/")).ok()
+        if components.is_empty() {
+            Some(ModuleBase::RepositoryRoot)
+        } else {
+            RepositoryPath::parse(&components.join("/"))
+                .map(ModuleBase::Directory)
+                .ok()
+        }
+    }
+}
+
+/// One module-resolution base that represents repository root without an
+/// invalid empty [`RepositoryPath`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModuleBase {
+    /// The repository root.
+    RepositoryRoot,
+    /// One canonical repository-relative directory.
+    Directory(RepositoryPath),
+}
+
+impl ModuleBase {
+    /// Builds the exact directory containing one repository path.
+    fn parent(path: &RepositoryPath) -> Self {
+        path.parent().map_or(Self::RepositoryRoot, Self::Directory)
     }
 }
 
@@ -423,16 +454,11 @@ fn resolve_graph(
             module: ModulePath::default(),
         },
     );
-    let attributed = parent(&source.root).ok_or_else(|| Error::ModuleGraph {
-        target: source.target.to_string(),
-        detail: format!("root {} has no source directory", source.root),
+    let attributed = ModuleBase::parent(&source.root);
+    let conventional = source.module_base().ok_or_else(|| Error::ModuleGraph {
+        target,
+        detail: format!("root {} has no module directory", source.root),
     })?;
-    let conventional = source
-        .module_directory()
-        .ok_or_else(|| Error::ModuleGraph {
-            target,
-            detail: format!("root {} has no module directory", source.root),
-        })?;
     let directories = ModuleDirectories {
         conventional,
         attributed,
@@ -452,9 +478,9 @@ fn resolve_graph(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ModuleDirectories {
     /// The base for conventional `name.rs` and `name/mod.rs` children.
-    conventional: RepositoryPath,
+    conventional: ModuleBase,
     /// The source-directory base for an applied `path` attribute.
-    attributed: RepositoryPath,
+    attributed: ModuleBase,
 }
 
 /// Walks explicit module declarations below one declaring module.
@@ -510,8 +536,8 @@ fn walk_modules(
                     |path| resolve_path(&directories.attributed, path),
                 )?;
                 let nested_directories = ModuleDirectories {
-                    conventional: nested_directory.clone(),
-                    attributed: nested_directory,
+                    conventional: ModuleBase::Directory(nested_directory.clone()),
+                    attributed: ModuleBase::Directory(nested_directory),
                 };
                 walk_modules(
                     source,
@@ -695,7 +721,7 @@ fn resolve_external(
             &directories.conventional,
             &format!("{}.rs", declaration.ident),
         )?;
-        let rooted = joined(&nested_directory, "mod.rs")?;
+        let rooted = joined(&ModuleBase::Directory(nested_directory), "mod.rs")?;
         let flat_source = read(&flat).and_then(|acquisition| {
             let text = acquisition.text()?.to_owned();
             Some((acquisition, text))
@@ -750,8 +776,7 @@ fn resolve_external(
             module: logical,
         },
     );
-    let attributed = parent(&path)
-        .ok_or_else(|| graph_error(source, format!("module source {path} has no directory")))?;
+    let attributed = ModuleBase::parent(&path);
     let conventional = child_module_directory(&path, &attributed, &declaration.ident.to_string())?;
     let nested_directories = ModuleDirectories {
         conventional,
@@ -769,12 +794,6 @@ fn resolve_external(
 }
 
 /// The directory where one source file resolves an explicit path.
-fn parent(path: &RepositoryPath) -> Option<RepositoryPath> {
-    let mut components: Vec<&str> = path.segments().map(PathSegment::text).collect();
-    let _last = components.pop();
-    RepositoryPath::parse(&components.join("/")).ok()
-}
-
 /// The directory where one source file resolves conventional children.
 #[expect(
     clippy::single_call_fn,
@@ -782,18 +801,21 @@ fn parent(path: &RepositoryPath) -> Option<RepositoryPath> {
 )]
 fn child_module_directory(
     path: &RepositoryPath,
-    directory: &RepositoryPath,
+    directory: &ModuleBase,
     module: &str,
-) -> Result<RepositoryPath, Error> {
+) -> Result<ModuleBase, Error> {
     match stem(path.last_segment().text()) {
         Some(name) if DIRECTORY_OWNING_STEMS.contains(&name) => Ok(directory.clone()),
-        Some(_) | None => joined(directory, module),
+        Some(_) | None => joined(directory, module).map(ModuleBase::Directory),
     }
 }
 
 /// Resolves a relative attribute path without letting it escape the repository.
-fn resolve_path(directory: &RepositoryPath, path: &str) -> Result<RepositoryPath, Error> {
-    let mut components: Vec<&str> = directory.segments().map(PathSegment::text).collect();
+fn resolve_path(directory: &ModuleBase, path: &str) -> Result<RepositoryPath, Error> {
+    let mut components: Vec<&str> = match directory {
+        ModuleBase::RepositoryRoot => Vec::new(),
+        ModuleBase::Directory(base_path) => base_path.segments().map(PathSegment::text).collect(),
+    };
     if path.starts_with('/') || path.contains('\\') {
         return Err(Error::ModuleGraph {
             target: "module resolver".to_owned(),
@@ -821,12 +843,14 @@ fn resolve_path(directory: &RepositoryPath, path: &str) -> Result<RepositoryPath
 }
 
 /// Appends one safe repository path component.
-fn joined(directory: &RepositoryPath, component: &str) -> Result<RepositoryPath, Error> {
-    RepositoryPath::parse(&format!("{directory}/{component}")).map_err(|failure| {
-        Error::ModuleGraph {
-            target: "module resolver".to_owned(),
-            detail: format!("module path {directory}/{component} is unusable: {failure}"),
-        }
+fn joined(directory: &ModuleBase, component: &str) -> Result<RepositoryPath, Error> {
+    let path = match directory {
+        ModuleBase::RepositoryRoot => component.to_owned(),
+        ModuleBase::Directory(base_path) => format!("{base_path}/{component}"),
+    };
+    RepositoryPath::parse(&path).map_err(|failure| Error::ModuleGraph {
+        target: "module resolver".to_owned(),
+        detail: format!("module path {path} is unusable: {failure}"),
     })
 }
 
@@ -1162,17 +1186,6 @@ mod tests {
                     .contains("root src/lib.rs did not parse")
             );
 
-            let no_source_directory = super::resolved(
-                vec![source("alpha", TargetKind::Library, "lib.rs")],
-                &[("lib.rs", "pub fn value() {}")],
-            )
-            .expect_err("a repository-root source has no source directory");
-            assert!(
-                no_source_directory
-                    .to_string()
-                    .contains("no source directory")
-            );
-
             let no_module_directory = super::resolved(
                 vec![source("alpha", TargetKind::Library, "src/lib.txt")],
                 &[("src/lib.txt", "pub fn value() {}")],
@@ -1183,6 +1196,56 @@ mod tests {
                     .to_string()
                     .contains("no module directory")
             );
+        }
+
+        #[test]
+        fn resolves_repository_root_library_modules_and_nested_children() {
+            let index = super::resolved(
+                vec![source("alpha", TargetKind::Library, "lib.rs")],
+                &[
+                    ("lib.rs", "mod child; #[path = \"shared.rs\"] mod shared;"),
+                    ("child.rs", "mod nested; pub fn value() {}"),
+                    ("child/nested.rs", "pub fn nested() {}"),
+                    ("shared.rs", "pub fn shared() {}"),
+                ],
+            )
+            .expect("a repository-root library graph must resolve");
+
+            let child = index
+                .locate(&path("child.rs"))
+                .expect("the child path must locate")
+                .expect("the child module must be claimed");
+            let nested = index
+                .locate(&path("child/nested.rs"))
+                .expect("the nested path must locate")
+                .expect("the nested module must be claimed");
+            let shared = index
+                .locate(&path("shared.rs"))
+                .expect("the shared path must locate")
+                .expect("the shared module must be claimed");
+
+            assert_eq!(child.module.to_string(), "child");
+            assert_eq!(nested.module.to_string(), "child::nested");
+            assert_eq!(shared.module.to_string(), "shared");
+        }
+
+        #[test]
+        fn resolves_an_attributed_module_from_src_to_the_repository_root() {
+            let index = super::resolved(
+                vec![source("alpha", TargetKind::Library, "src/lib.rs")],
+                &[
+                    ("src/lib.rs", "#[path = \"../shared.rs\"] mod shared;"),
+                    ("shared.rs", "pub fn value() {}"),
+                ],
+            )
+            .expect("a root-relative attributed module must resolve");
+
+            let shared = index
+                .locate(&path("shared.rs"))
+                .expect("the shared path must locate")
+                .expect("the shared module must be claimed");
+
+            assert_eq!(shared.module.to_string(), "shared");
         }
 
         #[test]
@@ -1748,25 +1811,31 @@ mod tests {
         }
 
         #[test]
-        fn refuses_an_attributed_module_source_at_the_repository_root() {
-            let error = graph(&[
+        fn resolves_an_attributed_module_source_at_the_repository_root() {
+            let index = graph(&[
                 ("src/lib.rs", "#[path = \"../shared.rs\"] mod shared;"),
                 ("src/main.rs", "fn main() {}"),
                 ("shared.rs", "pub fn value() {}"),
             ])
-            .expect_err("a repository-root module source has no modeled directory");
+            .expect("a repository-root module source must resolve");
 
-            assert!(error.to_string().contains("has no directory"));
+            assert!(
+                index
+                    .locate(&path("shared.rs"))
+                    .expect("the shared path must locate")
+                    .is_some()
+            );
         }
     }
 
     mod joined {
-        use super::super::joined;
+        use super::super::{ModuleBase, joined};
         use super::path;
 
         #[test]
         fn refuses_an_invalid_component() {
-            let error = joined(&path("src"), "..").expect_err("a traversal must refuse");
+            let error = joined(&ModuleBase::Directory(path("src")), "..")
+                .expect_err("a traversal must refuse");
             assert!(error.to_string().contains("module path"));
         }
     }
@@ -2043,7 +2112,7 @@ mod proptests {
             }
 
             #[test]
-            fn refuses_generated_repository_root_sources(
+            fn resolves_generated_repository_root_sources(
                 value in u8::MIN..=31,
                 suffix in "[a-z0-9_]{0,15}",
             ) {
@@ -2055,10 +2124,15 @@ mod proptests {
                 };
                 let source = format!("pub fn value_{suffix}() {{}}");
 
-                let result = source_graph(target, source, BTreeMap::new());
+                let root = target.root.clone();
+                let index = source_graph(target, source, BTreeMap::new())
+                    .expect("a repository-root source must resolve");
+                let located = index
+                    .locate(&root)
+                    .expect("the repository-root path must locate")
+                    .expect("the target must claim its repository-root source");
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
-                    "a repository-root source must refuse");
+                prop_assert!(located.module.is_root());
             }
 
             #[test]
@@ -2474,7 +2548,7 @@ mod proptests {
             }
 
             #[test]
-            fn refuses_generated_repository_root_module_sources(
+            fn resolves_generated_repository_root_module_sources(
                 value in u8::MIN..=31,
                 module in "module_[a-z0-9_]{0,15}",
             ) {
@@ -2487,16 +2561,20 @@ mod proptests {
                 let shared = RepositoryPath::parse(&format!("{module}.rs"))
                     .expect("the repository-root module path must parse");
                 let files = BTreeMap::from([
-                    (shared, "pub fn value() {}".to_owned()),
+                    (shared.clone(), "pub fn value() {}".to_owned()),
                 ]);
                 let declaration = format!(
                     "#[path = \"../{module}.rs\"] mod {module};"
                 );
 
-                let result = source_graph(target, declaration, files);
+                let index = source_graph(target, declaration, files)
+                    .expect("a repository-root module source must resolve");
+                let located = index
+                    .locate(&shared)
+                    .expect("the repository-root path must locate")
+                    .expect("the repository-root module must be claimed");
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
-                    "a repository-root module source must refuse");
+                prop_assert_eq!(located.module.to_string(), module);
             }
 
             #[test]
