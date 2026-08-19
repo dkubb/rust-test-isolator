@@ -54,7 +54,7 @@ use crate::adapters::mutation::{
     self as mutation_adapter, MutationRun, MutationRunner, TaskReport as MutationTaskReport,
 };
 use crate::adapters::nextest::{self, Context};
-use crate::cargo::{ModuleIndex, configuration, metadata};
+use crate::cargo::{ModuleIndex, SourceTarget, configuration, metadata};
 use crate::cli::Mode;
 use crate::contracts::inventory::{self, TestInventory};
 use crate::contracts::map::{self, ContractMap, map_all};
@@ -71,7 +71,7 @@ use crate::git::normalize::{self, resolved_change};
 use crate::git::postflight;
 use crate::git::resolve::{after_tree, snapshot_tree};
 use crate::git::snapshot::{self, RecordedInputs};
-use crate::model::function::{PackageName, TargetFunction};
+use crate::model::function::{PackageName, TargetFunction, TargetKind};
 use crate::model::repository::{
     AbsolutePath, BuildConfiguration, Error as RepositoryError, FeatureSelection, ObjectId,
     Profile, RepositoryPath, RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolProbe,
@@ -88,7 +88,7 @@ use crate::process::{
     execute_cancellable,
 };
 use crate::scheduler::{RunnerFailure, TaskRunner, run_all_with_cancellation};
-use crate::source::config::{BUILTIN_KEYS, BUILTIN_NAMES, Configuration};
+use crate::source::config::{BUILTIN_KEYS, BUILTIN_NAMES, Configuration, FEATURE_KEY};
 use core::error;
 use core::fmt;
 use core::num::NonZeroU64;
@@ -1673,6 +1673,13 @@ where
                             cancellation,
                         )
                         .map_err(before_report_probe)
+                        .and_then(|()| {
+                            nextest::prepare_isolated_configuration(Path::new(
+                                &owned_root.to_string(),
+                            ))
+                            .map(|_path| ())
+                            .map_err(nextest_configuration_error)
+                        })
                         .map(|()| (workspace, configuration_inputs))
                     })
                     .and_then(|(workspace, configuration_inputs)| {
@@ -1841,8 +1848,11 @@ where
                             &git,
                             &executor,
                             &workspace_path,
-                            &root,
-                            &owned_root,
+                            DiscoveryContext::new(
+                                &root,
+                                &owned_root,
+                                snapshot.build_configuration(),
+                            ),
                             &change,
                             cancellation,
                         ),
@@ -1896,6 +1906,17 @@ fn owned_root_error(source: io::Error) -> Error {
     Error::OwnedRoot {
         detail: source.to_string(),
     }
+}
+
+/// Adapts one invocation-owned nextest configuration refusal.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Result::map_err passes its owned filesystem error to the adapter"
+)]
+fn nextest_configuration_error(source: io::Error) -> RunFailure {
+    before_report_probe(Error::Tooling {
+        detail: format!("could not prepare isolated nextest configuration: {source}"),
+    })
 }
 
 /// Adapts one selector parse failure.
@@ -2745,18 +2766,45 @@ impl CapturedDiscovery<'_> {
     }
 }
 
+/// Repository and Cargo authorities shared by discovery acquisition.
+#[derive(Debug, Clone, Copy)]
+struct DiscoveryContext<'invocation> {
+    /// The enclosing Git repository root used for metadata paths.
+    repository: &'invocation AbsolutePath,
+    /// The invocation-owned root used for Cargo artifacts and lock state.
+    owned: &'invocation AbsolutePath,
+    /// The effective Cargo axes whose compiler cfg is discovered.
+    build: &'invocation BuildConfiguration,
+}
+
+impl<'invocation> DiscoveryContext<'invocation> {
+    /// Binds the three immutable discovery authorities.
+    #[inline]
+    #[must_use]
+    const fn new(
+        repository: &'invocation AbsolutePath,
+        owned: &'invocation AbsolutePath,
+        build: &'invocation BuildConfiguration,
+    ) -> Self {
+        Self {
+            repository,
+            owned,
+            build,
+        }
+    }
+}
+
 /// The discovered targets and captured sources of one resolved change.
 #[cfg(test)]
 fn discovered<'runner>(
     git: &'runner dyn Runner,
     executor: &dyn Executor,
     directory: &Path,
-    root: &AbsolutePath,
-    owned: &AbsolutePath,
+    context: DiscoveryContext<'_>,
     change: &ResolvedChange,
     cancellation: &Cancellation,
 ) -> Result<CapturedDiscovery<'runner>, Error> {
-    discovered_for_run(git, executor, directory, root, owned, change, cancellation)
+    discovered_for_run(git, executor, directory, context, change, cancellation)
         .map_err(RunFailure::into_primary)
 }
 
@@ -2769,26 +2817,25 @@ fn discovered_for_run<'runner>(
     git: &'runner dyn Runner,
     executor: &dyn Executor,
     directory: &Path,
-    root: &AbsolutePath,
-    owned: &AbsolutePath,
+    context: DiscoveryContext<'_>,
     change: &ResolvedChange,
     cancellation: &Cancellation,
 ) -> Result<CapturedDiscovery<'runner>, RunFailure> {
     let metadata = metadata::acquire_cancellable(
         executor,
         directory,
-        Path::new(&root.to_string()),
+        Path::new(&context.repository.to_string()),
         cargo_environment(
-            &PathBuf::from(owned.to_string()).join("metadata-target"),
-            &PathBuf::from(owned.to_string()).join("Cargo.lock"),
+            &PathBuf::from(context.owned.to_string()).join("metadata-target"),
+            &PathBuf::from(context.owned.to_string()).join("Cargo.lock"),
         ),
         cancellation,
     )
     .map_err(|source| {
         before_report_child(PlanlessChildStage::Metadata, Error::Workspace { source })
     })?;
-    let context = match metadata {
-        ChildExecution::Completed(context) => context,
+    let workspace_context = match metadata {
+        ChildExecution::Completed(completed) => completed,
         ChildExecution::Cancelled(cancelled) => {
             return Err(before_report_child(
                 PlanlessChildStage::Metadata,
@@ -2802,37 +2849,45 @@ fn discovered_for_run<'runner>(
     let before = snapshot_tree(dispatch.before());
     let after = after_tree(dispatch.after());
     let snapshot = TreeSources::new(git, before, after);
-    configurations(executor, directory, &context.features, cancellation)
-        .map_err(before_report_probe)
-        .and_then(|configurations| {
-            ModuleIndex::from_sources(
-                context.index.targets().cloned().collect(),
-                &|path| snapshot.before(path),
-                &|path| snapshot.after(path),
-                &|package| configurations.get(package),
+    let source_targets: Vec<SourceTarget> = workspace_context.index.targets().cloned().collect();
+    configurations(
+        executor,
+        directory,
+        context.owned,
+        context.build,
+        &source_targets,
+        cancellation,
+    )
+    .map_err(before_report_probe)
+    .and_then(|configurations| {
+        ModuleIndex::from_sources(
+            source_targets,
+            &|path| snapshot.before(path),
+            &|path| snapshot.after(path),
+            &|package| configurations.get(package),
+        )
+        .map_err(|source| {
+            before_report_child(
+                PlanlessChildStage::Metadata,
+                Error::Workspace {
+                    source: metadata::Error::Index { source },
+                },
             )
-            .map_err(|source| {
-                before_report_child(
-                    PlanlessChildStage::Metadata,
-                    Error::Workspace {
-                        source: metadata::Error::Index { source },
-                    },
-                )
-            })
-            .and_then(|index| {
-                checked_discovery(discover(
-                    change.changes(),
-                    &index,
-                    &snapshot,
-                    &configurations,
-                ))
-                .map(|discovery| CapturedDiscovery {
-                    discovery,
-                    snapshot,
-                })
-                .map_err(RunFailure::from)
-            })
         })
+        .and_then(|index| {
+            checked_discovery(discover(
+                change.changes(),
+                &index,
+                &snapshot,
+                &configurations,
+            ))
+            .map(|discovery| CapturedDiscovery {
+                discovery,
+                snapshot,
+            })
+            .map_err(RunFailure::from)
+        })
+    })
 }
 
 /// Preserves one discovery refusal at the pipeline boundary.
@@ -3383,6 +3438,7 @@ where
     NextestRunner {
         executor,
         workspace: directory.to_path_buf(),
+        owned: owned.to_path_buf(),
         runner: runner.clone(),
         lockfile: owned.join("Cargo.lock"),
         configuration: configuration.clone(),
@@ -3397,6 +3453,8 @@ struct NextestRunner<E> {
     executor: E,
     /// The workspace directory the runner is invoked from.
     workspace: PathBuf,
+    /// The invocation-owned root used for runner configuration and stores.
+    owned: PathBuf,
     /// The pinned runner version.
     runner: Version,
     /// The one dependency resolution shared by every task.
@@ -3424,6 +3482,7 @@ impl<E: Executor + Sync> TaskRunner for NextestRunner<E> {
                 workspace: self.workspace.clone(),
                 target_directory: directory,
                 lockfile: self.lockfile.clone(),
+                configuration_file: nextest::isolated_configuration_path(&self.owned),
                 configuration: self.configuration.clone(),
                 runner: self.runner.clone(),
             };
@@ -3474,12 +3533,17 @@ fn inventory(
         .ok_or_else(|| Error::Tooling {
             detail: "cargo-nextest is not pinned".to_owned(),
         })?;
+    let configuration_file = nextest::isolated_configuration_path(owned);
     let arguments = vec![
         "nextest".to_owned(),
         "list".to_owned(),
         "--message-format".to_owned(),
         "json".to_owned(),
         "--ignore-default-filter".to_owned(),
+        "--config-file".to_owned(),
+        configuration_file.to_string_lossy().into_owned(),
+        "--target-dir".to_owned(),
+        owned.join("inventory").to_string_lossy().into_owned(),
         "--target".to_owned(),
         configuration.target.text().to_owned(),
         "--cargo-profile".to_owned(),
@@ -3797,29 +3861,111 @@ fn fixture_build_configuration() -> BuildConfiguration {
     }
 }
 
-/// The evaluation set of every package under discovery.
+/// The fixed production target used by pipeline fixtures.
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "the fixed test identity must fail loudly if its grammar changes"
+)]
+fn fixture_source_target() -> SourceTarget {
+    use crate::model::function::{CargoTarget, TargetName};
+
+    SourceTarget {
+        target: CargoTarget {
+            package: PackageName::parse("alpha").expect("the package must parse"),
+            name: TargetName::parse("alpha").expect("the target must parse"),
+            kind: TargetKind::Library,
+        },
+        root: RepositoryPath::parse("src/lib.rs").expect("the source path must parse"),
+    }
+}
+
+/// The compiler-visible evaluation set of every package under discovery.
 ///
-/// Only atoms inside the built-in universes are recorded: an atom
-/// outside them is exactly what the evaluator must treat as unknown,
-/// so admitting it here would let a custom configuration masquerade as
-/// decidable. Each package's own effective feature set is combined
-/// with that shared target configuration, because a feature atom is
-/// decided by the owning package's resolution and by nothing else.
+/// Each production target is probed through Cargo with the invocation's
+/// exact target, profile, and lock. This observes Cargo-resolved features,
+/// profile settings, rustflags, and build-script cfgs rather than trying to
+/// reconstruct them from metadata and a direct compiler query. The public
+/// configuration carrier is package-scoped, so targets in one package must
+/// agree exactly or discovery refuses.
 fn configurations(
     executor: &dyn Executor,
     directory: &Path,
-    features: &BTreeMap<PackageName, Vec<String>>,
+    owned: &AbsolutePath,
+    build: &BuildConfiguration,
+    targets: &[SourceTarget],
     cancellation: &Cancellation,
 ) -> Result<Configurations, Error> {
-    let output = probe(
-        executor,
-        directory,
-        "rustc",
-        vec!["--print".to_owned(), "cfg".to_owned()],
-        cancellation,
-    )?;
+    let owned_path = PathBuf::from(owned.to_string());
+    let environment = cargo_environment(
+        &owned_path.join("configuration-target"),
+        &owned_path.join("Cargo.lock"),
+    );
+    let mut packages: BTreeMap<PackageName, (Configuration, String)> = BTreeMap::new();
+    for target in targets {
+        let output = probe_with_capture_environment(
+            executor,
+            directory,
+            "cargo",
+            configuration_arguments(target, build),
+            environment.clone(),
+            StdoutCapture::Diagnostic,
+            cancellation,
+        )?;
+        let configured = configuration_from(&output);
+        let rendered = target.target.to_string();
+        if let Some((existing, first)) = packages.get(&target.target.package) {
+            if existing != &configured {
+                return Err(Error::Tooling {
+                    detail: format!(
+                        "Cargo targets {first} and {rendered} reported different effective configurations"
+                    ),
+                });
+            }
+        } else {
+            packages.insert(target.target.package.clone(), (configured, rendered));
+        }
+    }
+    Ok(Configurations::new(
+        packages
+            .into_iter()
+            .map(|(package, (configuration, _target))| (package, configuration))
+            .collect(),
+    ))
+}
+
+/// The exact Cargo request that prints one production target's cfg set.
+fn configuration_arguments(target: &SourceTarget, build: &BuildConfiguration) -> Vec<String> {
+    let mut arguments = vec![
+        "rustc".to_owned(),
+        "--locked".to_owned(),
+        "--profile".to_owned(),
+        build.profile.name().to_owned(),
+        "--target".to_owned(),
+        build.target.text().to_owned(),
+        "--package".to_owned(),
+        target.target.package.text().to_owned(),
+    ];
+    match target.target.kind {
+        TargetKind::Library => arguments.push("--lib".to_owned()),
+        TargetKind::Binary => {
+            arguments.push("--bin".to_owned());
+            arguments.push(target.target.name.text().to_owned());
+        }
+    }
+    arguments.extend(["--".to_owned(), "--print".to_owned(), "cfg".to_owned()]);
+    arguments
+}
+
+/// Filters one Cargo-driven compiler report into the decidable universe.
+#[expect(
+    clippy::expect_used,
+    reason = "only filtered built-in atoms enter the configuration constructor"
+)]
+fn configuration_from(output: &str) -> Configuration {
     let mut names: Vec<&str> = Vec::new();
     let mut pairs: Vec<(&str, &str)> = Vec::new();
+    let mut features: Vec<&str> = Vec::new();
     for line in output.lines() {
         match line.split_once('=') {
             None => {
@@ -3829,34 +3975,22 @@ fn configurations(
             }
             Some((key, quoted)) => {
                 let value = quoted.trim_matches('"');
-                if BUILTIN_KEYS.contains(&key) {
-                    pairs.push((key, value));
+                match (BUILTIN_KEYS.contains(&key), key == FEATURE_KEY) {
+                    (true, _) => pairs.push((key, value)),
+                    (false, true) => features.push(value),
+                    (false, false) => {}
                 }
             }
         }
     }
-    Ok(configurations_from(&names, &pairs, features))
-}
-
-/// Builds package configurations after the tool report has been
-/// filtered to the built-in universe.
-#[expect(
-    clippy::expect_used,
-    reason = "only filtered built-in atoms enter the configuration constructor"
-)]
-fn configurations_from(
-    names: &[&str],
-    pairs: &[(&str, &str)],
-    features: &BTreeMap<PackageName, Vec<String>>,
-) -> Configurations {
-    let mut entries: Vec<(PackageName, Configuration)> = Vec::with_capacity(features.len());
-    for (package, enabled) in features {
-        let selected: Vec<&str> = enabled.iter().map(String::as_str).collect();
-        let configuration = Configuration::new(names, pairs, &selected)
-            .expect("only filtered built-in atoms enter an effective configuration");
-        entries.push((package.clone(), configuration));
-    }
-    Configurations::new(entries)
+    names.sort_unstable();
+    names.dedup();
+    pairs.sort_unstable();
+    pairs.dedup();
+    features.sort_unstable();
+    features.dedup();
+    Configuration::new(&names, &pairs, &features)
+        .expect("only filtered built-in atoms enter an effective configuration")
 }
 
 /// The pinned external-tool versions of IDEA Section 7.
@@ -4528,10 +4662,11 @@ mod tests {
         use super::super::{
             Error, PrePlanCancellation, PrePlanCancellationCause, PrimaryFailure, RunFailure,
             before_report_probe, build_configuration, configurations, exact_tool_versions,
-            inventory, mutation_tool_versions, preflight_tool_versions, probe_with_capture,
+            inventory, mutation_tool_versions, nextest_configuration_error,
+            preflight_tool_versions, probe_with_capture,
         };
         use crate::cli::Mode;
-        use crate::model::repository::{ToolName, ToolProbe, ToolVersions};
+        use crate::model::repository::{AbsolutePath, ToolName, ToolProbe, ToolVersions};
         use crate::model::task::{Capture, Observation};
         use crate::process::{
             CancellableChildExecution, Cancellation, CancellationSnapshot, ChildExecution,
@@ -4540,7 +4675,6 @@ mod tests {
             materialize_cancellation_poison,
         };
         use core::cell::RefCell;
-        use std::collections::BTreeMap;
         use std::fs;
         use std::io;
         use std::path::PathBuf;
@@ -4616,6 +4750,22 @@ mod tests {
                 panic!("the refusal must retain typed pre-plan cancellation");
             };
             failure
+        }
+
+        #[test]
+        fn retains_an_isolated_nextest_configuration_refusal() {
+            let failure = nextest_configuration_error(io::Error::other("injected refusal"));
+            let RunFailure::BeforeReport(source_failure) = failure else {
+                panic!("the setup refusal must retain pre-report evidence");
+            };
+            let Error::Tooling { detail } = source_failure.primary else {
+                panic!("the setup refusal must remain a tooling failure");
+            };
+
+            assert_eq!(
+                detail,
+                "could not prepare isolated nextest configuration: injected refusal"
+            );
         }
 
         /// The exact stable probes required by inventory acquisition.
@@ -5004,10 +5154,13 @@ mod tests {
             let cases = [
                 (ProbeFamily::ToolVersions, "cargo --version"),
                 (ProbeFamily::BuildConfiguration, "rustc --print host-tuple"),
-                (ProbeFamily::EffectiveConfiguration, "rustc --print cfg"),
+                (
+                    ProbeFamily::EffectiveConfiguration,
+                    "cargo rustc --locked --profile test --target x86_64-unknown-linux-gnu --package alpha --lib -- --print cfg",
+                ),
                 (
                     ProbeFamily::StructuredInventory,
-                    "cargo nextest list --message-format json --ignore-default-filter --target x86_64-unknown-linux-gnu --cargo-profile test --locked",
+                    "cargo nextest list --message-format json --ignore-default-filter --config-file /owned/rust-test-isolator-nextest.toml --target-dir /owned/inventory --target x86_64-unknown-linux-gnu --cargo-profile test --locked",
                 ),
             ];
 
@@ -5033,8 +5186,17 @@ mod tests {
                             .map(|_configuration| ())
                     }
                     ProbeFamily::EffectiveConfiguration => {
-                        configurations(&executor, &directory, &BTreeMap::new(), &cancellation)
-                            .map(|_configurations| ())
+                        let effective_root = AbsolutePath::parse("/owned")
+                            .expect("the owned root fixture must parse");
+                        configurations(
+                            &executor,
+                            &directory,
+                            &effective_root,
+                            &super::super::fixture_build_configuration(),
+                            &[super::super::fixture_source_target()],
+                            &cancellation,
+                        )
+                        .map(|_configurations| ())
                     }
                     ProbeFamily::StructuredInventory => inventory(
                         &executor,
@@ -5295,12 +5457,14 @@ mod tests {
 
     mod verified_coverage {
         use super::super::{
-            CapturedDiscovery, Error, ModeDispatch, PrePlanCancellationCause, Request, RunControl,
-            RunFailure, before_report, cargo_configuration_inputs, discovered, discovered_for_run,
-            dispatch_mode, mode_summary, prepare_cargo_lockfile, verified, verified_coverage,
+            CapturedDiscovery, DiscoveryContext, Error, ModeDispatch, PrePlanCancellationCause,
+            Request, RunControl, RunFailure, before_report, cargo_configuration_inputs, discovered,
+            discovered_for_run, dispatch_mode, mode_summary, prepare_cargo_lockfile, verified,
+            verified_coverage,
         };
         use super::coverage_dispatch::versions;
         use super::{CORRECT_CHANGE, LIBRARY, MANIFEST, ORIGINAL_BODY};
+        use crate::adapters::nextest;
         use crate::cli::Mode;
         use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
         use crate::git::command::ProcessRunner;
@@ -5345,12 +5509,13 @@ mod tests {
             let inputs = snapshot::read(&git).expect("the repository inputs must read");
             let change =
                 resolved_change(&git, &selector, inputs).expect("the non-Rust change must resolve");
+            let build = super::super::fixture_build_configuration();
+            prepare_owned_lockfile(&root, &owned);
             let captured = discovered(
                 &git,
                 &executor,
                 repo.path(),
-                &root,
-                &owned,
+                DiscoveryContext::new(&root, &owned, &build),
                 &change,
                 &Cancellation::new(),
             )
@@ -5385,12 +5550,13 @@ mod tests {
             let inputs = snapshot::read(&git).expect("the repository inputs must read");
             let change =
                 resolved_change(&git, &selector, inputs).expect("the Rust change must resolve");
+            let build = super::super::fixture_build_configuration();
+            prepare_owned_lockfile(&root, &owned);
             let captured = discovered(
                 &git,
                 &executor,
                 repo.path(),
-                &root,
-                &owned,
+                DiscoveryContext::new(&root, &owned, &build),
                 &change,
                 &Cancellation::new(),
             )
@@ -5412,6 +5578,8 @@ mod tests {
                 &Cancellation::new(),
             )
             .expect("the fixture lockfile must prepare");
+            nextest::prepare_isolated_configuration(&PathBuf::from(owned.to_string()))
+                .expect("the fixture nextest configuration must prepare");
         }
 
         #[test]
@@ -5440,8 +5608,7 @@ mod tests {
                 &git,
                 &ProcessExecutor,
                 repo.path(),
-                &root,
-                &owned,
+                DiscoveryContext::new(&root, &owned, &super::super::fixture_build_configuration()),
                 &change,
                 &cancellation,
             )
@@ -5498,8 +5665,7 @@ mod tests {
                 &git,
                 &ProcessExecutor,
                 repo.path(),
-                &root,
-                &owned,
+                DiscoveryContext::new(&root, &owned, &super::super::fixture_build_configuration()),
                 &change,
                 &Cancellation::new(),
             )
@@ -7488,7 +7654,7 @@ fn main() {
         use crate::cargo::configuration::ConfigurationInputs;
         use crate::failure::FailureClass;
         use crate::git::snapshot;
-        use crate::model::function::PackageName;
+        use crate::model::function::{PackageName, TargetKind, TargetName};
         use crate::model::repository::{
             AbsolutePath, Subdirectory, ToolName, ToolVersions, Version,
         };
@@ -7501,7 +7667,6 @@ fn main() {
         use core::error::Error as _;
         use core::fmt;
         use core::num::NonZeroU8;
-        use std::collections::BTreeMap;
         #[cfg(unix)]
         use std::ffi::OsString;
         use std::fs;
@@ -7670,21 +7835,75 @@ fn main() {
                 Err(Error::Tooling { .. })
             ));
 
-            let valid = Replay::new(vec![Ok(success("unix\ntarget_arch=\"aarch64\"\ncustom\n"))]);
+            let valid = Replay::new(vec![Ok(success(
+                "unix\ntarget_arch=\"aarch64\"\nfeature=\"extra\"\ncustom\n",
+            ))]);
             let package = PackageName::parse("alpha").expect("the package must parse");
-            let features = BTreeMap::from([(package.clone(), vec!["extra".to_owned()])]);
-            let configured = configurations(&valid, directory, &features, &cancellation)
-                .expect("built-in atoms must configure");
+            let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+            let configured = configurations(
+                &valid,
+                directory,
+                &owned,
+                &super::super::fixture_build_configuration(),
+                &[super::super::fixture_source_target()],
+                &cancellation,
+            )
+            .expect("built-in atoms must configure");
             assert!(configured.get(&package).is_some());
+            assert_eq!(
+                valid
+                    .requests
+                    .borrow()
+                    .first()
+                    .expect("the Cargo-driven cfg probe must run")
+                    .rendered(),
+                "cargo rustc --locked --profile test --target x86_64-unknown-linux-gnu --package alpha --lib -- --print cfg"
+            );
             assert!(matches!(
                 configurations(
                     &Replay::new(vec![unavailable()]),
                     directory,
-                    &features,
+                    &owned,
+                    &super::super::fixture_build_configuration(),
+                    &[super::super::fixture_source_target()],
                     &cancellation,
                 ),
                 Err(Error::Tooling { .. })
             ));
+
+            let mut binary = super::super::fixture_source_target();
+            binary.target.kind = TargetKind::Binary;
+            binary.target.name = TargetName::parse("alpha_cli").expect("the target must parse");
+            let mismatch = configurations(
+                &Replay::new(vec![
+                    Ok(success("unix\ntarget_arch=\"aarch64\"\n")),
+                    Ok(success("unix\ndebug_assertions\ntarget_arch=\"aarch64\"\n")),
+                ]),
+                directory,
+                &owned,
+                &super::super::fixture_build_configuration(),
+                &[super::super::fixture_source_target(), binary],
+                &cancellation,
+            )
+            .expect_err("package targets with different cfg sets must refuse");
+            assert!(
+                mismatch
+                    .to_string()
+                    .contains("different effective configurations")
+            );
+
+            let empty = Replay::new(Vec::new());
+            let empty_configurations = configurations(
+                &empty,
+                directory,
+                &owned,
+                &super::super::fixture_build_configuration(),
+                &[],
+                &cancellation,
+            )
+            .expect("an empty target set needs no cfg probe");
+            assert!(empty_configurations.get(&package).is_none());
+            assert!(empty.requests.borrow().is_empty());
         }
 
         #[test]
@@ -8072,8 +8291,9 @@ fn main() {
         use crate::model::task::{Capture, JobLimit, Observation};
         use crate::pipeline::{
             Error, PrePlanCancellationCause, PrimaryFailureKind, Report, Request,
-            finalize_owned_result, owned_root, prepared_run_inputs, run, run_cancellable, run_with,
-            run_with_cancellation, run_with_cleanup,
+            cargo_configuration_inputs, finalize_owned_result, owned_root, prepare_cargo_lockfile,
+            prepared_run_inputs, run, run_cancellable, run_with, run_with_cancellation,
+            run_with_cleanup,
         };
         use crate::process::{
             CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
@@ -8099,7 +8319,7 @@ fn main() {
         #[cfg(unix)]
         use crate::git::snapshot;
         #[cfg(unix)]
-        use crate::model::function::PackageName;
+        use crate::model::function::{PackageName, TargetName};
         #[cfg(unix)]
         use crate::model::repository::{
             BuildConfiguration, FeatureSelection, ObjectId, Profile, RepositorySnapshot,
@@ -8116,7 +8336,7 @@ fn main() {
         #[cfg(unix)]
         use serde_json::{Value, json};
         #[cfg(unix)]
-        use std::collections::{BTreeMap, BTreeSet};
+        use std::collections::BTreeSet;
         #[cfg(unix)]
         use std::env;
         #[cfg(unix)]
@@ -8167,11 +8387,15 @@ fn main() {
                     target,
                     profile_flag,
                     profile,
+                    no_cfg_coverage,
+                    no_cfg_coverage_nightly,
                     branch,
                     json,
                     output_path,
                     report,
                     nextest,
+                    config_file,
+                    nextest_configuration,
                     ignore_filter,
                     no_fail_fast,
                     expression,
@@ -8187,10 +8411,13 @@ fn main() {
                         target_flag.as_str(),
                         profile_flag.as_str(),
                         profile.as_str(),
+                        no_cfg_coverage.as_str(),
+                        no_cfg_coverage_nightly.as_str(),
                         branch.as_str(),
                         json.as_str(),
                         output_path.as_str(),
                         nextest.as_str(),
+                        config_file.as_str(),
                         ignore_filter.as_str(),
                         no_fail_fast.as_str(),
                         expression.as_str(),
@@ -8201,16 +8428,20 @@ fn main() {
                         "--target",
                         "--profile",
                         "test",
+                        "--no-cfg-coverage",
+                        "--no-cfg-coverage-nightly",
                         "--branch",
                         "--json",
                         "--output-path",
                         "nextest",
+                        "--config-file",
                         "--ignore-default-filter",
                         "--no-fail-fast",
                         "-E",
                     ]
                 );
                 TargetTriple::parse(target).expect("the explicit coverage target must parse");
+                assert!(Path::new(nextest_configuration).is_absolute());
                 self.requests
                     .lock()
                     .expect("the request lock must remain usable")
@@ -8816,11 +9047,11 @@ fn main() {
             let expected_human = format!(
                 "rust-test-isolator: mutation after tree {} produced 2 report(s) for 2 task(s)\n\
                  rust-test-isolator: mutation task double#mutation-unit\n\
-                 rust-test-isolator: mutation command cargo mutants --no-config --profile test --cargo-arg=--target={} --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {} --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=tests::double::doubles_two))\n\
+                 rust-test-isolator: mutation command cargo mutants --no-config --profile test --cargo-arg=--target={} --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {} --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- --config-file {}/rust-test-isolator-nextest.toml --ignore-default-filter -E package(=witness) & (test(=tests::double::doubles_two))\n\
                  rust-test-isolator: mutation outcomes {}/mutants.out/outcomes.json (727 bytes)\n\
                  rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
                  rust-test-isolator: mutation task double#mutation-property\n\
-                 rust-test-isolator: mutation command cargo mutants --no-config --profile test --cargo-arg=--target={} --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {} --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=proptests::double::doubles_every_small_value))\n\
+                 rust-test-isolator: mutation command cargo mutants --no-config --profile test --cargo-arg=--target={} --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {} --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- --config-file {}/rust-test-isolator-nextest.toml --ignore-default-filter -E package(=witness) & (test(=proptests::double::doubles_every_small_value))\n\
                  rust-test-isolator: mutation outcomes {}/mutants.out/outcomes.json (727 bytes)\n\
                  rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
                  rust-test-isolator: selector HEAD resolved to 2 task(s); verdict passed\n\
@@ -8828,9 +9059,11 @@ fn main() {
                 expected.checkout,
                 expected.target,
                 unit.display(),
+                expected.owned.display(),
                 unit.display(),
                 expected.target,
                 property.display(),
+                expected.owned.display(),
                 property.display(),
                 expected.owned.display(),
             );
@@ -8900,11 +9133,11 @@ fn main() {
             let expected_human = format!(
                 "rust-test-isolator: mutation after tree {} produced 2 report(s) for 2 task(s)\n\
                  rust-test-isolator: mutation task double#mutation-unit\n\
-                 rust-test-isolator: mutation command cargo mutants --no-config --profile test --cargo-arg=--target={} --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {}/task-17910218d0c8a3992a1891b1257dcb1f/output --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=tests::double::doubles_two))\n\
+                 rust-test-isolator: mutation command cargo mutants --no-config --profile test --cargo-arg=--target={} --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {}/task-17910218d0c8a3992a1891b1257dcb1f/output --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- --config-file {}/rust-test-isolator-nextest.toml --ignore-default-filter -E package(=witness) & (test(=tests::double::doubles_two))\n\
                  rust-test-isolator: mutation outcomes {}/task-17910218d0c8a3992a1891b1257dcb1f/output/mutants.out/outcomes.json (727 bytes)\n\
                  rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
                  rust-test-isolator: mutation task double#mutation-property\n\
-                 rust-test-isolator: mutation command cargo mutants --no-config --profile test --cargo-arg=--target={} --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {}/task-c290ccfac94686383c961f121653e28c/output --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=proptests::double::doubles_every_small_value))\n\
+                 rust-test-isolator: mutation command cargo mutants --no-config --profile test --cargo-arg=--target={} --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {}/task-c290ccfac94686383c961f121653e28c/output --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- --config-file {}/rust-test-isolator-nextest.toml --ignore-default-filter -E package(=witness) & (test(=proptests::double::doubles_every_small_value))\n\
                  rust-test-isolator: mutation outcomes {}/task-c290ccfac94686383c961f121653e28c/output/mutants.out/outcomes.json (727 bytes)\n\
                  rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
                  rust-test-isolator: selector HEAD resolved to 2 task(s); verdict passed\n",
@@ -8912,7 +9145,9 @@ fn main() {
                 expected.target,
                 expected.owned.display(),
                 expected.owned.display(),
+                expected.owned.display(),
                 expected.target,
+                expected.owned.display(),
                 expected.owned.display(),
                 expected.owned.display(),
             );
@@ -9577,8 +9812,41 @@ fn main() {
             assert!(!repo.path().join("target").exists());
         }
 
+        #[test]
+        fn overrides_an_ambient_target_and_observes_the_test_profile() {
+            let manifest = format!("{MANIFEST}\n[profile.test]\ndebug-assertions = false\n");
+            let library = LIBRARY.replace(
+                "#[must_use]\npub fn double",
+                "#[cfg(not(debug_assertions))]\n#[must_use]\npub fn double",
+            );
+            let repo = packaged(&manifest, &library);
+            repo.write_file(
+                ".cargo/config.toml",
+                "[build]\ntarget = \"thumbv7em-none-eabihf\"\n",
+            )
+            .expect("the ambient Cargo target must be written");
+            repo.commit_all("Add an ambient non-host Cargo target")
+                .expect("the Cargo configuration commit must apply");
+            write(&repo, &library.replace(ORIGINAL_BODY, CORRECT_CHANGE));
+
+            let report = run(&request(), repo.path())
+                .expect("explicit effective Cargo axes must override the ambient target");
+
+            assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+            assert!(
+                report.summary.contains("resolved to 1 task(s)"),
+                "the test-profile-only function must be discovered and verified: {}",
+                report.summary
+            );
+            assert!(!repo.path().join("target").exists());
+        }
+
         #[cfg(unix)]
         #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "one cross-mode witness retains every effective Cargo assertion together"
+        )]
         fn realizes_one_default_workspace_configuration_across_every_mode() {
             let repo = feature_mutation_witness();
             let canonical_repo =
@@ -9591,13 +9859,34 @@ fn main() {
             let configuration = build_configuration(&ProcessExecutor, repo.path(), &cancellation)
                 .expect("the host build configuration must resolve");
             let package = PackageName::parse("witness").expect("the package must parse");
-            let features = BTreeMap::from([(
-                package.clone(),
-                vec!["default".to_owned(), "extra".to_owned()],
-            )]);
-            let configured =
-                configurations(&ProcessExecutor, repo.path(), &features, &cancellation)
-                    .expect("the host cfg set must resolve");
+            let owned_directory = TempDir::new().expect("the cfg-probe root must build");
+            let owned = AbsolutePath::parse(&owned_directory.path().to_string_lossy())
+                .expect("the cfg-probe root must parse");
+            let workspace = AbsolutePath::parse(&canonical_repo.to_string_lossy())
+                .expect("the workspace must parse");
+            let cargo_inputs = cargo_configuration_inputs(repo.path(), &workspace)
+                .expect("the Cargo inputs must capture");
+            prepare_cargo_lockfile(
+                &ProcessExecutor,
+                repo.path(),
+                &owned,
+                &cargo_inputs,
+                &cancellation,
+            )
+            .expect("the cfg-probe lock must prepare");
+            let mut source_target = super::super::fixture_source_target();
+            source_target.target.package = package.clone();
+            source_target.target.name =
+                TargetName::parse("witness").expect("the target must parse");
+            let configured = configurations(
+                &ProcessExecutor,
+                repo.path(),
+                &owned,
+                &configuration,
+                &[source_target],
+                &cancellation,
+            )
+            .expect("the host cfg set must resolve");
             let effective = configured
                 .require(&package)
                 .expect("the owning package must have one configuration");

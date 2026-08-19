@@ -42,6 +42,7 @@
     reason = "the crate always links std; declaring alloc for one collection adds no value"
 )]
 
+use crate::adapters::nextest;
 use crate::contracts::selection::{self, IGNORE_DEFAULT_FILTER, render};
 use crate::coverage::{self as coverage_model, TargetSpan};
 use crate::failure::FailureClass;
@@ -427,7 +428,7 @@ impl Executor for CoverageFixtureExecutor {
         if let Some(export) = self.export {
             let report = request
                 .arguments
-                .get(9)
+                .get(11)
                 .expect("the report argument must exist");
             fs::write(report, export).expect("the arranged export must be writable");
         }
@@ -794,6 +795,13 @@ impl Context {
         self.report_directory().join(REPORT_FILE)
     }
 
+    /// The invocation-owned nextest configuration shared by every mode.
+    #[inline]
+    #[must_use]
+    fn nextest_configuration(&self) -> PathBuf {
+        self.lockfile.with_file_name(nextest::CONFIGURATION_FILE)
+    }
+
     /// The environment every child receives: its own target directory
     /// and the pinned branch-coverage toolchain.
     #[inline]
@@ -831,6 +839,7 @@ pub fn run_arguments(
     filterset: &str,
     report: &Path,
     configuration: &BuildConfiguration,
+    nextest_configuration: &Path,
 ) -> Vec<String> {
     vec![
         "llvm-cov".to_owned(),
@@ -839,11 +848,15 @@ pub fn run_arguments(
         configuration.target.text().to_owned(),
         "--profile".to_owned(),
         configuration.profile.name().to_owned(),
+        "--no-cfg-coverage".to_owned(),
+        "--no-cfg-coverage-nightly".to_owned(),
         "--branch".to_owned(),
         "--json".to_owned(),
         "--output-path".to_owned(),
         report.to_string_lossy().into_owned(),
         "nextest".to_owned(),
+        "--config-file".to_owned(),
+        nextest_configuration.to_string_lossy().into_owned(),
         IGNORE_DEFAULT_FILTER.to_owned(),
         "--no-fail-fast".to_owned(),
         "-E".to_owned(),
@@ -958,7 +971,12 @@ where
     let report = context.report_path();
     let request = ChildRequest {
         program: PROGRAM.to_owned(),
-        arguments: run_arguments(&filterset, &report, &context.configuration),
+        arguments: run_arguments(
+            &filterset,
+            &report,
+            &context.configuration,
+            &context.nextest_configuration(),
+        ),
         directory: context.workspace.clone(),
         environment: context.environment(),
         stdout_capture: StdoutCapture::Diagnostic,
@@ -1134,11 +1152,15 @@ mod tests {
                 "x86_64-unknown-linux-gnu".to_owned(),
                 "--profile".to_owned(),
                 "test".to_owned(),
+                "--no-cfg-coverage".to_owned(),
+                "--no-cfg-coverage-nightly".to_owned(),
                 "--branch".to_owned(),
                 "--json".to_owned(),
                 "--output-path".to_owned(),
                 owned.report_path().to_string_lossy().into_owned(),
                 "nextest".to_owned(),
+                "--config-file".to_owned(),
+                "/owned/rust-test-isolator-nextest.toml".to_owned(),
                 IGNORE_DEFAULT_FILTER.to_owned(),
                 "--no-fail-fast".to_owned(),
                 "-E".to_owned(),
@@ -2451,7 +2473,7 @@ mod tests {
                 }
                 let report = request
                     .arguments
-                    .get(9)
+                    .get(11)
                     .expect("the report argument must exist");
                 fs::write(report, self.export).expect("the coverage report must be writable");
                 Ok(ChildResult {
@@ -3005,7 +3027,7 @@ mod tests {
                 .map(|request| {
                     let path = request
                         .arguments
-                        .get(9)
+                        .get(11)
                         .expect("the report argument must exist");
                     (
                         request.rendered(),

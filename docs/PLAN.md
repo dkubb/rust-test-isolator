@@ -40,15 +40,15 @@ subject or a passing unit test.
 
 | Stage | Status | Current evidence |
 | --- | --- | --- |
-| 0 | Reopened | The original spikes and exact production tool-pin parity are captured, but the effective Cargo-configuration decision still requires production witnesses. |
+| 0 | Delivered | The original spikes, exact production tool-pin parity, Cargo-driven cfg probes, ambient-target override, test-profile witness, and real adapter CLIs are in the full gate. |
 | 1 | Reopened | Validated identities, task states, failure classes, stable exits, and the removal of the obsolete not-implemented state are delivered; planned primary failures still need a terminal-summary carrier. |
-| 2 | Reopened | Selector resolution and diff normalization replay the Stage 0 fixtures; the selected Cargo workspace, its configuration files, and its lockfile are captured and rechecked, while the effective environment decision remains open. |
+| 2 | Delivered | Selector resolution and diff normalization replay the Stage 0 fixtures; the selected Cargo workspace, its configuration graph, lockfile, and compiler-visible target cfg sets are captured or reproduced and checked. |
 | 3 | Delivered | Production Cargo/module indexing, cfg evaluation, hunk classification, historical mapping, deduplication, and explicit module paths are in the full gate. |
 | 4 | Delivered | Exact inventory mapping covers public and private contracts, including optional-but-enforced properties for functions without runtime inputs. |
-| 5 | Reopened | Default-mode planning, execution, scheduling, exact common tool pins, success evidence, and metadata/lock artifact confinement are delivered; effective Cargo configuration remains open. |
+| 5 | Reopened | Default-mode planning, execution, scheduling, exact common tool pins, effective Cargo configuration, nextest confinement, and success evidence are delivered; terminal failure evidence remains open. |
 | 6 | Reopened | Coverage execution, exact common and mode-specific pins, and verdicts are delivered; terminal evidence for post-plan setup, collection, and postflight failures remains open. |
 | 7 | Reopened | Mutation execution, exact common and mode-specific pins, and verdicts are delivered; terminal evidence for post-plan setup, collection, and postflight failures remains open. |
-| 8 | Reopened | Self-dogfood, consumer comparisons, exact compatibility enforcement, and artifact confinement remain valid; effective-configuration, terminal-evidence, and delivered-state documentation repairs remain before completion is reclaimed. |
+| 8 | Reopened | Self-dogfood, consumer comparisons, exact compatibility enforcement, and artifact confinement remain valid; terminal-evidence and final delivered-state reconciliation remain before completion is reclaimed. |
 
 Verification checkpoint: on 2026-08-18, `just ci` passed from clean `main` at
 `787d361`. That gate proves formatting, linting, tests, doctests, zero-uncovered
@@ -482,20 +482,15 @@ Current dogfood evidence:
 
 Next executable sequence:
 
-1. Prove how Cargo configuration and environment enter the effective
-   host/default/test build, then make discovery and metadata share or refuse
-   that exact configuration. Inventory and all three verification modes now
-   reproduce the captured host target, test profile, and locked resolution;
-   mutation also disables cargo-mutants configuration.
-2. Define versioned terminal evidence for every failure after planning, then
+1. Define versioned terminal evidence for every failure after planning, then
    preserve collected task outcomes through setup, collection, postflight,
    interruption, and cleanup failures.
-3. Reconcile IDEA, ARCHITECTURE, README, and this plan with the resulting
+2. Reconcile IDEA, ARCHITECTURE, README, and this plan with the resulting
    shipped behavior.
-4. Repeat an independent plan-to-implementation audit. Reclaim Delivered only
+3. Repeat an independent plan-to-implementation audit. Reclaim Delivered only
    when that audit finds no unexplained acceptance gap and clean `just ci`
    still passes.
-5. Keep `git-split` gate adoption separate. If it adopts the strict modes,
+4. Keep `git-split` gate adoption separate. If it adopts the strict modes,
    expand its unit and generated contracts until the recorded 70-task coverage
    and mutation comparisons pass; do not weaken this tool's class-independent
    claims to make adoption easier.
@@ -508,10 +503,13 @@ generated for every later Cargo child. Those children run from the selected
 workspace, freeze resolution directly or through their Cargo-driver interface,
 and leave metadata and phase-specific targets below the invocation root.
 Postflight rechecks the selected workspace's source lock and configuration
-graph. Inventory and every verification adapter now select the captured host
-target and test profile explicitly while retaining the owned lock; mutation
-also refuses cargo-mutants configuration. Cargo-driven discovery of the
-compiler-visible configuration remains the next independent boundary.
+graph. Cargo-driven rustc probes now obtain the compiler-visible cfg and
+resolved feature set under the same explicit host target, test profile, and
+owned lock used by inventory and every verification adapter. Package targets
+must agree. Mutation refuses cargo-mutants configuration; nextest receives an
+owned configuration/store in every mode; coverage suppresses instrumentation
+cfgs that would change source activity. Terminal evidence is the next
+independent boundary.
 
 Acceptance:
 
@@ -548,6 +546,6 @@ gate leaves a clean checkout, and the documentation matches the shipped JSONL
 and CLI compatibility surfaces.
 
 That definition is not currently satisfied. The current audit leaves the
-effective-configuration, terminal-evidence, and delivered-state documentation
-boundaries open. Consumer adoption debt remains outside this repository and
+terminal-evidence and delivered-state documentation boundaries open. Consumer
+adoption debt remains outside this repository and
 does not weaken or expand the product claims being repaired here.

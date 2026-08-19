@@ -59,7 +59,11 @@ use crate::process::{
 use core::error;
 use core::fmt;
 use core::num::NonZeroU8;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
 
 /// The program every nextest invocation runs through.
 pub const PROGRAM: &str = "cargo";
@@ -67,6 +71,55 @@ pub const PROGRAM: &str = "cargo";
 /// The exit code cargo-nextest uses when its filterset matched no
 /// test at all.
 pub const NO_TESTS_CODE: u8 = 4;
+
+/// The generated nextest configuration file suffix.
+pub(crate) const CONFIGURATION_FILE: &str = "rust-test-isolator-nextest.toml";
+
+/// The invocation-owned nextest configuration path below one owned root.
+#[inline]
+#[must_use]
+pub(crate) fn isolated_configuration_path(root: &Path) -> PathBuf {
+    root.join(CONFIGURATION_FILE)
+}
+
+/// Creates one invocation-owned nextest configuration and store.
+///
+/// The explicit config file prevents repository or user nextest settings from
+/// changing the contract run. Its absolute store path prevents nextest's
+/// default `target/nextest` store from touching the workspace independently of
+/// Cargo's target directory.
+pub(crate) fn prepare_isolated_configuration(root: &Path) -> io::Result<PathBuf> {
+    prepare_isolated_configuration_with(root, write_configuration)
+}
+
+/// Prepares one configuration through an injectable file writer.
+fn prepare_isolated_configuration_with(
+    root: &Path,
+    write: impl FnOnce(&Path, &str) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    fs::create_dir_all(root)?;
+    let path = isolated_configuration_path(root);
+    let store_path = root.join("rust-test-isolator-nextest-store");
+    let store_value = toml::Value::String(store_path.to_string_lossy().into_owned());
+    let rendered = format!("[store]\ndir = {store_value}\n");
+    write(&path, &rendered)?;
+    Ok(path)
+}
+
+/// Creates and writes one private configuration file.
+fn write_configuration(path: &Path, rendered: &str) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(path)?;
+    write_rendered(&mut file, rendered)
+}
+
+/// Writes one already-rendered configuration through an injectable writer.
+fn write_rendered(writer: &mut impl io::Write, rendered: &str) -> io::Result<()> {
+    writer.write_all(rendered.as_bytes())
+}
 
 /// An injectable projection from exact test identities to one filterset.
 type SelectionRenderer<'renderer> =
@@ -225,6 +278,8 @@ pub struct Context {
     pub target_directory: PathBuf,
     /// The invocation-owned lockfile shared by every Cargo child.
     pub lockfile: PathBuf,
+    /// The invocation-owned nextest configuration and store authority.
+    pub configuration_file: PathBuf,
     /// The effective Cargo axes every task must reproduce.
     pub configuration: BuildConfiguration,
     /// The pinned runner version whose schema is accepted.
@@ -243,6 +298,10 @@ impl Context {
     #[inline]
     #[must_use]
     pub fn request(&self, mut arguments: Vec<String>) -> ChildRequest {
+        arguments.push("--config-file".to_owned());
+        arguments.push(self.configuration_file.to_string_lossy().into_owned());
+        arguments.push("--target-dir".to_owned());
+        arguments.push(self.target_directory.to_string_lossy().into_owned());
         arguments.push("--target".to_owned());
         arguments.push(self.configuration.target.text().to_owned());
         arguments.push("--cargo-profile".to_owned());
@@ -561,7 +620,10 @@ mod tests {
     };
     use core::cell::RefCell;
     use core::fmt;
+    use std::fs;
+    use std::io;
     use std::path::PathBuf;
+    use tempfile::tempdir;
 
     /// The pinned runner version.
     fn runner() -> Version {
@@ -574,6 +636,7 @@ mod tests {
             workspace: PathBuf::from("/workspace"),
             target_directory: PathBuf::from("/owned/target"),
             lockfile: PathBuf::from("/owned/Cargo.lock"),
+            configuration_file: PathBuf::from("/owned/task-nextest.toml"),
             configuration: BuildConfiguration {
                 target: TargetTriple::parse("x86_64-unknown-linux-gnu")
                     .expect("the target must parse"),
@@ -581,6 +644,88 @@ mod tests {
                 features: FeatureSelection::Default,
             },
             runner: runner(),
+        }
+    }
+
+    mod prepare_isolated_configuration {
+        use super::{fs, io, tempdir};
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt as _;
+
+        /// A writer that deterministically refuses the first byte.
+        struct RefusingWriter;
+
+        #[expect(
+            clippy::missing_trait_methods,
+            reason = "the refusal fixture needs only the required writer operations"
+        )]
+        impl io::Write for RefusingWriter {
+            fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("injected write refusal"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn creates_one_private_config_with_an_owned_absolute_store() {
+            let root = tempdir().expect("the owned root must build");
+
+            let path = super::super::prepare_isolated_configuration(root.path())
+                .expect("the isolated configuration must build");
+            let document: toml::Value = toml::from_str(
+                &fs::read_to_string(&path).expect("the configuration must remain readable"),
+            )
+            .expect("the generated configuration must parse");
+
+            assert_eq!(
+                document
+                    .get("store")
+                    .and_then(|store| store.get("dir"))
+                    .and_then(toml::Value::as_str),
+                Some(
+                    root.path()
+                        .join("rust-test-isolator-nextest-store")
+                        .to_string_lossy()
+                        .as_ref()
+                )
+            );
+            #[cfg(unix)]
+            assert_eq!(
+                fs::metadata(&path)
+                    .expect("the configuration metadata must read")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+
+            let duplicate = super::super::prepare_isolated_configuration(root.path())
+                .expect_err("the isolated configuration must be created once");
+            assert_eq!(duplicate.kind(), io::ErrorKind::AlreadyExists);
+        }
+
+        #[test]
+        fn retains_directory_and_write_refusals() {
+            let root = tempdir().expect("the parent root must build");
+            let file = root.path().join("not-a-directory");
+            fs::write(&file, b"occupied").expect("the file fixture must write");
+
+            let directory = super::super::prepare_isolated_configuration(&file)
+                .expect_err("a file cannot become the configuration root");
+            let write = super::super::write_rendered(&mut RefusingWriter, "configuration")
+                .expect_err("the injected writer must refuse");
+            let injected = super::super::prepare_isolated_configuration_with(
+                &root.path().join("injected"),
+                |_path, _rendered| Err(io::Error::other("injected configuration refusal")),
+            )
+            .expect_err("the injected configuration writer must refuse");
+
+            assert_eq!(directory.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(write.to_string(), "injected write refusal");
+            assert_eq!(injected.to_string(), "injected configuration refusal");
         }
     }
 
@@ -1138,6 +1283,13 @@ mod tests {
                     .iter()
                     .any(|(name, value)| name == "CARGO_TARGET_DIR" && value == "/owned/target")),
                 "every child writes to the invocation-owned directory"
+            );
+            assert!(
+                executor.requests.borrow().iter().all(|request| request
+                    .arguments
+                    .windows(2)
+                    .any(|pair| pair == ["--target-dir", "/owned/target"])),
+                "every child selects the invocation-owned target directory explicitly"
             );
             assert!(
                 executor.requests.borrow().iter().all(|request| request

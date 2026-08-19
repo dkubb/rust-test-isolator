@@ -211,6 +211,12 @@ invocation-owned target, and the same lock environment. Postflight rereads both
 the selected workspace lockfile and the complete captured Cargo configuration
 graph.
 
+Preflight also creates one mode-0600 nextest configuration below the owned
+root. Inventory and every adapter that invokes nextest pass that file
+explicitly. It selects an owned absolute store and replaces repository or user
+nextest configuration, so neither unrecorded runner policy nor nextest's
+default `target/nextest` store can enter the run.
+
 Every phase takes immutable input and returns either validated output or a
 typed failure. Planning completes before the first verification task starts, so
 a late discovery problem cannot leave a misleading partial success.
@@ -345,12 +351,18 @@ span heuristics.
 
 Discovery evaluates every candidate function's own and ancestor `cfg` and
 `cfg_attr` attributes against the validated `BuildConfiguration`. The
-evaluation set combines the pinned compiler's target configuration with the
-owning package's Cargo-resolved default features. A false predicate makes the
+evaluation set comes from `cargo rustc` with explicit `--locked`,
+`--profile test`, `--target <host>`, `--package <package>`, target selector,
+and `-- --print cfg` arguments for every production library and binary target
+reported by metadata. That compiler-visible
+set includes the selected profile, Cargo-resolved default features, rustflags,
+and build-script cfg output. Targets in one package must report the same set
+because the public carrier is package-scoped; disagreement fails closed. A
+false predicate makes the
 function a recognized non-targeting skip. An unknown predicate, custom
-build-script configuration, or attribute shape that the adapter cannot
-evaluate completely is also skipped; it never degrades into an active
-assumption.
+configuration outside the built-in and feature universes, or attribute shape
+that the adapter cannot evaluate completely is also skipped; it never degrades
+into an active assumption.
 
 `syn` supplies attribute syntax but not compiler semantics; the ratified
 evaluator (Stage 0.4 spike) is a Kleene three-valued interpretation over the

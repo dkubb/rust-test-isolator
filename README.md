@@ -202,10 +202,14 @@ after preparation also carries `--locked`, directly or as its driver-specific
 Cargo argument. Inventory and every verification task also select the captured
 host target and `test` profile explicitly. The mutation adapter disables
 cargo-mutants configuration and forwards the target and lock options through
-its Cargo-argument interface. Postflight rechecks the selected workspace's
+its Cargo-argument interface. Discovery asks Cargo to drive rustc for every
+production target under those same axes and uses the compiler-visible cfg and
+feature set; targets in one package must agree. Every nextest use receives an
+invocation-owned configuration and store, so repository or user nextest
+settings cannot change the contract or create `target/nextest`. Coverage also
+disables cargo-llvm-cov's added `coverage` cfgs. Postflight rechecks the selected workspace's
 lockfile and every captured Cargo configuration source, so the command neither
-creates nor
-silently updates the repository lockfile.
+creates nor silently updates the repository lockfile.
 
 Coverage has a separate pathname boundary: its adapter creates target and report
 directories by pathname and reads the JSON export from the reported path after the

@@ -11,7 +11,8 @@
     reason = "items follow the pinned schema; private raw names are self-describing"
 )]
 
-use crate::contracts::selection;
+use crate::adapters::nextest;
+use crate::contracts::selection::{self, IGNORE_DEFAULT_FILTER};
 use crate::coverage::TargetSpan;
 use crate::failure::FailureClass;
 use crate::git::blob::TreeSources;
@@ -1805,6 +1806,7 @@ fn execution_request(
     let root = artifact_root(task, workspace, owned)?;
     let target = root.join("target");
     let output = root.join("output");
+    let nextest_configuration = nextest::isolated_configuration_path(Path::new(&owned.to_string()));
     let mut arguments = cargo_mutants_arguments(configuration);
     arguments.extend([
         "--package".to_owned(),
@@ -1820,6 +1822,9 @@ fn execution_request(
         "--re".to_owned(),
         regex.to_owned(),
         "--".to_owned(),
+        "--config-file".to_owned(),
+        nextest_configuration.to_string_lossy().into_owned(),
+        IGNORE_DEFAULT_FILTER.to_owned(),
         "-E".to_owned(),
         filterset.to_owned(),
     ]);
@@ -7398,6 +7403,9 @@ mod tests {
                             .expect("the exact regex")
                             .to_owned(),
                         "--".to_owned(),
+                        "--config-file".to_owned(),
+                        format!("{owned_path}/rust-test-isolator-nextest.toml"),
+                        "--ignore-default-filter".to_owned(),
                         "-E".to_owned(),
                         input.filterset().to_owned(),
                     ],

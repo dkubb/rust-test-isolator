@@ -18,17 +18,9 @@
 //! would mean the workspace under test is not the checkout the
 //! invocation recorded.
 //!
-//! The same document also supplies each package's feature table, from
-//! which the effective feature set of IDEA Section 3 is computed: the
-//! `default` feature and its transitive closure over the package's own
-//! features, which is exactly what Cargo enables when no feature flag
-//! is passed. A package that declares no `default` feature enables
-//! nothing. Entries that name another package's surface (`dep:...`
-//! and `crate/feature`) do not set a `cfg` on this package and are
-//! skipped, while an entry naming a feature the package does not
-//! declare is unresolvable and refuses — an unresolved feature set
-//! would make every `cfg(feature = "...")` evaluate inactive and turn
-//! a compiled function into a false discovery refusal.
+//! Effective cfg and feature resolution is deliberately not inferred from
+//! this document. Discovery asks Cargo to drive rustc for each retained target
+//! and reads the compiler-visible cfg set instead.
 
 #![expect(
     clippy::implicit_return,
@@ -267,17 +259,15 @@ pub fn arguments() -> Vec<String> {
 /// The workspace context one metadata query supplies.
 #[expect(
     clippy::exhaustive_structs,
-    reason = "the context is exactly the module index and the effective feature sets: a new component must break every constructor"
+    reason = "the context is exactly the module index: a new component must break every constructor"
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceContext {
     /// The relation from source paths to targets and modules.
     pub index: ModuleIndex,
-    /// Each package's effective feature set, in canonical order.
-    pub features: BTreeMap<PackageName, Vec<String>>,
 }
 
-/// Acquires the workspace's module index and effective feature sets.
+/// Acquires the workspace's module index.
 ///
 /// `workspace` is the directory the query runs in and `root` is the
 /// canonical repository root every reported path is made relative to.
@@ -286,8 +276,8 @@ pub struct WorkspaceContext {
 ///
 /// Returns a refusal when the child cannot run, the query fails, the
 /// document is unusable, a name lies outside the validated grammar, a
-/// target is rooted outside the repository, a feature set cannot be
-/// resolved, or the acquired targets do not form a usable index.
+/// target is rooted outside the repository, or the acquired targets do not
+/// form a usable index.
 #[inline]
 pub fn acquire(
     executor: &dyn Executor,
@@ -342,7 +332,6 @@ fn project(result: &ChildResult, root: &Path) -> Result<WorkspaceContext, Error>
     let document = result.observation.stdout().retained();
     Ok(WorkspaceContext {
         index: ModuleIndex::new(parse(document, root)?)?,
-        features: features(document)?,
     })
 }
 
@@ -924,17 +913,6 @@ mod tests {
             )
             .expect_err("duplicate targets must refuse");
             assert!(matches!(index, MetadataError::Index { .. }));
-
-            let unresolved = r#"{"packages":[{"name":"alpha","targets":[
-                {"name":"alpha","kind":["lib"],"src_path":"/repo/src/lib.rs"}],
-                "features":{"default":["absent"]}}]}"#;
-            let feature = acquire(
-                &Fixed::successful(unresolved),
-                Path::new("/repo"),
-                Path::new("/repo"),
-            )
-            .expect_err("an unresolved feature must refuse");
-            assert!(matches!(feature, MetadataError::UnresolvableFeature { .. }));
         }
 
         #[test]
