@@ -42,13 +42,13 @@ subject or a passing unit test.
 | --- | --- | --- |
 | 0 | Reopened | The original spikes and exact production tool-pin parity are captured, but the effective Cargo-configuration decision still requires production witnesses. |
 | 1 | Reopened | Validated identities, task states, failure classes, stable exits, and the removal of the obsolete not-implemented state are delivered; planned primary failures still need a terminal-summary carrier. |
-| 2 | Reopened | Selector resolution and diff normalization replay the Stage 0 fixtures; Cargo configuration files and the caller lockfile are captured and rechecked, while the effective environment decision remains open. |
+| 2 | Reopened | Selector resolution and diff normalization replay the Stage 0 fixtures; the selected Cargo workspace, its configuration files, and its lockfile are captured and rechecked, while the effective environment decision remains open. |
 | 3 | Delivered | Production Cargo/module indexing, cfg evaluation, hunk classification, historical mapping, deduplication, and explicit module paths are in the full gate. |
 | 4 | Delivered | Exact inventory mapping covers public and private contracts, including optional-but-enforced properties for functions without runtime inputs. |
 | 5 | Reopened | Default-mode planning, execution, scheduling, exact common tool pins, success evidence, and metadata/lock artifact confinement are delivered; effective Cargo configuration remains open. |
 | 6 | Reopened | Coverage execution, exact common and mode-specific pins, and verdicts are delivered; terminal evidence for post-plan setup, collection, and postflight failures remains open. |
 | 7 | Reopened | Mutation execution, exact common and mode-specific pins, and verdicts are delivered; terminal evidence for post-plan setup, collection, and postflight failures remains open. |
-| 8 | Reopened | Self-dogfood, consumer comparisons, and exact compatibility enforcement remain valid, but artifact confinement, terminal evidence, and delivered-state documentation must be repaired before completion is reclaimed. |
+| 8 | Reopened | Self-dogfood, consumer comparisons, exact compatibility enforcement, and artifact confinement remain valid; effective-configuration, terminal-evidence, and delivered-state documentation repairs remain before completion is reclaimed. |
 
 Verification checkpoint: on 2026-08-18, `just ci` passed from clean `main` at
 `787d361`. That gate proves formatting, linting, tests, doctests, zero-uncovered
@@ -498,12 +498,15 @@ Next executable sequence:
    and mutation comparisons pass; do not weaken this tool's class-independent
    claims to make adoption easier.
 
-The 2026-08-19 lockfile repair completed the former configuration-input and
-artifact item: the caller lockfile is captured as bytes or absence, seeded or
-generated exactly once under the pinned Cargo build, shared by every Cargo
-child, frozen with `--locked` after preparation, and rechecked at postflight.
-Metadata and every phase-specific Cargo target now live below the invocation
-root. Effective Cargo configuration remains the next independent boundary.
+The 2026-08-19 workspace and lockfile repairs completed the former
+configuration-input and artifact item. The pinned Cargo build selects one root
+or nested workspace inside the Git repository; its relative identity and
+lockfile bytes or absence are captured; and one owned lock is seeded or
+generated for every later Cargo child. Those children run from the selected
+workspace, freeze resolution directly or through their Cargo-driver interface,
+and leave metadata and phase-specific targets below the invocation root.
+Postflight rechecks the selected workspace's source lock and configuration
+graph. Effective Cargo configuration remains the next independent boundary.
 
 Acceptance:
 
@@ -539,8 +542,7 @@ spike is either ratified or explicitly deferred outside those claims, the full
 gate leaves a clean checkout, and the documentation matches the shipped JSONL
 and CLI compatibility surfaces.
 
-That definition is not currently satisfied. The 2026-08-18 audit reopened the
-effective-configuration, artifact, compatibility, terminal-evidence, and
-delivered-state documentation boundaries recorded above. Consumer adoption
-debt remains outside this repository and does not weaken or expand the product
-claims being repaired here.
+That definition is not currently satisfied. The current audit leaves the
+effective-configuration, terminal-evidence, and delivered-state documentation
+boundaries open. Consumer adoption debt remains outside this repository and
+does not weaken or expand the product claims being repaired here.

@@ -116,9 +116,10 @@ API.
 ### 4.1. Repository and Change Types
 
 - `RepositorySnapshot`: canonical repository root, `HEAD`, current tracked,
-  non-ignored untracked, and execution-relevant ignored input snapshot, Cargo
-  workspace root, effective build configuration, excluded invocation-owned
-  output roots, and supported external-tool versions.
+  non-ignored untracked, and execution-relevant ignored input snapshot,
+  repository-relative Cargo workspace root, effective build configuration,
+  excluded invocation-owned output roots, and supported external-tool
+  versions.
 - `Selector`: original bytes plus `CurrentChange` or `BaseToHead` kind.
 - `SourceSnapshot`: empty tree, commit tree, or captured current checkout.
 - `ResolvedChange`: selector, before snapshot, selected after snapshot, and
@@ -190,15 +191,20 @@ Render emits JSONL and, only when requested, skipped diagnostics. Postflight
 proves that `HEAD` and recorded inputs still match preflight.
 
 Cargo preparation is a closed preflight substage. It first verifies the exact
-Cargo build identity before trusting the external-lockfile interface. It then
-captures the workspace `Cargo.lock` as present bytes or explicit absence,
+Cargo build identity before trusting the external-lockfile interface, then
+uses that Cargo's `locate-project --workspace` result to select and canonicalize
+one workspace at or below the Git repository. The repository-relative
+workspace is recorded in `RepositorySnapshot` and `RunId`. Preparation then
+captures that workspace's `Cargo.lock` as present bytes or explicit absence,
 copies present bytes mode 0600 into the invocation root, or generates an absent
 lockfile there. A seeded lock is checked by `cargo generate-lockfile --locked`.
-All later Cargo-aware probes and tasks share the prepared lock through
-`CARGO_RESOLVER_LOCKFILE_PATH`; dependency-resolving commands also pass
-`--locked`. Metadata uses `--no-deps`, a disjoint invocation-owned target, and
-the same lock environment. Postflight rereads both the caller lockfile and the
-complete captured Cargo configuration graph.
+All later Cargo-aware probes and tasks run from the selected workspace and
+share the prepared lock through `CARGO_RESOLVER_LOCKFILE_PATH`;
+dependency-resolving commands also pass `--locked` directly or through the
+driver's Cargo-argument interface. Metadata uses `--no-deps`, a disjoint
+invocation-owned target, and the same lock environment. Postflight rereads both
+the selected workspace lockfile and the complete captured Cargo configuration
+graph.
 
 Every phase takes immutable input and returns either validated output or a
 typed failure. Planning completes before the first verification task starts, so

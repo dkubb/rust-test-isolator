@@ -93,7 +93,6 @@ use core::error;
 use core::fmt;
 use core::num::NonZeroU64;
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(unix)]
 use std::fs;
 use std::io;
 #[cfg(unix)]
@@ -104,6 +103,15 @@ use tempfile::TempDir;
 
 /// The prefix of every invocation-owned output root.
 pub const OWNED_ROOT_PREFIX: &str = "rust-test-isolator-";
+
+/// The Cargo workspace selected from the caller's invocation directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CargoWorkspace {
+    /// The canonical absolute workspace directory used by every Cargo child.
+    absolute: AbsolutePath,
+    /// The same directory relative to the enclosing Git repository.
+    relative: Subdirectory,
+}
 
 /// One reason a lexical root cannot be reported as retained.
 #[expect(
@@ -1607,12 +1615,6 @@ where
                 .map(|root| (executor, selector, root))
             })
             .and_then(|(executor, selector, root)| {
-                cargo_configuration_inputs(directory, &root)
-                    .map_err(preflight_error)
-                    .map_err(RunFailure::from)
-                    .map(|configuration_inputs| (executor, selector, root, configuration_inputs))
-            })
-            .and_then(|(executor, selector, root, configuration_inputs)| {
                 git_stage(
                     PlanlessGitStage::Preflight,
                     &git,
@@ -1620,23 +1622,37 @@ where
                         .map_err(preflight_error)
                         .map_err(RunFailure::from),
                 )
-                .map(|inputs| (executor, selector, root, configuration_inputs, inputs))
+                .map(|inputs| (executor, selector, root, inputs))
             })
-            .and_then(|(executor, selector, root, configuration_inputs, inputs)| {
+            .and_then(|(executor, selector, root, inputs)| {
                 let owned_root = owned_directory.absolute().clone();
                 exact_cargo_version(&executor, directory, cancellation)
                     .map_err(before_report_probe)
                     .and_then(|()| {
+                        cargo_workspace(&executor, directory, &root, &owned_root, cancellation)
+                            .map_err(before_report_probe)
+                    })
+                    .and_then(|workspace| {
+                        let workspace_path = PathBuf::from(workspace.absolute.to_string());
+                        cargo_configuration_inputs(&workspace_path, &workspace.absolute)
+                            .map_err(preflight_error)
+                            .map_err(RunFailure::from)
+                            .map(|configuration_inputs| (workspace, configuration_inputs))
+                    })
+                    .and_then(|(workspace, configuration_inputs)| {
+                        let workspace_path = PathBuf::from(workspace.absolute.to_string());
                         prepare_cargo_lockfile(
                             &executor,
-                            directory,
+                            &workspace_path,
                             &owned_root,
                             &configuration_inputs,
                             cancellation,
                         )
                         .map_err(before_report_probe)
+                        .map(|()| (workspace, configuration_inputs))
                     })
-                    .and_then(|()| {
+                    .and_then(|(workspace, configuration_inputs)| {
+                        let workspace_path = PathBuf::from(workspace.absolute.to_string());
                         let owned_path = PathBuf::from(owned_root.to_string());
                         let environment = cargo_environment(
                             &owned_path.join("probe-target"),
@@ -1645,36 +1661,60 @@ where
                         preflight_tool_versions(
                             request.mode,
                             &executor,
-                            directory,
+                            &workspace_path,
                             &environment,
                             cancellation,
                         )
                         .map_err(before_report_probe)
+                        .map(|versions| (workspace, configuration_inputs, versions))
                     })
-                    .and_then(|versions| {
-                        prepared_run_inputs(Ok(versions), Ok(owned_root)).map_err(RunFailure::from)
+                    .and_then(|(workspace, configuration_inputs, tool_versions)| {
+                        prepared_run_inputs(Ok(tool_versions), Ok(owned_root))
+                            .map_err(RunFailure::from)
+                            .map(|(prepared_versions, prepared_root)| {
+                                (
+                                    workspace,
+                                    configuration_inputs,
+                                    prepared_versions,
+                                    prepared_root,
+                                )
+                            })
                     })
-                    .map(|(versions, prepared_owned_root)| {
-                        (
-                            executor,
-                            selector,
-                            root,
-                            configuration_inputs,
-                            inputs,
-                            versions,
-                            prepared_owned_root,
-                        )
-                    })
+                    .map(
+                        |(workspace, configuration_inputs, versions, prepared_owned_root)| {
+                            (
+                                executor,
+                                selector,
+                                root,
+                                workspace,
+                                configuration_inputs,
+                                inputs,
+                                versions,
+                                prepared_owned_root,
+                            )
+                        },
+                    )
             })
             .and_then(
-                |(executor, selector, root, configuration_inputs, inputs, versions, owned_root)| {
-                    build_configuration(&executor, directory, cancellation)
+                |(
+                    executor,
+                    selector,
+                    root,
+                    workspace,
+                    configuration_inputs,
+                    inputs,
+                    versions,
+                    owned_root,
+                )| {
+                    let workspace_path = PathBuf::from(workspace.absolute.to_string());
+                    build_configuration(&executor, &workspace_path, cancellation)
                         .map_err(before_report_probe)
                         .map(|configuration| {
                             (
                                 executor,
                                 selector,
                                 root,
+                                workspace,
                                 configuration_inputs,
                                 inputs,
                                 versions,
@@ -1689,6 +1729,7 @@ where
                     executor,
                     selector,
                     root,
+                    workspace,
                     configuration_inputs,
                     inputs,
                     versions,
@@ -1698,7 +1739,7 @@ where
                     inputs
                         .into_snapshot(
                             root.clone(),
-                            Subdirectory::Root,
+                            workspace.relative.clone(),
                             configuration,
                             BTreeSet::from([owned_root.clone()]),
                             versions.clone(),
@@ -1710,6 +1751,7 @@ where
                                 executor,
                                 selector,
                                 root,
+                                workspace,
                                 configuration_inputs,
                                 inputs,
                                 versions,
@@ -1724,6 +1766,7 @@ where
                     executor,
                     selector,
                     root,
+                    workspace,
                     configuration_inputs,
                     inputs,
                     versions,
@@ -1742,6 +1785,7 @@ where
                             executor,
                             selector,
                             root,
+                            workspace,
                             configuration_inputs,
                             inputs,
                             versions,
@@ -1757,6 +1801,7 @@ where
                     executor,
                     selector,
                     root,
+                    workspace,
                     configuration_inputs,
                     inputs,
                     versions,
@@ -1764,13 +1809,14 @@ where
                     snapshot,
                     change,
                 )| {
+                    let workspace_path = PathBuf::from(workspace.absolute.to_string());
                     git_stage(
                         PlanlessGitStage::Discovery,
                         &git,
                         discovered_for_run(
                             &git,
                             &executor,
-                            directory,
+                            &workspace_path,
                             &root,
                             &owned_root,
                             &change,
@@ -1782,7 +1828,7 @@ where
                             executor,
                             &discovery,
                             &versions,
-                            &root,
+                            &workspace.absolute,
                             &owned_root,
                             snapshot,
                             RunControl::new(request, cancellation),
@@ -3395,6 +3441,114 @@ fn inventory(
         cancellation,
     )?;
     inventory::parse(&output, pinned).map_err(|source| Error::Inventory { source })
+}
+
+/// Resolves the one Cargo workspace every later phase must use.
+fn cargo_workspace(
+    executor: &dyn Executor,
+    directory: &Path,
+    repository: &AbsolutePath,
+    owned: &AbsolutePath,
+    cancellation: &Cancellation,
+) -> Result<CargoWorkspace, Error> {
+    let owned_path = PathBuf::from(owned.to_string());
+    let output = probe_with_capture_environment(
+        executor,
+        directory,
+        "cargo",
+        vec![
+            "locate-project".to_owned(),
+            "--workspace".to_owned(),
+            "--message-format".to_owned(),
+            "plain".to_owned(),
+        ],
+        cargo_environment(
+            &owned_path.join("workspace-target"),
+            &owned_path.join("Cargo.lock"),
+        ),
+        StdoutCapture::Diagnostic,
+        cancellation,
+    )?;
+    cargo_workspace_from_manifest(repository, output.trim())
+}
+
+/// Validates Cargo's workspace manifest path against the Git repository.
+fn cargo_workspace_from_manifest(
+    repository: &AbsolutePath,
+    manifest: &str,
+) -> Result<CargoWorkspace, Error> {
+    let manifest_path = Path::new(manifest);
+    if !manifest_path.is_absolute()
+        || manifest_path.file_name().and_then(|name| name.to_str()) != Some("Cargo.toml")
+    {
+        return Err(Error::Tooling {
+            detail: format!("cargo locate-project reported an unusable manifest path {manifest:?}"),
+        });
+    }
+    let parent = manifest_path.with_file_name("");
+    let canonical = fs::canonicalize(&parent).map_err(|source| Error::Tooling {
+        detail: format!(
+            "cannot canonicalize Cargo workspace directory {}: {source}",
+            parent.display()
+        ),
+    })?;
+    let repository_path =
+        fs::canonicalize(PathBuf::from(repository.to_string())).map_err(|source| {
+            Error::Tooling {
+                detail: format!("cannot canonicalize Git repository {repository}: {source}"),
+            }
+        })?;
+    let relative_path = canonical
+        .strip_prefix(&repository_path)
+        .map_err(|_source| Error::Tooling {
+            detail: format!(
+                "Cargo workspace {} lies outside repository {repository}",
+                canonical.display()
+            ),
+        })?;
+    let relative = cargo_workspace_subdirectory(relative_path)?;
+    let absolute = cargo_workspace_absolute(&canonical)?;
+    Ok(CargoWorkspace { absolute, relative })
+}
+
+/// Projects one canonical workspace path into absolute identity.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the boundary remains named so filesystem encodings and identity refusals can be exercised directly"
+    )
+)]
+fn cargo_workspace_absolute(canonical: &Path) -> Result<AbsolutePath, Error> {
+    let path = canonical.to_str().ok_or_else(|| Error::Tooling {
+        detail: "Cargo workspace path is not UTF-8".to_owned(),
+    })?;
+    AbsolutePath::parse(path).map_err(|source| Error::Tooling {
+        detail: format!("Cargo workspace path is unusable: {source}"),
+    })
+}
+
+/// Projects one canonical workspace suffix into repository identity.
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::single_call_fn,
+        reason = "the boundary remains named so its otherwise unreachable parser refusal can be exercised directly"
+    )
+)]
+fn cargo_workspace_subdirectory(relative: &Path) -> Result<Subdirectory, Error> {
+    if relative.as_os_str().is_empty() {
+        return Ok(Subdirectory::Root);
+    }
+    let mut segments = Vec::new();
+    for component in relative.components() {
+        segments.push(component.as_os_str().to_string_lossy().into_owned());
+    }
+    RepositoryPath::parse(&segments.join("/"))
+        .map(Subdirectory::Under)
+        .map_err(|source| Error::Tooling {
+            detail: format!("Cargo workspace subdirectory is unusable: {source}"),
+        })
 }
 
 /// Captures every Cargo configuration file visible to child invocations.
@@ -7205,14 +7359,17 @@ fn main() {
     mod helper_boundaries {
         use super::super::{
             Error, absolute_directory, build_configuration, cargo_configuration_inputs,
-            configurations, exact_cargo_version, inventory, prepare_cargo_lockfile,
-            probe_with_capture, tool_versions,
+            cargo_workspace, cargo_workspace_absolute, cargo_workspace_from_manifest,
+            cargo_workspace_subdirectory, configurations, exact_cargo_version, inventory,
+            prepare_cargo_lockfile, probe_with_capture, tool_versions,
         };
         use crate::cargo::configuration::ConfigurationInputs;
         use crate::failure::FailureClass;
         use crate::git::snapshot;
         use crate::model::function::PackageName;
-        use crate::model::repository::{AbsolutePath, ToolName, ToolVersions, Version};
+        use crate::model::repository::{
+            AbsolutePath, Subdirectory, ToolName, ToolVersions, Version,
+        };
         use crate::model::task::{Capture, FailedExit, Observation};
         use crate::process::{
             CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
@@ -7223,8 +7380,16 @@ fn main() {
         use core::fmt;
         use core::num::NonZeroU8;
         use std::collections::BTreeMap;
+        #[cfg(unix)]
+        use std::ffi::OsString;
         use std::fs;
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStringExt as _;
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
         use std::path::Path;
+        #[cfg(unix)]
+        use std::path::PathBuf;
         use tempfile::tempdir;
 
         /// A deterministic child-result queue.
@@ -7558,6 +7723,202 @@ fn main() {
             .expect_err("an occupied lockfile seed must refuse preparation");
 
             assert!(matches!(error, Error::Preflight { .. }));
+        }
+
+        #[test]
+        fn resolves_root_and_nested_cargo_workspaces() {
+            let repository_directory = tempdir().expect("the repository root must build");
+            let nested_path = repository_directory.path().join("nested/workspace");
+            fs::create_dir_all(&nested_path).expect("the nested workspace must build");
+            fs::write(
+                repository_directory.path().join("Cargo.toml"),
+                "[workspace]\n",
+            )
+            .expect("the root manifest must be written");
+            fs::write(nested_path.join("Cargo.toml"), "[workspace]\n")
+                .expect("the nested manifest must be written");
+            let repository = AbsolutePath::parse(
+                repository_directory
+                    .path()
+                    .to_str()
+                    .expect("the repository path must be UTF-8"),
+            )
+            .expect("the repository path must parse");
+
+            let root = cargo_workspace_from_manifest(
+                &repository,
+                &repository_directory
+                    .path()
+                    .join("Cargo.toml")
+                    .to_string_lossy(),
+            )
+            .expect("the root workspace must resolve");
+            let nested_workspace = cargo_workspace_from_manifest(
+                &repository,
+                &nested_path.join("Cargo.toml").to_string_lossy(),
+            )
+            .expect("the nested workspace must resolve");
+
+            assert_eq!(root.relative, Subdirectory::Root);
+            assert!(matches!(nested_workspace.relative, Subdirectory::Under(_)));
+            assert_eq!(nested_workspace.relative.to_string(), "nested/workspace");
+        }
+
+        #[test]
+        fn refuses_unusable_or_foreign_workspace_locations() {
+            let repository_directory = tempdir().expect("the repository root must build");
+            let foreign_directory = tempdir().expect("the foreign root must build");
+            fs::write(foreign_directory.path().join("Cargo.toml"), "[workspace]\n")
+                .expect("the foreign manifest must be written");
+            let repository = AbsolutePath::parse(
+                repository_directory
+                    .path()
+                    .to_str()
+                    .expect("the repository path must be UTF-8"),
+            )
+            .expect("the repository path must parse");
+            let malformed = cargo_workspace_from_manifest(&repository, "relative/Cargo.toml")
+                .expect_err("a relative manifest path must refuse");
+            let wrong_name = cargo_workspace_from_manifest(&repository, "/workspace/Manifest.toml")
+                .expect_err("a non-Cargo manifest path must refuse");
+            let missing = cargo_workspace_from_manifest(
+                &repository,
+                &repository_directory
+                    .path()
+                    .join("missing/Cargo.toml")
+                    .to_string_lossy(),
+            )
+            .expect_err("an absent workspace must refuse");
+            let foreign = cargo_workspace_from_manifest(
+                &repository,
+                &foreign_directory
+                    .path()
+                    .join("Cargo.toml")
+                    .to_string_lossy(),
+            )
+            .expect_err("a workspace outside the repository must refuse");
+            let absent_repository_root = AbsolutePath::parse("/missing/repository")
+                .expect("the absent repository identity must parse");
+            let absent_repository = cargo_workspace_from_manifest(
+                &absent_repository_root,
+                &foreign_directory
+                    .path()
+                    .join("Cargo.toml")
+                    .to_string_lossy(),
+            )
+            .expect_err("an absent repository must refuse");
+            let malformed_suffix = cargo_workspace_subdirectory(Path::new("invalid\nworkspace"))
+                .expect_err("a malformed relative workspace path must refuse");
+
+            for error in [
+                malformed,
+                wrong_name,
+                missing,
+                foreign,
+                absent_repository,
+                malformed_suffix,
+            ] {
+                assert!(matches!(error, Error::Tooling { .. }));
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_workspace_paths_outside_the_identity_grammar() {
+            let malformed = cargo_workspace_absolute(Path::new("/invalid\nworkspace"))
+                .expect_err("a workspace outside absolute-path grammar must refuse");
+            let non_utf8_path =
+                PathBuf::from(OsString::from_vec(b"/invalid-\xff-workspace".to_vec()));
+            let non_utf8 = cargo_workspace_absolute(&non_utf8_path)
+                .expect_err("a non-UTF-8 workspace must refuse");
+
+            let repository_directory = tempdir().expect("the repository root must build");
+            let repository = AbsolutePath::parse(
+                repository_directory
+                    .path()
+                    .to_str()
+                    .expect("the repository path must be UTF-8"),
+            )
+            .expect("the repository path must parse");
+            let malformed_workspace = repository_directory.path().join("invalid\nworkspace");
+            fs::create_dir_all(&malformed_workspace).expect("the malformed workspace must build");
+            fs::write(malformed_workspace.join("Cargo.toml"), "[workspace]\n")
+                .expect("the malformed workspace manifest must be written");
+            let malformed_relative = cargo_workspace_from_manifest(
+                &repository,
+                &malformed_workspace.join("Cargo.toml").to_string_lossy(),
+            )
+            .expect_err("a malformed workspace suffix must refuse");
+
+            let parent = tempdir().expect("the repository parent must build");
+            let actual_repository = parent.path().join("invalid\nrepository");
+            let nested_workspace = actual_repository.join("nested");
+            fs::create_dir_all(&nested_workspace).expect("the aliased workspace must build");
+            fs::write(nested_workspace.join("Cargo.toml"), "[workspace]\n")
+                .expect("the aliased workspace manifest must be written");
+            let repository_alias = parent.path().join("repository-alias");
+            symlink(&actual_repository, &repository_alias)
+                .expect("the repository alias must build");
+            let aliased_repository = AbsolutePath::parse(
+                repository_alias
+                    .to_str()
+                    .expect("the repository alias must be UTF-8"),
+            )
+            .expect("the repository alias must parse");
+            let malformed_absolute = cargo_workspace_from_manifest(
+                &aliased_repository,
+                &repository_alias.join("nested/Cargo.toml").to_string_lossy(),
+            )
+            .expect_err("a malformed canonical repository path must refuse");
+
+            for error in [malformed, non_utf8, malformed_relative, malformed_absolute] {
+                assert!(matches!(error, Error::Tooling { .. }));
+            }
+        }
+
+        #[test]
+        fn cargo_workspace_probe_retains_its_request_and_process_refusal() {
+            let repository_directory = tempdir().expect("the repository root must build");
+            let owned_directory = tempdir().expect("the owned root must build");
+            let repository = AbsolutePath::parse(
+                repository_directory
+                    .path()
+                    .to_str()
+                    .expect("the repository path must be UTF-8"),
+            )
+            .expect("the repository root must parse");
+            let owned = AbsolutePath::parse(
+                owned_directory
+                    .path()
+                    .to_str()
+                    .expect("the owned path must be UTF-8"),
+            )
+            .expect("the owned root must parse");
+            let replay = Replay::new(vec![Err(ProcessError::Spawn {
+                command: "cargo locate-project".to_owned(),
+                detail: "injected".to_owned(),
+            })]);
+
+            let error = cargo_workspace(
+                &replay,
+                repository_directory.path(),
+                &repository,
+                &owned,
+                &Cancellation::new(),
+            )
+            .expect_err("a locate-project process refusal must propagate");
+            let requests = replay.requests.borrow();
+            let request = requests.first().expect("one request must be issued");
+
+            assert!(matches!(error, Error::Tooling { .. }));
+            assert_eq!(
+                request.rendered(),
+                "cargo locate-project --workspace --message-format plain"
+            );
+            assert!(request.environment.iter().any(|(name, value)| {
+                name == "CARGO_RESOLVER_LOCKFILE_PATH"
+                    && value == &owned_directory.path().join("Cargo.lock").to_string_lossy()
+            }));
         }
     }
 
@@ -9023,6 +9384,45 @@ fn main() {
                 "the gated function must be discovered: {}",
                 report.events
             );
+        }
+
+        #[test]
+        fn preserves_the_lockfile_of_a_nested_cargo_workspace() {
+            let repo = Repo::init().expect("the repository must initialize");
+            let workspace = repo.path().join("nested");
+            let lockfile = concat!(
+                "# This file is automatically @generated by Cargo.\n",
+                "# It is not intended for manual editing.\n",
+                "version = 4\n\n",
+                "[[package]]\n",
+                "name = \"witness\"\n",
+                "version = \"0.1.0\"\n",
+            );
+            repo.write_file("nested/Cargo.toml", MANIFEST)
+                .expect("the nested manifest must be written");
+            repo.write_file("nested/Cargo.lock", lockfile)
+                .expect("the nested lockfile must be written");
+            repo.write_file("nested/src/lib.rs", LIBRARY)
+                .expect("the nested library must be written");
+            repo.commit_all("Add the nested witness workspace")
+                .expect("the nested workspace commit must apply");
+            repo.write_file(
+                "nested/src/lib.rs",
+                &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE),
+            )
+            .expect("the nested change must be written");
+
+            let report = run(&request(), &workspace)
+                .expect("the nested Cargo workspace invocation must complete");
+
+            assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+            assert_eq!(
+                fs::read(workspace.join("Cargo.lock"))
+                    .expect("the nested lockfile must remain readable"),
+                lockfile.as_bytes()
+            );
+            assert!(!repo.path().join("Cargo.lock").exists());
+            assert!(!repo.path().join("target").exists());
         }
 
         #[cfg(unix)]

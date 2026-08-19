@@ -189,15 +189,19 @@ opening, and revalidation. Their artifact files are mode 0600, and diagnostic
 pathnames never authorize a reopen or read.
 
 Before any Cargo-aware discovery or verification child runs, the command
-checks the exact Cargo build identity and captures the caller's `Cargo.lock` as
-present bytes or explicit absence. A present lockfile is copied mode 0600 into
-the invocation root and verified with `cargo generate-lockfile --locked`; an
-absent lockfile is generated only in that root. Metadata, inventory, tool
-probes, test, coverage, and mutation children share that one lockfile through
-`CARGO_RESOLVER_LOCKFILE_PATH`. Every Cargo command after preparation that can
-resolve dependencies also carries `--locked`. Postflight rechecks the caller's
-lockfile and every captured Cargo configuration source, so the command neither
-creates nor silently updates the repository lockfile.
+checks the exact Cargo build identity and uses that Cargo to select a workspace
+inside the Git repository with `cargo locate-project --workspace`. It records
+that workspace relative to the repository and captures the selected workspace's
+`Cargo.lock` as present bytes or explicit absence. A present lockfile is copied
+mode 0600 into the invocation root and verified with
+`cargo generate-lockfile --locked`; an absent lockfile is generated only in
+that root. Metadata, inventory, tool probes, test, coverage, and mutation
+children all run from the selected workspace and share that one lockfile
+through `CARGO_RESOLVER_LOCKFILE_PATH`. Every dependency-resolving command
+after preparation also carries `--locked`, directly or as its driver-specific
+Cargo argument. Postflight rechecks the selected workspace's lockfile and every
+captured Cargo configuration source, so the command neither creates nor
+silently updates the repository lockfile.
 
 Coverage has a separate pathname boundary: its adapter creates target and report
 directories by pathname and reads the JSON export from the reported path after the

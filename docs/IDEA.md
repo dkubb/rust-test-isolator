@@ -208,11 +208,15 @@ output paths MUST NOT participate in source discovery or change selection,
 although caller-owned configuration visible to Cargo remains part of the
 invoked checkout's execution context.
 
-The caller's `Cargo.lock` presence and bytes MUST be recorded with the other
-execution inputs. One invocation-owned lockfile MUST be seeded from those bytes
-or generated under the verified Cargo version when the caller had none. Every
-later dependency-resolving Cargo child MUST use that one resolution without
-creating or updating the caller's lockfile. A caller lockfile or accepted Cargo
+The exact Cargo build MUST select one Cargo workspace at or below the Git
+repository from the invocation directory, and that repository-relative
+workspace identity MUST be recorded with the other execution inputs. The
+selected workspace's `Cargo.lock` presence and bytes MUST also be recorded. One
+invocation-owned lockfile MUST be seeded from those bytes or generated under
+the verified Cargo version when the selected workspace had none. Every later
+Cargo-aware child MUST run from that workspace, and every dependency-resolving
+child MUST use that one resolution without creating or updating the selected
+workspace's lockfile. A selected-workspace lockfile or accepted Cargo
 configuration source that changes during the invocation MUST fail postflight.
 
 Every selector MUST be parsed as structured input and resolved by Git without
