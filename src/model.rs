@@ -20,6 +20,11 @@
 #[path = "model/repository.rs"]
 pub mod repository;
 
+/// Deterministic, injectively framed identity digests shared by the model and
+/// its evidence projection.
+#[path = "evidence/digest.rs"]
+pub mod digest;
+
 /// Selector, snapshot, and change-set identity (ARCHITECTURE
 /// Section 4.1).
 #[path = "model/selector.rs"]

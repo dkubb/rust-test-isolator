@@ -45,18 +45,14 @@
     reason = "ARCHITECTURE Section 11.1 names the run identity field; the model keeps the documented spelling"
 )]
 
-/// The deterministic digest run identity is built from.
-#[path = "evidence/digest.rs"]
-pub mod digest;
-
 /// The canonical JSON value model the renderer emits.
 #[path = "evidence/json.rs"]
 pub mod json;
 
 use crate::cli::Mode;
-use crate::evidence::digest::{Digest, Encoder};
 use crate::evidence::json::{Key, KnownKey, Object, Value};
 use crate::failure::FailureClass;
+use crate::model::digest::{Digest, Encoder};
 use crate::model::function::TargetFunction;
 use crate::model::mutation::MutationCandidate;
 use crate::model::repository::{AbsolutePath, Error as RepositoryError, RepositorySnapshot};

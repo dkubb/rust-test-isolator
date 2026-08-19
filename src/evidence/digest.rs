@@ -109,7 +109,7 @@ impl Encoder {
 mod tests {
     /// The `Encoder::field` contract.
     mod encoder_field {
-        use crate::evidence::digest::Encoder;
+        use crate::model::digest::Encoder;
 
         /// The digest of one field sequence.
         fn digest(fields: &[&str]) -> String {
@@ -157,7 +157,7 @@ mod tests {
 
     /// The `Digest` rendering contract.
     mod digest_display {
-        use crate::evidence::digest::{Digest, Encoder};
+        use crate::model::digest::{Digest, Encoder};
 
         #[test]
         fn renders_thirty_two_lowercase_hexadecimal_digits() {
@@ -181,7 +181,7 @@ mod tests {
 mod proptests {
     /// The `Encoder::field` contract.
     mod encoder_field {
-        use crate::evidence::digest::Encoder;
+        use crate::model::digest::Encoder;
         use proptest::collection::vec;
         use proptest::prelude::{any, prop_assert, prop_assert_eq, proptest};
 
