@@ -168,6 +168,10 @@ function and task class, the relevant exact tool table, and the next useful
 corrective action. If a child reached the process boundary, `command` retains
 its program and argument boundaries with state `attempted`; a refusal before
 that boundary records state `not-observed` instead of fabricating a command.
+Nextest list observations remain attached through inventory parsing and exact
+selection comparison. Cargo-mutants execution observations likewise remain
+attached through outcome parsing and total accounting, so either post-child
+refusal is an observed failed task rather than an observation-free refusal.
 
 The V6 summary retains V4's execution, postflight, cleanup, and termination
 independently. Execution or report collection can be refused while postflight

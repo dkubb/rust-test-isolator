@@ -543,6 +543,10 @@ states what was checked and found, its exact function and task class, the
 relevant exact tool table, and the next useful corrective action. A refusal
 before the process boundary records a `not-observed` command state instead of
 inventing a command. V1 through V5 rendering remains byte-compatible.
+Nextest list observations now survive inventory and round-trip refusals, and
+cargo-mutants execution observations survive outcome parsing and accounting
+refusals. Adapter and boundary tests prove both paths produce observed failed
+tasks with their exact attempted commands.
 
 Acceptance:
 

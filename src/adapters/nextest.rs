@@ -51,8 +51,8 @@ use crate::failure::FailureClass;
 use crate::model::contract::TestId;
 use crate::model::repository::{BuildConfiguration, Version};
 use crate::model::task::{
-    Diagnostic, FailedExit, MAX_STRUCTURED_CAPTURE_BYTES, Observation, Task, TaskFailure,
-    TaskScope, TerminalState, Withheld,
+    Diagnostic, ExternalCommand, FailedExit, MAX_STRUCTURED_CAPTURE_BYTES, Observation, Task,
+    TaskFailure, TaskScope, TerminalState, Withheld,
 };
 use crate::process::{
     self, Cancellation, CancelledChild, ChildExecution, ChildRequest, ChildResult, Completion,
@@ -190,6 +190,13 @@ pub enum Error {
         /// The runner's captured diagnostics.
         detail: String,
     },
+    /// A child completed before a later list or selection projection refused.
+    Observed {
+        /// The exact post-child refusal.
+        source: Box<Self>,
+        /// The completed child's exact request and bounded streams.
+        observation: Box<Observation>,
+    },
     /// The task's scope is not a default-mode scope.
     ForeignScope {
         /// The scope's mode name.
@@ -203,11 +210,35 @@ impl Error {
     #[must_use]
     pub const fn class(&self) -> FailureClass {
         match self {
+            Self::Observed { source, .. } => source.class(),
             Self::Child { source } => source.class(),
             Self::Inventory { source } => source.class(),
             Self::InventoryTruncated { .. } | Self::ListFailed { .. } => FailureClass::Tooling,
             Self::Selection { source } => source.class(),
             Self::ForeignScope { .. } => FailureClass::Internal,
+        }
+    }
+
+    /// Retains the completed child that made this post-boundary refusal.
+    fn observed(self, observation: Observation) -> Self {
+        Self::Observed {
+            source: Box::new(self),
+            observation: Box::new(observation),
+        }
+    }
+
+    /// The exact completed child retained by this refusal, if any.
+    #[inline]
+    #[must_use]
+    pub(crate) fn observation(&self) -> Option<&Observation> {
+        match self {
+            Self::Observed { observation, .. } => Some(observation),
+            Self::Child { .. }
+            | Self::ForeignScope { .. }
+            | Self::Inventory { .. }
+            | Self::InventoryTruncated { .. }
+            | Self::ListFailed { .. }
+            | Self::Selection { .. } => None,
         }
     }
 }
@@ -226,6 +257,7 @@ impl fmt::Display for Error {
             Self::ListFailed { command, detail } => {
                 write!(f, "{command} could not list the selection: {detail}")
             }
+            Self::Observed { source, .. } => write!(f, "{source}"),
             Self::ForeignScope { mode } => {
                 write!(f, "the default adapter cannot run a {mode} task")
             }
@@ -241,6 +273,7 @@ impl error::Error for Error {
     #[inline]
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
+            Self::Observed { source, .. } => Some(source),
             Self::Child { source } => Some(source),
             Self::Inventory { source } => Some(source),
             Self::Selection { source } => Some(source),
@@ -380,7 +413,7 @@ fn run_request(context: &Context, filterset: &str) -> ChildRequest {
 /// }
 /// ```
 #[derive(Debug)]
-pub struct CancellableListingExecution(ChildExecution<TestInventory, CancelledChild>);
+pub struct CancellableListingExecution(ChildExecution<ObservedInventory, CancelledChild>);
 
 impl CancellableListingExecution {
     /// Whether cancellation prevented or stopped this exact listing.
@@ -395,7 +428,7 @@ impl CancellableListingExecution {
     #[must_use]
     pub const fn completed(&self) -> Option<&TestInventory> {
         match &self.0 {
-            ChildExecution::Completed(inventory) => Some(inventory),
+            ChildExecution::Completed(listing) => Some(&listing.inventory),
             ChildExecution::Cancelled(_cancelled) => None,
         }
     }
@@ -403,7 +436,7 @@ impl CancellableListingExecution {
     /// Restores the exact private evidence carrier inside this module.
     #[inline]
     #[cfg(test)]
-    fn into_execution(self) -> ChildExecution<TestInventory, CancelledChild> {
+    fn into_execution(self) -> ChildExecution<ObservedInventory, CancelledChild> {
         self.0
     }
 }
@@ -433,27 +466,52 @@ fn parse_list_result(
     context: &Context,
     request: &ChildRequest,
     result: ChildResult,
-) -> Result<TestInventory, Error> {
+) -> Result<ObservedInventory, Error> {
     let ChildResult {
         completion,
-        observation,
+        observation: raw_observation,
     } = result;
+    let observation = raw_observation.with_command(ExternalCommand::new(
+        request.program.clone(),
+        request.arguments.clone(),
+    ));
     match completion {
         Completion::Succeeded => {
             let document = observation.stdout();
             if document.is_truncated() {
+                let total = document.total_bytes();
                 return Err(Error::InventoryTruncated {
                     limit: MAX_STRUCTURED_CAPTURE_BYTES,
-                    total: document.total_bytes(),
-                });
+                    total,
+                }
+                .observed(observation));
             }
-            inventory::parse(document.retained(), &context.runner).map_err(Error::from)
+            match inventory::parse(document.retained(), &context.runner) {
+                Ok(inventory) => Ok(ObservedInventory {
+                    inventory,
+                    observation,
+                }),
+                Err(source) => Err(Error::Inventory { source }.observed(observation)),
+            }
         }
-        Completion::Failed { .. } => Err(Error::ListFailed {
-            command: request.rendered(),
-            detail: observation.stderr().retained().to_owned(),
-        }),
+        Completion::Failed { .. } => {
+            let detail = observation.stderr().retained().to_owned();
+            Err(Error::ListFailed {
+                command: request.rendered(),
+                detail,
+            }
+            .observed(observation))
+        }
     }
+}
+
+/// One parsed inventory inseparable from the child that supplied it.
+#[derive(Debug)]
+struct ObservedInventory {
+    /// The exact parsed list document.
+    inventory: TestInventory,
+    /// The completed list child and exact request.
+    observation: Observation,
 }
 
 /// Lists exactly one selection through an ordinary injected executor.
@@ -468,7 +526,7 @@ fn list_ordinary(
         ..context.request(selection::list_arguments(filterset).to_vec())
     };
     let result = executor.execute(&request)?;
-    parse_list_result(context, &request, result)
+    parse_list_result(context, &request, result).map(|listed| listed.inventory)
 }
 
 /// Runs one task's proven selection and reports its terminal state.
@@ -520,16 +578,16 @@ fn verified_run_with(
     else {
         return Ok(cancelled());
     };
-    verify(&intended, &listed)?;
+    verify(&intended, &listed.inventory)
+        .map_err(|source| Error::Selection { source }.observed(listed.observation))?;
     if cancellation.requested() {
         return Ok(cancelled());
     }
-    let ChildExecution::Completed(result) =
-        execute(&run_request(context, &filterset), cancellation)?
-    else {
+    let request = run_request(context, &filterset);
+    let ChildExecution::Completed(result) = execute(&request, cancellation)? else {
         return Ok(cancelled());
     };
-    Ok(terminal_state(&intended, result))
+    Ok(terminal_state(&intended, &request, result))
 }
 
 /// Lists one admitted selection through the cancellable child boundary.
@@ -538,7 +596,7 @@ fn list_cancellable(
     filterset: &str,
     cancellation: &Cancellation,
     execute: &mut CancellableExecution<'_>,
-) -> Result<ChildExecution<TestInventory, CancelledChild>, Error> {
+) -> Result<ChildExecution<ObservedInventory, CancelledChild>, Error> {
     let request = ChildRequest {
         stdout_capture: StdoutCapture::Structured,
         ..context.request(selection::list_arguments(filterset).to_vec())
@@ -555,7 +613,7 @@ fn finish_cancellable_list(
     context: &Context,
     request: &ChildRequest,
     execution: Result<ChildExecution<ChildResult, CancelledChild>, process::Error>,
-) -> Result<ChildExecution<TestInventory, CancelledChild>, Error> {
+) -> Result<ChildExecution<ObservedInventory, CancelledChild>, Error> {
     execution
         .map_err(Error::from)
         .and_then(|attempt| match attempt {
@@ -589,11 +647,19 @@ const fn cancelled() -> TerminalState {
 }
 
 /// The terminal state one fully accounted completed run reports.
-fn terminal_state(intended: &[&TestId], result: ChildResult) -> TerminalState {
+fn terminal_state(
+    intended: &[&TestId],
+    request: &ChildRequest,
+    result: ChildResult,
+) -> TerminalState {
     let ChildResult {
         completion,
-        observation,
+        observation: raw_observation,
     } = result;
+    let observation = raw_observation.with_command(ExternalCommand::new(
+        request.program.clone(),
+        request.arguments.clone(),
+    ));
     if matches!(completion, Completion::Failed { exit } if is_no_tests(exit)) {
         return TerminalState::Failed {
             observation,
@@ -1050,8 +1116,9 @@ mod tests {
             matching_list, result,
         };
         use crate::contracts::selection;
-        use crate::model::task::{FailedExit, MAX_CAPTURE_BYTES};
+        use crate::model::task::{ExternalCommand, FailedExit, MAX_CAPTURE_BYTES};
         use crate::process::{Cancellation, ChildRequest, Error as ProcessError, StdoutCapture};
+        use core::error::Error as _;
         use core::num::NonZeroU8;
 
         /// The exact structured-list request for one filterset.
@@ -1228,7 +1295,10 @@ mod tests {
             let error = list_ordinary(&executor, &context(), "all()")
                 .expect_err("an unsuccessful listing must refuse");
 
-            assert!(matches!(error, Error::ListFailed { .. }));
+            assert!(matches!(
+                error,
+                Error::Observed { source, .. } if matches!(*source, Error::ListFailed { .. })
+            ));
         }
 
         #[test]
@@ -1238,7 +1308,18 @@ mod tests {
             let error = list_ordinary(&executor, &context(), "all()")
                 .expect_err("an invalid inventory must refuse");
 
-            assert!(matches!(error, Error::Inventory { .. }));
+            assert!(matches!(
+                &error,
+                Error::Observed { source, .. } if matches!(**source, Error::Inventory { .. })
+            ));
+            assert_eq!(
+                error
+                    .observation()
+                    .and_then(Observation::command)
+                    .map(ExternalCommand::program),
+                Some("cargo")
+            );
+            assert!(error.source().is_some());
         }
     }
 
@@ -1253,7 +1334,8 @@ mod tests {
         use crate::contracts::selection;
         use crate::model::contract::TestId;
         use crate::model::task::{
-            Capture, FailedExit, Observation, Task, TaskFailure, TaskScope, TerminalState, Withheld,
+            Capture, ExternalCommand, FailedExit, Observation, Task, TaskFailure, TaskScope,
+            TerminalState, Withheld,
         };
         use crate::process::{
             CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
@@ -1599,6 +1681,13 @@ mod tests {
             assert!(
                 error.to_string().contains("does not round-trip"),
                 "unexpected rendering: {error}"
+            );
+            assert_eq!(
+                error
+                    .observation()
+                    .and_then(Observation::command)
+                    .map(ExternalCommand::program),
+                Some("cargo")
             );
         }
 

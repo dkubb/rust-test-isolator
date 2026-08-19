@@ -80,7 +80,7 @@ use crate::model::repository::{
 };
 use crate::model::selector::{self, ResolvedChange, Selector};
 use crate::model::task::{
-    self, Diagnostic, JobLimit, RunSummary, Task, TaskId, TaskOutcome, TerminalState,
+    self, Diagnostic, JobLimit, RunSummary, Task, TaskFailure, TaskId, TaskOutcome, TerminalState,
 };
 use crate::plan::{self, CoveragePlan, Plan, plan_default, task_root_name};
 use crate::process::{
@@ -2356,6 +2356,7 @@ fn before_report_listing_with(
         | mutation_adapter::Error::OutcomeParse { .. }
         | mutation_adapter::Error::OutcomeTask { .. }
         | mutation_adapter::Error::OutcomeVersion { .. }
+        | mutation_adapter::Error::ObservedOutcome { .. }
         | mutation_adapter::Error::Parse { .. }
         | mutation_adapter::Error::Process { .. }
         | mutation_adapter::Error::Projection { .. }
@@ -3873,7 +3874,7 @@ impl<E: Executor + Sync> TaskRunner for NextestRunner<E> {
                 runner: self.runner.clone(),
             };
             nextest::verified_run(&self.executor, &context, task, cancellation)
-                .map_err(nextest_runner_failure)
+                .or_else(nextest_runner_failure)
         })
     }
 }
@@ -3899,10 +3900,19 @@ fn task_root(
 /// Adapts one nextest execution refusal for the scheduler boundary.
 #[expect(
     clippy::needless_pass_by_value,
-    reason = "Result::map_err passes its owned nextest error to the adapter"
+    reason = "Result::or_else passes its owned nextest error to the adapter"
 )]
-fn nextest_runner_failure(failure: nextest::Error) -> RunnerFailure {
-    RunnerFailure::new(failure.class(), &failure.to_string())
+fn nextest_runner_failure(failure: nextest::Error) -> Result<TerminalState, RunnerFailure> {
+    let Some(observation) = failure.observation().cloned() else {
+        return Err(RunnerFailure::new(failure.class(), &failure.to_string()));
+    };
+    Ok(TerminalState::Failed {
+        observation,
+        failure: TaskFailure::RunnerFailure {
+            class: failure.class(),
+            detail: Diagnostic::bounded(&failure.to_string()),
+        },
+    })
 }
 
 /// The full inventory the contract mapping reads.
@@ -8001,6 +8011,7 @@ fn main() {
         use crate::failure::{ExitStatus, FailureClass};
         use crate::git::{normalize, postflight, snapshot};
         use crate::model::selector;
+        use crate::model::task::{ExternalCommand, Observation, TaskFailure, TerminalState};
         use crate::pipeline::{Error, PrimaryFailure, Report};
         use crate::plan;
         use crate::process::ArtifactCause;
@@ -8158,8 +8169,30 @@ fn main() {
             });
             assert!(matches!(coverage, Error::Coverage { .. }));
 
-            let runner = nextest_runner_failure(nextest::Error::ForeignScope { mode: "coverage" });
+            let runner = nextest_runner_failure(nextest::Error::ForeignScope { mode: "coverage" })
+                .expect_err("a pre-child nextest refusal must remain unobserved");
             assert_eq!(runner.class, FailureClass::Internal);
+
+            let attempted = Observation::blank().with_command(ExternalCommand::new(
+                "cargo".to_owned(),
+                vec!["nextest".to_owned(), "list".to_owned()],
+            ));
+            let observed = nextest_runner_failure(nextest::Error::Observed {
+                source: Box::new(nextest::Error::Inventory {
+                    source: inventory::Error::Schema {
+                        detail: "invalid inventory".to_owned(),
+                    },
+                }),
+                observation: Box::new(attempted),
+            })
+            .expect("a post-child nextest refusal must remain observed");
+            assert!(matches!(
+                observed,
+                TerminalState::Failed {
+                    observation,
+                    failure: TaskFailure::RunnerFailure { .. },
+                } if observation.command().is_some_and(|command| command.program() == "cargo")
+            ));
 
             let postflight = postflight_error(postflight::Error::Snapshot {
                 source: snapshot::Error::Unresolvable { expression: "HEAD" },

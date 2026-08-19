@@ -21,9 +21,9 @@ use crate::model::function::{FunctionKey, Identifier, PackageName, TargetFunctio
 use crate::model::mutation::MutationCandidate;
 use crate::model::repository::{AbsolutePath, BuildConfiguration, ObjectId, RepositoryPath};
 use crate::model::task::{
-    Diagnostic, FailedExit, MutationEvidence, MutationFailure, MutationFailureKind,
-    MutationFailures, Observation, SourceLocation, SourcePosition, Task, TaskFailure, TaskId,
-    TaskOutcome, TaskScope, TerminalState, Withheld,
+    Diagnostic, ExternalCommand, FailedExit, MutationEvidence, MutationFailure,
+    MutationFailureKind, MutationFailures, Observation, SourceLocation, SourcePosition, Task,
+    TaskFailure, TaskId, TaskOutcome, TaskScope, TerminalState, Withheld,
 };
 use crate::plan::{MutationPlan, task_root_name};
 #[cfg(test)]
@@ -343,6 +343,13 @@ pub enum Error {
         /// The task retained with the raw evidence.
         found: Box<TaskId>,
     },
+    /// Outcome parsing or accounting refused after a child completed.
+    ObservedOutcome {
+        /// The exact post-child refusal.
+        source: Box<Self>,
+        /// The completed child's exact request and bounded streams.
+        observation: Box<Observation>,
+    },
     /// A cargo-mutants child could not run.
     Process {
         /// The typed process-boundary failure.
@@ -397,6 +404,7 @@ impl Error {
     /// The broad failure class this exact refusal belongs to.
     pub(crate) const fn class(&self) -> FailureClass {
         match self {
+            Self::ObservedOutcome { source, .. } => source.class(),
             Self::ContractSelection { .. }
             | Self::DuplicateSelection { .. }
             | Self::DuplicateTarget { .. }
@@ -428,7 +436,9 @@ impl Error {
     fn observation(&self) -> Option<Observation> {
         match self {
             Self::Cancelled { failure } => failure.child().map(listing_child_observation),
-            Self::Failed { observation, .. } => Some((**observation).clone()),
+            Self::ObservedOutcome { observation, .. } | Self::Failed { observation, .. } => {
+                Some((**observation).clone())
+            }
             Self::Process {
                 source: process::Error::ArtifactExecution { failure },
             } => Some(failure.child().observation.clone()),
@@ -523,6 +533,7 @@ impl fmt::Display for Error {
                 f,
                 "mutation outcome task {found} differs from expected task {expected}"
             ),
+            Self::ObservedOutcome { source, .. } => write!(f, "{source}"),
             Self::Process { source } => write!(f, "cargo-mutants child could not run: {source}"),
             Self::Projection { intended, proof } => write!(
                 f,
@@ -572,6 +583,7 @@ impl error::Error for Error {
     #[inline]
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
+            Self::ObservedOutcome { source, .. } => Some(source),
             Self::Process { source } => Some(source),
             Self::Ambiguous { .. }
             | Self::ArtifactBudget { .. }
@@ -1046,7 +1058,17 @@ impl Execution {
     fn observation(&self) -> Observation {
         match self {
             Self::Empty { .. } => Observation::blank(),
-            Self::Completed { result, .. } => result.child().observation.clone(),
+            Self::Completed { result, .. } => {
+                let request = result.request().child();
+                result
+                    .child()
+                    .observation
+                    .clone()
+                    .with_command(ExternalCommand::new(
+                        request.program.clone(),
+                        request.arguments.clone(),
+                    ))
+            }
         }
     }
 }
@@ -1726,6 +1748,22 @@ impl ExecutionInput<'_> {
     /// its outcome evidence cannot be parsed, accounted, or judged.
     #[inline]
     fn analyze(&self, execution: Execution) -> Result<Analysis, Error> {
+        let retained_observation = match &execution {
+            Execution::Completed { .. } => Some(execution.observation()),
+            Execution::Empty { .. } => None,
+        };
+        self.analyze_unobserved(execution)
+            .map_err(|source| match retained_observation {
+                Some(observation) => Error::ObservedOutcome {
+                    source: Box::new(source),
+                    observation: Box::new(observation),
+                },
+                None => source,
+            })
+    }
+
+    /// Seals one execution before its post-child error carrier is attached.
+    fn analyze_unobserved(&self, execution: Execution) -> Result<Analysis, Error> {
         let expected = self.task.id();
         let parsed = parse_outcomes(expected, &execution)?;
         let (evidence, report) = match parsed {
@@ -8542,8 +8580,9 @@ fn main() {
             );
 
             assert!(
-                matches!(result, Err(MutationError::OutcomeTask { expected, found })
-                if *expected == *property.id() && *found == case.task)
+                matches!(result, Err(MutationError::ObservedOutcome { source, .. })
+                if matches!(&*source, MutationError::OutcomeTask { expected, found }
+                    if **expected == *property.id() && **found == case.task))
             );
         }
 
@@ -8568,11 +8607,31 @@ fn main() {
                 .analyze(case.execution.expect("the raw evidence must be retained"))
                 .expect_err("non-total outcome evidence must refuse");
 
+            let terminal = observed_error(&error)
+                .expect("the post-child accounting refusal must remain observed");
+            assert!(error.source().is_some());
+            assert!(matches!(
+                terminal,
+                TerminalState::Failed { observation, .. }
+                    if observation.command().is_some_and(|command| command.program() == "sh")
+            ));
+
+            let MutationError::ObservedOutcome {
+                source,
+                observation,
+            } = error
+            else {
+                return;
+            };
             assert_eq!(
-                error,
+                *source,
                 MutationError::OutcomeAccounting {
                     detail: "reported counters differ from structured outcomes".to_owned()
                 }
+            );
+            assert_eq!(
+                observation.command().map(ExternalCommand::program),
+                Some("sh")
             );
         }
 

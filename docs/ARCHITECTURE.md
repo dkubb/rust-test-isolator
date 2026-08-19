@@ -687,6 +687,11 @@ program and argument boundaries with command state `attempted`; a refusal
 before the process boundary records `not-observed` rather than a fabricated
 command. The deterministic `run_id` correlates evidence; it is not a unique
 temporary-directory name and identical invocations intentionally share it.
+An adapter cannot discard that observation during a later projection:
+nextest listing retains it through inventory parsing and selection round-trip,
+and mutation execution retains it through outcome parsing and accounting.
+Either later refusal becomes an observed failed task with the attempted
+command, never an observation-free runner refusal.
 
 Task events may be emitted in completion order for streaming. The final
 `run_summary` repeats terminal tasks in canonical plan order and is sufficient
