@@ -464,6 +464,7 @@ mod tests {
                 .expect_err("the fixture mutex must remain poisoned")
                 .into_inner();
             assert_eq!(retained.len(), 1);
+            drop(retained);
         }
 
         #[test]
