@@ -40,20 +40,21 @@ subject or a passing unit test.
 
 | Stage | Status | Current evidence |
 | --- | --- | --- |
-| 0 | Delivered | The Git, Rust-source, nextest, coverage, mutation, and cross-adapter workspace-realization spikes are captured and ratified. |
-| 1 | Delivered | Validated identities, task states, failure classes, stable exits, and versioned JSONL evidence are in the full gate. |
-| 2 | Delivered | Production selector resolution, snapshot capture, diff normalization, and postflight drift detection replay the Stage 0 fixtures. |
+| 0 | Reopened | The original spikes are captured, but the exact tool-pin and effective Cargo-configuration decisions require production parity witnesses. |
+| 1 | Reopened | Validated identities, task states, failure classes, and stable exits are delivered; planned primary failures still need a terminal-summary carrier, and the obsolete public not-implemented state must be removed. |
+| 2 | Reopened | Selector resolution and diff normalization replay the Stage 0 fixtures; postflight must also account for every accepted execution-relevant Cargo configuration input. |
 | 3 | Delivered | Production Cargo/module indexing, cfg evaluation, hunk classification, historical mapping, deduplication, and explicit module paths are in the full gate. |
 | 4 | Delivered | Exact inventory mapping covers public and private contracts, including optional-but-enforced properties for functions without runtime inputs. |
-| 5 | Delivered | Default-mode planning, bounded nextest execution, aggregation, cancellation, and JSONL are exercised end to end. |
-| 6 | Delivered | Coverage tasks, LLVM JSON parsing, source intersection, zero-uncovered verdicts, isolation, and public pipeline dispatch are in the full gate. |
-| 7 | Delivered | Mutation attribution, selection round-trips, isolated class execution, total outcome accounting, and public pipeline dispatch are in the full gate. |
-| 8 | Delivered | Hostile-boundary and interruption hardening, all three self-dogfood modes, workspace realization, completed consumer comparisons, and the published install/JSONL compatibility contract are in the clean full gate. |
+| 5 | Reopened | Default-mode planning, execution, scheduling, and success evidence are delivered; exact common tool pins, effective Cargo configuration, and metadata-artifact confinement remain open. |
+| 6 | Reopened | Coverage execution and verdicts are delivered; exact common pins and terminal evidence for post-plan setup, collection, and postflight failures remain open. |
+| 7 | Reopened | Mutation execution and verdicts are delivered; exact common pins and terminal evidence for post-plan setup, collection, and postflight failures remain open. |
+| 8 | Reopened | Self-dogfood and consumer comparisons remain valid, but artifact confinement, compatibility enforcement, terminal evidence, and delivered-state documentation must be repaired before completion is reclaimed. |
 
-Verification checkpoint: on 2026-08-17, `just ci` passed from a clean `main`
-implementation checkpoint at `0cae9ce`. The later documentation and read-back
-delivery commits preserve shipped behavior, and the Completion Definition is
-satisfied.
+Verification checkpoint: on 2026-08-18, `just ci` passed from clean `main` at
+`b709fa8`. That gate proves formatting, linting, tests, doctests, zero-uncovered
+library coverage, dependency policy, documentation checks, and cleanliness. A
+fresh semantic audit nevertheless reopened the cross-stage boundaries above;
+green mechanics alone do not satisfy the Completion Definition.
 
 ## Stage 0: Resolve the Constraint Wall
 
@@ -481,11 +482,25 @@ Current dogfood evidence:
 
 Next executable sequence:
 
-1. The initial product has no remaining implementation stage.
-2. `git-split` gate adoption remains a separate consumer decision. If it
-   adopts the strict modes, expand its unit and generated contracts until the
-   recorded 70-task coverage and mutation comparisons pass; do not weaken this
-   tool's class-independent claims to make adoption easier.
+1. Prove how Cargo configuration and environment enter the effective
+   host/default/test build, then make discovery, inventory, metadata, and all
+   three verification modes share or refuse that exact configuration.
+2. Record and recheck every accepted execution-relevant configuration input,
+   and confine metadata target and lockfile artifacts to the invocation root.
+3. Enforce the ratified exact stable Rust and cargo-nextest identities in all
+   modes, alongside the already mode-specific coverage and mutation pins.
+4. Define versioned terminal evidence for every failure after planning, then
+   preserve collected task outcomes through setup, collection, postflight,
+   interruption, and cleanup failures.
+5. Remove the obsolete public not-implemented state and reconcile IDEA,
+   ARCHITECTURE, README, and this plan with the resulting shipped behavior.
+6. Repeat an independent plan-to-implementation audit. Reclaim Delivered only
+   when that audit finds no unexplained acceptance gap and clean `just ci`
+   still passes.
+7. Keep `git-split` gate adoption separate. If it adopts the strict modes,
+   expand its unit and generated contracts until the recorded 70-task coverage
+   and mutation comparisons pass; do not weaken this tool's class-independent
+   claims to make adoption easier.
 
 Acceptance:
 
@@ -521,6 +536,8 @@ spike is either ratified or explicitly deferred outside those claims, the full
 gate leaves a clean checkout, and the documentation matches the shipped JSONL
 and CLI compatibility surfaces.
 
-That definition is satisfied as of 2026-08-17. Consumer adoption debt remains
-outside this repository and does not weaken or expand the completed product's
-claims.
+That definition is not currently satisfied. The 2026-08-18 audit reopened the
+effective-configuration, artifact, compatibility, terminal-evidence, and
+delivered-state documentation boundaries recorded above. Consumer adoption
+debt remains outside this repository and does not weaken or expand the product
+claims being repaired here.
