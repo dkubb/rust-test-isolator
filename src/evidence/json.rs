@@ -117,10 +117,14 @@ pub(super) enum KnownKey {
     Child,
     /// One child completion presentation.
     Completion,
+    /// One invocation cleanup phase result.
+    Cleanup,
     /// One child working directory.
     Directory,
     /// One child environment presentation.
     Environment,
+    /// One invocation execution phase result.
+    Execution,
     /// One invocation-owned Git index path.
     IndexFile,
     /// One logical Git invocation.
@@ -139,6 +143,8 @@ pub(super) enum KnownKey {
     Request,
     /// One pre-plan operation stage.
     Stage,
+    /// One invocation postflight phase result.
+    Postflight,
     /// One standard-output capture policy.
     StdoutCapture,
     /// One original target index.
@@ -306,8 +312,10 @@ impl From<KnownKey> for Key {
             KnownKey::Cause => "cause",
             KnownKey::Child => "child",
             KnownKey::Completion => "completion",
+            KnownKey::Cleanup => "cleanup",
             KnownKey::Directory => "directory",
             KnownKey::Environment => "environment",
+            KnownKey::Execution => "execution",
             KnownKey::IndexFile => "index_file",
             KnownKey::Invocation => "invocation",
             KnownKey::LimitBytes => "limit_bytes",
@@ -317,6 +325,7 @@ impl From<KnownKey> for Key {
             KnownKey::Program => "program",
             KnownKey::Request => "request",
             KnownKey::Stage => "stage",
+            KnownKey::Postflight => "postflight",
             KnownKey::StdoutCapture => "stdout_capture",
             KnownKey::TargetIndex => "target_index",
             KnownKey::Value => "value",

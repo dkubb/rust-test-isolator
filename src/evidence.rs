@@ -181,6 +181,8 @@ pub enum SchemaVersion {
     V2,
     /// Adds truthful taskless evidence for failures before a plan exists.
     V3,
+    /// Adds additive execution, postflight, cleanup, and termination evidence.
+    V4,
 }
 
 impl SchemaVersion {
@@ -195,6 +197,7 @@ impl SchemaVersion {
             Self::V1 => 1,
             Self::V2 => 2,
             Self::V3 => 3,
+            Self::V4 => 4,
         }
     }
 
@@ -212,6 +215,7 @@ impl SchemaVersion {
             "1" => Ok(Self::V1),
             "2" => Ok(Self::V2),
             "3" => Ok(Self::V3),
+            "4" => Ok(Self::V4),
             unsupported => Err(Error::UnsupportedSchemaVersion {
                 version: unsupported.to_owned(),
             }),
@@ -230,6 +234,8 @@ pub enum RunTermination {
     Completed,
     /// The invocation owner requested interruption.
     Interrupted,
+    /// The cancellation authority was poisoned, so the cause is indeterminate.
+    Indeterminate,
 }
 
 impl RunTermination {
@@ -240,8 +246,87 @@ impl RunTermination {
         match self {
             Self::Completed => "completed",
             Self::Interrupted => "interrupted",
+            Self::Indeterminate => "indeterminate",
         }
     }
+}
+
+/// One bounded run-phase refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PhaseFailure {
+    /// The stable broad failure class.
+    class: FailureClass,
+    /// The bounded human diagnostic.
+    detail: Diagnostic,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the V4 vocabulary is staged before the pipeline switches current emission"
+    )
+)]
+impl PhaseFailure {
+    /// Records one bounded run-phase refusal.
+    #[inline]
+    #[must_use]
+    fn new(class: FailureClass, detail: &str) -> Self {
+        Self {
+            class,
+            detail: Diagnostic::bounded(detail),
+        }
+    }
+}
+
+/// The closed execution-phase presentation.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the V4 vocabulary is staged before the pipeline switches current emission"
+    )
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RunExecution {
+    /// Task execution and report collection completed.
+    Completed,
+    /// Setup, execution, or report collection refused.
+    Refused(PhaseFailure),
+}
+
+/// The closed postflight-phase presentation.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the V4 vocabulary is staged before the pipeline switches current emission"
+    )
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RunPostflight {
+    /// Every recorded input remained stable.
+    Stable,
+    /// Input stability could not be established.
+    Refused(PhaseFailure),
+}
+
+/// The closed cleanup-phase presentation.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the V4 vocabulary is staged before the pipeline switches current emission"
+    )
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RunCleanup {
+    /// The invocation-owned root was removed.
+    Removed,
+    /// Cleanup refused and these roots were proven retained.
+    Retained(BTreeSet<AbsolutePath>),
+    /// Cleanup refused without proving a reportable retained path.
+    Unverified(PhaseFailure),
 }
 
 /// Cleanup presentation attached to one terminal run summary.
@@ -251,10 +336,14 @@ impl RunTermination {
 /// invocation owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RunFinalization {
+    /// Whether planned execution and report collection completed.
+    execution: RunExecution,
+    /// Whether recorded inputs remained stable.
+    postflight: RunPostflight,
+    /// The exact cleanup result.
+    cleanup: RunCleanup,
     /// The cause that ended the invocation.
     termination: RunTermination,
-    /// Every cleanup-proven invocation-owned path that remains.
-    retained_artifacts: BTreeSet<AbsolutePath>,
 }
 
 impl RunFinalization {
@@ -263,8 +352,10 @@ impl RunFinalization {
     #[must_use]
     const fn completed() -> Self {
         Self {
+            execution: RunExecution::Completed,
+            postflight: RunPostflight::Stable,
+            cleanup: RunCleanup::Removed,
             termination: RunTermination::Completed,
-            retained_artifacts: BTreeSet::new(),
         }
     }
 
@@ -273,8 +364,10 @@ impl RunFinalization {
     #[must_use]
     const fn removed(termination: RunTermination) -> Self {
         Self {
+            execution: RunExecution::Completed,
+            postflight: RunPostflight::Stable,
+            cleanup: RunCleanup::Removed,
             termination,
-            retained_artifacts: BTreeSet::new(),
         }
     }
 
@@ -283,8 +376,10 @@ impl RunFinalization {
     #[must_use]
     fn retained(termination: RunTermination, artifact: AbsolutePath) -> Self {
         Self {
+            execution: RunExecution::Completed,
+            postflight: RunPostflight::Stable,
+            cleanup: RunCleanup::Retained(BTreeSet::from([artifact])),
             termination,
-            retained_artifacts: BTreeSet::from([artifact]),
         }
     }
 
@@ -297,8 +392,10 @@ impl RunFinalization {
     #[must_use]
     fn for_test(termination: RunTermination, retained_artifacts: Vec<AbsolutePath>) -> Self {
         Self {
+            execution: RunExecution::Completed,
+            postflight: RunPostflight::Stable,
+            cleanup: RunCleanup::Retained(retained_artifacts.into_iter().collect()),
             termination,
-            retained_artifacts: retained_artifacts.into_iter().collect(),
         }
     }
 }
@@ -1253,6 +1350,57 @@ impl Run {
         self
     }
 
+    /// Attaches one planned execution or report-collection refusal.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the V4 vocabulary is staged before the pipeline switches current emission"
+        )
+    )]
+    #[inline]
+    #[must_use]
+    pub(crate) fn after_execution_refusal(mut self, class: FailureClass, detail: &str) -> Self {
+        self.finalization.execution = RunExecution::Refused(PhaseFailure::new(class, detail));
+        self
+    }
+
+    /// Attaches one postflight input-stability refusal.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the V4 vocabulary is staged before the pipeline switches current emission"
+        )
+    )]
+    #[inline]
+    #[must_use]
+    pub(crate) fn after_postflight_refusal(mut self, class: FailureClass, detail: &str) -> Self {
+        self.finalization.postflight = RunPostflight::Refused(PhaseFailure::new(class, detail));
+        self
+    }
+
+    /// Attaches one path-free cleanup refusal.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the V4 vocabulary is staged before the pipeline switches current emission"
+        )
+    )]
+    #[inline]
+    #[must_use]
+    pub(crate) fn after_unverified_cleanup(
+        mut self,
+        termination: RunTermination,
+        detail: &str,
+    ) -> Self {
+        self.finalization.cleanup =
+            RunCleanup::Unverified(PhaseFailure::new(FailureClass::Repository, detail));
+        self.finalization.termination = termination;
+        self
+    }
+
     /// Selects one supported schema in evidence-boundary tests.
     #[cfg(test)]
     #[inline]
@@ -1413,6 +1561,9 @@ impl Run {
                 entries.push((KnownKey::Observation.into(), observed(observation)));
                 entries.push((KnownKey::Failure.into(), failed(failure)));
             }
+            TerminalState::Refused { class, detail } => {
+                entries.push((KnownKey::Failure.into(), refused(*class, detail)));
+            }
             TerminalState::Withheld { .. } => {}
         }
         if let Some(claim) = outcome.state.coverage_claim() {
@@ -1438,21 +1589,36 @@ impl Run {
             KnownKey::TaskCount.into(),
             Value::Number(u64::try_from(self.summary.count()).unwrap_or(u64::MAX)),
         ));
-        if matches!(self.schema_version, SchemaVersion::V2 | SchemaVersion::V3) {
-            entries.push((
-                KnownKey::Termination.into(),
-                Value::Text(self.finalization.termination.name().to_owned()),
-            ));
-            entries.push((
-                KnownKey::RetainedArtifacts.into(),
-                Value::Array(
-                    self.finalization
-                        .retained_artifacts
-                        .iter()
-                        .map(|path| Value::Text(path.to_string()))
-                        .collect(),
-                ),
-            ));
+        match self.schema_version {
+            SchemaVersion::V1 => {}
+            SchemaVersion::V2 | SchemaVersion::V3 => {
+                entries.push((
+                    KnownKey::Termination.into(),
+                    Value::Text(self.finalization.termination.name().to_owned()),
+                ));
+                entries.push((
+                    KnownKey::RetainedArtifacts.into(),
+                    retained_artifacts(&self.finalization.cleanup),
+                ));
+            }
+            SchemaVersion::V4 => {
+                entries.push((
+                    KnownKey::Execution.into(),
+                    run_execution(&self.finalization.execution),
+                ));
+                entries.push((
+                    KnownKey::Postflight.into(),
+                    run_postflight(&self.finalization.postflight),
+                ));
+                entries.push((
+                    KnownKey::Cleanup.into(),
+                    run_cleanup(&self.finalization.cleanup),
+                ));
+                entries.push((
+                    KnownKey::Termination.into(),
+                    Value::Text(self.finalization.termination.name().to_owned()),
+                ));
+            }
         }
         let mut tasks: Vec<Value> = Vec::new();
         for outcome in self.summary.outcomes() {
@@ -1470,11 +1636,16 @@ impl Run {
                     Value::Text(outcome.state.name().to_owned()),
                 ),
             ];
-            if let TerminalState::Failed { failure, .. } = &outcome.state {
-                task.push((
+            match &outcome.state {
+                TerminalState::Failed { failure, .. } => task.push((
                     KnownKey::FailureClass.into(),
                     Value::Text(failure.class().name().to_owned()),
-                ));
+                )),
+                TerminalState::Refused { class, .. } => task.push((
+                    KnownKey::FailureClass.into(),
+                    Value::Text(class.name().to_owned()),
+                )),
+                TerminalState::Passed { .. } | TerminalState::Withheld { .. } => {}
             }
             if let Some(claim) = outcome.state.coverage_claim() {
                 task.push((KnownKey::CoverageClaim.into(), compose_claim(*claim)?));
@@ -2085,6 +2256,92 @@ fn failed(failure: &TaskFailure) -> Value {
     Value::Object(Object::from_known(entries))
 }
 
+/// One task refusal that reached no child observation.
+fn refused(class: FailureClass, detail: &Diagnostic) -> Value {
+    Value::Object(Object::from_known(vec![
+        (KnownKey::Class.into(), Value::Text(class.name().to_owned())),
+        (
+            KnownKey::Detail.into(),
+            Value::Text(detail.text().to_owned()),
+        ),
+        (
+            KnownKey::Kind.into(),
+            Value::Text("runner-failure".to_owned()),
+        ),
+    ]))
+}
+
+/// Every cleanup-proven retained artifact in canonical order.
+fn retained_artifacts(cleanup: &RunCleanup) -> Value {
+    let paths = match cleanup {
+        RunCleanup::Retained(paths) => paths
+            .iter()
+            .map(|path| Value::Text(path.to_string()))
+            .collect(),
+        RunCleanup::Removed | RunCleanup::Unverified(_) => Vec::new(),
+    };
+    Value::Array(paths)
+}
+
+/// One bounded run-phase failure object.
+fn phase_failure(failure: &PhaseFailure) -> Value {
+    Value::Object(Object::from_known(vec![
+        (
+            KnownKey::Class.into(),
+            Value::Text(failure.class.name().to_owned()),
+        ),
+        (
+            KnownKey::Detail.into(),
+            Value::Text(failure.detail.text().to_owned()),
+        ),
+    ]))
+}
+
+/// The V4 execution-phase object.
+fn run_execution(execution: &RunExecution) -> Value {
+    let entries = match execution {
+        RunExecution::Completed => {
+            vec![(KnownKey::State.into(), Value::Text("completed".to_owned()))]
+        }
+        RunExecution::Refused(failure) => vec![
+            (KnownKey::State.into(), Value::Text("refused".to_owned())),
+            (KnownKey::Failure.into(), phase_failure(failure)),
+        ],
+    };
+    Value::Object(Object::from_known(entries))
+}
+
+/// The V4 postflight-phase object.
+fn run_postflight(postflight: &RunPostflight) -> Value {
+    let entries = match postflight {
+        RunPostflight::Stable => vec![(KnownKey::State.into(), Value::Text("stable".to_owned()))],
+        RunPostflight::Refused(failure) => vec![
+            (KnownKey::State.into(), Value::Text("refused".to_owned())),
+            (KnownKey::Failure.into(), phase_failure(failure)),
+        ],
+    };
+    Value::Object(Object::from_known(entries))
+}
+
+/// The V4 cleanup-phase object.
+fn run_cleanup(cleanup: &RunCleanup) -> Value {
+    let entries = match cleanup {
+        RunCleanup::Removed => vec![(KnownKey::State.into(), Value::Text("removed".to_owned()))],
+        RunCleanup::Retained(_) => vec![
+            (KnownKey::State.into(), Value::Text("retained".to_owned())),
+            (
+                KnownKey::RetainedArtifacts.into(),
+                retained_artifacts(cleanup),
+            ),
+        ],
+        RunCleanup::Unverified(failure) => vec![
+            (KnownKey::State.into(), Value::Text("unverified".to_owned())),
+            (KnownKey::Failure.into(), phase_failure(failure)),
+        ],
+    };
+    Value::Object(Object::from_known(entries))
+}
+
 /// Every exact mutation failure's structured evidence.
 fn mutation_failures(findings: &MutationFailures) -> Value {
     Value::Array(findings.iter().map(mutation_failure).collect())
@@ -2434,10 +2691,10 @@ mod tests {
 
         #[test]
         fn an_unsupported_version_has_no_source() {
-            let error = SchemaVersion::parse("4").expect_err("version four is unsupported");
+            let error = SchemaVersion::parse("5").expect_err("version five is unsupported");
             assert_eq!(
                 error.to_string(),
-                "evidence schema version \"4\" is not supported by this build"
+                "evidence schema version \"5\" is not supported by this build"
             );
             assert!(error.source().is_none());
         }
@@ -2494,6 +2751,11 @@ mod tests {
         }
 
         #[test]
+        fn accepts_the_additive_run_phase_version() {
+            assert_eq!(SchemaVersion::parse("4"), Ok(SchemaVersion::V4));
+        }
+
+        #[test]
         fn the_current_version_round_trips_through_its_rendering() {
             let rendered = SchemaVersion::CURRENT.to_string();
             assert_eq!(SchemaVersion::parse(&rendered), Ok(SchemaVersion::CURRENT));
@@ -2502,9 +2764,9 @@ mod tests {
         #[test]
         fn fails_closed_on_a_newer_version() {
             assert_eq!(
-                SchemaVersion::parse("4"),
+                SchemaVersion::parse("5"),
                 Err(Error::UnsupportedSchemaVersion {
-                    version: "4".to_owned()
+                    version: "5".to_owned()
                 })
             );
         }
@@ -3467,6 +3729,100 @@ mod tests {
                  \"tools\":[{\"name\":\"rustc\",\"version\":\"1.97.0\"}],\
                  \"verdict\":\"empty_selection\"}\n"
             );
+        }
+
+        #[test]
+        fn ordinary_completion_renders_exact_v4_phases() {
+            let rendered = run("HEAD", 'a', &[])
+                .with_schema_version_for_test(SchemaVersion::V4)
+                .render()
+                .expect("the V4 fixture evidence composes");
+
+            assert_eq!(
+                rendered,
+                "{\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                 \"cleanup\":{\"state\":\"removed\"},\
+                 \"event\":\"run_summary\",\"execution\":{\"state\":\"completed\"},\
+                 \"fail_fast\":false,\
+                 \"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                 \"jobs\":4,\"mode\":\"test\",\
+                 \"postflight\":{\"state\":\"stable\"},\
+                 \"run_id\":\"4d5e81416bb13da36160d8245aa4d4a8\",\
+                 \"schema_version\":4,\"selector\":\"HEAD\",\
+                 \"selector_kind\":\"current-change\",\"task_count\":0,\
+                 \"tasks\":[],\"termination\":\"completed\",\
+                 \"tools\":[{\"name\":\"rustc\",\"version\":\"1.97.0\"}],\
+                 \"verdict\":\"empty_selection\"}\n"
+            );
+        }
+
+        #[test]
+        fn v4_preserves_combined_phase_refusals_without_a_retained_path() {
+            let rendered = run("HEAD", 'a', &[])
+                .after_execution_refusal(FailureClass::Tooling, "report collection refused")
+                .after_postflight_refusal(FailureClass::Repository, "checkout drifted")
+                .after_unverified_cleanup(
+                    RunTermination::Indeterminate,
+                    "retention could not be proven",
+                )
+                .with_schema_version_for_test(SchemaVersion::V4)
+                .render()
+                .expect("the combined V4 evidence composes");
+
+            assert!(rendered.contains(
+                "\"cleanup\":{\"failure\":{\"class\":\"repository\",\"detail\":\"retention could not be proven\"},\"state\":\"unverified\"}"
+            ));
+            assert!(rendered.contains(
+                "\"execution\":{\"failure\":{\"class\":\"tooling\",\"detail\":\"report collection refused\"},\"state\":\"refused\"}"
+            ));
+            assert!(rendered.contains(
+                "\"postflight\":{\"failure\":{\"class\":\"repository\",\"detail\":\"checkout drifted\"},\"state\":\"refused\"}"
+            ));
+            assert!(rendered.contains("\"termination\":\"indeterminate\""));
+            assert!(!rendered.contains("retained_artifacts"));
+        }
+
+        #[test]
+        fn v4_cleanup_refusal_names_only_the_proven_retained_root() {
+            let retained =
+                AbsolutePath::parse("/tmp/retained").expect("the fixture path must parse");
+            let rendered = run("HEAD", 'a', &[])
+                .after_cleanup_refusal(RunTermination::Interrupted, retained)
+                .with_schema_version_for_test(SchemaVersion::V4)
+                .render()
+                .expect("the retained V4 evidence composes");
+
+            assert!(rendered.contains(
+                "\"cleanup\":{\"retained_artifacts\":[\"/tmp/retained\"],\"state\":\"retained\"}"
+            ));
+            assert!(rendered.contains("\"termination\":\"interrupted\""));
+        }
+
+        #[test]
+        fn v4_task_refusal_has_no_fabricated_observation() {
+            let outcome = TaskOutcome {
+                task: task("double"),
+                state: TerminalState::Refused {
+                    class: FailureClass::Tooling,
+                    detail: Diagnostic::bounded("runner setup refused"),
+                },
+            };
+            let rendered = Run::new(
+                Selector::parse("HEAD").expect("the fixture selector must parse"),
+                options(),
+                RunSummary::new(snapshot('a'), Mode::Test, vec![outcome])
+                    .expect("the refused outcome must record"),
+            )
+            .with_schema_version_for_test(SchemaVersion::V4)
+            .render()
+            .expect("the refused V4 evidence must compose");
+            let task = rendered.lines().next().expect("one task event must exist");
+
+            assert!(task.contains("\"state\":\"refused\""));
+            assert!(task.contains(
+                "\"failure\":{\"class\":\"tooling\",\"detail\":\"runner setup refused\",\"kind\":\"runner-failure\"}"
+            ));
+            assert!(!task.contains("\"observation\""));
         }
 
         #[test]

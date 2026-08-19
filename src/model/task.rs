@@ -1419,6 +1419,13 @@ pub enum TerminalState {
         /// Why the task failed.
         failure: TaskFailure,
     },
+    /// The task reached no child observation because its runner refused.
+    Refused {
+        /// The broad refusal class.
+        class: FailureClass,
+        /// The bounded refusal diagnostic.
+        detail: Diagnostic,
+    },
     /// The task reached no observation because fail-fast stopped it.
     Withheld {
         /// Whether the task was cancelled or never started.
@@ -1441,6 +1448,7 @@ impl TerminalState {
         match *self {
             Self::Passed { .. } => "passed",
             Self::Failed { .. } => "failed",
+            Self::Refused { .. } => "refused",
             Self::Withheld { reason } => reason.name(),
         }
     }
@@ -1453,7 +1461,7 @@ impl TerminalState {
             Self::Passed { observation } | Self::Failed { observation, .. } => {
                 observation.coverage_claim()
             }
-            Self::Withheld { .. } => None,
+            Self::Refused { .. } | Self::Withheld { .. } => None,
         }
     }
 
@@ -1466,7 +1474,7 @@ impl TerminalState {
             Self::Passed { observation } | Self::Failed { observation, .. } => {
                 observation.mutation_evidence()
             }
-            Self::Withheld { .. } => None,
+            Self::Refused { .. } | Self::Withheld { .. } => None,
         }
     }
 }
@@ -1624,7 +1632,7 @@ impl RunSummary {
                     TerminalState::Failed { observation, .. } => observation
                         .coverage_claim()
                         .map(|_claim| CoverageClaimMismatch::UnexpectedForRefusal),
-                    TerminalState::Withheld { .. } => None,
+                    TerminalState::Refused { .. } | TerminalState::Withheld { .. } => None,
                 }
             } else {
                 outcome.state.coverage_claim().map(|_claim| {
@@ -1652,7 +1660,7 @@ impl RunSummary {
                     TerminalState::Failed { observation, .. } => observation
                         .mutation_evidence()
                         .map(|_evidence| MutationEvidenceMismatch::UnexpectedForRefusal),
-                    TerminalState::Withheld { .. } => None,
+                    TerminalState::Refused { .. } | TerminalState::Withheld { .. } => None,
                 }
             } else {
                 outcome.state.mutation_evidence().map(|_evidence| {
@@ -1715,13 +1723,13 @@ impl RunSummary {
     #[inline]
     #[must_use]
     pub fn first_failure_class(&self) -> Option<FailureClass> {
-        self.outcomes.values().find_map(|outcome| {
-            if let TerminalState::Failed { failure, .. } = &outcome.state {
-                Some(failure.class())
-            } else {
-                None
-            }
-        })
+        self.outcomes
+            .values()
+            .find_map(|outcome| match &outcome.state {
+                TerminalState::Failed { failure, .. } => Some(failure.class()),
+                TerminalState::Refused { class, .. } => Some(*class),
+                TerminalState::Passed { .. } | TerminalState::Withheld { .. } => None,
+            })
     }
 
     /// The aggregate verdict, computed from the terminal states.
@@ -2979,6 +2987,14 @@ mod tests {
             }
         }
 
+        /// One pre-observation refusal in the given broad class.
+        fn refused(class: FailureClass) -> TerminalState {
+            TerminalState::Refused {
+                class,
+                detail: Diagnostic::bounded("the fixture runner refused"),
+            }
+        }
+
         /// A unit-class coverage task for the given name.
         fn coverage_task(name: &str) -> Task {
             let function = key(name);
@@ -3057,6 +3073,7 @@ mod tests {
                 },
                 uncovered(claimed()),
                 runner_failed(FailureClass::Tooling),
+                refused(FailureClass::Tooling),
                 TerminalState::Withheld {
                     reason: Withheld::Unstarted,
                 },
@@ -3129,6 +3146,7 @@ mod tests {
                 },
                 mutation_failed(mutation_observed()),
                 runner_failed(FailureClass::Tooling),
+                refused(FailureClass::Tooling),
                 TerminalState::Withheld {
                     reason: Withheld::Unstarted,
                 },
@@ -3347,7 +3365,7 @@ mod tests {
                     },
                     TaskOutcome {
                         task: task("alpha"),
-                        state: runner_failed(FailureClass::Tooling),
+                        state: refused(FailureClass::Tooling),
                     },
                 ],
             )
