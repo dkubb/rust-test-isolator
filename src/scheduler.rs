@@ -145,15 +145,24 @@ pub fn run_all_with_cancellation(
             });
         }
     });
-    let mut outcomes = collected.into_inner().unwrap_or_default();
+    let mut outcomes = into_collected(collected);
     outcomes.sort_by(|left, right| left.task.id().cmp(right.task.id()));
     outcomes
 }
 
 /// Adds one completed outcome to the shared collection.
 fn collect(collected: &Mutex<Vec<TaskOutcome>>, outcome: TaskOutcome) {
-    if let Ok(mut guard) = collected.lock() {
-        guard.push(outcome);
+    match collected.lock() {
+        Ok(mut guard) => guard.push(outcome),
+        Err(poisoned) => poisoned.into_inner().push(outcome),
+    }
+}
+
+/// Recovers every collected outcome even when a worker poisoned the lock.
+fn into_collected(collected: Mutex<Vec<TaskOutcome>>) -> Vec<TaskOutcome> {
+    match collected.into_inner() {
+        Ok(outcomes) => outcomes,
+        Err(poisoned) => poisoned.into_inner(),
     }
 }
 
@@ -202,7 +211,7 @@ fn diagnosed(failure: RunnerFailure) -> TerminalState {
     reason = "tests group by contract function after the fixtures they share"
 )]
 mod tests {
-    use super::{RunnerFailure, TaskRunner, collect, run_all};
+    use super::{RunnerFailure, TaskRunner, collect, into_collected, run_all};
     use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
     use crate::contracts::map::map_all;
     use crate::failure::FailureClass;
@@ -386,7 +395,8 @@ mod tests {
 
     mod run_all {
         use super::{
-            Fixed, Interrupting, Mutex, Ordering, Withholding, collect, plan, planned, run_all,
+            Fixed, Interrupting, Mutex, Ordering, Withholding, collect, into_collected, plan,
+            planned, run_all,
         };
         use crate::failure::FailureClass;
         use crate::model::task::{Observation, TaskFailure, TaskOutcome, TerminalState};
@@ -421,7 +431,7 @@ mod tests {
             clippy::panic,
             reason = "the fixture must poison the mutex to exercise the scheduler's refusal path"
         )]
-        fn refuses_to_collect_into_a_poisoned_outcome_set() {
+        fn retains_an_outcome_in_a_poisoned_outcome_set() {
             let plan = plan(&["alpha"], 1);
             let task = plan
                 .tasks()
@@ -449,11 +459,44 @@ mod tests {
                 },
             );
 
-            drop(
-                collected
-                    .lock()
-                    .expect_err("the fixture mutex must remain poisoned"),
-            );
+            let retained = collected
+                .lock()
+                .expect_err("the fixture mutex must remain poisoned")
+                .into_inner();
+            assert_eq!(retained.len(), 1);
+        }
+
+        #[test]
+        #[expect(
+            clippy::panic,
+            reason = "the fixture must poison the mutex to exercise terminal recovery"
+        )]
+        fn recovers_collected_outcomes_from_a_poisoned_set() {
+            let plan = plan(&["alpha"], 1);
+            let task = plan
+                .tasks()
+                .first()
+                .expect("the fixture plan must contain one task")
+                .clone();
+            let collected = Mutex::new(vec![TaskOutcome {
+                task,
+                state: TerminalState::Passed {
+                    observation: Observation::blank(),
+                },
+            }]);
+            let poisoned = thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let _guard = collected.lock().expect("the fresh mutex must lock");
+                        panic!("poison the fixture mutex");
+                    })
+                    .join()
+            });
+            assert!(poisoned.is_err());
+
+            let recovered = into_collected(collected);
+
+            assert_eq!(recovered.len(), 1);
         }
 
         #[test]
