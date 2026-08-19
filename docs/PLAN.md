@@ -518,7 +518,9 @@ coverage suppresses instrumentation
 cfgs that would change source activity. Schema V5 retains V4's sealed plan
 and exact collected outcomes across setup and collection refusals, records
 execution, postflight, cleanup, and termination independently, and fails
-indeterminate termination closed.
+indeterminate termination closed. Indeterminate termination is the outer exit
+projection, so it retains every sibling failure in JSON while always returning
+the internal failure class.
 Exact nextest filters now project the retained package, runner binary ID, and
 fully qualified test name. The real fixture duplicates one name across two
 packages and two binaries in one package, proving that package-only projection

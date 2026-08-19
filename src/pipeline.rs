@@ -4179,20 +4179,16 @@ fn render(
     };
     let verdict = summary.verdict();
     let count = summary.count();
-    let status = postflight.as_ref().map_or_else(
+    let base_status = postflight.as_ref().map_or_else(
         || {
             execution.as_ref().map_or_else(
-                || {
-                    status_after_termination(
-                        ExitStatus::of_summary(&summary, input_stability),
-                        termination,
-                    )
-                },
+                || ExitStatus::of_summary(&summary, input_stability),
                 |primary| ExitStatus::Failed(primary.class()),
             )
         },
         |source| ExitStatus::Failed(source.class()),
     );
+    let status = status_after_termination(base_status, termination);
     let mut run_evidence = Run::new(
         selector.clone(),
         RunOptions {
@@ -6468,7 +6464,7 @@ mod tests {
         }
 
         #[test]
-        fn renders_additive_v4_phases_from_a_refused_attempt() {
+        fn renders_additive_v5_phases_from_a_refused_attempt() {
             with_empty_discovery(|captured, root| {
                 let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
                 let snapshot = summary_snapshot(root, captured.snapshot().after_tree(), &owned);
@@ -6542,7 +6538,7 @@ mod tests {
 
                 assert_eq!(
                     combined.report.status,
-                    ExitStatus::Failed(FailureClass::Repository)
+                    ExitStatus::Failed(FailureClass::Internal)
                 );
                 assert!(
                     combined
