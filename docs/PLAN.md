@@ -571,7 +571,10 @@ Git command, snapshot, resolution, normalization, and source-read projections
 now retain the exact completed child and artifact. Source absence requires a
 successful root-anchored literal tree listing, and one typed per-tree/path
 cache reuses the same present, absent, or refused result through later mode
-preparation. Completed cargo-mutants initial, global, and target listings
+preparation. Later module and discovery refusals retain every successful
+source acquisition they jointly used, in causal order, including both
+conventional candidates and recorded-claim provenance. Completed
+cargo-mutants initial, global, and target listings
 likewise retain their exact request and bounded artifact through failed exits,
 parse refusals, and selection-projection refusals.
 

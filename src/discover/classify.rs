@@ -45,6 +45,7 @@
 use crate::cargo::{self, Location, ModuleIndex};
 use crate::discover::spans::{self, FileIndex, IndexedFunction};
 use crate::failure::FailureClass;
+use crate::git::blob::SourceProjectionFailure;
 use crate::model::function::CfgActivity;
 use crate::model::repository::RepositoryPath;
 use crate::model::selector::{ChangeKind, FileChange, Hunk, LineSpan};
@@ -111,6 +112,26 @@ impl Error {
             Self::Lines { .. } | Self::Unsupported { .. } | Self::MissingSource { .. } => {
                 FailureClass::Discovery
             }
+        }
+    }
+
+    /// Separates successful source acquisitions retained by a later location
+    /// refusal, or returns this ordinary classification refusal unchanged.
+    pub(crate) fn into_source_projection(self) -> Result<SourceProjectionFailure<Self>, Self> {
+        match self {
+            Self::Location { source } => match source.into_source_projection() {
+                Ok(projection) => {
+                    let (acquisitions, cause) = projection.into_parts();
+                    Ok(acquisitions.refused(Self::Location { source: cause }))
+                }
+                Err(ordinary_source) => Err(Self::Location {
+                    source: ordinary_source,
+                }),
+            },
+            ordinary @ (Self::Spans { .. }
+            | Self::Lines { .. }
+            | Self::Unsupported { .. }
+            | Self::MissingSource { .. }) => Err(ordinary),
         }
     }
 }

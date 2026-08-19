@@ -45,6 +45,7 @@ use crate::cargo::{self, ModuleIndex};
 use crate::discover::classify::{self, Skipped, byte_range};
 use crate::discover::spans::{self, FileIndex, IndexedFunction};
 use crate::failure::FailureClass;
+use crate::git::blob::SourceProjectionFailure;
 use crate::model::function::CfgActivity;
 use crate::model::repository::RepositoryPath;
 use crate::model::selector::{ChangeKind, FileChange};
@@ -109,6 +110,37 @@ impl Error {
             Self::Spans { source } => source.class(),
             Self::Hunk { source } => source.class(),
             Self::Unmapped { .. } | Self::MissingSource { .. } => FailureClass::Discovery,
+        }
+    }
+
+    /// Separates successful source acquisitions retained by a later location
+    /// refusal, or returns this ordinary mapping refusal unchanged.
+    pub(crate) fn into_source_projection(self) -> Result<SourceProjectionFailure<Self>, Self> {
+        match self {
+            Self::Location { source } => match source.into_source_projection() {
+                Ok(projection) => {
+                    let (acquisitions, cause) = projection.into_parts();
+                    Ok(acquisitions.refused(Self::Location { source: cause }))
+                }
+                Err(ordinary_source) => Err(Self::Location {
+                    source: ordinary_source,
+                }),
+            },
+            Self::Hunk { source } => match source.into_source_projection() {
+                Ok(projection) => {
+                    let (acquisitions, cause) = projection.into_parts();
+                    Ok(acquisitions.refused(Self::Hunk {
+                        source: Box::new(cause),
+                    }))
+                }
+                Err(ordinary_source) => Err(Self::Hunk {
+                    source: Box::new(ordinary_source),
+                }),
+            },
+            ordinary
+            @ (Self::Spans { .. } | Self::Unmapped { .. } | Self::MissingSource { .. }) => {
+                Err(ordinary)
+            }
         }
     }
 }

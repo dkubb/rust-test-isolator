@@ -107,6 +107,8 @@ pub struct Key(String);
 /// One fixed evidence key whose validity is closed by its variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum KnownKey {
+    /// Every exact source acquisition that jointly caused one refusal.
+    Acquisitions,
     /// The total bytes retained across generated artifacts.
     AggregateUsedBytes,
     /// One child process argument list.
@@ -335,6 +337,7 @@ impl From<KnownKey> for Key {
     )]
     fn from(known: KnownKey) -> Self {
         let text = match known {
+            KnownKey::Acquisitions => "acquisitions",
             KnownKey::AggregateUsedBytes => "aggregate_used_bytes",
             KnownKey::Arguments => "arguments",
             KnownKey::Cause => "cause",

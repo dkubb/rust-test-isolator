@@ -61,12 +61,13 @@ use crate::contracts::inventory::{self, TestInventory};
 use crate::contracts::map::{self, ContractMap, map_all};
 use crate::discover::targets::{self, Configurations, Discovery, Sources as _, discover};
 use crate::evidence::{
-    self, GitInvocationPresentation, GitProjectionPresentation, InvocationFailure,
-    PlanlessCancellationCause, PlanlessChildStage, PlanlessFailure, PlanlessGitStage,
-    PlanlessStage, Run, RunOptions, RunTermination,
+    self, GitAcquisitionPresentation, GitInvocationPresentation, GitProjectionPresentation,
+    InvocationFailure, PlanlessCancellationCause, PlanlessChildStage, PlanlessFailure,
+    PlanlessGitStage, PlanlessStage, Run, RunOptions, RunTermination,
+    SourceAcquisitionPresentation,
 };
 use crate::failure::{ExitStatus, FailureClass, InputStability};
-use crate::git::blob::{AcquiredSource, TreeSources};
+use crate::git::blob::{AcquiredSource, AcquiredSources, TreeSources};
 use crate::git::command::{
     CancellableRunner, GitCancellationFailure, GitCompletedFailure, GitCompletedSuccess,
     GitProjectionCause, ProcessRunner, Runner,
@@ -2454,6 +2455,100 @@ fn before_report_git_source_projection_with(
     RunFailure::BeforeReport(Box::new(BeforeReportFailure { primary, evidence }))
 }
 
+/// Attaches every observed acquisition that jointly caused one later source
+/// projection refusal, without fabricating evidence for unobserved seams.
+fn before_report_git_source_projections(
+    acquisitions: &AcquiredSources,
+    primary: Error,
+    fallback: PlanlessStage,
+) -> RunFailure {
+    let observed: Vec<(&AcquiredSource, &GitCompletedSuccess)> = acquisitions
+        .iter()
+        .filter_map(|acquisition| acquisition.git().map(|git| (acquisition, git)))
+        .collect();
+    match observed.as_slice() {
+        [] => before_report_refusal(fallback, primary),
+        [(_acquisition, git)] => before_report_git_source_projection(git, primary),
+        [first, second, rest @ ..] => before_report_git_source_projections_with(
+            *first,
+            *second,
+            rest,
+            primary,
+            AbsolutePath::join,
+        ),
+    }
+}
+
+/// Projects several exact successful Git source acquisitions into one bounded
+/// taskless refusal.
+fn before_report_git_source_projections_with(
+    first: (&AcquiredSource, &GitCompletedSuccess),
+    second: (&AcquiredSource, &GitCompletedSuccess),
+    rest: &[(&AcquiredSource, &GitCompletedSuccess)],
+    primary: Error,
+    project: fn(&AbsolutePath, &RepositoryPath) -> Result<AbsolutePath, RepositoryError>,
+) -> RunFailure {
+    let class = primary.class();
+    let detail = primary.to_string();
+    let evidence = (|| {
+        let first_presentation = git_acquisition_presentation(first, project)?;
+        let second_presentation = git_acquisition_presentation(second, project)?;
+        let later_presentations = rest
+            .iter()
+            .copied()
+            .map(|source| git_acquisition_presentation(source, project))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(PlanlessFailure::git_source_refusal(
+            PlanlessGitStage::Discovery,
+            GitProjectionPresentation::SourceRead,
+            first_presentation,
+            second_presentation,
+            later_presentations,
+            class,
+            &detail,
+        ))
+    })();
+    RunFailure::BeforeReport(Box::new(BeforeReportFailure { primary, evidence }))
+}
+
+/// Projects one exact successful Git source acquisition without runner
+/// authority.
+fn git_acquisition_presentation(
+    (acquisition, git): (&AcquiredSource, &GitCompletedSuccess),
+    project: fn(&AbsolutePath, &RepositoryPath) -> Result<AbsolutePath, RepositoryError>,
+) -> Result<GitAcquisitionPresentation, evidence::Error> {
+    let invocation = git.index_file().map_or_else(
+        || GitInvocationPresentation::Repository {
+            arguments: git.arguments().to_vec(),
+        },
+        |index_file| GitInvocationPresentation::Indexed {
+            index_file: index_file.to_path_buf(),
+            arguments: git.arguments().to_vec(),
+        },
+    );
+    let request = git.request();
+    project(request.stdout().root(), request.stdout().relative())
+        .map_err(|source| evidence::Error::ArtifactPath { source })
+        .map(|output| {
+            GitAcquisitionPresentation::new(
+                acquisition.path().to_string(),
+                if acquisition.text().is_some() {
+                    SourceAcquisitionPresentation::Present
+                } else {
+                    SourceAcquisitionPresentation::Absent
+                },
+                invocation,
+                evidence::ArtifactRequestPresentation::new(
+                    request.child().clone(),
+                    output,
+                    request.limit(),
+                ),
+                git.child().clone(),
+                git.artifact_total_bytes(),
+            )
+        })
+}
+
 /// Attaches capability-free pre-plan evidence from one exact Git source carrier.
 fn before_report_git(stage: PlanlessGitStage, source: GitCancellationFailure) -> RunFailure {
     before_report_git_with(stage, source, AbsolutePath::join)
@@ -3422,15 +3517,11 @@ fn discovered_for_run<'runner>(
 fn before_report_module_projection(source: CargoError) -> RunFailure {
     match source.into_source_projection() {
         Ok(projection) => {
-            let (acquisition, cause) = projection.into_parts();
+            let (acquisitions, cause) = projection.into_parts();
             let primary = Error::Workspace {
                 source: metadata::Error::Index { source: cause },
             };
-            if let Some(git) = acquisition.git() {
-                before_report_git_source_projection(git, primary)
-            } else {
-                before_report_child(PlanlessChildStage::Metadata, primary)
-            }
+            before_report_git_source_projections(&acquisitions, primary, PlanlessStage::Metadata)
         }
         Err(ordinary) => before_report_child(
             PlanlessChildStage::Metadata,
@@ -3445,13 +3536,9 @@ fn before_report_module_projection(source: CargoError) -> RunFailure {
 fn before_report_target_projection(source: targets::Error) -> RunFailure {
     match source.into_source_projection() {
         Ok(projection) => {
-            let (acquisition, cause) = projection.into_parts();
+            let (acquisitions, cause) = projection.into_parts();
             let primary = discovery_error(cause);
-            if let Some(git) = acquisition.git() {
-                before_report_git_source_projection(git, primary)
-            } else {
-                before_report_discovery(primary)
-            }
+            before_report_git_source_projections(&acquisitions, primary, PlanlessStage::Discovery)
         }
         Err(ordinary) => before_report_discovery(discovery_error(ordinary)),
     }
@@ -5527,8 +5614,8 @@ mod tests {
             Error, PrePlanCancellationCause, PrePlanGitCancellation, PrimaryFailure, RunFailure,
             before_report, before_report_child, before_report_git, before_report_git_completed,
             before_report_git_completed_with, before_report_git_source_projection,
-            before_report_git_source_projection_with, before_report_git_with,
-            before_report_module_projection, before_report_refusal,
+            before_report_git_source_projection_with, before_report_git_source_projections_with,
+            before_report_git_with, before_report_module_projection, before_report_refusal,
             before_report_target_projection, git_stage,
         };
         use crate::cargo::Error as CargoError;
@@ -5554,12 +5641,20 @@ mod tests {
             ChildRequest, ChildResult, Completion as ProcessCompletion, ProcessArtifactExecutor,
             StdoutCapture,
         };
+        use core::cell::Cell;
         use core::num::{NonZeroU64, NonZeroUsize};
         use std::fs;
         #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt as _;
         use std::path::{Path, PathBuf};
+        use std::thread_local;
         use tempfile::{tempdir, tempfile};
+
+        thread_local! {
+            /// Per-test artifact projection call count for deterministic
+            /// second- and third-acquisition refusal oracles.
+            static ARTIFACT_PROJECTION_CALLS: Cell<usize> = const { Cell::new(0) };
+        }
 
         /// A boundary that must remain unreachable after prestart cancellation.
         #[derive(Debug)]
@@ -5736,6 +5831,50 @@ mod tests {
             Err(RepositoryError::Empty {
                 domain: "Git artifact presentation",
             })
+        }
+
+        /// Resets the current test thread's deterministic projection call
+        /// count.
+        fn reset_artifact_projection_calls() {
+            ARTIFACT_PROJECTION_CALLS.set(0);
+        }
+
+        /// Projects one artifact path and refuses exactly the requested
+        /// zero-based call.
+        fn project_unless_call(
+            root: &AbsolutePath,
+            relative: &RepositoryPath,
+            refusal: usize,
+        ) -> Result<AbsolutePath, RepositoryError> {
+            let current = ARTIFACT_PROJECTION_CALLS.get();
+            ARTIFACT_PROJECTION_CALLS.set(
+                current
+                    .checked_add(1)
+                    .expect("the three-call fixture count must fit usize"),
+            );
+            if current == refusal {
+                Err(RepositoryError::Empty {
+                    domain: "Git artifact presentation",
+                })
+            } else {
+                AbsolutePath::join(root, relative)
+            }
+        }
+
+        /// Refuses the second acquisition's artifact projection.
+        fn refuse_second_artifact_path(
+            root: &AbsolutePath,
+            relative: &RepositoryPath,
+        ) -> Result<AbsolutePath, RepositoryError> {
+            project_unless_call(root, relative, 1)
+        }
+
+        /// Refuses the third acquisition's artifact projection.
+        fn refuse_third_artifact_path(
+            root: &AbsolutePath,
+            relative: &RepositoryPath,
+        ) -> Result<AbsolutePath, RepositoryError> {
+            project_unless_call(root, relative, 2)
         }
 
         /// Renders one exact source-authored Git stage refusal.
@@ -6164,6 +6303,219 @@ mod tests {
                 assert!(report.events.contains("\"projection\":\"source_read\""));
                 assert!(report.events.contains(blob));
             }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn renders_every_joint_source_acquisition_in_causal_order() {
+            let declaring_path =
+                RepositoryPath::parse("src/lib.rs").expect("the declaring path must parse");
+            let missing_path =
+                RepositoryPath::parse("src/missing.rs").expect("the missing path must parse");
+            let rooted_path =
+                RepositoryPath::parse("src/missing/mod.rs").expect("the rooted path must parse");
+            let declaring = blob::AcquiredSource::observed_for_test(
+                declaring_path,
+                Some("mod missing;".to_owned()),
+                successful_with_arguments(vec![
+                    "cat-file".to_owned(),
+                    "blob".to_owned(),
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                ]),
+            );
+            let missing = blob::AcquiredSource::observed_for_test(
+                missing_path,
+                None,
+                successful_with_arguments(vec![
+                    "ls-tree".to_owned(),
+                    "--".to_owned(),
+                    ":(top,literal)src/missing.rs".to_owned(),
+                ]),
+            );
+            let rooted = blob::AcquiredSource::observed_for_test(
+                rooted_path,
+                None,
+                successful_with_index(
+                    Some(PathBuf::from("/owned/source-index")),
+                    vec![
+                        "ls-tree".to_owned(),
+                        "--".to_owned(),
+                        ":(top,literal)src/missing/mod.rs".to_owned(),
+                    ],
+                ),
+            );
+            let mut acquisitions = blob::AcquiredSources::one(declaring);
+            acquisitions.push(missing);
+            acquisitions.push(rooted);
+            let projection = acquisitions.refused(CargoError::ModuleGraph {
+                target: "witness/lib".to_owned(),
+                detail: "missing module".to_owned(),
+            });
+            let RunFailure::BeforeReport(failure) =
+                before_report_module_projection(CargoError::SourceProjection {
+                    source: Box::new(projection),
+                })
+            else {
+                panic!("the joint source refusal must remain taskless")
+            };
+            let report = before_report(&request(), &failure, Vec::new())
+                .expect("the joint acquisition evidence must compose");
+            let event: serde_json::Value = serde_json::from_str(report.events.trim())
+                .expect("the joint acquisition event must parse");
+            let rendered_acquisitions = event
+                .pointer("/failure/acquisitions")
+                .and_then(serde_json::Value::as_array)
+                .expect("the joint acquisitions must render");
+
+            let observed: Vec<_> = rendered_acquisitions
+                .iter()
+                .map(|acquisition| {
+                    (
+                        acquisition
+                            .pointer("/file")
+                            .and_then(serde_json::Value::as_str),
+                        acquisition
+                            .pointer("/state")
+                            .and_then(serde_json::Value::as_str),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                observed,
+                [
+                    (Some("src/lib.rs"), Some("present")),
+                    (Some("src/missing.rs"), Some("absent")),
+                    (Some("src/missing/mod.rs"), Some("absent")),
+                ]
+            );
+            assert!(
+                report
+                    .events
+                    .contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            );
+            assert!(report.events.contains(":(top,literal)src/missing.rs"));
+            assert!(report.events.contains("/owned/source-index"));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn retains_joint_source_evidence_when_an_artifact_path_refuses() {
+            let first = blob::AcquiredSource::observed_for_test(
+                RepositoryPath::parse("src/lib.rs").expect("the first path must parse"),
+                Some("mod missing;".to_owned()),
+                successful_with_arguments(vec!["first".to_owned()]),
+            );
+            let second = blob::AcquiredSource::observed_for_test(
+                RepositoryPath::parse("src/missing.rs").expect("the second path must parse"),
+                None,
+                successful_with_arguments(vec!["second".to_owned()]),
+            );
+            let first_git = first.git().expect("the first source must retain Git");
+            let second_git = second.git().expect("the second source must retain Git");
+
+            let RunFailure::BeforeReport(failure) = before_report_git_source_projections_with(
+                (&first, first_git),
+                (&second, second_git),
+                &[],
+                Error::Tooling {
+                    detail: "joint projection refused".to_owned(),
+                },
+                refuse_artifact_path,
+            ) else {
+                panic!("the joint artifact refusal must remain taskless")
+            };
+
+            assert!(matches!(
+                failure.evidence,
+                Err(EvidenceError::ArtifactPath { .. })
+            ));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn retains_joint_source_evidence_when_the_second_artifact_path_refuses() {
+            reset_artifact_projection_calls();
+            let first = blob::AcquiredSource::observed_for_test(
+                RepositoryPath::parse("src/lib.rs").expect("the first path must parse"),
+                Some("mod missing;".to_owned()),
+                successful_with_arguments(vec!["first".to_owned()]),
+            );
+            let second = blob::AcquiredSource::observed_for_test(
+                RepositoryPath::parse("src/missing.rs").expect("the second path must parse"),
+                None,
+                successful_with_arguments(vec!["second".to_owned()]),
+            );
+
+            let RunFailure::BeforeReport(failure) = before_report_git_source_projections_with(
+                (
+                    &first,
+                    first.git().expect("the first source must retain Git"),
+                ),
+                (
+                    &second,
+                    second.git().expect("the second source must retain Git"),
+                ),
+                &[],
+                Error::Tooling {
+                    detail: "second projection refused".to_owned(),
+                },
+                refuse_second_artifact_path,
+            ) else {
+                panic!("the second artifact refusal must remain taskless")
+            };
+
+            assert!(matches!(
+                failure.evidence,
+                Err(EvidenceError::ArtifactPath { .. })
+            ));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn retains_joint_source_evidence_when_a_later_artifact_path_refuses() {
+            reset_artifact_projection_calls();
+            let first = blob::AcquiredSource::observed_for_test(
+                RepositoryPath::parse("src/lib.rs").expect("the first path must parse"),
+                Some("mod missing;".to_owned()),
+                successful_with_arguments(vec!["first".to_owned()]),
+            );
+            let second = blob::AcquiredSource::observed_for_test(
+                RepositoryPath::parse("src/missing.rs").expect("the second path must parse"),
+                None,
+                successful_with_arguments(vec!["second".to_owned()]),
+            );
+            let third = blob::AcquiredSource::observed_for_test(
+                RepositoryPath::parse("src/missing/mod.rs").expect("the third path must parse"),
+                None,
+                successful_with_arguments(vec!["third".to_owned()]),
+            );
+            let rest = [(
+                &third,
+                third.git().expect("the third source must retain Git"),
+            )];
+
+            let RunFailure::BeforeReport(failure) = before_report_git_source_projections_with(
+                (
+                    &first,
+                    first.git().expect("the first source must retain Git"),
+                ),
+                (
+                    &second,
+                    second.git().expect("the second source must retain Git"),
+                ),
+                &rest,
+                Error::Tooling {
+                    detail: "later projection refused".to_owned(),
+                },
+                refuse_third_artifact_path,
+            ) else {
+                panic!("the later artifact refusal must remain taskless")
+            };
+
+            assert!(matches!(
+                failure.evidence,
+                Err(EvidenceError::ArtifactPath { .. })
+            ));
         }
 
         #[test]
@@ -13386,6 +13738,9 @@ fn main() {
                     .events
                     .contains("\"projection\":\"source_read\"")
             );
+            assert!(graph_failure.report().events.contains("\"acquisitions\":["));
+            assert!(graph_failure.report().events.contains("src/lib.rs"));
+            assert!(graph_failure.report().events.contains("src/elsewhere.rs"));
         }
 
         #[test]

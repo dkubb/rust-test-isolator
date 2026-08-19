@@ -156,9 +156,29 @@ impl Error {
     pub fn into_source_projection(self) -> Result<SourceProjectionFailure<Self>, Self> {
         match self {
             Self::SourceProjection { source } => Ok(*source),
+            Self::Classify { source } => match source.into_source_projection() {
+                Ok(projection) => {
+                    let (acquisitions, cause) = projection.into_parts();
+                    Ok(acquisitions.refused(Self::Classify {
+                        source: Box::new(cause),
+                    }))
+                }
+                Err(ordinary_source) => Err(Self::Classify {
+                    source: Box::new(ordinary_source),
+                }),
+            },
+            Self::History { source } => match source.into_source_projection() {
+                Ok(projection) => {
+                    let (acquisitions, cause) = projection.into_parts();
+                    Ok(acquisitions.refused(Self::History {
+                        source: Box::new(cause),
+                    }))
+                }
+                Err(ordinary_source) => Err(Self::History {
+                    source: Box::new(ordinary_source),
+                }),
+            },
             ordinary @ (Self::SourceRead { .. }
-            | Self::Classify { .. }
-            | Self::History { .. }
             | Self::Spans { .. }
             | Self::Target { .. }
             | Self::UnconfiguredPackage { .. }) => Err(ordinary),
@@ -575,7 +595,10 @@ fn discover_with(
         }
         if let Outcome::Selected { functions, .. } = &outcome {
             for function in functions {
-                recorder(&mut collected, function, change, Side::Current)?;
+                projected(
+                    &after,
+                    recorder(&mut collected, function, change, Side::Current),
+                )?;
             }
         }
         match &outcome {
@@ -617,7 +640,10 @@ fn discover_with(
             &historical.skipped,
         );
         for function in historical.functions {
-            recorder(&mut collected, &function, change, Side::Historical)?;
+            projected(
+                &before,
+                recorder(&mut collected, &function, change, Side::Historical),
+            )?;
         }
     }
     let targets = TargetSet::from_keyed(
@@ -765,6 +791,7 @@ fn record(
 )]
 mod tests {
     mod boundary_contract {
+        use crate::cargo;
         use crate::discover::{classify, history, spans, targets};
         use crate::failure::FailureClass;
         use crate::git::blob::AcquiredSource;
@@ -776,6 +803,16 @@ mod tests {
 
         fn path() -> RepositoryPath {
             RepositoryPath::parse("src/model.rs").expect("the path must parse")
+        }
+
+        fn projected_location() -> cargo::Error {
+            let acquisition = AcquiredSource::unobserved(path(), Some("fn value() {}".to_owned()));
+            cargo::Error::SourceProjection {
+                source: Box::new(acquisition.refused(cargo::Error::ModuleGraph {
+                    target: "alpha/lib".to_owned(),
+                    detail: "ambiguous source ownership".to_owned(),
+                })),
+            }
         }
 
         #[test]
@@ -824,6 +861,107 @@ mod tests {
             let observed = (error.class(), error.source().map(ToString::to_string));
 
             assert_eq!(observed, (FailureClass::Discovery, Some(cause.to_string())));
+        }
+
+        #[test]
+        fn separates_a_classification_location_projection_through_the_target_boundary() {
+            let error = targets::Error::from(classify::Error::Location {
+                source: projected_location(),
+            });
+
+            let projection = error
+                .into_source_projection()
+                .expect("the classification location must retain its acquisition");
+
+            assert_eq!(
+                projection
+                    .acquisitions()
+                    .as_single()
+                    .expect("the classification has one acquisition")
+                    .path(),
+                &path()
+            );
+            assert!(matches!(
+                projection.cause(),
+                targets::Error::Classify { .. }
+            ));
+        }
+
+        #[test]
+        fn separates_a_mapping_location_projection_through_the_target_boundary() {
+            let error = targets::Error::from(history::Error::Location {
+                source: projected_location(),
+            });
+
+            let projection = error
+                .into_source_projection()
+                .expect("the mapping location must retain its acquisition");
+
+            assert_eq!(projection.acquisitions().iter().count(), 1);
+            assert!(matches!(projection.cause(), targets::Error::History { .. }));
+        }
+
+        #[test]
+        fn separates_a_mapping_hunk_projection() {
+            let error = history::Error::Hunk {
+                source: Box::new(classify::Error::Location {
+                    source: projected_location(),
+                }),
+            };
+
+            let projection = error
+                .into_source_projection()
+                .expect("the mapped hunk must retain its acquisition");
+
+            assert_eq!(projection.acquisitions().iter().count(), 1);
+            assert!(matches!(projection.cause(), history::Error::Hunk { .. }));
+        }
+
+        #[test]
+        fn preserves_an_ordinary_classification_location() {
+            let error = classify::Error::Location {
+                source: cargo::Error::DuplicateTarget {
+                    target: "alpha/lib".to_owned(),
+                },
+            };
+
+            let ordinary = error
+                .into_source_projection()
+                .expect_err("an unobserved classification location stays ordinary");
+
+            assert!(matches!(ordinary, classify::Error::Location { .. }));
+        }
+
+        #[test]
+        fn preserves_an_ordinary_mapping_location() {
+            let error = history::Error::Location {
+                source: cargo::Error::DuplicateTarget {
+                    target: "alpha/lib".to_owned(),
+                },
+            };
+
+            let ordinary = error
+                .into_source_projection()
+                .expect_err("an unobserved mapping location stays ordinary");
+
+            assert!(matches!(ordinary, history::Error::Location { .. }));
+        }
+
+        #[test]
+        fn preserves_an_ordinary_mapping_hunk() {
+            let error = history::Error::Hunk {
+                source: Box::new(classify::Error::Location {
+                    source: cargo::Error::DuplicateTarget {
+                        target: "alpha/lib".to_owned(),
+                    },
+                }),
+            };
+
+            let ordinary = error
+                .into_source_projection()
+                .expect_err("an unobserved mapped hunk stays ordinary");
+
+            assert!(matches!(ordinary, history::Error::Hunk { .. }));
         }
 
         proptest! {
@@ -1119,10 +1257,14 @@ mod tests {
             let projection = error
                 .into_source_projection()
                 .expect("classification must retain its exact current acquisition");
+            let acquisition = projection
+                .acquisitions()
+                .as_single()
+                .expect("current classification has one acquisition");
 
-            assert_eq!(projection.acquisition().path(), &path("src/model.rs"));
-            assert_eq!(projection.acquisition().text(), Some("fn {"));
-            assert!(projection.acquisition().git().is_none());
+            assert_eq!(acquisition.path(), &path("src/model.rs"));
+            assert_eq!(acquisition.text(), Some("fn {"));
+            assert!(acquisition.git().is_none());
             assert!(matches!(projection.cause(), Error::Classify { .. }));
         }
 
@@ -1141,10 +1283,14 @@ mod tests {
             let projection = error
                 .into_source_projection()
                 .expect("mapping must retain its exact historical acquisition");
+            let acquisition = projection
+                .acquisitions()
+                .as_single()
+                .expect("historical mapping has one acquisition");
 
-            assert_eq!(projection.acquisition().path(), &path("src/model.rs"));
-            assert_eq!(projection.acquisition().text(), Some("fn {"));
-            assert!(projection.acquisition().git().is_none());
+            assert_eq!(acquisition.path(), &path("src/model.rs"));
+            assert_eq!(acquisition.text(), Some("fn {"));
+            assert!(acquisition.git().is_none());
             assert!(matches!(projection.cause(), Error::History { .. }));
         }
 
@@ -1276,9 +1422,13 @@ mod tests {
             let projection = error
                 .into_source_projection()
                 .expect("missing current source must retain its acquisition");
+            let acquisition = projection
+                .acquisitions()
+                .as_single()
+                .expect("missing current source has one acquisition");
 
-            assert_eq!(projection.acquisition().path(), &path("src/model.rs"));
-            assert_eq!(projection.acquisition().text(), None);
+            assert_eq!(acquisition.path(), &path("src/model.rs"));
+            assert_eq!(acquisition.text(), None);
             assert!(matches!(projection.cause(), Error::Classify { .. }));
         }
 
@@ -1296,9 +1446,13 @@ mod tests {
             let projection = error
                 .into_source_projection()
                 .expect("invalid current source must retain its acquisition");
+            let acquisition = projection
+                .acquisitions()
+                .as_single()
+                .expect("invalid current source has one acquisition");
 
-            assert_eq!(projection.acquisition().path(), &path("src/model.rs"));
-            assert_eq!(projection.acquisition().text(), Some("fn {"));
+            assert_eq!(acquisition.path(), &path("src/model.rs"));
+            assert_eq!(acquisition.text(), Some("fn {"));
             assert!(matches!(projection.cause(), Error::Spans { .. }));
         }
 
@@ -1451,7 +1605,19 @@ mod tests {
             )
             .expect_err("a current recorder failure must propagate");
 
-            assert!(matches!(error, Error::UnconfiguredPackage { .. }));
+            let projection = error
+                .into_source_projection()
+                .expect("the current recorder failure must retain its acquisition");
+            let acquisition = projection
+                .acquisitions()
+                .as_single()
+                .expect("the current recorder has one acquisition");
+            assert_eq!(acquisition.path(), &path("src/model.rs"));
+            assert_eq!(acquisition.text(), Some(text.as_str()));
+            assert!(matches!(
+                projection.cause(),
+                Error::UnconfiguredPackage { .. }
+            ));
         }
 
         #[test]
@@ -1481,7 +1647,19 @@ mod tests {
             )
             .expect_err("a historical recorder failure must propagate");
 
-            assert!(matches!(error, Error::UnconfiguredPackage { .. }));
+            let projection = error
+                .into_source_projection()
+                .expect("the historical recorder failure must retain its acquisition");
+            let acquisition = projection
+                .acquisitions()
+                .as_single()
+                .expect("the historical recorder has one acquisition");
+            assert_eq!(acquisition.path(), &path("src/model.rs"));
+            assert_eq!(acquisition.text(), Some(text.as_str()));
+            assert!(matches!(
+                projection.cause(),
+                Error::UnconfiguredPackage { .. }
+            ));
         }
 
         #[test]

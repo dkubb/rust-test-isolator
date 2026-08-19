@@ -639,6 +639,88 @@ impl GitProjectionPresentation {
     }
 }
 
+/// Whether one successful Git acquisition returned source bytes or proved
+/// the exact path absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceAcquisitionPresentation {
+    /// Git returned one UTF-8 source blob.
+    Present,
+    /// Git proved the exact source path absent.
+    Absent,
+}
+
+impl SourceAcquisitionPresentation {
+    /// The stable V7 source-state name.
+    #[inline]
+    #[must_use]
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Present => "present",
+            Self::Absent => "absent",
+        }
+    }
+}
+
+/// One exact successful Git source acquisition stripped of runner authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GitAcquisitionPresentation {
+    /// The exact repository-relative source path.
+    file: String,
+    /// Whether acquisition returned bytes or proved absence.
+    state: SourceAcquisitionPresentation,
+    /// The logical repository or indexed invocation.
+    invocation: GitInvocationPresentation,
+    /// The request stripped of affine authority.
+    request: ArtifactRequestPresentation,
+    /// The completed child's bounded result.
+    child: ChildResult,
+    /// The complete artifact byte count.
+    written_bytes: u64,
+}
+
+impl GitAcquisitionPresentation {
+    /// Binds one exact observed source acquisition for taskless evidence.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(
+        file: String,
+        state: SourceAcquisitionPresentation,
+        invocation: GitInvocationPresentation,
+        request: ArtifactRequestPresentation,
+        child: ChildResult,
+        written_bytes: u64,
+    ) -> Self {
+        Self {
+            file,
+            state,
+            invocation,
+            request,
+            child,
+            written_bytes,
+        }
+    }
+}
+
+/// At least two exact acquisitions that jointly caused one source refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlanlessGitAcquisitions {
+    /// The first acquisition in causal order.
+    first: GitAcquisitionPresentation,
+    /// The required second acquisition.
+    second: GitAcquisitionPresentation,
+    /// Every later acquisition in causal order.
+    rest: Vec<GitAcquisitionPresentation>,
+}
+
+impl PlanlessGitAcquisitions {
+    /// Iterates every acquisition in causal order.
+    fn iter(&self) -> impl Iterator<Item = &GitAcquisitionPresentation> {
+        [&self.first, &self.second]
+            .into_iter()
+            .chain(self.rest.iter())
+    }
+}
+
 /// The three constructively valid Git cancellation transitions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PlanlessGitState {
@@ -764,6 +846,20 @@ enum PlanlessFailureKind {
         child: ChildResult,
         /// The complete artifact byte count.
         written_bytes: u64,
+    },
+    /// Several successful Git source acquisitions jointly caused one later
+    /// source-owned projection refusal.
+    GitSourceRefusal {
+        /// The exact pre-plan Git phase.
+        stage: PlanlessGitStage,
+        /// The source-owned projection that rejected the acquisitions.
+        projection: GitProjectionPresentation,
+        /// Every exact acquisition in causal order; at least two are required.
+        acquisitions: Box<PlanlessGitAcquisitions>,
+        /// The public failure class.
+        class: FailureClass,
+        /// The bounded human diagnostic.
+        detail: Diagnostic,
     },
     /// Mutation listing cancellation with bounded artifact presentation.
     ListingCancellation {
@@ -985,6 +1081,32 @@ impl PlanlessFailure {
         })
     }
 
+    /// Constructs one completed Git refusal jointly caused by at least two
+    /// exact source acquisitions.
+    #[inline]
+    #[must_use]
+    pub(crate) fn git_source_refusal(
+        stage: PlanlessGitStage,
+        projection: GitProjectionPresentation,
+        first: GitAcquisitionPresentation,
+        second: GitAcquisitionPresentation,
+        rest: Vec<GitAcquisitionPresentation>,
+        class: FailureClass,
+        detail: &str,
+    ) -> Self {
+        Self(PlanlessFailureKind::GitSourceRefusal {
+            stage,
+            projection,
+            acquisitions: Box::new(PlanlessGitAcquisitions {
+                first,
+                second,
+                rest,
+            }),
+            class,
+            detail: Diagnostic::bounded(detail),
+        })
+    }
+
     /// Constructs one before-start listing cancellation from lifecycle evidence.
     #[inline]
     #[must_use]
@@ -1149,6 +1271,7 @@ impl PlanlessFailure {
             PlanlessFailureKind::Refusal { .. }
             | PlanlessFailureKind::ChildRefusal { .. }
             | PlanlessFailureKind::GitRefusal { .. }
+            | PlanlessFailureKind::GitSourceRefusal { .. }
             | PlanlessFailureKind::ListingRefusal { .. } => PlanlessCause::Open,
             PlanlessFailureKind::ChildCancellation { cause, .. }
             | PlanlessFailureKind::GitCancellation { cause, .. }
@@ -1933,6 +2056,33 @@ fn planless_failure(failure: &PlanlessFailure) -> Value {
             (KnownKey::Child.into(), child_result(child)),
             (KnownKey::WrittenBytes.into(), Value::Number(*written_bytes)),
         ],
+        PlanlessFailureKind::GitSourceRefusal {
+            stage,
+            projection,
+            acquisitions,
+            class,
+            detail,
+        } => vec![
+            (KnownKey::Kind.into(), Value::Text("git_refusal".to_owned())),
+            (KnownKey::Stage.into(), Value::Text(stage.name().to_owned())),
+            (
+                KnownKey::Cause.into(),
+                Value::Text(PlanlessCause::Open.name().to_owned()),
+            ),
+            (KnownKey::Class.into(), Value::Text(class.name().to_owned())),
+            (
+                KnownKey::Detail.into(),
+                Value::Text(detail.text().to_owned()),
+            ),
+            (
+                KnownKey::Projection.into(),
+                Value::Text(projection.name().to_owned()),
+            ),
+            (
+                KnownKey::Acquisitions.into(),
+                Value::Array(acquisitions.iter().map(git_acquisition).collect()),
+            ),
+        ],
         PlanlessFailureKind::ListingCancellation {
             listing,
             request,
@@ -2115,6 +2265,30 @@ fn artifact_request(request: &ArtifactRequestPresentation) -> Value {
         (
             KnownKey::LimitBytes.into(),
             Value::Number(request.limit.get()),
+        ),
+    ]))
+}
+
+/// One exact successful source acquisition without runner authority.
+fn git_acquisition(acquisition: &GitAcquisitionPresentation) -> Value {
+    Value::Object(Object::from_known(vec![
+        (KnownKey::File.into(), Value::Text(acquisition.file.clone())),
+        (
+            KnownKey::State.into(),
+            Value::Text(acquisition.state.name().to_owned()),
+        ),
+        (
+            KnownKey::Invocation.into(),
+            git_invocation(&acquisition.invocation),
+        ),
+        (
+            KnownKey::Request.into(),
+            artifact_request(&acquisition.request),
+        ),
+        (KnownKey::Child.into(), child_result(&acquisition.child)),
+        (
+            KnownKey::WrittenBytes.into(),
+            Value::Number(acquisition.written_bytes),
         ),
     ]))
 }

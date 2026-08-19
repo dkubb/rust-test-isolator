@@ -55,7 +55,7 @@ pub mod metadata;
 pub mod configuration;
 
 use crate::failure::FailureClass;
-use crate::git::blob::{AcquiredSource, SourceProjectionFailure};
+use crate::git::blob::{AcquiredSource, AcquiredSources, SourceProjectionFailure};
 use crate::model::function::{CargoTarget, Identifier, ModulePath, PackageName};
 use crate::model::repository::{PathSegment, RepositoryPath};
 use crate::source::config::{self, Activity, Configuration, attributes_activity};
@@ -265,6 +265,9 @@ pub struct ModuleIndex {
     /// Exact source-file claims. Metadata contributes only target
     /// roots; explicit module-graph resolution contributes descendants.
     claims: BTreeMap<RepositoryPath, Vec<Location>>,
+    /// Successful source acquisitions that proved each exact claim.
+    /// Metadata-only roots have no entry until a source graph is resolved.
+    provenance: BTreeMap<RepositoryPath, AcquiredSources>,
 }
 
 impl ModuleIndex {
@@ -285,19 +288,23 @@ impl ModuleIndex {
             }
         }
         let mut claims = BTreeMap::new();
+        let mut provenance = BTreeMap::new();
         for source in keyed.values() {
             claim(
                 &mut claims,
+                &mut provenance,
                 source.root.clone(),
                 Location {
                     target: source.target.clone(),
                     module: ModulePath::default(),
                 },
+                None,
             );
         }
         Ok(Self {
             targets: keyed,
             claims,
+            provenance,
         })
     }
 
@@ -348,6 +355,7 @@ impl ModuleIndex {
     ) -> Result<Self, Error> {
         let mut index = Self::new(targets)?;
         let mut claims = index.claims.clone();
+        let mut provenance = index.provenance.clone();
         for source in index.targets.values() {
             let target = source.target.to_string();
             let configured =
@@ -361,15 +369,30 @@ impl ModuleIndex {
             if let Some(acquisition) = before(&source.root)
                 && acquisition.text().is_some()
             {
-                resolve_graph(source, &acquisition, before, configured, &mut claims)?;
+                resolve_graph(
+                    source,
+                    &acquisition,
+                    before,
+                    configured,
+                    &mut claims,
+                    &mut provenance,
+                )?;
             }
             let acquisition = after(&source.root).ok_or_else(|| Error::ModuleGraph {
                 target: target.clone(),
                 detail: format!("current root {} has no UTF-8 source", source.root),
             })?;
-            resolve_graph(source, &acquisition, after, configured, &mut claims)?;
+            resolve_graph(
+                source,
+                &acquisition,
+                after,
+                configured,
+                &mut claims,
+                &mut provenance,
+            )?;
         }
         index.claims = claims;
+        index.provenance = provenance;
         Ok(index)
     }
 
@@ -395,12 +418,18 @@ impl ModuleIndex {
             return Ok(None);
         };
         let [location] = found.as_slice() else {
-            return Err(Error::AmbiguousPath {
+            let cause = Error::AmbiguousPath {
                 path: path.clone(),
                 candidates: found
                     .iter()
                     .map(|location| location.target.to_string())
                     .collect(),
+            };
+            return Err(match self.provenance.get(path) {
+                Some(acquisitions) => Error::SourceProjection {
+                    source: Box::new(acquisitions.clone().refused(cause)),
+                },
+                None => cause,
             });
         };
         Ok(Some(location.clone()))
@@ -426,6 +455,7 @@ fn resolve_graph(
     read: &SourceReader<'_>,
     configuration: &Configuration,
     claims: &mut BTreeMap<RepositoryPath, Vec<Location>>,
+    provenance: &mut BTreeMap<RepositoryPath, AcquiredSources>,
 ) -> Result<(), Error> {
     let target = source.target.to_string();
     let text = acquisition.text().ok_or_else(|| {
@@ -448,16 +478,23 @@ fn resolve_graph(
     })?;
     claim(
         claims,
+        provenance,
         source.root.clone(),
         Location {
             target: source.target.clone(),
             module: ModulePath::default(),
         },
+        Some(acquisition),
     );
     let attributed = ModuleBase::parent(&source.root);
-    let conventional = source.module_base().ok_or_else(|| Error::ModuleGraph {
-        target,
-        detail: format!("root {} has no module directory", source.root),
+    let conventional = source.module_base().ok_or_else(|| {
+        projected(
+            acquisition.clone(),
+            Error::ModuleGraph {
+                target,
+                detail: format!("root {} has no module directory", source.root),
+            },
+        )
     })?;
     let directories = ModuleDirectories {
         conventional,
@@ -468,9 +505,11 @@ fn resolve_graph(
         &parsed.items,
         &directories,
         &[],
+        acquisition,
         read,
         configuration,
         claims,
+        provenance,
     )
 }
 
@@ -484,46 +523,62 @@ struct ModuleDirectories {
 }
 
 /// Walks explicit module declarations below one declaring module.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "module traversal carries its target, source, logical bases, readers, configuration, claims, and provenance"
+)]
 fn walk_modules(
     source: &SourceTarget,
     items: &[Item],
     directories: &ModuleDirectories,
     module: &[Identifier],
+    acquisition: &AcquiredSource,
     read: &SourceReader<'_>,
     configuration: &Configuration,
     claims: &mut BTreeMap<RepositoryPath, Vec<Location>>,
+    provenance: &mut BTreeMap<RepositoryPath, AcquiredSources>,
 ) -> Result<(), Error> {
     for item in items {
         let Item::Mod(declaration) = item else {
             continue;
         };
-        let overridden = path_override(source, declaration, configuration)?;
+        let overridden = path_override(source, declaration, configuration)
+            .map_err(|cause| projected(acquisition.clone(), cause))?;
         let activity =
             attributes_activity(&declaration.attrs, configuration).map_err(|failure| {
-                graph_error(
-                    source,
-                    format!(
-                        "module {} has an unusable gate: {failure}",
-                        declaration.ident
+                projected(
+                    acquisition.clone(),
+                    graph_error(
+                        source,
+                        format!(
+                            "module {} has an unusable gate: {failure}",
+                            declaration.ident
+                        ),
                     ),
                 )
             })?;
         match activity {
             Activity::Inactive => continue,
             Activity::Unknown => {
-                return Err(graph_error(
-                    source,
-                    format!("module {} has an undecidable gate", declaration.ident),
+                return Err(projected(
+                    acquisition.clone(),
+                    graph_error(
+                        source,
+                        format!("module {} has an undecidable gate", declaration.ident),
+                    ),
                 ));
             }
             Activity::Active => {}
         }
         let identifier = Identifier::parse(&declaration.ident.to_string()).map_err(|failure| {
-            graph_error(
-                source,
-                format!(
-                    "module {} has an unusable identity: {failure}",
-                    declaration.ident
+            projected(
+                acquisition.clone(),
+                graph_error(
+                    source,
+                    format!(
+                        "module {} has an unusable identity: {failure}",
+                        declaration.ident
+                    ),
                 ),
             )
         })?;
@@ -531,10 +586,13 @@ fn walk_modules(
         nested.push(identifier);
         match &declaration.content {
             Some((_brace, nested_items)) => {
-                let nested_directory = overridden.as_deref().map_or_else(
-                    || joined(&directories.conventional, &declaration.ident.to_string()),
-                    |path| resolve_path(&directories.attributed, path),
-                )?;
+                let nested_directory = overridden
+                    .as_deref()
+                    .map_or_else(
+                        || joined(&directories.conventional, &declaration.ident.to_string()),
+                        |path| resolve_path(&directories.attributed, path),
+                    )
+                    .map_err(|cause| projected(acquisition.clone(), cause))?;
                 let nested_directories = ModuleDirectories {
                     conventional: ModuleBase::Directory(nested_directory.clone()),
                     attributed: ModuleBase::Directory(nested_directory),
@@ -544,9 +602,11 @@ fn walk_modules(
                     nested_items,
                     &nested_directories,
                     &nested,
+                    acquisition,
                     read,
                     configuration,
                     claims,
+                    provenance,
                 )?;
             }
             None => resolve_external(
@@ -554,9 +614,11 @@ fn walk_modules(
                 declaration,
                 directories,
                 &nested,
+                acquisition,
                 read,
                 configuration,
                 claims,
+                provenance,
                 overridden.as_deref(),
             )?,
         }
@@ -687,18 +749,25 @@ fn path_value(source: &SourceTarget, declaration: &ItemMod, meta: &Meta) -> Resu
     clippy::single_call_fn,
     reason = "the walker delegates out-of-file declarations to one focused resolver"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "external resolution keeps path choice, exact acquisition, parsing, claim, and recursive traversal in one causal sequence"
+)]
 fn resolve_external(
     source: &SourceTarget,
     declaration: &ItemMod,
     directories: &ModuleDirectories,
     module: &[Identifier],
+    declaring: &AcquiredSource,
     read: &SourceReader<'_>,
     configuration: &Configuration,
     claims: &mut BTreeMap<RepositoryPath, Vec<Location>>,
+    provenance: &mut BTreeMap<RepositoryPath, AcquiredSources>,
     overridden: Option<&str>,
 ) -> Result<(), Error> {
     let (path, acquisition, text) = if let Some(value) = overridden {
-        let path = resolve_path(&directories.attributed, value)?;
+        let path = resolve_path(&directories.attributed, value)
+            .map_err(|cause| projected(declaring.clone(), cause))?;
         let acquisition = read(&path).ok_or_else(|| {
             graph_error(
                 source,
@@ -706,47 +775,60 @@ fn resolve_external(
             )
         })?;
         let Some(text) = acquisition.text().map(str::to_owned) else {
-            return Err(projected(
-                acquisition,
-                graph_error(
+            let mut acquisitions = AcquiredSources::one(declaring.clone());
+            acquisitions.push(acquisition);
+            return Err(Error::SourceProjection {
+                source: Box::new(acquisitions.refused(graph_error(
                     source,
                     format!("module {} does not resolve to {path}", declaration.ident),
-                ),
-            ));
+                ))),
+            });
         };
         (path, acquisition, text)
     } else {
-        let nested_directory = joined(&directories.conventional, &declaration.ident.to_string())?;
+        let nested_directory = joined(&directories.conventional, &declaration.ident.to_string())
+            .map_err(|cause| projected(declaring.clone(), cause))?;
         let flat = joined(
             &directories.conventional,
             &format!("{}.rs", declaration.ident),
-        )?;
-        let rooted = joined(&ModuleBase::Directory(nested_directory), "mod.rs")?;
-        let flat_source = read(&flat).and_then(|acquisition| {
-            let text = acquisition.text()?.to_owned();
-            Some((acquisition, text))
-        });
-        let rooted_source = read(&rooted).and_then(|acquisition| {
-            let text = acquisition.text()?.to_owned();
-            Some((acquisition, text))
-        });
+        )
+        .map_err(|cause| projected(declaring.clone(), cause))?;
+        let rooted = joined(&ModuleBase::Directory(nested_directory), "mod.rs")
+            .map_err(|cause| projected(declaring.clone(), cause))?;
+        let flat_source = read(&flat);
+        let rooted_source = read(&rooted);
         match (flat_source, rooted_source) {
-            (None, None) => {
+            (Some(flat_acquisition), Some(rooted_acquisition)) => match (
+                flat_acquisition.text().map(str::to_owned),
+                rooted_acquisition.text().map(str::to_owned),
+            ) {
+                (Some(text), None) => (flat, flat_acquisition, text),
+                (None, Some(text)) => (rooted, rooted_acquisition, text),
+                (flat_text, _rooted_text) => {
+                    let relation = if flat_text.is_some() {
+                        "both"
+                    } else {
+                        "neither"
+                    };
+                    let mut acquisitions = AcquiredSources::one(declaring.clone());
+                    acquisitions.push(flat_acquisition);
+                    acquisitions.push(rooted_acquisition);
+                    return Err(Error::SourceProjection {
+                        source: Box::new(acquisitions.refused(graph_error(
+                            source,
+                            format!(
+                                "module {} resolves to {relation} {flat} and {rooted}",
+                                declaration.ident
+                            ),
+                        ))),
+                    });
+                }
+            },
+            (None, _) | (_, None) => {
                 return Err(graph_error(
                     source,
                     format!(
                         "module {} resolves to neither {flat} nor {rooted}",
-                        declaration.ident
-                    ),
-                ));
-            }
-            (Some((acquisition, text)), None) => (flat, acquisition, text),
-            (None, Some((acquisition, text))) => (rooted, acquisition, text),
-            (Some(_), Some(_)) => {
-                return Err(graph_error(
-                    source,
-                    format!(
-                        "module {} resolves to both {flat} and {rooted}",
                         declaration.ident
                     ),
                 ));
@@ -770,14 +852,17 @@ fn resolve_external(
     })?;
     claim(
         claims,
+        provenance,
         path.clone(),
         Location {
             target: source.target.clone(),
             module: logical,
         },
+        Some(&acquisition),
     );
     let attributed = ModuleBase::parent(&path);
-    let conventional = child_module_directory(&path, &attributed, &declaration.ident.to_string())?;
+    let conventional = child_module_directory(&path, &attributed, &declaration.ident.to_string())
+        .map_err(|cause| projected(acquisition.clone(), cause))?;
     let nested_directories = ModuleDirectories {
         conventional,
         attributed,
@@ -787,9 +872,11 @@ fn resolve_external(
         &parsed.items,
         &nested_directories,
         module,
+        &acquisition,
         read,
         configuration,
         claims,
+        provenance,
     )
 }
 
@@ -857,13 +944,23 @@ fn joined(directory: &ModuleBase, component: &str) -> Result<RepositoryPath, Err
 /// Records one target claim exactly once across both source sides.
 fn claim(
     claims: &mut BTreeMap<RepositoryPath, Vec<Location>>,
+    provenance: &mut BTreeMap<RepositoryPath, AcquiredSources>,
     path: RepositoryPath,
     location: Location,
+    acquisition: Option<&AcquiredSource>,
 ) {
-    let owners = claims.entry(path).or_default();
+    let owners = claims.entry(path.clone()).or_default();
     if !owners.contains(&location) {
         owners.push(location);
         owners.sort();
+    }
+    if let Some(acquired) = acquisition {
+        match provenance.get_mut(&path) {
+            Some(retained) => retained.push(acquired.clone()),
+            None => {
+                provenance.insert(path, AcquiredSources::one(acquired.clone()));
+            }
+        }
     }
 }
 
@@ -1019,6 +1116,10 @@ mod tests {
 
     mod locate {
         use super::{TargetKind, graph, library, path, resolved, source};
+        use crate::git::blob::AcquiredSource;
+        use crate::model::function::PackageName;
+        use crate::model::repository::RepositoryPath;
+        use crate::source::config::Configuration;
 
         #[test]
         fn places_the_root_file_at_the_root_module() {
@@ -1120,6 +1221,52 @@ mod tests {
                 .expect("the binary must claim the module");
             assert_eq!(location.target.name.text(), "tool");
             assert_eq!(location.module.to_string(), "helper");
+        }
+
+        #[test]
+        fn ambiguous_claim_retains_every_distinct_acquisition() {
+            let configuration =
+                Configuration::new(&["unix"], &[], &[]).expect("the configuration must build");
+            let before = |source_path: &RepositoryPath| {
+                Some(AcquiredSource::unobserved(
+                    source_path.clone(),
+                    Some("pub fn before() {}".to_owned()),
+                ))
+            };
+            let after = |source_path: &RepositoryPath| {
+                Some(AcquiredSource::unobserved(
+                    source_path.clone(),
+                    Some("pub fn after() {}".to_owned()),
+                ))
+            };
+            let configured = |_package: &PackageName| Some(&configuration);
+            let index = super::super::ModuleIndex::from_acquired_sources(
+                vec![
+                    source("first", TargetKind::Library, "src/lib.rs"),
+                    source("second", TargetKind::Library, "src/lib.rs"),
+                ],
+                &before,
+                &after,
+                &configured,
+            )
+            .expect("distinct targets may jointly claim one source");
+
+            let error = index
+                .locate(&path("src/lib.rs"))
+                .expect_err("the ambiguous source must refuse");
+            let projection = error
+                .into_source_projection()
+                .expect("the ambiguity must retain its acquisitions");
+            let texts: Vec<_> = projection
+                .acquisitions()
+                .iter()
+                .map(|acquisition| acquisition.text())
+                .collect();
+
+            assert_eq!(
+                texts,
+                [Some("pub fn before() {}"), Some("pub fn after() {}")]
+            );
         }
     }
 
@@ -1272,8 +1419,12 @@ mod tests {
             let projection = error
                 .into_source_projection()
                 .expect("the malformed root must retain its acquisition");
-            assert_eq!(projection.acquisition().path(), &path("src/lib.rs"));
-            assert_eq!(projection.acquisition().text(), Some("fn {"));
+            let acquisition = projection
+                .acquisitions()
+                .as_single()
+                .expect("a root parse refusal has one acquisition");
+            assert_eq!(acquisition.path(), &path("src/lib.rs"));
+            assert_eq!(acquisition.text(), Some("fn {"));
             assert!(matches!(projection.cause(), Error::ModuleGraph { .. }));
         }
 
@@ -1301,10 +1452,14 @@ mod tests {
             let projection = error
                 .into_source_projection()
                 .expect("the malformed external module must retain its acquisition");
+            let acquisition = projection
+                .acquisitions()
+                .as_single()
+                .expect("an external parse refusal has one acquisition");
 
-            assert_eq!(projection.acquisition().path(), &path("src/child.rs"));
-            assert_eq!(projection.acquisition().text(), Some("fn {"));
-            assert!(projection.acquisition().git().is_none());
+            assert_eq!(acquisition.path(), &path("src/child.rs"));
+            assert_eq!(acquisition.text(), Some("fn {"));
+            assert!(acquisition.git().is_none());
             assert!(matches!(projection.cause(), Error::ModuleGraph { .. }));
         }
 
@@ -1337,6 +1492,31 @@ mod tests {
                 }
             );
             assert!(error.source().is_none());
+        }
+
+        #[test]
+        fn retains_a_conventional_candidate_boundary_refusal_as_an_ordinary_error() {
+            let root = path("src/lib.rs");
+            let target = source("alpha", TargetKind::Library, "src/lib.rs");
+            let configuration =
+                Configuration::new(&["unix"], &[], &[]).expect("the configuration must build");
+            let before = |_path: &RepositoryPath| None;
+            let after = |candidate: &RepositoryPath| match candidate.to_string().as_str() {
+                "src/lib.rs" => Some(AcquiredSource::unobserved(
+                    root.clone(),
+                    Some("mod child;".to_owned()),
+                )),
+                "src/child.rs" => None,
+                _ => Some(AcquiredSource::unobserved(candidate.clone(), None)),
+            };
+            let configured = |_package: &PackageName| Some(&configuration);
+
+            let error =
+                ModuleIndex::from_acquired_sources(vec![target], &before, &after, &configured)
+                    .expect_err("an unobserved candidate must refuse uniqueness");
+
+            assert!(matches!(error, Error::ModuleGraph { .. }));
+            assert!(error.to_string().contains("resolves to neither"));
         }
 
         #[test]
@@ -1536,8 +1716,52 @@ mod tests {
                 ("src/main.rs", "fn main() {}"),
             ])
             .expect_err("an unresolved declaration must refuse");
+            let projection = error
+                .into_source_projection()
+                .expect("the unresolved module must retain every acquisition");
+            let paths: Vec<_> = projection
+                .acquisitions()
+                .iter()
+                .map(|acquisition| acquisition.path().to_string())
+                .collect();
 
-            assert!(error.to_string().contains("resolves to neither"));
+            assert!(
+                projection
+                    .cause()
+                    .to_string()
+                    .contains("resolves to neither")
+            );
+            assert_eq!(
+                paths,
+                ["src/lib.rs", "src/missing.rs", "src/missing/mod.rs"]
+            );
+        }
+
+        #[test]
+        fn retains_the_external_declarer_and_candidates_for_a_nested_refusal() {
+            let error = graph(&[
+                ("src/lib.rs", "mod outer;"),
+                ("src/main.rs", "fn main() {}"),
+                ("src/outer.rs", "mod missing;"),
+            ])
+            .expect_err("an unresolved external descendant must refuse");
+            let projection = error
+                .into_source_projection()
+                .expect("the nested refusal must retain exact acquisitions");
+            let paths: Vec<_> = projection
+                .acquisitions()
+                .iter()
+                .map(|acquisition| acquisition.path().to_string())
+                .collect();
+
+            assert_eq!(
+                paths,
+                [
+                    "src/outer.rs",
+                    "src/outer/missing.rs",
+                    "src/outer/missing/mod.rs",
+                ]
+            );
         }
 
         #[test]
@@ -1642,7 +1866,23 @@ mod tests {
                 ("src/main.rs", "fn main() {}"),
             ])
             .expect_err("an unsupported gate must refuse");
-            assert!(unusable.to_string().contains("unusable gate"));
+            let unusable_projection = unusable
+                .into_source_projection()
+                .expect("the gate refusal must retain its declaring source");
+            assert!(
+                unusable_projection
+                    .cause()
+                    .to_string()
+                    .contains("unusable gate")
+            );
+            assert_eq!(
+                unusable_projection
+                    .acquisitions()
+                    .as_single()
+                    .expect("the gate has one declaring source")
+                    .path(),
+                &path("src/lib.rs")
+            );
 
             let unknown = graph(&[
                 ("src/lib.rs", "#[cfg(custom)] mod shared;"),
@@ -1741,7 +1981,24 @@ mod tests {
                 ("src/shared/mod.rs", "pub fn rooted() {}"),
             ])
             .expect_err("two conventional sources must refuse");
-            assert!(ambiguous.to_string().contains("resolves to both"));
+            let ambiguous_projection = ambiguous
+                .into_source_projection()
+                .expect("ambiguity must retain the declarer and both candidates");
+            let ambiguous_paths: Vec<_> = ambiguous_projection
+                .acquisitions()
+                .iter()
+                .map(|acquisition| acquisition.path().to_string())
+                .collect();
+            assert!(
+                ambiguous_projection
+                    .cause()
+                    .to_string()
+                    .contains("resolves to both")
+            );
+            assert_eq!(
+                ambiguous_paths,
+                ["src/lib.rs", "src/shared.rs", "src/shared/mod.rs"]
+            );
 
             let malformed = graph(&[
                 ("src/lib.rs", "mod shared;"),
@@ -2005,6 +2262,18 @@ mod proptests {
         module_graph_with_text(value, declaration, module_path, "pub fn value() {}")
     }
 
+    /// Whether one generated graph refusal is the expected module-graph cause,
+    /// with or without successful acquisition evidence.
+    fn module_graph_refusal(result: &Result<ModuleIndex, Error>) -> bool {
+        match result {
+            Err(Error::ModuleGraph { .. }) => true,
+            Err(Error::SourceProjection { source }) => {
+                matches!(source.cause(), Error::ModuleGraph { .. })
+            }
+            Ok(_) | Err(Error::DuplicateTarget { .. } | Error::AmbiguousPath { .. }) => false,
+        }
+    }
+
     mod from_sources {
         use super::*;
 
@@ -2071,6 +2340,7 @@ mod proptests {
                 let declaration = format!(
                     "#[path = \"missing.rs\"] mod {module};"
                 );
+                let expected_declaration = declaration.clone();
                 let expected_path = RepositoryPath::parse("src/bin/missing.rs")
                     .expect("the missing path must parse");
 
@@ -2079,9 +2349,23 @@ mod proptests {
                     .expect_err("a missing explicit module source must refuse")
                     .into_source_projection()
                     .expect("the missing module must retain its acquisition");
+                let observed: Vec<_> = projection
+                    .acquisitions()
+                    .iter()
+                    .map(|acquisition| (acquisition.path().clone(), acquisition.text()))
+                    .collect();
 
-                prop_assert_eq!(projection.acquisition().path(), &expected_path);
-                prop_assert_eq!(projection.acquisition().text(), None);
+                prop_assert_eq!(
+                    observed,
+                    vec![
+                        (
+                            RepositoryPath::parse(&format!("src/bin/tool{value}.rs"))
+                                .expect("the declaring path must parse"),
+                            Some(expected_declaration.as_str()),
+                        ),
+                        (expected_path, None),
+                    ]
+                );
                 prop_assert!(matches!(projection.cause(), Error::ModuleGraph { .. }),
                     "a missing explicit module source must retain its graph refusal");
             }
@@ -2101,10 +2385,14 @@ mod proptests {
                     .expect_err("a malformed root source must refuse")
                     .into_source_projection()
                     .expect("the malformed root must retain its acquisition");
+                let acquisition = projection
+                    .acquisitions()
+                    .as_single()
+                    .expect("a root parse refusal has one acquisition");
 
-                prop_assert_eq!(projection.acquisition().path(), &expected_path);
+                prop_assert_eq!(acquisition.path(), &expected_path);
                 prop_assert_eq!(
-                    projection.acquisition().text(),
+                    acquisition.text(),
                     Some(expected_text.as_str())
                 );
                 prop_assert!(matches!(projection.cause(), Error::ModuleGraph { .. }),
@@ -2150,7 +2438,7 @@ mod proptests {
 
                 let result = source_graph(target, source, BTreeMap::new());
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "a non-Rust root source must refuse");
             }
 
@@ -2172,7 +2460,7 @@ mod proptests {
                     &configured,
                 );
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "a missing package configuration must refuse");
             }
 
@@ -2221,9 +2509,13 @@ mod proptests {
                     .expect_err("a malformed historical root must refuse")
                     .into_source_projection()
                     .expect("the historical root must retain its acquisition");
+                let acquisition = projection
+                    .acquisitions()
+                    .as_single()
+                    .expect("a historical root parse refusal has one acquisition");
 
-                prop_assert_eq!(projection.acquisition().path(), &expected_path);
-                prop_assert_eq!(projection.acquisition().text(), Some("fn {"));
+                prop_assert_eq!(acquisition.path(), &expected_path);
+                prop_assert_eq!(acquisition.text(), Some("fn {"));
                 prop_assert!(matches!(projection.cause(), Error::ModuleGraph { .. }),
                     "a malformed historical root must retain its graph refusal");
             }
@@ -2275,9 +2567,13 @@ mod proptests {
                     .expect_err("a missing current root must refuse")
                     .into_source_projection()
                     .expect("the missing current root must retain its acquisition");
+                let acquisition = projection
+                    .acquisitions()
+                    .as_single()
+                    .expect("a missing current root has one acquisition");
 
-                prop_assert_eq!(projection.acquisition().path(), &expected_path);
-                prop_assert_eq!(projection.acquisition().text(), None);
+                prop_assert_eq!(acquisition.path(), &expected_path);
+                prop_assert_eq!(acquisition.text(), None);
                 prop_assert!(matches!(projection.cause(), Error::ModuleGraph { .. }),
                     "a missing current root must retain its graph refusal");
             }
@@ -2292,7 +2588,7 @@ mod proptests {
 
                 let result = source_graph(target, declaration, BTreeMap::new());
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "an unusable module gate must refuse");
             }
 
@@ -2319,7 +2615,7 @@ mod proptests {
 
                 let result = source_graph(target, declaration, BTreeMap::new());
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "an unknown module gate must refuse");
             }
 
@@ -2333,7 +2629,7 @@ mod proptests {
 
                 let result = source_graph(target, declaration, BTreeMap::new());
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "a raw module identity outside the model grammar must refuse");
             }
 
@@ -2355,7 +2651,7 @@ mod proptests {
 
                 let result = source_graph(target, declaration, BTreeMap::new());
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "an overlong inline module directory must refuse");
             }
 
@@ -2371,7 +2667,7 @@ mod proptests {
 
                 let result = source_graph(target, declaration, BTreeMap::new());
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "an invalid inline path override must refuse");
             }
 
@@ -2406,7 +2702,7 @@ mod proptests {
 
                 let result = module_graph(value, declaration, path);
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "an absolute path override must refuse");
             }
 
@@ -2423,7 +2719,7 @@ mod proptests {
 
                 let result = module_graph(value, declaration, path);
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "a backslash path override must refuse");
             }
 
@@ -2440,7 +2736,7 @@ mod proptests {
 
                 let result = module_graph(value, declaration, path);
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "an escaping path override must refuse");
             }
 
@@ -2458,7 +2754,7 @@ mod proptests {
 
                 let result = module_graph(value, declaration, path);
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "an overlong path component must refuse");
             }
 
@@ -2471,7 +2767,7 @@ mod proptests {
 
                 let result = graph_with_files(value, declaration, BTreeMap::new());
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "a missing conventional module source must refuse");
             }
 
@@ -2496,7 +2792,7 @@ mod proptests {
 
                 let result = graph_with_files(value, declaration, files);
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "ambiguous conventional module sources must refuse");
             }
 
@@ -2517,9 +2813,13 @@ mod proptests {
                     .expect_err("a malformed external module source must refuse")
                     .into_source_projection()
                     .expect("the external module must retain its acquisition");
+                let acquisition = projection
+                    .acquisitions()
+                    .as_single()
+                    .expect("an external parse refusal has one acquisition");
 
-                prop_assert_eq!(projection.acquisition().path(), &expected_path);
-                prop_assert_eq!(projection.acquisition().text(), Some("fn {"));
+                prop_assert_eq!(acquisition.path(), &expected_path);
+                prop_assert_eq!(acquisition.text(), Some("fn {"));
                 prop_assert!(matches!(projection.cause(), Error::ModuleGraph { .. }),
                     "a malformed external module source must retain its graph refusal");
             }
@@ -2543,7 +2843,7 @@ mod proptests {
 
                 let result = module_graph(value, declaration, path);
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "an overdeep logical module must refuse");
             }
 
@@ -2595,7 +2895,7 @@ mod proptests {
 
                 let result = source_graph(target, declaration, BTreeMap::new());
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "an overlong conventional module projection must refuse");
             }
 
@@ -2621,7 +2921,7 @@ mod proptests {
 
                 let result = source_graph(target, declaration, BTreeMap::new());
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "an overlong flat module projection must refuse");
             }
 
@@ -2647,7 +2947,7 @@ mod proptests {
 
                 let result = source_graph(target, declaration, BTreeMap::new());
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "an overlong rooted module projection must refuse");
             }
 
@@ -2718,7 +3018,7 @@ mod proptests {
 
                 let result = module_graph(value, declaration, path);
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "an invalid active cfg_attr path value must refuse");
             }
 
@@ -2735,7 +3035,7 @@ mod proptests {
 
                 let result = module_graph(value, declaration, path);
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "duplicate direct path overrides must refuse");
             }
 
@@ -2750,7 +3050,7 @@ mod proptests {
 
                 let result = module_graph(value, declaration, path);
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "an unparseable cfg_attr must refuse");
             }
 
@@ -2765,7 +3065,7 @@ mod proptests {
 
                 let result = module_graph(value, declaration, path);
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "an empty cfg_attr must refuse");
             }
 
@@ -2782,7 +3082,7 @@ mod proptests {
 
                 let result = module_graph(value, declaration, path);
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "an unsupported cfg_attr predicate must refuse");
             }
 
@@ -2799,7 +3099,7 @@ mod proptests {
 
                 let result = module_graph(value, declaration, path);
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "an unknown cfg_attr predicate must refuse");
             }
 
@@ -2816,7 +3116,7 @@ mod proptests {
 
                 let result = module_graph(value, declaration, path);
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "duplicate cfg_attr path overrides must refuse");
             }
 
@@ -2831,7 +3131,7 @@ mod proptests {
 
                 let result = module_graph(value, declaration, path);
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "a non-name-value path attribute must refuse");
             }
 
@@ -2848,7 +3148,7 @@ mod proptests {
 
                 let result = module_graph(value, declaration, path);
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "a non-literal path value must refuse");
             }
 
@@ -2863,7 +3163,7 @@ mod proptests {
 
                 let result = module_graph(value, declaration, path);
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "a non-string path literal must refuse");
             }
 
@@ -2879,7 +3179,7 @@ mod proptests {
 
                 let result = module_graph(value, declaration, path);
 
-                prop_assert!(matches!(result, Err(Error::ModuleGraph { .. })),
+                prop_assert!(module_graph_refusal(&result),
                     "an overlong attributed child directory must refuse");
             }
 

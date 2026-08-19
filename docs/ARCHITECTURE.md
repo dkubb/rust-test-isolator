@@ -271,6 +271,11 @@ non-UTF-8 content remain typed refusals. The identity-coupled source reader
 caches the complete typed result for each tree and path, so discovery,
 coverage preparation, and mutation attribution reuse the same proven bytes,
 absence, or refusal without starting a later unaccounted Git child.
+Later module-graph and discovery projections retain a non-empty, causal,
+deduplicated sequence of successful acquisitions. Refusals that depend on
+both conventional candidates or on several recorded claims therefore retain
+the declaring source and every candidate observation instead of attributing
+the result to one convenient child.
 
 The checkout snapshot is a Git tree object built under an invocation-owned
 index file: `read-tree HEAD`, then `add --all`, then `write-tree`, using the
@@ -735,6 +740,12 @@ cargo-mutants listing. Current-directory and invocation-root creation failures
 occur before a root exists, so they emit the same taskless document with no
 fabricated cleanup path and an empty retained-artifact set. Unknown schema
 versions are rejected by consumers.
+
+A source-read projection caused by one acquisition keeps the existing
+singular `git_refusal` fields. When several acquisitions jointly cause it, the
+same refusal kind carries an ordered `acquisitions` array. Each element names
+the exact path, present-or-absent state, logical Git invocation, artifact
+request, bounded child result, and complete artifact byte count.
 
 Child stdout and stderr are never copied unbounded into events. The observation
 records an explicit truncation marker and a retained-artifact path when

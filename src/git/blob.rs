@@ -47,6 +47,7 @@ use alloc::collections::BTreeMap;
 use core::cell::RefCell;
 use core::error;
 use core::fmt;
+use core::iter;
 
 /// One failure while locating or reading a source blob.
 #[expect(
@@ -236,10 +237,7 @@ impl AcquiredSource {
     #[inline]
     #[must_use]
     pub(crate) const fn refused<Cause>(self, cause: Cause) -> SourceProjectionFailure<Cause> {
-        SourceProjectionFailure {
-            acquisition: self,
-            cause,
-        }
+        AcquiredSources::one(self).refused(cause)
     }
 
     /// Constructs one source blob from its acquisition boundary.
@@ -263,22 +261,81 @@ impl AcquiredSource {
     }
 }
 
-/// One later source projection refusal paired with the exact acquisition that
-/// supplied its path and bytes or proven absence.
+/// A non-empty sequence of exact successful source acquisitions.
+///
+/// The first acquisition is stored separately so production construction
+/// cannot represent an empty sequence. Later acquisitions preserve causal
+/// order, while an identical acquisition already present in the sequence is
+/// retained only once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcquiredSources {
+    /// The required first successful acquisition.
+    first: AcquiredSource,
+    /// Every later distinct acquisition in causal order.
+    rest: Vec<AcquiredSource>,
+}
+
+impl AcquiredSources {
+    /// Starts one non-empty acquisition sequence.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn one(first: AcquiredSource) -> Self {
+        Self {
+            first,
+            rest: Vec::new(),
+        }
+    }
+
+    /// Appends one acquisition unless the identical acquisition is already
+    /// retained.
+    #[inline]
+    pub(crate) fn push(&mut self, source: AcquiredSource) {
+        if !self.iter().any(|retained| retained == &source) {
+            self.rest.push(source);
+        }
+    }
+
+    /// Every distinct acquisition in its original causal order.
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = &AcquiredSource> {
+        iter::once(&self.first).chain(self.rest.iter())
+    }
+
+    /// Returns the acquisition only when this sequence contains exactly one.
+    #[inline]
+    #[must_use]
+    pub fn as_single(&self) -> Option<&AcquiredSource> {
+        self.rest.is_empty().then_some(&self.first)
+    }
+
+    /// Attaches one later projection refusal to this exact non-empty sequence.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn refused<Cause>(self, cause: Cause) -> SourceProjectionFailure<Cause> {
+        SourceProjectionFailure {
+            acquisitions: self,
+            cause,
+        }
+    }
+}
+
+/// One later source projection refusal paired with the exact non-empty
+/// sequence of acquisitions that supplied its paths, bytes, or proven
+/// absences.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceProjectionFailure<Cause> {
-    /// The exact successful source acquisition.
-    acquisition: AcquiredSource,
+    /// The exact successful source acquisitions in causal order.
+    acquisitions: AcquiredSources,
     /// The later source-owned projection refusal.
     cause: Cause,
 }
 
 impl<Cause> SourceProjectionFailure<Cause> {
-    /// The exact path-specific acquisition rejected by the projection.
+    /// The exact non-empty acquisitions rejected by the projection.
     #[inline]
     #[must_use]
-    pub const fn acquisition(&self) -> &AcquiredSource {
-        &self.acquisition
+    pub const fn acquisitions(&self) -> &AcquiredSources {
+        &self.acquisitions
     }
 
     /// The exact later projection cause.
@@ -288,11 +345,11 @@ impl<Cause> SourceProjectionFailure<Cause> {
         &self.cause
     }
 
-    /// Separates the exact acquisition from its later refusal.
+    /// Separates the exact acquisitions from their later refusal.
     #[inline]
     #[must_use]
-    pub fn into_parts(self) -> (AcquiredSource, Cause) {
-        (self.acquisition, self.cause)
+    pub fn into_parts(self) -> (AcquiredSources, Cause) {
+        (self.acquisitions, self.cause)
     }
 }
 
@@ -634,7 +691,8 @@ mod tests {
 
     mod read_boundary {
         use super::super::{
-            AcquiredSource, Error, TreeSources, cat_blob, cat_file, listed_blob, ls_tree, read,
+            AcquiredSource, AcquiredSources, Error, TreeSources, cat_blob, cat_file, listed_blob,
+            ls_tree, read,
         };
         use crate::discover::targets::{SourceReadError, Sources as _};
         use crate::failure::FailureClass;
@@ -647,6 +705,7 @@ mod tests {
         use core::num::NonZeroI32;
         #[cfg(unix)]
         use core::num::NonZeroU64;
+        use proptest::collection::vec as prop_vec;
         use proptest::prelude::*;
         #[cfg(unix)]
         use std::fs;
@@ -857,18 +916,43 @@ mod tests {
 
             let projection = acquisition.clone().refused("did not parse");
             let observed = (
-                projection.acquisition().clone(),
+                projection
+                    .acquisitions()
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
                 *projection.cause(),
                 projection.into_parts(),
             );
+            let expected_sources = AcquiredSources::one(acquisition.clone());
 
             assert_eq!(
                 observed,
                 (
-                    acquisition.clone(),
+                    vec![acquisition],
                     "did not parse",
-                    (acquisition, "did not parse"),
+                    (expected_sources, "did not parse"),
                 )
+            );
+        }
+
+        #[test]
+        fn acquired_sources_preserve_order_and_deduplicate_only_identical_values() {
+            let first = AcquiredSource::unobserved(path(), Some("fn first() {}".to_owned()));
+            let changed = AcquiredSource::unobserved(path(), Some("fn changed() {}".to_owned()));
+            let other_path =
+                RepositoryPath::parse("src/other.rs").expect("the other fixture path must parse");
+            let absent = AcquiredSource::unobserved(other_path, None);
+            let mut sources = AcquiredSources::one(first.clone());
+
+            sources.push(first.clone());
+            sources.push(changed.clone());
+            sources.push(absent.clone());
+            sources.push(changed.clone());
+
+            assert_eq!(
+                sources.iter().cloned().collect::<Vec<_>>(),
+                vec![first, changed, absent]
             );
         }
 
@@ -1208,6 +1292,47 @@ mod tests {
         }
 
         proptest! {
+            #[test]
+            fn acquired_sources_keep_each_first_seen_value_in_causal_order(
+                generated in prop_vec(u8::MIN..8, 1..32),
+            ) {
+                let mut values = generated.into_iter();
+                let first = values
+                    .next()
+                    .expect("the non-empty strategy must generate a first acquisition");
+                let acquisition = |value: u8| {
+                    AcquiredSource::unobserved(
+                        path(),
+                        Some(format!("fn value_{value}() {{}}")),
+                    )
+                };
+                let mut sources = AcquiredSources::one(acquisition(first));
+                let mut expected = vec![first];
+
+                for value in values {
+                    sources.push(acquisition(value));
+                    if !expected.contains(&value) {
+                        expected.push(value);
+                    }
+                }
+
+                let observed: Vec<String> = sources
+                    .iter()
+                    .map(|source| {
+                        source
+                            .text()
+                            .expect("every generated acquisition must be present")
+                            .to_owned()
+                    })
+                    .collect();
+                let expected_texts: Vec<String> = expected
+                    .into_iter()
+                    .map(|value| format!("fn value_{value}() {{}}"))
+                    .collect();
+
+                prop_assert_eq!(observed, expected_texts);
+            }
+
             #[test]
             fn every_nonempty_unterminated_listing_is_malformed(raw in "[^\\x00]+") {
                 let malformed = matches!(

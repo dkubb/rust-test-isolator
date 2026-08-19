@@ -436,7 +436,9 @@ its exact phase, cause, and any observed request without inventing planned-task
 context.
 If that request completed before parsing or projection refused, the failure
 MUST also retain the bounded terminal child result rather than imply that the
-command was not observed.
+command was not observed. When one refusal jointly depends on several
+completed requests, it MUST retain every request and bounded result in causal
+order rather than selecting one as a proxy for the others.
 
 Exit zero means every required task passed and the recorded repository inputs
 remained stable. Usage, discovery, contract, verification, external-tool, and
