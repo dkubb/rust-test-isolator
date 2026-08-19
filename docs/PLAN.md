@@ -532,6 +532,11 @@ test lifecycle and package/target/kind suite summary, accepts interleaving,
 and refuses malformed, missing, duplicate, unexpected, overflowing, negative,
 truncated, skipped, or exit-inconsistent results. Passing no longer follows
 from a zero process exit alone.
+Coverage now forwards the captured Cargo profile after cargo-llvm-cov's
+`nextest` subcommand as `--cargo-profile test`. A real pinned-tool witness
+proves both coverage classes on an ordinary package and prevents regression to
+top-level `--profile test`, which cargo-llvm-cov 0.8.7 translates into
+nextest's unrelated configuration-profile selector.
 Schema V6 retains the exact program and ordered arguments admitted by the
 process boundary for observed task failures. Every planned-task failure now
 states what was checked and found, its exact function and task class, the

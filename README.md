@@ -229,7 +229,9 @@ children all run from the selected workspace and share that one lockfile
 through `CARGO_RESOLVER_LOCKFILE_PATH`. Every dependency-resolving command
 after preparation also carries `--locked`, directly or as its driver-specific
 Cargo argument. Inventory and every verification task also select the captured
-host target and `test` profile explicitly. The mutation adapter disables
+host target and `test` profile explicitly. Coverage forwards that profile to
+nextest as `--cargo-profile test`; it does not use nextest's distinct
+`--profile` configuration selector. The mutation adapter disables
 cargo-mutants configuration and forwards the target and lock options through
 its Cargo-argument interface. Discovery asks Cargo to drive rustc for every
 production target under those same axes and uses the compiler-visible cfg and

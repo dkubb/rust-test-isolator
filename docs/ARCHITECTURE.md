@@ -207,7 +207,9 @@ share the prepared lock through `CARGO_RESOLVER_LOCKFILE_PATH`;
 dependency-resolving commands also pass `--locked` directly or through the
 driver's Cargo-argument interface. Nextest inventory and test execution pass
 the captured host target and `test` profile explicitly. Coverage passes the
-same target and profile through cargo-llvm-cov. Mutation disables
+same target through cargo-llvm-cov and forwards `--cargo-profile test` to
+nextest; cargo-nextest's distinct `--profile` option selects runner
+configuration and is never used for the Cargo profile. Mutation disables
 cargo-mutants configuration, selects profile `test`, and forwards the target
 and lock options through cargo-mutants' Cargo-argument interface. Metadata uses
 `--no-deps`, a disjoint
@@ -578,7 +580,12 @@ process completion; an exit code alone can never produce a pass.
 ### 10.2. Coverage Adapter
 
 Each coverage task runs only one function's one test class through
-cargo-llvm-cov and nextest. It requests LLVM JSON and branch coverage. Branch
+cargo-llvm-cov and nextest. The profile is passed after the `nextest`
+subcommand as `--cargo-profile test`: pinned cargo-llvm-cov 0.8.7 otherwise
+translates its top-level `--profile test` into nextest's unrelated
+configuration-profile selector. A real pinned-tool witness rejects that former
+composition and passes the Cargo-profile form. The adapter requests LLVM JSON
+and branch coverage. Branch
 coverage requires a nightly toolchain (`-Z coverage-options=branch`); the
 ratified pin is `nightly-2026-06-01`, including Cargo
 `1.98.0-nightly (fbb61be30 2026-05-26)` and rustc
@@ -915,6 +922,9 @@ The following are blockers, ordered before broad implementation:
     filters and mutation source file, refuses every feature/profile/target
     override flag, and evaluates a real host built-in cfg as active, the
     default feature as active, and an unsupported custom cfg as unknown.
+    A separate real pinned cargo-llvm-cov/nextest witness executes both
+    coverage classes and proves the `--cargo-profile test` forwarding
+    boundary against an ordinary package.
 12. **Snapshot mechanics.** RATIFIED by the Stage 0.3 spike: capture is a
     tree object written under an invocation-owned index (Section 6.1), proven
     deterministic, untracked-inclusive, ignored-exclusive, index-exclusive,

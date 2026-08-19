@@ -428,7 +428,7 @@ impl Executor for CoverageFixtureExecutor {
         if let Some(export) = self.export {
             let report = request
                 .arguments
-                .get(11)
+                .get(9)
                 .expect("the report argument must exist");
             fs::write(report, export).expect("the arranged export must be writable");
         }
@@ -846,8 +846,6 @@ pub fn run_arguments(
         "--locked".to_owned(),
         "--target".to_owned(),
         configuration.target.text().to_owned(),
-        "--profile".to_owned(),
-        configuration.profile.name().to_owned(),
         "--no-cfg-coverage".to_owned(),
         "--no-cfg-coverage-nightly".to_owned(),
         "--branch".to_owned(),
@@ -855,6 +853,8 @@ pub fn run_arguments(
         "--output-path".to_owned(),
         report.to_string_lossy().into_owned(),
         "nextest".to_owned(),
+        "--cargo-profile".to_owned(),
+        configuration.profile.name().to_owned(),
         "--config-file".to_owned(),
         nextest_configuration.to_string_lossy().into_owned(),
         IGNORE_DEFAULT_FILTER.to_owned(),
@@ -1150,8 +1150,6 @@ mod tests {
                 "--locked".to_owned(),
                 "--target".to_owned(),
                 "x86_64-unknown-linux-gnu".to_owned(),
-                "--profile".to_owned(),
-                "test".to_owned(),
                 "--no-cfg-coverage".to_owned(),
                 "--no-cfg-coverage-nightly".to_owned(),
                 "--branch".to_owned(),
@@ -1159,6 +1157,8 @@ mod tests {
                 "--output-path".to_owned(),
                 owned.report_path().to_string_lossy().into_owned(),
                 "nextest".to_owned(),
+                "--cargo-profile".to_owned(),
+                "test".to_owned(),
                 "--config-file".to_owned(),
                 "/owned/rust-test-isolator-nextest.toml".to_owned(),
                 IGNORE_DEFAULT_FILTER.to_owned(),
@@ -2478,7 +2478,7 @@ mod tests {
                 }
                 let report = request
                     .arguments
-                    .get(11)
+                    .get(9)
                     .expect("the report argument must exist");
                 fs::write(report, self.export).expect("the coverage report must be writable");
                 Ok(ChildResult {
@@ -3032,7 +3032,7 @@ mod tests {
                 .map(|request| {
                     let path = request
                         .arguments
-                        .get(11)
+                        .get(9)
                         .expect("the report argument must exist");
                     (
                         request.rendered(),

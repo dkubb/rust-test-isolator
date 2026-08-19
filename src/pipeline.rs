@@ -9310,8 +9310,6 @@ fn main() {
                     locked,
                     target_flag,
                     target,
-                    profile_flag,
-                    profile,
                     no_cfg_coverage,
                     no_cfg_coverage_nightly,
                     branch,
@@ -9319,6 +9317,8 @@ fn main() {
                     output_path,
                     report,
                     nextest,
+                    profile_flag,
+                    profile,
                     config_file,
                     nextest_configuration,
                     ignore_filter,
@@ -9334,14 +9334,14 @@ fn main() {
                         llvm_cov.as_str(),
                         locked.as_str(),
                         target_flag.as_str(),
-                        profile_flag.as_str(),
-                        profile.as_str(),
                         no_cfg_coverage.as_str(),
                         no_cfg_coverage_nightly.as_str(),
                         branch.as_str(),
                         json.as_str(),
                         output_path.as_str(),
                         nextest.as_str(),
+                        profile_flag.as_str(),
+                        profile.as_str(),
                         config_file.as_str(),
                         ignore_filter.as_str(),
                         no_fail_fast.as_str(),
@@ -9351,14 +9351,14 @@ fn main() {
                         "llvm-cov",
                         "--locked",
                         "--target",
-                        "--profile",
-                        "test",
                         "--no-cfg-coverage",
                         "--no-cfg-coverage-nightly",
                         "--branch",
                         "--json",
                         "--output-path",
                         "nextest",
+                        "--cargo-profile",
+                        "test",
                         "--config-file",
                         "--ignore-default-filter",
                         "--no-fail-fast",
@@ -10896,7 +10896,7 @@ fn main() {
                                     == Some(configuration.target.text())
                         })
                         && child.arguments.windows(2).any(|pair| {
-                            pair.first().map(String::as_str) == Some("--profile")
+                            pair.first().map(String::as_str) == Some("--cargo-profile")
                                 && pair.get(1).map(String::as_str) == Some("test")
                         })
                         && child
@@ -11111,6 +11111,38 @@ fn main() {
             assert_eq!(report_paths.len(), 2);
             assert_ne!(report_paths.first(), report_paths.get(1));
             assert_eq!(requests.len(), 2);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        #[cfg_attr(
+            coverage,
+            ignore = "a cargo-llvm-cov invocation cannot be nested inside its own coverage run"
+        )]
+        fn real_pinned_coverage_accepts_the_test_cargo_profile() {
+            let repo = witness();
+            write(&repo, &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE));
+
+            let report = run(&coverage_request(), repo.path())
+                .expect("the real coverage invocation must complete");
+
+            assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+            assert_eq!(
+                report
+                    .events
+                    .lines()
+                    .filter(|line| line.contains("\"event\":\"task_observation\""))
+                    .count(),
+                2
+            );
+            assert!(report.events.contains("\"verdict\":\"passed\""));
+            assert!(report.events.contains("\"termination\":\"completed\""));
+            assert!(
+                report
+                    .events
+                    .contains("\"cleanup\":{\"state\":\"removed\"}")
+            );
+            assert_eq!(report.summary.matches("coverage command").count(), 2);
         }
 
         #[test]
