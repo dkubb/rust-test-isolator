@@ -27,14 +27,13 @@
 )]
 #![expect(
     clippy::arbitrary_source_item_ordering,
-    reason = "items follow the composition order from class to rendered refusal"
+    reason = "items follow the composition order from class to aggregate status"
 )]
 #![expect(
     clippy::module_name_repetitions,
     reason = "ARCHITECTURE Section 11.2 names the failure class; the taxonomy keeps the documented spelling"
 )]
 
-use crate::cli::Mode;
 use crate::model::task::{AggregateVerdict, RunSummary};
 use core::fmt;
 
@@ -248,76 +247,6 @@ impl fmt::Display for ExitStatus {
     }
 }
 
-/// One typed, user-visible refusal.
-///
-/// Every refusal names its class, so its exit code is derived rather
-/// than chosen, and every refusal carries the next useful corrective
-/// action IDEA Section 5.8 requires.
-#[expect(
-    clippy::exhaustive_enums,
-    reason = "the taxonomy of ARCHITECTURE Section 11.2 is closed per schema version: adding a refusal must break every match"
-)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Failure {
-    /// The requested mode is specified but not yet implemented;
-    /// nothing was inspected and nothing ran (PLAN Stage 0.2
-    /// acceptance).
-    NotImplemented {
-        /// The verification mode the invocation requested.
-        mode: Mode,
-    },
-}
-
-impl Failure {
-    /// The broad class this refusal belongs to.
-    #[inline]
-    #[must_use]
-    pub const fn class(self) -> FailureClass {
-        match self {
-            Self::NotImplemented { .. } => FailureClass::Internal,
-        }
-    }
-
-    /// The exit status this refusal carries.
-    #[inline]
-    #[must_use]
-    pub const fn exit_status(self) -> ExitStatus {
-        ExitStatus::Failed(self.class())
-    }
-
-    /// The process exit code this refusal carries.
-    #[inline]
-    #[must_use]
-    pub const fn exit_code(self) -> u8 {
-        self.exit_status().code()
-    }
-
-    /// The next useful corrective action (IDEA Section 5.8).
-    #[inline]
-    #[must_use]
-    pub const fn remedy(self) -> &'static str {
-        match self {
-            Self::NotImplemented { .. } => {
-                "run the repository's own test, coverage, or mutation gate until this mode ships"
-            }
-        }
-    }
-}
-
-impl fmt::Display for Failure {
-    #[inline]
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::NotImplemented { mode } => write!(
-                f,
-                "rust-test-isolator: {} mode is not implemented yet; \
-                 no repository state was read and no task ran",
-                mode.name()
-            ),
-        }
-    }
-}
-
 /// Failure-taxonomy tests grouped by contract function.
 #[cfg(test)]
 #[expect(
@@ -488,73 +417,4 @@ mod tests {
         }
     }
 
-    /// The `Failure::exit_code` contract.
-    mod failure_exit_code {
-        use crate::cli::Mode;
-        use crate::failure::{ExitStatus, Failure, FailureClass};
-
-        #[test]
-        fn not_implemented_is_an_internal_failure_for_every_mode() {
-            for mode in [Mode::Test, Mode::Coverage, Mode::Mutation] {
-                let refusal = Failure::NotImplemented { mode };
-                assert_eq!(refusal.class(), FailureClass::Internal);
-                assert_eq!(
-                    refusal.exit_status(),
-                    ExitStatus::Failed(FailureClass::Internal)
-                );
-                assert_eq!(refusal.exit_code(), 70, "exit code mismatch for {mode:?}");
-            }
-        }
-
-        #[test]
-        fn no_refusal_reuses_success_or_the_usage_code() {
-            let refusal = Failure::NotImplemented { mode: Mode::Test };
-            assert_ne!(refusal.exit_code(), 0, "exit zero is reserved for success");
-            assert_ne!(
-                refusal.exit_code(),
-                2,
-                "exit two is reserved for usage errors"
-            );
-        }
-    }
-
-    /// The `Failure::remedy` contract.
-    mod failure_remedy {
-        use crate::cli::Mode;
-        use crate::failure::Failure;
-
-        #[test]
-        fn every_refusal_names_a_next_useful_action() {
-            for mode in [Mode::Test, Mode::Coverage, Mode::Mutation] {
-                assert!(!Failure::NotImplemented { mode }.remedy().is_empty());
-            }
-        }
-
-        #[test]
-        fn the_not_implemented_remedy_points_at_the_repository_gate() {
-            assert_eq!(
-                Failure::NotImplemented { mode: Mode::Test }.remedy(),
-                "run the repository's own test, coverage, or mutation gate until this mode ships"
-            );
-        }
-    }
-
-    /// The `Failure` rendering contract.
-    mod failure_display {
-        use crate::cli::Mode;
-        use crate::failure::Failure;
-
-        #[test]
-        fn names_the_requested_mode_and_declares_nothing_ran() {
-            let message = Failure::NotImplemented {
-                mode: Mode::Coverage,
-            }
-            .to_string();
-            assert_eq!(
-                message,
-                "rust-test-isolator: coverage mode is not implemented yet; \
-                 no repository state was read and no task ran"
-            );
-        }
-    }
 }

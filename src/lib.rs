@@ -3,8 +3,7 @@
 //! The crate exposes the command surface and failure taxonomy so the
 //! thin binary entrypoint can call into testable logic. The design is
 //! specified in `docs/IDEA.md` and `docs/ARCHITECTURE.md`; the staged
-//! build order lives in `docs/PLAN.md`. No product behavior exists yet
-//! beyond `--help` and a typed not-implemented exit (PLAN Stage 0.2).
+//! build order and delivery evidence live in `docs/PLAN.md`.
 
 #![forbid(unsafe_code)]
 
