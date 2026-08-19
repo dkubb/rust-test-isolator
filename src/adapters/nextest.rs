@@ -240,7 +240,8 @@ impl Context {
     /// One child request in this context.
     #[inline]
     #[must_use]
-    pub fn request(&self, arguments: Vec<String>) -> ChildRequest {
+    pub fn request(&self, mut arguments: Vec<String>) -> ChildRequest {
+        arguments.push("--locked".to_owned());
         ChildRequest {
             program: PROGRAM.to_owned(),
             arguments,

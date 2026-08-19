@@ -188,6 +188,17 @@ configured Git process artifacts use no-follow, descriptor-relative creation,
 opening, and revalidation. Their artifact files are mode 0600, and diagnostic
 pathnames never authorize a reopen or read.
 
+Before any Cargo-aware discovery or verification child runs, the command
+checks the exact Cargo build identity and captures the caller's `Cargo.lock` as
+present bytes or explicit absence. A present lockfile is copied mode 0600 into
+the invocation root and verified with `cargo generate-lockfile --locked`; an
+absent lockfile is generated only in that root. Metadata, inventory, tool
+probes, test, coverage, and mutation children share that one lockfile through
+`CARGO_RESOLVER_LOCKFILE_PATH`. Every Cargo command after preparation that can
+resolve dependencies also carries `--locked`. Postflight rechecks the caller's
+lockfile and every captured Cargo configuration source, so the command neither
+creates nor silently updates the repository lockfile.
+
 Coverage has a separate pathname boundary: its adapter creates target and report
 directories by pathname and reads the JSON export from the reported path after the
 child succeeds. Coverage task roots are disjoint, but the current implementation

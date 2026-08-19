@@ -39,7 +39,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Component, Path, PathBuf};
 
 /// The largest Cargo configuration file the boundary accepts.
@@ -55,6 +58,8 @@ const CONFIGURATION_NAMES: [&str; 2] = ["config", "config.toml"];
 pub struct ConfigurationInputs {
     /// Exact path-to-state map in canonical presentation order.
     sources: BTreeMap<PathBuf, SourceState>,
+    /// The workspace lockfile state, when the workspace boundary was captured.
+    lockfile: Option<(PathBuf, SourceState)>,
 }
 
 impl ConfigurationInputs {
@@ -90,7 +95,66 @@ impl ConfigurationInputs {
         capture.discover(cargo_home)?;
         Ok(Self {
             sources: capture.sources,
+            lockfile: None,
         })
+    }
+
+    /// Captures Cargo configuration together with the workspace lockfile.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same refusals as [`Self::capture`], or a refusal when the
+    /// workspace root is relative or its lockfile cannot be read safely.
+    #[inline]
+    pub fn capture_for_workspace(
+        directory: &Path,
+        cargo_home: &Path,
+        workspace_root: &Path,
+    ) -> Result<Self, Error> {
+        if !workspace_root.is_absolute() {
+            return Err(Error::RelativeRoot {
+                kind: "Cargo workspace root",
+                path: workspace_root.to_path_buf(),
+            });
+        }
+        let mut inputs = Self::capture(directory, cargo_home)?;
+        let path = normalize(&workspace_root.join("Cargo.lock"));
+        let state = SourceState::read(&path)?;
+        inputs.lockfile = Some((path, state));
+        Ok(inputs)
+    }
+
+    /// Copies a captured workspace lockfile into the invocation-owned path.
+    ///
+    /// Returns whether a source lockfile was present.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal when the destination already exists or cannot be
+    /// created and written completely.
+    #[inline]
+    pub fn seed_lockfile(&self, destination: &Path) -> Result<bool, Error> {
+        self.seed_lockfile_with(destination, create_lockfile)
+    }
+
+    /// Copies a captured lockfile through one injectable exclusive creator.
+    fn seed_lockfile_with<W>(
+        &self,
+        destination: &Path,
+        create: impl FnOnce(&Path) -> Result<W, Error>,
+    ) -> Result<bool, Error>
+    where
+        W: Write,
+    {
+        let Some((_path, state)) = &self.lockfile else {
+            return Ok(false);
+        };
+        let SourceState::Present(bytes) = state else {
+            return Ok(false);
+        };
+        let file = create(destination)?;
+        write_lockfile(file, destination, bytes)?;
+        Ok(true)
     }
 
     /// Verifies that every recorded file still has exactly its captured state.
@@ -107,6 +171,12 @@ impl ConfigurationInputs {
                 return Err(Error::Drift { path: path.clone() });
             }
         }
+        if let Some((path, expected)) = &self.lockfile {
+            let found = SourceState::read(path)?;
+            if &found != expected {
+                return Err(Error::Drift { path: path.clone() });
+            }
+        }
         Ok(())
     }
 
@@ -116,6 +186,32 @@ impl ConfigurationInputs {
     fn paths(&self) -> impl Iterator<Item = &Path> {
         self.sources.keys().map(PathBuf::as_path)
     }
+}
+
+/// Creates one new invocation-owned lockfile without replacing prior bytes.
+fn create_lockfile(destination: &Path) -> Result<File, Error> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(destination).map_err(|source| Error::Seed {
+        path: destination.to_path_buf(),
+        detail: source.to_string(),
+    })
+}
+
+/// Writes every captured lockfile byte or returns one bounded refusal.
+fn write_lockfile(
+    mut destination_file: impl Write,
+    destination: &Path,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    destination_file
+        .write_all(bytes)
+        .map_err(|source| Error::Seed {
+            path: destination.to_path_buf(),
+            detail: source.to_string(),
+        })
 }
 
 /// Resolves the Cargo home Cargo children inherit from the current process.
@@ -210,6 +306,13 @@ pub enum Error {
         /// The bounded operating-system diagnosis.
         detail: String,
     },
+    /// The invocation-owned lockfile seed could not be created or written.
+    Seed {
+        /// The refused destination path.
+        path: PathBuf,
+        /// The bounded operating-system diagnosis.
+        detail: String,
+    },
     /// One configuration source exceeded the byte bound.
     TooLarge {
         /// The source path.
@@ -268,6 +371,11 @@ impl fmt::Display for Error {
                     path.display()
                 )
             }
+            Self::Seed { path, detail } => write!(
+                f,
+                "cannot seed invocation-owned Cargo lockfile {}: {detail}",
+                path.display()
+            ),
             Self::TooLarge { path, bytes } => write!(
                 f,
                 "Cargo configuration {} has {bytes} bytes; the limit is {MAX_CONFIGURATION_BYTES}",
@@ -333,6 +441,7 @@ impl Error {
             Self::Read { .. } => FailureClass::Tooling,
             Self::MissingCargoHome
             | Self::RelativeRoot { .. }
+            | Self::Seed { .. }
             | Self::TooLarge { .. }
             | Self::Malformed { .. }
             | Self::MissingInclude { .. }
@@ -592,8 +701,29 @@ mod tests {
     use crate::failure::FailureClass;
     use core::error::Error as _;
     use std::fs;
+    use std::io::{self, Write};
     use std::path::{Path, PathBuf};
     use tempfile::{TempDir, tempdir};
+
+    /// A writer that deterministically refuses every byte.
+    struct RefusingWriter;
+
+    #[expect(
+        clippy::missing_trait_methods,
+        reason = "the refusal witness needs only scalar writes and flushing"
+    )]
+    impl Write for RefusingWriter {
+        fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "refused lockfile seed",
+            ))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     /// One absolute fixture root with disjoint workspace and Cargo home.
     fn roots() -> (TempDir, PathBuf, PathBuf) {
@@ -800,6 +930,121 @@ mod tests {
     }
 
     #[test]
+    fn seeds_and_verifies_the_workspace_lockfile() {
+        let (root, workspace, cargo_home) = roots();
+        let source = workspace.join("Cargo.lock");
+        let destination = root.path().join("owned/Cargo.lock");
+        fs::create_dir_all(destination.parent().expect("the destination has a parent"))
+            .expect("the owned directory must build");
+        write(&source, "version = 4\n");
+        let inputs =
+            ConfigurationInputs::capture_for_workspace(&workspace, &cargo_home, &workspace)
+                .expect("the workspace inputs must capture");
+
+        assert!(
+            inputs
+                .seed_lockfile(&destination)
+                .expect("the captured lockfile must seed")
+        );
+        assert_eq!(
+            fs::read(&destination).expect("the seed must remain readable"),
+            b"version = 4\n"
+        );
+        write(&source, "version = 3\n");
+        assert!(matches!(inputs.verify(), Err(Error::Drift { path }) if path == source));
+        fs::remove_file(&source).expect("the changed source lockfile must be removable");
+        fs::create_dir_all(&source).expect("the unreadable source lockfile directory must build");
+        assert!(matches!(inputs.verify(), Err(Error::Read { .. })));
+    }
+
+    #[test]
+    fn refuses_each_workspace_lockfile_capture_boundary() {
+        let (_root, workspace, cargo_home) = roots();
+        let relative_root = ConfigurationInputs::capture_for_workspace(
+            &workspace,
+            &cargo_home,
+            Path::new("relative"),
+        )
+        .expect_err("a relative workspace root must refuse");
+        let relative_directory = ConfigurationInputs::capture_for_workspace(
+            Path::new("relative"),
+            &cargo_home,
+            &workspace,
+        )
+        .expect_err("a relative invocation directory must refuse");
+        fs::create_dir_all(workspace.join("Cargo.lock"))
+            .expect("the unreadable lockfile directory must build");
+        let unreadable =
+            ConfigurationInputs::capture_for_workspace(&workspace, &cargo_home, &workspace)
+                .expect_err("an unreadable lockfile must refuse");
+
+        assert!(matches!(relative_root, Error::RelativeRoot { .. }));
+        assert!(matches!(relative_directory, Error::RelativeRoot { .. }));
+        assert!(matches!(unreadable, Error::Read { .. }));
+    }
+
+    #[test]
+    fn refuses_lockfile_creation_and_write_failures() {
+        let (root, workspace, cargo_home) = roots();
+        let source = workspace.join("Cargo.lock");
+        let destination = root.path().join("owned/Cargo.lock");
+        fs::create_dir_all(destination.parent().expect("the destination has a parent"))
+            .expect("the owned directory must build");
+        write(&source, "version = 4\n");
+        write(&destination, "occupied\n");
+        let inputs =
+            ConfigurationInputs::capture_for_workspace(&workspace, &cargo_home, &workspace)
+                .expect("the workspace inputs must capture");
+
+        let create_error = inputs
+            .seed_lockfile(&destination)
+            .expect_err("an existing destination must refuse replacement");
+        let write_error = inputs
+            .seed_lockfile_with(&destination, |_path| Ok(RefusingWriter))
+            .expect_err("an incomplete seed write must refuse");
+
+        assert!(matches!(create_error, Error::Seed { .. }));
+        assert!(matches!(write_error, Error::Seed { .. }));
+        assert_eq!(write_error.class(), FailureClass::Repository);
+    }
+
+    #[test]
+    fn declines_a_lockfile_seed_without_workspace_capture() {
+        let (root, workspace, cargo_home) = roots();
+        let destination = root.path().join("Cargo.lock");
+        let inputs = ConfigurationInputs::capture(&workspace, &cargo_home)
+            .expect("configuration-only inputs must capture");
+
+        assert!(
+            !inputs
+                .seed_lockfile(&destination)
+                .expect("configuration-only capture has no lockfile to seed")
+        );
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    fn preserves_an_absent_workspace_lockfile() {
+        let (root, workspace, cargo_home) = roots();
+        let source = workspace.join("Cargo.lock");
+        let destination = root.path().join("owned/Cargo.lock");
+        fs::create_dir_all(destination.parent().expect("the destination has a parent"))
+            .expect("the owned directory must build");
+        let inputs =
+            ConfigurationInputs::capture_for_workspace(&workspace, &cargo_home, &workspace)
+                .expect("the absent workspace lockfile must capture");
+
+        assert!(
+            !inputs
+                .seed_lockfile(&destination)
+                .expect("absence needs no seed")
+        );
+        assert!(!destination.exists());
+        write(&source, "version = 4\n");
+        assert!(matches!(inputs.verify(), Err(Error::Drift { path }) if path == source));
+    }
+
+    #[test]
     fn refuses_every_malformed_include_shape_without_echoing_contents() {
         let (_root, workspace, cargo_home) = roots();
         let config = workspace.join(".cargo/config.toml");
@@ -887,6 +1132,10 @@ mod tests {
                 path: PathBuf::from("relative"),
             },
             Error::Read {
+                path: path.clone(),
+                detail: "refused".to_owned(),
+            },
+            Error::Seed {
                 path: path.clone(),
                 detail: "refused".to_owned(),
             },

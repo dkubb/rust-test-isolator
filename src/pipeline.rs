@@ -1588,9 +1588,9 @@ fn run_with_cleanup<E>(
 where
     E: Executor + Sync,
 {
-    owned_root().and_then(|owned| {
+    owned_root().and_then(|owned_directory| {
         let process_git =
-            ProcessRunner::with_artifact_root(directory.to_path_buf(), owned.identity());
+            ProcessRunner::with_artifact_root(directory.to_path_buf(), owned_directory.identity());
         let git = CancellableRunner::new(&process_git, cancellation);
         let result = Selector::parse(&request.selector)
             .map_err(selector_error)
@@ -1607,7 +1607,7 @@ where
                 .map(|root| (executor, selector, root))
             })
             .and_then(|(executor, selector, root)| {
-                cargo_configuration_inputs(directory)
+                cargo_configuration_inputs(directory, &root)
                     .map_err(preflight_error)
                     .map_err(RunFailure::from)
                     .map(|configuration_inputs| (executor, selector, root, configuration_inputs))
@@ -1623,13 +1623,38 @@ where
                 .map(|inputs| (executor, selector, root, configuration_inputs, inputs))
             })
             .and_then(|(executor, selector, root, configuration_inputs, inputs)| {
-                preflight_tool_versions(request.mode, &executor, directory, cancellation)
+                let owned_root = owned_directory.absolute().clone();
+                exact_cargo_version(&executor, directory, cancellation)
                     .map_err(before_report_probe)
-                    .and_then(|versions| {
-                        prepared_run_inputs(Ok(versions), Ok(owned.absolute().clone()))
-                            .map_err(RunFailure::from)
+                    .and_then(|()| {
+                        prepare_cargo_lockfile(
+                            &executor,
+                            directory,
+                            &owned_root,
+                            &configuration_inputs,
+                            cancellation,
+                        )
+                        .map_err(before_report_probe)
                     })
-                    .map(|(versions, owned_root)| {
+                    .and_then(|()| {
+                        let owned_path = PathBuf::from(owned_root.to_string());
+                        let environment = cargo_environment(
+                            &owned_path.join("probe-target"),
+                            &owned_path.join("Cargo.lock"),
+                        );
+                        preflight_tool_versions(
+                            request.mode,
+                            &executor,
+                            directory,
+                            &environment,
+                            cancellation,
+                        )
+                        .map_err(before_report_probe)
+                    })
+                    .and_then(|versions| {
+                        prepared_run_inputs(Ok(versions), Ok(owned_root)).map_err(RunFailure::from)
+                    })
+                    .map(|(versions, prepared_owned_root)| {
                         (
                             executor,
                             selector,
@@ -1637,7 +1662,7 @@ where
                             configuration_inputs,
                             inputs,
                             versions,
-                            owned_root,
+                            prepared_owned_root,
                         )
                     })
             })
@@ -1747,6 +1772,7 @@ where
                             &executor,
                             directory,
                             &root,
+                            &owned_root,
                             &change,
                             cancellation,
                         ),
@@ -1769,7 +1795,7 @@ where
                     })
                 },
             );
-        finalize_owned_run_result_with(owned, result, request, cleanup_fn)
+        finalize_owned_run_result_with(owned_directory, result, request, cleanup_fn)
             .and_then(|finalized| terminalize(finalized, cancellation))
             .and_then(|terminalized| {
                 let Terminalized {
@@ -2656,10 +2682,11 @@ fn discovered<'runner>(
     executor: &dyn Executor,
     directory: &Path,
     root: &AbsolutePath,
+    owned: &AbsolutePath,
     change: &ResolvedChange,
     cancellation: &Cancellation,
 ) -> Result<CapturedDiscovery<'runner>, Error> {
-    discovered_for_run(git, executor, directory, root, change, cancellation)
+    discovered_for_run(git, executor, directory, root, owned, change, cancellation)
         .map_err(RunFailure::into_primary)
 }
 
@@ -2673,6 +2700,7 @@ fn discovered_for_run<'runner>(
     executor: &dyn Executor,
     directory: &Path,
     root: &AbsolutePath,
+    owned: &AbsolutePath,
     change: &ResolvedChange,
     cancellation: &Cancellation,
 ) -> Result<CapturedDiscovery<'runner>, RunFailure> {
@@ -2680,6 +2708,10 @@ fn discovered_for_run<'runner>(
         executor,
         directory,
         Path::new(&root.to_string()),
+        cargo_environment(
+            &PathBuf::from(owned.to_string()).join("metadata-target"),
+            &PathBuf::from(owned.to_string()).join("Cargo.lock"),
+        ),
         cancellation,
     )
     .map_err(|source| {
@@ -3351,6 +3383,7 @@ fn inventory(
         "--message-format".to_owned(),
         "json".to_owned(),
         "--ignore-default-filter".to_owned(),
+        "--locked".to_owned(),
     ];
     let output = probe_with_capture_environment(
         executor,
@@ -3367,10 +3400,48 @@ fn inventory(
 /// Captures every Cargo configuration file visible to child invocations.
 fn cargo_configuration_inputs(
     directory: &Path,
+    workspace_root: &AbsolutePath,
 ) -> Result<configuration::ConfigurationInputs, snapshot::Error> {
     configuration::cargo_home(directory)
-        .and_then(|cargo_home| configuration::ConfigurationInputs::capture(directory, &cargo_home))
+        .and_then(|cargo_home| {
+            configuration::ConfigurationInputs::capture_for_workspace(
+                directory,
+                &cargo_home,
+                Path::new(&workspace_root.to_string()),
+            )
+        })
         .map_err(|source| snapshot::Error::Configuration { source })
+}
+
+/// Seeds or creates the one dependency resolution every Cargo child shares.
+fn prepare_cargo_lockfile(
+    executor: &dyn Executor,
+    directory: &Path,
+    owned: &AbsolutePath,
+    inputs: &configuration::ConfigurationInputs,
+    cancellation: &Cancellation,
+) -> Result<(), Error> {
+    let owned_path = PathBuf::from(owned.to_string());
+    let lockfile = owned_path.join("Cargo.lock");
+    let seeded = inputs
+        .seed_lockfile(&lockfile)
+        .map_err(|source| Error::Preflight {
+            source: snapshot::Error::Configuration { source },
+        })?;
+    let mut arguments = vec!["generate-lockfile".to_owned()];
+    if seeded {
+        arguments.push("--locked".to_owned());
+    }
+    probe_with_capture_environment(
+        executor,
+        directory,
+        "cargo",
+        arguments,
+        cargo_environment(&owned_path.join("lock-target"), &lockfile),
+        StdoutCapture::Diagnostic,
+        cancellation,
+    )
+    .map(|_stdout| ())
 }
 
 /// The recorded stability of the Git and Cargo configuration inputs.
@@ -3569,6 +3640,7 @@ fn configurations_from(
 fn tool_versions(
     executor: &dyn Executor,
     directory: &Path,
+    cargo_environment: &[(String, String)],
     cancellation: &Cancellation,
 ) -> Result<ToolVersions, Error> {
     exact_tool_versions(
@@ -3579,6 +3651,7 @@ fn tool_versions(
                 "cargo",
                 vec!["--version".to_owned()],
                 ToolName::Cargo,
+                cargo_environment,
                 cancellation,
             )?,
             exact_tool_probe(
@@ -3587,6 +3660,7 @@ fn tool_versions(
                 "rustc",
                 vec!["--version".to_owned()],
                 ToolName::Rustc,
+                &[],
                 cancellation,
             )?,
             exact_tool_probe(
@@ -3595,6 +3669,7 @@ fn tool_versions(
                 "cargo",
                 vec!["nextest".to_owned(), "--version".to_owned()],
                 ToolName::CargoNextest,
+                cargo_environment,
                 cancellation,
             )?,
         ],
@@ -3606,6 +3681,7 @@ fn tool_versions(
 fn coverage_tool_versions(
     executor: &dyn Executor,
     directory: &Path,
+    cargo_environment: &[(String, String)],
     cancellation: &Cancellation,
 ) -> Result<ToolVersions, Error> {
     let probes = vec![
@@ -3615,6 +3691,7 @@ fn coverage_tool_versions(
             "cargo",
             vec!["--version".to_owned()],
             ToolName::Cargo,
+            cargo_environment,
             cancellation,
         )?,
         exact_tool_probe(
@@ -3623,6 +3700,7 @@ fn coverage_tool_versions(
             "rustc",
             vec!["--version".to_owned()],
             ToolName::Rustc,
+            &[],
             cancellation,
         )?,
         exact_tool_probe(
@@ -3631,6 +3709,7 @@ fn coverage_tool_versions(
             "cargo",
             vec!["nextest".to_owned(), "--version".to_owned()],
             ToolName::CargoNextest,
+            cargo_environment,
             cancellation,
         )?,
         exact_tool_probe(
@@ -3639,6 +3718,7 @@ fn coverage_tool_versions(
             "cargo",
             vec!["llvm-cov".to_owned(), "--version".to_owned()],
             ToolName::CargoLlvmCov,
+            cargo_environment,
             cancellation,
         )?,
         exact_tool_probe(
@@ -3652,6 +3732,7 @@ fn coverage_tool_versions(
                 "--version".to_owned(),
             ],
             ToolName::RustcBranchCoverage,
+            &[],
             cancellation,
         )?,
     ];
@@ -3665,10 +3746,36 @@ fn exact_tool_versions(probes: Vec<ToolProbe>, mode: &str) -> Result<ToolVersion
     })
 }
 
+/// Proves Cargo before trusting its external lockfile interface.
+fn exact_cargo_version(
+    executor: &dyn Executor,
+    directory: &Path,
+    cancellation: &Cancellation,
+) -> Result<(), Error> {
+    let found = probe(
+        executor,
+        directory,
+        "cargo",
+        vec!["--version".to_owned()],
+        cancellation,
+    )?;
+    if found.lines().next() == Some(plan::SUPPORTED_CARGO) {
+        Ok(())
+    } else {
+        Err(Error::Tooling {
+            detail: format!(
+                "Cargo has an unsupported exact identity; expected {}",
+                plan::SUPPORTED_CARGO
+            ),
+        })
+    }
+}
+
 /// The exact raw tool evidence mutation planning will require.
 fn mutation_tool_versions(
     executor: &dyn Executor,
     directory: &Path,
+    cargo_environment: &[(String, String)],
     cancellation: &Cancellation,
 ) -> Result<ToolVersions, Error> {
     let probes = vec![
@@ -3678,6 +3785,7 @@ fn mutation_tool_versions(
             "cargo",
             vec!["--version".to_owned()],
             ToolName::Cargo,
+            cargo_environment,
             cancellation,
         )?,
         exact_tool_probe(
@@ -3686,6 +3794,7 @@ fn mutation_tool_versions(
             "rustc",
             vec!["--version".to_owned()],
             ToolName::Rustc,
+            &[],
             cancellation,
         )?,
         exact_tool_probe(
@@ -3694,6 +3803,7 @@ fn mutation_tool_versions(
             "cargo",
             vec!["nextest".to_owned(), "--version".to_owned()],
             ToolName::CargoNextest,
+            cargo_environment,
             cancellation,
         )?,
         exact_tool_probe(
@@ -3702,6 +3812,7 @@ fn mutation_tool_versions(
             "cargo",
             vec!["mutants".to_owned(), "--version".to_owned()],
             ToolName::CargoMutants,
+            cargo_environment,
             cancellation,
         )?,
     ];
@@ -3713,12 +3824,17 @@ fn preflight_tool_versions(
     mode: Mode,
     executor: &dyn Executor,
     directory: &Path,
+    cargo_environment: &[(String, String)],
     cancellation: &Cancellation,
 ) -> Result<ToolVersions, Error> {
     match mode {
-        Mode::Test => tool_versions(executor, directory, cancellation),
-        Mode::Coverage => coverage_tool_versions(executor, directory, cancellation),
-        Mode::Mutation => mutation_tool_versions(executor, directory, cancellation),
+        Mode::Test => tool_versions(executor, directory, cargo_environment, cancellation),
+        Mode::Coverage => {
+            coverage_tool_versions(executor, directory, cargo_environment, cancellation)
+        }
+        Mode::Mutation => {
+            mutation_tool_versions(executor, directory, cargo_environment, cancellation)
+        }
     }
 }
 
@@ -3729,9 +3845,18 @@ fn exact_tool_probe(
     program: &str,
     arguments: Vec<String>,
     tool: ToolName,
+    environment: &[(String, String)],
     cancellation: &Cancellation,
 ) -> Result<ToolProbe, Error> {
-    let output = probe(executor, directory, program, arguments, cancellation)?;
+    let output = probe_with_capture_environment(
+        executor,
+        directory,
+        program,
+        arguments,
+        environment.to_vec(),
+        StdoutCapture::Diagnostic,
+        cancellation,
+    )?;
     ToolProbe::parse(tool, &output).map_err(|source| Error::Tooling {
         detail: format!("{tool} reported an unusable exact identity: {source}"),
     })
@@ -4341,6 +4466,7 @@ mod tests {
                 Mode::Coverage,
                 &executor,
                 &directory,
+                &[],
                 &Cancellation::new(),
             )
             .expect("the exact probes must build a table");
@@ -4399,9 +4525,14 @@ mod tests {
                 },
             ];
 
-            let versions =
-                preflight_tool_versions(Mode::Test, &executor, &directory, &Cancellation::new())
-                    .expect("the existing test probes must build a table");
+            let versions = preflight_tool_versions(
+                Mode::Test,
+                &executor,
+                &directory,
+                &[],
+                &Cancellation::new(),
+            )
+            .expect("the existing test probes must build a table");
 
             assert_eq!(executor.requests.into_inner(), expected_requests);
             assert!(versions.exact(ToolName::Rustc).is_some());
@@ -4451,6 +4582,7 @@ mod tests {
                 Mode::Mutation,
                 &executor,
                 &directory,
+                &[],
                 &Cancellation::new(),
             )
             .expect("the exact mutation probes must build a table");
@@ -4474,6 +4606,7 @@ mod tests {
                 Mode::Coverage,
                 &executor,
                 &directory,
+                &[],
                 &Cancellation::new(),
             )
             .expect_err("a malformed exact identity must refuse the preflight");
@@ -4515,6 +4648,7 @@ mod tests {
                     Mode::Coverage,
                     &executor,
                     &PathBuf::from("/workspace"),
+                    &[],
                     &Cancellation::new(),
                 )
                 .expect_err("the arranged process refusal must stop preflight");
@@ -4543,6 +4677,7 @@ mod tests {
                 let error = mutation_tool_versions(
                     &executor,
                     &PathBuf::from("/workspace"),
+                    &[],
                     &Cancellation::new(),
                 )
                 .expect_err("the arranged process refusal must stop preflight");
@@ -4649,7 +4784,7 @@ mod tests {
                 (ProbeFamily::EffectiveConfiguration, "rustc --print cfg"),
                 (
                     ProbeFamily::StructuredInventory,
-                    "cargo nextest list --message-format json --ignore-default-filter",
+                    "cargo nextest list --message-format json --ignore-default-filter --locked",
                 ),
             ];
 
@@ -4662,10 +4797,14 @@ mod tests {
                 let cancellation = Cancellation::new();
                 cancellation.interrupt();
                 let result = match case {
-                    ProbeFamily::ToolVersions => {
-                        preflight_tool_versions(Mode::Test, &executor, &directory, &cancellation)
-                            .map(|_versions| ())
-                    }
+                    ProbeFamily::ToolVersions => preflight_tool_versions(
+                        Mode::Test,
+                        &executor,
+                        &directory,
+                        &[],
+                        &cancellation,
+                    )
+                    .map(|_versions| ()),
                     ProbeFamily::BuildConfiguration => {
                         build_configuration(&executor, &directory, &cancellation)
                             .map(|_configuration| ())
@@ -4718,6 +4857,7 @@ mod tests {
                     Mode::Test,
                     &executor,
                     &PathBuf::from("/workspace"),
+                    &[],
                     &cancellation,
                 )
                 .expect_err("closed admission must refuse the first tool probe");
@@ -4801,7 +4941,7 @@ mod tests {
                 },
             ];
 
-            let versions = mutation_tool_versions(&executor, &directory, &Cancellation::new())
+            let versions = mutation_tool_versions(&executor, &directory, &[], &Cancellation::new())
                 .expect("the exact mutation probes must build a table");
 
             assert_eq!(*executor.requests.borrow(), expected_requests);
@@ -4931,8 +5071,8 @@ mod tests {
     mod verified_coverage {
         use super::super::{
             CapturedDiscovery, Error, ModeDispatch, PrePlanCancellationCause, Request, RunControl,
-            RunFailure, before_report, discovered, discovered_for_run, dispatch_mode, mode_summary,
-            verified, verified_coverage,
+            RunFailure, before_report, cargo_configuration_inputs, discovered, discovered_for_run,
+            dispatch_mode, mode_summary, prepare_cargo_lockfile, verified, verified_coverage,
         };
         use super::coverage_dispatch::versions;
         use super::{CORRECT_CHANGE, LIBRARY, MANIFEST, ORIGINAL_BODY};
@@ -4974,6 +5114,9 @@ mod tests {
             let git = ProcessRunner::new(repo.path().to_path_buf());
             let selector = Selector::parse("HEAD").expect("the selector must parse");
             let root = snapshot::root(&git).expect("the repository root must resolve");
+            let owned_directory = tempdir().expect("the owned root must build");
+            let owned = AbsolutePath::parse(&owned_directory.path().to_string_lossy())
+                .expect("the owned root must parse");
             let inputs = snapshot::read(&git).expect("the repository inputs must read");
             let change =
                 resolved_change(&git, &selector, inputs).expect("the non-Rust change must resolve");
@@ -4982,6 +5125,7 @@ mod tests {
                 &executor,
                 repo.path(),
                 &root,
+                &owned,
                 &change,
                 &Cancellation::new(),
             )
@@ -5010,6 +5154,9 @@ mod tests {
             let git = ProcessRunner::new(repo.path().to_path_buf());
             let selector = Selector::parse("HEAD").expect("the selector must parse");
             let root = snapshot::root(&git).expect("the repository root must resolve");
+            let owned_directory = tempdir().expect("the owned root must build");
+            let owned = AbsolutePath::parse(&owned_directory.path().to_string_lossy())
+                .expect("the owned root must parse");
             let inputs = snapshot::read(&git).expect("the repository inputs must read");
             let change =
                 resolved_change(&git, &selector, inputs).expect("the Rust change must resolve");
@@ -5018,11 +5165,28 @@ mod tests {
                 &executor,
                 repo.path(),
                 &root,
+                &owned,
                 &change,
                 &Cancellation::new(),
             )
             .expect("the changed discovery must complete");
             assertion(&captured, &root)
+        }
+
+        /// Establishes the shared lockfile required by lower-level Cargo
+        /// dispatch helpers that deliberately bypass public run preparation.
+        fn prepare_owned_lockfile(workspace: &AbsolutePath, owned: &AbsolutePath) {
+            let directory = PathBuf::from(workspace.to_string());
+            let inputs = cargo_configuration_inputs(&directory, workspace)
+                .expect("the fixture Cargo inputs must capture");
+            prepare_cargo_lockfile(
+                &ProcessExecutor,
+                &directory,
+                owned,
+                &inputs,
+                &Cancellation::new(),
+            )
+            .expect("the fixture lockfile must prepare");
         }
 
         #[test]
@@ -5039,6 +5203,9 @@ mod tests {
             let git = ProcessRunner::new(repo.path().to_path_buf());
             let selector = Selector::parse("HEAD").expect("the selector must parse");
             let root = snapshot::root(&git).expect("the repository root must resolve");
+            let owned_directory = tempdir().expect("the owned root must build");
+            let owned = AbsolutePath::parse(&owned_directory.path().to_string_lossy())
+                .expect("the owned root must parse");
             let inputs = snapshot::read(&git).expect("the repository inputs must read");
             let change = resolved_change(&git, &selector, inputs).expect("the change must resolve");
             let cancellation = Cancellation::new();
@@ -5049,6 +5216,7 @@ mod tests {
                 &ProcessExecutor,
                 repo.path(),
                 &root,
+                &owned,
                 &change,
                 &cancellation,
             )
@@ -5077,6 +5245,49 @@ mod tests {
                 .expect("metadata cancellation evidence must compose");
             assert!(report.events.contains("\"stage\":\"metadata\""));
             assert!(report.events.contains("\"cause\":\"interrupt\""));
+        }
+
+        #[test]
+        fn retains_a_metadata_process_refusal_before_discovery() {
+            let repo = Repo::init().expect("the repository must initialize");
+            repo.write_file("Cargo.toml", MANIFEST)
+                .expect("the manifest must be written");
+            repo.write_file("src/lib.rs", LIBRARY)
+                .expect("the library must be written");
+            repo.commit_all("Add the witness package")
+                .expect("the commit must apply");
+            repo.write_file("README.md", "changed documentation\n")
+                .expect("the non-Rust change must be written");
+            let git = ProcessRunner::new(repo.path().to_path_buf());
+            let selector = Selector::parse("HEAD").expect("the selector must parse");
+            let root = snapshot::root(&git).expect("the repository root must resolve");
+            let owned_directory = tempdir().expect("the owned root must build");
+            let owned = AbsolutePath::parse(&owned_directory.path().to_string_lossy())
+                .expect("the owned root must parse");
+            let inputs = snapshot::read(&git).expect("the repository inputs must read");
+            let change = resolved_change(&git, &selector, inputs).expect("the change must resolve");
+            repo.write_file("Cargo.toml", "not valid TOML\n")
+                .expect("the malformed manifest must be written");
+
+            let error = discovered_for_run(
+                &git,
+                &ProcessExecutor,
+                repo.path(),
+                &root,
+                &owned,
+                &change,
+                &Cancellation::new(),
+            )
+            .expect_err("a metadata process refusal must stop discovery");
+
+            assert!(matches!(&error, RunFailure::BeforeReport(_)));
+            let RunFailure::BeforeReport(failure) = error else {
+                return;
+            };
+            assert!(matches!(failure.primary, Error::Workspace { .. }));
+            let report = before_report(&request(Mode::Test), &failure, Vec::new())
+                .expect("the metadata refusal evidence must compose");
+            assert!(report.events.contains("\"stage\":\"metadata\""));
         }
 
         /// An empty inventory for an empty target selection.
@@ -5287,6 +5498,7 @@ mod tests {
                         .expect("the owned root must be UTF-8"),
                 )
                 .expect("the owned root must parse");
+                prepare_owned_lockfile(root, &owned);
 
                 let dispatch = dispatch_mode(
                     ProcessExecutor,
@@ -5386,6 +5598,7 @@ mod tests {
                         .expect("the owned root must be UTF-8"),
                 )
                 .expect("the owned root must parse");
+                prepare_owned_lockfile(root, &owned);
 
                 let error = mode_summary(
                     ProcessExecutor,
@@ -5893,7 +6106,7 @@ fn main() {
                     );
                     assert_eq!(
                         cancellation_failure.request().child().rendered(),
-                        "cargo mutants --list --json"
+                        "cargo mutants --locked --list --json"
                     );
                     assert!(cancellation_failure.child().is_none());
                     assert!(cancellation_failure.partial().is_none());
@@ -6992,12 +7205,14 @@ fn main() {
     mod helper_boundaries {
         use super::super::{
             Error, absolute_directory, build_configuration, cargo_configuration_inputs,
-            configurations, inventory, probe_with_capture, tool_versions,
+            configurations, exact_cargo_version, inventory, prepare_cargo_lockfile,
+            probe_with_capture, tool_versions,
         };
+        use crate::cargo::configuration::ConfigurationInputs;
         use crate::failure::FailureClass;
         use crate::git::snapshot;
         use crate::model::function::PackageName;
-        use crate::model::repository::{ToolName, ToolVersions, Version};
+        use crate::model::repository::{AbsolutePath, ToolName, ToolVersions, Version};
         use crate::model::task::{Capture, FailedExit, Observation};
         use crate::process::{
             CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
@@ -7008,7 +7223,9 @@ fn main() {
         use core::fmt;
         use core::num::NonZeroU8;
         use std::collections::BTreeMap;
+        use std::fs;
         use std::path::Path;
+        use tempfile::tempdir;
 
         /// A deterministic child-result queue.
         struct Replay {
@@ -7194,7 +7411,12 @@ fn main() {
                 })
             };
             assert!(matches!(
-                tool_versions(&Replay::new(vec![unavailable()]), directory, &cancellation,),
+                tool_versions(
+                    &Replay::new(vec![unavailable()]),
+                    directory,
+                    &[],
+                    &cancellation,
+                ),
                 Err(Error::Tooling { .. })
             ));
             assert!(matches!(
@@ -7204,6 +7426,7 @@ fn main() {
                         unavailable(),
                     ]),
                     directory,
+                    &[],
                     &cancellation,
                 ),
                 Err(Error::Tooling { .. })
@@ -7216,6 +7439,7 @@ fn main() {
                         unavailable(),
                     ]),
                     directory,
+                    &[],
                     &cancellation,
                 ),
                 Err(Error::Tooling { .. })
@@ -7226,7 +7450,7 @@ fn main() {
                 Ok(success("cargo-nextest 0.9.122 (14513ce84 2026-01-14)\n")),
             ]);
             let versions =
-                tool_versions(&tools, directory, &cancellation).expect("all tools must pin");
+                tool_versions(&tools, directory, &[], &cancellation).expect("all tools must pin");
             assert!(versions.exact(ToolName::Cargo).is_some());
             assert!(versions.version(ToolName::Rustc).is_some());
 
@@ -7271,13 +7495,69 @@ fn main() {
 
         #[test]
         fn cargo_configuration_capture_retains_its_typed_preflight_refusal() {
-            let error = cargo_configuration_inputs(Path::new("relative"))
+            let root = AbsolutePath::parse("/workspace").expect("the root must parse");
+            let error = cargo_configuration_inputs(Path::new("relative"), &root)
                 .expect_err("a relative Cargo invocation directory must refuse");
 
             assert!(matches!(error, snapshot::Error::Configuration { .. }));
             assert_eq!(error.class(), FailureClass::Repository);
             assert!(error.to_string().contains("not absolute"));
             assert!(error.source().is_some());
+        }
+
+        #[test]
+        fn exact_cargo_preflight_refuses_mismatch_and_process_failure() {
+            let directory = Path::new("/workspace");
+            let cancellation = Cancellation::new();
+            let mismatch = Replay::new(vec![Ok(success("cargo 1.96.0 (deadbeef0 2026-01-01)\n"))]);
+            let unavailable = Replay::new(vec![Err(ProcessError::Spawn {
+                command: "cargo --version".to_owned(),
+                detail: "injected".to_owned(),
+            })]);
+
+            let mismatch_error = exact_cargo_version(&mismatch, directory, &cancellation)
+                .expect_err("a different exact Cargo identity must refuse");
+            let process_error = exact_cargo_version(&unavailable, directory, &cancellation)
+                .expect_err("a Cargo probe process failure must refuse");
+
+            assert!(matches!(mismatch_error, Error::Tooling { .. }));
+            assert!(
+                mismatch_error
+                    .to_string()
+                    .contains("unsupported exact identity")
+            );
+            assert!(matches!(process_error, Error::Tooling { .. }));
+        }
+
+        #[test]
+        fn lockfile_preparation_retains_a_seed_refusal() {
+            let root = tempdir().expect("the fixture root must build");
+            let workspace = root.path().join("workspace");
+            let cargo_home = root.path().join("cargo-home");
+            let owned_directory = root.path().join("owned");
+            fs::create_dir_all(&workspace).expect("the workspace must build");
+            fs::create_dir_all(&cargo_home).expect("the Cargo home must build");
+            fs::create_dir_all(&owned_directory).expect("the owned root must build");
+            fs::write(workspace.join("Cargo.lock"), "version = 4\n")
+                .expect("the source lockfile must be written");
+            fs::write(owned_directory.join("Cargo.lock"), "occupied\n")
+                .expect("the occupied destination must be written");
+            let inputs =
+                ConfigurationInputs::capture_for_workspace(&workspace, &cargo_home, &workspace)
+                    .expect("the Cargo inputs must capture");
+            let owned = AbsolutePath::parse(&owned_directory.to_string_lossy())
+                .expect("the owned root must parse");
+
+            let error = prepare_cargo_lockfile(
+                &Replay::new(Vec::new()),
+                &workspace,
+                &owned,
+                &inputs,
+                &Cancellation::new(),
+            )
+            .expect_err("an occupied lockfile seed must refuse preparation");
+
+            assert!(matches!(error, Error::Preflight { .. }));
         }
     }
 
@@ -7388,6 +7668,7 @@ fn main() {
                 }
                 let [
                     llvm_cov,
+                    locked,
                     branch,
                     json,
                     output_path,
@@ -7404,6 +7685,7 @@ fn main() {
                 assert_eq!(
                     [
                         llvm_cov.as_str(),
+                        locked.as_str(),
                         branch.as_str(),
                         json.as_str(),
                         output_path.as_str(),
@@ -7414,6 +7696,7 @@ fn main() {
                     ],
                     [
                         "llvm-cov",
+                        "--locked",
                         "--branch",
                         "--json",
                         "--output-path",
@@ -7535,6 +7818,7 @@ fn main() {
                 Mode::Mutation,
                 &ProcessExecutor,
                 repo.path(),
+                &[],
                 &Cancellation::new(),
             )
             .expect("the mutation tools must be independently probed");
@@ -8023,11 +8307,11 @@ fn main() {
             let expected_human = format!(
                 "rust-test-isolator: mutation after tree {} produced 2 report(s) for 2 task(s)\n\
                  rust-test-isolator: mutation task double#mutation-unit\n\
-                 rust-test-isolator: mutation command cargo mutants --package witness --test-tool nextest --timeout 60 --output {} --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=tests::double::doubles_two))\n\
+                 rust-test-isolator: mutation command cargo mutants --locked --package witness --test-tool nextest --timeout 60 --output {} --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=tests::double::doubles_two))\n\
                  rust-test-isolator: mutation outcomes {}/mutants.out/outcomes.json (727 bytes)\n\
                  rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
                  rust-test-isolator: mutation task double#mutation-property\n\
-                 rust-test-isolator: mutation command cargo mutants --package witness --test-tool nextest --timeout 60 --output {} --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=proptests::double::doubles_every_small_value))\n\
+                 rust-test-isolator: mutation command cargo mutants --locked --package witness --test-tool nextest --timeout 60 --output {} --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=proptests::double::doubles_every_small_value))\n\
                  rust-test-isolator: mutation outcomes {}/mutants.out/outcomes.json (727 bytes)\n\
                  rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
                  rust-test-isolator: selector HEAD resolved to 2 task(s); verdict passed\n\
@@ -8105,11 +8389,11 @@ fn main() {
             let expected_human = format!(
                 "rust-test-isolator: mutation after tree {} produced 2 report(s) for 2 task(s)\n\
                  rust-test-isolator: mutation task double#mutation-unit\n\
-                 rust-test-isolator: mutation command cargo mutants --package witness --test-tool nextest --timeout 60 --output {}/task-17910218d0c8a3992a1891b1257dcb1f/output --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=tests::double::doubles_two))\n\
+                 rust-test-isolator: mutation command cargo mutants --locked --package witness --test-tool nextest --timeout 60 --output {}/task-17910218d0c8a3992a1891b1257dcb1f/output --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=tests::double::doubles_two))\n\
                  rust-test-isolator: mutation outcomes {}/task-17910218d0c8a3992a1891b1257dcb1f/output/mutants.out/outcomes.json (727 bytes)\n\
                  rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
                  rust-test-isolator: mutation task double#mutation-property\n\
-                 rust-test-isolator: mutation command cargo mutants --package witness --test-tool nextest --timeout 60 --output {}/task-c290ccfac94686383c961f121653e28c/output --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=proptests::double::doubles_every_small_value))\n\
+                 rust-test-isolator: mutation command cargo mutants --locked --package witness --test-tool nextest --timeout 60 --output {}/task-c290ccfac94686383c961f121653e28c/output --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=proptests::double::doubles_every_small_value))\n\
                  rust-test-isolator: mutation outcomes {}/task-c290ccfac94686383c961f121653e28c/output/mutants.out/outcomes.json (727 bytes)\n\
                  rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
                  rust-test-isolator: selector HEAD resolved to 2 task(s); verdict passed\n",
@@ -8567,7 +8851,7 @@ fn main() {
         }
 
         #[test]
-        fn retains_workspace_acquisition_and_module_graph_failures() {
+        fn retains_lockfile_preparation_and_module_graph_failures() {
             let invalid_manifest = witness();
             invalid_manifest
                 .write_file("Cargo.toml", "not valid TOML\n")
@@ -8583,13 +8867,13 @@ fn main() {
             };
             assert!(matches!(
                 &metadata_failure.primary().0,
-                PrimaryFailureKind::Workspace(_)
+                PrimaryFailureKind::Tooling(_)
             ));
             assert!(
                 metadata_failure
                     .report()
                     .events
-                    .contains("\"stage\":\"metadata\"")
+                    .contains("\"stage\":\"probe\"")
             );
 
             let invalid_graph = packaged(

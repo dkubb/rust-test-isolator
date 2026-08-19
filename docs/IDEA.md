@@ -208,6 +208,13 @@ output paths MUST NOT participate in source discovery or change selection,
 although caller-owned configuration visible to Cargo remains part of the
 invoked checkout's execution context.
 
+The caller's `Cargo.lock` presence and bytes MUST be recorded with the other
+execution inputs. One invocation-owned lockfile MUST be seeded from those bytes
+or generated under the verified Cargo version when the caller had none. Every
+later dependency-resolving Cargo child MUST use that one resolution without
+creating or updating the caller's lockfile. A caller lockfile or accepted Cargo
+configuration source that changes during the invocation MUST fail postflight.
+
 Every selector MUST be parsed as structured input and resolved by Git without
 shell interpolation. For an explicit range, an omitted end MUST normalize to
 `HEAD`; a supplied end MUST resolve to the same commit as `HEAD`; and the start

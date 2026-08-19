@@ -42,10 +42,10 @@ subject or a passing unit test.
 | --- | --- | --- |
 | 0 | Reopened | The original spikes and exact production tool-pin parity are captured, but the effective Cargo-configuration decision still requires production witnesses. |
 | 1 | Reopened | Validated identities, task states, failure classes, stable exits, and the removal of the obsolete not-implemented state are delivered; planned primary failures still need a terminal-summary carrier. |
-| 2 | Reopened | Selector resolution and diff normalization replay the Stage 0 fixtures; postflight must also account for every accepted execution-relevant Cargo configuration input. |
+| 2 | Reopened | Selector resolution and diff normalization replay the Stage 0 fixtures; Cargo configuration files and the caller lockfile are captured and rechecked, while the effective environment decision remains open. |
 | 3 | Delivered | Production Cargo/module indexing, cfg evaluation, hunk classification, historical mapping, deduplication, and explicit module paths are in the full gate. |
 | 4 | Delivered | Exact inventory mapping covers public and private contracts, including optional-but-enforced properties for functions without runtime inputs. |
-| 5 | Reopened | Default-mode planning, execution, scheduling, exact common tool pins, and success evidence are delivered; effective Cargo configuration and metadata-artifact confinement remain open. |
+| 5 | Reopened | Default-mode planning, execution, scheduling, exact common tool pins, success evidence, and metadata/lock artifact confinement are delivered; effective Cargo configuration remains open. |
 | 6 | Reopened | Coverage execution, exact common and mode-specific pins, and verdicts are delivered; terminal evidence for post-plan setup, collection, and postflight failures remains open. |
 | 7 | Reopened | Mutation execution, exact common and mode-specific pins, and verdicts are delivered; terminal evidence for post-plan setup, collection, and postflight failures remains open. |
 | 8 | Reopened | Self-dogfood, consumer comparisons, and exact compatibility enforcement remain valid, but artifact confinement, terminal evidence, and delivered-state documentation must be repaired before completion is reclaimed. |
@@ -485,20 +485,25 @@ Next executable sequence:
 1. Prove how Cargo configuration and environment enter the effective
    host/default/test build, then make discovery, inventory, metadata, and all
    three verification modes share or refuse that exact configuration.
-2. Record and recheck every accepted execution-relevant configuration input,
-   and confine metadata target and lockfile artifacts to the invocation root.
-3. Define versioned terminal evidence for every failure after planning, then
+2. Define versioned terminal evidence for every failure after planning, then
    preserve collected task outcomes through setup, collection, postflight,
    interruption, and cleanup failures.
-4. Reconcile IDEA, ARCHITECTURE, README, and this plan with the resulting
+3. Reconcile IDEA, ARCHITECTURE, README, and this plan with the resulting
    shipped behavior.
-5. Repeat an independent plan-to-implementation audit. Reclaim Delivered only
+4. Repeat an independent plan-to-implementation audit. Reclaim Delivered only
    when that audit finds no unexplained acceptance gap and clean `just ci`
    still passes.
-6. Keep `git-split` gate adoption separate. If it adopts the strict modes,
+5. Keep `git-split` gate adoption separate. If it adopts the strict modes,
    expand its unit and generated contracts until the recorded 70-task coverage
    and mutation comparisons pass; do not weaken this tool's class-independent
    claims to make adoption easier.
+
+The 2026-08-19 lockfile repair completed the former configuration-input and
+artifact item: the caller lockfile is captured as bytes or absence, seeded or
+generated exactly once under the pinned Cargo build, shared by every Cargo
+child, frozen with `--locked` after preparation, and rechecked at postflight.
+Metadata and every phase-specific Cargo target now live below the invocation
+root. Effective Cargo configuration remains the next independent boundary.
 
 Acceptance:
 

@@ -189,6 +189,17 @@ tool output into domain observations. Judge applies absolute pass criteria.
 Render emits JSONL and, only when requested, skipped diagnostics. Postflight
 proves that `HEAD` and recorded inputs still match preflight.
 
+Cargo preparation is a closed preflight substage. It first verifies the exact
+Cargo build identity before trusting the external-lockfile interface. It then
+captures the workspace `Cargo.lock` as present bytes or explicit absence,
+copies present bytes mode 0600 into the invocation root, or generates an absent
+lockfile there. A seeded lock is checked by `cargo generate-lockfile --locked`.
+All later Cargo-aware probes and tasks share the prepared lock through
+`CARGO_RESOLVER_LOCKFILE_PATH`; dependency-resolving commands also pass
+`--locked`. Metadata uses `--no-deps`, a disjoint invocation-owned target, and
+the same lock environment. Postflight rereads both the caller lockfile and the
+complete captured Cargo configuration graph.
+
 Every phase takes immutable input and returns either validated output or a
 typed failure. Planning completes before the first verification task starts, so
 a late discovery problem cannot leave a misleading partial success.
@@ -479,6 +490,10 @@ Every child receives task-owned build and report paths outside the repository,
 including an external `CARGO_TARGET_DIR`. Every Cargo child in the invocation
 also receives the same invocation-owned `CARGO_RESOLVER_LOCKFILE_PATH`, so
 disjoint build roots cannot independently resolve different dependency graphs.
+The prepared lock is the only resolution authority: inventory, test, coverage,
+and mutation commands carry `--locked`, while metadata is the pinned
+`cargo metadata --no-deps` interface and receives the same external lock and
+target environment.
 An adapter that cannot prevent its tool from writing inside the repository is
 unsupported until the relevant proof spike establishes an equally strict
 owned-output boundary. Child tools therefore do not modify the permitted

@@ -427,7 +427,7 @@ impl Executor for CoverageFixtureExecutor {
         if let Some(export) = self.export {
             let report = request
                 .arguments
-                .get(4)
+                .get(5)
                 .expect("the report argument must exist");
             fs::write(report, export).expect("the arranged export must be writable");
         }
@@ -825,6 +825,7 @@ impl Context {
 pub fn run_arguments(filterset: &str, report: &Path) -> Vec<String> {
     vec![
         "llvm-cov".to_owned(),
+        "--locked".to_owned(),
         "--branch".to_owned(),
         "--json".to_owned(),
         "--output-path".to_owned(),
@@ -1103,6 +1104,7 @@ mod tests {
             program: PROGRAM.to_owned(),
             arguments: vec![
                 "llvm-cov".to_owned(),
+                "--locked".to_owned(),
                 "--branch".to_owned(),
                 "--json".to_owned(),
                 "--output-path".to_owned(),
@@ -2416,7 +2418,7 @@ mod tests {
                 }
                 let report = request
                     .arguments
-                    .get(4)
+                    .get(5)
                     .expect("the report argument must exist");
                 fs::write(report, self.export).expect("the coverage report must be writable");
                 Ok(ChildResult {
@@ -2935,7 +2937,7 @@ mod tests {
                 .map(|request| {
                     let path = request
                         .arguments
-                        .get(4)
+                        .get(5)
                         .expect("the report argument must exist");
                     (
                         request.rendered(),

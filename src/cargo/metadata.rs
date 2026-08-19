@@ -294,7 +294,7 @@ pub fn acquire(
     workspace: &Path,
     root: &Path,
 ) -> Result<WorkspaceContext, Error> {
-    let request = request(workspace);
+    let request = request(workspace, Vec::new());
     let result = executor.execute(&request)?;
     project(&result, root)
 }
@@ -311,9 +311,10 @@ pub(crate) fn acquire_cancellable(
     executor: &dyn Executor,
     workspace: &Path,
     root: &Path,
+    environment: Vec<(String, String)>,
     cancellation: &Cancellation,
 ) -> Result<ChildExecution<WorkspaceContext, CancelledChild>, Error> {
-    let request = request(workspace);
+    let request = request(workspace, environment);
     match execute_cancellable(executor, &request, cancellation)? {
         ChildExecution::Completed(result) => project(&result, root).map(ChildExecution::Completed),
         ChildExecution::Cancelled(cancelled) => Ok(ChildExecution::Cancelled(cancelled)),
@@ -321,12 +322,12 @@ pub(crate) fn acquire_cancellable(
 }
 
 /// Constructs the sole pinned cargo metadata request.
-fn request(workspace: &Path) -> ChildRequest {
+fn request(workspace: &Path, environment: Vec<(String, String)>) -> ChildRequest {
     ChildRequest {
         program: PROGRAM.to_owned(),
         arguments: arguments(),
         directory: workspace.to_path_buf(),
-        environment: Vec::new(),
+        environment,
         stdout_capture: StdoutCapture::Diagnostic,
     }
 }
@@ -879,6 +880,7 @@ mod tests {
                 &executor,
                 Path::new("/repo"),
                 Path::new("/repo"),
+                Vec::new(),
                 &Cancellation::new(),
             )
             .expect_err("the cancellable child failure must propagate");
@@ -945,6 +947,7 @@ mod tests {
                 &executor,
                 Path::new("/repo"),
                 Path::new("/repo"),
+                Vec::new(),
                 &cancellation,
             )
             .expect("interruption is exact execution evidence, not a metadata refusal");

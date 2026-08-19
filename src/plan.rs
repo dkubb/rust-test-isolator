@@ -77,7 +77,7 @@ const SUPPORTED_COVERAGE_DRIVER: &str = "cargo-llvm-cov 0.8.7";
 const SUPPORTED_COMPILER: &str = "rustc 1.97.0 (2d8144b78 2026-07-07)";
 
 /// The exact Cargo report whose resolver and configuration interfaces are used.
-const SUPPORTED_CARGO: &str = "cargo 1.97.0 (c980f4866 2026-06-30)";
+pub(crate) const SUPPORTED_CARGO: &str = "cargo 1.97.0 (c980f4866 2026-06-30)";
 
 /// The exact test runner report proven by Stage 0.
 const SUPPORTED_RUNNER_PROBE: &str = "cargo-nextest 0.9.122 (14513ce84 2026-01-14)";
