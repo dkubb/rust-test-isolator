@@ -98,9 +98,11 @@ diagnostics without turning the constructs into targets or failures.
 ### Test
 
 The default mode creates one task per changed function and runs the exact union
-of its unit and property contract tests. Success proves that every selected
-test passed. It does not prove dynamic reachability of a private function,
-coverage, mutation sensitivity, or behavior across several components.
+of its unit and property contract tests. Every filter names the retained
+package, nextest binary ID, and fully qualified test name, so a duplicate name
+in another binary cannot enter the run. Success proves that every selected test
+passed. It does not prove dynamic reachability of a private function, coverage,
+mutation sensitivity, or behavior across several components.
 
 ### Coverage
 

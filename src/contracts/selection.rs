@@ -3,7 +3,8 @@
 //!
 //! A filterset string is only a serialized projection of the intended
 //! `TestId` set, so it is never trusted on its own. The adapter
-//! renders `package(=<pkg>) & (test(=<name>) | …)`, lists again with
+//! renders `package(=<pkg>) & ((binary_id(=<binary>) & test(=<name>)) | …)`,
+//! lists again with
 //! that expression, and compares the runner's matched set back to the
 //! intended set before a single test runs. That round-trip is the
 //! ratified Stage 0.5 requirement and it is what turns a string into
@@ -15,9 +16,10 @@
 //! rather than an error, so a run without the flag can quietly verify
 //! nothing.
 //!
-//! The unqualified `test(=…)` predicate matches across packages, which
-//! is why the expression always conjoins `package(=…)` and why one
-//! selection may never span two packages.
+//! The unqualified `test(=…)` predicate matches across packages and test
+//! binaries. The expression therefore conjoins both `package(=…)` and the
+//! retained nextest `binary_id(=…)`; one selection may never span two
+//! packages.
 
 #![expect(
     clippy::implicit_return,
@@ -169,7 +171,8 @@ pub fn render(tests: &[&TestId]) -> Result<String, Error> {
     let mut clauses: Vec<String> = Vec::with_capacity(tests.len());
     for test in tests {
         let name = test.name.to_string();
-        clauses.push(format!("test(={name})"));
+        let binary = test.binary.runner_id.text();
+        clauses.push(format!("(binary_id(={binary}) & test(={name}))"));
     }
     Ok(format!("package(={package}) & ({})", clauses.join(" | ")))
 }
@@ -336,12 +339,17 @@ mod tests {
 
     /// One test identity in the named package.
     fn test_id(package: &str, name: &str) -> TestId {
+        test_id_in_binary(package, package, name)
+    }
+
+    /// One test identity in an explicit nextest binary.
+    fn test_id_in_binary(package: &str, binary: &str, name: &str) -> TestId {
         TestId {
             binary: TestBinaryId {
                 package: PackageName::parse(package).expect("the package must parse"),
                 target: TargetName::parse(package).expect("the target must parse"),
                 kind: BinaryKind::Library,
-                runner_id: RunnerBinaryId::parse(package).expect("the binary ID must parse"),
+                runner_id: RunnerBinaryId::parse(binary).expect("the binary ID must parse"),
             },
             name: TestName::parse(name).expect("the name must parse"),
         }
@@ -421,7 +429,7 @@ mod tests {
 
     mod render {
         use super::super::render;
-        use super::test_id;
+        use super::{test_id, test_id_in_binary};
 
         #[test]
         fn conjoins_the_package_with_the_exact_name_alternation() {
@@ -432,8 +440,9 @@ mod tests {
 
             assert_eq!(
                 rendered,
-                "package(=alpha) & (test(=tests::double::doubles_two) | \
-                 test(=proptests::double::holds))"
+                "package(=alpha) & ((binary_id(=alpha) & \
+                 test(=tests::double::doubles_two)) | (binary_id(=alpha) & \
+                 test(=proptests::double::holds)))"
             );
         }
 
@@ -468,7 +477,21 @@ mod tests {
 
             assert_eq!(
                 rendered,
-                "package(=alpha-beta) & (test(=tests::double::works))"
+                "package(=alpha-beta) & ((binary_id(=alpha-beta) & \
+                 test(=tests::double::works)))"
+            );
+        }
+
+        #[test]
+        fn qualifies_a_duplicate_name_with_the_retained_binary_id() {
+            let test = test_id_in_binary("alpha", "alpha::collision", "tests::double::works");
+
+            let rendered = render(&[&test]).expect("the binary selection must render");
+
+            assert_eq!(
+                rendered,
+                "package(=alpha) & ((binary_id(=alpha::collision) & \
+                 test(=tests::double::works)))"
             );
         }
     }
@@ -567,15 +590,18 @@ mod tests {
     mod parity {
         use super::super::render;
         use super::test_id;
-        use fixture_harness::nextest::render_exact_filterset;
+        use fixture_harness::nextest::render_binary_exact_filterset;
 
         #[test]
         fn matches_the_reference_projection() {
             let first = test_id("alpha", "tests::double::doubles_two");
             let second = test_id("alpha", "proptests::double::holds");
-            let expected = render_exact_filterset(
+            let expected = render_binary_exact_filterset(
                 "alpha",
-                &["tests::double::doubles_two", "proptests::double::holds"],
+                &[
+                    ("alpha", "tests::double::doubles_two"),
+                    ("alpha", "proptests::double::holds"),
+                ],
             )
             .expect("the reference must render");
 
@@ -713,7 +739,8 @@ mod proptests {
             fn projects_every_valid_package_name(package in package_names()) {
                 let test = test_id(&package, "tests::double::works");
                 let expected = Ok(format!(
-                    "package(={package}) & (test(=tests::double::works))"
+                    "package(={package}) & ((binary_id(={package}) & \
+                     test(=tests::double::works)))"
                 ));
 
                 let rendered = render(&[&test]);
@@ -724,7 +751,9 @@ mod proptests {
             #[test]
             fn projects_every_valid_test_name(name in test_names()) {
                 let test = test_id("alpha", &name);
-                let expected = Ok(format!("package(=alpha) & (test(={name}))"));
+                let expected = Ok(format!(
+                    "package(=alpha) & ((binary_id(=alpha) & test(={name})))"
+                ));
 
                 let rendered = render(&[&test]);
 

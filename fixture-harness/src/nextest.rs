@@ -15,8 +15,9 @@
 //! - a repository `default-filter` masks an exactly selected test with
 //!   mismatch reason `default-filter`; `--ignore-default-filter`
 //!   restores it, so exact selection must pass that flag; and
-//! - the same fully qualified test name can exist in several packages,
-//!   so an exact filterset always conjoins `package(=…)`.
+//! - the same fully qualified test name can exist in several packages or
+//!   binaries, so an exact filterset conjoins `package(=…)` and the retained
+//!   `binary_id(=…)`.
 
 #![expect(
     clippy::implicit_return,
@@ -270,6 +271,33 @@ pub fn render_exact_filterset(package: &str, tests: &[&str]) -> Result<String, E
     Ok(format!("package(={package}) & ({union})"))
 }
 
+/// Renders one binary-qualified exact selection.
+///
+/// Each pair is the retained nextest binary ID and fully qualified test name.
+/// The package conjunction is retained as an independent identity check.
+///
+/// # Errors
+///
+/// Returns an error when any projected name leaves the proven-safe alphabet
+/// or the test set is empty.
+#[inline]
+pub fn render_binary_exact_filterset(
+    package: &str,
+    tests: &[(&str, &str)],
+) -> Result<String, Error> {
+    validate_name(package)?;
+    if tests.is_empty() {
+        return Err(Error::EmptySelection);
+    }
+    let mut clauses = Vec::new();
+    for (binary, name) in tests {
+        validate_name(binary)?;
+        validate_name(name)?;
+        clauses.push(format!("(binary_id(={binary}) & test(={name}))"));
+    }
+    Ok(format!("package(={package}) & ({})", clauses.join(" | ")))
+}
+
 /// Accepts exactly the proven-safe filterset alphabet: ASCII
 /// alphanumerics, underscores, and colons.
 fn validate_name(name: &str) -> Result<(), Error> {
@@ -307,7 +335,10 @@ fn validate_name(name: &str) -> Result<(), Error> {
     reason = "unit tests live inline with the code under test"
 )]
 mod tests {
-    use super::{FilterMatch, List, MismatchReason, TestId, parse_list, render_exact_filterset};
+    use super::{
+        FilterMatch, List, MismatchReason, TestId, parse_list, render_binary_exact_filterset,
+        render_exact_filterset,
+    };
     use crate::workspace::{self, STABLE_TOOLCHAIN, Workspace};
     use std::path::Path;
     use std::process::Command;
@@ -428,7 +459,7 @@ mod tests {
             let target =
                 workspace::owned_dir("nextest-target").expect("the target dir must create");
             let parsed = list(&fixture, target.path(), &[]);
-            assert_eq!(parsed.test_count, 7);
+            assert_eq!(parsed.test_count, 8);
             let ignored = parsed
                 .rust_suites
                 .get("alpha")
@@ -439,7 +470,7 @@ mod tests {
             assert!(ignored.ignored);
             assert_eq!(
                 parsed.matched().len(),
-                6,
+                7,
                 "every non-ignored test must match without a filterset"
             );
         }
@@ -460,7 +491,10 @@ mod tests {
     }
 
     mod render_exact_filterset {
-        use super::{TestId, Workspace, list, render_exact_filterset, workspace};
+        use super::{
+            TestId, Workspace, list, render_binary_exact_filterset, render_exact_filterset,
+            workspace,
+        };
 
         #[test]
         fn renders_a_package_scoped_union() {
@@ -513,8 +547,8 @@ mod tests {
                 name: "tests::describe::one_is_small".to_owned(),
             };
 
-            // The same test name exists in both packages, so the exact
-            // projection must conjoin the package qualifier.
+            // The same test name exists in both packages and in two alpha
+            // binaries, so an exact projection needs both qualifiers.
             let unqualified = list(
                 &fixture,
                 target.path(),
@@ -522,12 +556,25 @@ mod tests {
             );
             assert_eq!(
                 unqualified.matched().len(),
-                2,
-                "an unqualified exact name must be ambiguous across packages"
+                3,
+                "an unqualified exact name must be ambiguous across packages and binaries"
             );
 
-            let filterset = render_exact_filterset("alpha", &["tests::describe::one_is_small"])
-                .expect("safe names must render");
+            let package_only = render_exact_filterset("alpha", &["tests::describe::one_is_small"])
+                .expect("the package-only witness must render");
+            assert_eq!(
+                list(&fixture, target.path(), &["-E", &package_only])
+                    .matched()
+                    .len(),
+                2,
+                "a package qualifier alone must remain ambiguous across alpha binaries",
+            );
+
+            let filterset = render_binary_exact_filterset(
+                "alpha",
+                &[("alpha", "tests::describe::one_is_small")],
+            )
+            .expect("safe identities must render");
             let qualified = list(&fixture, target.path(), &["-E", &filterset]);
             assert_eq!(
                 qualified.matched(),
@@ -536,8 +583,11 @@ mod tests {
             );
 
             // Zero matches is decided from the matched set of a listing.
-            let absent = render_exact_filterset("alpha", &["tests::describe::nonexistent"])
-                .expect("safe names must render");
+            let absent = render_binary_exact_filterset(
+                "alpha",
+                &[("alpha", "tests::describe::nonexistent")],
+            )
+            .expect("safe identities must render");
             let zero = list(&fixture, target.path(), &["-E", &absent]);
             assert_eq!(zero.matched(), Vec::<TestId>::new());
 

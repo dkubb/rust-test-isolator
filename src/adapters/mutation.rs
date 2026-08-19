@@ -7273,11 +7273,13 @@ mod tests {
             ));
             assert_eq!(
                 selected.0.filterset(),
-                "package(=alpha) & (test(=tests::double_until::example))"
+                "package(=alpha) & ((binary_id(=alpha) & \
+                 test(=tests::double_until::example)))"
             );
             assert_eq!(
                 selected.1.filterset(),
-                "package(=alpha) & (test(=proptests::double_until::holds))"
+                "package(=alpha) & ((binary_id(=alpha) & \
+                 test(=proptests::double_until::holds)))"
             );
             assert_eq!(selected.0.selection().names().len(), 1);
             assert!(empty.selection().names().is_empty());

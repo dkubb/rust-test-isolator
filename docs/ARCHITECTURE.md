@@ -447,11 +447,14 @@ a zero-match `nextest run` exits 4. The parser fails closed on any mismatch
 reason outside the proven set (`ignored`, `expression`, `default-filter`).
 
 Execution filters are derived from validated `TestId` values as
-`package(=<pkg>) & (test(=<name>) | ...)`. `PackageName` admits an ASCII
-letter followed by ASCII alphanumerics, dashes, or underscores; `TestName`
-admits one or more `::`-joined ASCII identifier components. The renderer
-projects those closed types without a second string-validation state
-(unqualified `test(=...)` filters match across packages).
+`package(=<pkg>) & ((binary_id(=<binary>) & test(=<name>)) | ...)`.
+`PackageName` admits an ASCII letter followed by ASCII alphanumerics, dashes,
+or underscores; `RunnerBinaryId` retains nextest's validated suite identity;
+and `TestName` admits one or more `::`-joined ASCII identifier components.
+The renderer projects those closed types without a second string-validation
+state. Both qualifiers are required because an unqualified `test(=...)`
+filter can match across packages and across multiple test binaries in one
+package.
 `--ignore-default-filter` is REQUIRED: a repository
 `.config/nextest.toml` `default-filter` otherwise silently masks an exactly
 selected test. A required test listed `ignored: true` still mismatches with

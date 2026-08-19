@@ -1164,7 +1164,7 @@ mod tests {
                 IGNORE_DEFAULT_FILTER.to_owned(),
                 "--no-fail-fast".to_owned(),
                 "-E".to_owned(),
-                format!("package(=alpha) & (test(={test_name}))"),
+                format!("package(=alpha) & ((binary_id(=alpha) & test(={test_name})))"),
             ],
             directory: PathBuf::from("/workspace"),
             environment: vec![

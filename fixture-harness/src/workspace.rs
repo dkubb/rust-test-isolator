@@ -64,7 +64,7 @@ pub const REMOVED_VARIABLES: [&str; 14] = [
 
 /// The checked-in fixture workspace files, as workspace-relative path
 /// and contents pairs in install order.
-const FILES: [(&str, &str); 5] = [
+const FILES: [(&str, &str); 6] = [
     (
         "Cargo.toml",
         include_str!("../fixtures/tool-workspace/Cargo.toml"),
@@ -76,6 +76,10 @@ const FILES: [(&str, &str); 5] = [
     (
         "alpha/src/lib.rs",
         include_str!("../fixtures/tool-workspace/alpha/src/lib.rs"),
+    ),
+    (
+        "alpha/tests/collision.rs",
+        include_str!("../fixtures/tool-workspace/alpha/tests/collision.rs"),
     ),
     (
         "beta/Cargo.toml",
@@ -259,6 +263,7 @@ mod tests {
                     "Cargo.toml",
                     "alpha/Cargo.toml",
                     "alpha/src/lib.rs",
+                    "alpha/tests/collision.rs",
                     "beta/Cargo.toml",
                     "beta/src/lib.rs",
                 ]

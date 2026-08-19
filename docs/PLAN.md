@@ -516,6 +516,10 @@ cfgs that would change source activity. Schema V5 retains V4's sealed plan
 and exact collected outcomes across setup and collection refusals, records
 execution, postflight, cleanup, and termination independently, and fails
 indeterminate termination closed.
+Exact nextest filters now project the retained package, runner binary ID, and
+fully qualified test name. The real fixture duplicates one name across two
+packages and two binaries in one package, proving that package-only projection
+is insufficient and the binary-qualified projection round-trips exactly.
 
 Acceptance:
 
