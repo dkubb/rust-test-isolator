@@ -63,8 +63,8 @@ pub const PROGRAM: &str = "cargo";
 /// The metadata format this adapter accepts.
 pub const FORMAT_VERSION: &str = "1";
 
-/// The target kind of a package's library.
-pub const LIBRARY_KINDS: [&str; 3] = ["lib", "rlib", "proc-macro"];
+/// The target kinds of a package's production library.
+pub const LIBRARY_KINDS: [&str; 6] = ["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"];
 
 /// The target kind of a package's binary.
 pub const BINARY_KIND: &str = "bin";
@@ -729,6 +729,32 @@ mod tests {
                 .find(|found| found.target.name.text() == "suite");
 
             assert!(suite.is_none(), "a test target declares no contract");
+        }
+
+        #[test]
+        fn retains_every_production_library_crate_type() {
+            let document = r#"{"packages":[{"name":"alpha","targets":[
+                {"name":"dynamic","kind":["dylib"],"src_path":"/repo/src/dynamic.rs"},
+                {"name":"foreign","kind":["cdylib"],"src_path":"/repo/src/foreign.rs"},
+                {"name":"static","kind":["staticlib"],"src_path":"/repo/src/static.rs"},
+                {"name":"mixed","kind":["rlib","cdylib","staticlib"],
+                 "src_path":"/repo/src/mixed.rs"}]}]}"#;
+
+            let targets = parse(document, Path::new("/repo")).expect("the document must parse");
+            let observed: Vec<(&str, TargetKind)> = targets
+                .iter()
+                .map(|target| (target.target.name.text(), target.target.kind))
+                .collect();
+
+            assert_eq!(
+                observed,
+                vec![
+                    ("dynamic", TargetKind::Library),
+                    ("foreign", TargetKind::Library),
+                    ("static", TargetKind::Library),
+                    ("mixed", TargetKind::Library),
+                ]
+            );
         }
 
         #[test]

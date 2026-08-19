@@ -10269,6 +10269,17 @@ fn main() {
         [lib]\n\
         path = \"src/lib.rs\"\n";
 
+    /// A fixture manifest whose sole library artifact is a C-compatible
+    /// dynamic library.
+    const CDYLIB_MANIFEST: &str = "[package]\n\
+        name = \"witness\"\n\
+        version = \"0.1.0\"\n\
+        edition = \"2021\"\n\
+        \n\
+        [lib]\n\
+        path = \"src/lib.rs\"\n\
+        crate-type = [\"cdylib\"]\n";
+
     /// The fixture library, following the adopted test convention in
     /// both classes.
     const LIBRARY: &str = "//! Witness library following the adopted test convention.\n\
@@ -11738,10 +11749,10 @@ fn main() {
             reason = "serde_json's test-only json macro internally unwraps infallible literals"
         )]
         use super::{
-            BROKEN_CHANGE, COLLIDING_BODY, COLLIDING_CHANGE, COLLIDING_LIBRARY, CORRECT_CHANGE,
-            FEATURE_LIBRARY, FEATURE_MANIFEST, LIBRARY, MANIFEST, ORIGINAL_BODY, PRIVATE_BODY,
-            PRIVATE_CHANGE, PRIVATE_LIBRARY, STRUCT_CHANGE, STRUCT_LIBRARY, UNCOVERED_CHANGE,
-            ZERO_INPUT_BODY, ZERO_INPUT_CHANGE, ZERO_INPUT_LIBRARY,
+            BROKEN_CHANGE, CDYLIB_MANIFEST, COLLIDING_BODY, COLLIDING_CHANGE, COLLIDING_LIBRARY,
+            CORRECT_CHANGE, FEATURE_LIBRARY, FEATURE_MANIFEST, LIBRARY, MANIFEST, ORIGINAL_BODY,
+            PRIVATE_BODY, PRIVATE_CHANGE, PRIVATE_LIBRARY, STRUCT_CHANGE, STRUCT_LIBRARY,
+            UNCOVERED_CHANGE, ZERO_INPUT_BODY, ZERO_INPUT_CHANGE, ZERO_INPUT_LIBRARY,
         };
         use crate::cli::Mode;
         use crate::failure::{ExitStatus, FailureClass};
@@ -13128,6 +13139,21 @@ fn main() {
                 "the passing witness must exit zero: {}",
                 report.events
             );
+        }
+
+        #[test]
+        fn verifies_a_changed_function_in_a_pure_cdylib_target() {
+            let repo = packaged(CDYLIB_MANIFEST, LIBRARY);
+
+            let report = changed(&repo, CORRECT_CHANGE);
+
+            assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+            assert!(
+                report.events.contains("\"task_count\":1"),
+                "{}",
+                report.events
+            );
+            assert!(report.events.contains("\"target_kind\":\"lib\""));
         }
 
         #[test]
