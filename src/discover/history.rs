@@ -43,7 +43,7 @@
 
 use crate::cargo::{self, ModuleIndex};
 use crate::discover::classify::{self, Skipped, byte_range};
-use crate::discover::spans::{self, FileIndex, IndexedFunction};
+use crate::discover::spans::{self, FileIndex, FunctionProjection, IndexedFunction};
 use crate::failure::FailureClass;
 use crate::git::blob::SourceProjectionFailure;
 use crate::model::function::CfgActivity;
@@ -231,7 +231,8 @@ pub struct Mapping {
 ///
 /// Returns a refusal when the historical path cannot be placed, the
 /// historical file does not index, a hunk names lines the historical
-/// source does not have, or a touched function maps ambiguously.
+/// source does not have, a raw-to-projection correspondence is corrupt, or a
+/// touched function maps ambiguously.
 #[inline]
 pub fn map(
     change: &FileChange,
@@ -260,12 +261,23 @@ pub fn map(
     }
     let text = before.ok_or_else(|| Error::MissingSource { file: path.clone() })?;
     let parsed = FileIndex::parse(text, path.clone(), location, configuration)?;
+    map_hunks(change, path, text, &parsed, current)
+}
+
+/// Maps every historical hunk through one already parsed file index.
+fn map_hunks(
+    change: &FileChange,
+    path: &RepositoryPath,
+    text: &str,
+    parsed: &FileIndex,
+    current: Option<&FileIndex>,
+) -> Result<Mapping, Error> {
     let lines = Lines::new(text);
     let mut mapped: Vec<IndexedFunction> = Vec::new();
     let mut skipped: Vec<Skipped> = Vec::new();
     for hunk in change.hunks() {
         let range = byte_range(&lines, hunk.before(), path)?;
-        let (functions, constructs) = touched(&parsed, &range);
+        let (functions, constructs) = touched(parsed, &range)?;
         for construct in constructs {
             if !skipped.contains(&construct) {
                 skipped.push(construct);
@@ -307,18 +319,27 @@ const fn historical_path(change: &FileChange) -> Option<&RepositoryPath> {
 fn touched<'index>(
     parsed: &'index FileIndex,
     range: &Range<usize>,
-) -> (Vec<&'index Function>, Vec<Skipped>) {
+) -> Result<(Vec<&'index Function>, Vec<Skipped>), Error> {
     let mut selected = Vec::new();
     let mut skipped = Vec::new();
     for entry in parsed.raw().entries() {
         match entry {
             Entry::Function(function) => {
                 if selects(&function.span, range) {
-                    selected.push(function);
+                    match parsed.projection(function)? {
+                        FunctionProjection::Lifted(_) => selected.push(function),
+                        FunctionProjection::Unsupported(unsupported) => {
+                            skipped.push(Skipped {
+                                description: unsupported.description.clone(),
+                                span: unsupported.span.clone(),
+                            });
+                        }
+                    }
                 }
             }
             Entry::TestModule { .. } => {}
-            Entry::ModuleLevel { span, description } => {
+            Entry::ModuleIdentity { span, description }
+            | Entry::ModuleLevel { span, description } => {
                 if selects(span, range) {
                     skipped.push(Skipped {
                         description: description.clone(),
@@ -336,7 +357,7 @@ fn touched<'index>(
             }
         }
     }
-    (selected, skipped)
+    Ok((selected, skipped))
 }
 
 /// One mapping result for a touched historical function.
@@ -367,31 +388,57 @@ fn related(historical: &Function, current: Option<&FileIndex>) -> Result<Related
         }),
         MappingOutcome::Mapped {
             current: identity, ..
-        } => {
-            let candidate = file
-                .raw()
-                .functions()
-                .into_iter()
-                .find(|candidate| candidate.identity == identity)
-                .and_then(|candidate| file.lifted(candidate));
-            let Some(found) = candidate else {
-                return Ok(skipped());
-            };
-            match found.activity {
-                CfgActivity::Active => Ok(Related::Mapped(Box::new(found.clone()))),
-                CfgActivity::Inactive { .. } | CfgActivity::Unsupported { .. } => {
-                    Ok(Related::Skipped(Skipped {
-                        description: format!(
-                            "function {} is {}",
-                            found.id.key.qualified(),
-                            found.activity.describe()
-                        ),
-                        span: historical.span.clone(),
-                    }))
-                }
-            }
-        }
+        } => mapped(file, historical, &identity),
     }
+}
+
+/// Projects one mapping-proven current identity into its exact current state.
+fn mapped(file: &FileIndex, historical: &Function, identity: &Identity) -> Result<Related, Error> {
+    let candidate = unique_candidate(file, historical, identity)?;
+    match file.projection(candidate)? {
+        FunctionProjection::Lifted(found) => match found.activity {
+            CfgActivity::Active => Ok(Related::Mapped(Box::new(found.clone()))),
+            CfgActivity::Inactive { .. } | CfgActivity::Unsupported { .. } => {
+                Ok(Related::Skipped(Skipped {
+                    description: format!(
+                        "function {} is {}",
+                        found.id.key.qualified(),
+                        found.activity.describe()
+                    ),
+                    span: historical.span.clone(),
+                }))
+            }
+        },
+        FunctionProjection::Unsupported(unsupported) => Ok(Related::Skipped(Skipped {
+            description: unsupported.description.clone(),
+            span: historical.span.clone(),
+        })),
+    }
+}
+
+/// Requires the raw candidate promised by a unique mapping outcome.
+fn unique_candidate<'index>(
+    file: &'index FileIndex,
+    historical: &Function,
+    identity: &Identity,
+) -> Result<&'index Function, Error> {
+    let candidates: Vec<&Function> = file
+        .raw()
+        .functions()
+        .into_iter()
+        .filter(|candidate| candidate.identity == *identity)
+        .collect();
+    let [candidate] = candidates.as_slice() else {
+        return Err(Error::Spans {
+            source: spans::Error::Correspondence {
+                file: file.file().clone(),
+                span: historical.span.clone(),
+                raw_matches: candidates.len(),
+                projected_matches: 0,
+            },
+        });
+    };
+    Ok(candidate)
 }
 
 #[cfg(test)]
@@ -405,7 +452,7 @@ mod tests {
     mod map {
         use crate::cargo::{self, ModuleIndex, SourceTarget};
         use crate::discover::classify::{self, Skipped};
-        use crate::discover::history::{Error, Mapping, map};
+        use crate::discover::history::{Error, Mapping, map, map_hunks, mapped};
         use crate::discover::spans::{self, FileIndex};
         use crate::failure::FailureClass;
         use crate::model::function::{CargoTarget, PackageName, TargetKind, TargetName};
@@ -495,6 +542,39 @@ mod tests {
                     .expect("the path must locate")
                     .expect("the library must claim the path"),
                 &configuration(),
+            )
+            .expect("the current file must index")
+        }
+
+        /// One parsed current file owned by a parser-valid logical module
+        /// outside the supported identity model.
+        fn unsupported_current(text: &str) -> FileIndex {
+            let target = SourceTarget {
+                target: CargoTarget {
+                    package: PackageName::parse("alpha").expect("the package must parse"),
+                    name: TargetName::parse("alpha").expect("the target must parse"),
+                    kind: TargetKind::Library,
+                },
+                root: path("src/lib.rs"),
+            };
+            let source = |file: &RepositoryPath| match file.to_string().as_str() {
+                "src/lib.rs" => Some("mod r#model;".to_owned()),
+                "src/model.rs" => Some(text.to_owned()),
+                _ => None,
+            };
+            let configuration = configuration();
+            let configured = |_package: &PackageName| Some(&configuration);
+            let index = ModuleIndex::from_sources(vec![target], &source, &source, &configured)
+                .expect("the extended module graph must resolve");
+            let file = path("src/model.rs");
+            FileIndex::parse(
+                text,
+                file.clone(),
+                index
+                    .locate(&file)
+                    .expect("the path must locate")
+                    .expect("the library must claim the path"),
+                &configuration,
             )
             .expect("the current file must index")
         }
@@ -711,21 +791,111 @@ mod tests {
         }
 
         #[test]
-        fn skips_a_current_function_without_a_lifted_identity() {
+        fn refuses_a_current_function_without_a_projection() {
             let source = Assembly::new().with(FREE_FUNCTION).text();
             let change = modified(vec![hunk(line_of(&source, "    value * 2"), 1)]);
             let current = current(&source).without_lifted_functions();
 
-            let mapped = map(
+            let error = map(
                 &change,
                 &targets(),
                 Some(&source),
                 Some(&current),
                 &configuration(),
             )
-            .expect("an inconsistent current index must fail closed as skipped");
+            .expect_err("an inconsistent current index must refuse");
 
-            assert_eq!(mapped.skipped.len(), 1);
+            assert!(matches!(error, Error::Spans { .. }));
+        }
+
+        #[test]
+        fn refuses_a_corrupt_historical_projection() {
+            let source = Assembly::new().with(FREE_FUNCTION).text();
+            let change = modified(vec![hunk(line_of(&source, "    value * 2"), 1)]);
+            let parsed = current(&source).without_lifted_functions();
+            let file = path("src/model.rs");
+
+            let result = map_hunks(&change, &file, &source, &parsed, None);
+
+            assert_eq!(
+                result,
+                Err(Error::Spans {
+                    source: spans::Error::Correspondence {
+                        file,
+                        span: span_of(&source, FREE_FUNCTION),
+                        raw_matches: 1,
+                        projected_matches: 0,
+                    },
+                })
+            );
+        }
+
+        #[test]
+        fn refuses_a_missing_candidate_after_a_unique_mapping() {
+            let historical_file = current("fn run() {}\n");
+            let historical = historical_file
+                .raw()
+                .functions()
+                .into_iter()
+                .next()
+                .expect("one historical function must index");
+            let current_file = current("fn other() {}\n");
+
+            let result = mapped(&current_file, historical, &historical.identity);
+
+            assert!(matches!(
+                result,
+                Err(Error::Spans {
+                    source: spans::Error::Correspondence {
+                        file: observed_file,
+                        span,
+                        raw_matches: 0,
+                        projected_matches: 0,
+                    },
+                }) if observed_file == path("src/model.rs") && span == historical.span
+            ));
+        }
+
+        #[test]
+        fn skips_a_supported_historical_function_in_an_unsupported_current_module() {
+            let source = "fn run() {}\n";
+            let change = modified(vec![hunk(1, 1)]);
+
+            let mapped = map(
+                &change,
+                &targets(),
+                Some(source),
+                Some(&unsupported_current(source)),
+                &configuration(),
+            )
+            .expect("an unsupported current logical module must be admissible");
+
+            assert_eq!(qualified(&mapped), Vec::<String>::new());
+            assert_eq!(
+                mapped.skipped,
+                vec![Skipped {
+                    description: "logical module r#model has an unsupported identity".to_owned(),
+                    span: span_of(source, "fn run() {}"),
+                }]
+            );
+        }
+
+        #[test]
+        fn mapping_ambiguity_precedes_an_unsupported_current_projection() {
+            let before = "fn run() {}\n";
+            let after = "fn run() {}\nfn run() {}\n";
+            let change = modified(vec![hunk(1, 1)]);
+
+            let error = map(
+                &change,
+                &targets(),
+                Some(before),
+                Some(&unsupported_current(after)),
+                &configuration(),
+            )
+            .expect_err("duplicate exact identities must remain ambiguous");
+
+            assert!(matches!(error, Error::Unmapped { .. }));
         }
 
         #[test]
@@ -938,6 +1108,54 @@ mod tests {
                 &[Skipped {
                     description: "struct definition".to_owned(),
                     span: span_of(&source, "pub struct Alpha;"),
+                }]
+            );
+        }
+
+        #[test]
+        fn skips_a_historical_raw_identifier_function() {
+            let source = "pub fn r#type() {}\n";
+            let change = modified(vec![hunk(1, 1)]);
+
+            let mapped = map(
+                &change,
+                &targets(),
+                Some(source),
+                Some(&current(source)),
+                &configuration(),
+            )
+            .expect("a parser-confirmed historical raw identifier must be admissible");
+
+            assert_eq!(qualified(&mapped), Vec::<String>::new());
+            assert_eq!(
+                mapped.skipped,
+                vec![Skipped {
+                    description: "function model::r#type has an unsupported identity: src/model.rs names an unusable function name r#type: identifier is malformed: character '#' is not allowed in an identifier".to_owned(),
+                    span: span_of(source, "pub fn r#type() {}"),
+                }]
+            );
+        }
+
+        #[test]
+        fn skips_a_historical_inline_module_identity_token() {
+            let source = "mod r#type\n{\n    pub fn run() {}\n}\n";
+            let change = modified(vec![hunk(1, 1)]);
+
+            let mapped = map(
+                &change,
+                &targets(),
+                Some(source),
+                Some(&current(source)),
+                &configuration(),
+            )
+            .expect("a parser-confirmed historical raw module must be admissible");
+
+            assert_eq!(qualified(&mapped), Vec::<String>::new());
+            assert_eq!(
+                mapped.skipped,
+                vec![Skipped {
+                    description: "inline module r#type declaration".to_owned(),
+                    span: span_of(source, "r#type"),
                 }]
             );
         }

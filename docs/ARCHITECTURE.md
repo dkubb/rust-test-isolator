@@ -419,7 +419,8 @@ The discovery index classifies, rather than discards:
 - production function-owned ranges;
 - test-module ranges;
 - recognized non-targeting production ranges, including module-level items,
-  fields, macros, generated ranges, and inactive or unknown functions; and
+  fields, macros, generated ranges, inactive or unknown functions, plus valid
+  raw or non-ASCII identities outside the supported exact test-naming model; and
 - parser-confirmed semantically inert whitespace or non-documentation comments.
 
 Only active, uniquely identified functions become targets. Test-only changes

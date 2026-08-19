@@ -256,10 +256,12 @@ target all of them.
 Every syntactically valid selected Rust change MUST be admissible. Recognized
 non-targeting constructs — including structure definitions and fields,
 module-level items, macros, functions inactive under the effective build
-configuration, and deleted functions with no current target — MUST be skipped,
-not refused. A mixed hunk or change set MUST still select every supported
-current function it touches. When every selected change is non-targeting, the
-tool MUST produce the explicit `empty_selection` outcome from Section 5.4.
+configuration, valid raw or non-ASCII Rust identities outside the supported
+exact test-naming model, and deleted functions with no current target — MUST
+be skipped, not refused. A mixed hunk or change set MUST still select every
+supported current function it touches. When every selected change is
+non-targeting, the tool MUST produce the explicit `empty_selection` outcome
+from Section 5.4.
 
 Rust source that cannot be read or parsed, a normalized hunk that cannot be
 located in that source, and a historical identity that maps ambiguously into

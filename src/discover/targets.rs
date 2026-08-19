@@ -1069,6 +1069,28 @@ mod tests {
                 .expect("the graph must resolve")
         }
 
+        /// The library graph whose child file has parser-valid logical
+        /// ownership outside the supported identity model.
+        fn unsupported_targets(text: &str) -> ModuleIndex {
+            let target = SourceTarget {
+                target: CargoTarget {
+                    package: PackageName::parse("alpha").expect("the package must parse"),
+                    name: TargetName::parse("alpha").expect("the target must parse"),
+                    kind: TargetKind::Library,
+                },
+                root: path("src/lib.rs"),
+            };
+            let source = |file: &RepositoryPath| match file.to_string().as_str() {
+                "src/lib.rs" => Some("mod r#model;".to_owned()),
+                "src/model.rs" => Some(text.to_owned()),
+                _ => None,
+            };
+            let configuration = effective_configuration();
+            let configured = |_package: &PackageName| Some(&configuration);
+            ModuleIndex::from_sources(vec![target], &source, &source, &configured)
+                .expect("the extended module graph must resolve")
+        }
+
         /// One standalone target rooted at `root`.
         fn target(package: &str, name: &str, root: &str) -> SourceTarget {
             SourceTarget {
@@ -1822,6 +1844,159 @@ mod tests {
             .expect("an enabled feature must not refuse");
 
             assert_eq!(qualified(&discovery), vec!["model::when_extra".to_owned()]);
+        }
+
+        #[test]
+        fn reports_both_sides_of_a_changed_raw_identifier_as_skipped() {
+            let text = "pub fn r#type() {}\n";
+            let change = modified("src/model.rs", vec![hunk(1, 1)]);
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+
+            let discovery = discover(
+                &changes,
+                &targets(),
+                &both("src/model.rs", text),
+                &configuration(),
+            )
+            .expect("a parser-confirmed raw identifier must be admissible");
+
+            let description = "function model::r#type has an unsupported identity: src/model.rs names an unusable function name r#type: identifier is malformed: character '#' is not allowed in an identifier".to_owned();
+            let span = span_of(text, "pub fn r#type() {}");
+            assert!(discovery.is_empty());
+            assert!(discovery.module_functions().is_empty());
+            assert_eq!(
+                discovery.skipped(),
+                [
+                    SkippedConstruct {
+                        path: path("src/model.rs"),
+                        side: Side::Current,
+                        description: description.clone(),
+                        span: span.clone(),
+                    },
+                    SkippedConstruct {
+                        path: path("src/model.rs"),
+                        side: Side::Historical,
+                        description,
+                        span,
+                    },
+                ]
+            );
+        }
+
+        #[test]
+        fn selects_a_supported_sibling_beside_a_non_ascii_function() {
+            let text = "pub fn caf\u{e9}() {}\npub fn run() {}\n";
+            let change = modified("src/model.rs", vec![hunk(1, 2)]);
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+
+            let discovery = discover(
+                &changes,
+                &targets(),
+                &both("src/model.rs", text),
+                &configuration(),
+            )
+            .expect("one unsupported identity must not hide its supported sibling");
+
+            let description = "function model::caf\u{e9} has an unsupported identity: src/model.rs names an unusable function name caf\u{e9}: identifier is malformed: character '\u{e9}' is not allowed in an identifier".to_owned();
+            let span = span_of(text, "pub fn caf\u{e9}() {}");
+            let declared: Vec<String> = discovery
+                .module_functions()
+                .iter()
+                .map(|entry| entry.0.qualified())
+                .collect();
+            assert_eq!(qualified(&discovery), vec!["model::run".to_owned()]);
+            assert_eq!(declared, vec!["model::run".to_owned()]);
+            assert_eq!(
+                discovery.skipped(),
+                [
+                    SkippedConstruct {
+                        path: path("src/model.rs"),
+                        side: Side::Current,
+                        description: description.clone(),
+                        span: span.clone(),
+                    },
+                    SkippedConstruct {
+                        path: path("src/model.rs"),
+                        side: Side::Historical,
+                        description,
+                        span,
+                    },
+                ]
+            );
+        }
+
+        #[test]
+        fn reports_both_sides_of_an_unsupported_logical_module_as_skipped() {
+            let text = "pub fn run() {}\n";
+            let change = modified("src/model.rs", vec![hunk(1, 1)]);
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+
+            let discovery = discover(
+                &changes,
+                &unsupported_targets(text),
+                &both("src/model.rs", text),
+                &configuration(),
+            )
+            .expect("an unsupported logical module must be admissible");
+
+            let description = "logical module r#model has an unsupported identity".to_owned();
+            let span = span_of(text, "pub fn run() {}");
+            assert!(discovery.is_empty());
+            assert!(discovery.module_functions().is_empty());
+            assert_eq!(
+                discovery.skipped(),
+                [
+                    SkippedConstruct {
+                        path: path("src/model.rs"),
+                        side: Side::Current,
+                        description: description.clone(),
+                        span: span.clone(),
+                    },
+                    SkippedConstruct {
+                        path: path("src/model.rs"),
+                        side: Side::Historical,
+                        description,
+                        span,
+                    },
+                ]
+            );
+        }
+
+        #[test]
+        fn reports_a_function_in_a_raw_inline_module_as_skipped_on_both_sides() {
+            let text = "mod r#type {\n    pub fn run() {}\n}\n";
+            let change = modified("src/model.rs", vec![hunk(2, 1)]);
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+
+            let discovery = discover(
+                &changes,
+                &targets(),
+                &both("src/model.rs", text),
+                &configuration(),
+            )
+            .expect("a function in a parser-confirmed raw module must be admissible");
+
+            let description = "function model::r#type::run has an unsupported identity: src/model.rs names an unusable module component r#type: identifier is malformed: character '#' is not allowed in an identifier".to_owned();
+            let span = span_of(text, "pub fn run() {}");
+            assert!(discovery.is_empty());
+            assert!(discovery.module_functions().is_empty());
+            assert_eq!(
+                discovery.skipped(),
+                [
+                    SkippedConstruct {
+                        path: path("src/model.rs"),
+                        side: Side::Current,
+                        description: description.clone(),
+                        span: span.clone(),
+                    },
+                    SkippedConstruct {
+                        path: path("src/model.rs"),
+                        side: Side::Historical,
+                        description,
+                        span,
+                    },
+                ]
+            );
         }
 
         #[test]

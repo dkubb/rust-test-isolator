@@ -43,7 +43,7 @@
 )]
 
 use crate::cargo::{self, Location, ModuleIndex};
-use crate::discover::spans::{self, FileIndex, IndexedFunction};
+use crate::discover::spans::{self, FileIndex, FunctionProjection, IndexedFunction};
 use crate::failure::FailureClass;
 use crate::git::blob::SourceProjectionFailure;
 use crate::model::function::CfgActivity;
@@ -84,15 +84,6 @@ pub enum Error {
         /// The underlying conversion failure.
         source: intersect::Error,
     },
-    /// A changed range touches a construct discovery does not support.
-    Unsupported {
-        /// The file that carries the construct.
-        file: RepositoryPath,
-        /// The construct's rendered description.
-        description: String,
-        /// The construct's owned byte span.
-        span: Range<usize>,
-    },
     /// The after-side source of a change that has one was not
     /// supplied.
     MissingSource {
@@ -109,9 +100,7 @@ impl Error {
         match self {
             Self::Location { source } => source.class(),
             Self::Spans { source } => source.class(),
-            Self::Lines { .. } | Self::Unsupported { .. } | Self::MissingSource { .. } => {
-                FailureClass::Discovery
-            }
+            Self::Lines { .. } | Self::MissingSource { .. } => FailureClass::Discovery,
         }
     }
 
@@ -128,10 +117,9 @@ impl Error {
                     source: ordinary_source,
                 }),
             },
-            ordinary @ (Self::Spans { .. }
-            | Self::Lines { .. }
-            | Self::Unsupported { .. }
-            | Self::MissingSource { .. }) => Err(ordinary),
+            ordinary @ (Self::Spans { .. } | Self::Lines { .. } | Self::MissingSource { .. }) => {
+                Err(ordinary)
+            }
         }
     }
 }
@@ -143,15 +131,6 @@ impl fmt::Display for Error {
             Self::Location { source } => write!(f, "{source}"),
             Self::Spans { source } => write!(f, "{source}"),
             Self::Lines { file, source } => write!(f, "{file}: {source}"),
-            Self::Unsupported {
-                file,
-                description,
-                span,
-            } => write!(
-                f,
-                "{file} changes bytes {}..{}, which touch an unsupported construct: {description}",
-                span.start, span.end
-            ),
             Self::MissingSource { file } => {
                 write!(f, "the current source of {file} was not supplied")
             }
@@ -170,7 +149,7 @@ impl error::Error for Error {
             Self::Location { source } => Some(source),
             Self::Spans { source } => Some(source),
             Self::Lines { source, .. } => Some(source),
-            Self::Unsupported { .. } | Self::MissingSource { .. } => None,
+            Self::MissingSource { .. } => None,
         }
     }
 }
@@ -262,9 +241,9 @@ impl Outcome {
 /// # Errors
 ///
 /// Returns a refusal when the path cannot be placed, the file does not
-/// index, a hunk names lines the source does not have, a changed range
-/// cannot be mapped to a usable identity, or a content-carrying Rust
-/// change attributes no line range.
+/// index, a hunk names lines the source does not have, the raw-to-projection
+/// correspondence is corrupt, or a content-carrying Rust change attributes
+/// no line range.
 #[inline]
 pub fn classify(
     change: &FileChange,
@@ -365,25 +344,32 @@ fn touched(
         match entry {
             Entry::Function(function) => {
                 if selects(&function.span, range) {
-                    let lifted =
-                        require_lifted(parsed.lifted(function), parsed.file(), &function.span)?;
-                    match lifted.activity {
-                        CfgActivity::Active => selected.push(lifted.clone()),
-                        CfgActivity::Inactive { .. } | CfgActivity::Unsupported { .. } => {
+                    match parsed.projection(function)? {
+                        FunctionProjection::Lifted(lifted) => match lifted.activity {
+                            CfgActivity::Active => selected.push(lifted.clone()),
+                            CfgActivity::Inactive { .. } | CfgActivity::Unsupported { .. } => {
+                                skipped.push(Skipped {
+                                    description: format!(
+                                        "function {} is {}",
+                                        lifted.id.key.qualified(),
+                                        lifted.activity.describe()
+                                    ),
+                                    span: function.span.clone(),
+                                });
+                            }
+                        },
+                        FunctionProjection::Unsupported(unsupported) => {
                             skipped.push(Skipped {
-                                description: format!(
-                                    "function {} is {}",
-                                    lifted.id.key.qualified(),
-                                    lifted.activity.describe()
-                                ),
-                                span: function.span.clone(),
+                                description: unsupported.description.clone(),
+                                span: unsupported.span.clone(),
                             });
                         }
                     }
                 }
             }
             Entry::TestModule { .. } => {}
-            Entry::ModuleLevel { span, description } => {
+            Entry::ModuleIdentity { span, description }
+            | Entry::ModuleLevel { span, description } => {
                 if selects(span, range) {
                     skipped.push(Skipped {
                         description: description.clone(),
@@ -402,19 +388,6 @@ fn touched(
         }
     }
     Ok((selected, skipped))
-}
-
-/// Requires the one-to-one raw-to-lifted index correspondence.
-fn require_lifted<'index>(
-    lifted: Option<&'index IndexedFunction>,
-    file: &RepositoryPath,
-    span: &Range<usize>,
-) -> Result<&'index IndexedFunction, Error> {
-    lifted.ok_or_else(|| Error::Unsupported {
-        file: file.clone(),
-        description: "function without a lifted identity".to_owned(),
-        span: span.clone(),
-    })
 }
 
 /// The byte range one hunk side names.
@@ -499,7 +472,7 @@ mod tests {
     use fixture_harness::source::Assembly;
 
     /// The library target every fixture file belongs to.
-    fn targets() -> ModuleIndex {
+    pub(super) fn targets() -> ModuleIndex {
         let target = SourceTarget {
             target: CargoTarget {
                 package: PackageName::parse("alpha").expect("the package must parse"),
@@ -520,7 +493,7 @@ mod tests {
     }
 
     /// The evaluation set every test classifies under.
-    fn configuration() -> Configuration {
+    pub(super) fn configuration() -> Configuration {
         Configuration::new(&["unix"], &[], &[]).expect("the configuration must build")
     }
 
@@ -531,7 +504,7 @@ mod tests {
 
     /// One hunk that changes `count` lines starting at `start` on both
     /// sides.
-    fn hunk(start: u32, count: u32) -> Hunk {
+    pub(super) fn hunk(start: u32, count: u32) -> Hunk {
         let side = LineSpan::Present {
             start: NonZeroU32::new(start).expect("a hunk starts at a positive line"),
             count: NonZeroU32::new(count).expect("a hunk names at least one line"),
@@ -540,7 +513,7 @@ mod tests {
     }
 
     /// One modification of `src/model.rs` carrying the given hunks.
-    fn modified(hunks: Vec<Hunk>) -> FileChange {
+    pub(super) fn modified(hunks: Vec<Hunk>) -> FileChange {
         FileChange::new(ChangeKind::Modified(path("src/model.rs")), hunks)
             .expect("the change must build")
     }
@@ -559,7 +532,7 @@ mod tests {
     }
 
     /// The exact byte range of one fixture snippet.
-    fn span_of(text: &str, snippet: &str) -> Range<usize> {
+    pub(super) fn span_of(text: &str, snippet: &str) -> Range<usize> {
         let start = text.find(snippet).expect("the snippet must appear");
         let end = start
             .checked_add(snippet.len())
@@ -589,7 +562,7 @@ mod tests {
     }
 
     /// The skipped constructs carried by a skipped classification.
-    fn skipped(outcome: Outcome) -> Vec<Skipped> {
+    pub(super) fn skipped(outcome: Outcome) -> Vec<Skipped> {
         match outcome {
             Outcome::Skipped { constructs, .. } => constructs,
             other @ (Outcome::Unowned
@@ -602,11 +575,23 @@ mod tests {
         }
     }
 
+    /// The skipped constructs carried beside a selected classification.
+    fn selected_skips(outcome: &Outcome) -> Vec<Skipped> {
+        match outcome {
+            Outcome::Selected { skipped, .. } => skipped.clone(),
+            other @ (Outcome::Unowned
+            | Outcome::Historical
+            | Outcome::Ignorable
+            | Outcome::Skipped { .. }) => {
+                assert_eq!(other.name(), "selected");
+                Vec::new()
+            }
+        }
+    }
+
     /// Error taxonomy and invariant-boundary tests.
     mod boundary_contract {
-        use super::super::{
-            Error, byte_range_with, classify_hunks, require_lifted, touches_current, unchanged,
-        };
+        use super::super::{Error, byte_range_with, classify_hunks, touches_current, unchanged};
         use super::{Assembly, configuration, hunk, line_of, path, targets};
         use crate::cargo;
         use crate::discover::spans::{self, FileIndex};
@@ -634,11 +619,6 @@ mod tests {
                     file: path("src/model.rs"),
                     source: intersect::Error::OutOfBounds { line: 99 },
                 },
-                Error::Unsupported {
-                    file: path("src/model.rs"),
-                    description: "unsupported".to_owned(),
-                    span: 0..1,
-                },
                 Error::MissingSource {
                     file: path("src/model.rs"),
                 },
@@ -648,13 +628,6 @@ mod tests {
                 assert_eq!(error.source().is_some(), position < 3);
                 assert!(!error.to_string().is_empty());
             }
-        }
-
-        #[test]
-        fn refuses_a_raw_function_without_a_lifted_identity() {
-            let error = require_lifted(None, &path("src/model.rs"), &(0..1))
-                .expect_err("a missing lifted identity must refuse");
-            assert!(matches!(error, Error::Unsupported { .. }));
         }
 
         #[test]
@@ -672,7 +645,7 @@ mod tests {
             let hunks = [hunk(line_of(&text, "    value * 2"), 1)];
             let error = classify_hunks(parsed, &hunks, &text, &file)
                 .expect_err("a broken index correspondence must refuse");
-            assert!(matches!(error, Error::Unsupported { .. }));
+            assert!(matches!(error, Error::Spans { .. }));
         }
 
         #[test]
@@ -753,7 +726,7 @@ mod tests {
         use super::super::{Error, classify};
         use super::{
             Assembly, Outcome, Skipped, configuration, hunk, line_of, modified, outcome, path,
-            selected, skipped, span_of, targets,
+            selected, selected_skips, skipped, span_of, targets,
         };
         use crate::model::selector::{ChangeKind, FileChange, Rename, SimilarityScore};
         use fixture_harness::source::{
@@ -1069,6 +1042,58 @@ mod tests {
         }
 
         #[test]
+        fn skips_a_changed_raw_identifier_function() {
+            let text = "pub fn r#type() {}\n";
+            let change = modified(vec![hunk(1, 1)]);
+
+            let classification = classify(&change, &targets(), Some(text), &configuration())
+                .expect("a parser-confirmed raw identifier must be admissible");
+
+            assert_eq!(
+                skipped(classification),
+                vec![Skipped {
+                    description: "function model::r#type has an unsupported identity: src/model.rs names an unusable function name r#type: identifier is malformed: character '#' is not allowed in an identifier".to_owned(),
+                    span: span_of(text, "pub fn r#type() {}"),
+                }]
+            );
+        }
+
+        #[test]
+        fn selects_a_supported_sibling_beside_a_non_ascii_function() {
+            let text = "pub fn caf\u{e9}() {}\npub fn run() {}\n";
+            let change = modified(vec![hunk(1, 2)]);
+
+            let classification = classify(&change, &targets(), Some(text), &configuration())
+                .expect("one unsupported identity must not hide its supported sibling");
+
+            assert_eq!(selected(&classification), vec!["model::run"]);
+            assert_eq!(
+                selected_skips(&classification),
+                vec![Skipped {
+                    description: "function model::caf\u{e9} has an unsupported identity: src/model.rs names an unusable function name caf\u{e9}: identifier is malformed: character '\u{e9}' is not allowed in an identifier".to_owned(),
+                    span: span_of(text, "pub fn caf\u{e9}() {}"),
+                }]
+            );
+        }
+
+        #[test]
+        fn skips_a_changed_inline_module_identity_token() {
+            let text = "mod r#type\n{\n    pub fn run() {}\n}\n";
+            let change = modified(vec![hunk(1, 1)]);
+
+            let classification = classify(&change, &targets(), Some(text), &configuration())
+                .expect("a parser-confirmed raw module identifier must be admissible");
+
+            assert_eq!(
+                skipped(classification),
+                vec![Skipped {
+                    description: "inline module r#type declaration".to_owned(),
+                    span: span_of(text, "r#type"),
+                }]
+            );
+        }
+
+        #[test]
         fn refuses_a_hunk_naming_lines_the_source_does_not_have() {
             let assembly = Assembly::new().with(FREE_FUNCTION);
             let text = assembly.text();
@@ -1092,6 +1117,47 @@ mod tests {
             assert!(
                 error.to_string().contains("was not supplied"),
                 "unexpected rendering: {error}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+/// Generated coverage for parser-confirmed identities outside the supported
+/// model.
+mod proptests {
+    use super::tests::{configuration, hunk, modified, skipped, span_of, targets};
+    use super::{Skipped, classify};
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn skips_every_generated_non_ascii_function_name(suffix in "[a-z0-9_]{0,15}") {
+            let name = format!("caf\u{e9}_{suffix}");
+            let declaration = format!("pub fn {name}() {{}}");
+            let source = format!("{declaration}\n");
+            let change = modified(vec![hunk(1, 1)]);
+
+            let classification = match classify(
+                &change,
+                &targets(),
+                Some(&source),
+                &configuration(),
+            ) {
+                Ok(classification) => classification,
+                Err(error) => return Err(TestCaseError::fail(format!(
+                    "a parser-confirmed non-ASCII identifier must be admissible: {error}",
+                ))),
+            };
+
+            prop_assert_eq!(
+                skipped(classification),
+                vec![Skipped {
+                    description: format!(
+                        "function model::{name} has an unsupported identity: src/model.rs names an unusable function name {name}: identifier is malformed: character '\u{e9}' is not allowed in an identifier"
+                    ),
+                    span: span_of(&source, &declaration),
+                }]
             );
         }
     }

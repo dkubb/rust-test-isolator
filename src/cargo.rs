@@ -56,12 +56,15 @@ pub mod configuration;
 
 use crate::failure::FailureClass;
 use crate::git::blob::{AcquiredSource, AcquiredSources, SourceProjectionFailure};
-use crate::model::function::{CargoTarget, Identifier, ModulePath, PackageName};
+use crate::model::function::{
+    CargoTarget, Error as FunctionError, Identifier, ModulePath, PackageName,
+};
 use crate::model::repository::{PathSegment, RepositoryPath};
 use crate::source::config::{self, Activity, Configuration, attributes_activity};
 use core::error;
 use core::fmt;
 use std::collections::BTreeMap;
+use syn::ext::IdentExt as _;
 use syn::punctuated::Punctuated;
 use syn::{Expr, Item, ItemMod, Lit, Meta, Token};
 
@@ -241,18 +244,131 @@ impl ModuleBase {
     }
 }
 
-/// One located source path: the target that compiles it and the
-/// logical module path it carries.
+/// One parser-origin logical module path that is valid Rust but cannot enter
+/// the supported ASCII-only [`ModulePath`] model.
+///
+/// Construction remains inside this adapter, so every inhabitant came from a
+/// successfully parsed non-empty logical module identity.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UnsupportedModulePath {
+    /// Exact parser renderings, including any raw prefix, in logical order.
+    components: Vec<String>,
+}
+
+impl UnsupportedModulePath {
+    /// The exact parser-origin logical components.
+    #[inline]
+    #[must_use]
+    pub fn components(&self) -> &[String] {
+        &self.components
+    }
+}
+
+impl fmt::Display for UnsupportedModulePath {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.components.join("::"))
+    }
+}
+
+/// The closed logical-module ownership of one located source file.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "discovery must handle both supported and explicitly unsupported logical ownership"
+)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LocatedModule {
+    /// A logical path admitted by the function-identity model.
+    Supported(ModulePath),
+    /// Valid parser-origin identity outside the ASCII-only model.
+    Unsupported(UnsupportedModulePath),
+}
+
+impl LocatedModule {
+    /// The supported model path, when this ownership can identify functions.
+    #[inline]
+    #[must_use]
+    pub const fn supported(&self) -> Option<&ModulePath> {
+        match self {
+            Self::Supported(path) => Some(path),
+            Self::Unsupported(_) => None,
+        }
+    }
+
+    /// The exact unsupported parser-origin identity, when present.
+    #[inline]
+    #[must_use]
+    pub const fn unsupported(&self) -> Option<&UnsupportedModulePath> {
+        match self {
+            Self::Supported(_) => None,
+            Self::Unsupported(path) => Some(path),
+        }
+    }
+
+    /// Whether this is the supported target-root module.
+    #[inline]
+    #[must_use]
+    pub const fn is_root(&self) -> bool {
+        match self {
+            Self::Supported(path) => path.is_root(),
+            Self::Unsupported(_) => false,
+        }
+    }
+
+    /// Appends one successfully parsed logical identifier without widening
+    /// [`Identifier`]'s ASCII-only grammar.
+    fn extended(&self, identifier: &syn::Ident) -> Result<Self, FunctionError> {
+        let rendered = identifier.to_string();
+        match self {
+            Self::Supported(path) if rendered.is_ascii() && !rendered.starts_with("r#") => {
+                let mut components = path.components().to_vec();
+                components.push(Identifier::parse(&rendered)?);
+                ModulePath::new(components).map(Self::Supported)
+            }
+            Self::Supported(path) => {
+                let mut components: Vec<String> =
+                    path.components().iter().map(ToString::to_string).collect();
+                components.push(rendered);
+                Ok(Self::Unsupported(UnsupportedModulePath { components }))
+            }
+            Self::Unsupported(path) => {
+                let mut components = path.components.clone();
+                components.push(rendered);
+                Ok(Self::Unsupported(UnsupportedModulePath { components }))
+            }
+        }
+    }
+}
+
+impl From<ModulePath> for LocatedModule {
+    #[inline]
+    fn from(path: ModulePath) -> Self {
+        Self::Supported(path)
+    }
+}
+
+impl fmt::Display for LocatedModule {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Supported(path) => write!(f, "{path}"),
+            Self::Unsupported(path) => write!(f, "{path}"),
+        }
+    }
+}
+
+/// One located source path: the target that compiles it and the logical module
+/// ownership it carries.
 #[expect(
     clippy::exhaustive_structs,
-    reason = "a location is exactly its target and module path: a new component must break every constructor"
+    reason = "a location is exactly its target and logical module ownership: a new component must break every constructor"
 )]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Location {
     /// The Cargo target that compiles the path.
     pub target: CargoTarget,
-    /// The logical module path from the target's root.
-    pub module: ModulePath,
+    /// The supported or explicitly unsupported logical module ownership.
+    pub module: LocatedModule,
 }
 
 /// The relation from repository paths to targets and module paths
@@ -296,7 +412,7 @@ impl ModuleIndex {
                 source.root.clone(),
                 Location {
                     target: source.target.clone(),
-                    module: ModulePath::default(),
+                    module: ModulePath::default().into(),
                 },
                 None,
             );
@@ -482,7 +598,7 @@ fn resolve_graph(
         source.root.clone(),
         Location {
             target: source.target.clone(),
-            module: ModulePath::default(),
+            module: ModulePath::default().into(),
         },
         Some(acquisition),
     );
@@ -500,11 +616,12 @@ fn resolve_graph(
         conventional,
         attributed,
     };
+    let root = LocatedModule::from(ModulePath::default());
     walk_modules(
         source,
         &parsed.items,
         &directories,
-        &[],
+        &root,
         acquisition,
         read,
         configuration,
@@ -531,7 +648,7 @@ fn walk_modules(
     source: &SourceTarget,
     items: &[Item],
     directories: &ModuleDirectories,
-    module: &[Identifier],
+    module: &LocatedModule,
     acquisition: &AcquiredSource,
     read: &SourceReader<'_>,
     configuration: &Configuration,
@@ -570,26 +687,22 @@ fn walk_modules(
             }
             Activity::Active => {}
         }
-        let identifier = Identifier::parse(&declaration.ident.to_string()).map_err(|failure| {
+        let nested = module.extended(&declaration.ident).map_err(|failure| {
             projected(
                 acquisition.clone(),
                 graph_error(
                     source,
-                    format!(
-                        "module {} has an unusable identity: {failure}",
-                        declaration.ident
-                    ),
+                    format!("module {} is unusable: {failure}", declaration.ident),
                 ),
             )
         })?;
-        let mut nested = module.to_vec();
-        nested.push(identifier);
+        let physical = declaration.ident.unraw().to_string();
         match &declaration.content {
             Some((_brace, nested_items)) => {
                 let nested_directory = overridden
                     .as_deref()
                     .map_or_else(
-                        || joined(&directories.conventional, &declaration.ident.to_string()),
+                        || joined(&directories.conventional, &physical),
                         |path| resolve_path(&directories.attributed, path),
                     )
                     .map_err(|cause| projected(acquisition.clone(), cause))?;
@@ -757,7 +870,7 @@ fn resolve_external(
     source: &SourceTarget,
     declaration: &ItemMod,
     directories: &ModuleDirectories,
-    module: &[Identifier],
+    module: &LocatedModule,
     declaring: &AcquiredSource,
     read: &SourceReader<'_>,
     configuration: &Configuration,
@@ -765,6 +878,7 @@ fn resolve_external(
     provenance: &mut BTreeMap<RepositoryPath, AcquiredSources>,
     overridden: Option<&str>,
 ) -> Result<(), Error> {
+    let physical = declaration.ident.unraw().to_string();
     let (path, acquisition, text) = if let Some(value) = overridden {
         let path = resolve_path(&directories.attributed, value)
             .map_err(|cause| projected(declaring.clone(), cause))?;
@@ -786,13 +900,10 @@ fn resolve_external(
         };
         (path, acquisition, text)
     } else {
-        let nested_directory = joined(&directories.conventional, &declaration.ident.to_string())
+        let nested_directory = joined(&directories.conventional, &physical)
             .map_err(|cause| projected(declaring.clone(), cause))?;
-        let flat = joined(
-            &directories.conventional,
-            &format!("{}.rs", declaration.ident),
-        )
-        .map_err(|cause| projected(declaring.clone(), cause))?;
+        let flat = joined(&directories.conventional, &format!("{physical}.rs"))
+            .map_err(|cause| projected(declaring.clone(), cause))?;
         let rooted = joined(&ModuleBase::Directory(nested_directory), "mod.rs")
             .map_err(|cause| projected(declaring.clone(), cause))?;
         let flat_source = read(&flat);
@@ -844,24 +955,18 @@ fn resolve_external(
             ),
         )
     })?;
-    let logical = ModulePath::new(module.to_vec()).map_err(|failure| {
-        graph_error(
-            source,
-            format!("module {} is unusable: {failure}", declaration.ident),
-        )
-    })?;
     claim(
         claims,
         provenance,
         path.clone(),
         Location {
             target: source.target.clone(),
-            module: logical,
+            module: module.clone(),
         },
         Some(&acquisition),
     );
     let attributed = ModuleBase::parent(&path);
-    let conventional = child_module_directory(&path, &attributed, &declaration.ident.to_string())
+    let conventional = child_module_directory(&path, &attributed, &physical)
         .map_err(|cause| projected(acquisition.clone(), cause))?;
     let nested_directories = ModuleDirectories {
         conventional,
@@ -1072,6 +1177,72 @@ mod tests {
             ],
         )
         .expect("the graph must resolve")
+    }
+
+    mod located_module {
+        use super::super::LocatedModule;
+        use crate::model::function::{Error, MAX_IDENTIFIER_BYTES, ModulePath};
+
+        #[test]
+        fn extends_a_supported_logical_module_inside_the_model() {
+            let root = LocatedModule::from(ModulePath::default());
+            let identifier = syn::parse_str("model").expect("the supported identifier must parse");
+
+            let module = root
+                .extended(&identifier)
+                .expect("the supported module must extend");
+
+            assert_eq!(
+                module.supported().map(ToString::to_string),
+                Some("model".to_owned())
+            );
+            assert!(module.unsupported().is_none());
+        }
+
+        #[test]
+        fn refuses_a_supported_identifier_beyond_the_model_bound() {
+            let root = LocatedModule::from(ModulePath::default());
+            let length = MAX_IDENTIFIER_BYTES
+                .checked_add(1)
+                .expect("the model bound must permit a boundary witness");
+            let rendered = "a".repeat(length);
+            let identifier = syn::parse_str(&rendered)
+                .expect("the overlong identifier remains valid Rust syntax");
+
+            let result = root.extended(&identifier);
+
+            assert_eq!(
+                result,
+                Err(Error::TooLong {
+                    domain: "identifier length",
+                    limit: MAX_IDENTIFIER_BYTES,
+                    length,
+                })
+            );
+        }
+
+        #[test]
+        fn exposes_every_unsupported_logical_projection() {
+            let root = LocatedModule::from(ModulePath::default());
+            let identifier = syn::parse_str("r#type").expect("the raw identifier must parse");
+
+            let module = root
+                .extended(&identifier)
+                .expect("the raw module must remain representable");
+            let unsupported = module
+                .unsupported()
+                .expect("the raw module must be explicitly unsupported");
+            let observed = (
+                unsupported.components().to_vec(),
+                module.is_root(),
+                module.to_string(),
+            );
+
+            assert_eq!(
+                observed,
+                (vec!["r#type".to_owned()], false, "r#type".to_owned())
+            );
+        }
     }
 
     mod module_directory {
@@ -1595,7 +1766,7 @@ mod tests {
             )
             .expect_err("an overdeep logical module must refuse");
 
-            assert!(error.to_string().contains("module leaf is unusable"));
+            assert!(error.to_string().contains("module path depth"));
         }
 
         #[test]
@@ -2019,8 +2190,88 @@ mod tests {
                 ("src/lib.rs", "mod r#type { pub fn value() {} }"),
                 ("src/main.rs", "fn main() {}"),
             ])
-            .expect_err("a raw module identity outside the model grammar must refuse");
-            assert!(raw.to_string().contains("unusable identity"));
+            .expect("a valid raw inline module must remain traversable");
+            let unicode = graph(&[
+                ("src/lib.rs", "mod caf\u{e9} { pub fn value() {} }"),
+                ("src/main.rs", "fn main() {}"),
+            ])
+            .expect("a valid Unicode inline module must remain traversable");
+            assert!(matches!(raw.locate(&path("src/lib.rs")), Ok(Some(_))));
+            assert!(matches!(unicode.locate(&path("src/lib.rs")), Ok(Some(_))));
+        }
+
+        #[test]
+        fn retains_unsupported_logical_ownership_while_following_physical_modules() {
+            let index = graph(&[
+                (
+                    "src/lib.rs",
+                    "mod r#type; mod caf\u{e9}; mod outer { mod r#match; mod \u{6771}\u{4eac}; } \
+                     #[path = \"literal-r#async.rs\"] mod r#async; \
+                     #[path = \"literal-unicode.rs\"] mod \u{e9}l\u{e8}ve;",
+                ),
+                ("src/main.rs", "fn main() {}"),
+                ("src/type.rs", "mod child;"),
+                ("src/type/child.rs", "pub fn value() {}"),
+                ("src/caf\u{e9}.rs", "pub fn value() {}"),
+                ("src/outer/match.rs", "pub fn value() {}"),
+                ("src/outer/\u{6771}\u{4eac}.rs", "pub fn value() {}"),
+                ("src/literal-r#async.rs", "pub fn value() {}"),
+                ("src/literal-unicode.rs", "pub fn value() {}"),
+            ])
+            .expect("valid unsupported logical identities must not refuse the graph");
+
+            for (physical, logical) in [
+                ("src/type.rs", "r#type"),
+                ("src/type/child.rs", "r#type::child"),
+                ("src/caf\u{e9}.rs", "caf\u{e9}"),
+                ("src/outer/match.rs", "outer::r#match"),
+                ("src/outer/\u{6771}\u{4eac}.rs", "outer::\u{6771}\u{4eac}"),
+                ("src/literal-r#async.rs", "r#async"),
+                ("src/literal-unicode.rs", "\u{e9}l\u{e8}ve"),
+            ] {
+                let location = index
+                    .locate(&path(physical))
+                    .expect("the physical source must locate")
+                    .expect("the module must claim its physical source");
+                let unsupported = location
+                    .module
+                    .unsupported()
+                    .expect("the logical identity must remain explicitly unsupported");
+
+                assert_eq!(unsupported.to_string(), logical);
+                assert!(location.module.supported().is_none());
+            }
+        }
+
+        #[test]
+        fn conventional_ambiguity_uses_supported_and_unraw_physical_names() {
+            let cases = [
+                ("mod shared;", "src/shared.rs", "src/shared/mod.rs"),
+                ("mod r#type;", "src/type.rs", "src/type/mod.rs"),
+                ("mod caf\u{e9};", "src/caf\u{e9}.rs", "src/caf\u{e9}/mod.rs"),
+            ];
+
+            for (declaration, flat, rooted) in cases {
+                let error = graph(&[
+                    ("src/lib.rs", declaration),
+                    ("src/main.rs", "fn main() {}"),
+                    (flat, "pub fn flat() {}"),
+                    (rooted, "pub fn rooted() {}"),
+                ])
+                .expect_err("both physical conventions must remain ambiguous");
+                let projection = error
+                    .into_source_projection()
+                    .expect("the ambiguity must retain its exact acquisitions");
+                let physical: Vec<_> = projection
+                    .acquisitions()
+                    .iter()
+                    .skip(1)
+                    .map(|acquisition| acquisition.path().to_string())
+                    .collect();
+
+                assert_eq!(physical, [flat, rooted]);
+                assert!(projection.cause().to_string().contains("resolves to both"));
+            }
         }
 
         #[test]
@@ -2620,17 +2871,54 @@ mod proptests {
             }
 
             #[test]
-            fn refuses_generated_raw_module_identities(
+            fn follows_generated_descendants_of_raw_modules(
                 value in u8::MIN..=31,
-                suffix in "[a-z0-9_]{0,15}",
+                module in "module_[a-z0-9_]{0,15}",
             ) {
-                let target = source(value);
-                let declaration = format!("mod r#type {{ pub fn value_{suffix}() {{}} }}");
+                let path = RepositoryPath::parse(
+                    &format!("src/bin/tool{value}/type/{module}.rs"),
+                )
+                .expect("the raw module's physical descendant path must parse");
+                let declaration = format!("mod r#type {{ mod {module}; }}");
 
-                let result = source_graph(target, declaration, BTreeMap::new());
+                let location = module_graph(value, declaration, path.clone())
+                    .and_then(|index| index.locate(&path))
+                    .expect("a raw module descendant must locate")
+                    .expect("the raw module must claim its descendant");
 
-                prop_assert!(module_graph_refusal(&result),
-                    "a raw module identity outside the model grammar must refuse");
+                prop_assert_eq!(location.module.to_string(), format!("r#type::{module}"));
+                prop_assert!(location.module.supported().is_none());
+                prop_assert_eq!(
+                    location
+                        .module
+                        .unsupported()
+                        .expect("the raw logical path must be unsupported")
+                        .components(),
+                    &["r#type".to_owned(), module],
+                );
+            }
+
+            #[test]
+            fn follows_generated_descendants_of_unicode_modules(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let path = RepositoryPath::parse(
+                    &format!("src/bin/tool{value}/caf\u{e9}/{module}.rs"),
+                )
+                .expect("the Unicode module's physical descendant path must parse");
+                let declaration = format!("mod caf\u{e9} {{ mod {module}; }}");
+
+                let location = module_graph(value, declaration, path.clone())
+                    .and_then(|index| index.locate(&path))
+                    .expect("a Unicode module descendant must locate")
+                    .expect("the Unicode module must claim its descendant");
+
+                prop_assert_eq!(
+                    location.module.to_string(),
+                    format!("caf\u{e9}::{module}")
+                );
+                prop_assert!(location.module.supported().is_none());
             }
 
             #[test]
@@ -2794,6 +3082,43 @@ mod proptests {
 
                 prop_assert!(module_graph_refusal(&result),
                     "ambiguous conventional module sources must refuse");
+            }
+
+            #[test]
+            fn refuses_generated_ambiguous_raw_module_sources_at_unraw_paths(
+                value in u8::MIN..=31,
+                flat_first in any::<bool>(),
+            ) {
+                let flat = RepositoryPath::parse(
+                    &format!("src/bin/tool{value}/type.rs"),
+                )
+                .expect("the unraw flat path must parse");
+                let rooted = RepositoryPath::parse(
+                    &format!("src/bin/tool{value}/type/mod.rs"),
+                )
+                .expect("the unraw rooted path must parse");
+                let entries = if flat_first {
+                    [
+                        (flat, "pub fn flat() {}".to_owned()),
+                        (rooted, "pub fn rooted() {}".to_owned()),
+                    ]
+                } else {
+                    [
+                        (rooted, "pub fn rooted() {}".to_owned()),
+                        (flat, "pub fn flat() {}".to_owned()),
+                    ]
+                };
+                let files = BTreeMap::from(entries);
+
+                let result = graph_with_files(value, "mod r#type;".to_owned(), files);
+
+                prop_assert!(module_graph_refusal(&result),
+                    "raw physical ambiguity must refuse independently of insertion order");
+                let detail = result
+                    .expect_err("raw physical ambiguity must refuse")
+                    .to_string();
+                prop_assert!(detail.contains("type.rs"));
+                prop_assert!(!detail.contains("r#type.rs"));
             }
 
             #[test]

@@ -11,11 +11,11 @@
 //! refuses is a typed discovery refusal rather than a silently
 //! truncated identity.
 //!
-//! The raw index is retained beside the lifted functions because the
-//! ratified historical-to-current mapper reads it directly; the lifted
-//! functions and [`crate::source::index::Index::functions`] stay in the
-//! same order, so a raw function and its model identity always
-//! correspond.
+//! The raw index is retained beside its projections because the
+//! ratified historical-to-current mapper reads it directly. Every raw
+//! function has exactly one supported model identity or one explicit
+//! unsupported-identity record; a missing or ambiguous projection is
+//! internal corruption and fails closed.
 
 #![expect(
     clippy::implicit_return,
@@ -97,6 +97,18 @@ pub enum Error {
         /// The underlying evidence failure.
         source: activity::Error,
     },
+    /// A raw function has other than one explicit lifted-or-skipped
+    /// projection in its owning file index.
+    Correspondence {
+        /// The file carrying the inconsistent index.
+        file: RepositoryPath,
+        /// The raw function's owned byte span.
+        span: Range<usize>,
+        /// The number of matching raw entries.
+        raw_matches: usize,
+        /// The number of matching lifted and skipped projections.
+        projected_matches: usize,
+    },
 }
 
 impl Error {
@@ -124,6 +136,16 @@ impl fmt::Display for Error {
                 span.start, span.end
             ),
             Self::Activity { file, source } => write!(f, "{file}: {source}"),
+            Self::Correspondence {
+                file,
+                span,
+                raw_matches,
+                projected_matches,
+            } => write!(
+                f,
+                "{file} has {raw_matches} raw functions and {projected_matches} projections at bytes {}..{}",
+                span.start, span.end
+            ),
         }
     }
 }
@@ -139,7 +161,7 @@ impl error::Error for Error {
             Self::Index { source, .. } => Some(source),
             Self::Identity { source, .. } => Some(source.as_ref()),
             Self::Activity { source, .. } => Some(source),
-            Self::Span { .. } => None,
+            Self::Span { .. } | Self::Correspondence { .. } => None,
         }
     }
 }
@@ -167,7 +189,36 @@ pub struct IndexedFunction {
     pub explicit_inputs: ExplicitInputs,
 }
 
-/// One parsed source file: its raw index and its lifted functions.
+/// One parser-confirmed Rust function whose identity cannot be
+/// projected exactly into the supported model.
+#[expect(
+    clippy::exhaustive_structs,
+    reason = "an unsupported function is exactly its stable description and owned range"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsupportedFunction {
+    /// The stable source-identity refusal description.
+    pub description: String,
+    /// The parser-confirmed function-owned byte span.
+    pub span: Range<usize>,
+}
+
+/// The exact projection of one raw function in a [`FileIndex`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a raw function is either lifted exactly or explicitly unsupported"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionProjection<'index> {
+    /// The raw function has one exact supported model identity.
+    Lifted(&'index IndexedFunction),
+    /// Rust parsed the function, but its identity is outside the
+    /// supported exact model projection.
+    Unsupported(&'index UnsupportedFunction),
+}
+
+/// One parsed source file: its raw index and exact supported-or-skipped
+/// function projections.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileIndex {
     /// The file, relative to the repository root.
@@ -178,6 +229,9 @@ pub struct FileIndex {
     raw: Index,
     /// The lifted functions, in the raw index's function order.
     functions: Vec<IndexedFunction>,
+    /// Parser-confirmed functions whose exact identity lies outside
+    /// the supported model, in raw discovery order.
+    unsupported: Vec<UnsupportedFunction>,
 }
 
 impl FileIndex {
@@ -186,8 +240,10 @@ impl FileIndex {
     /// # Errors
     ///
     /// Returns an error when the file does not parse, a configuration
-    /// gate cannot be evaluated, or a reported identity or span lies
-    /// outside the validated model.
+    /// gate cannot be evaluated, a non-extended reported identity is
+    /// malformed, a span is unusable, or raw-to-projection
+    /// correspondence is corrupted. Parser-confirmed raw and
+    /// non-ASCII identities become explicit unsupported projections.
     #[inline]
     pub fn parse(
         source: &str,
@@ -200,14 +256,34 @@ impl FileIndex {
             source: failure,
         })?;
         let mut functions = Vec::new();
+        let mut unsupported = Vec::new();
         for function in raw.functions() {
-            functions.push(lift(function, source, &file, &location)?);
+            if let Some(module) = location.module.unsupported() {
+                unsupported.push(UnsupportedFunction {
+                    description: format!("logical module {module} has an unsupported identity"),
+                    span: function.span.clone(),
+                });
+                continue;
+            }
+            match lift(function, source, &file, &location) {
+                Ok(lifted) => functions.push(lifted),
+                Err(failure @ Error::Identity { .. })
+                    if function.identity.has_extended_identifier() =>
+                {
+                    unsupported.push(UnsupportedFunction {
+                        description: unsupported_description(function, &location, &failure),
+                        span: function.span.clone(),
+                    });
+                }
+                Err(failure) => return Err(failure),
+            }
         }
         Ok(Self {
             file,
             location,
             raw,
             functions,
+            unsupported,
         })
     }
 
@@ -239,14 +315,55 @@ impl FileIndex {
         &self.functions
     }
 
-    /// The lifted function carrying one raw index entry, matched by
-    /// the owned span the raw index reported.
+    /// The one exact lifted-or-skipped projection carrying a raw index
+    /// entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `raw` is not exactly one entry in this
+    /// file or when its span has other than one projection. Those
+    /// shapes are internal correspondence corruption, not expected
+    /// unsupported source syntax.
     #[inline]
-    #[must_use]
-    pub fn lifted(&self, raw: &Function) -> Option<&IndexedFunction> {
-        self.functions
+    pub fn projection(&self, raw: &Function) -> Result<FunctionProjection<'_>, Error> {
+        let raw_matches = self
+            .raw
+            .functions()
+            .into_iter()
+            .filter(|candidate| *candidate == raw)
+            .count();
+        let mut lifted = self
+            .functions
             .iter()
-            .find(|function| function.span == raw.span)
+            .filter(|function| function.span == raw.span);
+        let lifted_first = lifted.next();
+        let mut unsupported = self
+            .unsupported
+            .iter()
+            .filter(|function| function.span == raw.span);
+        let unsupported_first = unsupported.next();
+        let projected_matches = self
+            .functions
+            .iter()
+            .map(|function| &function.span)
+            .chain(self.unsupported.iter().map(|function| &function.span))
+            .filter(|span| **span == raw.span)
+            .count();
+        match (
+            raw_matches,
+            projected_matches,
+            lifted_first,
+            unsupported_first,
+        ) {
+            (1, 1, Some(function), None) => Ok(FunctionProjection::Lifted(function)),
+            (1, 1, None, Some(function)) => Ok(FunctionProjection::Unsupported(function)),
+            (_, _, _, _) => Err(Error::Correspondence {
+                file: self.file.clone(),
+                span: raw.span.clone(),
+                raw_matches,
+                projected_matches,
+            }),
+        }
     }
 
     /// Removes the lifted side of the raw-to-model correspondence for
@@ -258,6 +375,18 @@ impl FileIndex {
     }
 }
 
+/// The stable description of one parser-confirmed identity the model
+/// cannot project exactly.
+fn unsupported_description(function: &Function, location: &Location, failure: &Error) -> String {
+    let qualified = function.identity.qualified();
+    let located = if location.module.is_root() {
+        qualified
+    } else {
+        format!("{}::{qualified}", location.module)
+    };
+    format!("function {located} has an unsupported identity: {failure}")
+}
+
 /// Lifts one raw indexed function into model identity.
 fn lift(
     function: &Function,
@@ -265,9 +394,18 @@ fn lift(
     file: &RepositoryPath,
     location: &Location,
 ) -> Result<IndexedFunction, Error> {
+    let file_module = location
+        .module
+        .supported()
+        .ok_or_else(|| Error::Correspondence {
+            file: file.clone(),
+            span: function.span.clone(),
+            raw_matches: 1,
+            projected_matches: 0,
+        })?;
     let key = FunctionKey {
         target: location.target.clone(),
-        module_path: module_path(&location.module, &function.identity.module_path, file)?,
+        module_path: module_path(file_module, &function.identity.module_path, file)?,
         owner: owner(&function.identity.owner, file)?,
         name: identifier(&function.identity.name, "function name", file)?,
     };
@@ -424,7 +562,9 @@ mod tests {
                 name: TargetName::parse("alpha").expect("the target must parse"),
                 kind: TargetKind::Library,
             },
-            module: ModulePath::parse("model").expect("the module must parse"),
+            module: ModulePath::parse("model")
+                .expect("the module must parse")
+                .into(),
         }
     }
 
@@ -477,12 +617,16 @@ mod tests {
 
     /// Error and raw-to-model boundary contracts.
     mod boundary_contract {
-        use super::super::{Error, module_path, owner, source_range, target};
+        use super::super::{
+            Error, module_path, owner, source_range, target, unsupported_description,
+        };
         use super::{Function, Owner, file, function, identity, lift, location};
+        use crate::cargo::{Location, ModuleIndex, SourceTarget};
         use crate::discover::activity;
         use crate::failure::FailureClass;
-        use crate::model::function::{Identifier, MAX_PATH_COMPONENTS, ModulePath};
-        use crate::source::config::Activity;
+        use crate::model::function::{Identifier, MAX_PATH_COMPONENTS, ModulePath, PackageName};
+        use crate::model::repository::RepositoryPath;
+        use crate::source::config::{Activity, Configuration};
         use crate::source::index;
         use core::error::Error as _;
         use core::ops::Range;
@@ -513,9 +657,18 @@ mod tests {
                         outcome: "inactive",
                     },
                 },
+                Error::Correspondence {
+                    file: file(),
+                    span: 0..1,
+                    raw_matches: 1,
+                    projected_matches: 0,
+                },
             ];
             for error in errors {
-                let sourced = !matches!(error, Error::Span { .. });
+                let sourced = matches!(
+                    error,
+                    Error::Index { .. } | Error::Identity { .. } | Error::Activity { .. }
+                );
                 assert_eq!(error.class(), FailureClass::Discovery);
                 assert_eq!(error.source().is_some(), sourced);
                 assert!(!error.to_string().is_empty());
@@ -572,6 +725,83 @@ mod tests {
             assert!(matches!(
                 lift(&raw, "x", &file(), &location()),
                 Err(Error::Activity { .. })
+            ));
+        }
+
+        #[test]
+        fn unsupported_description_prefixes_the_non_root_file_module() {
+            let raw = function(
+                index::Identity {
+                    name: "r#type".to_owned(),
+                    ..identity()
+                },
+                0..1,
+            );
+            let failure = Error::Identity {
+                file: file(),
+                component: "function name r#type".to_owned(),
+                source: Box::new(
+                    Identifier::parse("r#type").expect_err("a raw model identifier must refuse"),
+                ),
+            };
+
+            let description = unsupported_description(&raw, &location(), &failure);
+
+            assert_eq!(
+                description,
+                "function model::r#type has an unsupported identity: src/model.rs names an unusable function name r#type: identifier is malformed: character '#' is not allowed in an identifier"
+            );
+
+            let root = Location {
+                target: location().target,
+                module: ModulePath::default().into(),
+            };
+            assert_eq!(
+                unsupported_description(&raw, &root, &failure),
+                "function r#type has an unsupported identity: src/model.rs names an unusable function name r#type: identifier is malformed: character '#' is not allowed in an identifier"
+            );
+        }
+
+        #[test]
+        fn lift_refuses_an_unsupported_file_module_as_correspondence_corruption() {
+            let root = RepositoryPath::parse("src/lib.rs").expect("the root path must parse");
+            let unsupported_file =
+                RepositoryPath::parse("src/caf\u{e9}.rs").expect("the module path must parse");
+            let target = SourceTarget {
+                target: location().target,
+                root,
+            };
+            let source = |path: &RepositoryPath| match path.to_string().as_str() {
+                "src/lib.rs" => Some("mod caf\u{e9};".to_owned()),
+                "src/café.rs" => Some("fn run() {}".to_owned()),
+                _ => None,
+            };
+            let configuration =
+                Configuration::new(&["unix"], &[], &[]).expect("the configuration must build");
+            let configured = |_package: &PackageName| Some(&configuration);
+            let modules = ModuleIndex::from_sources(vec![target], &source, &source, &configured)
+                .expect("the unsupported logical module must resolve physically");
+            let unsupported = modules
+                .locate(&unsupported_file)
+                .expect("the module claim must be unambiguous")
+                .expect("the module source must be claimed");
+
+            let error = lift(
+                &function(identity(), 0..1),
+                "x",
+                &unsupported_file,
+                &unsupported,
+            )
+            .expect_err("the defensive lift boundary must refuse unsupported ownership");
+
+            assert!(matches!(
+                error,
+                Error::Correspondence {
+                    file: reported_file,
+                    raw_matches: 1,
+                    projected_matches: 0,
+                    ..
+                } if reported_file == unsupported_file
             ));
         }
 
@@ -638,9 +868,11 @@ mod tests {
     }
 
     mod parse {
-        use super::super::FileIndex;
+        use super::super::{Error, FileIndex, FunctionProjection};
         use super::{Assembly, configuration, indexed, location, qualified};
-        use crate::model::function::{ExplicitInputs, FunctionKind, Visibility};
+        use crate::model::function::{
+            ExplicitInputs, FunctionKind, MAX_IDENTIFIER_BYTES, Visibility,
+        };
         use crate::model::repository::RepositoryPath;
         use fixture_harness::source::{
             ALPHA_IMPL, FREE_FUNCTION, GENERIC_FUNCTION, NESTED_MODULE, SPEAK_IMPL, TEST_MODULE,
@@ -777,15 +1009,165 @@ mod tests {
         }
 
         #[test]
-        fn refuses_a_raw_function_identifier() {
+        fn refuses_a_parser_origin_ordinary_identity_outside_the_model_bound() {
+            let name = "a".repeat(
+                MAX_IDENTIFIER_BYTES
+                    .checked_add(1)
+                    .expect("the model bound must permit a boundary witness"),
+            );
+            let source = format!("fn {name}() {{}}\n");
+
             let error = FileIndex::parse(
-                "fn r#type() {}",
+                &source,
                 RepositoryPath::parse("src/model.rs").expect("the path must parse"),
                 location(),
                 &configuration(),
             )
-            .expect_err("a raw identifier must refuse model lifting");
-            assert!(error.to_string().contains("unusable function name"));
+            .expect_err("an overlong ordinary identifier must still refuse the file");
+
+            assert!(matches!(error, Error::Identity { .. }));
+        }
+
+        #[test]
+        fn records_extended_function_identities_as_exact_unsupported_projections() {
+            let source = "fn ordinary() {}\nfn r#type() {}\nfn caf\u{e9}() {}\n";
+            let index = FileIndex::parse(
+                source,
+                RepositoryPath::parse("src/model.rs").expect("the path must parse"),
+                location(),
+                &configuration(),
+            )
+            .expect("valid Rust identities outside the model must not refuse the file");
+
+            assert_eq!(qualified(&index), vec!["model::ordinary".to_owned()]);
+            let projected: Vec<(String, String)> = index
+                .raw()
+                .functions()
+                .into_iter()
+                .map(|raw| {
+                    let projection = index
+                        .projection(raw)
+                        .expect("every raw function must have one projection");
+                    match projection {
+                        FunctionProjection::Lifted(function) => (
+                            function.id.key.qualified(),
+                            source
+                                .get(raw.span.clone())
+                                .expect("the lifted span must slice")
+                                .to_owned(),
+                        ),
+                        FunctionProjection::Unsupported(function) => (
+                            function.description.clone(),
+                            source
+                                .get(function.span.clone())
+                                .expect("the unsupported span must slice")
+                                .to_owned(),
+                        ),
+                    }
+                })
+                .collect();
+            assert_eq!(
+                projected,
+                vec![
+                    ("model::ordinary".to_owned(), "fn ordinary() {}".to_owned()),
+                    (
+                        "function model::r#type has an unsupported identity: src/model.rs names an unusable function name r#type: identifier is malformed: character '#' is not allowed in an identifier".to_owned(),
+                        "fn r#type() {}".to_owned(),
+                    ),
+                    (
+                        "function model::caf\u{e9} has an unsupported identity: src/model.rs names an unusable function name caf\u{e9}: identifier is malformed: character '\u{e9}' is not allowed in an identifier".to_owned(),
+                        "fn caf\u{e9}() {}".to_owned(),
+                    ),
+                ]
+            );
+        }
+
+        #[test]
+        fn records_functions_below_extended_inline_modules_as_unsupported() {
+            let source = "mod r#type { fn raw_nested() {} }\n\
+                          mod caf\u{e9} { fn unicode_nested() {} }\n\
+                          fn ordinary() {}\n";
+            let index = FileIndex::parse(
+                source,
+                RepositoryPath::parse("src/model.rs").expect("the path must parse"),
+                location(),
+                &configuration(),
+            )
+            .expect("unsupported inline module identities must not refuse supported siblings");
+
+            let projection_names: Vec<&str> = index
+                .raw()
+                .functions()
+                .into_iter()
+                .map(|raw| {
+                    match index
+                        .projection(raw)
+                        .expect("every raw function must have one projection")
+                    {
+                        FunctionProjection::Lifted(function) => function.id.key.name.text(),
+                        FunctionProjection::Unsupported(function) => function.description.as_str(),
+                    }
+                })
+                .collect();
+
+            assert_eq!(
+                projection_names,
+                vec![
+                    "function model::r#type::raw_nested has an unsupported identity: src/model.rs names an unusable module component r#type: identifier is malformed: character '#' is not allowed in an identifier",
+                    "function model::caf\u{e9}::unicode_nested has an unsupported identity: src/model.rs names an unusable module component caf\u{e9}: identifier is malformed: character '\u{e9}' is not allowed in an identifier",
+                    "ordinary",
+                ]
+            );
+        }
+
+        #[test]
+        fn records_methods_on_extended_owners_as_unsupported() {
+            let source = "struct R\u{e9}sum\u{e9};\n\
+                          impl R\u{e9}sum\u{e9} { fn unicode_owner(&self) {} }\n\
+                          struct r#type;\n\
+                          impl r#type { fn raw_owner(&self) {} }\n";
+            let index = FileIndex::parse(
+                source,
+                RepositoryPath::parse("src/model.rs").expect("the path must parse"),
+                location(),
+                &configuration(),
+            )
+            .expect("extended owners must become unsupported function projections");
+
+            let projections: Vec<(&str, &str)> = index
+                .raw()
+                .functions()
+                .into_iter()
+                .map(|raw| {
+                    let FunctionProjection::Unsupported(function) = index
+                        .projection(raw)
+                        .expect("every raw method must have one projection")
+                    else {
+                        panic!("a method on an extended owner must not lift");
+                    };
+                    (
+                        function.description.as_str(),
+                        source
+                            .get(function.span.clone())
+                            .expect("the unsupported span must slice"),
+                    )
+                })
+                .collect();
+
+            assert_eq!(
+                projections,
+                vec![
+                    (
+                        "function model::R\u{e9}sum\u{e9}::unicode_owner has an unsupported identity: src/model.rs names an unusable type path R\u{e9}sum\u{e9}: identifier is malformed: character '\u{e9}' is not allowed in an identifier",
+                        "fn unicode_owner(&self) {}",
+                    ),
+                    (
+                        "function model::r#type::raw_owner has an unsupported identity: src/model.rs names an unusable type path r#type: identifier is malformed: character '#' is not allowed in an identifier",
+                        "fn raw_owner(&self) {}",
+                    ),
+                ]
+            );
+            assert!(index.functions().is_empty());
         }
     }
 
@@ -832,6 +1214,7 @@ mod tests {
     }
 
     mod lifted {
+        use super::super::{Error, FunctionProjection};
         use super::{Assembly, indexed};
         use fixture_harness::source::{ALPHA_IMPL, TYPE_ITEMS};
 
@@ -839,9 +1222,69 @@ mod tests {
         fn relates_every_raw_function_to_its_model_identity() {
             let index = indexed(&Assembly::new().with(TYPE_ITEMS).with(ALPHA_IMPL));
             for raw in index.raw().functions() {
-                let lifted = index.lifted(raw).expect("every raw function must lift");
+                let FunctionProjection::Lifted(lifted) = index
+                    .projection(raw)
+                    .expect("every raw function must project")
+                else {
+                    panic!("every supported fixture function must lift");
+                };
                 assert_eq!(lifted.id.key.name.text(), raw.identity.name);
             }
+        }
+
+        #[test]
+        fn refuses_a_missing_raw_to_projection_correspondence() {
+            let index = indexed(&Assembly::new().with(TYPE_ITEMS).with(ALPHA_IMPL))
+                .without_lifted_functions();
+            let raw = index
+                .raw()
+                .functions()
+                .into_iter()
+                .next()
+                .expect("the fixture must report one raw function");
+
+            let error = index
+                .projection(raw)
+                .expect_err("a missing projection must fail closed");
+
+            assert!(matches!(
+                error,
+                Error::Correspondence {
+                    raw_matches: 1,
+                    projected_matches: 0,
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn refuses_an_ambiguous_raw_to_projection_correspondence() {
+            let mut index = indexed(&Assembly::new().with(TYPE_ITEMS).with(ALPHA_IMPL));
+            let duplicate = index
+                .functions
+                .first()
+                .expect("the fixture must lift one function")
+                .clone();
+            index.functions.push(duplicate);
+            let raw = index
+                .raw()
+                .functions()
+                .into_iter()
+                .next()
+                .expect("the fixture must report one raw function");
+
+            let error = index
+                .projection(raw)
+                .expect_err("two projections must fail closed");
+
+            assert!(matches!(
+                error,
+                Error::Correspondence {
+                    raw_matches: 1,
+                    projected_matches: 2,
+                    ..
+                }
+            ));
         }
 
         #[test]
@@ -849,6 +1292,59 @@ mod tests {
             let index = indexed(&Assembly::new().with(TYPE_ITEMS).with(ALPHA_IMPL));
             assert_eq!(index.file().to_string(), "src/model.rs");
             assert_eq!(index.location().module.to_string(), "model");
+        }
+    }
+
+    mod properties {
+        use super::super::FunctionProjection;
+        use super::{configuration, location};
+        use crate::discover::spans::FileIndex;
+        use crate::model::repository::RepositoryPath;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn generated_raw_functions_have_one_exact_unsupported_projection(
+                suffix in "[a-z0-9_]{0,15}",
+            ) {
+                let name = format!("r#generated_{suffix}");
+                let source = format!("fn {name}() {{}}\nfn ordinary() {{}}\n");
+                let index = FileIndex::parse(
+                    &source,
+                    RepositoryPath::parse("src/model.rs").expect("the path must parse"),
+                    location(),
+                    &configuration(),
+                )
+                .expect("the generated source must index");
+                let raw = index
+                    .raw()
+                    .functions()
+                    .into_iter()
+                    .find(|function| function.identity.name == name)
+                    .expect("the raw function must be retained");
+
+                let projection = index
+                    .projection(raw)
+                    .expect("the raw function must have one projection");
+
+                let FunctionProjection::Unsupported(function) = projection else {
+                    prop_assert!(false, "a generated raw function must not lift");
+                    return Ok(());
+                };
+                let expected = format!("fn {name}() {{}}");
+                prop_assert_eq!(
+                    source.get(function.span.clone()),
+                    Some(expected.as_str()),
+                );
+                prop_assert!(function.description.contains(&name));
+                prop_assert_eq!(index.functions().len(), 1);
+                let Some(ordinary) = index.functions().first() else {
+                    return Err(TestCaseError::fail(
+                        "the supported sibling must remain indexed",
+                    ));
+                };
+                prop_assert_eq!(ordinary.id.key.name.text(), "ordinary");
+            }
         }
     }
 }

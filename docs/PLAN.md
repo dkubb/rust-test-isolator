@@ -287,6 +287,9 @@ Acceptance:
 - structs and fields, macros, other recognized non-targeting items, and deleted
   functions are skipped, with an all-skipped diff producing the honest
   `empty_selection` result;
+- valid raw and non-ASCII function, owner, and module identities outside the
+  supported exact test-naming model are skipped without losing supported
+  siblings or stopping descendant module discovery;
 - source read and parse failures, impossible hunk ranges, moved-ambiguous
   functions, and owner-ambiguous functions have typed failures;
 - skipped diagnostics are silent by default and deterministic on standard

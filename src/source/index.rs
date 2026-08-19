@@ -289,6 +289,30 @@ impl Identity {
         segments.push(self.name.clone());
         segments.join("::")
     }
+
+    /// Whether any identity component uses Rust syntax outside the
+    /// model's exact ASCII, non-raw identifier projection.
+    ///
+    /// The source index only constructs identities after `syn` has
+    /// parsed the file, so these spellings are valid Rust identifiers.
+    /// This classification deliberately retains their exact source
+    /// spelling instead of normalizing it into a different model key.
+    #[inline]
+    #[must_use]
+    pub fn has_extended_identifier(&self) -> bool {
+        self.module_path
+            .iter()
+            .any(|component| has_extended_identifier(component))
+            || match &self.owner {
+                Owner::Free => false,
+                Owner::Inherent { type_name } => has_extended_identifier(type_name),
+                Owner::Trait {
+                    trait_name,
+                    type_name,
+                } => has_extended_identifier(trait_name) || has_extended_identifier(type_name),
+            }
+            || has_extended_identifier(&self.name)
+    }
 }
 
 /// One discovered function with its owned byte span and activity.
@@ -332,6 +356,17 @@ pub enum Entry {
     TestModule {
         /// The module's full byte span.
         span: Range<usize>,
+    },
+    /// The identifier token of an inline module declaration.
+    ///
+    /// The range is deliberately only the identifier: using the
+    /// enclosing module span would overlap every child function and
+    /// incorrectly classify a child-only change as a module change.
+    ModuleIdentity {
+        /// The exact identifier-token byte span.
+        span: Range<usize>,
+        /// A rendered description retaining the source spelling.
+        description: String,
     },
     /// A module-level production range: constants, types, imports,
     /// trait definitions, inner attributes, and every other non-
@@ -402,7 +437,10 @@ impl Index {
             .iter()
             .filter_map(|entry| match entry {
                 Entry::Function(function) => Some(function),
-                Entry::TestModule { .. } | Entry::ModuleLevel { .. } | Entry::Macro { .. } => None,
+                Entry::TestModule { .. }
+                | Entry::ModuleIdentity { .. }
+                | Entry::ModuleLevel { .. }
+                | Entry::Macro { .. } => None,
             })
             .collect()
     }
@@ -491,6 +529,10 @@ fn walk_module(
             .and(attributes_gate(&module.attrs, configuration)?);
         let mut extended = module_path.to_vec();
         extended.push(module.ident.to_string());
+        entries.push(Entry::ModuleIdentity {
+            span: module.ident.span().byte_range(),
+            description: format!("inline module {} declaration", module.ident),
+        });
         walk_items(items, &extended, &gate, configuration, entries)
     } else {
         entries.push(Entry::ModuleLevel {
@@ -606,6 +648,13 @@ fn path_text(path: &syn::Path) -> String {
         .map(|segment| segment.ident.to_string())
         .collect::<Vec<String>>()
         .join("::")
+}
+
+/// Whether a `::`-separated parser-origin path contains a raw or
+/// non-ASCII Rust identifier.
+fn has_extended_identifier(text: &str) -> bool {
+    text.split("::")
+        .any(|component| component.starts_with("r#") || !component.is_ascii())
 }
 
 /// The rendered path text of a self type, or `None` for non-path
@@ -849,6 +898,71 @@ mod tests {
         }
 
         #[test]
+        fn parser_origin_identities_retain_extended_spelling() {
+            let source = "fn ordinary() {}\nfn r#type() {}\nfn caf\u{e9}() {}\n\
+                          mod r#mod { fn nested() {} }\n\
+                          struct R\u{e9}sum\u{e9}; impl R\u{e9}sum\u{e9} { fn method(&self) {} }\n\
+                          struct r#type; impl r#type { fn raw_method(&self) {} }\n";
+            let index = Index::parse(source, &unix_configuration()).expect("valid Rust must index");
+
+            let identities: Vec<(String, bool)> = index
+                .functions()
+                .iter()
+                .map(|found| {
+                    (
+                        found.identity.qualified(),
+                        found.identity.has_extended_identifier(),
+                    )
+                })
+                .collect();
+
+            assert_eq!(
+                identities,
+                vec![
+                    ("ordinary".to_owned(), false),
+                    ("r#type".to_owned(), true),
+                    ("caf\u{e9}".to_owned(), true),
+                    ("r#mod::nested".to_owned(), true),
+                    ("R\u{e9}sum\u{e9}::method".to_owned(), true),
+                    ("r#type::raw_method".to_owned(), true),
+                ]
+            );
+        }
+
+        #[test]
+        fn inline_module_identifier_entries_retain_exact_tokens_and_spans() {
+            let source = "mod ordinary { fn one() {} }\n\
+                          mod r#type { fn two() {} }\n\
+                          mod caf\u{e9} { fn three() {} }\n";
+            let index =
+                Index::parse(source, &unix_configuration()).expect("valid modules must index");
+
+            let identities: Vec<(&str, &str)> = index
+                .entries()
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::ModuleIdentity { span, description } => Some((
+                        description.as_str(),
+                        source.get(span.clone()).expect("the span must slice"),
+                    )),
+                    Entry::Function(_)
+                    | Entry::TestModule { .. }
+                    | Entry::ModuleLevel { .. }
+                    | Entry::Macro { .. } => None,
+                })
+                .collect();
+
+            assert_eq!(
+                identities,
+                vec![
+                    ("inline module ordinary declaration", "ordinary"),
+                    ("inline module r#type declaration", "r#type"),
+                    ("inline module caf\u{e9} declaration", "caf\u{e9}",),
+                ]
+            );
+        }
+
+        #[test]
         fn macro_definitions_and_invocations_classify_as_macro_ranges() {
             let assembly = Assembly::new()
                 .with(MACRO_DEFINITION)
@@ -859,9 +973,10 @@ mod tests {
                 .iter()
                 .filter_map(|entry| match entry {
                     Entry::Macro { span } => text.get(span.clone()),
-                    Entry::Function(_) | Entry::TestModule { .. } | Entry::ModuleLevel { .. } => {
-                        None
-                    }
+                    Entry::Function(_)
+                    | Entry::TestModule { .. }
+                    | Entry::ModuleIdentity { .. }
+                    | Entry::ModuleLevel { .. } => None,
                 })
                 .collect();
             assert_eq!(spans, vec![MACRO_DEFINITION, MACRO_INVOCATION]);
@@ -894,7 +1009,10 @@ mod tests {
                         description.as_str(),
                         text.get(span.clone()).expect("the span must slice"),
                     )),
-                    Entry::Function(_) | Entry::TestModule { .. } | Entry::Macro { .. } => None,
+                    Entry::Function(_)
+                    | Entry::TestModule { .. }
+                    | Entry::ModuleIdentity { .. }
+                    | Entry::Macro { .. } => None,
                 })
                 .collect();
             assert_eq!(
@@ -920,7 +1038,10 @@ mod tests {
                 .iter()
                 .filter_map(|entry| match entry {
                     Entry::ModuleLevel { description, .. } => Some(description.as_str()),
-                    Entry::Function(_) | Entry::TestModule { .. } | Entry::Macro { .. } => None,
+                    Entry::Function(_)
+                    | Entry::TestModule { .. }
+                    | Entry::ModuleIdentity { .. }
+                    | Entry::Macro { .. } => None,
                 })
                 .collect();
             assert_eq!(
@@ -938,7 +1059,10 @@ mod tests {
                 .iter()
                 .filter_map(|entry| match entry {
                     Entry::ModuleLevel { span, .. } => text.get(span.clone()),
-                    Entry::Function(_) | Entry::TestModule { .. } | Entry::Macro { .. } => None,
+                    Entry::Function(_)
+                    | Entry::TestModule { .. }
+                    | Entry::ModuleIdentity { .. }
+                    | Entry::Macro { .. } => None,
                 })
                 .collect();
             assert_eq!(
@@ -956,7 +1080,10 @@ mod tests {
                 .iter()
                 .filter_map(|entry| match entry {
                     Entry::TestModule { span } => text.get(span.clone()),
-                    Entry::Function(_) | Entry::ModuleLevel { .. } | Entry::Macro { .. } => None,
+                    Entry::Function(_)
+                    | Entry::ModuleIdentity { .. }
+                    | Entry::ModuleLevel { .. }
+                    | Entry::Macro { .. } => None,
                 })
                 .collect();
             assert_eq!(spans, vec![TEST_MODULE]);
@@ -977,6 +1104,7 @@ mod tests {
             let inside = index.entries().iter().any(|entry| match entry {
                 Entry::Function(found) => found.span.contains(&comment_start),
                 Entry::TestModule { span }
+                | Entry::ModuleIdentity { span, .. }
                 | Entry::ModuleLevel { span, .. }
                 | Entry::Macro { span } => span.contains(&comment_start),
             });
@@ -1072,7 +1200,10 @@ mod tests {
                         description.as_str(),
                         source.get(span.clone()).expect("the span must slice"),
                     )),
-                    Entry::Function(_) | Entry::TestModule { .. } | Entry::Macro { .. } => None,
+                    Entry::Function(_)
+                    | Entry::TestModule { .. }
+                    | Entry::ModuleIdentity { .. }
+                    | Entry::Macro { .. } => None,
                 })
                 .collect();
             assert_eq!(
@@ -1093,7 +1224,10 @@ mod tests {
                         description.as_str(),
                         source.get(span.clone()).expect("the span must slice"),
                     )),
-                    Entry::Function(_) | Entry::TestModule { .. } | Entry::Macro { .. } => None,
+                    Entry::Function(_)
+                    | Entry::TestModule { .. }
+                    | Entry::ModuleIdentity { .. }
+                    | Entry::Macro { .. } => None,
                 })
                 .collect();
             assert_eq!(
@@ -1117,7 +1251,10 @@ mod tests {
                         description.as_str(),
                         source.get(span.clone()).expect("the span must slice"),
                     )),
-                    Entry::Function(_) | Entry::TestModule { .. } | Entry::Macro { .. } => None,
+                    Entry::Function(_)
+                    | Entry::TestModule { .. }
+                    | Entry::ModuleIdentity { .. }
+                    | Entry::Macro { .. } => None,
                 })
                 .collect();
             assert_eq!(classified, vec![("negative impl block", source.trim_end())]);
@@ -1139,7 +1276,9 @@ mod tests {
                         description.as_str(),
                         source.get(span.clone()).expect("the span must slice"),
                     )),
-                    Entry::Function(_) | Entry::TestModule { .. } => None,
+                    Entry::Function(_)
+                    | Entry::TestModule { .. }
+                    | Entry::ModuleIdentity { .. } => None,
                 })
                 .collect();
             assert_eq!(
@@ -1162,7 +1301,10 @@ mod tests {
                 .iter()
                 .filter_map(|entry| match entry {
                     Entry::ModuleLevel { description, .. } => Some(description.as_str()),
-                    Entry::Function(_) | Entry::TestModule { .. } | Entry::Macro { .. } => None,
+                    Entry::Function(_)
+                    | Entry::TestModule { .. }
+                    | Entry::ModuleIdentity { .. }
+                    | Entry::Macro { .. } => None,
                 })
                 .collect();
             assert_eq!(
@@ -1373,6 +1515,76 @@ mod tests {
                     name: "run".to_owned(),
                 };
                 assert_eq!(identity.qualified(), rendered);
+            }
+        }
+
+        #[test]
+        fn trait_owners_classify_each_extended_identifier_position() {
+            let identities = [
+                Identity {
+                    module_path: Vec::new(),
+                    owner: Owner::Trait {
+                        trait_name: "Trait".to_owned(),
+                        type_name: "Type".to_owned(),
+                    },
+                    name: "run".to_owned(),
+                },
+                Identity {
+                    module_path: Vec::new(),
+                    owner: Owner::Trait {
+                        trait_name: "r#type".to_owned(),
+                        type_name: "Type".to_owned(),
+                    },
+                    name: "run".to_owned(),
+                },
+                Identity {
+                    module_path: Vec::new(),
+                    owner: Owner::Trait {
+                        trait_name: "Trait".to_owned(),
+                        type_name: "Caf\u{e9}".to_owned(),
+                    },
+                    name: "run".to_owned(),
+                },
+            ];
+
+            let classified: Vec<bool> = identities
+                .iter()
+                .map(Identity::has_extended_identifier)
+                .collect();
+
+            assert_eq!(classified, vec![false, true, true]);
+        }
+    }
+
+    mod properties {
+        use super::unix_configuration;
+        use crate::source::index::Index;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn generated_raw_function_names_retain_their_exact_parser_spelling(
+                suffix in "[a-z0-9_]{0,15}",
+            ) {
+                let name = format!("r#generated_{suffix}");
+                let source = format!("fn {name}() {{}}\n");
+
+                let index = Index::parse(&source, &unix_configuration())
+                    .expect("the generated raw function must index");
+
+                let functions = index.functions();
+                prop_assert_eq!(functions.len(), 1);
+                let Some(function) = functions.first() else {
+                    return Err(TestCaseError::fail(
+                        "the generated raw function must be indexed",
+                    ));
+                };
+                prop_assert_eq!(function.identity.name.as_str(), name.as_str());
+                prop_assert!(function.identity.has_extended_identifier());
+                prop_assert_eq!(
+                    source.get(function.span.clone()),
+                    Some(source.trim_end()),
+                );
             }
         }
     }

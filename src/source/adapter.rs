@@ -265,7 +265,8 @@ fn touched_targets(after: &Index, hunk: &Range<usize>) -> Result<Vec<Identity>, 
                 }
             }
             Entry::TestModule { .. } => {}
-            Entry::ModuleLevel { span, description } => {
+            Entry::ModuleIdentity { span, description }
+            | Entry::ModuleLevel { span, description } => {
                 if selects(span, hunk) {
                     return Err(Error::Unsupported {
                         description: description.clone(),
@@ -319,7 +320,8 @@ fn mapped_targets(
                 }
             }
             Entry::TestModule { .. } => {}
-            Entry::ModuleLevel { span, description } => {
+            Entry::ModuleIdentity { span, description }
+            | Entry::ModuleLevel { span, description } => {
                 if selects(span, hunk) {
                     return Err(Error::Unsupported {
                         description: description.clone(),
