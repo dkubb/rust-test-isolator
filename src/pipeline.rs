@@ -54,7 +54,7 @@ use crate::adapters::mutation::{
     self as mutation_adapter, MutationRun, MutationRunner, TaskReport as MutationTaskReport,
 };
 use crate::adapters::nextest::{self, Context};
-use crate::cargo::{ModuleIndex, metadata};
+use crate::cargo::{ModuleIndex, configuration, metadata};
 use crate::cli::Mode;
 use crate::contracts::inventory::{self, TestInventory};
 use crate::contracts::map::{self, ContractMap, map_all};
@@ -1607,6 +1607,12 @@ where
                 .map(|root| (executor, selector, root))
             })
             .and_then(|(executor, selector, root)| {
+                cargo_configuration_inputs(directory)
+                    .map_err(preflight_error)
+                    .map_err(RunFailure::from)
+                    .map(|configuration_inputs| (executor, selector, root, configuration_inputs))
+            })
+            .and_then(|(executor, selector, root, configuration_inputs)| {
                 git_stage(
                     PlanlessGitStage::Preflight,
                     &git,
@@ -1614,9 +1620,9 @@ where
                         .map_err(preflight_error)
                         .map_err(RunFailure::from),
                 )
-                .map(|inputs| (executor, selector, root, inputs))
+                .map(|inputs| (executor, selector, root, configuration_inputs, inputs))
             })
-            .and_then(|(executor, selector, root, inputs)| {
+            .and_then(|(executor, selector, root, configuration_inputs, inputs)| {
                 preflight_tool_versions(request.mode, &executor, directory, cancellation)
                     .map_err(before_report_probe)
                     .and_then(|versions| {
@@ -1624,26 +1630,46 @@ where
                             .map_err(RunFailure::from)
                     })
                     .map(|(versions, owned_root)| {
-                        (executor, selector, root, inputs, versions, owned_root)
-                    })
-            })
-            .and_then(|(executor, selector, root, inputs, versions, owned_root)| {
-                build_configuration(&executor, directory, cancellation)
-                    .map_err(before_report_probe)
-                    .map(|configuration| {
                         (
                             executor,
                             selector,
                             root,
+                            configuration_inputs,
                             inputs,
                             versions,
                             owned_root,
-                            configuration,
                         )
                     })
             })
             .and_then(
-                |(executor, selector, root, inputs, versions, owned_root, configuration)| {
+                |(executor, selector, root, configuration_inputs, inputs, versions, owned_root)| {
+                    build_configuration(&executor, directory, cancellation)
+                        .map_err(before_report_probe)
+                        .map(|configuration| {
+                            (
+                                executor,
+                                selector,
+                                root,
+                                configuration_inputs,
+                                inputs,
+                                versions,
+                                owned_root,
+                                configuration,
+                            )
+                        })
+                },
+            )
+            .and_then(
+                |(
+                    executor,
+                    selector,
+                    root,
+                    configuration_inputs,
+                    inputs,
+                    versions,
+                    owned_root,
+                    configuration,
+                )| {
                     inputs
                         .into_snapshot(
                             root.clone(),
@@ -1656,13 +1682,29 @@ where
                         .map_err(RunFailure::from)
                         .map(|snapshot| {
                             (
-                                executor, selector, root, inputs, versions, owned_root, snapshot,
+                                executor,
+                                selector,
+                                root,
+                                configuration_inputs,
+                                inputs,
+                                versions,
+                                owned_root,
+                                snapshot,
                             )
                         })
                 },
             )
             .and_then(
-                |(executor, selector, root, inputs, versions, owned_root, snapshot)| {
+                |(
+                    executor,
+                    selector,
+                    root,
+                    configuration_inputs,
+                    inputs,
+                    versions,
+                    owned_root,
+                    snapshot,
+                )| {
                     git_stage(
                         PlanlessGitStage::Resolve,
                         &git,
@@ -1672,14 +1714,31 @@ where
                     )
                     .map(|change| {
                         (
-                            executor, selector, root, inputs, versions, owned_root, snapshot,
+                            executor,
+                            selector,
+                            root,
+                            configuration_inputs,
+                            inputs,
+                            versions,
+                            owned_root,
+                            snapshot,
                             change,
                         )
                     })
                 },
             )
             .and_then(
-                |(executor, selector, root, inputs, versions, owned_root, snapshot, change)| {
+                |(
+                    executor,
+                    selector,
+                    root,
+                    configuration_inputs,
+                    inputs,
+                    versions,
+                    owned_root,
+                    snapshot,
+                    change,
+                )| {
                     git_stage(
                         PlanlessGitStage::Discovery,
                         &git,
@@ -1703,7 +1762,7 @@ where
                             RunControl::new(request, cancellation),
                         )
                         .and_then(|summary| {
-                            stability(&git, inputs)
+                            stability(&git, inputs, &configuration_inputs)
                                 .map_err(RunFailure::from)
                                 .map(|stability| (selector, discovery, summary, stability))
                         })
@@ -3301,9 +3360,23 @@ fn inventory(
     inventory::parse(&output, pinned).map_err(|source| Error::Inventory { source })
 }
 
-/// The recorded stability of the invocation inputs.
-fn stability(git: &dyn Runner, inputs: RecordedInputs) -> Result<InputStability, Error> {
-    postflight::verify(git, inputs).map_err(postflight_error)
+/// Captures every Cargo configuration file visible to child invocations.
+fn cargo_configuration_inputs(
+    directory: &Path,
+) -> Result<configuration::ConfigurationInputs, snapshot::Error> {
+    configuration::cargo_home(directory)
+        .and_then(|cargo_home| configuration::ConfigurationInputs::capture(directory, &cargo_home))
+        .map_err(|source| snapshot::Error::Configuration { source })
+}
+
+/// The recorded stability of the Git and Cargo configuration inputs.
+fn stability(
+    git: &dyn Runner,
+    inputs: RecordedInputs,
+    configuration_inputs: &configuration::ConfigurationInputs,
+) -> Result<InputStability, Error> {
+    postflight::verify_with_configuration(git, inputs, configuration_inputs)
+        .map_err(postflight_error)
 }
 
 /// Adapts one postflight input-stability refusal.
@@ -6849,9 +6922,11 @@ fn main() {
 
     mod helper_boundaries {
         use super::super::{
-            Error, absolute_directory, build_configuration, configurations, inventory,
-            probe_with_capture, tool_versions,
+            Error, absolute_directory, build_configuration, cargo_configuration_inputs,
+            configurations, inventory, probe_with_capture, tool_versions,
         };
+        use crate::failure::FailureClass;
+        use crate::git::snapshot;
         use crate::model::function::PackageName;
         use crate::model::repository::{ToolName, ToolVersions, Version};
         use crate::model::task::{Capture, FailedExit, Observation};
@@ -7105,6 +7180,17 @@ fn main() {
             let error = absolute_directory(Path::new("relative"))
                 .expect_err("a relative output root must refuse");
             assert!(matches!(error, Error::Directory { .. }));
+        }
+
+        #[test]
+        fn cargo_configuration_capture_retains_its_typed_preflight_refusal() {
+            let error = cargo_configuration_inputs(Path::new("relative"))
+                .expect_err("a relative Cargo invocation directory must refuse");
+
+            assert!(matches!(error, snapshot::Error::Configuration { .. }));
+            assert_eq!(error.class(), FailureClass::Repository);
+            assert!(error.to_string().contains("not absolute"));
+            assert!(core::error::Error::source(&error).is_some());
         }
     }
 

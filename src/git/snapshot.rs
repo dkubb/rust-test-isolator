@@ -36,6 +36,7 @@
     reason = "the crate always links std; declaring an alloc dependency for one import adds no value"
 )]
 
+use crate::cargo::configuration;
 use crate::failure::FailureClass;
 use crate::git::command::{self, Runner, output, probe};
 use crate::model::repository::{
@@ -78,6 +79,11 @@ pub const INDEX_FILE_NAME: &str = "index";
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
+    /// Cargo configuration inputs could not be captured.
+    Configuration {
+        /// The exact configuration refusal.
+        source: configuration::Error,
+    },
     /// A Git call failed.
     Git {
         /// The underlying runner failure.
@@ -113,6 +119,7 @@ impl Error {
     #[must_use]
     pub const fn class(&self) -> FailureClass {
         match self {
+            Self::Configuration { source } => source.class(),
             Self::Git { source } => source.class(),
             Self::Unresolvable { .. } | Self::Identity { .. } | Self::IndexRoot { .. } => {
                 FailureClass::Repository
@@ -125,6 +132,7 @@ impl fmt::Display for Error {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Configuration { source } => write!(f, "{source}"),
             Self::Git { source } => write!(f, "{source}"),
             Self::Unresolvable { expression } => {
                 write!(f, "{expression} does not resolve to a commit")
@@ -148,6 +156,7 @@ impl error::Error for Error {
     #[inline]
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
+            Self::Configuration { source } => Some(source),
             Self::Git { source } => Some(source),
             Self::Unresolvable { .. } | Self::Identity { .. } | Self::IndexRoot { .. } => None,
         }

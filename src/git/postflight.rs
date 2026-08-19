@@ -33,6 +33,7 @@
     reason = "enum patterns bind by reference; the paired ref-patterns lint forbids the alternative"
 )]
 
+use crate::cargo::configuration::{self, ConfigurationInputs};
 use crate::failure::{FailureClass, InputStability};
 use crate::git::command::Runner;
 use crate::git::snapshot::{self, RecordedInputs, checkout, head};
@@ -100,6 +101,11 @@ impl fmt::Display for Drift {
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
+    /// Captured Cargo configuration could not be rechecked.
+    Configuration {
+        /// The exact configuration verification refusal.
+        source: configuration::Error,
+    },
     /// A recorded input could not be recomputed.
     Snapshot {
         /// The underlying preflight failure.
@@ -118,6 +124,7 @@ impl Error {
     #[must_use]
     pub const fn class(&self) -> FailureClass {
         match self {
+            Self::Configuration { source } => source.class(),
             Self::Snapshot { source } => source.class(),
             Self::Stale { .. } => FailureClass::Repository,
         }
@@ -132,7 +139,9 @@ impl Error {
     #[must_use]
     pub const fn stability(&self) -> InputStability {
         match self {
-            Self::Snapshot { .. } | Self::Stale { .. } => InputStability::Drifted,
+            Self::Configuration { .. } | Self::Snapshot { .. } | Self::Stale { .. } => {
+                InputStability::Drifted
+            }
         }
     }
 }
@@ -141,6 +150,7 @@ impl fmt::Display for Error {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Configuration { source } => write!(f, "{source}"),
             Self::Snapshot { source } => write!(f, "{source}"),
             Self::Stale { drift } => {
                 write!(f, "a recorded input drifted during the invocation: {drift}")
@@ -157,6 +167,7 @@ impl error::Error for Error {
     #[inline]
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
+            Self::Configuration { source } => Some(source),
             Self::Snapshot { source } => Some(source),
             Self::Stale { .. } => None,
         }
@@ -167,6 +178,13 @@ impl From<snapshot::Error> for Error {
     #[inline]
     fn from(source: snapshot::Error) -> Self {
         Self::Snapshot { source }
+    }
+}
+
+impl From<configuration::Error> for Error {
+    #[inline]
+    fn from(source: configuration::Error) -> Self {
+        Self::Configuration { source }
     }
 }
 
@@ -211,6 +229,23 @@ pub fn verify(runner: &dyn Runner, inputs: RecordedInputs) -> Result<InputStabil
     })
 }
 
+/// Verifies both Cargo configuration inputs and the recorded Git state.
+///
+/// # Errors
+///
+/// Returns a configuration refusal before consulting Git when any ignored or
+/// external Cargo source changed, otherwise returns the ordinary Git
+/// postflight result.
+#[inline]
+pub fn verify_with_configuration(
+    runner: &dyn Runner,
+    inputs: RecordedInputs,
+    configuration: &ConfigurationInputs,
+) -> Result<InputStability, Error> {
+    configuration.verify()?;
+    verify(runner, inputs)
+}
+
 #[cfg(test)]
 /// Postflight tests: the drift each mid-invocation mutation does and
 /// does not produce, and the exit status a stale input carries,
@@ -228,14 +263,17 @@ pub fn verify(runner: &dyn Runner, inputs: RecordedInputs) -> Result<InputStabil
     reason = "the test-only scripted runner uses the standard library collection directly"
 )]
 mod tests {
-    use super::{inspect, verify};
+    use super::{inspect, verify, verify_with_configuration};
+    use crate::cargo::configuration::ConfigurationInputs;
     use crate::git::command::{Completion, Error as CommandError, ProcessRunner, Runner};
     use crate::git::snapshot::{RecordedInputs, read};
     use core::cell::RefCell;
     use fixture_harness::scenario::Linear;
     use fixture_harness::scratch::Repo;
     use std::collections::VecDeque;
+    use std::fs;
     use std::path::Path;
+    use tempfile::tempdir;
 
     /// A runner that returns prepared answers in call order.
     #[derive(Debug)]
@@ -289,6 +327,28 @@ mod tests {
     /// The recorded inputs of one scenario repository.
     fn inputs(repo: &Repo) -> RecordedInputs {
         read(&runner(repo)).expect("the inputs must record")
+    }
+
+    #[test]
+    fn refuses_cargo_configuration_drift_before_git_recheck() {
+        let scenario = Linear::build().expect("the repository scenario must build");
+        let repo = &scenario.repo;
+        let cargo_home = tempdir().expect("the Cargo home must build");
+        let configuration = ConfigurationInputs::capture(repo.path(), cargo_home.path())
+            .expect("the absent configuration candidates must capture");
+        let config = repo.path().join(".cargo/config.toml");
+        fs::create_dir_all(config.parent().expect("the config path must have a parent"))
+            .expect("the config directory must build");
+        fs::write(&config, "[build]\njobs = 1\n").expect("the ignored config must be written");
+
+        let error = verify_with_configuration(&runner(repo), inputs(repo), &configuration)
+            .expect_err("Cargo configuration drift must refuse postflight");
+
+        assert!(matches!(error, super::Error::Configuration { .. }));
+        assert_eq!(error.class(), crate::failure::FailureClass::Repository);
+        assert_eq!(error.stability(), crate::failure::InputStability::Drifted);
+        assert!(error.to_string().contains("Cargo configuration"));
+        assert!(core::error::Error::source(&error).is_some());
     }
 
     /// Postflight evidence and error contracts.

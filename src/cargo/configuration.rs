@@ -31,10 +31,13 @@
     reason = "the crate always links std; declaring alloc imports adds no value"
 )]
 
+use crate::failure::FailureClass;
 use core::error;
 use core::fmt;
 use core::str::from_utf8;
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -115,6 +118,62 @@ impl ConfigurationInputs {
     }
 }
 
+/// Resolves the Cargo home Cargo children inherit from the current process.
+///
+/// A relative explicit `CARGO_HOME` is resolved from Cargo's child working
+/// directory. Without that override, Cargo uses the platform home directory.
+///
+/// # Errors
+///
+/// Returns an error when neither `CARGO_HOME` nor a platform home variable is
+/// available, or the invocation directory or platform home is relative.
+#[inline]
+pub fn cargo_home(directory: &Path) -> Result<PathBuf, Error> {
+    cargo_home_from(
+        directory,
+        env::var_os("CARGO_HOME"),
+        env::var_os("HOME"),
+        env::var_os("USERPROFILE"),
+    )
+}
+
+/// Resolves Cargo home from injectable environment values.
+fn cargo_home_from(
+    directory: &Path,
+    configured: Option<OsString>,
+    unix_home: Option<OsString>,
+    windows_home: Option<OsString>,
+) -> Result<PathBuf, Error> {
+    if !directory.is_absolute() {
+        return Err(Error::RelativeRoot {
+            kind: "Cargo invocation directory",
+            path: directory.to_path_buf(),
+        });
+    }
+    if let Some(configured_home) = configured {
+        let path = PathBuf::from(configured_home);
+        return Ok(normalize(&if path.is_absolute() {
+            path
+        } else {
+            directory.join(path)
+        }));
+    }
+    let home = unix_home.or(windows_home).ok_or(Error::MissingCargoHome)?;
+    absolute_home(&home)
+}
+
+/// Validates one platform home before appending Cargo's default directory.
+fn absolute_home(home: &OsStr) -> Result<PathBuf, Error> {
+    let path = PathBuf::from(home);
+    if path.is_absolute() {
+        return Ok(normalize(&path.join(".cargo")));
+    }
+    Err(Error::RelativeRoot {
+        kind: "platform home",
+        path,
+    })
+}
+
 impl fmt::Debug for ConfigurationInputs {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -135,6 +194,8 @@ impl fmt::Debug for ConfigurationInputs {
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
+    /// Neither an explicit Cargo home nor a platform home was available.
+    MissingCargoHome,
     /// One capture root was relative.
     RelativeRoot {
         /// Which root was relative.
@@ -194,6 +255,9 @@ impl fmt::Display for Error {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MissingCargoHome => {
+                f.write_str("Cargo home is unavailable from CARGO_HOME or the platform home")
+            }
             Self::RelativeRoot { kind, path } => {
                 write!(f, "{kind} {} is not absolute", path.display())
             }
@@ -257,6 +321,26 @@ impl error::Error for Error {
     #[inline]
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         None
+    }
+}
+
+impl Error {
+    /// The broad failure class for one configuration refusal.
+    #[inline]
+    #[must_use]
+    pub const fn class(&self) -> FailureClass {
+        match self {
+            Self::Read { .. } => FailureClass::Tooling,
+            Self::MissingCargoHome
+            | Self::RelativeRoot { .. }
+            | Self::TooLarge { .. }
+            | Self::Malformed { .. }
+            | Self::MissingInclude { .. }
+            | Self::IncludeCycle { .. }
+            | Self::Unstable { .. }
+            | Self::TooManySources { .. }
+            | Self::Drift { .. } => FailureClass::Repository,
+        }
     }
 }
 
@@ -503,8 +587,9 @@ fn normalize(path: &Path) -> PathBuf {
 mod tests {
     use super::{
         Capture, ConfigurationInputs, Error, Include, MAX_CONFIGURATION_BYTES,
-        MAX_CONFIGURATION_SOURCES, SourceState, normalize,
+        MAX_CONFIGURATION_SOURCES, SourceState, cargo_home_from, normalize,
     };
+    use crate::failure::FailureClass;
     use core::error::Error as _;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -796,6 +881,7 @@ mod tests {
     fn renders_every_bounded_error_without_a_source() {
         let path = PathBuf::from("/workspace/.cargo/config.toml");
         let errors = [
+            Error::MissingCargoHome,
             Error::RelativeRoot {
                 kind: "Cargo home",
                 path: PathBuf::from("relative"),
@@ -823,6 +909,71 @@ mod tests {
             assert!(!error.to_string().is_empty());
             assert!(error.source().is_none());
         }
+    }
+
+    #[test]
+    fn resolves_explicit_relative_and_platform_cargo_homes() {
+        let directory = Path::new("/workspace/member");
+
+        let explicit_absolute = cargo_home_from(
+            directory,
+            Some("/cargo-home".into()),
+            Some("/home/user".into()),
+            None,
+        )
+        .expect("an explicit absolute Cargo home must win");
+        let explicit_relative = cargo_home_from(
+            directory,
+            Some("owned-cargo".into()),
+            Some("/home/user".into()),
+            None,
+        )
+        .expect("a relative explicit Cargo home must use the child directory");
+        let unix = cargo_home_from(directory, None, Some("/home/user".into()), None)
+            .expect("the Unix platform home must resolve");
+        let windows = cargo_home_from(directory, None, None, Some("/Users/user".into()))
+            .expect("the Windows platform home fallback must resolve");
+
+        assert_eq!(explicit_absolute, PathBuf::from("/cargo-home"));
+        assert_eq!(
+            explicit_relative,
+            PathBuf::from("/workspace/member/owned-cargo")
+        );
+        assert_eq!(unix, PathBuf::from("/home/user/.cargo"));
+        assert_eq!(windows, PathBuf::from("/Users/user/.cargo"));
+    }
+
+    #[test]
+    fn refuses_missing_or_relative_platform_home_inputs() {
+        let relative_directory = cargo_home_from(
+            Path::new("workspace"),
+            Some("cargo-home".into()),
+            None,
+            None,
+        )
+        .expect_err("the child directory must be absolute");
+        let missing = cargo_home_from(Path::new("/workspace"), None, None, None)
+            .expect_err("a missing Cargo and platform home must refuse");
+        let relative_platform = cargo_home_from(
+            Path::new("/workspace"),
+            None,
+            Some("home/user".into()),
+            None,
+        )
+        .expect_err("a relative platform home must refuse");
+
+        assert!(matches!(relative_directory, Error::RelativeRoot { .. }));
+        assert!(matches!(missing, Error::MissingCargoHome));
+        assert!(matches!(relative_platform, Error::RelativeRoot { .. }));
+        assert_eq!(missing.class(), FailureClass::Repository);
+        assert_eq!(
+            Error::Read {
+                path: PathBuf::from("/configuration"),
+                detail: "refused".to_owned(),
+            }
+            .class(),
+            FailureClass::Tooling
+        );
     }
 
     #[test]
