@@ -684,7 +684,7 @@ mod tests {
         let inputs = ConfigurationInputs::capture(&workspace, &cargo_home)
             .expect("the present source must capture");
         fs::remove_file(&config).expect("the source must be removed");
-        fs::create_dir(&config).expect("the directory-shaped replacement must build");
+        fs::create_dir_all(&config).expect("the directory-shaped replacement must build");
 
         let error = inputs
             .verify()
@@ -749,7 +749,7 @@ mod tests {
     fn bounds_the_recursive_configuration_graph() {
         let (_root, workspace, cargo_home) = roots();
         let config = workspace.join(".cargo/config.toml");
-        let includes = (0..300)
+        let includes = (0_usize..300)
             .map(|index| format!("{{ path = \"missing-{index}.toml\", optional = true }}"))
             .collect::<Vec<_>>()
             .join(", ");
