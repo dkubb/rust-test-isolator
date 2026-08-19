@@ -50,6 +50,10 @@
 #[path = "cargo/metadata.rs"]
 pub mod metadata;
 
+/// Cargo configuration input capture.
+#[path = "cargo/configuration.rs"]
+pub mod configuration;
+
 use crate::failure::FailureClass;
 use crate::model::function::{CargoTarget, Identifier, ModulePath, PackageName};
 use crate::model::repository::{PathSegment, RepositoryPath};

@@ -48,6 +48,7 @@ use serde as _;
 use serde_json as _;
 use syn as _;
 use tempfile as _;
+use toml as _;
 
 /// The job limit used when the platform reports no parallelism.
 const SERIAL: NonZeroUsize = NonZeroUsize::MIN;

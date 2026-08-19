@@ -12,6 +12,7 @@ use serde as _;
 use serde_json as _;
 use syn as _;
 use tempfile as _;
+use toml as _;
 
 #[path = "../src/bin/rust-test-isolator/interrupt.rs"]
 mod interrupt;
