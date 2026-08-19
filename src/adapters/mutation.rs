@@ -1315,6 +1315,32 @@ pub(crate) struct MutationRun {
     analyses: Vec<Analysis>,
 }
 
+/// One mutation report-collection refusal with every scheduled outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MutationRunFailure {
+    /// Every exact task outcome collected before report storage refused.
+    outcomes: Vec<TaskOutcome>,
+    /// The exact bounded collection refusal.
+    source: RunnerFailure,
+}
+
+impl MutationRunFailure {
+    /// Separates retained task outcomes from their collection refusal.
+    #[inline]
+    #[must_use]
+    pub(crate) fn into_parts(self) -> (Vec<TaskOutcome>, RunnerFailure) {
+        (self.outcomes, self.source)
+    }
+
+    /// Builds one deterministic collection refusal for pipeline-boundary tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn for_test(outcomes: Vec<TaskOutcome>, source: RunnerFailure) -> Self {
+        Self { outcomes, source }
+    }
+}
+
 impl MutationRunner {
     /// Binds one sealed plan to the exact executor that proved its listings.
     #[inline]
@@ -1346,7 +1372,7 @@ impl MutationRunner {
     /// Returns an internal refusal if a worker poisoned the analysis store.
     #[cfg(test)]
     #[inline]
-    pub(crate) fn execute(self) -> Result<MutationRun, RunnerFailure> {
+    pub(crate) fn execute(self) -> Result<MutationRun, MutationRunFailure> {
         self.execute_with_cancellation(&Cancellation::new())
     }
 
@@ -1359,7 +1385,7 @@ impl MutationRunner {
     pub(crate) fn execute_with_cancellation(
         self,
         cancellation: &Cancellation,
-    ) -> Result<MutationRun, RunnerFailure> {
+    ) -> Result<MutationRun, MutationRunFailure> {
         /// The sole borrow that can admit tasks to one consuming run.
         #[derive(Debug)]
         struct MutationTaskAdapter<'runner> {
@@ -1385,7 +1411,10 @@ impl MutationRunner {
             workspace: _workspace,
             analyses,
         } = self;
-        let completed_analyses = take_analyses(analyses)?;
+        let completed_analyses = take_analyses(analyses).map_err(|source| MutationRunFailure {
+            outcomes: outcomes.clone(),
+            source,
+        })?;
         Ok(MutationRun {
             plan,
             executor,
@@ -6594,7 +6623,14 @@ mod tests {
                 .execute()
                 .expect_err("a poisoned runner store must refuse finalization");
 
-            assert_eq!(error, expected);
+            let (outcomes, source) = error.into_parts();
+            assert_eq!(source, expected);
+            assert_eq!(outcomes.len(), 2);
+            assert!(
+                outcomes
+                    .iter()
+                    .all(|outcome| matches!(outcome.state, TerminalState::Refused { .. }))
+            );
         }
 
         #[cfg(unix)]

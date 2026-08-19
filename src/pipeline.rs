@@ -50,6 +50,7 @@
 use crate::adapters::coverage::{
     self as coverage_adapter, CoverageExecution, CoverageRunner, TaskReport,
 };
+use crate::adapters::mutation::MutationRunFailure;
 use crate::adapters::mutation::{
     self as mutation_adapter, MutationRun, MutationRunner, TaskReport as MutationTaskReport,
 };
@@ -78,7 +79,9 @@ use crate::model::repository::{
     ToolVersions, Version,
 };
 use crate::model::selector::{self, ResolvedChange, Selector};
-use crate::model::task::{self, JobLimit, RunSummary, Task, TaskId, TaskOutcome, TerminalState};
+use crate::model::task::{
+    self, Diagnostic, JobLimit, RunSummary, Task, TaskId, TaskOutcome, TerminalState,
+};
 use crate::plan::{self, CoveragePlan, Plan, plan_default, task_root_name};
 use crate::process::{
     ArtifactCancellation, ArtifactCancellationEvidence, ArtifactCause, Cancellation,
@@ -606,6 +609,15 @@ pub enum Error {
         /// Why no retained-root report can be emitted.
         reason: CleanupRetentionReason,
     },
+    /// Planned terminal evidence survived a path-free cleanup refusal.
+    CleanupUnverifiedReported {
+        /// The exact path-free filesystem cleanup refusal.
+        refusal: CleanupRefusal,
+        /// Why no retained-root report can name a path.
+        reason: CleanupRetentionReason,
+        /// The complete V4 terminal report.
+        report: Box<Report>,
+    },
     /// Cleanup and an earlier invocation failed without a retained root.
     CleanupAfterUnverified {
         /// The non-recursive primary, cleanup, and retention evidence.
@@ -620,6 +632,11 @@ pub enum Error {
     ReportedFailure {
         /// The exact primary refusal and terminal evidence.
         failure: Box<ReportedFailure>,
+    },
+    /// One planned invocation refusal carrying complete V4 terminal evidence.
+    ReportedRunFailure {
+        /// The additive execution, postflight, and report evidence.
+        failure: Box<ReportedRunFailure>,
     },
     /// Cleanup retained a root after one reported pre-plan refusal.
     CleanupAfterReportedFailure {
@@ -719,6 +736,17 @@ pub struct ReportedFailure {
     report: Report,
 }
 
+/// Additive failures and terminal evidence for one planned invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportedRunFailure {
+    /// An optional setup, execution, or report-collection refusal.
+    execution: Option<PrimaryFailure>,
+    /// An optional input-stability refusal observed after execution.
+    postflight: Option<postflight::Error>,
+    /// The sole complete planned terminal report.
+    report: Report,
+}
+
 /// One verified retained root after a reported pre-plan refusal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CleanupAfterReportedFailure {
@@ -775,9 +803,11 @@ impl Error {
             | Self::PrePlanGitCancelled { .. }
             | Self::Evidence { .. } => FailureClass::Tooling,
             Self::ReportedFailure { failure } => failure.primary.class(),
+            Self::ReportedRunFailure { failure } => failure.class(),
             Self::OwnedRoot { .. }
             | Self::Cleanup { .. }
             | Self::CleanupUnverified { .. }
+            | Self::CleanupUnverifiedReported { .. }
             | Self::CleanupAfterUnverified { .. }
             | Self::CleanupAfterFailure { .. }
             | Self::CleanupAfterReportedFailure { .. }
@@ -801,8 +831,11 @@ impl Error {
     #[must_use]
     pub const fn terminal_report(&self) -> Option<&Report> {
         match self {
-            Self::Cleanup { report, .. } => Some(report),
+            Self::Cleanup { report, .. } | Self::CleanupUnverifiedReported { report, .. } => {
+                Some(report)
+            }
             Self::ReportedFailure { failure } => Some(&failure.report),
+            Self::ReportedRunFailure { failure } => Some(&failure.report),
             Self::CleanupAfterReportedFailure { failure } => Some(&failure.report),
             Self::Selector { .. }
             | Self::Preflight { .. }
@@ -855,8 +888,10 @@ impl Error {
             | Self::OwnedRoot { .. }
             | Self::Cleanup { .. }
             | Self::CleanupUnverified { .. }
+            | Self::CleanupUnverifiedReported { .. }
             | Self::CleanupAfterUnverified { .. }
             | Self::ReportedFailure { .. }
+            | Self::ReportedRunFailure { .. }
             | Self::CleanupAfterReportedFailure { .. }
             | Self::EvidenceAfterFailure { .. }
             | Self::Directory { .. } => None,
@@ -891,9 +926,11 @@ impl PrimaryFailure {
             Error::Directory { directory } => PrimaryFailureKind::Directory(directory),
             Error::Cleanup { .. }
             | Error::CleanupUnverified { .. }
+            | Error::CleanupUnverifiedReported { .. }
             | Error::CleanupAfterUnverified { .. }
             | Error::CleanupAfterFailure { .. }
             | Error::ReportedFailure { .. }
+            | Error::ReportedRunFailure { .. }
             | Error::CleanupAfterReportedFailure { .. }
             | Error::EvidenceAfterFailure { .. } => return Err(error),
         };
@@ -992,6 +1029,26 @@ impl ReportedFailure {
     }
 
     /// The sole complete taskless terminal report.
+    #[inline]
+    #[must_use]
+    pub const fn report(&self) -> &Report {
+        &self.report
+    }
+}
+
+impl ReportedRunFailure {
+    /// The precedence class: postflight outranks execution.
+    #[inline]
+    #[must_use]
+    pub const fn class(&self) -> FailureClass {
+        match (&self.postflight, &self.execution) {
+            (Some(source), _) => source.class(),
+            (None, Some(primary)) => primary.class(),
+            (None, None) => FailureClass::Internal,
+        }
+    }
+
+    /// The sole complete planned terminal report.
     #[inline]
     #[must_use]
     pub const fn report(&self) -> &Report {
@@ -1153,6 +1210,9 @@ impl fmt::Display for Error {
             Self::CleanupUnverified { refusal, reason } => {
                 write!(f, "{refusal}, but {reason}")
             }
+            Self::CleanupUnverifiedReported {
+                refusal, reason, ..
+            } => write!(f, "{refusal}, but {reason}"),
             Self::CleanupAfterUnverified { failure } => write!(
                 f,
                 "the invocation failed and {}; {}",
@@ -1165,6 +1225,12 @@ impl fmt::Display for Error {
                 failure.detail
             ),
             Self::ReportedFailure { failure } => write!(f, "{}", failure.primary),
+            Self::ReportedRunFailure { failure } => match (&failure.postflight, &failure.execution)
+            {
+                (Some(source), _) => write!(f, "{source}"),
+                (None, Some(primary)) => write!(f, "{primary}"),
+                (None, None) => write!(f, "the planned invocation failed without a cause"),
+            },
             Self::CleanupAfterReportedFailure { failure } => write!(
                 f,
                 "the invocation failed and its output root {} also could not be removed: {}",
@@ -1223,7 +1289,9 @@ impl error::Error for Error {
             | Self::OwnedRoot { .. }
             | Self::Cleanup { .. }
             | Self::CleanupUnverified { .. }
+            | Self::CleanupUnverifiedReported { .. }
             | Self::ReportedFailure { .. }
+            | Self::ReportedRunFailure { .. }
             | Self::Directory { .. } => None,
         }
     }
@@ -1344,6 +1412,7 @@ pub(crate) fn mutation_dispatch(run: MutationRun) -> MutationDispatch {
 
 /// Validates one mutation projection while retaining its affine dispatch.
 #[inline]
+#[cfg(test)]
 pub(crate) fn summarize_mutation(
     snapshot: RepositorySnapshot,
     dispatch: MutationDispatch,
@@ -1360,21 +1429,56 @@ enum ModeDispatch {
     Coverage(CoverageDispatch),
     /// Mutation outcomes retaining their sole invocation authority.
     Mutation(MutationDispatch),
+    /// A plan existed, but a later execution boundary refused.
+    Refused {
+        /// The verification mode the sealed plan belongs to.
+        mode: Mode,
+        /// Every exact planned task and its retained terminal state.
+        outcomes: Vec<TaskOutcome>,
+    },
 }
 
 impl ModeDispatch {
     /// Every terminal task in canonical plan order.
     #[inline]
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the next C0 atom renders mode outcomes")
-    )]
+    #[cfg(test)]
     fn outcomes(&self) -> &[TaskOutcome] {
         match self {
-            Self::Test(outcomes) => outcomes,
             Self::Coverage(dispatch) => &dispatch.outcomes,
             Self::Mutation(dispatch) => dispatch.outcomes(),
+            Self::Test(outcomes) | Self::Refused { outcomes, .. } => outcomes,
+        }
+    }
+}
+
+/// One mode dispatch with an optional post-plan execution refusal.
+#[derive(Debug)]
+struct DispatchAttempt {
+    /// The exact outcomes and any retained mode authority.
+    dispatch: ModeDispatch,
+    /// The post-plan setup, execution, or collection refusal.
+    failure: Option<Error>,
+}
+
+impl DispatchAttempt {
+    /// Records one completed mode dispatch.
+    #[inline]
+    #[must_use]
+    const fn completed(dispatch: ModeDispatch) -> Self {
+        Self {
+            dispatch,
+            failure: None,
+        }
+    }
+
+    /// Records one post-plan refusal and its exact task states.
+    #[inline]
+    #[must_use]
+    const fn refused(mode: Mode, outcomes: Vec<TaskOutcome>, failure: Error) -> Self {
+        Self {
+            dispatch: ModeDispatch::Refused { mode, outcomes },
+            failure: Some(failure),
         }
     }
 }
@@ -1401,6 +1505,11 @@ pub(crate) enum ModeSummary {
         summary: RunSummary,
         /// The exact invocation authority from which projection is derived.
         dispatch: MutationDispatch,
+    },
+    /// A post-plan refusal retains task outcomes but has no completed reports.
+    Refused {
+        /// The validated structured summary used for JSONL and status.
+        summary: RunSummary,
     },
 }
 
@@ -1433,13 +1542,17 @@ impl ModeSummary {
                     RunSummary::new(snapshot, Mode::Mutation, dispatch.outcomes().to_vec());
                 mutation_mode_summary(dispatch, summary)
             }
+            ModeDispatch::Refused { mode, outcomes } => RunSummary::new(snapshot, mode, outcomes)
+                .map(|summary| Self::Refused { summary })
+                .map_err(|source| Error::Plan {
+                    source: plan::Error::Model { source },
+                }),
         }
     }
 
     /// Separates deterministic JSONL input from human standard error.
     pub(crate) fn into_render_parts(self) -> (RunSummary, String) {
         match self {
-            Self::Test(summary) => (summary, String::new()),
             Self::Coverage {
                 summary,
                 after_tree,
@@ -1470,7 +1583,28 @@ impl ModeSummary {
                 }
                 (summary, human)
             }
+            Self::Test(summary) | Self::Refused { summary } => (summary, String::new()),
         }
+    }
+}
+
+/// One validated planned summary with an optional execution refusal.
+#[derive(Debug)]
+struct ModeAttempt {
+    /// The exact task summary and any retained mode authority.
+    summary: ModeSummary,
+    /// The closed non-cleanup failure when execution refused.
+    failure: Option<PrimaryFailure>,
+}
+
+impl ModeAttempt {
+    /// Validates one dispatch attempt without discarding its refusal.
+    fn new(snapshot: RepositorySnapshot, attempt: DispatchAttempt) -> Result<Self, Error> {
+        let failure = match attempt.failure {
+            Some(primary) => Some(PrimaryFailure::from_error(primary)?),
+            None => None,
+        };
+        ModeSummary::new(snapshot, attempt.dispatch).map(|summary| Self { summary, failure })
     }
 }
 
@@ -1858,7 +1992,7 @@ where
                         ),
                     )
                     .and_then(|discovery| {
-                        mode_summary_for_run(
+                        mode_attempt_for_run(
                             executor,
                             &discovery,
                             &versions,
@@ -1867,19 +2001,18 @@ where
                             snapshot,
                             RunControl::new(request, cancellation),
                         )
-                        .and_then(|summary| {
-                            stability(&git, inputs, &configuration_inputs)
-                                .map_err(RunFailure::from)
-                                .map(|stability| (selector, discovery, summary, stability))
+                        .map(|attempt| {
+                            let stability = stability_for_run(&git, inputs, &configuration_inputs);
+                            (selector, discovery, attempt, stability)
                         })
                     })
                 },
             );
         finalize_owned_run_result_with(owned_directory, result, request, cleanup_fn)
-            .and_then(|finalized| terminalize(finalized, cancellation))
+            .map(|finalized| terminalize(finalized, cancellation))
             .and_then(|terminalized| {
                 let Terminalized {
-                    value: (selector, discovery, summary, stability),
+                    value: (selector, discovery, attempt, stability),
                     cleanup,
                     termination,
                 } = terminalized;
@@ -1887,7 +2020,7 @@ where
                     &selector,
                     request,
                     discovery.discovery(),
-                    summary,
+                    attempt,
                     stability,
                     &cleanup,
                     termination,
@@ -1986,9 +2119,11 @@ fn before_report_child(stage: PlanlessChildStage, primary: Error) -> RunFailure 
         | Error::OwnedRoot { .. }
         | Error::Cleanup { .. }
         | Error::CleanupUnverified { .. }
+        | Error::CleanupUnverifiedReported { .. }
         | Error::CleanupAfterUnverified { .. }
         | Error::CleanupAfterFailure { .. }
         | Error::ReportedFailure { .. }
+        | Error::ReportedRunFailure { .. }
         | Error::CleanupAfterReportedFailure { .. }
         | Error::EvidenceAfterFailure { .. }
         | Error::Directory { .. } => PlanlessFailure::refusal(
@@ -2021,7 +2156,7 @@ fn git_stage<T>(
         .map_or(result, |failure| Err(before_report_git(stage, failure)))
 }
 
-/// Attaches capability-free V3 evidence from one exact Git source carrier.
+/// Attaches capability-free pre-plan evidence from one exact Git source carrier.
 fn before_report_git(stage: PlanlessGitStage, source: GitCancellationFailure) -> RunFailure {
     before_report_git_with(stage, source, AbsolutePath::join)
 }
@@ -2225,39 +2360,24 @@ struct Terminalized<T> {
 }
 
 /// Snapshots cancellation only after explicit cleanup succeeded.
-fn terminalize<T>(
-    finalized: Finalized<T>,
-    cancellation: &Cancellation,
-) -> Result<Terminalized<T>, Error> {
+fn terminalize<T>(finalized: Finalized<T>, cancellation: &Cancellation) -> Terminalized<T> {
     let Finalized { value, cleanup } = finalized;
-    match terminal_termination(cancellation) {
-        Ok(termination) => Ok(Terminalized {
-            value,
-            cleanup,
-            termination,
-        }),
-        Err(primary) => match cleanup {
-            CleanupEvidence::Removed { .. } => Err(primary),
-            CleanupEvidence::Retained(refusal) => {
-                Err(cleanup_after_failure(refusal.path, refusal.detail, primary))
-            }
-        },
+    Terminalized {
+        value,
+        cleanup,
+        termination: terminal_termination(cancellation),
     }
 }
 
 /// Projects one atomic post-cleanup cancellation snapshot.
-fn terminal_termination(cancellation: &Cancellation) -> Result<RunTermination, Error> {
+fn terminal_termination(cancellation: &Cancellation) -> RunTermination {
     match cancellation.snapshot() {
         CancellationSnapshot::Open
-        | CancellationSnapshot::Requested(CancellationCause::FailFast) => {
-            Ok(RunTermination::Completed)
-        }
+        | CancellationSnapshot::Requested(CancellationCause::FailFast) => RunTermination::Completed,
         CancellationSnapshot::Requested(CancellationCause::Interrupt) => {
-            Ok(RunTermination::Interrupted)
+            RunTermination::Interrupted
         }
-        CancellationSnapshot::Poisoned => Err(Error::Tooling {
-            detail: "the invocation cancellation authority is poisoned".to_owned(),
-        }),
+        CancellationSnapshot::Poisoned => RunTermination::Indeterminate,
     }
 }
 
@@ -2355,6 +2475,13 @@ enum CleanupEvidence {
     },
     /// The exact retained root after cleanup refused.
     Retained(RetainedCleanupRefusal),
+    /// Cleanup refused without proving that the lexical root is retained.
+    Unverified {
+        /// The exact path-free filesystem refusal.
+        refusal: CleanupRefusal,
+        /// Why no retained-root path is safe to publish.
+        reason: CleanupRetentionReason,
+    },
 }
 
 /// The closed outcomes of the sole explicit cleanup attempt.
@@ -2377,7 +2504,7 @@ impl CleanupEvidence {
     fn into_removed(self) -> Result<PathBuf, Self> {
         match self {
             Self::Removed { path } => Ok(path),
-            retained @ Self::Retained(_) => Err(retained),
+            other @ (Self::Retained(_) | Self::Unverified { .. }) => Err(other),
         }
     }
 
@@ -2385,7 +2512,7 @@ impl CleanupEvidence {
     fn into_retained(self) -> Result<RetainedCleanupRefusal, Self> {
         match self {
             Self::Retained(refusal) => Ok(refusal),
-            removed @ Self::Removed { .. } => Err(removed),
+            other @ (Self::Removed { .. } | Self::Unverified { .. }) => Err(other),
         }
     }
 
@@ -2393,7 +2520,7 @@ impl CleanupEvidence {
     fn removed_path(&self) -> Option<&Path> {
         match self {
             Self::Removed { path } => Some(path),
-            Self::Retained(_) => None,
+            Self::Retained(_) | Self::Unverified { .. } => None,
         }
     }
 }
@@ -2473,11 +2600,49 @@ fn finalize_owned_run_result_with_evidence<T>(
         },
     };
     match result {
-        Ok(value) => finalized_result(path, Ok(value), cleanup),
+        Ok(value) => finalized_planned_result(path, value, cleanup),
         Err(RunFailure::Ordinary(primary)) => finalized_result(path, Err(primary), cleanup),
         Err(RunFailure::BeforeReport(failure)) => {
             finalize_before_report_failure(path, *failure, request, cleanup, compose)
         }
+    }
+}
+
+/// Finalizes a planned carrier without discarding an unverified cleanup state.
+fn finalized_planned_result<T>(
+    path: PathBuf,
+    value: T,
+    cleanup: CleanupAttempt,
+) -> Result<Finalized<T>, Error> {
+    match cleanup {
+        CleanupAttempt::Removed => Ok(Finalized {
+            value,
+            cleanup: CleanupEvidence::Removed { path },
+        }),
+        CleanupAttempt::Refused {
+            source,
+            retention: Ok(()),
+        } => {
+            let detail = source.to_string();
+            absolute_directory(&path).map(|retained| Finalized {
+                value,
+                cleanup: CleanupEvidence::Retained(RetainedCleanupRefusal {
+                    path,
+                    retained,
+                    detail,
+                }),
+            })
+        }
+        CleanupAttempt::Refused {
+            source,
+            retention: Err(reason),
+        } => Ok(Finalized {
+            value,
+            cleanup: CleanupEvidence::Unverified {
+                refusal: CleanupRefusal::from_error(&source),
+                reason: reason.into(),
+            },
+        }),
     }
 }
 
@@ -2907,8 +3072,78 @@ const fn coverage_error(source: coverage_adapter::Error) -> Error {
     Error::Coverage { source }
 }
 
+/// Projects one sealed plan into no-observation task refusals.
+fn refused_outcomes(tasks: &[Task], primary: &Error) -> Vec<TaskOutcome> {
+    let class = primary.class();
+    let detail = Diagnostic::bounded(&primary.to_string());
+    tasks
+        .iter()
+        .map(|task| TaskOutcome {
+            task: task.clone(),
+            state: TerminalState::Refused {
+                class,
+                detail: detail.clone(),
+            },
+        })
+        .collect()
+}
+
+/// Executes one coverage plan while retaining every post-plan refusal.
+fn coverage_dispatch_for_run<E>(
+    executor: E,
+    snapshot: &TreeSources<'_>,
+    workspace: &AbsolutePath,
+    owned: &AbsolutePath,
+    configuration: &BuildConfiguration,
+    plan: CoveragePlan,
+    cancellation: &Cancellation,
+) -> DispatchAttempt
+where
+    E: Executor + Sync,
+{
+    let planned = plan.plan().tasks().to_vec();
+    let tasks = planned.iter().map(|task| task.id().clone()).collect();
+    let execution =
+        match CoverageExecution::from_snapshot(plan, snapshot, workspace, owned, configuration) {
+            Ok(execution) => execution,
+            Err(source) => {
+                let primary = coverage_error(source);
+                return DispatchAttempt::refused(
+                    Mode::Coverage,
+                    refused_outcomes(&planned, &primary),
+                    primary,
+                );
+            }
+        };
+    let after_tree = execution.after_tree();
+    let runner = CoverageRunner::new(execution, executor);
+    let outcomes = runner.run_all_with_cancellation(cancellation);
+    finish_coverage_attempt(after_tree, tasks, outcomes, runner.reports())
+}
+
+/// Seals one coverage attempt without discarding report-collection outcomes.
+fn finish_coverage_attempt(
+    after_tree: ObjectId,
+    tasks: Vec<TaskId>,
+    outcomes: Vec<TaskOutcome>,
+    collected: Result<Vec<(TaskId, TaskReport)>, RunnerFailure>,
+) -> DispatchAttempt {
+    match collected {
+        Ok(reports) => DispatchAttempt::completed(ModeDispatch::Coverage(CoverageDispatch {
+            after_tree,
+            tasks,
+            outcomes,
+            reports,
+        })),
+        Err(source) => {
+            DispatchAttempt::refused(Mode::Coverage, outcomes, Error::CoverageReports { source })
+        }
+    }
+}
+
 /// Executes one pre-probed coverage plan against its captured after
 /// snapshot without probing tools or rendering evidence.
+#[cfg(test)]
 fn coverage_dispatch<E>(
     executor: E,
     snapshot: &TreeSources<'_>,
@@ -2921,12 +3156,7 @@ fn coverage_dispatch<E>(
 where
     E: Executor + Sync,
 {
-    let tasks = plan
-        .plan()
-        .tasks()
-        .iter()
-        .map(|task| task.id().clone())
-        .collect();
+    let tasks = plan.plan().tasks().iter().map(Task::id).cloned().collect();
     prepared_coverage_dispatch(
         executor,
         tasks,
@@ -2936,6 +3166,7 @@ where
 }
 
 /// Dispatches one already-attempted coverage-input preparation.
+#[cfg(test)]
 fn prepared_coverage_dispatch<E>(
     executor: E,
     tasks: Vec<TaskId>,
@@ -2953,6 +3184,7 @@ where
 }
 
 /// Completes one coverage dispatch only when its report collection is usable.
+#[cfg(test)]
 fn finish_coverage_dispatch(
     after_tree: ObjectId,
     tasks: Vec<TaskId>,
@@ -2970,6 +3202,7 @@ fn finish_coverage_dispatch(
 
 /// Maps contracts, seals one coverage plan from pre-probed versions,
 /// and dispatches it against the exact snapshot used by discovery.
+#[cfg(test)]
 fn verified_coverage<E>(
     executor: E,
     captured: &CapturedDiscovery<'_>,
@@ -2979,6 +3212,37 @@ fn verified_coverage<E>(
     owned: &AbsolutePath,
     control: RunControl<'_>,
 ) -> Result<CoverageDispatch, Error>
+where
+    E: Executor + Sync,
+{
+    let attempt = verified_coverage_for_run(
+        executor, captured, inventory, cargo, workspace, owned, control,
+    )?;
+    coverage_from_attempt(attempt)
+}
+
+/// Recovers the legacy coverage projection from one constructive attempt.
+#[cfg(test)]
+fn coverage_from_attempt(attempt: DispatchAttempt) -> Result<CoverageDispatch, Error> {
+    match (attempt.dispatch, attempt.failure) {
+        (ModeDispatch::Coverage(dispatch), None) => Ok(dispatch),
+        (_dispatch, Some(primary)) => Err(primary),
+        (_dispatch, None) => Err(Error::Tooling {
+            detail: "a completed coverage attempt carried the wrong mode".to_owned(),
+        }),
+    }
+}
+
+/// Maps, seals, and executes coverage without discarding post-plan evidence.
+fn verified_coverage_for_run<E>(
+    executor: E,
+    captured: &CapturedDiscovery<'_>,
+    inventory: &TestInventory,
+    cargo: CargoExecutionContext<'_>,
+    workspace: &AbsolutePath,
+    owned: &AbsolutePath,
+    control: RunControl<'_>,
+) -> Result<DispatchAttempt, Error>
 where
     E: Executor + Sync,
 {
@@ -2993,7 +3257,7 @@ where
         control.request.fail_fast,
     )
     .map_err(|source| Error::Plan { source })?;
-    coverage_dispatch(
+    Ok(coverage_dispatch_for_run(
         executor,
         captured.snapshot(),
         workspace,
@@ -3001,7 +3265,7 @@ where
         cargo.configuration,
         plan,
         control.cancellation,
-    )
+    ))
 }
 
 /// Composes one captured mutation selection through one affine executor.
@@ -3028,10 +3292,7 @@ fn compose_mutation_dispatch(
 }
 
 /// Composes mutation dispatch while retaining listing-source evidence.
-#[expect(
-    clippy::return_and_then,
-    reason = "the result chain preserves runner refusals without uncovered propagation branches"
-)]
+#[cfg(test)]
 fn compose_mutation_dispatch_for_run(
     executor: ProcessArtifactExecutor,
     captured: &CapturedDiscovery<'_>,
@@ -3041,6 +3302,40 @@ fn compose_mutation_dispatch_for_run(
     request: &Request,
     cancellation: &Cancellation,
 ) -> Result<MutationDispatch, RunFailure> {
+    compose_mutation_attempt_for_run(
+        executor,
+        captured,
+        inventory,
+        cargo,
+        workspace,
+        request,
+        cancellation,
+    )
+    .and_then(mutation_from_attempt)
+}
+
+/// Recovers the legacy mutation projection from one constructive attempt.
+#[cfg(test)]
+fn mutation_from_attempt(attempt: DispatchAttempt) -> Result<MutationDispatch, RunFailure> {
+    match (attempt.dispatch, attempt.failure) {
+        (ModeDispatch::Mutation(dispatch), None) => Ok(dispatch),
+        (_dispatch, Some(primary)) => Err(RunFailure::from(primary)),
+        (_dispatch, None) => Err(RunFailure::from(Error::Tooling {
+            detail: "a completed mutation attempt carried the wrong mode".to_owned(),
+        })),
+    }
+}
+
+/// Composes mutation while retaining every refusal after plan construction.
+fn compose_mutation_attempt_for_run(
+    executor: ProcessArtifactExecutor,
+    captured: &CapturedDiscovery<'_>,
+    inventory: &TestInventory,
+    cargo: CargoExecutionContext<'_>,
+    workspace: &AbsolutePath,
+    request: &Request,
+    cancellation: &Cancellation,
+) -> Result<DispatchAttempt, RunFailure> {
     let targets = captured
         .discovery()
         .targets()
@@ -3048,9 +3343,11 @@ fn compose_mutation_dispatch_for_run(
         .cloned()
         .collect::<Vec<_>>();
     if targets.is_empty() {
-        return Ok(MutationDispatch::Empty {
-            after_tree: captured.snapshot().after_tree(),
-        });
+        return Ok(DispatchAttempt::completed(ModeDispatch::Mutation(
+            MutationDispatch::Empty {
+                after_tree: captured.snapshot().after_tree(),
+            },
+        )));
     }
     let contracts = map_all(&targets, captured.discovery().module_functions(), inventory)
         .map_err(|source| Error::Contracts { source })
@@ -3075,11 +3372,62 @@ fn compose_mutation_dispatch_for_run(
     )
     .map_err(|source| Error::Plan { source })
     .map_err(RunFailure::from)?;
-    MutationRunner::new(plan, executor)
-        .map_err(mutation_error)
-        .map_err(RunFailure::from)
-        .map(|runner| runner.execute_with_cancellation(cancellation))
-        .and_then(|run| mutation_run(run).map_err(RunFailure::from))
+    let planned = plan.plan().tasks().to_vec();
+    Ok(
+        prepared_mutation_runner(&planned, MutationRunner::new(plan, executor))
+            .execute(cancellation),
+    )
+}
+
+/// One mutation runner or its already-constructive setup refusal.
+enum PreparedMutationRunner {
+    /// Setup retained the runnable sealed plan.
+    Ready(Box<MutationRunner>),
+    /// Setup refused after planning and sealed every task.
+    Refused(Box<DispatchAttempt>),
+}
+
+impl PreparedMutationRunner {
+    /// Executes a ready runner or returns its already-sealed refusal.
+    fn execute(self, cancellation: &Cancellation) -> DispatchAttempt {
+        match self {
+            Self::Ready(runner) => {
+                finish_mutation_attempt(runner.execute_with_cancellation(cancellation))
+            }
+            Self::Refused(attempt) => *attempt,
+        }
+    }
+}
+
+/// Converts mutation-runner setup into a constructive planned refusal.
+fn prepared_mutation_runner(
+    planned: &[Task],
+    prepared: Result<MutationRunner, mutation_adapter::Error>,
+) -> PreparedMutationRunner {
+    match prepared {
+        Ok(runner) => PreparedMutationRunner::Ready(Box::new(runner)),
+        Err(source) => {
+            let primary = mutation_error(source);
+            PreparedMutationRunner::Refused(Box::new(DispatchAttempt::refused(
+                Mode::Mutation,
+                refused_outcomes(planned, &primary),
+                primary,
+            )))
+        }
+    }
+}
+
+/// Seals one completed mutation attempt without discarding collected outcomes.
+fn finish_mutation_attempt(result: Result<MutationRun, MutationRunFailure>) -> DispatchAttempt {
+    match result {
+        Ok(completed) => {
+            DispatchAttempt::completed(ModeDispatch::Mutation(mutation_dispatch(completed)))
+        }
+        Err(failure) => {
+            let (outcomes, source) = failure.into_parts();
+            DispatchAttempt::refused(Mode::Mutation, outcomes, mutation_reports_error(source))
+        }
+    }
 }
 
 /// Adapts one completed-mutation report refusal.
@@ -3093,11 +3441,16 @@ const fn mutation_error(source: mutation_adapter::Error) -> Error {
 }
 
 /// Completes one attempted mutation run as a dispatch.
-fn mutation_run(run: Result<MutationRun, RunnerFailure>) -> Result<MutationDispatch, Error> {
-    run.map(mutation_dispatch).map_err(mutation_reports_error)
+#[cfg(test)]
+fn mutation_run(run: Result<MutationRun, MutationRunFailure>) -> Result<MutationDispatch, Error> {
+    run.map(mutation_dispatch).map_err(|failure| {
+        let (_outcomes, source) = failure.into_parts();
+        mutation_reports_error(source)
+    })
 }
 
 /// Dispatches one mode from already captured and preflighted inputs.
+#[cfg(test)]
 fn dispatch_mode<E>(
     executor: E,
     captured: &CapturedDiscovery<'_>,
@@ -3133,12 +3486,8 @@ where
     }
 }
 
-/// Acquires mutation probes and listings with exact source proof.
-#[expect(
-    clippy::return_and_then,
-    reason = "the result chain exposes each mutation composition boundary without partial state"
-)]
-fn mutation_summary_for_run(
+/// Acquires and executes mutation while retaining post-plan refusals.
+fn mutation_attempt_for_run(
     captured: &CapturedDiscovery<'_>,
     cargo: CargoExecutionContext<'_>,
     workspace: &AbsolutePath,
@@ -3146,34 +3495,39 @@ fn mutation_summary_for_run(
     snapshot: RepositorySnapshot,
     request: &Request,
     cancellation: &Cancellation,
-) -> Result<ModeSummary, RunFailure> {
+) -> Result<ModeAttempt, RunFailure> {
     let workspace_text = workspace.to_string();
-    mutation_executor(owned)
-        .map_err(RunFailure::from)
-        .and_then(|executor| {
-            inventory(
-                &executor,
-                Path::new(&workspace_text),
-                Path::new(&owned.to_string()),
-                cargo.versions,
-                cargo.configuration,
-                cancellation,
-            )
-            .map_err(before_report_probe)
-            .map(|inventory| (executor, inventory))
-        })
-        .and_then(|(executor, inventory)| {
-            compose_mutation_dispatch_for_run(
-                executor,
-                captured,
-                &inventory,
-                cargo,
-                workspace,
-                request,
-                cancellation,
-            )
-        })
-        .and_then(|dispatch| summarize_mutation(snapshot, dispatch).map_err(RunFailure::from))
+    let executor = mutation_executor(owned).map_err(RunFailure::from)?;
+    let inventory = inventory(
+        &executor,
+        Path::new(&workspace_text),
+        Path::new(&owned.to_string()),
+        cargo.versions,
+        cargo.configuration,
+        cancellation,
+    )
+    .map_err(before_report_probe)?;
+    mutation_mode_attempt(
+        snapshot,
+        compose_mutation_attempt_for_run(
+            executor,
+            captured,
+            &inventory,
+            cargo,
+            workspace,
+            request,
+            cancellation,
+        ),
+    )
+}
+
+/// Validates one mutation attempt while preserving its pre-summary refusal.
+fn mutation_mode_attempt(
+    snapshot: RepositorySnapshot,
+    attempted: Result<DispatchAttempt, RunFailure>,
+) -> Result<ModeAttempt, RunFailure> {
+    let attempt = attempted?;
+    ModeAttempt::new(snapshot, attempt).map_err(RunFailure::from)
 }
 
 /// Opens the invocation root as the sole complete-artifact authority.
@@ -3219,14 +3573,15 @@ fn mode_summary<E>(
 where
     E: Executor + Sync,
 {
-    mode_summary_for_run(
+    mode_attempt_for_run(
         executor, captured, versions, workspace, owned, snapshot, control,
     )
+    .map(|attempt| attempt.summary)
     .map_err(RunFailure::into_primary)
 }
 
-/// Prepares one mode summary while retaining exact pre-plan source proof.
-fn mode_summary_for_run<E>(
+/// Prepares one planned attempt while retaining every post-plan refusal.
+fn mode_attempt_for_run<E>(
     executor: E,
     captured: &CapturedDiscovery<'_>,
     versions: &ToolVersions,
@@ -3234,7 +3589,7 @@ fn mode_summary_for_run<E>(
     owned: &AbsolutePath,
     snapshot: RepositorySnapshot,
     control: RunControl<'_>,
-) -> Result<ModeSummary, RunFailure>
+) -> Result<ModeAttempt, RunFailure>
 where
     E: Executor + Sync,
 {
@@ -3244,17 +3599,23 @@ where
     let workspace_directory = Path::new(&workspace_path);
     let owned_path = owned.to_string();
     let owned_directory = Path::new(&owned_path);
-    let dispatch = match control.request.mode {
-        Mode::Test => verified_for_run(
-            executor,
-            workspace_directory,
-            owned_directory,
-            captured.discovery(),
-            cargo,
-            control.request,
-            control.cancellation,
-        )
-        .map(ModeDispatch::Test)?,
+    match control.request.mode {
+        Mode::Test => {
+            let outcomes = verified_for_run(
+                executor,
+                workspace_directory,
+                owned_directory,
+                captured.discovery(),
+                cargo,
+                control.request,
+                control.cancellation,
+            )?;
+            ModeAttempt::new(
+                snapshot,
+                DispatchAttempt::completed(ModeDispatch::Test(outcomes)),
+            )
+            .map_err(RunFailure::from)
+        }
         Mode::Coverage => {
             let inventory = inventory(
                 &executor,
@@ -3265,24 +3626,22 @@ where
                 control.cancellation,
             )
             .map_err(before_report_probe)?;
-            dispatch_mode(
+            let attempt = verified_coverage_for_run(
                 executor, captured, &inventory, cargo, workspace, owned, control,
             )
-            .map_err(RunFailure::from)?
+            .map_err(RunFailure::from)?;
+            ModeAttempt::new(snapshot, attempt).map_err(RunFailure::from)
         }
-        Mode::Mutation => {
-            return mutation_summary_for_run(
-                captured,
-                cargo,
-                workspace,
-                owned,
-                snapshot,
-                control.request,
-                control.cancellation,
-            );
-        }
-    };
-    ModeSummary::new(snapshot, dispatch).map_err(RunFailure::from)
+        Mode::Mutation => mutation_attempt_for_run(
+            captured,
+            cargo,
+            workspace,
+            owned,
+            snapshot,
+            control.request,
+            control.cancellation,
+        ),
+    }
 }
 
 /// The terminal states of every planned task.
@@ -3717,22 +4076,41 @@ fn prepare_cargo_lockfile(
     .map(|_stdout| ())
 }
 
-/// The recorded stability of the Git and Cargo configuration inputs.
-fn stability(
+/// Verifies recorded inputs while preserving the exact postflight cause.
+fn stability_for_run(
     git: &dyn Runner,
     inputs: RecordedInputs,
     configuration_inputs: &configuration::ConfigurationInputs,
-) -> Result<InputStability, Error> {
+) -> Result<InputStability, postflight::Error> {
     postflight::verify_with_configuration(git, inputs, configuration_inputs)
-        .map_err(postflight_error)
 }
 
 /// Adapts one postflight input-stability refusal.
+#[cfg(test)]
 const fn postflight_error(source: postflight::Error) -> Error {
     Error::Postflight { source }
 }
 
-/// The rendered report of one completed invocation.
+/// One rendered planned invocation with every non-cleanup failure sibling.
+#[derive(Debug)]
+struct RenderedRun {
+    /// The complete terminal report.
+    report: Report,
+    /// An optional execution or report-collection refusal.
+    execution: Option<PrimaryFailure>,
+    /// An optional postflight stability refusal.
+    postflight: Option<postflight::Error>,
+}
+
+/// Fails closed when the cancellation authority cannot prove a terminal cause.
+const fn status_after_termination(status: ExitStatus, termination: RunTermination) -> ExitStatus {
+    match termination {
+        RunTermination::Completed | RunTermination::Interrupted => status,
+        RunTermination::Indeterminate => ExitStatus::Failed(FailureClass::Internal),
+    }
+}
+
+/// The rendered report of one planned invocation.
 #[expect(
     clippy::expect_used,
     reason = "known evidence keys make JSON document composition infallible"
@@ -3741,16 +4119,37 @@ fn render(
     selector: &Selector,
     request: &Request,
     discovery: &Discovery,
-    mode_summary: ModeSummary,
-    stability: InputStability,
+    attempt: ModeAttempt,
+    stability: Result<InputStability, postflight::Error>,
     cleanup: &CleanupEvidence,
     termination: RunTermination,
-) -> Report {
+) -> RenderedRun {
+    let ModeAttempt {
+        summary: mode_summary,
+        failure: execution,
+    } = attempt;
     let (summary, mode_human) = mode_summary.into_render_parts();
+    let (input_stability, postflight) = match stability {
+        Ok(stable) => (stable, None),
+        Err(source) => (InputStability::Drifted, Some(source)),
+    };
     let verdict = summary.verdict();
     let count = summary.count();
-    let status = ExitStatus::of_summary(&summary, stability);
-    let run_evidence = Run::new(
+    let status = postflight.as_ref().map_or_else(
+        || {
+            execution.as_ref().map_or_else(
+                || {
+                    status_after_termination(
+                        ExitStatus::of_summary(&summary, input_stability),
+                        termination,
+                    )
+                },
+                |primary| ExitStatus::Failed(primary.class()),
+            )
+        },
+        |source| ExitStatus::Failed(source.class()),
+    );
+    let mut run_evidence = Run::new(
         selector.clone(),
         RunOptions {
             jobs: request.jobs,
@@ -3758,10 +4157,19 @@ fn render(
         },
         summary,
     );
+    if let Some(primary) = &execution {
+        run_evidence = run_evidence.after_execution_refusal(primary.class(), &primary.to_string());
+    }
+    if let Some(source) = &postflight {
+        run_evidence = run_evidence.after_postflight_refusal(source.class(), &source.to_string());
+    }
     let terminal_evidence = match cleanup {
         CleanupEvidence::Removed { .. } => run_evidence.after_cleanup(termination),
         CleanupEvidence::Retained(refusal) => {
             run_evidence.after_cleanup_refusal(termination, refusal.retained.clone())
+        }
+        CleanupEvidence::Unverified { refusal, reason } => {
+            run_evidence.after_unverified_cleanup(termination, &format!("{refusal}, but {reason}"))
         }
     };
     let events = terminal_evidence
@@ -3792,23 +4200,54 @@ fn render(
             human.push('\n');
         }
     }
-    Report {
-        events,
-        summary: human,
-        status,
+    RenderedRun {
+        report: Report {
+            events,
+            summary: human,
+            status,
+        },
+        execution,
+        postflight,
     }
 }
 
 /// Projects one rendered report through its exact cleanup result.
-fn finalize_terminal_report(cleanup: CleanupEvidence, rendered: Report) -> Result<Report, Error> {
+fn finalize_terminal_report(
+    cleanup: CleanupEvidence,
+    rendered: RenderedRun,
+) -> Result<Report, Error> {
+    let RenderedRun {
+        mut report,
+        execution,
+        postflight,
+    } = rendered;
     match cleanup {
-        CleanupEvidence::Removed { .. } => Ok(rendered),
+        CleanupEvidence::Removed { .. } => {
+            if execution.is_none() && postflight.is_none() {
+                Ok(report)
+            } else {
+                Err(Error::ReportedRunFailure {
+                    failure: Box::new(ReportedRunFailure {
+                        execution,
+                        postflight,
+                        report,
+                    }),
+                })
+            }
+        }
         CleanupEvidence::Retained(refusal) => {
-            let mut report = rendered;
             report.status = ExitStatus::Failed(FailureClass::Repository);
             Err(Error::Cleanup {
                 path: refusal.path,
                 detail: refusal.detail,
+                report: Box::new(report),
+            })
+        }
+        CleanupEvidence::Unverified { refusal, reason } => {
+            report.status = ExitStatus::Failed(FailureClass::Repository);
+            Err(Error::CleanupUnverifiedReported {
+                refusal,
+                reason,
                 report: Box::new(report),
             })
         }
@@ -5345,10 +5784,11 @@ mod tests {
 
     mod coverage_dispatch {
         use super::super::{
-            CoverageDispatch, Error, coverage_dispatch, finish_coverage_dispatch,
-            prepared_coverage_dispatch,
+            CoverageDispatch, Error, ModeDispatch, coverage_dispatch, finish_coverage_attempt,
+            finish_coverage_dispatch, prepared_coverage_dispatch,
         };
         use crate::adapters::coverage;
+        use crate::cli::Mode;
         use crate::contracts::inventory::{SUPPORTED_RUNNER, parse};
         use crate::contracts::map::map_all;
         use crate::failure::FailureClass;
@@ -5434,6 +5874,27 @@ mod tests {
                 .expect_err("an unusable report collection must refuse dispatch");
 
             assert!(matches!(error, Error::CoverageReports { .. }));
+
+            let attempt = finish_coverage_attempt(
+                tree,
+                Vec::new(),
+                Vec::new(),
+                Err(RunnerFailure::new(
+                    FailureClass::Internal,
+                    "poisoned reports",
+                )),
+            );
+            assert!(matches!(
+                attempt.dispatch,
+                ModeDispatch::Refused {
+                    mode: Mode::Coverage,
+                    outcomes
+                } if outcomes.is_empty()
+            ));
+            assert!(matches!(
+                attempt.failure,
+                Some(Error::CoverageReports { .. })
+            ));
         }
 
         #[test]
@@ -5457,9 +5918,11 @@ mod tests {
 
     mod verified_coverage {
         use super::super::{
-            CapturedDiscovery, DiscoveryContext, Error, ModeDispatch, PrePlanCancellationCause,
-            Request, RunControl, RunFailure, before_report, cargo_configuration_inputs, discovered,
-            discovered_for_run, dispatch_mode, mode_summary, prepare_cargo_lockfile, verified,
+            CapturedDiscovery, CleanupEvidence, CleanupRefusal, CleanupRetentionReason,
+            DiscoveryContext, DispatchAttempt, Error, ModeAttempt, ModeDispatch,
+            PrePlanCancellationCause, Request, RunControl, RunFailure, before_report,
+            cargo_configuration_inputs, coverage_from_attempt, discovered, discovered_for_run,
+            dispatch_mode, mode_summary, prepare_cargo_lockfile, render, verified,
             verified_coverage,
         };
         use super::coverage_dispatch::versions;
@@ -5467,9 +5930,11 @@ mod tests {
         use crate::adapters::nextest;
         use crate::cli::Mode;
         use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
+        use crate::evidence::RunTermination;
+        use crate::failure::{ExitStatus, FailureClass, InputStability};
         use crate::git::command::ProcessRunner;
         use crate::git::normalize::resolved_change;
-        use crate::git::snapshot;
+        use crate::git::{postflight, snapshot};
         use crate::model::repository::{
             AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile,
             RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolProbe, ToolVersions,
@@ -5479,9 +5944,15 @@ mod tests {
         use crate::model::task::JobLimit;
         use crate::plan;
         use crate::process::{Cancellation, ProcessExecutor};
+        use crate::scheduler::RunnerFailure;
         use core::num::NonZeroUsize;
         use fixture_harness::scratch::Repo;
         use std::collections::BTreeSet;
+        #[cfg(unix)]
+        use std::fs;
+        use std::io;
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt as _;
         use std::path::PathBuf;
         use tempfile::tempdir;
 
@@ -5894,6 +6365,113 @@ mod tests {
         }
 
         #[test]
+        fn refuses_a_completed_coverage_attempt_with_the_wrong_mode() {
+            let error =
+                coverage_from_attempt(DispatchAttempt::completed(ModeDispatch::Test(Vec::new())))
+                    .expect_err("a test dispatch cannot become a coverage projection");
+
+            assert_eq!(
+                error,
+                Error::Tooling {
+                    detail: "a completed coverage attempt carried the wrong mode".to_owned()
+                }
+            );
+        }
+
+        #[test]
+        fn renders_additive_v4_phases_from_a_refused_attempt() {
+            with_empty_discovery(|captured, root| {
+                let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+                let snapshot = summary_snapshot(root, captured.snapshot().after_tree(), &owned);
+                let refused = || {
+                    let attempt = DispatchAttempt::refused(
+                        Mode::Coverage,
+                        Vec::new(),
+                        Error::CoverageReports {
+                            source: RunnerFailure::new(
+                                FailureClass::Internal,
+                                "coverage report collection refused",
+                            ),
+                        },
+                    );
+                    assert!(attempt.dispatch.outcomes().is_empty());
+                    ModeAttempt::new(snapshot.clone(), attempt)
+                        .expect("the refused empty plan must summarize")
+                };
+                let selector = Selector::parse("HEAD").expect("the selector must parse");
+                let removed = CleanupEvidence::Removed {
+                    path: PathBuf::from("/removed"),
+                };
+
+                let execution_only = render(
+                    &selector,
+                    &request(Mode::Coverage),
+                    captured.discovery(),
+                    refused(),
+                    Ok(InputStability::Stable),
+                    &removed,
+                    RunTermination::Completed,
+                );
+
+                assert_eq!(
+                    execution_only.report.status,
+                    ExitStatus::Failed(FailureClass::Internal)
+                );
+                assert!(
+                    execution_only
+                        .report
+                        .events
+                        .contains("\"execution\":{\"failure\""),
+                    "{}",
+                    execution_only.report.events
+                );
+                assert!(
+                    execution_only
+                        .report
+                        .events
+                        .contains("\"postflight\":{\"state\":\"stable\"}")
+                );
+
+                let unverified = CleanupEvidence::Unverified {
+                    refusal: CleanupRefusal::from_error(&io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "the root disappeared",
+                    )),
+                    reason: CleanupRetentionReason::Missing,
+                };
+                let combined = render(
+                    &selector,
+                    &request(Mode::Coverage),
+                    captured.discovery(),
+                    refused(),
+                    Err(postflight::Error::Snapshot {
+                        source: snapshot::Error::Unresolvable { expression: "HEAD" },
+                    }),
+                    &unverified,
+                    RunTermination::Indeterminate,
+                );
+
+                assert_eq!(
+                    combined.report.status,
+                    ExitStatus::Failed(FailureClass::Repository)
+                );
+                assert!(
+                    combined
+                        .report
+                        .events
+                        .contains("\"postflight\":{\"failure\"")
+                );
+                assert!(combined.report.events.contains("\"cleanup\":{\"failure\""));
+                assert!(
+                    combined
+                        .report
+                        .events
+                        .contains("\"termination\":\"indeterminate\"")
+                );
+            });
+        }
+
+        #[test]
         fn dispatches_coverage_from_the_exact_captured_inputs() {
             with_empty_discovery(|captured, root| {
                 let owned_directory = tempdir().expect("the owned root must build");
@@ -5999,6 +6577,48 @@ mod tests {
             });
         }
 
+        #[cfg(unix)]
+        #[test]
+        fn preserves_mutation_root_and_inventory_refusals_while_summarizing() {
+            with_empty_discovery(|captured, root| {
+                let missing_owned = AbsolutePath::parse("/missing-owned-root")
+                    .expect("the missing owned root must parse");
+                let root_error = mode_summary(
+                    ProcessExecutor,
+                    captured,
+                    &versions(),
+                    root,
+                    &missing_owned,
+                    summary_snapshot(root, captured.snapshot().after_tree(), &missing_owned),
+                    RunControl::new(&request(Mode::Mutation), &Cancellation::new()),
+                )
+                .expect_err("a missing mutation root must refuse its executor");
+                assert!(matches!(root_error, Error::OwnedRoot { .. }));
+
+                let owned_directory = tempdir().expect("the owned root must build");
+                fs::set_permissions(owned_directory.path(), fs::Permissions::from_mode(0o700))
+                    .expect("the owned root must be owner-only");
+                let owned = AbsolutePath::parse(&owned_directory.path().to_string_lossy())
+                    .expect("the owned root must parse");
+                let missing_workspace = AbsolutePath::parse("/missing-mutation-workspace")
+                    .expect("the missing workspace must parse");
+                let inventory_error = mode_summary(
+                    ProcessExecutor,
+                    captured,
+                    &versions(),
+                    &missing_workspace,
+                    &owned,
+                    summary_snapshot(root, captured.snapshot().after_tree(), &owned),
+                    RunControl::new(&request(Mode::Mutation), &Cancellation::new()),
+                )
+                .expect_err("a missing mutation workspace must refuse inventory");
+                assert!(
+                    matches!(inventory_error, Error::Tooling { .. }),
+                    "{inventory_error:?}"
+                );
+            });
+        }
+
         #[test]
         fn preserves_a_coverage_dispatch_refusal_while_summarizing() {
             with_empty_discovery(|captured, root| {
@@ -6080,17 +6700,20 @@ mod tests {
     #[cfg(unix)]
     mod compose_mutation_dispatch {
         use super::super::{
-            Error, EvidenceFailureCleanup, PrimaryFailureKind, Request, RunFailure, before_report,
-            before_report_listing, before_report_listing_with, compose_mutation_dispatch,
-            compose_mutation_dispatch_for_run, finalize_owned_run_result_with, mutation_error,
-            mutation_run, owned_root,
+            DispatchAttempt, Error, EvidenceFailureCleanup, ModeDispatch, PrimaryFailureKind,
+            Request, RunFailure, before_report, before_report_listing, before_report_listing_with,
+            compose_mutation_dispatch, compose_mutation_dispatch_for_run,
+            finalize_owned_run_result_with, finish_mutation_attempt, mutation_error,
+            mutation_from_attempt, mutation_mode_attempt, mutation_run, owned_root,
+            prepared_mutation_runner,
         };
         use super::verified_coverage::{
-            contract_inventory, inventory, with_changed_discovery, with_empty_discovery,
+            contract_inventory, inventory, summary_snapshot, with_changed_discovery,
+            with_empty_discovery,
         };
         use crate::adapters::mutation::{
             Error as MutationError, LISTING_AGGREGATE_LIMIT_BYTES, ListingCancellationCause,
-            ListingKind, cancelled_listing_for_test,
+            ListingKind, MutationRunFailure, cancelled_listing_for_test,
         };
         use crate::cli::Mode;
         use crate::evidence;
@@ -6827,11 +7450,28 @@ fn main() {
                 FailureClass::Internal,
                 "a mutation task could not retain its analysis",
             );
-            let error = mutation_run(Err(source.clone()))
-                .expect_err("a runner refusal must remain a pipeline refusal");
+            let error = mutation_run(Err(MutationRunFailure::for_test(
+                Vec::new(),
+                source.clone(),
+            )))
+            .expect_err("a runner refusal must remain a pipeline refusal");
 
             assert_eq!(error.class(), source.class);
             assert_eq!(error.to_string(), source.detail.to_string());
+
+            let attempt =
+                finish_mutation_attempt(Err(MutationRunFailure::for_test(Vec::new(), source)));
+            assert!(matches!(
+                attempt.dispatch,
+                ModeDispatch::Refused {
+                    mode: Mode::Mutation,
+                    outcomes
+                } if outcomes.is_empty()
+            ));
+            assert!(matches!(
+                attempt.failure,
+                Some(Error::MutationReports { .. })
+            ));
         }
 
         #[test]
@@ -6842,7 +7482,60 @@ fn main() {
 
             let error = mutation_error(source.clone());
 
-            assert_eq!(error, Error::Mutation { source });
+            assert_eq!(
+                error,
+                Error::Mutation {
+                    source: source.clone()
+                }
+            );
+
+            let attempt = prepared_mutation_runner(&[], Err(source)).execute(&Cancellation::new());
+            assert!(matches!(
+                attempt.dispatch,
+                ModeDispatch::Refused {
+                    mode: Mode::Mutation,
+                    outcomes
+                } if outcomes.is_empty()
+            ));
+            assert!(matches!(attempt.failure, Some(Error::Mutation { .. })));
+        }
+
+        #[test]
+        fn refuses_legacy_mutation_projection_for_failed_or_foreign_attempts() {
+            let failed = mutation_from_attempt(DispatchAttempt::refused(
+                Mode::Mutation,
+                Vec::new(),
+                Error::Tooling {
+                    detail: "planned mutation refused".to_owned(),
+                },
+            ))
+            .expect_err("a refused attempt cannot become a completed mutation dispatch");
+            assert!(matches!(
+                failed,
+                RunFailure::Ordinary(Error::Tooling { .. })
+            ));
+
+            let foreign =
+                mutation_from_attempt(DispatchAttempt::completed(ModeDispatch::Test(Vec::new())))
+                    .expect_err("a test dispatch cannot become a mutation projection");
+            assert!(matches!(
+                foreign,
+                RunFailure::Ordinary(Error::Tooling { .. })
+            ));
+
+            with_empty_discovery(|captured, root| {
+                let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+                let snapshot = summary_snapshot(root, captured.snapshot().after_tree(), &owned);
+                let error = mutation_mode_attempt(
+                    snapshot,
+                    Err(RunFailure::Ordinary(Error::Tooling {
+                        detail: "mutation composition refused".to_owned(),
+                    })),
+                )
+                .expect_err("the pre-summary refusal must survive composition");
+
+                assert!(matches!(error, RunFailure::Ordinary(Error::Tooling { .. })));
+            });
         }
     }
 
@@ -6915,8 +7608,8 @@ fn main() {
 
     mod mode_summary_new {
         use super::super::{
-            CoverageDispatch, Error, ModeDispatch, ModeSummary, MutationDispatch,
-            mutation_mode_summary, summarize_mutation,
+            CoverageDispatch, DispatchAttempt, Error, ModeAttempt, ModeDispatch, ModeSummary,
+            MutationDispatch, Report, mutation_mode_summary, summarize_mutation,
         };
         use super::coverage_dispatch::versions;
         use super::verified_coverage::{
@@ -6925,6 +7618,7 @@ fn main() {
         use crate::adapters::coverage::TaskReport;
         use crate::cli::Mode;
         use crate::contracts::map::map_all;
+        use crate::failure::ExitStatus;
         use crate::model::repository::{AbsolutePath, RepositorySnapshot};
         use crate::model::task::{
             self, CoverageClaim, JobLimit, Observation, Task, TaskOutcome, TerminalState, Withheld,
@@ -6977,6 +7671,51 @@ fn main() {
                     reason: Withheld::Unstarted,
                 },
             }
+        }
+
+        #[test]
+        fn refuses_a_post_plan_carrier_with_a_foreign_task_mode() {
+            with_tasks(|test, _coverage, snapshot| {
+                let error = ModeSummary::new(
+                    snapshot,
+                    ModeDispatch::Refused {
+                        mode: Mode::Coverage,
+                        outcomes: vec![withheld(test)],
+                    },
+                )
+                .expect_err("a refused coverage run cannot carry a test-mode task");
+
+                assert!(matches!(
+                    error,
+                    Error::Plan {
+                        source: plan::Error::Model { .. }
+                    }
+                ));
+            });
+        }
+
+        #[test]
+        fn refuses_a_nonprimary_error_in_a_post_plan_attempt() {
+            with_tasks(|_test, _coverage, snapshot| {
+                let error = ModeAttempt::new(
+                    snapshot,
+                    DispatchAttempt {
+                        dispatch: ModeDispatch::Test(Vec::new()),
+                        failure: Some(Error::Cleanup {
+                            path: PathBuf::from("/retained"),
+                            detail: "cleanup refused".to_owned(),
+                            report: Box::new(Report {
+                                events: String::new(),
+                                summary: String::new(),
+                                status: ExitStatus::Success,
+                            }),
+                        }),
+                    },
+                )
+                .expect_err("cleanup is not an execution-phase primary");
+
+                assert!(matches!(error, Error::Cleanup { .. }));
+            });
         }
 
         /// One coverage task with a source-level passing claim.
@@ -8541,7 +9280,7 @@ fn main() {
         const JSON_TWO: u64 = 2;
 
         #[cfg(unix)]
-        const JSON_THREE: u64 = 3;
+        const JSON_FOUR: u64 = 4;
 
         /// Captures every stable expected field before the public run.
         #[cfg(unix)]
@@ -8696,7 +9435,7 @@ fn main() {
                     "stdout":{"retained":"","total_bytes":0,"truncated":false}
                 },
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_THREE,
+                "schema_version":JSON_FOUR,
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "state":"passed",
@@ -8740,14 +9479,20 @@ fn main() {
             );
             let summary = json!({
                 "checkout":expected.checkout.to_string(),
+                "cleanup":if retained_artifacts.is_empty() {
+                    json!({"state":"removed"})
+                } else {
+                    json!({"retained_artifacts":retained_artifacts,"state":"retained"})
+                },
                 "event":"run_summary",
+                "execution":{"state":"completed"},
                 "fail_fast":false,
                 "head":expected.head.to_string(),
                 "jobs":JSON_TWO,
                 "mode":"mutation",
-                "retained_artifacts":retained_artifacts,
+                "postflight":{"state":"stable"},
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_THREE,
+                "schema_version":JSON_FOUR,
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "task_count":JSON_TWO,
@@ -8773,14 +9518,16 @@ fn main() {
         fn empty_mutation_events(expected: &MutationExpectation) -> String {
             let mut rendered = serde_json::to_string(&json!({
                 "checkout":expected.checkout.to_string(),
+                "cleanup":{"state":"removed"},
                 "event":"run_summary",
+                "execution":{"state":"completed"},
                 "fail_fast":false,
                 "head":expected.head.to_string(),
                 "jobs":JSON_TWO,
                 "mode":"mutation",
-                "retained_artifacts":[],
+                "postflight":{"state":"stable"},
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_THREE,
+                "schema_version":JSON_FOUR,
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "task_count":JSON_ZERO,
@@ -9176,9 +9923,11 @@ fn main() {
                 | Error::Evidence { .. }
                 | Error::OwnedRoot { .. }
                 | Error::CleanupUnverified { .. }
+                | Error::CleanupUnverifiedReported { .. }
                 | Error::CleanupAfterUnverified { .. }
                 | Error::CleanupAfterFailure { .. }
                 | Error::ReportedFailure { .. }
+                | Error::ReportedRunFailure { .. }
                 | Error::CleanupAfterReportedFailure { .. }
                 | Error::EvidenceAfterFailure { .. }
                 | Error::Directory { .. } => None,
@@ -9250,7 +9999,7 @@ fn main() {
                      \"git_cancellation\",\"stage\":\"git_preflight\",\"state\":{\
                      \"kind\":\"boundary_before_start\"}},\"jobs\":2,\
                      \"mode\":\"mutation\",\"phase\":\"pre_plan\",\
-                     \"retained_artifacts\":[],\"schema_version\":3,\
+                     \"retained_artifacts\":[],\"schema_version\":4,\
                      \"selector\":\"HEAD\",\"termination\":\"interrupted\",\
                      \"verbose\":false}\n"
             );
@@ -10278,16 +11027,16 @@ fn main() {
         use crate::evidence::{self, PlanlessGitStage};
         use crate::failure::{ExitStatus, FailureClass};
         use crate::git::command::{CancellableRunner, Completion, Runner};
-        use crate::git::{command, snapshot};
-        use crate::model::repository::AbsolutePath;
+        use crate::git::{command, postflight, snapshot};
+        use crate::model::repository::{AbsolutePath, ObjectId};
         use crate::model::task::JobLimit;
         #[cfg(unix)]
         use crate::pipeline::CleanupRetentionReason;
         use crate::pipeline::{
             BeforeReportFailure, CleanupAfterFailure, CleanupAttempt, CleanupEvidence,
-            CleanupRefusal, Error, EvidenceFailureCleanup, OwnedRoot, PrimaryFailure, Report,
-            ReportedFailure, Request, RunFailure, before_report, before_report_git,
-            before_report_probe, cleanup_after_unverified_failure,
+            CleanupRefusal, Error, EvidenceFailureCleanup, OwnedRoot, PrimaryFailure, RenderedRun,
+            Report, ReportedFailure, ReportedRunFailure, Request, RunFailure, before_report,
+            before_report_git, before_report_probe, cleanup_after_unverified_failure,
             finalize_before_report_failure_with, finalize_owned_result_with,
             finalize_owned_run_result_with, finalize_owned_run_result_with_evidence,
             finalize_terminal_report, finalized_result, probe_with_capture,
@@ -10296,6 +11045,7 @@ fn main() {
         #[cfg(unix)]
         use crate::process::OwnedRootRetentionError;
         use crate::process::{Cancellation, ProcessExecutor, StdoutCapture};
+        use crate::scheduler::RunnerFailure;
         use core::cell::Cell;
         use core::error::{self, Error as _};
         use core::num::NonZeroUsize;
@@ -10674,7 +11424,7 @@ fn main() {
                     root.close()
                 },
             )
-            .expect_err("removed Git cancellation must retain one V3 report");
+            .expect_err("removed Git cancellation must retain one taskless report");
             assert!(matches!(&removed, Error::ReportedFailure { .. }));
             let Error::ReportedFailure { failure } = &removed else {
                 return;
@@ -10984,6 +11734,32 @@ fn main() {
             assert!(!path.exists());
         }
 
+        #[cfg(unix)]
+        #[test]
+        fn preserves_a_planned_value_beside_unverified_cleanup() {
+            let parent = tempfile::tempdir().expect("the fixture parent must exist");
+            let owned = owned_fixture(parent.path());
+            let path = owned.path().to_path_buf();
+
+            let finalized = finalize_owned_run_result_with(
+                owned,
+                Ok("planned report inputs"),
+                &request(),
+                delete_then_refuse_cleanup,
+            )
+            .expect("planned inputs must survive path-free cleanup refusal");
+
+            assert_eq!(finalized.value, "planned report inputs");
+            assert!(matches!(
+                finalized.cleanup,
+                CleanupEvidence::Unverified {
+                    reason: CleanupRetentionReason::Missing,
+                    ..
+                }
+            ));
+            assert!(!path.exists());
+        }
+
         #[test]
         fn retains_a_precompletion_refusal_when_cleanup_also_refuses() {
             let parent = tempfile::tempdir().expect("the fixture parent must exist");
@@ -11082,8 +11858,15 @@ fn main() {
                 status: ExitStatus::Success,
             };
 
-            let error = finalize_terminal_report(finalized.cleanup, report)
-                .expect_err("retained cleanup must fail with terminal evidence");
+            let error = finalize_terminal_report(
+                finalized.cleanup,
+                RenderedRun {
+                    report,
+                    execution: None,
+                    postflight: None,
+                },
+            )
+            .expect_err("retained cleanup must fail with terminal evidence");
 
             assert!(matches!(&error, Error::Cleanup { path: actual, .. } if actual == &path));
             let terminal = error
@@ -11091,6 +11874,127 @@ fn main() {
                 .expect("cleanup refusal must expose terminal evidence");
             assert_eq!(terminal.events, "terminal evidence\n");
             assert_eq!(terminal.summary, "terminal summary\n");
+            assert_eq!(
+                terminal.status,
+                ExitStatus::Failed(FailureClass::Repository)
+            );
+        }
+
+        #[test]
+        fn retains_execution_and_postflight_refusals_beside_one_terminal_report() {
+            let recorded = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .expect("the recorded object ID must parse");
+            let found = ObjectId::parse("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+                .expect("the found object ID must parse");
+            let execution = PrimaryFailure::from_error(Error::CoverageReports {
+                source: RunnerFailure::new(
+                    FailureClass::Internal,
+                    "coverage report collection refused",
+                ),
+            })
+            .expect("a report-collection refusal is a primary failure");
+            let postflight = postflight::Error::Stale {
+                drift: postflight::Drift::Head { recorded, found },
+            };
+            let report = Report {
+                events: "combined V4 evidence\n".to_owned(),
+                summary: "terminal summary\n".to_owned(),
+                status: ExitStatus::Failed(FailureClass::Repository),
+            };
+
+            let error = finalize_terminal_report(
+                CleanupEvidence::Removed {
+                    path: PathBuf::from("/removed"),
+                },
+                RenderedRun {
+                    report,
+                    execution: Some(execution.clone()),
+                    postflight: Some(postflight.clone()),
+                },
+            )
+            .expect_err("both post-plan refusals must survive successful cleanup");
+
+            assert!(matches!(&error, Error::ReportedRunFailure { .. }));
+            let Error::ReportedRunFailure { failure } = &error else {
+                return;
+            };
+            assert_eq!(failure.execution.as_ref(), Some(&execution));
+            assert_eq!(failure.postflight.as_ref(), Some(&postflight));
+            assert_eq!(failure.class(), FailureClass::Repository);
+            assert_eq!(failure.report().events, "combined V4 evidence\n");
+            assert_eq!(error.terminal_report(), Some(failure.report()));
+            assert!(
+                error
+                    .to_string()
+                    .contains("a recorded input drifted during the invocation")
+            );
+
+            let execution_only = Error::ReportedRunFailure {
+                failure: Box::new(ReportedRunFailure {
+                    execution: Some(execution),
+                    postflight: None,
+                    report: failure.report().clone(),
+                }),
+            };
+            assert_eq!(execution_only.class(), FailureClass::Internal);
+            assert_eq!(
+                execution_only.to_string(),
+                "coverage report collection refused"
+            );
+
+            let missing_cause = Error::ReportedRunFailure {
+                failure: Box::new(ReportedRunFailure {
+                    execution: None,
+                    postflight: None,
+                    report: failure.report().clone(),
+                }),
+            };
+            assert_eq!(missing_cause.class(), FailureClass::Internal);
+            assert_eq!(
+                missing_cause.to_string(),
+                "the planned invocation failed without a cause"
+            );
+        }
+
+        #[test]
+        fn retains_terminal_evidence_when_cleanup_retention_is_unverified() {
+            let refusal_source =
+                io::Error::new(io::ErrorKind::NotFound, "the cleanup root disappeared");
+            let report = Report {
+                events: "path-free V4 evidence\n".to_owned(),
+                summary: "terminal summary\n".to_owned(),
+                status: ExitStatus::Success,
+            };
+
+            let error = finalize_terminal_report(
+                CleanupEvidence::Unverified {
+                    refusal: CleanupRefusal::from_error(&refusal_source),
+                    reason: CleanupRetentionReason::Missing,
+                },
+                RenderedRun {
+                    report,
+                    execution: None,
+                    postflight: None,
+                },
+            )
+            .expect_err("unverified cleanup must retain path-free terminal evidence");
+
+            assert!(matches!(
+                &error,
+                Error::CleanupUnverifiedReported {
+                    reason: CleanupRetentionReason::Missing,
+                    ..
+                }
+            ));
+            assert_eq!(error.class(), FailureClass::Repository);
+            assert_eq!(
+                error.to_string(),
+                "cleanup refused: entity not found, but the invocation-owned output root is absent"
+            );
+            let terminal = error
+                .terminal_report()
+                .expect("unverified cleanup must expose its terminal evidence");
+            assert_eq!(terminal.events, "path-free V4 evidence\n");
             assert_eq!(
                 terminal.status,
                 ExitStatus::Failed(FailureClass::Repository)
@@ -11236,10 +12140,10 @@ fn main() {
 
     mod terminalize {
         use crate::evidence::RunTermination;
-        use crate::failure::FailureClass;
+        use crate::failure::{ExitStatus, FailureClass};
         use crate::pipeline::{
-            Error, finalize_owned_result, finalize_owned_result_with, owned_root,
-            terminal_termination, terminalize,
+            finalize_owned_result, finalize_owned_result_with, owned_root,
+            status_after_termination, terminal_termination, terminalize,
         };
         use crate::process::{Cancellation, materialize_cancellation_poison};
         use std::fs;
@@ -11273,11 +12177,29 @@ fn main() {
                     terminal_termination(&upgraded),
                 ],
                 [
-                    Ok(RunTermination::Completed),
-                    Ok(RunTermination::Completed),
-                    Ok(RunTermination::Interrupted),
-                    Ok(RunTermination::Interrupted),
+                    RunTermination::Completed,
+                    RunTermination::Completed,
+                    RunTermination::Interrupted,
+                    RunTermination::Interrupted,
                 ]
+            );
+        }
+
+        #[test]
+        fn indeterminate_termination_fails_closed() {
+            let passed = ExitStatus::Success;
+
+            assert_eq!(
+                status_after_termination(passed, RunTermination::Completed),
+                passed
+            );
+            assert_eq!(
+                status_after_termination(passed, RunTermination::Interrupted),
+                passed
+            );
+            assert_eq!(
+                status_after_termination(passed, RunTermination::Indeterminate),
+                ExitStatus::Failed(FailureClass::Internal)
             );
         }
 
@@ -11288,8 +12210,7 @@ fn main() {
             let finalized = finalize_owned_result(owned, Ok("complete"))
                 .expect("cleanup must complete before terminalization");
 
-            let terminalized =
-                terminalize(finalized, &cancellation).expect("open cancellation must terminalize");
+            let terminalized = terminalize(finalized, &cancellation);
             cancellation.interrupt();
 
             assert_eq!(terminalized.value, "complete");
@@ -11315,15 +12236,13 @@ fn main() {
                 .expect("successful cleanup must remain removed")
                 .to_path_buf();
 
-            let error = terminalize(finalized, &cancellation)
-                .expect_err("poisoned cancellation must refuse terminal evidence");
+            let terminalized = terminalize(finalized, &cancellation);
 
-            assert_eq!(
-                error,
-                Error::Tooling {
-                    detail: "the invocation cancellation authority is poisoned".to_owned(),
-                }
-            );
+            assert_eq!(terminalized.termination, RunTermination::Indeterminate);
+            terminalized
+                .cleanup
+                .into_removed()
+                .expect("poisoned cancellation must preserve removed cleanup");
             assert!(!removed.exists());
         }
 
@@ -11336,8 +12255,7 @@ fn main() {
                 finalize_owned_result_with(owned, Ok("complete"), Box::new(refuse_cleanup))
                     .expect("the retained value must remain terminalizable");
 
-            let terminalized =
-                terminalize(finalized, &cancellation).expect("open cancellation must terminalize");
+            let terminalized = terminalize(finalized, &cancellation);
             cancellation.interrupt();
 
             assert_eq!(terminalized.value, "complete");
@@ -11360,20 +12278,15 @@ fn main() {
             let finalized = finalize_owned_result_with(owned, Ok(()), Box::new(refuse_cleanup))
                 .expect("the retained value must reach terminalization");
 
-            let error = terminalize(finalized, &cancellation)
-                .expect_err("poisoned cancellation must fail closed beside cleanup");
+            let terminalized = terminalize(finalized, &cancellation);
 
-            let failure = error
-                .cleanup_failure()
-                .expect("the poisoned cleanup refusal must remain combined");
-            assert_eq!(failure.path(), path);
-            assert_eq!(failure.detail(), "terminal cleanup refused");
-            assert_eq!(failure.primary().class(), FailureClass::Tooling);
-            assert_eq!(
-                failure.primary().to_string(),
-                "the invocation cancellation authority is poisoned"
-            );
-            assert!(error.terminal_report().is_none());
+            assert_eq!(terminalized.termination, RunTermination::Indeterminate);
+            let failure = terminalized
+                .cleanup
+                .into_retained()
+                .expect("cleanup refusal must remain retained");
+            assert_eq!(failure.path, path);
+            assert_eq!(failure.detail, "terminal cleanup refused");
             fs::remove_dir_all(path).expect("the retained fixture root must be removable");
         }
     }

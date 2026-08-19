@@ -14,9 +14,8 @@
 //! inhabitant of the limit rather than a special case.
 //!
 //! A runner that fails before it can observe a child still produces a
-//! terminal state: the diagnosis becomes a runner-failure refusal
-//! with a blank observation, because a task that could not run has not
-//! passed.
+//! terminal state: the diagnosis becomes a runner refusal without a
+//! fabricated child observation.
 //!
 //! With fail-fast, the first decisive failure closes admission and
 //! requests cancellation, and the two withheld outcomes stay distinct
@@ -36,9 +35,7 @@
 )]
 
 use crate::failure::FailureClass;
-use crate::model::task::{
-    Diagnostic, Observation, Task, TaskFailure, TaskOutcome, TerminalState, Withheld,
-};
+use crate::model::task::{Diagnostic, Task, TaskOutcome, TerminalState, Withheld};
 use crate::plan::Plan;
 use crate::process::Cancellation;
 use core::fmt;
@@ -180,17 +177,17 @@ fn observed(runner: &dyn TaskRunner, task: &Task, cancellation: &Cancellation) -
 /// Only a task that produced a verdict is decisive: a withheld task
 /// never ran, so it can neither pass nor cause further cancellation.
 const fn decisive(state: &TerminalState) -> bool {
-    matches!(*state, TerminalState::Failed { .. })
+    matches!(
+        *state,
+        TerminalState::Failed { .. } | TerminalState::Refused { .. }
+    )
 }
 
 /// The terminal state of a task that never reached an observation.
 fn diagnosed(failure: RunnerFailure) -> TerminalState {
-    TerminalState::Failed {
-        observation: Observation::blank(),
-        failure: TaskFailure::RunnerFailure {
-            class: failure.class,
-            detail: failure.detail,
-        },
+    TerminalState::Refused {
+        class: failure.class,
+        detail: failure.detail,
     }
 }
 
@@ -401,7 +398,7 @@ mod tests {
             planned, run_all,
         };
         use crate::failure::FailureClass;
-        use crate::model::task::{Observation, TaskFailure, TaskOutcome, TerminalState};
+        use crate::model::task::{Observation, TaskOutcome, TerminalState};
         use crate::process::{Cancellation, materialize_cancellation_poison};
         use std::thread;
 
@@ -560,11 +557,8 @@ mod tests {
                 assert!(
                     matches!(
                         observed,
-                        Some(TerminalState::Failed {
-                            failure: TaskFailure::RunnerFailure {
-                                class: found,
-                                ..
-                            },
+                        Some(TerminalState::Refused {
+                            class: found,
                             ..
                         }) if *found == class
                     ),
@@ -597,7 +591,7 @@ mod tests {
                 .iter()
                 .map(|outcome| outcome.state.name())
                 .collect();
-            assert_eq!(states, vec!["failed", "unstarted"]);
+            assert_eq!(states, vec!["refused", "unstarted"]);
         }
 
         #[test]

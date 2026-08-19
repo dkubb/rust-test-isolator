@@ -187,7 +187,7 @@ pub enum SchemaVersion {
 
 impl SchemaVersion {
     /// The version this build emits.
-    pub const CURRENT: Self = Self::V3;
+    pub const CURRENT: Self = Self::V4;
 
     /// The version number carried on the wire.
     #[inline]
@@ -260,13 +260,6 @@ struct PhaseFailure {
     detail: Diagnostic,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the V4 vocabulary is staged before the pipeline switches current emission"
-    )
-)]
 impl PhaseFailure {
     /// Records one bounded run-phase refusal.
     #[inline]
@@ -280,13 +273,6 @@ impl PhaseFailure {
 }
 
 /// The closed execution-phase presentation.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the V4 vocabulary is staged before the pipeline switches current emission"
-    )
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RunExecution {
     /// Task execution and report collection completed.
@@ -296,13 +282,6 @@ enum RunExecution {
 }
 
 /// The closed postflight-phase presentation.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the V4 vocabulary is staged before the pipeline switches current emission"
-    )
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RunPostflight {
     /// Every recorded input remained stable.
@@ -312,13 +291,6 @@ enum RunPostflight {
 }
 
 /// The closed cleanup-phase presentation.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the V4 vocabulary is staged before the pipeline switches current emission"
-    )
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RunCleanup {
     /// The invocation-owned root was removed.
@@ -356,30 +328,6 @@ impl RunFinalization {
             postflight: RunPostflight::Stable,
             cleanup: RunCleanup::Removed,
             termination: RunTermination::Completed,
-        }
-    }
-
-    /// One terminal cause after cleanup proved that no artifact remains.
-    #[inline]
-    #[must_use]
-    const fn removed(termination: RunTermination) -> Self {
-        Self {
-            execution: RunExecution::Completed,
-            postflight: RunPostflight::Stable,
-            cleanup: RunCleanup::Removed,
-            termination,
-        }
-    }
-
-    /// One exact root retained by a refused cleanup attempt.
-    #[inline]
-    #[must_use]
-    fn retained(termination: RunTermination, artifact: AbsolutePath) -> Self {
-        Self {
-            execution: RunExecution::Completed,
-            postflight: RunPostflight::Stable,
-            cleanup: RunCleanup::Retained(BTreeSet::from([artifact])),
-            termination,
         }
     }
 
@@ -1022,7 +970,7 @@ impl PlanlessFailure {
     }
 }
 
-/// Taskless schema V3 evidence for one invocation that failed before planning.
+/// Taskless evidence, introduced in schema V3, for one pre-plan failure.
 ///
 /// This carrier deliberately has no production constructor in this owner. The
 /// direct pipeline successor may construct it only while projecting an exact
@@ -1105,7 +1053,7 @@ impl InvocationFailure {
         Ok(Event(Object::from_known(vec![
             (
                 KnownKey::SchemaVersion.into(),
-                Value::Number(SchemaVersion::V3.number()),
+                Value::Number(SchemaVersion::CURRENT.number()),
             ),
             (
                 KnownKey::Event.into(),
@@ -1325,12 +1273,12 @@ impl Run {
 
     /// Attaches one terminal cause after explicit cleanup succeeded.
     ///
-    /// This boundary cannot represent retained paths; cleanup refusal belongs
-    /// to the invocation owner and produces no run evidence in this stage.
+    /// Earlier execution and postflight results remain unchanged.
     #[inline]
     #[must_use]
     pub(crate) fn after_cleanup(mut self, termination: RunTermination) -> Self {
-        self.finalization = RunFinalization::removed(termination);
+        self.finalization.cleanup = RunCleanup::Removed;
+        self.finalization.termination = termination;
         self
     }
 
@@ -1346,18 +1294,12 @@ impl Run {
         termination: RunTermination,
         retained: AbsolutePath,
     ) -> Self {
-        self.finalization = RunFinalization::retained(termination, retained);
+        self.finalization.cleanup = RunCleanup::Retained(BTreeSet::from([retained]));
+        self.finalization.termination = termination;
         self
     }
 
     /// Attaches one planned execution or report-collection refusal.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the V4 vocabulary is staged before the pipeline switches current emission"
-        )
-    )]
     #[inline]
     #[must_use]
     pub(crate) fn after_execution_refusal(mut self, class: FailureClass, detail: &str) -> Self {
@@ -1366,13 +1308,6 @@ impl Run {
     }
 
     /// Attaches one postflight input-stability refusal.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the V4 vocabulary is staged before the pipeline switches current emission"
-        )
-    )]
     #[inline]
     #[must_use]
     pub(crate) fn after_postflight_refusal(mut self, class: FailureClass, detail: &str) -> Self {
@@ -1381,13 +1316,6 @@ impl Run {
     }
 
     /// Attaches one path-free cleanup refusal.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the V4 vocabulary is staged before the pipeline switches current emission"
-        )
-    )]
     #[inline]
     #[must_use]
     pub(crate) fn after_unverified_cleanup(
@@ -3051,7 +2979,7 @@ mod tests {
                  \"total_bytes\":3,\"truncated\":false}},\"kind\":\"started_and_reaped\",\
                  \"written_bytes\":3}},\"jobs\":4,\"mode\":\"mutation\",\"phase\":\
                  \"pre_plan\",\"retained_artifacts\":[\"/tmp/a\",\"/tmp/z\"],\
-                 \"schema_version\":3,\"selector\":\"HEAD\",\"termination\":\
+                 \"schema_version\":4,\"selector\":\"HEAD\",\"termination\":\
                  \"interrupted\",\"verbose\":true}\n"
             );
             for forbidden in [
@@ -3713,6 +3641,7 @@ mod tests {
         #[test]
         fn ordinary_completion_renders_exact_v3_finalization() {
             let rendered = run("HEAD", 'a', &[])
+                .with_schema_version_for_test(SchemaVersion::V3)
                 .render()
                 .expect("the V3 fixture evidence composes");
 
@@ -3863,7 +3792,7 @@ mod tests {
                  \"stdout\":{\"retained\":\"\",\"total_bytes\":0,\
                  \"truncated\":false}},\
                  \"run_id\":\"4d5e81416bb13da36160d8245aa4d4a8\",\
-                 \"schema_version\":3,\"selector\":\"HEAD\",\
+                 \"schema_version\":4,\"selector\":\"HEAD\",\
                  \"selector_kind\":\"current-change\",\"state\":\"failed\",\
                  \"target\":\"model::double\",\"target_detail\":{\
                  \"cargo_target\":\"rust-test-isolator\",\"file\":\"src/lib.rs\",\
@@ -3874,11 +3803,14 @@ mod tests {
                  \"task_kind\":\"test\",\"tools\":[{\"name\":\"rustc\",\
                  \"version\":\"1.97.0\"}]}\n\
                  {\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
-                 \"event\":\"run_summary\",\"fail_fast\":false,\
+                 \"cleanup\":{\"state\":\"removed\"},\
+                 \"event\":\"run_summary\",\"execution\":{\"state\":\"completed\"},\
+                 \"fail_fast\":false,\
                  \"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
-                 \"jobs\":4,\"mode\":\"test\",\"retained_artifacts\":[],\
+                 \"jobs\":4,\"mode\":\"test\",\
+                 \"postflight\":{\"state\":\"stable\"},\
                  \"run_id\":\"4d5e81416bb13da36160d8245aa4d4a8\",\
-                 \"schema_version\":3,\"selector\":\"HEAD\",\
+                 \"schema_version\":4,\"selector\":\"HEAD\",\
                  \"selector_kind\":\"current-change\",\"task_count\":1,\
                  \"tasks\":[{\"failure_class\":\"verification\",\
                  \"state\":\"failed\",\"task_id\":\"model::double#test\",\
@@ -3889,24 +3821,24 @@ mod tests {
         }
 
         #[test]
-        fn terminal_finalization_appears_only_on_the_run_summary() {
+        fn terminal_phases_appear_only_on_the_run_summary() {
             let events = run("HEAD", 'a', &["double"])
                 .events()
                 .expect("the fixture evidence composes");
             let task = events.first().expect("the task event must exist");
             let summary = events.last().expect("the summary event must exist");
             let termination = Key::parse("termination").expect("the key must parse");
-            let retained = Key::parse("retained_artifacts").expect("the key must parse");
+            let cleanup = Key::parse("cleanup").expect("the key must parse");
 
             assert_eq!(task.object().get(&termination), None);
-            assert_eq!(task.object().get(&retained), None);
+            assert_eq!(task.object().get(&cleanup), None);
             assert_eq!(
                 summary.object().get(&termination).map(Value::render),
                 Some("\"completed\"".to_owned())
             );
             assert_eq!(
-                summary.object().get(&retained).map(Value::render),
-                Some("[]".to_owned())
+                summary.object().get(&cleanup).map(Value::render),
+                Some("{\"state\":\"removed\"}".to_owned())
             );
         }
 

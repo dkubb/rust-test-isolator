@@ -164,24 +164,29 @@ mod tests {
         }
 
         #[test]
-        fn makes_planned_jsonl_conditional_on_terminal_report_construction() {
+        fn documents_constructive_v4_terminal_reports_after_planning() {
             let expected = concat!(
-                "This release emits JSONL schema version `3`. The schema number, event names,\n",
+                "This release emits JSONL schema version `4`. The schema number, event names,\n",
                 "field meanings, and exit-status table are compatibility surface. Consumers\n",
                 "must inspect `schema_version` and reject any version they do not implement;\n",
                 "they must not guess that a newer document preserves an older meaning. Schema\n",
-                "V3 has two document shapes: planned reports contain `task_observation` events\n",
+                "V4 has two document shapes: planned reports contain `task_observation` events\n",
                 "followed by `run_summary`, while a source-proven refusal before planning emits\n",
                 "one `invocation_failure` event.\n\n",
-                "Successful report construction for a planned invocation emits one current-schema\n",
-                "task observation per planned task in canonical order, followed by one canonical\n",
-                "`run_summary`. A primary refusal after planning can instead return only its typed\n",
-                "diagnostic, with no terminal `Report` and therefore no task or summary JSONL.\n",
-                "Post-plan coverage setup or projection, completed coverage-report collection,\n",
-                "and postflight primary refusals have this shape.\n\n",
+                "Once a plan exists, every planned task receives one terminal state and the\n",
+                "invocation emits one current-schema task event per task in canonical order,\n",
+                "followed by one canonical `run_summary`. A setup refusal that has no child\n",
+                "observation uses `refused`; it does not fabricate empty output. A later report-\n",
+                "collection refusal preserves the exact task outcomes already collected.\n\n",
+                "The V4 summary records execution, postflight, cleanup, and termination\n",
+                "independently. Execution or report collection can be refused while postflight\n",
+                "still records stable or refused inputs; cleanup can be removed, retained, or\n",
+                "unverified without erasing either earlier result. Combined failures remain\n",
+                "siblings in the same terminal report. Indeterminate termination fails closed\n",
+                "with internal status.\n\n",
                 "An empty successful production selection emits only an explicit summary saying\n",
                 "that no function verification ran. A source-proven refusal before a plan exists\n",
-                "emits one schema-V3 `invocation_failure` instead: it has no fabricated run ID,\n",
+                "emits one schema-V4 `invocation_failure` instead: it has no fabricated run ID,\n",
                 "task, outcome, or verdict. A refusal without enough bounded source evidence emits\n",
                 "no partial JSONL document.\n",
             );
@@ -274,7 +279,7 @@ mod tests {
                 "\nSuccessful cleanup",
             );
             let actual_trust = block_between(
-                "typed causes without retrying cleanup or inventing terminal evidence.\n\n",
+                "typed causes without retrying cleanup or fabricating a task observation.\n\n",
                 "\n## Project Documents",
             );
 

@@ -41,14 +41,14 @@ subject or a passing unit test.
 | Stage | Status | Current evidence |
 | --- | --- | --- |
 | 0 | Delivered | The original spikes, exact production tool-pin parity, Cargo-driven cfg probes, ambient-target override, test-profile witness, and real adapter CLIs are in the full gate. |
-| 1 | Reopened | Validated identities, task states, failure classes, stable exits, and the removal of the obsolete not-implemented state are delivered; planned primary failures still need a terminal-summary carrier. |
+| 1 | Delivered | Validated identities, closed task states including observation-free refusal, failure classes, stable exits, and additive V4 run phases are implemented and tested. |
 | 2 | Delivered | Selector resolution and diff normalization replay the Stage 0 fixtures; the selected Cargo workspace, its configuration graph, lockfile, and compiler-visible target cfg sets are captured or reproduced and checked. |
 | 3 | Delivered | Production Cargo/module indexing, cfg evaluation, hunk classification, historical mapping, deduplication, and explicit module paths are in the full gate. |
 | 4 | Delivered | Exact inventory mapping covers public and private contracts, including optional-but-enforced properties for functions without runtime inputs. |
-| 5 | Reopened | Default-mode planning, execution, scheduling, exact common tool pins, effective Cargo configuration, nextest confinement, and success evidence are delivered; terminal failure evidence remains open. |
-| 6 | Reopened | Coverage execution, exact common and mode-specific pins, and verdicts are delivered; terminal evidence for post-plan setup, collection, and postflight failures remains open. |
-| 7 | Reopened | Mutation execution, exact common and mode-specific pins, and verdicts are delivered; terminal evidence for post-plan setup, collection, and postflight failures remains open. |
-| 8 | Reopened | Self-dogfood, consumer comparisons, exact compatibility enforcement, and artifact confinement remain valid; terminal-evidence and final delivered-state reconciliation remain before completion is reclaimed. |
+| 5 | Delivered | Default-mode planning, execution, scheduling, exact common tool pins, effective Cargo configuration, nextest confinement, and V4 terminal evidence are implemented and tested. |
+| 6 | Delivered | Coverage execution, exact common and mode-specific pins, verdicts, preserved setup and collection refusals, and additive postflight evidence are implemented and tested. |
+| 7 | Delivered | Mutation execution, exact common and mode-specific pins, verdicts, preserved collection refusals, and additive postflight evidence are implemented and tested. |
+| 8 | Verification | Self-dogfood, consumer comparisons, exact compatibility enforcement, artifact confinement, and terminal-evidence reconciliation are implemented; a fresh independent audit and clean full gate remain before completion is reclaimed. |
 
 Verification checkpoint: on 2026-08-18, `just ci` passed from clean `main` at
 `787d361`. That gate proves formatting, linting, tests, doctests, zero-uncovered
@@ -477,19 +477,19 @@ Current dogfood evidence:
   class, source location, and mutation operator; the strict failure therefore
   agrees with the coverage diagnosis.
 - `README.md` publishes the exact stable and coverage toolchains, Cargo-tool
-  pins, supported report schema, schema-V3 document shapes, stable exit table,
+  pins, supported report schema, schema-V4 document shapes, stable exit table,
   mode claims, cleanup behavior, and trust boundary.
 
 Next executable sequence:
 
-1. Define versioned terminal evidence for every failure after planning, then
-   preserve collected task outcomes through setup, collection, postflight,
-   interruption, and cleanup failures.
-2. Reconcile IDEA, ARCHITECTURE, README, and this plan with the resulting
-   shipped behavior.
-3. Repeat an independent plan-to-implementation audit. Reclaim Delivered only
+1. Run the complete clean repository gate over the V4 terminal-evidence
+   implementation and reconciled documents.
+2. Repeat an independent plan-to-implementation audit. Reclaim Delivered only
    when that audit finds no unexplained acceptance gap and clean `just ci`
    still passes.
+3. Repeat the three real self-dogfood modes and one consumer comparison if the
+   independent audit identifies a behavior boundary not exercised by the
+   existing witnesses.
 4. Keep `git-split` gate adoption separate. If it adopts the strict modes,
    expand its unit and generated contracts until the recorded 70-task coverage
    and mutation comparisons pass; do not weaken this tool's class-independent
@@ -508,8 +508,10 @@ resolved feature set under the same explicit host target, test profile, and
 owned lock used by inventory and every verification adapter. Package targets
 must agree. Mutation refuses cargo-mutants configuration; nextest receives an
 owned configuration/store in every mode; coverage suppresses instrumentation
-cfgs that would change source activity. Terminal evidence is the next
-independent boundary.
+cfgs that would change source activity. Schema V4 now preserves the sealed plan
+and exact collected outcomes across setup and collection refusals, records
+execution, postflight, cleanup, and termination independently, and fails
+indeterminate termination closed.
 
 Acceptance:
 
@@ -545,7 +547,7 @@ spike is either ratified or explicitly deferred outside those claims, the full
 gate leaves a clean checkout, and the documentation matches the shipped JSONL
 and CLI compatibility surfaces.
 
-That definition is not currently satisfied. The current audit leaves the
-terminal-evidence and delivered-state documentation boundaries open. Consumer
-adoption debt remains outside this repository and
-does not weaken or expand the product claims being repaired here.
+That definition remains pending until the clean full gate and a fresh
+independent PLAN-to-implementation audit confirm the reconciled V4 delivery.
+Consumer adoption debt remains outside this repository and does not weaken or
+expand the product claims being repaired here.

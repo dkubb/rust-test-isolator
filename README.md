@@ -136,24 +136,30 @@ After command-line parsing succeeds, standard output is reserved for JSONL.
 Human progress, summaries, skipped-construct diagnostics, and refusal details
 go to standard error.
 
-This release emits JSONL schema version `3`. The schema number, event names,
+This release emits JSONL schema version `4`. The schema number, event names,
 field meanings, and exit-status table are compatibility surface. Consumers
 must inspect `schema_version` and reject any version they do not implement;
 they must not guess that a newer document preserves an older meaning. Schema
-V3 has two document shapes: planned reports contain `task_observation` events
+V4 has two document shapes: planned reports contain `task_observation` events
 followed by `run_summary`, while a source-proven refusal before planning emits
 one `invocation_failure` event.
 
-Successful report construction for a planned invocation emits one current-schema
-task observation per planned task in canonical order, followed by one canonical
-`run_summary`. A primary refusal after planning can instead return only its typed
-diagnostic, with no terminal `Report` and therefore no task or summary JSONL.
-Post-plan coverage setup or projection, completed coverage-report collection,
-and postflight primary refusals have this shape.
+Once a plan exists, every planned task receives one terminal state and the
+invocation emits one current-schema task event per task in canonical order,
+followed by one canonical `run_summary`. A setup refusal that has no child
+observation uses `refused`; it does not fabricate empty output. A later report-
+collection refusal preserves the exact task outcomes already collected.
+
+The V4 summary records execution, postflight, cleanup, and termination
+independently. Execution or report collection can be refused while postflight
+still records stable or refused inputs; cleanup can be removed, retained, or
+unverified without erasing either earlier result. Combined failures remain
+siblings in the same terminal report. Indeterminate termination fails closed
+with internal status.
 
 An empty successful production selection emits only an explicit summary saying
 that no function verification ran. A source-proven refusal before a plan exists
-emits one schema-V3 `invocation_failure` instead: it has no fabricated run ID,
+emits one schema-V4 `invocation_failure` instead: it has no fabricated run ID,
 task, outcome, or verdict. A refusal without enough bounded source evidence emits
 no partial JSONL document.
 
@@ -221,14 +227,16 @@ export reading.
 Ordinary completion and every primary refusal make one explicit cleanup attempt
 before terminal rendering.
 
-Successful cleanup renders an empty `retained_artifacts` list. If cleanup
-refuses and revalidation proves that the exact invocation root remains, the
-terminal report lists that one path, forces repository status, and is emitted
-before the cleanup diagnostic. Missing, replaced, wrong-type, wrong-owner,
-wrong-mode, uninspectable, or unsupported retention is not reported as a safe
-path: it fails closed with path-free cleanup evidence and no partial report.
+Successful cleanup renders `cleanup.state` as `removed`. If cleanup refuses
+and revalidation proves that the exact invocation root remains,
+`cleanup.state` is `retained`, the cleanup object lists that one path, and
+repository status precedes the cleanup diagnostic. Missing, replaced,
+wrong-type, wrong-owner, wrong-mode, uninspectable, or unsupported retention
+is never reported as a safe path: `cleanup.state` is `unverified`, its failure
+is path-free, and repository status fails closed. Planned terminal evidence
+still survives because it does not claim that an unverified path exists.
 Primary-plus-cleanup and evidence-composition refusals preserve their exact
-typed causes without retrying cleanup or inventing terminal evidence.
+typed causes without retrying cleanup or fabricating a task observation.
 
 The command is not a sandbox. Cargo, Git, and the external verification tools
 compile, execute, and inspect repository content with the invoking user's

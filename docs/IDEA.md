@@ -391,12 +391,26 @@ aggregate failures. With `--fail-fast`, it MUST stop scheduling new work after
 the first decisive failure, cancel owned in-flight work safely, and report
 completed, cancelled, and unstarted tasks distinctly.
 
+A refusal after planning MUST NOT discard the plan or any outcome already
+collected. Every planned task MUST receive exactly one terminal state. A
+failure before a child observation exists MUST use a distinct refused state
+rather than fabricate an empty observation. A refused task is decisive for
+`--fail-fast`.
+
 ### 5.8. Output and Exit Status
 
 The command has a meaningful streaming result. Standard output MUST therefore
 contain JSONL only: one versioned object per task observation followed by one
 aggregate summary object. Human-readable progress, warnings, and errors belong
 on standard error.
+
+After a plan exists, the aggregate summary MUST be emitted even when setup,
+execution, report collection, postflight verification, or cleanup refuses.
+The summary MUST record execution, postflight, cleanup, and termination as
+separate closed results, so a later refusal cannot overwrite an earlier one.
+Combined failures MUST survive in one terminal report. Cleanup evidence MUST
+name a retained path only when the invocation can prove that exact owned root
+still exists; otherwise it MUST remain path-free and fail closed.
 
 Skipped-construct diagnostics MUST be silent by default. With `--verbose`, the
 tool MUST render every skipped Rust construct to standard error in a
@@ -414,6 +428,9 @@ Exit zero means every required task passed and the recorded repository inputs
 remained stable. Usage, discovery, contract, verification, external-tool, and
 internal-invariant failures MUST be distinguishable to an embedding caller
 through exit status plus the final JSONL summary.
+
+An indeterminate termination cause MUST fail closed. It MUST NOT be interpreted
+as ordinary completion merely because every observed task passed.
 
 ### 5.9. Determinism and Testability
 

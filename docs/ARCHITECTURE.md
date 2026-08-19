@@ -220,6 +220,10 @@ default `target/nextest` store can enter the run.
 Every phase takes immutable input and returns either validated output or a
 typed failure. Planning completes before the first verification task starts, so
 a late discovery problem cannot leave a misleading partial success.
+After planning, phase composition is constructive instead: the sealed tasks,
+all collected outcomes, and each later phase result travel together to
+terminal rendering. A setup refusal seals every still-unobserved task as
+`refused`; it never creates a blank child observation.
 
 The impure shell is deliberately thin:
 
@@ -528,12 +532,13 @@ Without fail-fast, every task reaches a terminal state. With fail-fast, the
 first decisive failure closes the admission queue and requests cancellation of
 running children. Child-exit races are resolved by the state machine, not by
 wall-clock assumptions. Planned tasks not admitted are `unstarted`; admitted
-tasks terminated by policy are `cancelled`.
+tasks terminated by policy are `cancelled`. A post-plan runner refusal with
+no child observation is `refused` and is decisive for fail-fast.
 
 Signal handling requests the same owned-child cancellation path and still
-attempts postflight and final-summary emission. The final summary lists every
-invocation-owned artifact path that cleanup did not remove, whether retained
-deliberately or left by interruption.
+attempts postflight and final-summary emission. Terminalization snapshots the
+cancellation authority only after cleanup. If that authority is poisoned, the
+summary records `indeterminate` termination and the status fails closed.
 
 ## 10. Verification Adapters
 
@@ -630,7 +635,7 @@ and mutation remain exclusive user-selected modes with distinct claims.
 
 ### 11.1. JSONL
 
-Every stdout line is a self-contained object with at least:
+Every planned stdout line is a self-contained schema-V4 object with at least:
 
 - `schema_version`;
 - `event`;
@@ -648,8 +653,21 @@ temporary-directory name and identical invocations intentionally share it.
 
 Task events may be emitted in completion order for streaming. The final
 `run_summary` repeats terminal tasks in canonical plan order and is sufficient
-for an embedding caller to determine the verdict without reconstructing timing.
-Unknown schema versions are rejected by consumers.
+for an embedding caller to determine the result without reconstructing timing.
+Its task verdict is separate from four closed run-level results:
+
+- `execution` is `completed` or `refused`;
+- `postflight` is `stable` or `refused`;
+- `cleanup` is `removed`, `retained`, or `unverified`; and
+- `termination` is `completed`, `interrupted`, or `indeterminate`.
+
+Execution, report-collection, postflight, and cleanup failures are additive.
+No later phase rewrites an earlier result or replaces already collected task
+outcomes. A retained cleanup state names only a revalidated invocation root;
+an unverified state carries a path-free failure. Before planning, bounded
+source proof instead emits one schema-V4 `invocation_failure` without a
+fabricated run ID, task, outcome, or verdict. Unknown schema versions are
+rejected by consumers.
 
 Child stdout and stderr are never copied unbounded into events. The observation
 records an explicit truncation marker and a retained-artifact path when
