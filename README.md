@@ -136,13 +136,19 @@ After command-line parsing succeeds, standard output is reserved for JSONL.
 Human progress, summaries, skipped-construct diagnostics, and refusal details
 go to standard error.
 
-This release emits JSONL schema version `4`. The schema number, event names,
+This release emits JSONL schema version `5`. The schema number, event names,
 field meanings, and exit-status table are compatibility surface. Consumers
 must inspect `schema_version` and reject any version they do not implement;
 they must not guess that a newer document preserves an older meaning. Schema
-V4 has two document shapes: planned reports contain `task_observation` events
+V5 has two document shapes: planned reports contain `task_observation` events
 followed by `run_summary`, while a source-proven refusal before planning emits
 one `invocation_failure` event.
+
+Every planned V5 event carries `cargo_execution_inputs`: independent non-secret
+fingerprints for the complete captured Cargo configuration graph, selected
+workspace lock state and bytes, and inherited child environment after the
+mandatory scrub policy. Those identities contribute to `run_id`. Raw
+configuration, lock, and environment values are not published.
 
 Once a plan exists, every planned task receives one terminal state and the
 invocation emits one current-schema task event per task in canonical order,
@@ -150,7 +156,7 @@ followed by one canonical `run_summary`. A setup refusal that has no child
 observation uses `refused`; it does not fabricate empty output. A later report-
 collection refusal preserves the exact task outcomes already collected.
 
-The V4 summary records execution, postflight, cleanup, and termination
+The V5 summary retains V4's execution, postflight, cleanup, and termination
 independently. Execution or report collection can be refused while postflight
 still records stable or refused inputs; cleanup can be removed, retained, or
 unverified without erasing either earlier result. Combined failures remain
@@ -159,7 +165,7 @@ with internal status.
 
 An empty successful production selection emits only an explicit summary saying
 that no function verification ran. A source-proven refusal before a plan exists
-emits one schema-V4 `invocation_failure` instead: it has no fabricated run ID,
+emits one schema-V5 `invocation_failure` instead: it has no fabricated run ID,
 task, outcome, or verdict. A refusal without enough bounded source evidence emits
 no partial JSONL document.
 
@@ -195,7 +201,10 @@ opening, and revalidation. Their artifact files are mode 0600, and diagnostic
 pathnames never authorize a reopen or read.
 
 Before any Cargo-aware discovery or verification child runs, the command
-checks the exact Cargo build identity and uses that Cargo to select a workspace
+captures the complete inherited child environment after removing variables
+that could redirect repository or build outputs. It derives Cargo home from
+that same capture, checks the exact Cargo build identity, and uses that Cargo
+to select a workspace
 inside the Git repository with `cargo locate-project --workspace`. It records
 that workspace relative to the repository and captures the selected workspace's
 `Cargo.lock` as present bytes or explicit absence. A present lockfile is copied
@@ -214,9 +223,11 @@ production target under those same axes and uses the compiler-visible cfg and
 feature set; targets in one package must agree. Every nextest use receives an
 invocation-owned configuration and store, so repository or user nextest
 settings cannot change the contract or create `target/nextest`. Coverage also
-disables cargo-llvm-cov's added `coverage` cfgs. Postflight rechecks the selected workspace's
-lockfile and every captured Cargo configuration source, so the command neither
-creates nor silently updates the repository lockfile.
+disables cargo-llvm-cov's added `coverage` cfgs. Postflight rechecks the
+selected workspace's lockfile, every captured Cargo configuration source, and
+the scrubbed inherited environment, so the command neither creates nor
+silently updates the repository lockfile or continues after an ambient
+execution input changes.
 
 Coverage has a separate pathname boundary: its adapter creates target and report
 directories by pathname and reads the JSON export from the reported path after the

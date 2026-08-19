@@ -179,11 +179,14 @@ pub enum SchemaVersion {
     V3,
     /// Adds additive execution, postflight, cleanup, and termination evidence.
     V4,
+    /// Adds Cargo configuration, source-lock, and inherited-environment
+    /// provenance.
+    V5,
 }
 
 impl SchemaVersion {
     /// The version this build emits.
-    pub const CURRENT: Self = Self::V4;
+    pub const CURRENT: Self = Self::V5;
 
     /// The version number carried on the wire.
     #[inline]
@@ -194,6 +197,7 @@ impl SchemaVersion {
             Self::V2 => 2,
             Self::V3 => 3,
             Self::V4 => 4,
+            Self::V5 => 5,
         }
     }
 
@@ -212,6 +216,7 @@ impl SchemaVersion {
             "2" => Ok(Self::V2),
             "3" => Ok(Self::V3),
             "4" => Ok(Self::V4),
+            "5" => Ok(Self::V5),
             unsupported => Err(Error::UnsupportedSchemaVersion {
                 version: unsupported.to_owned(),
             }),
@@ -1143,6 +1148,17 @@ impl RunId {
         mode: Mode,
         options: RunOptions,
     ) -> Self {
+        Self::of_schema(snapshot, selector, mode, options, SchemaVersion::CURRENT)
+    }
+
+    /// The identity under one supported evidence schema.
+    fn of_schema(
+        snapshot: &RepositorySnapshot,
+        selector: &SelectorKind,
+        mode: Mode,
+        options: RunOptions,
+        schema_version: SchemaVersion,
+    ) -> Self {
         let mut encoder = Encoder::new();
         encoder.field(RUN_ID_DOMAIN);
         encoder.field(&snapshot.root().to_string());
@@ -1153,6 +1169,12 @@ impl RunId {
         encoder.field(configuration.target.text());
         encoder.field(configuration.profile.name());
         encoder.field(configuration.features.name());
+        if schema_version >= SchemaVersion::V5 {
+            let cargo_inputs = snapshot.cargo_execution_inputs();
+            encoder.field(&cargo_inputs.configuration_graph().to_string());
+            encoder.field(&cargo_inputs.source_lock().to_string());
+            encoder.field(&cargo_inputs.inherited_environment().to_string());
+        }
         for root in snapshot.excluded_roots() {
             encoder.field(&root.to_string());
         }
@@ -1329,8 +1351,15 @@ impl Run {
     #[cfg(test)]
     #[inline]
     #[must_use]
-    const fn with_schema_version_for_test(mut self, schema_version: SchemaVersion) -> Self {
+    fn with_schema_version_for_test(mut self, schema_version: SchemaVersion) -> Self {
         self.schema_version = schema_version;
+        self.run_id = RunId::of_schema(
+            self.summary.snapshot(),
+            self.selector.kind(),
+            self.summary.mode(),
+            self.options,
+            schema_version,
+        );
         self
     }
 
@@ -1407,7 +1436,7 @@ impl Run {
     /// The fields every event carries (ARCHITECTURE Section 11.1).
     fn common(&self, event: &str) -> Vec<(Key, Value)> {
         let snapshot = self.summary.snapshot();
-        vec![
+        let mut entries = vec![
             (
                 KnownKey::SchemaVersion.into(),
                 Value::Number(self.schema_version.number()),
@@ -1422,6 +1451,14 @@ impl Run {
                 KnownKey::Checkout.into(),
                 Value::Text(snapshot.checkout().to_string()),
             ),
+        ];
+        if self.schema_version >= SchemaVersion::V5 {
+            entries.push((
+                KnownKey::CargoExecutionInputs.into(),
+                cargo_execution_inputs(snapshot),
+            ));
+        }
+        entries.extend([
             (
                 KnownKey::Selector.into(),
                 Value::Text(self.selector.original().to_owned()),
@@ -1443,7 +1480,8 @@ impl Run {
                 Value::Bool(self.options.fail_fast),
             ),
             (KnownKey::Tools.into(), tools(snapshot)),
-        ]
+        ]);
+        entries
     }
 
     /// One task observation event.
@@ -1525,7 +1563,7 @@ impl Run {
                     retained_artifacts(&self.finalization.cleanup),
                 ));
             }
-            SchemaVersion::V4 => {
+            SchemaVersion::V4 | SchemaVersion::V5 => {
                 entries.push((
                     KnownKey::Execution.into(),
                     run_execution(&self.finalization.execution),
@@ -1948,6 +1986,25 @@ fn tools(snapshot: &RepositorySnapshot) -> Value {
         pins.push(Value::Object(Object::from_known(fields)));
     }
     Value::Array(pins)
+}
+
+/// Non-secret identities for every captured Cargo execution input.
+fn cargo_execution_inputs(snapshot: &RepositorySnapshot) -> Value {
+    let inputs = snapshot.cargo_execution_inputs();
+    Value::Object(Object::from_known(vec![
+        (
+            KnownKey::ConfigurationGraph.into(),
+            Value::Text(inputs.configuration_graph().to_string()),
+        ),
+        (
+            KnownKey::SourceLock.into(),
+            Value::Text(inputs.source_lock().to_string()),
+        ),
+        (
+            KnownKey::InheritedEnvironment.into(),
+            Value::Text(inputs.inherited_environment().to_string()),
+        ),
+    ]))
 }
 
 /// One target function's structured evidence.
@@ -2402,8 +2459,9 @@ mod tests {
         Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
     };
     use crate::model::repository::{
-        AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile, RepositoryPath,
-        RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolProbe, ToolVersions, Version,
+        AbsolutePath, BuildConfiguration, CargoExecutionInputs, FeatureSelection, ObjectId,
+        Profile, RepositoryPath, RepositorySnapshot, Subdirectory, TargetTriple, ToolName,
+        ToolProbe, ToolVersions, Version, fixture_cargo_execution_inputs,
     };
     use crate::model::selector::Selector;
     use crate::model::task::{
@@ -2440,6 +2498,21 @@ mod tests {
         excluded_roots: BTreeSet<AbsolutePath>,
         tools: ToolVersions,
     ) -> RepositorySnapshot {
+        snapshot_with_cargo_inputs(
+            head,
+            fixture_cargo_execution_inputs(),
+            excluded_roots,
+            tools,
+        )
+    }
+
+    /// The fixture repository snapshot, with explicit Cargo input identity.
+    fn snapshot_with_cargo_inputs(
+        head: char,
+        cargo_execution_inputs: CargoExecutionInputs,
+        excluded_roots: BTreeSet<AbsolutePath>,
+        tools: ToolVersions,
+    ) -> RepositorySnapshot {
         let head_id = ObjectId::parse(&iter::repeat_n(head, 40).collect::<String>())
             .expect("the fixture ID must parse");
         RepositorySnapshot::new(
@@ -2453,6 +2526,7 @@ mod tests {
                 profile: Profile::Test,
                 features: FeatureSelection::Default,
             },
+            cargo_execution_inputs,
             excluded_roots,
             tools,
         )
@@ -2615,10 +2689,10 @@ mod tests {
 
         #[test]
         fn an_unsupported_version_has_no_source() {
-            let error = SchemaVersion::parse("5").expect_err("version five is unsupported");
+            let error = SchemaVersion::parse("6").expect_err("version six is unsupported");
             assert_eq!(
                 error.to_string(),
-                "evidence schema version \"5\" is not supported by this build"
+                "evidence schema version \"6\" is not supported by this build"
             );
             assert!(error.source().is_none());
         }
@@ -2680,6 +2754,11 @@ mod tests {
         }
 
         #[test]
+        fn accepts_the_cargo_execution_inputs_version() {
+            assert_eq!(SchemaVersion::parse("5"), Ok(SchemaVersion::V5));
+        }
+
+        #[test]
         fn the_current_version_round_trips_through_its_rendering() {
             let rendered = SchemaVersion::CURRENT.to_string();
             assert_eq!(SchemaVersion::parse(&rendered), Ok(SchemaVersion::CURRENT));
@@ -2688,9 +2767,9 @@ mod tests {
         #[test]
         fn fails_closed_on_a_newer_version() {
             assert_eq!(
-                SchemaVersion::parse("5"),
+                SchemaVersion::parse("6"),
                 Err(Error::UnsupportedSchemaVersion {
-                    version: "5".to_owned()
+                    version: "6".to_owned()
                 })
             );
         }
@@ -2975,7 +3054,7 @@ mod tests {
                  \"total_bytes\":3,\"truncated\":false}},\"kind\":\"started_and_reaped\",\
                  \"written_bytes\":3}},\"jobs\":4,\"mode\":\"mutation\",\"phase\":\
                  \"pre_plan\",\"retained_artifacts\":[\"/tmp/a\",\"/tmp/z\"],\
-                 \"schema_version\":4,\"selector\":\"HEAD\",\"termination\":\
+                 \"schema_version\":5,\"selector\":\"HEAD\",\"termination\":\
                  \"interrupted\",\"verbose\":true}\n"
             );
             for forbidden in [
@@ -3114,10 +3193,18 @@ mod tests {
     /// The `RunId::of` contract.
     mod run_id_of {
         use super::super::tools;
-        use super::{ToolProbe, options, run, snapshot, snapshot_with_roots, snapshot_with_tools};
+        use super::{
+            ToolProbe, options, run, snapshot, snapshot_with_cargo_inputs, snapshot_with_roots,
+            snapshot_with_tools,
+        };
         use crate::cli::Mode;
-        use crate::evidence::{RunId, RunOptions};
-        use crate::model::repository::{AbsolutePath, RepositorySnapshot, ToolName, ToolVersions};
+        use crate::evidence::{RunId, RunOptions, SchemaVersion};
+        use crate::model::digest::Digest;
+        use crate::model::repository::{
+            AbsolutePath, CargoExecutionInputs, ConfigurationGraphFingerprint,
+            InheritedEnvironmentFingerprint, RepositorySnapshot, SourceLockFingerprint, ToolName,
+            ToolVersions, Version, fixture_cargo_execution_inputs,
+        };
         use crate::model::selector::Selector;
         use std::collections::BTreeSet;
 
@@ -3190,6 +3277,68 @@ mod tests {
                     options()
                 )
             );
+        }
+
+        #[test]
+        fn each_cargo_execution_input_changes_only_the_v5_identity() {
+            let fixture = fixture_cargo_execution_inputs();
+            let changed_configuration = CargoExecutionInputs::new(
+                ConfigurationGraphFingerprint::new(Digest::of_bytes(b"changed-configuration")),
+                fixture.source_lock(),
+                fixture.inherited_environment(),
+            );
+            let changed_lock = CargoExecutionInputs::new(
+                fixture.configuration_graph(),
+                SourceLockFingerprint::new(Digest::of_bytes(b"changed-lock")),
+                fixture.inherited_environment(),
+            );
+            let changed_environment = CargoExecutionInputs::new(
+                fixture.configuration_graph(),
+                fixture.source_lock(),
+                InheritedEnvironmentFingerprint::new(Digest::of_bytes(b"changed-environment")),
+            );
+            let tools = ToolVersions::new(vec![(
+                ToolName::Rustc,
+                Version::parse("1.97.0").expect("the fixture version must parse"),
+            )])
+            .expect("the fixture pins must build");
+            let selector = Selector::parse("HEAD").expect("the selector must parse");
+            let baseline = snapshot_with_cargo_inputs('a', fixture, BTreeSet::new(), tools.clone());
+            let variants = [
+                snapshot_with_cargo_inputs(
+                    'a',
+                    changed_configuration,
+                    BTreeSet::new(),
+                    tools.clone(),
+                ),
+                snapshot_with_cargo_inputs('a', changed_lock, BTreeSet::new(), tools.clone()),
+                snapshot_with_cargo_inputs('a', changed_environment, BTreeSet::new(), tools),
+            ];
+            let current = RunId::of(&baseline, selector.kind(), Mode::Test, options());
+            let legacy = RunId::of_schema(
+                &baseline,
+                selector.kind(),
+                Mode::Test,
+                options(),
+                SchemaVersion::V4,
+            );
+
+            for variant in variants {
+                assert_ne!(
+                    RunId::of(&variant, selector.kind(), Mode::Test, options()),
+                    current
+                );
+                assert_eq!(
+                    RunId::of_schema(
+                        &variant,
+                        selector.kind(),
+                        Mode::Test,
+                        options(),
+                        SchemaVersion::V4,
+                    ),
+                    legacy
+                );
+            }
         }
 
         #[test]
@@ -3774,7 +3923,11 @@ mod tests {
 
             assert_eq!(
                 rendered,
-                "{\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                "{\"cargo_execution_inputs\":{\"configuration_graph\":\
+                 \"8c121cb567651155f759653fc335d179\",\
+                 \"inherited_environment\":\"82f61284d5625258e773499164e98352\",\
+                 \"source_lock\":\"a4f4f7aaae161e43e4ed7536ad8f9be2\"},\
+                 \"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
                  \"contracts\":[{\"class\":\"unit\",\
                  \"prefix\":\"model::tests::double\",\"test_count\":1},\
                  {\"class\":\"property\",\
@@ -3787,8 +3940,8 @@ mod tests {
                  \"retained\":\"\",\"total_bytes\":0,\"truncated\":false},\
                  \"stdout\":{\"retained\":\"\",\"total_bytes\":0,\
                  \"truncated\":false}},\
-                 \"run_id\":\"4d5e81416bb13da36160d8245aa4d4a8\",\
-                 \"schema_version\":4,\"selector\":\"HEAD\",\
+                 \"run_id\":\"5d39e6977e7efce7b7c06962bef3be1f\",\
+                 \"schema_version\":5,\"selector\":\"HEAD\",\
                  \"selector_kind\":\"current-change\",\"state\":\"failed\",\
                  \"target\":\"model::double\",\"target_detail\":{\
                  \"cargo_target\":\"rust-test-isolator\",\"file\":\"src/lib.rs\",\
@@ -3798,15 +3951,19 @@ mod tests {
                  \"visibility\":\"public\"},\"task_id\":\"model::double#test\",\
                  \"task_kind\":\"test\",\"tools\":[{\"name\":\"rustc\",\
                  \"version\":\"1.97.0\"}]}\n\
-                 {\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                 {\"cargo_execution_inputs\":{\"configuration_graph\":\
+                 \"8c121cb567651155f759653fc335d179\",\
+                 \"inherited_environment\":\"82f61284d5625258e773499164e98352\",\
+                 \"source_lock\":\"a4f4f7aaae161e43e4ed7536ad8f9be2\"},\
+                 \"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
                  \"cleanup\":{\"state\":\"removed\"},\
                  \"event\":\"run_summary\",\"execution\":{\"state\":\"completed\"},\
                  \"fail_fast\":false,\
                  \"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
                  \"jobs\":4,\"mode\":\"test\",\
                  \"postflight\":{\"state\":\"stable\"},\
-                 \"run_id\":\"4d5e81416bb13da36160d8245aa4d4a8\",\
-                 \"schema_version\":4,\"selector\":\"HEAD\",\
+                 \"run_id\":\"5d39e6977e7efce7b7c06962bef3be1f\",\
+                 \"schema_version\":5,\"selector\":\"HEAD\",\
                  \"selector_kind\":\"current-change\",\"task_count\":1,\
                  \"tasks\":[{\"failure_class\":\"verification\",\
                  \"state\":\"failed\",\"task_id\":\"model::double#test\",\

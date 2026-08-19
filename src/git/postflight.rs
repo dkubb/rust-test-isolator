@@ -33,7 +33,7 @@
     reason = "enum patterns bind by reference; the paired ref-patterns lint forbids the alternative"
 )]
 
-use crate::cargo::configuration::{self, ConfigurationInputs};
+use crate::cargo::configuration::{self, ConfigurationInputs, InheritedEnvironment};
 use crate::failure::{FailureClass, InputStability};
 use crate::git::command::Runner;
 use crate::git::snapshot::{self, RecordedInputs, checkout, head};
@@ -246,6 +246,25 @@ pub fn verify_with_configuration(
     verify(runner, inputs)
 }
 
+/// Verifies the complete ignored, external, and ambient Cargo input capture
+/// before consulting Git.
+///
+/// # Errors
+///
+/// Returns the first Cargo configuration or environment refusal, otherwise
+/// returns the ordinary Git postflight result.
+#[inline(never)]
+pub fn verify_with_cargo_inputs(
+    runner: &dyn Runner,
+    inputs: RecordedInputs,
+    configuration: &ConfigurationInputs,
+    environment: &InheritedEnvironment,
+) -> Result<InputStability, Error> {
+    configuration.verify()?;
+    environment.verify()?;
+    verify(runner, inputs)
+}
+
 #[cfg(test)]
 /// Postflight tests: the drift each mid-invocation mutation does and
 /// does not produce, and the exit status a stale input carries,
@@ -263,11 +282,14 @@ pub fn verify_with_configuration(
     reason = "the test-only scripted runner uses the standard library collection directly"
 )]
 mod tests {
-    use super::{inspect, verify, verify_with_configuration};
-    use crate::cargo::configuration::ConfigurationInputs;
+    use super::{inspect, verify, verify_with_cargo_inputs, verify_with_configuration};
+    use crate::cargo::configuration::{
+        ConfigurationInputs, InheritedEnvironment, fixture_drifted_environment,
+    };
     use crate::failure::{FailureClass, InputStability};
     use crate::git::command::{Completion, Error as CommandError, ProcessRunner, Runner};
     use crate::git::snapshot::{RecordedInputs, read};
+    use crate::process::REMOVED_VARIABLES;
     use core::cell::RefCell;
     use core::error::Error as _;
     use fixture_harness::scenario::Linear;
@@ -351,6 +373,64 @@ mod tests {
         assert_eq!(error.stability(), InputStability::Drifted);
         assert!(error.to_string().contains("Cargo configuration"));
         assert!(error.source().is_some());
+    }
+
+    #[test]
+    fn accepts_stable_configuration_environment_and_git_inputs() {
+        let scenario = Linear::build().expect("the repository scenario must build");
+        let repo = &scenario.repo;
+        let cargo_home = tempdir().expect("the Cargo home must build");
+        let configuration = ConfigurationInputs::capture(repo.path(), cargo_home.path())
+            .expect("the absent configuration candidates must capture");
+        let environment = InheritedEnvironment::capture(&REMOVED_VARIABLES)
+            .expect("the inherited environment must capture");
+        let recorded = inputs(repo);
+
+        assert_eq!(
+            verify_with_configuration(&runner(repo), recorded, &configuration),
+            Ok(InputStability::Stable),
+        );
+        assert_eq!(
+            verify_with_cargo_inputs(&runner(repo), recorded, &configuration, &environment,),
+            Ok(InputStability::Stable),
+        );
+    }
+
+    #[test]
+    fn refuses_configuration_and_environment_drift_in_order() {
+        let scenario = Linear::build().expect("the repository scenario must build");
+        let repo = &scenario.repo;
+        let cargo_home = tempdir().expect("the Cargo home must build");
+        let configuration = ConfigurationInputs::capture(repo.path(), cargo_home.path())
+            .expect("the absent configuration candidates must capture");
+        let environment = InheritedEnvironment::capture(&REMOVED_VARIABLES)
+            .expect("the inherited environment must capture");
+        let config = repo.path().join(".cargo/config.toml");
+        fs::create_dir_all(config.parent().expect("the config path must have a parent"))
+            .expect("the config directory must build");
+        fs::write(&config, "[build]\njobs = 1\n").expect("the ignored config must be written");
+
+        let configuration_error =
+            verify_with_cargo_inputs(&runner(repo), inputs(repo), &configuration, &environment)
+                .expect_err("configuration drift must refuse first");
+
+        assert!(matches!(
+            configuration_error,
+            super::Error::Configuration { .. }
+        ));
+        let stable_configuration = ConfigurationInputs::capture(repo.path(), cargo_home.path())
+            .expect("the current configuration must capture");
+        let environment_error = verify_with_cargo_inputs(
+            &runner(repo),
+            inputs(repo),
+            &stable_configuration,
+            &fixture_drifted_environment(),
+        )
+        .expect_err("environment drift must refuse");
+        assert!(matches!(
+            environment_error,
+            super::Error::Configuration { .. }
+        ));
     }
 
     /// Postflight evidence and error contracts.

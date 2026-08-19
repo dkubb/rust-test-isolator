@@ -40,7 +40,8 @@ use crate::cargo::configuration;
 use crate::failure::FailureClass;
 use crate::git::command::{self, Runner, output, probe};
 use crate::model::repository::{
-    AbsolutePath, BuildConfiguration, ObjectId, RepositorySnapshot, Subdirectory, ToolVersions,
+    AbsolutePath, BuildConfiguration, CargoExecutionInputs, ObjectId, RepositorySnapshot,
+    Subdirectory, ToolVersions,
 };
 use core::error;
 use core::fmt;
@@ -212,6 +213,7 @@ impl RecordedInputs {
         root: AbsolutePath,
         workspace_root: Subdirectory,
         build_configuration: BuildConfiguration,
+        cargo_execution_inputs: CargoExecutionInputs,
         excluded_roots: BTreeSet<AbsolutePath>,
         tool_versions: ToolVersions,
     ) -> Result<RepositorySnapshot, Error> {
@@ -221,6 +223,7 @@ impl RecordedInputs {
             self.checkout,
             workspace_root,
             build_configuration,
+            cargo_execution_inputs,
             excluded_roots,
             tool_versions,
         )
@@ -772,7 +775,7 @@ mod tests {
         use super::{Linear, runner};
         use crate::model::repository::{
             AbsolutePath, BuildConfiguration, FeatureSelection, Profile, Subdirectory,
-            TargetTriple, ToolName, ToolVersions, Version,
+            TargetTriple, ToolName, ToolVersions, Version, fixture_cargo_execution_inputs,
         };
         use std::collections::BTreeSet;
 
@@ -805,6 +808,7 @@ mod tests {
                     root,
                     Subdirectory::Root,
                     configuration(),
+                    fixture_cargo_execution_inputs(),
                     BTreeSet::new(),
                     versions(),
                 )
@@ -825,6 +829,7 @@ mod tests {
                     root,
                     Subdirectory::Root,
                     configuration(),
+                    fixture_cargo_execution_inputs(),
                     BTreeSet::from([inside]),
                     versions(),
                 )

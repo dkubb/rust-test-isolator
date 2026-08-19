@@ -118,8 +118,9 @@ API.
 - `RepositorySnapshot`: canonical repository root, `HEAD`, current tracked,
   non-ignored untracked, and execution-relevant ignored input snapshot,
   repository-relative Cargo workspace root, effective build configuration,
-  excluded invocation-owned output roots, and supported external-tool
-  versions.
+  non-secret identities for the captured Cargo configuration graph, source
+  lock, and inherited child environment, excluded invocation-owned output
+  roots, and supported external-tool versions.
 - `Selector`: original bytes plus `CurrentChange` or `BaseToHead` kind.
 - `SourceSnapshot`: empty tree, commit tree, or captured current checkout.
 - `ResolvedChange`: selector, before snapshot, selected after snapshot, and
@@ -190,9 +191,11 @@ tool output into domain observations. Judge applies absolute pass criteria.
 Render emits JSONL and, only when requested, skipped diagnostics. Postflight
 proves that `HEAD` and recorded inputs still match preflight.
 
-Cargo preparation is a closed preflight substage. It first verifies the exact
-Cargo build identity before trusting the external-lockfile interface, then
-uses that Cargo's `locate-project --workspace` result to select and canonicalize
+Cargo preparation is a closed preflight substage. Before its first Cargo probe,
+it captures the complete inherited environment after the child scrub policy
+and derives Cargo home from those same captured values. It verifies the exact
+Cargo build identity before trusting the external-lockfile interface, then uses
+that Cargo's `locate-project --workspace` result to select and canonicalize
 one workspace at or below the Git repository. The repository-relative
 workspace is recorded in `RepositorySnapshot` and `RunId`. Preparation then
 captures that workspace's `Cargo.lock` as present bytes or explicit absence.
@@ -208,9 +211,12 @@ same target and profile through cargo-llvm-cov. Mutation disables
 cargo-mutants configuration, selects profile `test`, and forwards the target
 and lock options through cargo-mutants' Cargo-argument interface. Metadata uses
 `--no-deps`, a disjoint
-invocation-owned target, and the same lock environment. Postflight rereads both
-the selected workspace lockfile and the complete captured Cargo configuration
-graph.
+invocation-owned target, and the same lock environment. Postflight rereads the
+selected workspace lockfile and complete captured Cargo configuration graph,
+and recaptures the scrubbed inherited environment. The three independently
+domain-separated fingerprints are required fields of `RepositorySnapshot`,
+contribute to `RunId`, and appear in planned V5 evidence; raw configuration
+bytes, lock bytes, and environment values are not emitted.
 
 Preflight also creates one mode-0600 nextest configuration below the owned
 root. Inventory and every adapter that invokes nextest pass that file
@@ -638,13 +644,16 @@ and mutation remain exclusive user-selected modes with distinct claims.
 
 ### 11.1. JSONL
 
-Every planned stdout line is a self-contained schema-V4 object with at least:
+Every planned stdout line is a self-contained schema-V5 object with at least:
 
 - `schema_version`;
 - `event`;
 - `run_id`, defined as a deterministic digest of the repository snapshot,
-  effective build configuration, selector, mode, CLI options, and supported
-  tool versions;
+  effective build configuration, captured Cargo configuration, source-lock,
+  and inherited-environment identities, selector, mode, CLI options, and
+  supported tool versions;
+- `cargo_execution_inputs`, containing non-secret configuration-graph,
+  source-lock, and inherited-environment fingerprints;
 - stable task or run identity;
 - repository `HEAD` and selector evidence;
 - tool names and versions relevant to the event; and
@@ -668,7 +677,7 @@ Execution, report-collection, postflight, and cleanup failures are additive.
 No later phase rewrites an earlier result or replaces already collected task
 outcomes. A retained cleanup state names only a revalidated invocation root;
 an unverified state carries a path-free failure. Before planning, bounded
-source proof instead emits one schema-V4 `invocation_failure` without a
+source proof instead emits one schema-V5 `invocation_failure` without a
 fabricated run ID, task, outcome, or verdict. Unknown schema versions are
 rejected by consumers.
 

@@ -83,9 +83,15 @@ impl Encoder {
     /// Appends one field.
     #[inline]
     pub fn field(&mut self, value: &str) -> &mut Self {
+        self.field_bytes(value.as_bytes())
+    }
+
+    /// Appends one arbitrary byte field without a lossy text conversion.
+    #[inline]
+    pub fn field_bytes(&mut self, value: &[u8]) -> &mut Self {
         self.0.extend_from_slice(value.len().to_string().as_bytes());
         self.0.push(b':');
-        self.0.extend_from_slice(value.as_bytes());
+        self.0.extend_from_slice(value);
         self
     }
 
@@ -132,6 +138,13 @@ mod tests {
             let mut encoder = Encoder::new();
             encoder.field("");
             assert_eq!(encoder.bytes(), b"0:");
+        }
+
+        #[test]
+        fn frames_non_utf8_bytes_without_loss() {
+            let mut encoder = Encoder::new();
+            encoder.field_bytes(&[0xff, 0x00]);
+            assert_eq!(encoder.bytes(), b"2:\xff\0");
         }
 
         #[test]

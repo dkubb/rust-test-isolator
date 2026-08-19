@@ -1778,6 +1778,7 @@ mod tests {
     use crate::model::repository::{
         AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile, RepositoryPath,
         RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolVersions, Version,
+        fixture_cargo_execution_inputs,
     };
     use crate::model::task::{
         Capture, CoverageClaim, MutationEvidence, Observation, SourceLocation, SourcePosition,
@@ -1957,6 +1958,7 @@ mod tests {
                 profile: Profile::Test,
                 features: FeatureSelection::Default,
             },
+            fixture_cargo_execution_inputs(),
             BTreeSet::new(),
             ToolVersions::new(vec![(
                 ToolName::Rustc,

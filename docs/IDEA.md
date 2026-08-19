@@ -218,6 +218,10 @@ Cargo-aware child MUST run from that workspace, and every dependency-resolving
 child MUST use that one resolution without creating or updating the selected
 workspace's lockfile. A selected-workspace lockfile or accepted Cargo
 configuration source that changes during the invocation MUST fail postflight.
+The complete inherited child environment after the mandatory scrub policy MUST
+also be captured before the first Cargo probe, identified in the repository
+snapshot and run identity without publishing raw values, and rechecked at
+postflight. Cargo home resolution MUST use that same captured environment.
 
 Every selector MUST be parsed as structured input and resolved by Git without
 shell interpolation. For an explicit range, an omitted end MUST normalize to

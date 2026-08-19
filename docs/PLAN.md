@@ -41,11 +41,11 @@ subject or a passing unit test.
 | Stage | Status | Current evidence |
 | --- | --- | --- |
 | 0 | Delivered | The original spikes, exact production tool-pin parity, Cargo-driven cfg probes, ambient-target override, test-profile witness, and real adapter CLIs are in the full gate. |
-| 1 | Delivered | Validated identities, closed task states including observation-free refusal, failure classes, stable exits, and additive V4 run phases are implemented and tested. |
+| 1 | Delivered | Validated identities, closed task states including observation-free refusal, failure classes, stable exits, additive run phases, and V5 Cargo execution-input identities are implemented and tested. |
 | 2 | Delivered | Selector resolution and diff normalization replay the Stage 0 fixtures; the selected Cargo workspace, its configuration graph, lockfile, and compiler-visible target cfg sets are captured or reproduced and checked. |
 | 3 | Delivered | Production Cargo/module indexing, cfg evaluation, hunk classification, historical mapping, deduplication, and explicit module paths are in the full gate. |
 | 4 | Delivered | Exact inventory mapping covers public and private contracts, including optional-but-enforced properties for functions without runtime inputs. |
-| 5 | Delivered | Default-mode planning, execution, scheduling, exact common tool pins, effective Cargo configuration, nextest confinement, and V4 terminal evidence are implemented and tested. |
+| 5 | Delivered | Default-mode planning, execution, scheduling, exact common tool pins, effective Cargo configuration, nextest confinement, and V5 terminal evidence are implemented and tested. |
 | 6 | Delivered | Coverage execution, exact common and mode-specific pins, verdicts, preserved setup and collection refusals, and additive postflight evidence are implemented and tested. |
 | 7 | Delivered | Mutation execution, exact common and mode-specific pins, verdicts, preserved collection refusals, and additive postflight evidence are implemented and tested. |
 | 8 | Verification | Self-dogfood, consumer comparisons, exact compatibility enforcement, artifact confinement, and terminal-evidence reconciliation are implemented; a fresh independent audit and clean full gate remain before completion is reclaimed. |
@@ -477,12 +477,13 @@ Current dogfood evidence:
   class, source location, and mutation operator; the strict failure therefore
   agrees with the coverage diagnosis.
 - `README.md` publishes the exact stable and coverage toolchains, Cargo-tool
-  pins, supported report schema, schema-V4 document shapes, stable exit table,
+  pins, supported report schema, schema-V5 document shapes, stable exit table,
   mode claims, cleanup behavior, and trust boundary.
 
 Next executable sequence:
 
-1. Run the complete clean repository gate over the V4 terminal-evidence
+1. Run the complete clean repository gate over the V5 provenance and
+   terminal-evidence
    implementation and reconciled documents.
 2. Repeat an independent plan-to-implementation audit. Reclaim Delivered only
    when that audit finds no unexplained acceptance gap and clean `just ci`
@@ -495,20 +496,23 @@ Next executable sequence:
    and mutation comparisons pass; do not weaken this tool's class-independent
    claims to make adoption easier.
 
-The 2026-08-19 workspace and lockfile repairs completed the former
+The 2026-08-19 workspace, lockfile, and ambient-input repairs completed the former
 configuration-input and artifact item. The pinned Cargo build selects one root
 or nested workspace inside the Git repository; its relative identity and
 lockfile bytes or absence are captured; and one owned lock is seeded or
 generated for every later Cargo child. Those children run from the selected
 workspace, freeze resolution directly or through their Cargo-driver interface,
 and leave metadata and phase-specific targets below the invocation root.
-Postflight rechecks the selected workspace's source lock and configuration
-graph. Cargo-driven rustc probes now obtain the compiler-visible cfg and
-resolved feature set under the same explicit host target, test profile, and
-owned lock used by inventory and every verification adapter. Package targets
-must agree. Mutation refuses cargo-mutants configuration; nextest receives an
-owned configuration/store in every mode; coverage suppresses instrumentation
-cfgs that would change source activity. Schema V4 now preserves the sealed plan
+Postflight rechecks the selected workspace's source lock, configuration graph,
+and complete inherited child environment after the scrub policy. Their three
+non-secret identities are required by `RepositorySnapshot`, V5 `run_id`, and
+every planned V5 event. Cargo-driven rustc probes now obtain the
+compiler-visible cfg and resolved feature set under the same explicit host
+target, test profile, and owned lock used by inventory and every verification
+adapter. Package targets must agree. Mutation refuses cargo-mutants
+configuration; nextest receives an owned configuration/store in every mode;
+coverage suppresses instrumentation
+cfgs that would change source activity. Schema V5 retains V4's sealed plan
 and exact collected outcomes across setup and collection refusals, records
 execution, postflight, cleanup, and termination independently, and fails
 indeterminate termination closed.

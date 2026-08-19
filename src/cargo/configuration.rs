@@ -32,6 +32,11 @@
 )]
 
 use crate::failure::FailureClass;
+use crate::model::digest::Encoder;
+use crate::model::repository::{
+    CargoExecutionInputs, ConfigurationGraphFingerprint, InheritedEnvironmentFingerprint,
+    SourceLockFingerprint,
+};
 use core::error;
 use core::fmt;
 use core::str::from_utf8;
@@ -53,6 +58,120 @@ const MAX_CONFIGURATION_SOURCES: usize = 256;
 
 /// The two Cargo configuration file names, in Cargo's precedence order.
 const CONFIGURATION_NAMES: [&str; 2] = ["config", "config.toml"];
+
+/// Domain separator for the Cargo configuration graph fingerprint.
+const CONFIGURATION_GRAPH_DOMAIN: &str = "rust-test-isolator/cargo-configuration-graph";
+
+/// Domain separator for the source lock fingerprint.
+const SOURCE_LOCK_DOMAIN: &str = "rust-test-isolator/source-lock";
+
+/// Domain separator for the inherited environment fingerprint.
+const INHERITED_ENVIRONMENT_DOMAIN: &str = "rust-test-isolator/inherited-environment";
+
+/// The captured ambient environment after the child scrub policy.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InheritedEnvironment {
+    /// Canonically ordered Unicode names and values.
+    values: BTreeMap<String, String>,
+    /// Variables excluded because every child removes them before spawn.
+    excluded: BTreeSet<String>,
+}
+
+impl InheritedEnvironment {
+    /// Captures the ambient environment that children can inherit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a name or value is not Unicode and therefore
+    /// cannot enter the portable canonical identity.
+    #[inline]
+    pub fn capture(excluded: &[&str]) -> Result<Self, Error> {
+        Self::from_os_values(env::vars_os(), excluded)
+    }
+
+    /// Captures injected operating-system values for deterministic tests.
+    fn from_os_values(
+        values: impl IntoIterator<Item = (OsString, OsString)>,
+        excluded: &[&str],
+    ) -> Result<Self, Error> {
+        let excluded_names: BTreeSet<String> = excluded.iter().map(ToString::to_string).collect();
+        let mut captured = BTreeMap::new();
+        for (raw_name, raw_value) in values {
+            let name = raw_name
+                .into_string()
+                .map_err(|_source| Error::NonUtf8Environment { component: "name" })?;
+            if excluded_names.contains(&name) {
+                continue;
+            }
+            let value = raw_value
+                .into_string()
+                .map_err(|_source| Error::NonUtf8Environment { component: "value" })?;
+            captured.insert(name, value);
+        }
+        Ok(Self {
+            values: captured,
+            excluded: excluded_names,
+        })
+    }
+
+    /// Resolves Cargo home from the same environment the fingerprint records.
+    ///
+    /// # Errors
+    ///
+    /// Returns the ordinary Cargo-home resolution refusals.
+    #[inline]
+    pub fn cargo_home(&self, directory: &Path) -> Result<PathBuf, Error> {
+        cargo_home_from(
+            directory,
+            self.values.get("CARGO_HOME").map(OsString::from),
+            self.values.get("HOME").map(OsString::from),
+            self.values.get("USERPROFILE").map(OsString::from),
+        )
+    }
+
+    /// Verifies that the effective inherited environment did not drift.
+    ///
+    /// # Errors
+    ///
+    /// Returns an environment-drift refusal or a fresh capture refusal.
+    #[inline]
+    pub fn verify(&self) -> Result<(), Error> {
+        self.verify_with(env::vars_os())
+    }
+
+    /// Verifies injected operating-system values for deterministic tests.
+    fn verify_with(
+        &self,
+        values: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Result<(), Error> {
+        let excluded: Vec<&str> = self.excluded.iter().map(String::as_str).collect();
+        if &Self::from_os_values(values, &excluded)? == self {
+            Ok(())
+        } else {
+            Err(Error::EnvironmentDrift)
+        }
+    }
+
+    /// The domain-separated identity of all retained names and values.
+    fn fingerprint(&self) -> InheritedEnvironmentFingerprint {
+        let mut encoder = Encoder::new();
+        encoder.field(INHERITED_ENVIRONMENT_DOMAIN);
+        for (name, value) in &self.values {
+            encoder.field(name).field(value);
+        }
+        InheritedEnvironmentFingerprint::new(encoder.finish())
+    }
+}
+
+impl fmt::Debug for InheritedEnvironment {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InheritedEnvironment")
+            .field("value_count", &self.values.len())
+            .field("excluded_count", &self.excluded.len())
+            .finish()
+    }
+}
 
 /// The captured state of every Cargo configuration source Cargo can read.
 pub struct ConfigurationInputs {
@@ -180,11 +299,90 @@ impl ConfigurationInputs {
         Ok(())
     }
 
+    /// Computes the three non-secret identities required by a repository
+    /// snapshot and run ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal when a captured filesystem path is not Unicode and
+    /// therefore cannot enter the portable canonical identity.
+    #[inline]
+    pub fn execution_inputs(
+        &self,
+        environment: &InheritedEnvironment,
+    ) -> Result<CargoExecutionInputs, Error> {
+        let mut configuration = Encoder::new();
+        configuration.field(CONFIGURATION_GRAPH_DOMAIN);
+        for (path, state) in &self.sources {
+            encode_path(&mut configuration, "Cargo configuration", path)?;
+            encode_state(&mut configuration, state);
+        }
+
+        let mut lockfile = Encoder::new();
+        lockfile.field(SOURCE_LOCK_DOMAIN);
+        match &self.lockfile {
+            None => {
+                lockfile.field("not-captured");
+            }
+            Some((path, state)) => {
+                lockfile.field("captured");
+                encode_path(&mut lockfile, "Cargo lockfile", path)?;
+                encode_state(&mut lockfile, state);
+            }
+        }
+
+        Ok(CargoExecutionInputs::new(
+            ConfigurationGraphFingerprint::new(configuration.finish()),
+            SourceLockFingerprint::new(lockfile.finish()),
+            environment.fingerprint(),
+        ))
+    }
+
     /// Every recorded source path, including optional or precedence candidates
     /// that were absent during capture.
     #[cfg(test)]
     fn paths(&self) -> impl Iterator<Item = &Path> {
         self.sources.keys().map(PathBuf::as_path)
+    }
+}
+
+/// One intentionally stale ambient capture for postflight refusal tests.
+#[cfg(test)]
+pub(crate) fn fixture_drifted_environment() -> InheritedEnvironment {
+    InheritedEnvironment {
+        values: BTreeMap::from([(
+            "RUST_TEST_ISOLATOR_IMPOSSIBLE_FIXTURE".to_owned(),
+            "present-only-in-the-recording".to_owned(),
+        )]),
+        excluded: BTreeSet::new(),
+    }
+}
+
+/// One captured configuration carrying an unrepresentable identity path.
+#[cfg(all(test, unix))]
+pub(crate) fn fixture_configuration_with_source(path: PathBuf) -> ConfigurationInputs {
+    ConfigurationInputs {
+        sources: BTreeMap::from([(path, SourceState::Missing)]),
+        lockfile: None,
+    }
+}
+
+/// Encodes one path without a lossy filesystem conversion.
+fn encode_path(encoder: &mut Encoder, kind: &'static str, path: &Path) -> Result<(), Error> {
+    let text = path.to_str().ok_or(Error::NonUtf8IdentityPath { kind })?;
+    encoder.field(text);
+    Ok(())
+}
+
+/// Encodes absence distinctly from every present byte string.
+fn encode_state(encoder: &mut Encoder, state: &SourceState) {
+    match state {
+        SourceState::Missing => {
+            encoder.field("missing");
+        }
+        SourceState::Present(bytes) => {
+            encoder.field("present").field_bytes(bytes);
+        }
     }
 }
 
@@ -290,6 +488,18 @@ impl fmt::Debug for ConfigurationInputs {
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
+    /// An inherited environment name or value was not Unicode.
+    NonUtf8Environment {
+        /// Which component could not enter the canonical identity.
+        component: &'static str,
+    },
+    /// A captured path could not enter the portable identity.
+    NonUtf8IdentityPath {
+        /// The semantic path domain, without exposing its bytes.
+        kind: &'static str,
+    },
+    /// The ambient environment changed during the invocation.
+    EnvironmentDrift,
     /// Neither an explicit Cargo home nor a platform home was available.
     MissingCargoHome,
     /// One capture root was relative.
@@ -358,6 +568,15 @@ impl fmt::Display for Error {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NonUtf8Environment { component } => {
+                write!(f, "an inherited environment {component} is not Unicode")
+            }
+            Self::NonUtf8IdentityPath { kind } => {
+                write!(f, "a captured {kind} path is not Unicode")
+            }
+            Self::EnvironmentDrift => {
+                f.write_str("the inherited child environment changed during the run")
+            }
             Self::MissingCargoHome => {
                 f.write_str("Cargo home is unavailable from CARGO_HOME or the platform home")
             }
@@ -439,7 +658,10 @@ impl Error {
     pub const fn class(&self) -> FailureClass {
         match self {
             Self::Read { .. } => FailureClass::Tooling,
-            Self::MissingCargoHome
+            Self::NonUtf8Environment { .. }
+            | Self::NonUtf8IdentityPath { .. }
+            | Self::EnvironmentDrift
+            | Self::MissingCargoHome
             | Self::RelativeRoot { .. }
             | Self::Seed { .. }
             | Self::TooLarge { .. }
@@ -695,13 +917,19 @@ fn normalize(path: &Path) -> PathBuf {
 )]
 mod tests {
     use super::{
-        Capture, ConfigurationInputs, Error, Include, MAX_CONFIGURATION_BYTES,
-        MAX_CONFIGURATION_SOURCES, SourceState, cargo_home_from, normalize,
+        Capture, ConfigurationInputs, Error, Include, InheritedEnvironment,
+        MAX_CONFIGURATION_BYTES, MAX_CONFIGURATION_SOURCES, SourceState, cargo_home,
+        cargo_home_from, normalize,
     };
     use crate::failure::FailureClass;
     use core::error::Error as _;
+    use std::collections::BTreeMap;
+    use std::env;
+    use std::ffi::OsString;
     use std::fs;
     use std::io::{self, Write};
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt as _;
     use std::path::{Path, PathBuf};
     use tempfile::{TempDir, tempdir};
 
@@ -740,6 +968,220 @@ mod tests {
         fs::create_dir_all(path.parent().expect("the fixture path must have a parent"))
             .expect("the fixture parent must build");
         fs::write(path, contents).expect("the fixture file must be written");
+    }
+
+    /// One deterministic inherited environment.
+    fn environment(values: &[(&str, &str)], excluded: &[&str]) -> InheritedEnvironment {
+        InheritedEnvironment::from_os_values(
+            values
+                .iter()
+                .map(|(name, value)| (OsString::from(name), OsString::from(value))),
+            excluded,
+        )
+        .expect("the fixture environment must capture")
+    }
+
+    #[test]
+    fn fingerprints_configuration_lock_and_environment_independently() {
+        let first_path = PathBuf::from("/workspace/.cargo/config.toml");
+        let second_path = PathBuf::from("/cargo-home/config.toml");
+        let lock_path = PathBuf::from("/workspace/Cargo.lock");
+        let mut first_sources = BTreeMap::new();
+        first_sources.insert(first_path.clone(), SourceState::Present(b"one".to_vec()));
+        first_sources.insert(second_path.clone(), SourceState::Missing);
+        let first = ConfigurationInputs {
+            sources: first_sources,
+            lockfile: Some((lock_path.clone(), SourceState::Present(b"lock".to_vec()))),
+        };
+        let mut reordered_sources = BTreeMap::new();
+        reordered_sources.insert(second_path, SourceState::Missing);
+        reordered_sources.insert(first_path.clone(), SourceState::Present(b"one".to_vec()));
+        let reordered = ConfigurationInputs {
+            sources: reordered_sources,
+            lockfile: Some((lock_path.clone(), SourceState::Present(b"lock".to_vec()))),
+        };
+        let changed_configuration = ConfigurationInputs {
+            sources: BTreeMap::from([(first_path, SourceState::Present(b"two".to_vec()))]),
+            lockfile: Some((lock_path.clone(), SourceState::Present(b"lock".to_vec()))),
+        };
+        let changed_lock = ConfigurationInputs {
+            sources: first.sources.clone(),
+            lockfile: Some((lock_path, SourceState::Present(b"changed".to_vec()))),
+        };
+        let ambient = environment(&[("A", "one"), ("B", "two")], &[]);
+
+        let first_identity = first
+            .execution_inputs(&ambient)
+            .expect("the first identity must build");
+        let reordered_identity = reordered
+            .execution_inputs(&ambient)
+            .expect("the reordered identity must build");
+        let configuration_identity = changed_configuration
+            .execution_inputs(&ambient)
+            .expect("the changed configuration identity must build");
+        let lock_identity = changed_lock
+            .execution_inputs(&ambient)
+            .expect("the changed lock identity must build");
+
+        assert_eq!(first_identity, reordered_identity);
+        assert_ne!(
+            first_identity.configuration_graph(),
+            configuration_identity.configuration_graph()
+        );
+        assert_eq!(
+            first_identity.source_lock(),
+            configuration_identity.source_lock()
+        );
+        assert_eq!(
+            first_identity.configuration_graph(),
+            lock_identity.configuration_graph()
+        );
+        assert_ne!(first_identity.source_lock(), lock_identity.source_lock());
+    }
+
+    #[test]
+    fn distinguishes_lock_absence_empty_presence_and_uncaptured_state() {
+        let ambient = environment(&[], &[]);
+        let path = PathBuf::from("/workspace/Cargo.lock");
+        let uncaptured = ConfigurationInputs {
+            sources: BTreeMap::new(),
+            lockfile: None,
+        };
+        let absent = ConfigurationInputs {
+            sources: BTreeMap::new(),
+            lockfile: Some((path.clone(), SourceState::Missing)),
+        };
+        let empty = ConfigurationInputs {
+            sources: BTreeMap::new(),
+            lockfile: Some((path, SourceState::Present(Vec::new()))),
+        };
+
+        let identities = [uncaptured, absent, empty].map(|inputs| {
+            inputs
+                .execution_inputs(&ambient)
+                .expect("the lock identity must build")
+                .source_lock()
+        });
+
+        assert_ne!(identities[0], identities[1]);
+        assert_ne!(identities[1], identities[2]);
+        assert_ne!(identities[0], identities[2]);
+    }
+
+    #[test]
+    fn canonicalizes_the_effective_inherited_environment() {
+        let first = environment(&[("A", "bc"), ("B", "")], &["SCRUBBED"]);
+        let reordered = environment(
+            &[("SCRUBBED", "ignored"), ("B", ""), ("A", "bc")],
+            &["SCRUBBED"],
+        );
+        let regrouped = environment(&[("Ab", "c"), ("B", "")], &["SCRUBBED"]);
+        let absent = environment(&[("A", "bc")], &["SCRUBBED"]);
+        let inputs = ConfigurationInputs {
+            sources: BTreeMap::new(),
+            lockfile: None,
+        };
+
+        let identity = |ambient: &InheritedEnvironment| {
+            inputs
+                .execution_inputs(ambient)
+                .expect("the environment identity must build")
+                .inherited_environment()
+        };
+
+        assert_eq!(identity(&first), identity(&reordered));
+        assert_ne!(identity(&first), identity(&regrouped));
+        assert_ne!(identity(&first), identity(&absent));
+        assert!(!format!("{first:?}").contains("bc"));
+    }
+
+    #[test]
+    fn derives_cargo_home_and_detects_environment_drift_from_one_capture() {
+        let captured = environment(
+            &[("CARGO_HOME", "owned-cargo"), ("HOME", "/home/user")],
+            &["SCRUBBED"],
+        );
+        let stable = [
+            (OsString::from("HOME"), OsString::from("/home/user")),
+            (OsString::from("CARGO_HOME"), OsString::from("owned-cargo")),
+            (OsString::from("SCRUBBED"), OsString::from("ignored")),
+        ];
+        let drifted = [
+            (OsString::from("HOME"), OsString::from("/other")),
+            (OsString::from("CARGO_HOME"), OsString::from("owned-cargo")),
+        ];
+
+        assert_eq!(
+            captured
+                .cargo_home(Path::new("/workspace"))
+                .expect("the captured Cargo home must resolve"),
+            PathBuf::from("/workspace/owned-cargo")
+        );
+        captured
+            .verify_with(stable)
+            .expect("reordering and scrubbed values must remain stable");
+        assert_eq!(captured.verify_with(drifted), Err(Error::EnvironmentDrift));
+    }
+
+    #[test]
+    fn public_cargo_home_uses_the_current_environment() {
+        let directory = env::current_dir().expect("the current directory must resolve");
+        let captured =
+            InheritedEnvironment::capture(&[]).expect("the current environment must be portable");
+
+        assert_eq!(cargo_home(&directory), captured.cargo_home(&directory),);
+        captured
+            .verify()
+            .expect("the current environment must remain stable");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_non_utf8_environment_names_and_values() {
+        let invalid_name = [(OsString::from_vec(vec![0xff]), OsString::from("value"))];
+        let invalid_value = [(OsString::from("NAME"), OsString::from_vec(vec![0xff]))];
+        let stable = environment(&[("NAME", "value")], &[]);
+
+        assert_eq!(
+            InheritedEnvironment::from_os_values(invalid_name.clone(), &[]),
+            Err(Error::NonUtf8Environment { component: "name" }),
+        );
+        assert_eq!(
+            InheritedEnvironment::from_os_values(invalid_value, &[]),
+            Err(Error::NonUtf8Environment { component: "value" }),
+        );
+        assert_eq!(
+            stable.verify_with(invalid_name),
+            Err(Error::NonUtf8Environment { component: "name" }),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_non_utf8_configuration_and_lock_identity_paths() {
+        let invalid = PathBuf::from(OsString::from_vec(b"/workspace/invalid-\xff".to_vec()));
+        let ambient = environment(&[], &[]);
+        let configuration = ConfigurationInputs {
+            sources: BTreeMap::from([(invalid.clone(), SourceState::Missing)]),
+            lockfile: None,
+        };
+        let lock = ConfigurationInputs {
+            sources: BTreeMap::new(),
+            lockfile: Some((invalid, SourceState::Missing)),
+        };
+
+        assert_eq!(
+            configuration.execution_inputs(&ambient),
+            Err(Error::NonUtf8IdentityPath {
+                kind: "Cargo configuration"
+            }),
+        );
+        assert_eq!(
+            lock.execution_inputs(&ambient),
+            Err(Error::NonUtf8IdentityPath {
+                kind: "Cargo lockfile"
+            }),
+        );
     }
 
     #[test]
@@ -1126,6 +1568,11 @@ mod tests {
     fn renders_every_bounded_error_without_a_source() {
         let path = PathBuf::from("/workspace/.cargo/config.toml");
         let errors = [
+            Error::NonUtf8Environment { component: "name" },
+            Error::NonUtf8IdentityPath {
+                kind: "Cargo configuration",
+            },
+            Error::EnvironmentDrift,
             Error::MissingCargoHome,
             Error::RelativeRoot {
                 kind: "Cargo home",

@@ -5613,6 +5613,7 @@ mod tests {
         };
         use crate::model::function::{PackageName, TargetFunction, TargetName};
         use crate::model::mutation::MutationCandidate;
+        use crate::model::repository::fixture_cargo_execution_inputs;
         use crate::model::repository::{
             AbsolutePath, RepositoryPath, ToolName, ToolProbe, ToolVersions,
         };
@@ -5768,6 +5769,7 @@ mod tests {
                     profile: Profile::Test,
                     features: FeatureSelection::Default,
                 },
+                fixture_cargo_execution_inputs(),
                 BTreeSet::from([owned_root]),
                 mutation_versions(),
             )

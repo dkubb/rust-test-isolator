@@ -161,6 +161,8 @@ pub(super) enum KnownKey {
     Boundary,
     /// The Cargo target name.
     CargoTarget,
+    /// The non-secret identity of ignored, external, and ambient Cargo inputs.
+    CargoExecutionInputs,
     /// Mutation candidates caught by this task's exact class.
     Caught,
     /// One structured mutation candidate.
@@ -169,6 +171,8 @@ pub(super) enum KnownKey {
     Class,
     /// The current checkout tree.
     Checkout,
+    /// The Cargo configuration graph fingerprint.
+    ConfigurationGraph,
     /// One count.
     Count,
     /// One source-level coverage claim.
@@ -209,6 +213,8 @@ pub(super) enum KnownKey {
     Genre,
     /// The recorded head commit.
     Head,
+    /// The inherited child-environment fingerprint.
+    InheritedEnvironment,
     /// The requested concurrency.
     Jobs,
     /// One failure or state kind.
@@ -257,6 +263,8 @@ pub(super) enum KnownKey {
     SpanEnd,
     /// One source span start.
     SpanStart,
+    /// The caller workspace lock-state fingerprint.
+    SourceLock,
     /// One branch side.
     Side,
     /// The first included source position.
@@ -305,6 +313,10 @@ pub(super) enum KnownKey {
 
 impl From<KnownKey> for Key {
     #[inline]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one exhaustive projection keeps the closed wire-key vocabulary auditable"
+    )]
     fn from(known: KnownKey) -> Self {
         let text = match known {
             KnownKey::AggregateUsedBytes => "aggregate_used_bytes",
@@ -334,10 +346,12 @@ impl From<KnownKey> for Key {
             KnownKey::Build => "build",
             KnownKey::Boundary => "boundary",
             KnownKey::CargoTarget => "cargo_target",
+            KnownKey::CargoExecutionInputs => "cargo_execution_inputs",
             KnownKey::Caught => "caught",
             KnownKey::Candidate => "candidate",
             KnownKey::Class => "class",
             KnownKey::Checkout => "checkout",
+            KnownKey::ConfigurationGraph => "configuration_graph",
             KnownKey::Count => "count",
             KnownKey::CoverageClaim => "coverage_claim",
             KnownKey::Contracts => "contracts",
@@ -358,6 +372,7 @@ impl From<KnownKey> for Key {
             KnownKey::GeneratedFunctionCount => "generated_function_count",
             KnownKey::Genre => "genre",
             KnownKey::Head => "head",
+            KnownKey::InheritedEnvironment => "inherited_environment",
             KnownKey::Jobs => "jobs",
             KnownKey::Kind => "kind",
             KnownKey::Line => "line",
@@ -383,6 +398,7 @@ impl From<KnownKey> for Key {
             KnownKey::Side => "side",
             KnownKey::SpanEnd => "span_end",
             KnownKey::SpanStart => "span_start",
+            KnownKey::SourceLock => "source_lock",
             KnownKey::Start => "start",
             KnownKey::State => "state",
             KnownKey::Stderr => "stderr",

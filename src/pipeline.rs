@@ -74,9 +74,9 @@ use crate::git::resolve::{after_tree, snapshot_tree};
 use crate::git::snapshot::{self, RecordedInputs};
 use crate::model::function::{PackageName, TargetFunction, TargetKind};
 use crate::model::repository::{
-    AbsolutePath, BuildConfiguration, Error as RepositoryError, FeatureSelection, ObjectId,
-    Profile, RepositoryPath, RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolProbe,
-    ToolVersions, Version,
+    AbsolutePath, BuildConfiguration, CargoExecutionInputs, Error as RepositoryError,
+    FeatureSelection, ObjectId, Profile, RepositoryPath, RepositorySnapshot, Subdirectory,
+    TargetTriple, ToolName, ToolProbe, ToolVersions, Version,
 };
 use crate::model::selector::{self, ResolvedChange, Selector};
 use crate::model::task::{
@@ -87,7 +87,7 @@ use crate::process::{
     ArtifactCancellation, ArtifactCancellationEvidence, ArtifactCause, Cancellation,
     CancellationCause, CancellationSnapshot, CancelledChild, ChildExecution, ChildRequest,
     ChildResult, Completion, Executor, OwnedRootIdentity, OwnedRootRetentionError, PartialArtifact,
-    ProcessArtifactExecutor, ProcessExecutor, StdoutCapture, cargo_environment,
+    ProcessArtifactExecutor, ProcessExecutor, REMOVED_VARIABLES, StdoutCapture, cargo_environment,
     execute_cancellable,
 };
 use crate::scheduler::{RunnerFailure, TaskRunner, run_all_with_cancellation};
@@ -1669,6 +1669,17 @@ struct CargoExecutionContext<'invocation> {
     configuration: &'invocation BuildConfiguration,
 }
 
+/// The exact ignored, external, and ambient Cargo inputs captured for one run.
+#[derive(Debug)]
+struct CapturedCargoInputs {
+    /// Filesystem inputs retained for lock seeding and postflight verification.
+    configuration: configuration::ConfigurationInputs,
+    /// Ambient inputs retained for Cargo-home resolution and postflight.
+    environment: configuration::InheritedEnvironment,
+    /// Non-secret identity stored in the repository snapshot.
+    identity: CargoExecutionInputs,
+}
+
 impl<'invocation> CargoExecutionContext<'invocation> {
     /// Binds admitted tools to the effective Cargo axes they must reproduce.
     #[inline]
@@ -1784,26 +1795,38 @@ where
             })
             .and_then(|(executor, selector, root, inputs)| {
                 let owned_root = owned_directory.absolute().clone();
-                exact_cargo_version(&executor, directory, cancellation)
-                    .map_err(before_report_probe)
-                    .and_then(|()| {
+                configuration::InheritedEnvironment::capture(&REMOVED_VARIABLES)
+                    .map_err(configuration_snapshot_error)
+                    .map_err(preflight_error)
+                    .map_err(RunFailure::from)
+                    .and_then(|environment| {
+                        exact_cargo_version(&executor, directory, cancellation)
+                            .map_err(before_report_probe)
+                            .map(|()| environment)
+                    })
+                    .and_then(|environment| {
                         cargo_workspace(&executor, directory, &root, &owned_root, cancellation)
                             .map_err(before_report_probe)
+                            .map(|workspace| (workspace, environment))
                     })
-                    .and_then(|workspace| {
+                    .and_then(|(workspace, environment)| {
                         let workspace_path = PathBuf::from(workspace.absolute.to_string());
-                        cargo_configuration_inputs(&workspace_path, &workspace.absolute)
-                            .map_err(preflight_error)
-                            .map_err(RunFailure::from)
-                            .map(|configuration_inputs| (workspace, configuration_inputs))
+                        cargo_configuration_inputs(
+                            &workspace_path,
+                            &workspace.absolute,
+                            environment,
+                        )
+                        .map_err(preflight_error)
+                        .map_err(RunFailure::from)
+                        .map(|cargo_inputs| (workspace, cargo_inputs))
                     })
-                    .and_then(|(workspace, configuration_inputs)| {
+                    .and_then(|(workspace, cargo_inputs)| {
                         let workspace_path = PathBuf::from(workspace.absolute.to_string());
                         prepare_cargo_lockfile(
                             &executor,
                             &workspace_path,
                             &owned_root,
-                            &configuration_inputs,
+                            &cargo_inputs.configuration,
                             cancellation,
                         )
                         .map_err(before_report_probe)
@@ -1814,9 +1837,9 @@ where
                             .map(|_path| ())
                             .map_err(nextest_configuration_error)
                         })
-                        .map(|()| (workspace, configuration_inputs))
+                        .map(|()| (workspace, cargo_inputs))
                     })
-                    .and_then(|(workspace, configuration_inputs)| {
+                    .and_then(|(workspace, cargo_inputs)| {
                         let workspace_path = PathBuf::from(workspace.absolute.to_string());
                         let owned_path = PathBuf::from(owned_root.to_string());
                         let environment = cargo_environment(
@@ -1831,34 +1854,27 @@ where
                             cancellation,
                         )
                         .map_err(before_report_probe)
-                        .map(|versions| (workspace, configuration_inputs, versions))
+                        .map(|versions| (workspace, cargo_inputs, versions))
                     })
-                    .and_then(|(workspace, configuration_inputs, tool_versions)| {
+                    .and_then(|(workspace, cargo_inputs, tool_versions)| {
                         prepared_run_inputs(Ok(tool_versions), Ok(owned_root))
                             .map_err(RunFailure::from)
                             .map(|(prepared_versions, prepared_root)| {
-                                (
-                                    workspace,
-                                    configuration_inputs,
-                                    prepared_versions,
-                                    prepared_root,
-                                )
+                                (workspace, cargo_inputs, prepared_versions, prepared_root)
                             })
                     })
-                    .map(
-                        |(workspace, configuration_inputs, versions, prepared_owned_root)| {
-                            (
-                                executor,
-                                selector,
-                                root,
-                                workspace,
-                                configuration_inputs,
-                                inputs,
-                                versions,
-                                prepared_owned_root,
-                            )
-                        },
-                    )
+                    .map(|(workspace, cargo_inputs, versions, prepared_owned_root)| {
+                        (
+                            executor,
+                            selector,
+                            root,
+                            workspace,
+                            cargo_inputs,
+                            inputs,
+                            versions,
+                            prepared_owned_root,
+                        )
+                    })
             })
             .and_then(
                 |(
@@ -1866,7 +1882,7 @@ where
                     selector,
                     root,
                     workspace,
-                    configuration_inputs,
+                    cargo_inputs,
                     inputs,
                     versions,
                     owned_root,
@@ -1880,7 +1896,7 @@ where
                                 selector,
                                 root,
                                 workspace,
-                                configuration_inputs,
+                                cargo_inputs,
                                 inputs,
                                 versions,
                                 owned_root,
@@ -1895,7 +1911,7 @@ where
                     selector,
                     root,
                     workspace,
-                    configuration_inputs,
+                    cargo_inputs,
                     inputs,
                     versions,
                     owned_root,
@@ -1906,6 +1922,7 @@ where
                             root.clone(),
                             workspace.relative.clone(),
                             configuration,
+                            cargo_inputs.identity,
                             BTreeSet::from([owned_root.clone()]),
                             versions.clone(),
                         )
@@ -1917,7 +1934,7 @@ where
                                 selector,
                                 root,
                                 workspace,
-                                configuration_inputs,
+                                cargo_inputs,
                                 inputs,
                                 versions,
                                 owned_root,
@@ -1932,7 +1949,7 @@ where
                     selector,
                     root,
                     workspace,
-                    configuration_inputs,
+                    cargo_inputs,
                     inputs,
                     versions,
                     owned_root,
@@ -1951,7 +1968,7 @@ where
                             selector,
                             root,
                             workspace,
-                            configuration_inputs,
+                            cargo_inputs,
                             inputs,
                             versions,
                             owned_root,
@@ -1967,7 +1984,7 @@ where
                     selector,
                     root,
                     workspace,
-                    configuration_inputs,
+                    cargo_inputs,
                     inputs,
                     versions,
                     owned_root,
@@ -2002,7 +2019,12 @@ where
                             RunControl::new(request, cancellation),
                         )
                         .map(|attempt| {
-                            let stability = stability_for_run(&git, inputs, &configuration_inputs);
+                            let stability = stability_for_run(
+                                &git,
+                                inputs,
+                                &cargo_inputs.configuration,
+                                &cargo_inputs.environment,
+                            );
                             (selector, discovery, attempt, stability)
                         })
                     })
@@ -2060,6 +2082,11 @@ const fn selector_error(source: selector::Error) -> Error {
 /// Adapts one repository snapshot refusal.
 const fn preflight_error(source: snapshot::Error) -> Error {
     Error::Preflight { source }
+}
+
+/// Adapts one Cargo execution-input capture refusal to repository preflight.
+const fn configuration_snapshot_error(source: configuration::Error) -> snapshot::Error {
+    snapshot::Error::Configuration { source }
 }
 
 /// Adapts one selector resolution refusal.
@@ -4033,16 +4060,33 @@ fn cargo_workspace_subdirectory(relative: &Path) -> Result<Subdirectory, Error> 
 fn cargo_configuration_inputs(
     directory: &Path,
     workspace_root: &AbsolutePath,
-) -> Result<configuration::ConfigurationInputs, snapshot::Error> {
-    configuration::cargo_home(directory)
-        .and_then(|cargo_home| {
-            configuration::ConfigurationInputs::capture_for_workspace(
-                directory,
-                &cargo_home,
-                Path::new(&workspace_root.to_string()),
-            )
-        })
-        .map_err(|source| snapshot::Error::Configuration { source })
+    environment: configuration::InheritedEnvironment,
+) -> Result<CapturedCargoInputs, snapshot::Error> {
+    let cargo_home = environment
+        .cargo_home(directory)
+        .map_err(configuration_snapshot_error)?;
+    let configuration = configuration::ConfigurationInputs::capture_for_workspace(
+        directory,
+        &cargo_home,
+        Path::new(&workspace_root.to_string()),
+    )
+    .map_err(configuration_snapshot_error)?;
+    captured_cargo_inputs(configuration, environment)
+}
+
+/// Joins captured filesystem and ambient Cargo inputs into one snapshot atom.
+fn captured_cargo_inputs(
+    configuration: configuration::ConfigurationInputs,
+    environment: configuration::InheritedEnvironment,
+) -> Result<CapturedCargoInputs, snapshot::Error> {
+    let identity = configuration
+        .execution_inputs(&environment)
+        .map_err(configuration_snapshot_error)?;
+    Ok(CapturedCargoInputs {
+        configuration,
+        environment,
+        identity,
+    })
 }
 
 /// Seeds or creates the one dependency resolution every Cargo child shares.
@@ -4080,8 +4124,9 @@ fn stability_for_run(
     git: &dyn Runner,
     inputs: RecordedInputs,
     configuration_inputs: &configuration::ConfigurationInputs,
+    environment: &configuration::InheritedEnvironment,
 ) -> Result<InputStability, postflight::Error> {
-    postflight::verify_with_configuration(git, inputs, configuration_inputs)
+    postflight::verify_with_cargo_inputs(git, inputs, configuration_inputs, environment)
 }
 
 /// Adapts one postflight input-stability refusal.
@@ -5968,6 +6013,7 @@ mod tests {
         use super::coverage_dispatch::versions;
         use super::{CORRECT_CHANGE, LIBRARY, MANIFEST, ORIGINAL_BODY};
         use crate::adapters::nextest;
+        use crate::cargo::configuration::InheritedEnvironment;
         use crate::cli::Mode;
         use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
         use crate::evidence::RunTermination;
@@ -5978,12 +6024,12 @@ mod tests {
         use crate::model::repository::{
             AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile,
             RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolProbe, ToolVersions,
-            Version,
+            Version, fixture_cargo_execution_inputs,
         };
         use crate::model::selector::Selector;
         use crate::model::task::JobLimit;
         use crate::plan;
-        use crate::process::{Cancellation, ProcessExecutor};
+        use crate::process::{Cancellation, ProcessExecutor, REMOVED_VARIABLES};
         use crate::scheduler::RunnerFailure;
         use core::num::NonZeroUsize;
         use fixture_harness::scratch::Repo;
@@ -6079,13 +6125,15 @@ mod tests {
         /// dispatch helpers that deliberately bypass public run preparation.
         fn prepare_owned_lockfile(workspace: &AbsolutePath, owned: &AbsolutePath) {
             let directory = PathBuf::from(workspace.to_string());
-            let inputs = cargo_configuration_inputs(&directory, workspace)
+            let environment = InheritedEnvironment::capture(&REMOVED_VARIABLES)
+                .expect("the fixture environment must capture");
+            let inputs = cargo_configuration_inputs(&directory, workspace, environment)
                 .expect("the fixture Cargo inputs must capture");
             prepare_cargo_lockfile(
                 &ProcessExecutor,
                 &directory,
                 owned,
-                &inputs,
+                &inputs.configuration,
                 &Cancellation::new(),
             )
             .expect("the fixture lockfile must prepare");
@@ -6260,6 +6308,7 @@ mod tests {
                     profile: Profile::Test,
                     features: FeatureSelection::Default,
                 },
+                fixture_cargo_execution_inputs(),
                 BTreeSet::from([owned.clone()]),
                 versions(),
             )
@@ -8425,12 +8474,17 @@ fn main() {
 
     mod helper_boundaries {
         use super::super::{
-            Error, absolute_directory, build_configuration, cargo_configuration_inputs,
-            cargo_workspace, cargo_workspace_absolute, cargo_workspace_from_manifest,
-            cargo_workspace_subdirectory, configurations, exact_cargo_version, inventory,
+            Error, absolute_directory, build_configuration, captured_cargo_inputs,
+            cargo_configuration_inputs, cargo_workspace, cargo_workspace_absolute,
+            cargo_workspace_from_manifest, cargo_workspace_subdirectory,
+            configuration_snapshot_error, configurations, exact_cargo_version, inventory,
             prepare_cargo_lockfile, probe_with_capture, tool_versions,
         };
-        use crate::cargo::configuration::ConfigurationInputs;
+        #[cfg(unix)]
+        use crate::cargo::configuration::fixture_configuration_with_source;
+        use crate::cargo::configuration::{
+            ConfigurationInputs, Error as ConfigurationError, InheritedEnvironment,
+        };
         use crate::failure::FailureClass;
         use crate::git::snapshot;
         use crate::model::function::{PackageName, TargetKind, TargetName};
@@ -8440,7 +8494,8 @@ fn main() {
         use crate::model::task::{Capture, FailedExit, Observation};
         use crate::process::{
             CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
-            Error as ProcessError, Executor, StdoutCapture, default_execute_cancellable,
+            Error as ProcessError, Executor, REMOVED_VARIABLES, StdoutCapture,
+            default_execute_cancellable,
         };
         use core::cell::RefCell;
         use core::error::Error as _;
@@ -8790,13 +8845,76 @@ fn main() {
         #[test]
         fn cargo_configuration_capture_retains_its_typed_preflight_refusal() {
             let root = AbsolutePath::parse("/workspace").expect("the root must parse");
-            let error = cargo_configuration_inputs(Path::new("relative"), &root)
+            let environment = InheritedEnvironment::capture(&REMOVED_VARIABLES)
+                .expect("the fixture environment must capture");
+            let error = cargo_configuration_inputs(Path::new("relative"), &root, environment)
                 .expect_err("a relative Cargo invocation directory must refuse");
 
             assert!(matches!(error, snapshot::Error::Configuration { .. }));
             assert_eq!(error.class(), FailureClass::Repository);
             assert!(error.to_string().contains("not absolute"));
             assert!(error.source().is_some());
+        }
+
+        #[test]
+        fn captures_one_complete_cargo_execution_input_identity() {
+            let workspace = tempdir().expect("the workspace must build");
+            let root = AbsolutePath::parse(&workspace.path().to_string_lossy())
+                .expect("the workspace root must parse");
+            let environment = InheritedEnvironment::capture(&REMOVED_VARIABLES)
+                .expect("the fixture environment must capture");
+
+            let inputs = cargo_configuration_inputs(workspace.path(), &root, environment)
+                .expect("the complete Cargo inputs must capture");
+
+            assert!(!inputs.identity.configuration_graph().to_string().is_empty());
+            assert!(!inputs.identity.source_lock().to_string().is_empty());
+            assert!(
+                !inputs
+                    .identity
+                    .inherited_environment()
+                    .to_string()
+                    .is_empty()
+            );
+        }
+
+        #[test]
+        fn refuses_a_malformed_configuration_during_complete_capture() {
+            let workspace = tempdir().expect("the workspace must build");
+            let config = workspace.path().join(".cargo/config.toml");
+            fs::create_dir_all(config.parent().expect("the config parent must exist"))
+                .expect("the config parent must build");
+            fs::write(&config, "not valid TOML\n").expect("the malformed config must be written");
+            let root = AbsolutePath::parse(&workspace.path().to_string_lossy())
+                .expect("the workspace root must parse");
+            let environment = InheritedEnvironment::capture(&REMOVED_VARIABLES)
+                .expect("the fixture environment must capture");
+
+            let error = cargo_configuration_inputs(workspace.path(), &root, environment)
+                .expect_err("the malformed configuration must refuse capture");
+
+            assert!(matches!(error, snapshot::Error::Configuration { .. }));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_an_unrepresentable_captured_identity_path() {
+            let path = PathBuf::from(OsString::from_vec(b"/workspace/invalid-\xff".to_vec()));
+            let configuration = fixture_configuration_with_source(path);
+            let environment = InheritedEnvironment::capture(&REMOVED_VARIABLES)
+                .expect("the fixture environment must capture");
+
+            let error = captured_cargo_inputs(configuration, environment)
+                .expect_err("the identity path must refuse composition");
+
+            assert!(matches!(error, snapshot::Error::Configuration { .. }));
+        }
+
+        #[test]
+        fn adapts_an_environment_capture_refusal_to_snapshot_preflight() {
+            let error = configuration_snapshot_error(ConfigurationError::EnvironmentDrift);
+
+            assert!(matches!(error, snapshot::Error::Configuration { .. }));
         }
 
         #[test]
@@ -9122,6 +9240,8 @@ fn main() {
         #[cfg(unix)]
         use super::compose_mutation_dispatch::{install_feature_fixture, install_fixture};
         #[cfg(unix)]
+        use crate::cargo::configuration::InheritedEnvironment;
+        #[cfg(unix)]
         use crate::evidence::{RunId, RunOptions};
         #[cfg(unix)]
         use crate::git::command::ProcessRunner;
@@ -9131,15 +9251,15 @@ fn main() {
         use crate::model::function::{PackageName, TargetName};
         #[cfg(unix)]
         use crate::model::repository::{
-            BuildConfiguration, FeatureSelection, ObjectId, Profile, RepositorySnapshot,
-            Subdirectory,
+            BuildConfiguration, CargoExecutionInputs, FeatureSelection, ObjectId, Profile,
+            RepositorySnapshot, Subdirectory,
         };
         #[cfg(unix)]
         use crate::model::selector::Selector;
         #[cfg(unix)]
         use crate::pipeline::{build_configuration, configurations, preflight_tool_versions};
         #[cfg(unix)]
-        use crate::process::StdoutCapture;
+        use crate::process::{REMOVED_VARIABLES, StdoutCapture};
         #[cfg(unix)]
         use crate::source::config::Activity;
         #[cfg(unix)]
@@ -9335,6 +9455,8 @@ fn main() {
             checkout: ObjectId,
             /// The deterministic run identity.
             run_id: RunId,
+            /// The exact non-secret Cargo input identities.
+            cargo_execution_inputs: CargoExecutionInputs,
             /// The independently observed or exactly parsed root path.
             owned: PathBuf,
             /// The independently probed host target reproduced by cargo-mutants.
@@ -9350,7 +9472,7 @@ fn main() {
         const JSON_TWO: u64 = 2;
 
         #[cfg(unix)]
-        const JSON_FOUR: u64 = 4;
+        const JSON_FIVE: u64 = 5;
 
         /// Captures every stable expected field before the public run.
         #[cfg(unix)]
@@ -9410,12 +9532,20 @@ fn main() {
                 AbsolutePath::parse(owned.to_str().expect("the invocation root must be UTF-8"))
                     .expect("the invocation root must be absolute");
             let target = seed.configuration.target.clone();
+            let repository_path = PathBuf::from(seed.repository.to_string());
+            let environment = InheritedEnvironment::capture(&REMOVED_VARIABLES)
+                .expect("the inherited environment must be independently recaptured");
+            let cargo_execution_inputs =
+                cargo_configuration_inputs(&repository_path, &seed.repository, environment)
+                    .expect("the stable Cargo inputs must be independently recaptured")
+                    .identity;
             let snapshot = RepositorySnapshot::new(
                 seed.repository,
                 seed.head,
                 seed.checkout,
                 Subdirectory::Root,
                 seed.configuration,
+                cargo_execution_inputs,
                 BTreeSet::from([excluded]),
                 seed.tools,
             )
@@ -9436,6 +9566,7 @@ fn main() {
                 head: seed.head,
                 checkout: seed.checkout,
                 run_id,
+                cargo_execution_inputs,
                 owned,
                 target,
                 stderr: seed.stderr,
@@ -9451,6 +9582,16 @@ fn main() {
                 {"build":"(14513ce84 2026-01-14)","exact":true,"name":"cargo-nextest","reported_name":"cargo-nextest","version":"0.9.122"},
                 {"exact":true,"name":"cargo-mutants","reported_name":"cargo-mutants","version":"27.1.0"}
             ])
+        }
+
+        /// The exact V5 Cargo execution-input identity object.
+        #[cfg(unix)]
+        fn cargo_execution_inputs_json(expected: &MutationExpectation) -> Value {
+            json!({
+                "configuration_graph":expected.cargo_execution_inputs.configuration_graph().to_string(),
+                "inherited_environment":expected.cargo_execution_inputs.inherited_environment().to_string(),
+                "source_lock":expected.cargo_execution_inputs.source_lock().to_string()
+            })
         }
 
         /// The exact selected mutation candidate.
@@ -9488,6 +9629,7 @@ fn main() {
             task_kind: &str,
         ) -> Value {
             json!({
+                "cargo_execution_inputs":cargo_execution_inputs_json(expected),
                 "checkout":expected.checkout.to_string(),
                 "contracts":[{"class":class,"prefix":prefix,"test_count":1}],
                 "event":"task_observation",
@@ -9505,7 +9647,7 @@ fn main() {
                     "stdout":{"retained":"","total_bytes":0,"truncated":false}
                 },
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_FOUR,
+                "schema_version":JSON_FIVE,
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "state":"passed",
@@ -9548,6 +9690,7 @@ fn main() {
                 "mutation-property",
             );
             let summary = json!({
+                "cargo_execution_inputs":cargo_execution_inputs_json(expected),
                 "checkout":expected.checkout.to_string(),
                 "cleanup":if retained_artifacts.is_empty() {
                     json!({"state":"removed"})
@@ -9562,7 +9705,7 @@ fn main() {
                 "mode":"mutation",
                 "postflight":{"state":"stable"},
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_FOUR,
+                "schema_version":JSON_FIVE,
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "task_count":JSON_TWO,
@@ -9587,6 +9730,7 @@ fn main() {
         #[cfg(unix)]
         fn empty_mutation_events(expected: &MutationExpectation) -> String {
             let mut rendered = serde_json::to_string(&json!({
+                "cargo_execution_inputs":cargo_execution_inputs_json(expected),
                 "checkout":expected.checkout.to_string(),
                 "cleanup":{"state":"removed"},
                 "event":"run_summary",
@@ -9597,7 +9741,7 @@ fn main() {
                 "mode":"mutation",
                 "postflight":{"state":"stable"},
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_FOUR,
+                "schema_version":JSON_FIVE,
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "task_count":JSON_ZERO,
@@ -10069,7 +10213,7 @@ fn main() {
                      \"git_cancellation\",\"stage\":\"git_preflight\",\"state\":{\
                      \"kind\":\"boundary_before_start\"}},\"jobs\":2,\
                      \"mode\":\"mutation\",\"phase\":\"pre_plan\",\
-                     \"retained_artifacts\":[],\"schema_version\":4,\
+                     \"retained_artifacts\":[],\"schema_version\":5,\
                      \"selector\":\"HEAD\",\"termination\":\"interrupted\",\
                      \"verbose\":false}\n"
             );
@@ -10683,13 +10827,15 @@ fn main() {
                 .expect("the cfg-probe root must parse");
             let workspace = AbsolutePath::parse(&canonical_repo.to_string_lossy())
                 .expect("the workspace must parse");
-            let cargo_inputs = cargo_configuration_inputs(repo.path(), &workspace)
+            let environment = InheritedEnvironment::capture(&REMOVED_VARIABLES)
+                .expect("the fixture environment must capture");
+            let cargo_inputs = cargo_configuration_inputs(repo.path(), &workspace, environment)
                 .expect("the Cargo inputs must capture");
             prepare_cargo_lockfile(
                 &ProcessExecutor,
                 repo.path(),
                 &owned,
-                &cargo_inputs,
+                &cargo_inputs.configuration,
                 &cancellation,
             )
             .expect("the cfg-probe lock must prepare");

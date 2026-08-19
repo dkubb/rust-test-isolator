@@ -45,6 +45,7 @@
     reason = "ARCHITECTURE Section 4.1 names these types; the model keeps the documented spelling"
 )]
 
+use crate::model::digest::Digest;
 use core::convert::identity;
 use core::error;
 use core::fmt;
@@ -670,6 +671,115 @@ pub struct BuildConfiguration {
     pub features: FeatureSelection,
 }
 
+/// The canonical fingerprint of every Cargo configuration source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConfigurationGraphFingerprint(Digest);
+
+impl ConfigurationGraphFingerprint {
+    /// Names one already-domain-separated configuration graph digest.
+    #[inline]
+    #[must_use]
+    pub const fn new(digest: Digest) -> Self {
+        Self(digest)
+    }
+}
+
+impl fmt::Display for ConfigurationGraphFingerprint {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// The canonical fingerprint of the caller workspace lock state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SourceLockFingerprint(Digest);
+
+impl SourceLockFingerprint {
+    /// Names one already-domain-separated source-lock digest.
+    #[inline]
+    #[must_use]
+    pub const fn new(digest: Digest) -> Self {
+        Self(digest)
+    }
+}
+
+impl fmt::Display for SourceLockFingerprint {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// The canonical fingerprint of the ambient environment children inherit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct InheritedEnvironmentFingerprint(Digest);
+
+impl InheritedEnvironmentFingerprint {
+    /// Names one already-domain-separated inherited-environment digest.
+    #[inline]
+    #[must_use]
+    pub const fn new(digest: Digest) -> Self {
+        Self(digest)
+    }
+}
+
+impl fmt::Display for InheritedEnvironmentFingerprint {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// The complete non-secret identity of Cargo's ignored and ambient inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CargoExecutionInputs {
+    /// Every Cargo configuration path, state, and byte.
+    configuration_graph: ConfigurationGraphFingerprint,
+    /// The caller workspace lock path, state, and bytes.
+    source_lock: SourceLockFingerprint,
+    /// The ambient environment after the child scrub policy.
+    inherited_environment: InheritedEnvironmentFingerprint,
+}
+
+impl CargoExecutionInputs {
+    /// Composes the three independently domain-separated input identities.
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        configuration_graph: ConfigurationGraphFingerprint,
+        source_lock: SourceLockFingerprint,
+        inherited_environment: InheritedEnvironmentFingerprint,
+    ) -> Self {
+        Self {
+            configuration_graph,
+            source_lock,
+            inherited_environment,
+        }
+    }
+
+    /// The Cargo configuration graph identity.
+    #[inline]
+    #[must_use]
+    pub const fn configuration_graph(self) -> ConfigurationGraphFingerprint {
+        self.configuration_graph
+    }
+
+    /// The caller workspace lock identity.
+    #[inline]
+    #[must_use]
+    pub const fn source_lock(self) -> SourceLockFingerprint {
+        self.source_lock
+    }
+
+    /// The inherited child-environment identity.
+    #[inline]
+    #[must_use]
+    pub const fn inherited_environment(self) -> InheritedEnvironmentFingerprint {
+        self.inherited_environment
+    }
+}
+
 /// One external tool whose version is part of the correctness
 /// contract (IDEA Section 7).
 #[expect(
@@ -1095,6 +1205,8 @@ pub struct RepositorySnapshot {
     workspace_root: Subdirectory,
     /// The effective build configuration.
     build_configuration: BuildConfiguration,
+    /// The ignored, external, and ambient Cargo execution identity.
+    cargo_execution_inputs: CargoExecutionInputs,
     /// The invocation-owned output roots excluded from discovery.
     excluded_roots: BTreeSet<AbsolutePath>,
     /// The pinned external-tool versions.
@@ -1112,12 +1224,17 @@ impl RepositorySnapshot {
     /// repository, so a root inside it would let generated files enter
     /// source discovery.
     #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the repository snapshot is one closed product whose required inputs remain explicit"
+    )]
     pub fn new(
         root: AbsolutePath,
         head: ObjectId,
         checkout: ObjectId,
         workspace_root: Subdirectory,
         build_configuration: BuildConfiguration,
+        cargo_execution_inputs: CargoExecutionInputs,
         excluded_roots: BTreeSet<AbsolutePath>,
         tool_versions: ToolVersions,
     ) -> Result<Self, Error> {
@@ -1132,6 +1249,7 @@ impl RepositorySnapshot {
             checkout,
             workspace_root,
             build_configuration,
+            cargo_execution_inputs,
             excluded_roots,
             tool_versions,
         })
@@ -1172,6 +1290,13 @@ impl RepositorySnapshot {
         &self.build_configuration
     }
 
+    /// The ignored, external, and ambient Cargo execution identity.
+    #[inline]
+    #[must_use]
+    pub const fn cargo_execution_inputs(&self) -> CargoExecutionInputs {
+        self.cargo_execution_inputs
+    }
+
     /// The invocation-owned output roots excluded from discovery, in
     /// canonical order.
     #[inline]
@@ -1185,6 +1310,17 @@ impl RepositorySnapshot {
     pub const fn tool_versions(&self) -> &ToolVersions {
         &self.tool_versions
     }
+}
+
+/// Stable Cargo execution-input identity for owner-local fixtures.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn fixture_cargo_execution_inputs() -> CargoExecutionInputs {
+    CargoExecutionInputs::new(
+        ConfigurationGraphFingerprint::new(Digest::of_bytes(b"fixture-configuration")),
+        SourceLockFingerprint::new(Digest::of_bytes(b"fixture-lock")),
+        InheritedEnvironmentFingerprint::new(Digest::of_bytes(b"fixture-environment")),
+    )
 }
 
 /// Repository-identity tests grouped by contract function.
@@ -2368,6 +2504,7 @@ mod tests {
         use crate::model::repository::{
             AbsolutePath, BuildConfiguration, Error, FeatureSelection, ObjectId, Profile,
             RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolVersions, Version,
+            fixture_cargo_execution_inputs,
         };
         use std::collections::BTreeSet;
 
@@ -2409,6 +2546,7 @@ mod tests {
                 object_id(),
                 Subdirectory::Root,
                 configuration(),
+                fixture_cargo_execution_inputs(),
                 excluded,
                 pins(),
             )
