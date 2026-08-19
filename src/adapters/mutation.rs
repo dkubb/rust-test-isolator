@@ -1806,7 +1806,8 @@ fn execution_request(
         ],
         directory: PathBuf::from(workspace.to_string()),
         environment: {
-            let mut environment = cargo_environment(&target);
+            let lockfile = PathBuf::from(owned.to_string()).join("Cargo.lock");
+            let mut environment = cargo_environment(&target, &lockfile);
             environment.push((TOOLCHAIN_VARIABLE.to_owned(), STABLE_TOOLCHAIN.to_owned()));
             environment
         },
@@ -6817,6 +6818,7 @@ mod tests {
         #[cfg(unix)]
         fn listing_root_inventory() -> BTreeSet<(PathBuf, &'static str)> {
             BTreeSet::from([
+                (PathBuf::from("Cargo.lock"), "other"),
                 (PathBuf::from("mutation"), "directory"),
                 (PathBuf::from("target"), "directory"),
             ])
@@ -7224,7 +7226,7 @@ mod tests {
                         ("CARGO_TARGET_DIR".to_owned(), format!("{root}/target")),
                         (
                             "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
-                            format!("{root}/target/Cargo.lock"),
+                            format!("{owned_path}/Cargo.lock"),
                         ),
                         ("RUSTUP_TOOLCHAIN".to_owned(), "1.97.0".to_owned()),
                     ],

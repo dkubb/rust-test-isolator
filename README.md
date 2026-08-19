@@ -106,7 +106,9 @@ coverage, mutation sensitivity, or behavior across several components.
 
 `--coverage` creates separate unit and property tasks for every changed
 function. Each task owns a disjoint Cargo target directory, raw profile, and
-report; profiles are never merged across targets or test classes.
+report; profiles are never merged across targets or test classes. All Cargo
+children in one invocation share one invocation-owned lockfile, so isolation
+cannot split dependency resolution.
 
 Each class must have zero uncovered target functions, lines, regions, and
 branch sides. Verdicts and reports use absolute located uncovered items, never

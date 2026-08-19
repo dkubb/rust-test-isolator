@@ -12,9 +12,10 @@
 //! required test from the run after the list already proved it
 //! selected.
 //!
-//! Every child receives an invocation-owned `CARGO_TARGET_DIR`
-//! outside the repository, so no verification task writes build
-//! artifacts into the checkout under test.
+//! Every child receives an invocation-owned `CARGO_TARGET_DIR` outside the
+//! repository and the invocation's shared lock path, so no verification task
+//! writes build artifacts into the checkout or resolves dependencies apart
+//! from its siblings.
 //!
 //! The verdict reads the runner's own outcome rather than only its
 //! exit code: the exactly-selected set is proven by the list
@@ -222,6 +223,8 @@ pub struct Context {
     /// The invocation-owned Cargo target directory, outside the
     /// repository.
     pub target_directory: PathBuf,
+    /// The invocation-owned lockfile shared by every Cargo child.
+    pub lockfile: PathBuf,
     /// The pinned runner version whose schema is accepted.
     pub runner: Version,
 }
@@ -231,7 +234,7 @@ impl Context {
     #[inline]
     #[must_use]
     pub fn environment(&self) -> Vec<(String, String)> {
-        cargo_environment(&self.target_directory)
+        cargo_environment(&self.target_directory, &self.lockfile)
     }
 
     /// One child request in this context.
@@ -561,6 +564,7 @@ mod tests {
         Context {
             workspace: PathBuf::from("/workspace"),
             target_directory: PathBuf::from("/owned/target"),
+            lockfile: PathBuf::from("/owned/Cargo.lock"),
             runner: runner(),
         }
     }
@@ -1125,8 +1129,8 @@ mod tests {
                     .environment
                     .iter()
                     .any(|(name, value)| name == "CARGO_RESOLVER_LOCKFILE_PATH"
-                        && value == "/owned/target/Cargo.lock")),
-                "every child writes its lockfile to the invocation-owned directory"
+                        && value == "/owned/Cargo.lock")),
+                "every child shares the invocation-owned lockfile"
             );
         }
 

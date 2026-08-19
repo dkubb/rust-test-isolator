@@ -3260,6 +3260,7 @@ where
         executor,
         workspace: directory.to_path_buf(),
         runner: runner.clone(),
+        lockfile: owned.join("Cargo.lock"),
         roots,
     }
 }
@@ -3273,6 +3274,8 @@ struct NextestRunner<E> {
     workspace: PathBuf,
     /// The pinned runner version.
     runner: Version,
+    /// The one dependency resolution shared by every task.
+    lockfile: PathBuf,
     /// Each task's invocation-owned target directory, by root name.
     roots: Vec<(String, PathBuf)>,
 }
@@ -3293,6 +3296,7 @@ impl<E: Executor + Sync> TaskRunner for NextestRunner<E> {
             let context = Context {
                 workspace: self.workspace.clone(),
                 target_directory: directory,
+                lockfile: self.lockfile.clone(),
                 runner: self.runner.clone(),
             };
             nextest::verified_run(&self.executor, &context, task, cancellation)
@@ -3353,7 +3357,7 @@ fn inventory(
         directory,
         "cargo",
         arguments,
-        cargo_environment(&owned.join("inventory")),
+        cargo_environment(&owned.join("inventory"), &owned.join("Cargo.lock")),
         StdoutCapture::Structured,
         cancellation,
     )?;

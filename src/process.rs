@@ -134,11 +134,11 @@ pub const REMOVED_VARIABLES: [&str; 7] = [
     "RUSTC_WORKSPACE_WRAPPER",
 ];
 
-/// The environment that confines Cargo build and lock artifacts to one owned
-/// target directory.
+/// The environment that confines Cargo build artifacts to one owned target
+/// directory while sharing one invocation-owned dependency resolution.
 #[inline]
 #[must_use]
-pub(crate) fn cargo_environment(target_directory: &Path) -> Vec<(String, String)> {
+pub(crate) fn cargo_environment(target_directory: &Path, lockfile: &Path) -> Vec<(String, String)> {
     vec![
         (
             "CARGO_TARGET_DIR".to_owned(),
@@ -146,10 +146,7 @@ pub(crate) fn cargo_environment(target_directory: &Path) -> Vec<(String, String)
         ),
         (
             "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
-            target_directory
-                .join("Cargo.lock")
-                .to_string_lossy()
-                .into_owned(),
+            lockfile.to_string_lossy().into_owned(),
         ),
     ]
 }
@@ -4236,7 +4233,8 @@ impl ProcessArtifactExecutor {
     #[inline]
     #[must_use]
     pub(crate) fn cargo_environment(&self) -> Vec<(String, String)> {
-        cargo_environment(&PathBuf::from(self.root.path.to_string()).join("target"))
+        let root = PathBuf::from(self.root.path.to_string());
+        cargo_environment(&root.join("target"), &root.join("Cargo.lock"))
     }
 
     /// Validates one streamed request before cancellation may skip setup.
@@ -6634,6 +6632,29 @@ mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
+
+    #[test]
+    fn cargo_environment_separates_target_and_shared_lock_paths() {
+        let environment = super::cargo_environment(
+            Path::new("/owned/task/target"),
+            Path::new("/owned/cargo/Cargo.lock"),
+        );
+
+        assert_eq!(
+            environment,
+            vec![
+                (
+                    "CARGO_TARGET_DIR".to_owned(),
+                    "/owned/task/target".to_owned(),
+                ),
+                (
+                    "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
+                    "/owned/cargo/Cargo.lock".to_owned(),
+                ),
+            ]
+        );
+    }
 
     /// Builds one path through the real root authority for contract-only tests.
     #[cfg(unix)]

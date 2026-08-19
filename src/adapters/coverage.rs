@@ -610,7 +610,8 @@ impl CoverageExecution {
             };
             let file = input_path(workspace, &path.to_string())?;
             let root = input_path(owned, &task_root_name(task.id()))?;
-            let context = Context::new(workspace, &root)?;
+            let lockfile = PathBuf::from(owned.to_string()).join("Cargo.lock");
+            let context = Context::new(workspace, &root, &lockfile)?;
             let target = TargetSpan::of(file, text, task.target().id().span)
                 .map_err(|cause| Error::TargetSpan { source: cause })?;
             entries.push((task.id().clone(), context, target));
@@ -730,6 +731,8 @@ pub struct Context {
     workspace: PathBuf,
     /// The invocation-owned root for this task and no other.
     task_root: PathBuf,
+    /// The invocation-owned lockfile shared by every coverage task.
+    lockfile: PathBuf,
 }
 
 impl Context {
@@ -741,7 +744,11 @@ impl Context {
     /// Returns an error when the workspace and task root are equal or
     /// nested in either direction.
     #[inline]
-    pub fn new(workspace: &AbsolutePath, task_root: &AbsolutePath) -> Result<Self, Error> {
+    pub fn new(
+        workspace: &AbsolutePath,
+        task_root: &AbsolutePath,
+        lockfile: &Path,
+    ) -> Result<Self, Error> {
         let overlap = if workspace == task_root {
             Some("the workspace and task root are equal")
         } else if task_root.starts_with(workspace) {
@@ -757,6 +764,7 @@ impl Context {
         Ok(Self {
             workspace: PathBuf::from(workspace.to_string()),
             task_root: PathBuf::from(task_root.to_string()),
+            lockfile: lockfile.to_path_buf(),
         })
     }
 
@@ -786,7 +794,7 @@ impl Context {
     #[inline]
     #[must_use]
     pub fn environment(&self) -> Vec<(String, String)> {
-        let mut environment = cargo_environment(&self.target_directory());
+        let mut environment = cargo_environment(&self.target_directory(), &self.lockfile);
         environment.push((TOOLCHAIN_VARIABLE.to_owned(), BRANCH_TOOLCHAIN.to_owned()));
         environment
     }
@@ -1081,8 +1089,12 @@ mod tests {
 
     /// A context rooted at the given owned directory.
     fn context(owned: impl Into<PathBuf>) -> Context {
-        Context::new(&absolute("/workspace"), &absolute(owned.into()))
-            .expect("the coverage context must build")
+        Context::new(
+            &absolute("/workspace"),
+            &absolute(owned.into()),
+            Path::new("/owned/Cargo.lock"),
+        )
+        .expect("the coverage context must build")
     }
 
     /// The exact request expected for one class's selected test.
@@ -1109,11 +1121,7 @@ mod tests {
                 ),
                 (
                     "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
-                    owned
-                        .target_directory()
-                        .join("Cargo.lock")
-                        .to_string_lossy()
-                        .into_owned(),
+                    "/owned/Cargo.lock".to_owned(),
                 ),
                 (TOOLCHAIN_VARIABLE.to_owned(), BRANCH_TOOLCHAIN.to_owned()),
             ],
@@ -2182,15 +2190,19 @@ mod tests {
     mod new {
         use super::super::{Context, Error};
         use super::absolute;
-        use std::path::PathBuf;
+        use std::path::{Path, PathBuf};
 
         #[test]
         fn derives_sibling_artifacts_from_one_valid_task_root() {
             let workspace = PathBuf::from("/workspace");
             let task_root = PathBuf::from("/owned/task");
 
-            let context = Context::new(&absolute(workspace), &absolute(&task_root))
-                .expect("the disjoint context must build");
+            let context = Context::new(
+                &absolute(workspace),
+                &absolute(&task_root),
+                Path::new("/owned/Cargo.lock"),
+            )
+            .expect("the disjoint context must build");
             let expected = (
                 task_root.join("target"),
                 task_root.join("report"),
@@ -2213,8 +2225,12 @@ mod tests {
                 detail: "the workspace and task root are equal",
             };
 
-            let error = Context::new(&absolute(workspace), &absolute(task_root))
-                .expect_err("equal repository and artifact roots must be refused");
+            let error = Context::new(
+                &absolute(workspace),
+                &absolute(task_root),
+                Path::new("/owned/Cargo.lock"),
+            )
+            .expect_err("equal repository and artifact roots must be refused");
 
             assert_eq!(error, expected);
         }
@@ -2227,8 +2243,12 @@ mod tests {
                 detail: "the task root lies inside the repository",
             };
 
-            let error = Context::new(&absolute(workspace), &absolute(task_root))
-                .expect_err("a repository-internal task root must be refused");
+            let error = Context::new(
+                &absolute(workspace),
+                &absolute(task_root),
+                Path::new("/owned/Cargo.lock"),
+            )
+            .expect_err("a repository-internal task root must be refused");
 
             assert_eq!(error, expected);
         }
@@ -2241,8 +2261,12 @@ mod tests {
                 detail: "the task root contains the repository",
             };
 
-            let error = Context::new(&absolute(workspace), &absolute(task_root))
-                .expect_err("a task root containing the repository must be refused");
+            let error = Context::new(
+                &absolute(workspace),
+                &absolute(task_root),
+                Path::new("/owned/Cargo.lock"),
+            )
+            .expect_err("a task root containing the repository must be refused");
 
             assert_eq!(error, expected);
         }

@@ -476,10 +476,13 @@ inner limits must be made explicit so the effective process count is
 understandable.
 
 Every child receives task-owned build and report paths outside the repository,
-including an external `CARGO_TARGET_DIR`. An adapter that cannot prevent its
-tool from writing inside the repository is unsupported until the relevant
-proof spike establishes an equally strict owned-output boundary. Child tools
-therefore do not modify the permitted pre-existing workspace target directory.
+including an external `CARGO_TARGET_DIR`. Every Cargo child in the invocation
+also receives the same invocation-owned `CARGO_RESOLVER_LOCKFILE_PATH`, so
+disjoint build roots cannot independently resolve different dependency graphs.
+An adapter that cannot prevent its tool from writing inside the repository is
+unsupported until the relevant proof spike establishes an equally strict
+owned-output boundary. Child tools therefore do not modify the permitted
+pre-existing workspace target directory.
 
 Without fail-fast, every task reaches a terminal state. With fail-fast, the
 first decisive failure closes the admission queue and requests cancellation of
