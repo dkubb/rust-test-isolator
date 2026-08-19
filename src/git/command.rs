@@ -48,11 +48,11 @@ use crate::model::task::FailedExit;
 use crate::process::CONFIGURED_ARTIFACT_LIMIT_BYTES;
 use crate::process::{
     ArtifactCancellation, ArtifactCause, ArtifactRequest, Cancellation, CancellationCause,
-    CancellationSnapshot, ChildExecution, ChildRequest, ChildResult, Error as ProcessError,
-    OwnedRootIdentity,
+    CancellationSnapshot, ChildExecution, ChildRequest, ChildResult,
+    Completion as ProcessCompletion, Error as ProcessError, OwnedRootIdentity,
 };
 #[cfg(unix)]
-use crate::process::{ArtifactResult, Completion as ProcessCompletion, StdoutCapture};
+use crate::process::{ArtifactResult, StdoutCapture};
 use alloc::sync::Arc;
 use core::cell::RefCell;
 use core::error;
@@ -420,6 +420,86 @@ pub struct GitCompletedFailure {
     cause: GitProjectionCause,
 }
 
+/// Exact source-authored evidence for one naturally successful Git child.
+///
+/// Fields and production construction remain private, so callers can carry
+/// the observation attached by the Git boundary but cannot associate an
+/// arbitrary request or child with source bytes of their own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitCompletedSuccess {
+    /// The exact logical invocation before process-runner decoration.
+    invocation: GitInvocation,
+    /// The exact bounded artifact request admitted to the process boundary.
+    request: ArtifactRequest,
+    /// The naturally successful child's unchanged bounded observation.
+    child: ChildResult,
+    /// The proven-complete standard-output artifact size.
+    artifact_total_bytes: u64,
+}
+
+impl GitCompletedSuccess {
+    /// Builds one deterministic successful carrier for owner-local tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn for_test(
+        index_file: Option<PathBuf>,
+        arguments: Vec<String>,
+        request: ArtifactRequest,
+        child: ChildResult,
+        artifact_total_bytes: u64,
+    ) -> Self {
+        let invocation = match index_file {
+            None => GitInvocation::Repository { arguments },
+            Some(owned_index) => GitInvocation::Indexed {
+                index_file: owned_index,
+                arguments,
+            },
+        };
+        Self {
+            invocation,
+            request,
+            child,
+            artifact_total_bytes,
+        }
+    }
+
+    /// The exact logical Git argument vector.
+    #[inline]
+    #[must_use]
+    pub fn arguments(&self) -> &[String] {
+        self.invocation.arguments()
+    }
+
+    /// The invocation-owned index path, only for indexed dispatch.
+    #[inline]
+    #[must_use]
+    pub fn index_file(&self) -> Option<&Path> {
+        self.invocation.index_file()
+    }
+
+    /// The exact bounded artifact request admitted for this Git child.
+    #[inline]
+    #[must_use]
+    pub const fn request(&self) -> &ArtifactRequest {
+        &self.request
+    }
+
+    /// The naturally successful child's bounded result.
+    #[inline]
+    #[must_use]
+    pub const fn child(&self) -> &ChildResult {
+        &self.child
+    }
+
+    /// The complete standard-output byte count proven by the artifact seam.
+    #[inline]
+    #[must_use]
+    pub const fn artifact_total_bytes(&self) -> u64 {
+        self.artifact_total_bytes
+    }
+}
+
 impl GitCompletedFailure {
     /// Builds one deterministic completed-projection carrier for pipeline
     /// presentation tests without exposing production construction authority.
@@ -663,6 +743,26 @@ struct CompletedGitEvidence {
 }
 
 impl CompletedGitEvidence {
+    /// Projects one cloneable successful carrier without exposing its
+    /// constructor.
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::single_call_fn,
+        reason = "the named projection makes successful-child construction auditable at its sole owner"
+    )]
+    fn succeeded(&self) -> Option<GitCompletedSuccess> {
+        match self.child.completion {
+            ProcessCompletion::Succeeded => Some(GitCompletedSuccess {
+                invocation: self.invocation.clone(),
+                request: self.request.clone(),
+                child: self.child.clone(),
+                artifact_total_bytes: self.artifact_total_bytes,
+            }),
+            ProcessCompletion::Failed { .. } => None,
+        }
+    }
+
     /// Attaches the exact later refusal without exposing a public constructor.
     #[inline]
     #[must_use]
@@ -942,6 +1042,14 @@ pub trait Runner: fmt::Debug {
     #[inline]
     fn observe_completed(&self, _cause: GitProjectionCause) {}
 
+    /// Clones the exact most recent successful owned Git child, when this
+    /// runner is bound to source-authored artifact evidence.
+    #[inline]
+    #[must_use]
+    fn completed_success(&self) -> Option<GitCompletedSuccess> {
+        None
+    }
+
     /// Discards any completed child before entering an unrelated fallible
     /// boundary that cannot legitimately project that child.
     #[inline]
@@ -1116,6 +1224,14 @@ impl Runner for CancellableRunner<'_> {
         if let Some(evidence) = self.completed.borrow_mut().take() {
             *self.observed.borrow_mut() = Some(evidence.refused(cause));
         }
+    }
+
+    #[inline]
+    fn completed_success(&self) -> Option<GitCompletedSuccess> {
+        self.completed
+            .borrow()
+            .as_ref()
+            .and_then(CompletedGitEvidence::succeeded)
     }
 
     #[inline]
@@ -2174,7 +2290,7 @@ mod tests {
     mod run_cancellable {
         use super::super::{
             CancellableRunner, GitCancellation, GitCancellationFailure, GitCompletedFailure,
-            GitInvocation, GitProjectionCause, Runner, output,
+            GitCompletedSuccess, GitInvocation, GitProjectionCause, Runner, output,
         };
         #[cfg(unix)]
         use super::super::{OUTPUT_LIMIT_BYTES, OwnedRootIdentity, ProcessRunner};
@@ -2574,6 +2690,94 @@ mod tests {
                     .count(),
                 1
             );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn projects_the_exact_successful_completed_child_without_construction_authority() {
+            let linear = Linear::build().expect("the scenario must build");
+            let (_artifact_root, process) = configured_runner(&linear);
+            let cancellation = Cancellation::new();
+            let runner = CancellableRunner::new(&process, &cancellation);
+
+            let completion = runner
+                .run(&["status", "--short"])
+                .expect("the successful Git child must complete");
+            let acquisition = runner
+                .completed_success()
+                .expect("the runner must project its exact successful child");
+
+            assert_eq!(
+                completion,
+                Completion::Succeeded {
+                    stdout: String::new()
+                }
+            );
+            assert_eq!(acquisition.arguments(), ["status", "--short"]);
+            assert!(acquisition.index_file().is_none());
+            assert_eq!(acquisition.request().child().program, "git");
+            let expected_child_arguments = [
+                "-C".to_owned(),
+                linear.repo.path().to_string_lossy().into_owned(),
+                "status".to_owned(),
+                "--short".to_owned(),
+            ];
+            assert_eq!(
+                acquisition.request().child().arguments,
+                expected_child_arguments
+            );
+            assert_eq!(acquisition.child().completion, ChildCompletion::Succeeded);
+            assert_eq!(acquisition.artifact_total_bytes(), 0);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn success_carrier_retains_an_indexed_invocation() {
+            let linear = Linear::build().expect("the scenario must build");
+            let (_artifact_root, process) = configured_runner(&linear);
+            let cancellation = Cancellation::new();
+            let runner = CancellableRunner::new(&process, &cancellation);
+            runner
+                .run(&["status", "--short"])
+                .expect("the successful fixture child must complete");
+            let observed = runner
+                .completed_success()
+                .expect("the successful fixture child must retain evidence");
+            let index_file = PathBuf::from("/owned/index");
+
+            let indexed = GitCompletedSuccess::for_test(
+                Some(index_file.clone()),
+                observed.arguments().to_vec(),
+                observed.request().clone(),
+                observed.child().clone(),
+                observed.artifact_total_bytes(),
+            );
+
+            assert_eq!(indexed.index_file(), Some(index_file.as_path()));
+            assert_eq!(indexed.arguments(), observed.arguments());
+            assert_eq!(indexed.request(), observed.request());
+            assert_eq!(indexed.child(), observed.child());
+            assert_eq!(
+                indexed.artifact_total_bytes(),
+                observed.artifact_total_bytes()
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn does_not_project_an_unsuccessful_completed_child_as_success() {
+            let linear = Linear::build().expect("the scenario must build");
+            let (_artifact_root, process) = configured_runner(&linear);
+            let cancellation = Cancellation::new();
+            let runner = CancellableRunner::new(&process, &cancellation);
+
+            let completion = runner
+                .run(&["-c", "alias.refuse=!exit 23", "refuse"])
+                .expect("the unsuccessful Git child must complete naturally");
+            let acquisition = runner.completed_success();
+
+            assert!(matches!(completion, Completion::Refused { .. }));
+            assert_eq!(acquisition, None);
         }
 
         #[cfg(unix)]

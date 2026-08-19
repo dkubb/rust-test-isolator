@@ -39,7 +39,9 @@
 
 use crate::discover::targets::{SourceReadError, Sources};
 use crate::failure::FailureClass;
-use crate::git::command::{self, GitProjectionCause, Runner, output, verbatim};
+use crate::git::command::{
+    self, GitCompletedSuccess, GitProjectionCause, Runner, output, verbatim,
+};
 use crate::model::repository::{ObjectId, RepositoryPath};
 use alloc::collections::BTreeMap;
 use core::cell::RefCell;
@@ -133,6 +135,167 @@ impl From<Error> for SourceReadError {
     }
 }
 
+/// One source value constructively paired with the exact path and successful
+/// Git child that acquired it, when the runner owns completed-child evidence.
+///
+/// The two variants make present bytes and proven absence disjoint. Production
+/// construction remains inside this module, so a caller cannot attach an
+/// unrelated successful child to arbitrary source bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcquiredSource {
+    /// The exact canonical path read from the source tree.
+    path: RepositoryPath,
+    /// The mutually exclusive present and absent acquisition states.
+    state: AcquiredSourceState,
+}
+
+/// The closed set of successful source-acquisition outcomes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AcquiredSourceState {
+    /// Git proved and returned one UTF-8 blob.
+    Present {
+        /// The exact source bytes interpreted as UTF-8.
+        text: String,
+        /// Exact successful Git evidence, when the runner owns it.
+        git: Option<GitCompletedSuccess>,
+    },
+    /// Git proved the exact path absent from the tree.
+    Absent {
+        /// Exact successful Git evidence, when the runner owns it.
+        git: Option<GitCompletedSuccess>,
+    },
+}
+
+impl AcquiredSource {
+    /// The exact canonical path whose source state was acquired.
+    #[inline]
+    #[must_use]
+    pub const fn path(&self) -> &RepositoryPath {
+        &self.path
+    }
+
+    /// The acquired UTF-8 source, or `None` for proven absence.
+    #[inline]
+    #[must_use]
+    pub fn text(&self) -> Option<&str> {
+        match &self.state {
+            AcquiredSourceState::Present { text, .. } => Some(text),
+            AcquiredSourceState::Absent { .. } => None,
+        }
+    }
+
+    /// The exact successful Git child that acquired this state, when owned.
+    #[inline]
+    #[must_use]
+    pub const fn git(&self) -> Option<&GitCompletedSuccess> {
+        match &self.state {
+            AcquiredSourceState::Present { git, .. } | AcquiredSourceState::Absent { git } => {
+                git.as_ref()
+            }
+        }
+    }
+
+    /// Consumes this acquisition into its source bytes or proven absence.
+    #[inline]
+    #[must_use]
+    pub fn into_text(self) -> Option<String> {
+        match self.state {
+            AcquiredSourceState::Present { text, .. } => Some(text),
+            AcquiredSourceState::Absent { .. } => None,
+        }
+    }
+
+    /// Adapts an unobserved source seam without granting Git-evidence
+    /// construction authority.
+    #[inline]
+    #[must_use]
+    pub(crate) fn unobserved(path: RepositoryPath, text: Option<String>) -> Self {
+        match text {
+            Some(source) => Self::present(path, source, None),
+            None => Self::absent(path, None),
+        }
+    }
+
+    /// Builds one path-specific observed acquisition for pipeline-owner tests
+    /// without exposing production construction authority.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn observed_for_test(
+        path: RepositoryPath,
+        text: Option<String>,
+        git: GitCompletedSuccess,
+    ) -> Self {
+        match text {
+            Some(source) => Self::present(path, source, Some(git)),
+            None => Self::absent(path, Some(git)),
+        }
+    }
+
+    /// Attaches one later projection refusal to this exact acquisition.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn refused<Cause>(self, cause: Cause) -> SourceProjectionFailure<Cause> {
+        SourceProjectionFailure {
+            acquisition: self,
+            cause,
+        }
+    }
+
+    /// Constructs one source blob from its acquisition boundary.
+    #[inline]
+    #[must_use]
+    const fn present(path: RepositoryPath, text: String, git: Option<GitCompletedSuccess>) -> Self {
+        Self {
+            path,
+            state: AcquiredSourceState::Present { text, git },
+        }
+    }
+
+    /// Constructs one proven absence from its acquisition boundary.
+    #[inline]
+    #[must_use]
+    const fn absent(path: RepositoryPath, git: Option<GitCompletedSuccess>) -> Self {
+        Self {
+            path,
+            state: AcquiredSourceState::Absent { git },
+        }
+    }
+}
+
+/// One later source projection refusal paired with the exact acquisition that
+/// supplied its path and bytes or proven absence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceProjectionFailure<Cause> {
+    /// The exact successful source acquisition.
+    acquisition: AcquiredSource,
+    /// The later source-owned projection refusal.
+    cause: Cause,
+}
+
+impl<Cause> SourceProjectionFailure<Cause> {
+    /// The exact path-specific acquisition rejected by the projection.
+    #[inline]
+    #[must_use]
+    pub const fn acquisition(&self) -> &AcquiredSource {
+        &self.acquisition
+    }
+
+    /// The exact later projection cause.
+    #[inline]
+    #[must_use]
+    pub const fn cause(&self) -> &Cause {
+        &self.cause
+    }
+
+    /// Separates the exact acquisition from its later refusal.
+    #[inline]
+    #[must_use]
+    pub fn into_parts(self) -> (AcquiredSource, Cause) {
+        (self.acquisition, self.cause)
+    }
+}
+
 /// The vector that proves whether one exact path exists in a tree and, when
 /// present, names its blob without treating a failed read as absence.
 #[inline]
@@ -179,22 +342,36 @@ pub fn read(
     tree: ObjectId,
     path: &RepositoryPath,
 ) -> Result<Option<String>, Error> {
-    let result = output(runner, &ls_tree(tree, path))
-        .map_err(Error::from)
-        .and_then(|listing| listed_blob(&listing, path))
-        .and_then(|blob| {
-            blob.map_or(Ok(None), |identity| {
-                verbatim(runner, &cat_blob(identity))
-                    .map_err(Error::from)
-                    .and_then(|source| {
-                        source.ok_or_else(|| Error::Disappeared {
-                            path: path.clone(),
-                            blob: identity,
-                        })
-                    })
-                    .map(Some)
-            })
-        });
+    acquire(runner, tree, path).map(AcquiredSource::into_text)
+}
+
+/// Acquires one path's present UTF-8 bytes or proven absence together with
+/// the exact successful Git child that supplied that state, when owned.
+///
+/// # Errors
+///
+/// Returns a typed failure when Git cannot locate or read the object, or when
+/// a successful listing lies outside the accepted machine-readable grammar.
+#[inline]
+pub fn acquire(
+    runner: &dyn Runner,
+    tree: ObjectId,
+    path: &RepositoryPath,
+) -> Result<AcquiredSource, Error> {
+    let result = (|| {
+        let listing = output(runner, &ls_tree(tree, path)).map_err(Error::from)?;
+        let listing_git = runner.completed_success();
+        let Some(identity) = listed_blob(&listing, path)? else {
+            return Ok(AcquiredSource::absent(path.clone(), listing_git));
+        };
+        let source = verbatim(runner, &cat_blob(identity)).map_err(Error::from)?;
+        let blob_git = runner.completed_success();
+        let text = source.ok_or_else(|| Error::Disappeared {
+            path: path.clone(),
+            blob: identity,
+        })?;
+        Ok(AcquiredSource::present(path.clone(), text, blob_git))
+    })();
     observed(runner, result)
 }
 
@@ -257,7 +434,7 @@ fn observed<Value>(runner: &dyn Runner, result: Result<Value, Error>) -> Result<
 }
 
 /// One exact cached tree-path outcome.
-type CachedSource = Result<Option<String>, Error>;
+type CachedSource = Result<AcquiredSource, Error>;
 
 /// Every exact tree-path source observation retained for this invocation.
 type SourceCache = RefCell<BTreeMap<(ObjectId, RepositoryPath), CachedSource>>;
@@ -302,17 +479,37 @@ impl<'runner> TreeSources<'runner> {
     /// Returns the exact cached or newly observed source-read refusal.
     #[inline]
     pub fn after_source(&self, path: &RepositoryPath) -> Result<Option<String>, Error> {
+        self.after_acquisition(path).map(AcquiredSource::into_text)
+    }
+
+    /// The exact cached or newly acquired historical source state.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact cached or newly observed source-read refusal.
+    #[inline]
+    pub fn before_acquisition(&self, path: &RepositoryPath) -> Result<AcquiredSource, Error> {
+        self.cached(self.before, path)
+    }
+
+    /// The exact cached or newly acquired current source state.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact cached or newly observed source-read refusal.
+    #[inline]
+    pub fn after_acquisition(&self, path: &RepositoryPath) -> Result<AcquiredSource, Error> {
         self.cached(self.after, path)
     }
 
     /// Reads or reuses one exact tree-path result without weakening cached
     /// absence or refusal into another state.
-    fn cached(&self, tree: ObjectId, path: &RepositoryPath) -> Result<Option<String>, Error> {
+    fn cached(&self, tree: ObjectId, path: &RepositoryPath) -> Result<AcquiredSource, Error> {
         let key = (tree, path.clone());
         if let Some(captured) = self.cache.borrow().get(&key) {
             return captured.clone();
         }
-        let captured = read(self.runner, tree, path);
+        let captured = acquire(self.runner, tree, path);
         self.cache.borrow_mut().insert(key, captured.clone());
         captured
     }
@@ -321,13 +518,26 @@ impl<'runner> TreeSources<'runner> {
 impl Sources for TreeSources<'_> {
     #[inline]
     fn before(&self, path: &RepositoryPath) -> Result<Option<String>, SourceReadError> {
-        self.cached(self.before, path)
+        self.before_acquisition(path)
+            .map(AcquiredSource::into_text)
             .map_err(SourceReadError::from)
     }
 
     #[inline]
     fn after(&self, path: &RepositoryPath) -> Result<Option<String>, SourceReadError> {
-        self.cached(self.after, path).map_err(SourceReadError::from)
+        self.after_acquisition(path)
+            .map(AcquiredSource::into_text)
+            .map_err(SourceReadError::from)
+    }
+
+    #[inline]
+    fn acquire_before(&self, path: &RepositoryPath) -> Result<AcquiredSource, SourceReadError> {
+        self.before_acquisition(path).map_err(SourceReadError::from)
+    }
+
+    #[inline]
+    fn acquire_after(&self, path: &RepositoryPath) -> Result<AcquiredSource, SourceReadError> {
+        self.after_acquisition(path).map_err(SourceReadError::from)
     }
 }
 
@@ -423,21 +633,56 @@ mod tests {
     }
 
     mod read_boundary {
-        use super::super::{Error, TreeSources, cat_blob, cat_file, listed_blob, ls_tree, read};
-        use crate::discover::targets::SourceReadError;
+        use super::super::{
+            AcquiredSource, Error, TreeSources, cat_blob, cat_file, listed_blob, ls_tree, read,
+        };
+        use crate::discover::targets::{SourceReadError, Sources as _};
         use crate::failure::FailureClass;
-        use crate::git::command::{Completion, Error as CommandError, Runner};
+        use crate::git::command::{Completion, Error as CommandError, GitCompletedSuccess, Runner};
         use crate::git::snapshot::object_id;
         use crate::model::repository::{ObjectId, RepositoryPath};
         use alloc::collections::VecDeque;
         use core::cell::RefCell;
         use core::error::Error as _;
         use core::num::NonZeroI32;
+        #[cfg(unix)]
+        use core::num::NonZeroU64;
         use proptest::prelude::*;
+        #[cfg(unix)]
+        use std::fs;
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt as _;
         use std::path::Path;
+        #[cfg(unix)]
+        use std::path::PathBuf;
+        #[cfg(unix)]
+        use tempfile::tempdir;
+
+        #[cfg(unix)]
+        use crate::model::repository::AbsolutePath;
+        #[cfg(unix)]
+        use crate::model::task::{Capture, Observation};
+        #[cfg(unix)]
+        use crate::process::{
+            ChildRequest, ChildResult, Completion as ChildCompletion, ProcessArtifactExecutor,
+            StdoutCapture,
+        };
 
         #[derive(Debug)]
         struct Answers(RefCell<VecDeque<Result<Completion, CommandError>>>);
+
+        /// A successful fixed reader whose current completed-child evidence
+        /// follows the exact dispatched answer.
+        #[cfg(unix)]
+        #[derive(Debug)]
+        struct EvidenceAnswers {
+            /// Every ordinary Git completion and its exact successful carrier.
+            answers: RefCell<VecDeque<(Completion, GitCompletedSuccess)>>,
+            /// The exact ordinary call ledger.
+            calls: RefCell<Vec<Vec<String>>>,
+            /// The last naturally successful child.
+            completed: RefCell<Option<GitCompletedSuccess>>,
+        }
 
         #[expect(
             clippy::missing_trait_methods,
@@ -463,6 +708,44 @@ mod tests {
             }
         }
 
+        #[cfg(unix)]
+        #[expect(
+            clippy::missing_trait_methods,
+            reason = "the evidence reader intentionally uses the runner's cancellable defaults"
+        )]
+        impl Runner for EvidenceAnswers {
+            fn run(&self, arguments: &[&str]) -> Result<Completion, CommandError> {
+                self.calls.borrow_mut().push(
+                    arguments
+                        .iter()
+                        .map(|argument| (*argument).to_owned())
+                        .collect(),
+                );
+                let (completion, evidence) = self
+                    .answers
+                    .borrow_mut()
+                    .pop_front()
+                    .expect("each Git call must have an evidenced answer");
+                *self.completed.borrow_mut() = Some(evidence);
+                Ok(completion)
+            }
+
+            fn run_with_index(
+                &self,
+                _index_file: &Path,
+                _arguments: &[&str],
+            ) -> Result<Completion, CommandError> {
+                Err(CommandError::Spawn {
+                    arguments: vec!["unexpected-indexed-source-read".to_owned()],
+                    detail: "source reads never use an index".to_owned(),
+                })
+            }
+
+            fn completed_success(&self) -> Option<GitCompletedSuccess> {
+                self.completed.borrow().clone()
+            }
+        }
+
         fn tree() -> ObjectId {
             object_id("1111111111111111111111111111111111111111", "tree")
                 .expect("the fixture tree must parse")
@@ -475,6 +758,59 @@ mod tests {
         fn blob() -> ObjectId {
             object_id("2222222222222222222222222222222222222222", "blob")
                 .expect("the fixture blob must parse")
+        }
+
+        #[cfg(unix)]
+        fn current_blob() -> ObjectId {
+            object_id("4444444444444444444444444444444444444444", "blob")
+                .expect("the current fixture blob must parse")
+        }
+
+        #[cfg(unix)]
+        fn other_tree() -> ObjectId {
+            object_id("3333333333333333333333333333333333333333", "tree")
+                .expect("the fixture tree must parse")
+        }
+
+        /// One deterministic exact successful Git-child carrier.
+        #[cfg(unix)]
+        fn completed(arguments: Vec<String>, artifact_total_bytes: u64) -> GitCompletedSuccess {
+            let directory = tempdir().expect("the artifact authority must exist");
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                .expect("the artifact authority must be owner-only");
+            let root = AbsolutePath::parse(
+                directory
+                    .path()
+                    .to_str()
+                    .expect("the artifact authority path must be UTF-8"),
+            )
+            .expect("the artifact authority path must parse");
+            let limit = NonZeroU64::new(1024).expect("the artifact limit must be nonzero");
+            let executor =
+                ProcessArtifactExecutor::new(root, limit).expect("the artifact root must open");
+            let output =
+                RepositoryPath::parse("git/stdout").expect("the artifact output path must parse");
+            let request = executor.request(
+                ChildRequest {
+                    program: "git".to_owned(),
+                    arguments: arguments.clone(),
+                    directory: PathBuf::from("/workspace"),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                },
+                output,
+                limit,
+            );
+            GitCompletedSuccess::for_test(
+                None,
+                arguments,
+                request,
+                ChildResult {
+                    completion: ChildCompletion::Succeeded,
+                    observation: Observation::captured(Capture::empty(), Capture::empty()),
+                },
+                artifact_total_bytes,
+            )
         }
 
         fn success(stdout: &str) -> Completion {
@@ -516,6 +852,43 @@ mod tests {
         }
 
         #[test]
+        fn source_projection_separates_its_exact_acquisition_and_cause() {
+            let acquisition = AcquiredSource::unobserved(path(), Some("fn value() {}".to_owned()));
+
+            let projection = acquisition.clone().refused("did not parse");
+            let observed = (
+                projection.acquisition().clone(),
+                *projection.cause(),
+                projection.into_parts(),
+            );
+
+            assert_eq!(
+                observed,
+                (
+                    acquisition.clone(),
+                    "did not parse",
+                    (acquisition, "did not parse"),
+                )
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn observed_absence_retains_its_exact_successful_listing() {
+            let arguments = ls_tree(tree(), &path()).to_vec();
+            let evidence = completed(arguments.clone(), 0);
+
+            let acquisition = AcquiredSource::observed_for_test(path(), None, evidence);
+
+            assert_eq!(acquisition.path(), &path());
+            assert_eq!(acquisition.text(), None);
+            assert_eq!(
+                acquisition.git().map(GitCompletedSuccess::arguments),
+                Some(arguments.as_slice())
+            );
+        }
+
+        #[test]
         fn distinguishes_a_proven_absence_from_an_operational_listing_failure() {
             let absent = Answers(RefCell::new(vec![Ok(success(""))].into()));
             let failed = Answers(RefCell::new(
@@ -546,6 +919,44 @@ mod tests {
                 adapted.to_string(),
                 "git ls-tree could not run: git unavailable"
             );
+        }
+
+        #[test]
+        fn propagates_a_malformed_listing_from_the_acquisition_boundary() {
+            let runner = Answers(RefCell::new(
+                vec![Ok(success("100644 blob unterminated"))].into(),
+            ));
+
+            let error = read(&runner, tree(), &path())
+                .expect_err("a malformed successful listing must refuse acquisition");
+
+            assert_eq!(
+                error,
+                Error::Listing {
+                    path: path(),
+                    detail: "the entry is not NUL terminated".to_owned(),
+                }
+            );
+        }
+
+        #[test]
+        fn propagates_an_operational_blob_read_failure() {
+            let listing = concat!(
+                "100644 blob 2222222222222222222222222222222222222222\t",
+                "src/lib.rs\0"
+            );
+            let failure = CommandError::Spawn {
+                arguments: cat_blob(blob()).to_vec(),
+                detail: "blob reader unavailable".to_owned(),
+            };
+            let runner = Answers(RefCell::new(
+                vec![Ok(success(listing)), Err(failure.clone())].into(),
+            ));
+
+            let error = read(&runner, tree(), &path())
+                .expect_err("an operational blob failure must refuse acquisition");
+
+            assert_eq!(error, Error::Git { source: failure });
         }
 
         #[test]
@@ -622,6 +1033,139 @@ mod tests {
             assert!(present_runner.0.borrow().is_empty());
             assert!(absent_runner.0.borrow().is_empty());
             assert!(failed_runner.0.borrow().is_empty());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn cached_historical_source_keeps_its_own_successful_child_after_current_reads() {
+            let historical_listing_text = concat!(
+                "100644 blob 2222222222222222222222222222222222222222\t",
+                "src/lib.rs\0"
+            );
+            let current_listing_text = concat!(
+                "100644 blob 4444444444444444444444444444444444444444\t",
+                "src/lib.rs\0"
+            );
+            let historical_text = "fn historical() {}\n";
+            let current_text = "fn current() {}\n";
+            let historical_listing = ls_tree(tree(), &path()).to_vec();
+            let current_listing = ls_tree(other_tree(), &path()).to_vec();
+            let historical_blob_arguments = cat_blob(blob()).to_vec();
+            let current_blob_arguments = cat_blob(current_blob()).to_vec();
+            let runner = EvidenceAnswers {
+                answers: RefCell::new(
+                    vec![
+                        (
+                            success(historical_listing_text),
+                            completed(
+                                historical_listing.clone(),
+                                u64::try_from(historical_listing_text.len())
+                                    .expect("the historical listing length must fit"),
+                            ),
+                        ),
+                        (
+                            success(historical_text),
+                            completed(
+                                historical_blob_arguments.clone(),
+                                u64::try_from(historical_text.len())
+                                    .expect("the historical source length must fit"),
+                            ),
+                        ),
+                        (
+                            success(current_listing_text),
+                            completed(
+                                current_listing.clone(),
+                                u64::try_from(current_listing_text.len())
+                                    .expect("the current listing length must fit"),
+                            ),
+                        ),
+                        (
+                            success(current_text),
+                            completed(
+                                current_blob_arguments.clone(),
+                                u64::try_from(current_text.len())
+                                    .expect("the current source length must fit"),
+                            ),
+                        ),
+                    ]
+                    .into(),
+                ),
+                calls: RefCell::new(Vec::new()),
+                completed: RefCell::new(None),
+            };
+            let sources = TreeSources::new(&runner, tree(), other_tree());
+
+            let historical = sources
+                .before_acquisition(&path())
+                .expect("the historical source must acquire");
+            let current = sources
+                .acquire_after(&path())
+                .expect("the current source must acquire");
+            let cached_historical = sources
+                .acquire_before(&path())
+                .expect("the historical source must reuse its cache");
+
+            assert_eq!(cached_historical, historical);
+            assert_eq!(historical.path(), &path());
+            assert_eq!(historical.text(), Some(historical_text));
+            assert_eq!(
+                historical
+                    .git()
+                    .expect("the historical acquisition must retain Git")
+                    .arguments(),
+                historical_blob_arguments
+            );
+            assert_eq!(current.path(), &path());
+            assert_eq!(current.text(), Some(current_text));
+            assert_eq!(
+                current
+                    .git()
+                    .expect("the current acquisition must retain Git")
+                    .artifact_total_bytes(),
+                u64::try_from(current_text.len()).expect("the current source length must fit")
+            );
+            assert_eq!(
+                *runner.calls.borrow(),
+                vec![
+                    historical_listing,
+                    historical_blob_arguments,
+                    current_listing,
+                    current_blob_arguments,
+                ]
+            );
+            assert!(runner.answers.borrow().is_empty());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn cached_absence_keeps_the_exact_successful_listing_child() {
+            let arguments = ls_tree(tree(), &path()).to_vec();
+            let runner = EvidenceAnswers {
+                answers: RefCell::new(vec![(success(""), completed(arguments.clone(), 0))].into()),
+                calls: RefCell::new(Vec::new()),
+                completed: RefCell::new(None),
+            };
+            let sources = TreeSources::new(&runner, tree(), other_tree());
+
+            let absence = sources
+                .before_acquisition(&path())
+                .expect("the exact path must be proven absent");
+            let cached = sources
+                .before_acquisition(&path())
+                .expect("the absence must reuse its cache");
+
+            assert_eq!(cached, absence);
+            assert_eq!(absence.path(), &path());
+            assert_eq!(absence.text(), None);
+            assert_eq!(
+                absence
+                    .git()
+                    .expect("proven absence must retain its listing child")
+                    .arguments(),
+                arguments
+            );
+            assert_eq!(*runner.calls.borrow(), vec![arguments]);
+            assert!(runner.answers.borrow().is_empty());
         }
 
         #[test]

@@ -470,6 +470,8 @@ pub(crate) enum PlanlessChildStage {
     Metadata,
     /// One required tool or platform probe.
     Probe,
+    /// Contract mapping projected one completed test inventory.
+    ContractMapping,
 }
 
 impl PlanlessChildStage {
@@ -480,6 +482,7 @@ impl PlanlessChildStage {
         match self {
             Self::Metadata => PlanlessStage::Metadata,
             Self::Probe => PlanlessStage::Probe,
+            Self::ContractMapping => PlanlessStage::ContractMapping,
         }
     }
 
@@ -487,8 +490,8 @@ impl PlanlessChildStage {
     #[cfg(test)]
     #[inline]
     #[must_use]
-    const fn every() -> [Self; 2] {
-        [Self::Metadata, Self::Probe]
+    const fn every() -> [Self; 3] {
+        [Self::Metadata, Self::Probe, Self::ContractMapping]
     }
 }
 
@@ -3441,11 +3444,22 @@ mod tests {
 
         #[test]
         fn projects_each_child_stage_into_the_public_stage_domain() {
-            let stages = [PlanlessChildStage::Metadata, PlanlessChildStage::Probe];
+            let stages = [
+                PlanlessChildStage::Metadata,
+                PlanlessChildStage::Probe,
+                PlanlessChildStage::ContractMapping,
+            ];
 
             let projected = stages.map(PlanlessChildStage::child_planless_stage);
 
-            assert_eq!(projected, [PlanlessStage::Metadata, PlanlessStage::Probe]);
+            assert_eq!(
+                projected,
+                [
+                    PlanlessStage::Metadata,
+                    PlanlessStage::Probe,
+                    PlanlessStage::ContractMapping,
+                ]
+            );
         }
     }
 
@@ -3600,9 +3614,20 @@ mod tests {
 
             assert_eq!(
                 stages,
-                [PlanlessChildStage::Metadata, PlanlessChildStage::Probe]
+                [
+                    PlanlessChildStage::Metadata,
+                    PlanlessChildStage::Probe,
+                    PlanlessChildStage::ContractMapping,
+                ]
             );
-            assert_eq!(projected, [PlanlessStage::Metadata, PlanlessStage::Probe]);
+            assert_eq!(
+                projected,
+                [
+                    PlanlessStage::Metadata,
+                    PlanlessStage::Probe,
+                    PlanlessStage::ContractMapping,
+                ]
+            );
         }
 
         #[test]
@@ -6709,14 +6734,13 @@ mod proptests {
         proptest! {
             #[test]
             fn retains_every_generated_stage_and_detail(
-                probe in any::<bool>(),
+                stage in prop_oneof![
+                    Just(PlanlessChildStage::Metadata),
+                    Just(PlanlessChildStage::Probe),
+                    Just(PlanlessChildStage::ContractMapping),
+                ],
                 detail in "[a-z]{1,24}",
             ) {
-                let stage = if probe {
-                    PlanlessChildStage::Probe
-                } else {
-                    PlanlessChildStage::Metadata
-                };
                 let failure = PlanlessFailure::child_refusal(
                     stage,
                     ChildRequest {
@@ -6753,14 +6777,13 @@ mod proptests {
         proptest! {
             #[test]
             fn renders_every_generated_child_refusal(
-                probe in any::<bool>(),
+                stage in prop_oneof![
+                    Just(PlanlessChildStage::Metadata),
+                    Just(PlanlessChildStage::Probe),
+                    Just(PlanlessChildStage::ContractMapping),
+                ],
                 detail in "[a-z]{1,24}",
             ) {
-                let stage = if probe {
-                    PlanlessChildStage::Probe
-                } else {
-                    PlanlessChildStage::Metadata
-                };
                 let request = ChildRequest {
                     program: "cargo".to_owned(),
                     arguments: vec!["--version".to_owned()],
@@ -6787,7 +6810,11 @@ mod proptests {
                     &detail,
                     child,
                 ));
-                let expected_stage = if probe { "probe" } else { "metadata" };
+                let expected_stage = match stage {
+                    PlanlessChildStage::Metadata => "metadata",
+                    PlanlessChildStage::Probe => "probe",
+                    PlanlessChildStage::ContractMapping => "contract_mapping",
+                };
                 let stage_fragment = format!("\"stage\":\"{expected_stage}\"");
                 let detail_fragment = format!("\"detail\":\"{detail}\"");
                 let direct_rendered = direct.render();

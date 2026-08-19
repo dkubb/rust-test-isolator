@@ -69,6 +69,7 @@ use crate::discover::classify::{self, Outcome, Skipped, classify};
 use crate::discover::history::{self, map};
 use crate::discover::spans::{self, FileIndex, IndexedFunction};
 use crate::failure::FailureClass;
+use crate::git::blob::{AcquiredSource, SourceProjectionFailure};
 use crate::model::function::{
     self, ExplicitInputs, FunctionKey, PackageName, TargetFunction, TargetSet, Visibility,
 };
@@ -95,6 +96,11 @@ pub enum Error {
     SourceRead {
         /// The exact source-boundary refusal.
         source: SourceReadError,
+    },
+    /// A successful path-specific source acquisition was rejected later.
+    SourceProjection {
+        /// The exact acquisition and later discovery refusal.
+        source: Box<SourceProjectionFailure<Self>>,
     },
     /// A change's current side did not classify.
     Classify {
@@ -131,10 +137,31 @@ impl Error {
     pub const fn class(&self) -> FailureClass {
         match self {
             Self::SourceRead { source } => source.class(),
+            Self::SourceProjection { source } => source.cause().class(),
             Self::Classify { source } => source.class(),
             Self::History { source } => source.class(),
             Self::Spans { source } => source.class(),
             Self::Target { .. } | Self::UnconfiguredPackage { .. } => FailureClass::Discovery,
+        }
+    }
+
+    /// Separates an exact path-specific acquisition from its later discovery
+    /// refusal, or returns an ordinary refusal unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns this ordinary refusal unchanged when it has no successful
+    /// source acquisition to separate.
+    #[inline]
+    pub fn into_source_projection(self) -> Result<SourceProjectionFailure<Self>, Self> {
+        match self {
+            Self::SourceProjection { source } => Ok(*source),
+            ordinary @ (Self::SourceRead { .. }
+            | Self::Classify { .. }
+            | Self::History { .. }
+            | Self::Spans { .. }
+            | Self::Target { .. }
+            | Self::UnconfiguredPackage { .. }) => Err(ordinary),
         }
     }
 }
@@ -144,6 +171,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SourceRead { source } => write!(f, "{source}"),
+            Self::SourceProjection { source } => write!(f, "{}", source.cause()),
             Self::Classify { source } => write!(f, "{source}"),
             Self::History { source } => write!(f, "{source}"),
             Self::Spans { source } => write!(f, "{source}"),
@@ -164,6 +192,7 @@ impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::SourceRead { source } => Some(source),
+            Self::SourceProjection { source } => Some(source.cause()),
             Self::Classify { source } => Some(source.as_ref()),
             Self::History { source } => Some(source.as_ref()),
             Self::Spans { source } => Some(source),
@@ -300,6 +329,19 @@ pub trait Sources {
     /// an absent historical path.
     fn before(&self, path: &RepositoryPath) -> Result<Option<String>, SourceReadError>;
 
+    /// The historical source constructively paired with its exact path and
+    /// successful acquisition evidence when the implementation owns it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source-boundary refusal instead of weakening it to
+    /// an absent historical path.
+    #[inline]
+    fn acquire_before(&self, path: &RepositoryPath) -> Result<AcquiredSource, SourceReadError> {
+        self.before(path)
+            .map(|text| AcquiredSource::unobserved(path.clone(), text))
+    }
+
     /// The current text of one path.
     ///
     /// # Errors
@@ -307,6 +349,19 @@ pub trait Sources {
     /// Returns the exact source-boundary refusal instead of weakening it to
     /// an absent current path.
     fn after(&self, path: &RepositoryPath) -> Result<Option<String>, SourceReadError>;
+
+    /// The current source constructively paired with its exact path and
+    /// successful acquisition evidence when the implementation owns it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source-boundary refusal instead of weakening it to
+    /// an absent current path.
+    #[inline]
+    fn acquire_after(&self, path: &RepositoryPath) -> Result<AcquiredSource, SourceReadError> {
+        self.after(path)
+            .map(|text| AcquiredSource::unobserved(path.clone(), text))
+    }
 }
 
 /// Which side of one change selected a target.
@@ -479,6 +534,10 @@ type Recorder<'record> = dyn FnMut(
 
 /// Discovery with an injectable target recorder for invariant-boundary
 /// tests.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the single discovery traversal keeps each path-specific acquisition beside its projection"
+)]
 fn discover_with(
     changes: &ChangeSet,
     index: &ModuleIndex,
@@ -496,10 +555,16 @@ fn discover_with(
         };
         let configuration = configurations.require(&location.target.package)?;
         let after = sources
-            .after(path)
+            .acquire_after(path)
             .map_err(|source| Error::SourceRead { source })?;
-        let outcome = classify(change, index, after.as_deref(), configuration)?;
-        let parsed = current_index(&outcome, change, index, after.as_deref(), configuration)?;
+        let outcome = projected(
+            &after,
+            classify(change, index, after.text(), configuration).map_err(Error::from),
+        )?;
+        let parsed = projected(
+            &after,
+            current_index(&outcome, change, index, after.text(), configuration),
+        )?;
         if let Some(file) = parsed.as_ref() {
             for function in file.functions() {
                 declared.insert(
@@ -532,14 +597,18 @@ fn discover_with(
             None => configuration,
         };
         let before = sources
-            .before(historical_path)
+            .acquire_before(historical_path)
             .map_err(|source| Error::SourceRead { source })?;
-        let historical = map(
-            change,
-            index,
-            before.as_deref(),
-            parsed.as_ref(),
-            before_configuration,
+        let historical = projected(
+            &before,
+            map(
+                change,
+                index,
+                before.text(),
+                parsed.as_ref(),
+                before_configuration,
+            )
+            .map_err(Error::from),
         )?;
         record_skipped(
             &mut skipped,
@@ -583,6 +652,17 @@ fn discover_with(
             .map(|(key, (visibility, explicit_inputs))| (key, visibility, explicit_inputs))
             .collect(),
         skipped,
+    })
+}
+
+/// Attaches one later discovery projection refusal to the exact source
+/// acquisition it rejected.
+fn projected<Value>(
+    acquisition: &AcquiredSource,
+    result: Result<Value, Error>,
+) -> Result<Value, Error> {
+    result.map_err(|cause| Error::SourceProjection {
+        source: Box::new(acquisition.clone().refused(cause)),
     })
 }
 
@@ -687,6 +767,7 @@ mod tests {
     mod boundary_contract {
         use crate::discover::{classify, history, spans, targets};
         use crate::failure::FailureClass;
+        use crate::git::blob::AcquiredSource;
         use crate::model::function::{self, PackageName};
         use crate::model::repository::RepositoryPath;
         use crate::source::config::Configuration;
@@ -715,6 +796,7 @@ mod tests {
                 assert_eq!(error.class(), FailureClass::Discovery);
                 assert_eq!(error.source().is_some(), position < 4);
                 assert!(!error.to_string().is_empty());
+                assert_eq!(error.clone().into_source_projection(), Err(error));
             }
         }
 
@@ -727,6 +809,21 @@ mod tests {
                 targets::Configurations::new(vec![(package.clone(), configuration.clone())]);
 
             assert_eq!(configurations.get(&package), Some(&configuration));
+        }
+
+        #[test]
+        fn source_projection_delegates_its_class_and_error_source_to_the_exact_cause() {
+            let acquisition = AcquiredSource::unobserved(path(), Some("fn value() {}".to_owned()));
+            let cause = targets::Error::UnconfiguredPackage {
+                package: "alpha".to_owned(),
+            };
+            let error = targets::Error::SourceProjection {
+                source: Box::new(acquisition.refused(cause.clone())),
+            };
+
+            let observed = (error.class(), error.source().map(ToString::to_string));
+
+            assert_eq!(observed, (FailureClass::Discovery, Some(cause.to_string())));
         }
 
         proptest! {
@@ -788,6 +885,10 @@ mod tests {
             after_failure: Option<SourceReadError>,
         }
 
+        #[expect(
+            clippy::missing_trait_methods,
+            reason = "the fixture intentionally exercises the default acquisition adapters"
+        )]
         impl Sources for Fixed {
             fn before(
                 &self,
@@ -1005,6 +1106,49 @@ mod tests {
         }
 
         #[test]
+        fn retains_the_exact_malformed_current_source_acquisition() {
+            let change = modified("src/model.rs", vec![hunk(1, 1)]);
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+            let mut sources = both("src/model.rs", "pub fn value() {}");
+            sources
+                .after
+                .insert("src/model.rs".to_owned(), "fn {".to_owned());
+
+            let error = discover(&changes, &targets(), &sources, &configuration())
+                .expect_err("a malformed current source must refuse");
+            let projection = error
+                .into_source_projection()
+                .expect("classification must retain its exact current acquisition");
+
+            assert_eq!(projection.acquisition().path(), &path("src/model.rs"));
+            assert_eq!(projection.acquisition().text(), Some("fn {"));
+            assert!(projection.acquisition().git().is_none());
+            assert!(matches!(projection.cause(), Error::Classify { .. }));
+        }
+
+        #[test]
+        fn retains_the_exact_malformed_historical_source_acquisition() {
+            let current = "pub fn value() {}";
+            let change = modified("src/model.rs", vec![hunk(1, 1)]);
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+            let mut sources = both("src/model.rs", current);
+            sources
+                .before
+                .insert("src/model.rs".to_owned(), "fn {".to_owned());
+
+            let error = discover(&changes, &targets(), &sources, &configuration())
+                .expect_err("a malformed historical source must refuse");
+            let projection = error
+                .into_source_projection()
+                .expect("mapping must retain its exact historical acquisition");
+
+            assert_eq!(projection.acquisition().path(), &path("src/model.rs"));
+            assert_eq!(projection.acquisition().text(), Some("fn {"));
+            assert!(projection.acquisition().git().is_none());
+            assert!(matches!(projection.cause(), Error::History { .. }));
+        }
+
+        #[test]
         fn keeps_every_contributing_change_as_provenance() {
             let text = Assembly::new().with(FREE_FUNCTION).text();
             let change = modified(
@@ -1129,8 +1273,13 @@ mod tests {
 
             let error = discover(&changes, &targets(), &Fixed::default(), &configuration())
                 .expect_err("missing current source must refuse");
+            let projection = error
+                .into_source_projection()
+                .expect("missing current source must retain its acquisition");
 
-            assert!(matches!(error, Error::Classify { .. }));
+            assert_eq!(projection.acquisition().path(), &path("src/model.rs"));
+            assert_eq!(projection.acquisition().text(), None);
+            assert!(matches!(projection.cause(), Error::Classify { .. }));
         }
 
         #[test]
@@ -1144,8 +1293,13 @@ mod tests {
 
             let error = discover(&changes, &targets(), &sources, &configuration())
                 .expect_err("invalid current source must refuse");
+            let projection = error
+                .into_source_projection()
+                .expect("invalid current source must retain its acquisition");
 
-            assert!(matches!(error, Error::Spans { .. }));
+            assert_eq!(projection.acquisition().path(), &path("src/model.rs"));
+            assert_eq!(projection.acquisition().text(), Some("fn {"));
+            assert!(matches!(projection.cause(), Error::Spans { .. }));
         }
 
         #[test]

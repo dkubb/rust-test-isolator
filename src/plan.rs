@@ -71,25 +71,25 @@ use std::collections::BTreeSet;
 pub const TASK_ROOT_DOMAIN: &str = "rust-test-isolator/task-root";
 
 /// The exact coverage-driver report proven by Stage 0.
-const SUPPORTED_COVERAGE_DRIVER: &str = "cargo-llvm-cov 0.8.7";
+pub(crate) const SUPPORTED_COVERAGE_DRIVER: &str = "cargo-llvm-cov 0.8.7";
 
 /// The exact stable compiler report proven by Stage 0.
-const SUPPORTED_COMPILER: &str = "rustc 1.97.0 (2d8144b78 2026-07-07)";
+pub(crate) const SUPPORTED_COMPILER: &str = "rustc 1.97.0 (2d8144b78 2026-07-07)";
 
 /// The exact Cargo report whose resolver and configuration interfaces are used.
 pub(crate) const SUPPORTED_CARGO: &str = "cargo 1.97.0 (c980f4866 2026-06-30)";
 
 /// The exact Cargo selected by the branch-coverage toolchain.
-const SUPPORTED_BRANCH_CARGO: &str = "cargo 1.98.0-nightly (fbb61be30 2026-05-26)";
+pub(crate) const SUPPORTED_BRANCH_CARGO: &str = "cargo 1.98.0-nightly (fbb61be30 2026-05-26)";
 
 /// The exact test runner report proven by Stage 0.
-const SUPPORTED_RUNNER_PROBE: &str = "cargo-nextest 0.9.122 (14513ce84 2026-01-14)";
+pub(crate) const SUPPORTED_RUNNER_PROBE: &str = "cargo-nextest 0.9.122 (14513ce84 2026-01-14)";
 
 /// The exact branch-coverage compiler report proven by Stage 0.
-const SUPPORTED_BRANCH_COMPILER: &str = "rustc 1.98.0-nightly (14210df0e 2026-05-31)";
+pub(crate) const SUPPORTED_BRANCH_COMPILER: &str = "rustc 1.98.0-nightly (14210df0e 2026-05-31)";
 
 /// The exact mutation driver proven by Stage 0.
-const SUPPORTED_MUTATION_DRIVER: &str = "cargo-mutants 27.1.0";
+pub(crate) const SUPPORTED_MUTATION_DRIVER: &str = "cargo-mutants 27.1.0";
 
 /// One failure while planning an invocation.
 #[expect(

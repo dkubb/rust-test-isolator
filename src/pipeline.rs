@@ -55,7 +55,7 @@ use crate::adapters::mutation::{
     self as mutation_adapter, MutationRun, MutationRunner, TaskReport as MutationTaskReport,
 };
 use crate::adapters::nextest::{self, Context};
-use crate::cargo::{ModuleIndex, SourceTarget, configuration, metadata};
+use crate::cargo::{Error as CargoError, ModuleIndex, SourceTarget, configuration, metadata};
 use crate::cli::Mode;
 use crate::contracts::inventory::{self, TestInventory};
 use crate::contracts::map::{self, ContractMap, map_all};
@@ -66,10 +66,10 @@ use crate::evidence::{
     PlanlessStage, Run, RunOptions, RunTermination,
 };
 use crate::failure::{ExitStatus, FailureClass, InputStability};
-use crate::git::blob::TreeSources;
+use crate::git::blob::{AcquiredSource, TreeSources};
 use crate::git::command::{
-    CancellableRunner, GitCancellationFailure, GitCompletedFailure, GitProjectionCause,
-    ProcessRunner, Runner,
+    CancellableRunner, GitCancellationFailure, GitCompletedFailure, GitCompletedSuccess,
+    GitProjectionCause, ProcessRunner, Runner,
 };
 use crate::git::normalize::{self, resolved_change};
 use crate::git::postflight;
@@ -2248,6 +2248,7 @@ fn before_report_child(stage: PlanlessChildStage, failure_source: Error) -> RunF
             match stage {
                 PlanlessChildStage::Metadata => PlanlessStage::Metadata,
                 PlanlessChildStage::Probe => PlanlessStage::Probe,
+                PlanlessChildStage::ContractMapping => PlanlessStage::ContractMapping,
             },
             class,
             &detail,
@@ -2391,6 +2392,54 @@ fn before_report_git_completed_with(
                 stage,
                 invocation,
                 projection,
+                evidence::ArtifactRequestPresentation::new(
+                    request.child().clone(),
+                    output,
+                    request.limit(),
+                ),
+                class,
+                &detail,
+                source.child().clone(),
+                source.artifact_total_bytes(),
+            )
+        });
+    RunFailure::BeforeReport(Box::new(BeforeReportFailure { primary, evidence }))
+}
+
+/// Attaches one path-specific successful Git child to a later source
+/// projection refusal.
+fn before_report_git_source_projection(source: &GitCompletedSuccess, primary: Error) -> RunFailure {
+    before_report_git_source_projection_with(source, primary, AbsolutePath::join)
+}
+
+/// Attaches one path-specific Git acquisition through a bounded artifact
+/// projection.
+fn before_report_git_source_projection_with(
+    source: &GitCompletedSuccess,
+    primary: Error,
+    project: fn(&AbsolutePath, &RepositoryPath) -> Result<AbsolutePath, RepositoryError>,
+) -> RunFailure {
+    let class = primary.class();
+    let detail = primary.to_string();
+    let invocation = source.index_file().map_or_else(
+        || GitInvocationPresentation::Repository {
+            arguments: source.arguments().to_vec(),
+        },
+        |index_file| GitInvocationPresentation::Indexed {
+            index_file: index_file.to_path_buf(),
+            arguments: source.arguments().to_vec(),
+        },
+    );
+    let request = source.request();
+    let evidence = project(request.stdout().root(), request.stdout().relative())
+        .map_err(|path_source| evidence::Error::ArtifactPath {
+            source: path_source,
+        })
+        .map(|output| {
+            PlanlessFailure::git_refusal(
+                PlanlessGitStage::Discovery,
+                invocation,
+                GitProjectionPresentation::SourceRead,
                 evidence::ArtifactRequestPresentation::new(
                     request.child().clone(),
                     output,
@@ -3235,11 +3284,11 @@ struct DiscoveryContext<'invocation> {
 
 /// Returns one source while retaining the first source-reader refusal.
 fn source_or_record(
-    result: Result<Option<String>, targets::SourceReadError>,
+    result: Result<AcquiredSource, targets::SourceReadError>,
     first: &RefCell<Option<targets::SourceReadError>>,
-) -> Option<String> {
+) -> Option<AcquiredSource> {
     match result {
-        Ok(source) => source,
+        Ok(source) => Some(source),
         Err(source) => {
             let mut retained = first.borrow_mut();
             if retained.is_none() {
@@ -3348,10 +3397,10 @@ fn discovered_for_run<'runner>(
     .map_err(before_report_probe)
     .and_then(|configurations| {
         let source_refusal = RefCell::new(None);
-        let indexed = ModuleIndex::from_sources(
+        let indexed = ModuleIndex::from_acquired_sources(
             source_targets,
-            &|path| source_or_record(snapshot.before(path), &source_refusal),
-            &|path| source_or_record(snapshot.after(path), &source_refusal),
+            &|path| source_or_record(snapshot.acquire_before(path), &source_refusal),
+            &|path| source_or_record(snapshot.acquire_after(path), &source_refusal),
             &|package| configurations.get(package),
         );
         if let Some(source) = source_refusal.into_inner() {
@@ -3359,31 +3408,53 @@ fn discovered_for_run<'runner>(
                 targets::Error::SourceRead { source },
             )));
         }
-        let index = indexed.map_err(|source| {
-            before_report_child(
-                PlanlessChildStage::Metadata,
-                Error::Workspace {
-                    source: metadata::Error::Index { source },
-                },
-            )
-        })?;
-        checked_discovery(discover(
-            change.changes(),
-            &index,
-            &snapshot,
-            &configurations,
-        ))
-        .map(|discovery| CapturedDiscovery {
-            discovery,
-            snapshot,
-        })
-        .map_err(before_report_discovery)
+        let index = indexed.map_err(before_report_module_projection)?;
+        discover(change.changes(), &index, &snapshot, &configurations)
+            .map(|discovery| CapturedDiscovery {
+                discovery,
+                snapshot,
+            })
+            .map_err(before_report_target_projection)
     })
 }
 
-/// Preserves one discovery refusal at the pipeline boundary.
-fn checked_discovery(result: Result<Discovery, targets::Error>) -> Result<Discovery, Error> {
-    result.map_err(discovery_error)
+/// Preserves one module-graph refusal with its path-specific Git acquisition.
+fn before_report_module_projection(source: CargoError) -> RunFailure {
+    match source.into_source_projection() {
+        Ok(projection) => {
+            let (acquisition, cause) = projection.into_parts();
+            let primary = Error::Workspace {
+                source: metadata::Error::Index { source: cause },
+            };
+            if let Some(git) = acquisition.git() {
+                before_report_git_source_projection(git, primary)
+            } else {
+                before_report_child(PlanlessChildStage::Metadata, primary)
+            }
+        }
+        Err(ordinary) => before_report_child(
+            PlanlessChildStage::Metadata,
+            Error::Workspace {
+                source: metadata::Error::Index { source: ordinary },
+            },
+        ),
+    }
+}
+
+/// Preserves one changed-source refusal with its path-specific Git acquisition.
+fn before_report_target_projection(source: targets::Error) -> RunFailure {
+    match source.into_source_projection() {
+        Ok(projection) => {
+            let (acquisition, cause) = projection.into_parts();
+            let primary = discovery_error(cause);
+            if let Some(git) = acquisition.git() {
+                before_report_git_source_projection(git, primary)
+            } else {
+                before_report_discovery(primary)
+            }
+        }
+        Err(ordinary) => before_report_discovery(discovery_error(ordinary)),
+    }
 }
 
 /// Adapts one changed-target discovery refusal.
@@ -3632,6 +3703,7 @@ fn compose_mutation_dispatch_for_run(
         executor,
         captured,
         inventory,
+        None,
         cargo,
         workspace,
         request,
@@ -3653,10 +3725,15 @@ fn mutation_from_attempt(attempt: DispatchAttempt) -> Result<MutationDispatch, R
 }
 
 /// Composes mutation while retaining every refusal after plan construction.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the mutation composition retains both parsed inventory and its optional completed-child authority"
+)]
 fn compose_mutation_attempt_for_run(
     executor: ProcessArtifactExecutor,
     captured: &CapturedDiscovery<'_>,
     inventory: &TestInventory,
+    completed_inventory: Option<&CompletedInventory>,
     cargo: CargoExecutionContext<'_>,
     workspace: &AbsolutePath,
     request: &Request,
@@ -3677,7 +3754,10 @@ fn compose_mutation_attempt_for_run(
     }
     let contracts = map_all(&targets, captured.discovery().module_functions(), inventory)
         .map_err(|source| Error::Contracts { source })
-        .map_err(|primary| before_report_refusal(PlanlessStage::ContractMapping, primary))?;
+        .map_err(|primary| match completed_inventory {
+            Some(completed) => completed.contract_refusal(primary),
+            None => before_report_refusal(PlanlessStage::ContractMapping, primary),
+        })?;
     let workspace_text = workspace.to_string();
     let selections = mutation_adapter::acquire_selections_cancellable(
         &executor,
@@ -3838,7 +3918,8 @@ fn mutation_attempt_for_run(
         compose_mutation_attempt_for_run(
             executor,
             captured,
-            &inventory,
+            inventory.inventory(),
+            Some(&inventory),
             cargo,
             workspace,
             request,
@@ -3952,9 +4033,21 @@ where
                 control.cancellation,
             )?;
             let attempt = verified_coverage_for_run(
-                executor, captured, &inventory, cargo, workspace, owned, control,
+                executor,
+                captured,
+                inventory.inventory(),
+                cargo,
+                workspace,
+                owned,
+                control,
             )
-            .map_err(before_report_mode)?;
+            .map_err(|primary| {
+                if matches!(&primary, Error::Contracts { .. }) {
+                    inventory.contract_refusal(primary)
+                } else {
+                    before_report_mode(primary)
+                }
+            })?;
             ModeAttempt::new(snapshot, attempt).map_err(RunFailure::from)
         }
         Mode::Mutation => mutation_attempt_for_run(
@@ -4029,11 +4122,17 @@ where
             directory,
             owned,
             discovery,
-            &inventory,
+            inventory.inventory(),
             cargo,
             RunControl::new(request, cancellation),
         )
-        .map_err(before_report_mode)
+        .map_err(|primary| {
+            if matches!(&primary, Error::Contracts { .. }) {
+                inventory.contract_refusal(primary)
+            } else {
+                before_report_mode(primary)
+            }
+        })
     })
 }
 
@@ -4303,6 +4402,36 @@ fn inventory_request(
     }
 }
 
+/// One parsed inventory inseparable from the child that supplied it.
+#[derive(Debug)]
+struct CompletedInventory {
+    /// The validated inventory projected from the child output.
+    inventory: TestInventory,
+    /// The exact nextest-list request.
+    request: ChildRequest,
+    /// The bounded successful child result.
+    child: ChildResult,
+}
+
+impl CompletedInventory {
+    /// The validated inventory used by contract mapping.
+    #[inline]
+    #[must_use]
+    const fn inventory(&self) -> &TestInventory {
+        &self.inventory
+    }
+
+    /// Attaches this exact inventory child to one later mapping refusal.
+    fn contract_refusal(&self, primary: Error) -> RunFailure {
+        before_report_observed_child(
+            PlanlessChildStage::ContractMapping,
+            primary,
+            self.request.clone(),
+            self.child.clone(),
+        )
+    }
+}
+
 /// Acquires inventory without discarding a completed probe on later refusal.
 fn inventory_for_run(
     executor: &dyn Executor,
@@ -4311,7 +4440,7 @@ fn inventory_for_run(
     versions: &ToolVersions,
     configuration: &BuildConfiguration,
     cancellation: &Cancellation,
-) -> Result<TestInventory, RunFailure> {
+) -> Result<CompletedInventory, RunFailure> {
     let pinned = versions
         .version(ToolName::CargoNextest)
         .ok_or_else(|| Error::Tooling {
@@ -4357,9 +4486,19 @@ fn inventory_for_run(
             ),
         }),
     };
-    parsed.map_err(|primary| {
-        before_report_observed_child(PlanlessChildStage::Probe, primary, request, result)
-    })
+    match parsed {
+        Ok(inventory) => Ok(CompletedInventory {
+            inventory,
+            request,
+            child: result,
+        }),
+        Err(primary) => Err(before_report_observed_child(
+            PlanlessChildStage::Probe,
+            primary,
+            request,
+            result,
+        )),
+    }
 }
 
 /// Resolves the one Cargo workspace every later phase must use.
@@ -4905,6 +5044,7 @@ fn tool_versions(
                 "cargo",
                 vec!["--version".to_owned()],
                 ToolName::Cargo,
+                plan::SUPPORTED_CARGO,
                 cargo_environment,
                 cancellation,
             )?,
@@ -4914,6 +5054,7 @@ fn tool_versions(
                 "rustc",
                 vec!["--version".to_owned()],
                 ToolName::Rustc,
+                plan::SUPPORTED_COMPILER,
                 &[],
                 cancellation,
             )?,
@@ -4923,6 +5064,7 @@ fn tool_versions(
                 "cargo",
                 vec!["nextest".to_owned(), "--version".to_owned()],
                 ToolName::CargoNextest,
+                plan::SUPPORTED_RUNNER_PROBE,
                 cargo_environment,
                 cancellation,
             )?,
@@ -4950,6 +5092,7 @@ fn coverage_tool_versions(
             "cargo",
             vec!["--version".to_owned()],
             ToolName::Cargo,
+            plan::SUPPORTED_CARGO,
             cargo_environment,
             cancellation,
         )?,
@@ -4959,6 +5102,7 @@ fn coverage_tool_versions(
             "rustc",
             vec!["--version".to_owned()],
             ToolName::Rustc,
+            plan::SUPPORTED_COMPILER,
             &[],
             cancellation,
         )?,
@@ -4968,6 +5112,7 @@ fn coverage_tool_versions(
             "cargo",
             vec!["nextest".to_owned(), "--version".to_owned()],
             ToolName::CargoNextest,
+            plan::SUPPORTED_RUNNER_PROBE,
             cargo_environment,
             cancellation,
         )?,
@@ -4977,6 +5122,7 @@ fn coverage_tool_versions(
             "cargo",
             vec!["llvm-cov".to_owned(), "--version".to_owned()],
             ToolName::CargoLlvmCov,
+            plan::SUPPORTED_COVERAGE_DRIVER,
             &coverage_environment,
             cancellation,
         )?,
@@ -4986,6 +5132,7 @@ fn coverage_tool_versions(
             "cargo",
             vec!["--version".to_owned()],
             ToolName::CargoBranchCoverage,
+            plan::SUPPORTED_BRANCH_CARGO,
             &coverage_environment,
             cancellation,
         )?,
@@ -5000,6 +5147,7 @@ fn coverage_tool_versions(
                 "--version".to_owned(),
             ],
             ToolName::RustcBranchCoverage,
+            plan::SUPPORTED_BRANCH_COMPILER,
             &[],
             cancellation,
         )?,
@@ -5057,6 +5205,7 @@ fn mutation_tool_versions(
             "cargo",
             vec!["--version".to_owned()],
             ToolName::Cargo,
+            plan::SUPPORTED_CARGO,
             cargo_environment,
             cancellation,
         )?,
@@ -5066,6 +5215,7 @@ fn mutation_tool_versions(
             "rustc",
             vec!["--version".to_owned()],
             ToolName::Rustc,
+            plan::SUPPORTED_COMPILER,
             &[],
             cancellation,
         )?,
@@ -5075,6 +5225,7 @@ fn mutation_tool_versions(
             "cargo",
             vec!["nextest".to_owned(), "--version".to_owned()],
             ToolName::CargoNextest,
+            plan::SUPPORTED_RUNNER_PROBE,
             cargo_environment,
             cancellation,
         )?,
@@ -5084,6 +5235,7 @@ fn mutation_tool_versions(
             "cargo",
             vec!["mutants".to_owned(), "--version".to_owned()],
             ToolName::CargoMutants,
+            plan::SUPPORTED_MUTATION_DRIVER,
             cargo_environment,
             cancellation,
         )?,
@@ -5110,13 +5262,19 @@ fn preflight_tool_versions(
     }
 }
 
-/// One exact first-line tool identity from one successful probe.
+/// Parses and accepts one mode-supported exact first-line tool identity before
+/// releasing its completed child evidence.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "an exact tool probe binds one command, identity, environment, and cancellation boundary"
+)]
 fn exact_tool_probe(
     executor: &dyn Executor,
     directory: &Path,
     program: &str,
     arguments: Vec<String>,
     tool: ToolName,
+    supported: &'static str,
     environment: &[(String, String)],
     cancellation: &Cancellation,
 ) -> Result<ToolProbe, Error> {
@@ -5130,8 +5288,21 @@ fn exact_tool_probe(
         cancellation,
     )?;
     output.project(|stdout| {
-        ToolProbe::parse(tool, stdout).map_err(|source| Error::Tooling {
+        let found = ToolProbe::parse(tool, stdout).map_err(|source| Error::Tooling {
             detail: format!("{tool} reported an unusable exact identity: {source}"),
+        })?;
+        let expected = ToolProbe::parse(tool, supported).map_err(|source| Error::Tooling {
+            detail: format!("the supported {tool} probe is unusable: {source}"),
+        })?;
+        if found == expected {
+            return Ok(found);
+        }
+        Err(Error::Tooling {
+            detail: format!(
+                "{tool} reported version {} with build {}; expected {supported:?}",
+                found.version(),
+                found.build().unwrap_or("(no build metadata)")
+            ),
         })
     })
 }
@@ -5300,14 +5471,23 @@ mod tests {
     mod source_or_record {
         use super::super::source_or_record;
         use crate::discover::targets::SourceReadError;
+        use crate::git::blob::AcquiredSource;
+        use crate::model::repository::RepositoryPath;
         use core::cell::RefCell;
 
         #[test]
         fn returns_success_and_retains_only_the_first_refusal() {
             let first = RefCell::new(None);
+            let path = RepositoryPath::parse("src/lib.rs").expect("the source path must parse");
 
-            let present = source_or_record(Ok(Some("source".to_owned())), &first);
-            let absent = source_or_record(Ok(None), &first);
+            let present = source_or_record(
+                Ok(AcquiredSource::unobserved(
+                    path.clone(),
+                    Some("source".to_owned()),
+                )),
+                &first,
+            );
+            let absent = source_or_record(Ok(AcquiredSource::unobserved(path, None)), &first);
             let refused = source_or_record(
                 Err(SourceReadError::new("first refusal".to_owned())),
                 &first,
@@ -5317,8 +5497,15 @@ mod tests {
                 &first,
             );
 
-            assert_eq!(present.as_deref(), Some("source"));
-            assert_eq!(absent, None);
+            assert_eq!(
+                present.as_ref().and_then(AcquiredSource::text),
+                Some("source")
+            );
+            assert!(
+                absent
+                    .as_ref()
+                    .is_some_and(|source| source.text().is_none())
+            );
             assert_eq!(refused, None);
             assert_eq!(repeated, None);
             assert_eq!(
@@ -5338,17 +5525,23 @@ mod tests {
     mod git_stage {
         use super::super::{
             Error, PrePlanCancellationCause, PrePlanGitCancellation, PrimaryFailure, RunFailure,
-            before_report, before_report_git, before_report_git_completed,
-            before_report_git_completed_with, before_report_git_with, before_report_refusal,
-            git_stage,
+            before_report, before_report_child, before_report_git, before_report_git_completed,
+            before_report_git_completed_with, before_report_git_source_projection,
+            before_report_git_source_projection_with, before_report_git_with,
+            before_report_module_projection, before_report_refusal,
+            before_report_target_projection, git_stage,
         };
+        use crate::cargo::Error as CargoError;
         use crate::cli::Mode;
-        use crate::evidence::{Error as EvidenceError, PlanlessGitStage, PlanlessStage};
+        use crate::discover::targets::Error as TargetError;
+        use crate::evidence::{
+            Error as EvidenceError, PlanlessChildStage, PlanlessGitStage, PlanlessStage,
+        };
         use crate::failure::FailureClass;
         use crate::git::blob;
         use crate::git::command::{
             CancellableRunner, Completion, Error as GitError, GitCancellationFailure,
-            GitCompletedFailure, GitProjectionCause, Runner,
+            GitCompletedFailure, GitCompletedSuccess, GitProjectionCause, Runner,
         };
         use crate::git::normalize::name_status_diff;
         use crate::model::repository::{
@@ -5507,6 +5700,31 @@ mod tests {
                     .clone(),
                 3,
                 cause,
+            )
+        }
+
+        /// Builds one deterministic successful Git source acquisition.
+        #[cfg(unix)]
+        fn successful_with_arguments(arguments: Vec<String>) -> GitCompletedSuccess {
+            successful_with_index(None, arguments)
+        }
+
+        /// Builds one deterministic successful indexed Git source acquisition.
+        #[cfg(unix)]
+        fn successful_with_index(
+            index_file: Option<PathBuf>,
+            arguments: Vec<String>,
+        ) -> GitCompletedSuccess {
+            let artifact = artifact_with_arguments(true, arguments.clone());
+            GitCompletedSuccess::for_test(
+                index_file,
+                arguments,
+                artifact.request().clone(),
+                artifact
+                    .child()
+                    .expect("the successful fixture must retain a child")
+                    .clone(),
+                3,
             )
         }
 
@@ -5795,6 +6013,238 @@ mod tests {
 
         #[cfg(unix)]
         #[test]
+        fn renders_every_path_specific_source_projection_against_its_git_child() {
+            let cases = [
+                ("malformed-root", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                (
+                    "malformed-external-module",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                ),
+                (
+                    "malformed-current-source",
+                    "cccccccccccccccccccccccccccccccccccccccc",
+                ),
+                (
+                    "malformed-historical-source",
+                    "dddddddddddddddddddddddddddddddddddddddd",
+                ),
+            ];
+
+            for (detail, blob) in cases {
+                let source = successful_with_arguments(vec![
+                    "cat-file".to_owned(),
+                    "blob".to_owned(),
+                    blob.to_owned(),
+                ]);
+                let RunFailure::BeforeReport(failure) = before_report_git_source_projection(
+                    &source,
+                    Error::Tooling {
+                        detail: detail.to_owned(),
+                    },
+                ) else {
+                    panic!("the source projection must remain taskless")
+                };
+                let report = before_report(&request(), &failure, Vec::new())
+                    .expect("the path-specific source evidence must compose");
+
+                assert!(report.events.contains("\"kind\":\"git_refusal\""));
+                assert!(report.events.contains("\"projection\":\"source_read\""));
+                assert!(report.events.contains("\"cat-file\""));
+                assert!(report.events.contains(blob));
+                assert!(report.events.contains(detail));
+                assert!(report.events.contains("\"written_bytes\":3"));
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn retains_source_projection_when_its_artifact_path_refuses() {
+            let source = successful_with_arguments(vec![
+                "cat-file".to_owned(),
+                "blob".to_owned(),
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned(),
+            ]);
+
+            let RunFailure::BeforeReport(failure) = before_report_git_source_projection_with(
+                &source,
+                Error::Tooling {
+                    detail: "source projection refused".to_owned(),
+                },
+                refuse_artifact_path,
+            ) else {
+                panic!("the artifact-path refusal must remain taskless")
+            };
+
+            assert!(matches!(
+                failure.evidence,
+                Err(EvidenceError::ArtifactPath { .. })
+            ));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn retains_an_indexed_source_projection_invocation() {
+            let source = successful_with_index(
+                Some(PathBuf::from("/owned/index")),
+                vec![
+                    "cat-file".to_owned(),
+                    "blob".to_owned(),
+                    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned(),
+                ],
+            );
+
+            let RunFailure::BeforeReport(failure) = before_report_git_source_projection(
+                &source,
+                Error::Tooling {
+                    detail: "indexed source projection refused".to_owned(),
+                },
+            ) else {
+                panic!("the indexed source refusal must remain taskless")
+            };
+            let report = before_report(&request(), &failure, Vec::new())
+                .expect("the indexed source evidence must compose");
+            let event: serde_json::Value = serde_json::from_str(report.events.trim())
+                .expect("the indexed source event must parse");
+
+            let observed = ["/failure/invocation/index_file", "/failure/projection"]
+                .map(|pointer| event.pointer(pointer).and_then(serde_json::Value::as_str));
+            assert_eq!(observed, [Some("/owned/index"), Some("source_read")]);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn routes_module_and_target_projections_through_their_acquired_git_child() {
+            let path = RepositoryPath::parse("src/lib.rs").expect("the source path must parse");
+            let module_git = successful_with_arguments(vec![
+                "cat-file".to_owned(),
+                "blob".to_owned(),
+                "ffffffffffffffffffffffffffffffffffffffff".to_owned(),
+            ]);
+            let target_git = successful_with_arguments(vec![
+                "cat-file".to_owned(),
+                "blob".to_owned(),
+                "9999999999999999999999999999999999999999".to_owned(),
+            ]);
+            let module = blob::AcquiredSource::observed_for_test(
+                path.clone(),
+                Some("mod broken {".to_owned()),
+                module_git,
+            )
+            .refused(CargoError::ModuleGraph {
+                target: "witness/lib".to_owned(),
+                detail: "malformed root module".to_owned(),
+            });
+            let target = blob::AcquiredSource::observed_for_test(
+                path,
+                Some("fn broken( {".to_owned()),
+                target_git,
+            )
+            .refused(TargetError::UnconfiguredPackage {
+                package: "witness".to_owned(),
+            });
+
+            let module_failure = before_report_module_projection(CargoError::SourceProjection {
+                source: Box::new(module),
+            });
+            let target_failure = before_report_target_projection(TargetError::SourceProjection {
+                source: Box::new(target),
+            });
+
+            for (projected, blob) in [
+                (module_failure, "ffffffffffffffffffffffffffffffffffffffff"),
+                (target_failure, "9999999999999999999999999999999999999999"),
+            ] {
+                let RunFailure::BeforeReport(failure) = projected else {
+                    return;
+                };
+                let report = before_report(&request(), &failure, Vec::new())
+                    .expect("the acquired source refusal must compose");
+
+                assert!(report.events.contains("\"kind\":\"git_refusal\""));
+                assert!(report.events.contains("\"projection\":\"source_read\""));
+                assert!(report.events.contains(blob));
+            }
+        }
+
+        #[test]
+        fn preserves_unobserved_module_and_target_projection_seams() {
+            let path = RepositoryPath::parse("src/lib.rs").expect("the source path must parse");
+            let module =
+                blob::AcquiredSource::unobserved(path.clone(), Some("mod broken {".to_owned()))
+                    .refused(CargoError::ModuleGraph {
+                        target: "witness/lib".to_owned(),
+                        detail: "malformed root module".to_owned(),
+                    });
+            let target = blob::AcquiredSource::unobserved(path, Some("fn broken( {".to_owned()))
+                .refused(TargetError::UnconfiguredPackage {
+                    package: "witness".to_owned(),
+                });
+
+            for projected in [
+                before_report_module_projection(CargoError::SourceProjection {
+                    source: Box::new(module),
+                }),
+                before_report_target_projection(TargetError::SourceProjection {
+                    source: Box::new(target),
+                }),
+            ] {
+                let RunFailure::BeforeReport(failure) = projected else {
+                    return;
+                };
+                let report = before_report(&request(), &failure, Vec::new())
+                    .expect("the unobserved source refusal must compose");
+
+                assert!(!report.events.contains("\"kind\":\"git_refusal\""));
+            }
+        }
+
+        #[test]
+        fn preserves_ordinary_module_and_target_refusals() {
+            let module = before_report_module_projection(CargoError::DuplicateTarget {
+                target: "witness/lib".to_owned(),
+            });
+            let target = before_report_target_projection(TargetError::UnconfiguredPackage {
+                package: "witness".to_owned(),
+            });
+
+            for (projected, stage) in [(module, "metadata"), (target, "discovery")] {
+                let RunFailure::BeforeReport(failure) = projected else {
+                    panic!("an ordinary projection refusal must remain taskless")
+                };
+                let report = before_report(&request(), &failure, Vec::new())
+                    .expect("ordinary projection evidence must compose");
+                let event: serde_json::Value = serde_json::from_str(report.events.trim())
+                    .expect("the ordinary projection event must parse");
+
+                let observed = ["/failure/stage", "/failure/kind"]
+                    .map(|pointer| event.pointer(pointer).and_then(serde_json::Value::as_str));
+                assert_eq!(observed, [Some(stage), Some("refusal")]);
+            }
+        }
+
+        #[test]
+        fn maps_an_ordinary_contract_child_stage_without_child_evidence() {
+            let RunFailure::BeforeReport(failure) = before_report_child(
+                PlanlessChildStage::ContractMapping,
+                Error::Tooling {
+                    detail: "contract mapping refused before child evidence".to_owned(),
+                },
+            ) else {
+                panic!("the ordinary contract refusal must remain taskless")
+            };
+
+            let report = before_report(&request(), &failure, Vec::new())
+                .expect("the ordinary contract refusal must compose");
+            let event: serde_json::Value = serde_json::from_str(report.events.trim())
+                .expect("the ordinary contract event must parse");
+
+            let observed = ["/failure/stage", "/failure/kind"]
+                .map(|pointer| event.pointer(pointer).and_then(serde_json::Value::as_str));
+            assert_eq!(observed, [Some("contract_mapping"), Some("refusal")]);
+        }
+
+        #[cfg(unix)]
+        #[test]
         fn completed_git_evidence_outranks_success_and_prior_taskless_projection() {
             let cancellation = Cancellation::new();
             let source = completed(
@@ -5931,21 +6381,22 @@ mod tests {
     )]
     mod coverage_tool_versions {
         use super::super::{
-            Error, PrePlanCancellation, PrePlanCancellationCause, PrimaryFailure, RunFailure,
-            before_report_probe, build_configuration, configurations, exact_tool_versions,
-            inventory, mutation_tool_versions, nextest_configuration_error,
-            preflight_tool_versions, probe_with_capture,
+            Error, PrePlanCancellation, PrePlanCancellationCause, PrimaryFailure, Request,
+            RunFailure, before_report, before_report_probe, build_configuration, configurations,
+            exact_tool_probe, exact_tool_versions, inventory, mutation_tool_versions,
+            nextest_configuration_error, preflight_tool_versions, probe_with_capture,
         };
         use crate::cli::Mode;
         use crate::model::repository::{AbsolutePath, ToolName, ToolProbe, ToolVersions};
-        use crate::model::task::{Capture, Observation};
+        use crate::model::task::{Capture, JobLimit, Observation};
         use crate::process::{
             CancellableChildExecution, Cancellation, CancellationSnapshot, ChildExecution,
             ChildRequest, ChildResult, Completion, Error as ProcessError, Executor,
             ProcessExecutor, StdoutCapture, default_execute_cancellable, execute_cancellable,
             materialize_cancellation_poison,
         };
-        use core::cell::RefCell;
+        use core::cell::{Cell, RefCell};
+        use core::num::NonZeroUsize;
         use std::fs;
         use std::io;
         use std::path::{Path, PathBuf};
@@ -5961,6 +6412,17 @@ mod tests {
             rustc: &'static str,
             /// One exact command that must fail at the process seam.
             refuses: Option<(&'static str, Option<&'static str>)>,
+        }
+
+        /// One completed identity drift at a known probe position.
+        #[derive(Debug)]
+        struct DriftedProbes {
+            /// Requests in probe order.
+            requests: RefCell<Vec<ChildRequest>>,
+            /// The zero-based probe whose otherwise valid identity drifts.
+            drift_index: usize,
+            /// The exact drifted standard output retained from that child.
+            drifted: &'static str,
         }
 
         /// One exact diagnostic probe request.
@@ -5979,12 +6441,80 @@ mod tests {
             }
         }
 
+        /// The supported answer for one exact probe request.
+        fn supported_probe_output(request: &ChildRequest, rustc: &'static str) -> &'static str {
+            let toolchain = request
+                .environment
+                .iter()
+                .find_map(|(name, value)| (name == "RUSTUP_TOOLCHAIN").then_some(value.as_str()));
+            match (request.rendered().as_str(), toolchain) {
+                ("cargo --version", Some("nightly-2026-06-01")) => {
+                    "cargo 1.98.0-nightly (fbb61be30 2026-05-26)\n"
+                }
+                ("cargo --version", None) => "cargo 1.97.0 (c980f4866 2026-06-30)\n",
+                ("rustc --version", _) => rustc,
+                ("cargo nextest --version", _) => "cargo-nextest 0.9.122 (14513ce84 2026-01-14)\n",
+                ("cargo llvm-cov --version", _) => "cargo-llvm-cov 0.8.7\n",
+                ("cargo mutants --version", _) => "cargo-mutants 27.1.0\n",
+                ("rustup run nightly-2026-06-01 rustc --version", _) => {
+                    "rustc 1.98.0-nightly (14210df0e 2026-05-31)\n"
+                }
+                (other, _) => panic!("unexpected probe: {other}"),
+            }
+        }
+
+        /// One successful bounded child carrying the arranged identity.
+        fn successful_probe(output: &str) -> ChildResult {
+            let total = output.len().try_into().expect("the length must fit");
+            ChildResult {
+                completion: Completion::Succeeded,
+                observation: Observation::captured(
+                    Capture::new(output, total).expect("the stdout capture must build"),
+                    Capture::empty(),
+                ),
+            }
+        }
+
+        /// Every exact request required before one mode may acquire inventory
+        /// or mutation listings.
+        fn mode_probe_requests(mode: Mode, directory: &Path) -> Vec<ChildRequest> {
+            let mut requests = vec![
+                probe_request(directory, "cargo", &["--version"], Vec::new()),
+                probe_request(directory, "rustc", &["--version"], Vec::new()),
+                probe_request(directory, "cargo", &["nextest", "--version"], Vec::new()),
+            ];
+            let branch_environment = vec![(
+                "RUSTUP_TOOLCHAIN".to_owned(),
+                "nightly-2026-06-01".to_owned(),
+            )];
+            match mode {
+                Mode::Test => {}
+                Mode::Coverage => requests.extend([
+                    probe_request(
+                        directory,
+                        "cargo",
+                        &["llvm-cov", "--version"],
+                        branch_environment.clone(),
+                    ),
+                    probe_request(directory, "cargo", &["--version"], branch_environment),
+                    probe_request(
+                        directory,
+                        "rustup",
+                        &["run", "nightly-2026-06-01", "rustc", "--version"],
+                        Vec::new(),
+                    ),
+                ]),
+                Mode::Mutation => requests.push(probe_request(
+                    directory,
+                    "cargo",
+                    &["mutants", "--version"],
+                    Vec::new(),
+                )),
+            }
+            requests
+        }
+
         impl Executor for Probes {
-            #[expect(
-                clippy::panic_in_result_fn,
-                clippy::unwrap_in_result,
-                reason = "the strict fake must fail immediately for an unarranged or invalid probe"
-            )]
             fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
                 self.requests.borrow_mut().push(request.clone());
                 let toolchain = request.environment.iter().find_map(|(name, value)| {
@@ -5996,30 +6526,31 @@ mod tests {
                         detail: "refused probe".to_owned(),
                     });
                 }
-                let output = match (request.rendered().as_str(), toolchain) {
-                    ("cargo --version", Some("nightly-2026-06-01")) => {
-                        "cargo 1.98.0-nightly (fbb61be30 2026-05-26)\n"
-                    }
-                    ("cargo --version", None) => "cargo 1.97.0 (c980f4866 2026-06-30)\n",
-                    ("rustc --version", _) => self.rustc,
-                    ("cargo nextest --version", _) => {
-                        "cargo-nextest 0.9.122 (14513ce84 2026-01-14)\n"
-                    }
-                    ("cargo llvm-cov --version", _) => "cargo-llvm-cov 0.8.7\n",
-                    ("cargo mutants --version", _) => "cargo-mutants 27.1.0\n",
-                    ("rustup run nightly-2026-06-01 rustc --version", _) => {
-                        "rustc 1.98.0-nightly (14210df0e 2026-05-31)\n"
-                    }
-                    (other, _) => panic!("unexpected probe: {other}"),
+                Ok(successful_probe(supported_probe_output(
+                    request, self.rustc,
+                )))
+            }
+
+            #[inline]
+            fn execute_cancellable(
+                &self,
+                request: &ChildRequest,
+                cancellation: &Cancellation,
+            ) -> Result<CancellableChildExecution, ProcessError> {
+                default_execute_cancellable(self, request, cancellation)
+            }
+        }
+
+        impl Executor for DriftedProbes {
+            fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                let index = self.requests.borrow().len();
+                self.requests.borrow_mut().push(request.clone());
+                let output = if index == self.drift_index {
+                    self.drifted
+                } else {
+                    supported_probe_output(request, "rustc 1.97.0 (2d8144b78 2026-07-07)\n")
                 };
-                let total = output.len().try_into().expect("the length must fit");
-                Ok(ChildResult {
-                    completion: Completion::Succeeded,
-                    observation: Observation::captured(
-                        Capture::new(output, total).expect("the stdout capture must build"),
-                        Capture::empty(),
-                    ),
-                })
+                Ok(successful_probe(output))
             }
 
             #[inline]
@@ -6202,6 +6733,179 @@ mod tests {
             assert_eq!(executor.requests.into_inner(), expected_requests);
             assert!(versions.exact(ToolName::Rustc).is_some());
             assert!(versions.exact(ToolName::CargoNextest).is_some());
+        }
+
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "one exhaustive table keeps every probed identity and drift class visibly aligned"
+        )]
+        fn refuses_every_semantic_or_build_drift_at_its_completed_probe() {
+            let directory = PathBuf::from("/workspace");
+            let cases = [
+                (Mode::Test, 0, "cargo 1.96.0 (c980f4866 2026-06-30)\n"),
+                (Mode::Test, 0, "cargo 1.97.0 (aaaaaaaaa 2026-06-30)\n"),
+                (Mode::Test, 1, "rustc 1.96.0 (2d8144b78 2026-07-07)\n"),
+                (Mode::Test, 1, "rustc 1.97.0 (aaaaaaaaa 2026-07-07)\n"),
+                (
+                    Mode::Test,
+                    2,
+                    "cargo-nextest 0.9.121 (14513ce84 2026-01-14)\n",
+                ),
+                (
+                    Mode::Test,
+                    2,
+                    "cargo-nextest 0.9.122 (aaaaaaaaa 2026-01-14)\n",
+                ),
+                (Mode::Coverage, 3, "cargo-llvm-cov 0.8.6\n"),
+                (
+                    Mode::Coverage,
+                    3,
+                    "cargo-llvm-cov 0.8.7 (unexpected build)\n",
+                ),
+                (
+                    Mode::Coverage,
+                    4,
+                    "cargo 1.98.1-nightly (fbb61be30 2026-05-26)\n",
+                ),
+                (
+                    Mode::Coverage,
+                    4,
+                    "cargo 1.98.0-nightly (aaaaaaaaa 2026-05-26)\n",
+                ),
+                (
+                    Mode::Coverage,
+                    5,
+                    "rustc 1.98.1-nightly (14210df0e 2026-05-31)\n",
+                ),
+                (
+                    Mode::Coverage,
+                    5,
+                    "rustc 1.98.0-nightly (aaaaaaaaa 2026-05-31)\n",
+                ),
+                (Mode::Mutation, 3, "cargo-mutants 27.0.0\n"),
+                (
+                    Mode::Mutation,
+                    3,
+                    "cargo-mutants 27.1.0 (unexpected build)\n",
+                ),
+            ];
+
+            for (mode, drift_index, drifted) in cases {
+                let executor = DriftedProbes {
+                    requests: RefCell::new(Vec::new()),
+                    drift_index,
+                    drifted,
+                };
+                let expected_requests = mode_probe_requests(mode, &directory);
+                let expected_request = expected_requests
+                    .get(drift_index)
+                    .expect("the drift index must name one mode probe")
+                    .clone();
+                let later_inventory_or_listing_started = Cell::new(false);
+
+                let error =
+                    preflight_tool_versions(mode, &executor, &directory, &[], &Cancellation::new())
+                        .inspect(|_versions| later_inventory_or_listing_started.set(true))
+                        .expect_err("a drifted exact identity must refuse before mode acquisition");
+
+                assert!(!later_inventory_or_listing_started.get());
+                let Error::CompletedChild { failure } = &error else {
+                    panic!("identity drift must retain the completed probe child");
+                };
+                assert!(matches!(&failure.primary, Error::Tooling { .. }));
+                assert_eq!(failure.request, expected_request);
+                assert_eq!(failure.child, successful_probe(drifted));
+                let expected_issued = expected_requests
+                    .get(..=drift_index)
+                    .expect("the drift index must name an expected request");
+                assert_eq!(
+                    executor.requests.borrow().as_slice(),
+                    expected_issued,
+                    "identity drift must stop before every later probe, inventory, or listing"
+                );
+                let RunFailure::BeforeReport(observed) = before_report_probe(error) else {
+                    panic!("identity drift must retain source-authored evidence");
+                };
+                let report = before_report(
+                    &Request {
+                        selector: "HEAD".to_owned(),
+                        mode,
+                        jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                        fail_fast: false,
+                        verbose: false,
+                    },
+                    &observed,
+                    Vec::new(),
+                )
+                .expect("completed probe drift evidence must compose");
+                let event: serde_json::Value = serde_json::from_str(report.events.trim())
+                    .expect("the taskless drift event must parse");
+                let expected_arguments = expected_request
+                    .arguments
+                    .iter()
+                    .cloned()
+                    .map(serde_json::Value::String)
+                    .collect::<Vec<_>>();
+                let rendered = (
+                    event
+                        .pointer("/failure/request/program")
+                        .and_then(serde_json::Value::as_str),
+                    event
+                        .pointer("/failure/request/arguments")
+                        .and_then(serde_json::Value::as_array)
+                        .map(Vec::as_slice),
+                    event
+                        .pointer("/failure/child/completion/kind")
+                        .and_then(serde_json::Value::as_str),
+                    event
+                        .pointer("/failure/child/stdout/retained")
+                        .and_then(serde_json::Value::as_str),
+                    event
+                        .pointer("/failure/child/stdout/total_bytes")
+                        .and_then(serde_json::Value::as_u64),
+                );
+                let expected = (
+                    Some(expected_request.program.as_str()),
+                    Some(expected_arguments.as_slice()),
+                    Some("succeeded"),
+                    Some(drifted),
+                    Some(u64::try_from(drifted.len()).expect("the output length must fit")),
+                );
+
+                assert_eq!(rendered, expected);
+            }
+        }
+
+        #[test]
+        fn retains_a_completed_child_when_the_supported_identity_is_unusable() {
+            let executor = Probes {
+                requests: RefCell::new(Vec::new()),
+                rustc: "rustc 1.97.0 (2d8144b78 2026-07-07)\n",
+                refuses: None,
+            };
+
+            let error = exact_tool_probe(
+                &executor,
+                Path::new("/workspace"),
+                "cargo",
+                vec!["--version".to_owned()],
+                ToolName::Cargo,
+                "not a supported identity",
+                &[],
+                &Cancellation::new(),
+            )
+            .expect_err("an unusable supported identity must retain the observed child");
+
+            let Error::CompletedChild { failure } = error else {
+                panic!("the supported-identity refusal must retain its completed child")
+            };
+            assert!(matches!(&failure.primary, Error::Tooling { .. }));
+            assert_eq!(failure.request.rendered(), "cargo --version");
+            assert_eq!(
+                failure.child,
+                successful_probe("cargo 1.97.0 (c980f4866 2026-06-30)\n")
+            );
         }
 
         #[test]
@@ -6785,8 +7489,8 @@ mod tests {
             DiscoveryContext, DispatchAttempt, Error, ModeAttempt, ModeDispatch,
             PrePlanCancellationCause, Request, RunControl, RunFailure, before_report,
             cargo_configuration_inputs, coverage_from_attempt, discovered, discovered_for_run,
-            dispatch_mode, mode_summary, prepare_cargo_lockfile, render, verified,
-            verified_coverage,
+            dispatch_mode, mode_attempt_for_run, mode_summary, prepare_cargo_lockfile, render,
+            verified, verified_coverage, verified_for_run,
         };
         use super::coverage_dispatch::versions;
         use super::{CORRECT_CHANGE, LIBRARY, MANIFEST, ORIGINAL_BODY};
@@ -6809,10 +7513,10 @@ mod tests {
             Version, fixture_cargo_execution_inputs,
         };
         use crate::model::selector::Selector;
-        use crate::model::task::JobLimit;
+        use crate::model::task::{Capture, JobLimit, Observation};
         use crate::plan;
         use crate::process::{
-            CancellableChildExecution, Cancellation, ChildRequest, ChildResult,
+            CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
             Error as ProcessError, Executor, ProcessExecutor, REMOVED_VARIABLES,
             default_execute_cancellable,
         };
@@ -6831,6 +7535,57 @@ mod tests {
         /// A process boundary that refuses the metadata child before start.
         #[derive(Debug)]
         struct RefusingMetadata;
+
+        /// One strict completed nextest inventory child.
+        #[derive(Debug, Clone, Copy)]
+        struct InventoryProcess {
+            /// The exact structured inventory document.
+            document: &'static str,
+        }
+
+        /// An empty inventory for one changed target.
+        const EMPTY_INVENTORY: &str = r#"{"test-count":0,"rust-suites":{}}"#;
+
+        /// The complete contracts for the changed witness function.
+        const CONTRACT_INVENTORY: &str = r#"{"test-count":2,"rust-suites":{"witness":{
+            "package-name":"witness","binary-id":"witness",
+            "binary-name":"witness","kind":"lib","status":"listed",
+            "testcases":{
+            "tests::double::doubles_two":{"ignored":false,
+              "filter-match":{"status":"matches"}},
+            "proptests::double::doubles_every_small_value":{"ignored":false,
+              "filter-match":{"status":"matches"}}}}}}"#;
+
+        #[expect(
+            clippy::unwrap_in_result,
+            reason = "the fixed in-memory fixture document and capture must be representable"
+        )]
+        impl Executor for InventoryProcess {
+            fn execute(&self, _request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                let total = self
+                    .document
+                    .len()
+                    .try_into()
+                    .expect("the inventory length must fit");
+                Ok(ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::captured(
+                        Capture::new(self.document, total)
+                            .expect("the inventory capture must build"),
+                        Capture::empty(),
+                    ),
+                })
+            }
+
+            #[inline]
+            fn execute_cancellable(
+                &self,
+                request: &ChildRequest,
+                cancellation: &Cancellation,
+            ) -> Result<CancellableChildExecution, ProcessError> {
+                default_execute_cancellable(self, request, cancellation)
+            }
+        }
 
         impl Executor for RefusingMetadata {
             fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
@@ -7190,25 +7945,13 @@ mod tests {
         /// An empty inventory for an empty target selection.
         pub(super) fn inventory() -> TestInventory {
             let runner = Version::parse(SUPPORTED_RUNNER).expect("the runner version must parse");
-            parse(r#"{"test-count":0,"rust-suites":{}}"#, &runner)
-                .expect("the empty inventory must parse")
+            parse(EMPTY_INVENTORY, &runner).expect("the empty inventory must parse")
         }
 
         /// The complete contracts for the changed witness function.
         pub(super) fn contract_inventory() -> TestInventory {
             let runner = Version::parse(SUPPORTED_RUNNER).expect("the runner version must parse");
-            parse(
-                r#"{"test-count":2,"rust-suites":{"witness":{
-                    "package-name":"witness","binary-id":"witness",
-                    "binary-name":"witness","kind":"lib","status":"listed",
-                    "testcases":{
-                    "tests::double::doubles_two":{"ignored":false,
-                      "filter-match":{"status":"matches"}},
-                    "proptests::double::doubles_every_small_value":{"ignored":false,
-                      "filter-match":{"status":"matches"}}}}}}"#,
-                &runner,
-            )
-            .expect("the contract inventory must parse")
+            parse(CONTRACT_INVENTORY, &runner).expect("the contract inventory must parse")
         }
 
         /// A tool table deliberately missing both coverage probes.
@@ -7336,6 +8079,122 @@ mod tests {
                 .expect_err("an unmapped target must refuse coverage planning");
 
                 assert!(matches!(error, Error::Contracts { .. }));
+            });
+        }
+
+        #[test]
+        fn retains_the_completed_inventory_for_a_coverage_contract_refusal() {
+            with_changed_discovery(|captured, root| {
+                let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+
+                let error = mode_attempt_for_run(
+                    InventoryProcess {
+                        document: EMPTY_INVENTORY,
+                    },
+                    captured,
+                    &versions(),
+                    root,
+                    &owned,
+                    summary_snapshot(root, captured.snapshot().after_tree(), &owned),
+                    RunControl::new(&request(Mode::Coverage), &Cancellation::new()),
+                )
+                .expect_err("an unmapped target must retain its coverage inventory child");
+
+                assert!(matches!(&error, RunFailure::BeforeReport(_)));
+                let RunFailure::BeforeReport(failure) = error else {
+                    return;
+                };
+                let report = before_report(&request(Mode::Coverage), &failure, Vec::new())
+                    .expect("the coverage contract refusal must compose");
+                let event: serde_json::Value = serde_json::from_str(report.events.trim())
+                    .expect("the coverage contract event must parse");
+                assert!(matches!(failure.primary, Error::Contracts { .. }));
+                let observed = ["/failure/stage", "/failure/kind"]
+                    .map(|pointer| event.pointer(pointer).and_then(serde_json::Value::as_str));
+                assert_eq!(observed, [Some("contract_mapping"), Some("child_refusal")]);
+            });
+        }
+
+        #[test]
+        fn retains_the_completed_inventory_for_a_test_contract_refusal() {
+            with_changed_discovery(|captured, root| {
+                let owned = Path::new("/owned");
+                let root_text = root.to_string();
+
+                let error = verified_for_run(
+                    InventoryProcess {
+                        document: EMPTY_INVENTORY,
+                    },
+                    Path::new(&root_text),
+                    owned,
+                    captured.discovery(),
+                    super::super::CargoExecutionContext::new(
+                        &versions(),
+                        &super::super::fixture_build_configuration(),
+                    ),
+                    &request(Mode::Test),
+                    &Cancellation::new(),
+                )
+                .expect_err("an unmapped target must retain its test inventory child");
+
+                assert!(matches!(&error, RunFailure::BeforeReport(_)));
+                let RunFailure::BeforeReport(failure) = error else {
+                    return;
+                };
+                let report = before_report(&request(Mode::Test), &failure, Vec::new())
+                    .expect("the test contract refusal must compose");
+                let event: serde_json::Value = serde_json::from_str(report.events.trim())
+                    .expect("the test contract event must parse");
+                assert!(matches!(failure.primary, Error::Contracts { .. }));
+                let observed = ["/failure/stage", "/failure/kind"]
+                    .map(|pointer| event.pointer(pointer).and_then(serde_json::Value::as_str));
+                assert_eq!(observed, [Some("contract_mapping"), Some("child_refusal")]);
+            });
+        }
+
+        #[test]
+        fn routes_a_post_inventory_test_plan_refusal_without_child_evidence() {
+            with_changed_discovery(|captured, root| {
+                let root_text = root.to_string();
+                let versions = ToolVersions::from_probes(vec![
+                    ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                        .expect("the compiler probe must parse"),
+                    ToolProbe::parse(
+                        ToolName::CargoNextest,
+                        "cargo-nextest 0.9.122 (14513ce84 2026-01-14)",
+                    )
+                    .expect("the runner probe must parse"),
+                ])
+                .expect("the incomplete tool table must build");
+
+                let error = verified_for_run(
+                    InventoryProcess {
+                        document: CONTRACT_INVENTORY,
+                    },
+                    Path::new(&root_text),
+                    Path::new("/owned"),
+                    captured.discovery(),
+                    super::super::CargoExecutionContext::new(
+                        &versions,
+                        &super::super::fixture_build_configuration(),
+                    ),
+                    &request(Mode::Test),
+                    &Cancellation::new(),
+                )
+                .expect_err("an incomplete tool table must refuse after inventory");
+
+                assert!(matches!(&error, RunFailure::BeforeReport(_)));
+                let RunFailure::BeforeReport(failure) = error else {
+                    return;
+                };
+                let report = before_report(&request(Mode::Test), &failure, Vec::new())
+                    .expect("the test planning refusal must compose");
+                let event: serde_json::Value = serde_json::from_str(report.events.trim())
+                    .expect("the test planning event must parse");
+                assert!(matches!(failure.primary, Error::Plan { .. }));
+                let observed = ["/failure/stage", "/failure/kind"]
+                    .map(|pointer| event.pointer(pointer).and_then(serde_json::Value::as_str));
+                assert_eq!(observed, [Some("planning"), Some("refusal")]);
             });
         }
 
@@ -7753,11 +8612,12 @@ mod tests {
     #[cfg(unix)]
     mod compose_mutation_dispatch {
         use super::super::{
-            DispatchAttempt, Error, EvidenceFailureCleanup, ModeDispatch, PrimaryFailureKind,
-            Request, RunFailure, before_report, before_report_listing, before_report_listing_with,
+            CompletedInventory, DispatchAttempt, Error, EvidenceFailureCleanup, ModeDispatch,
+            PrimaryFailureKind, Request, RunFailure, before_report, before_report_listing,
+            before_report_listing_with, compose_mutation_attempt_for_run,
             compose_mutation_dispatch, compose_mutation_dispatch_for_run,
-            finalize_owned_run_result_with, finish_mutation_attempt, mutation_error,
-            mutation_from_attempt, mutation_mode_attempt, mutation_run, owned_root,
+            finalize_owned_run_result_with, finish_mutation_attempt, inventory_request,
+            mutation_error, mutation_from_attempt, mutation_mode_attempt, mutation_run, owned_root,
             prepared_mutation_runner,
         };
         use super::verified_coverage::{
@@ -7776,10 +8636,10 @@ mod tests {
             AbsolutePath, Error as RepositoryError, MAX_PATH_BYTES, RepositoryPath, ToolName,
             ToolProbe, ToolVersions,
         };
-        use crate::model::task::JobLimit;
+        use crate::model::task::{Capture, JobLimit, Observation};
         use crate::process::{
-            Cancellation, ChildExecution, ChildRequest, ProcessArtifactExecutor, StdoutCapture,
-            materialize_cancellation_poison,
+            Cancellation, ChildExecution, ChildRequest, ChildResult, Completion,
+            ProcessArtifactExecutor, StdoutCapture, materialize_cancellation_poison,
         };
         use crate::scheduler::RunnerFailure;
         use core::num::{NonZeroU64, NonZeroUsize};
@@ -7956,6 +8816,30 @@ fn main() {
             }
         }
 
+        /// One parsed empty inventory inseparable from its completed child.
+        fn completed_inventory(workspace: &Path, owned: &Path) -> CompletedInventory {
+            const DOCUMENT: &str = r#"{"test-count":0,"rust-suites":{}}"#;
+            let total = DOCUMENT
+                .len()
+                .try_into()
+                .expect("the inventory length must fit");
+            CompletedInventory {
+                inventory: inventory(),
+                request: inventory_request(
+                    workspace,
+                    owned,
+                    &super::super::fixture_build_configuration(),
+                ),
+                child: ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::captured(
+                        Capture::new(DOCUMENT, total).expect("the inventory capture must build"),
+                        Capture::empty(),
+                    ),
+                },
+            }
+        }
+
         fn executor(limit: u64) -> (TempDir, ProcessArtifactExecutor) {
             let owned = tempdir().expect("the owned root must build");
             fs::set_permissions(owned.path(), fs::Permissions::from_mode(0o700))
@@ -8128,6 +9012,50 @@ fn main() {
         }
 
         #[test]
+        fn retains_completed_inventory_for_mutation_contract_refusal() {
+            with_changed_discovery(|captured, workspace| {
+                let (owned, executor) = executor(LISTING_AGGREGATE_LIMIT_BYTES);
+                let workspace_text = workspace.to_string();
+                let workspace_path = Path::new(&workspace_text);
+                let completed = completed_inventory(workspace_path, owned.path());
+
+                let error = compose_mutation_attempt_for_run(
+                    executor,
+                    captured,
+                    completed.inventory(),
+                    Some(&completed),
+                    super::super::CargoExecutionContext::new(
+                        &versions(),
+                        &super::super::fixture_build_configuration(),
+                    ),
+                    workspace,
+                    &request(),
+                    &Cancellation::new(),
+                )
+                .expect_err("an unmapped target must retain its mutation inventory child");
+
+                assert!(matches!(&error, RunFailure::BeforeReport(_)));
+                let RunFailure::BeforeReport(failure) = error else {
+                    return;
+                };
+                let report = before_report(&request(), &failure, Vec::new())
+                    .expect("the mutation contract refusal must compose");
+                let event: serde_json::Value = serde_json::from_str(report.events.trim())
+                    .expect("the mutation contract event must parse");
+                assert!(matches!(failure.primary, Error::Contracts { .. }));
+                let observed = ["/failure/stage", "/failure/kind"]
+                    .map(|pointer| event.pointer(pointer).and_then(serde_json::Value::as_str));
+                assert_eq!(observed, [Some("contract_mapping"), Some("child_refusal")]);
+                assert_eq!(
+                    fs::read_dir(owned.path())
+                        .expect("the owned root must remain readable")
+                        .count(),
+                    0
+                );
+            });
+        }
+
+        #[test]
         fn preserves_listing_refusal_before_any_listing_child() {
             with_changed_discovery(|captured, workspace| {
                 let (owned, executor) = executor(LISTING_AGGREGATE_LIMIT_BYTES - 1);
@@ -8226,7 +9154,7 @@ fn main() {
         }
 
         #[test]
-        fn renders_every_initial_listing_projection_with_its_completed_child() {
+        fn renders_every_completed_listing_projection_with_its_completed_child() {
             let (_owned, executor) = executor(LISTING_AGGREGATE_LIMIT_BYTES);
             let artifact_request = executor.request(
                 ChildRequest {
@@ -8249,36 +9177,62 @@ fn main() {
             let shared_result = Arc::new(completed);
             let cases = [
                 (
+                    ListingKind::Initial,
                     MutationError::Unattributed {
                         candidate: "wrong-span".to_owned(),
                     },
+                    "\"listing\":{\"kind\":\"initial\"}",
                     "\"class\":\"discovery\"",
                     "wrong-span",
                 ),
                 (
+                    ListingKind::Initial,
                     MutationError::Ambiguous {
                         candidate: "ambiguous".to_owned(),
                     },
+                    "\"listing\":{\"kind\":\"initial\"}",
                     "\"class\":\"discovery\"",
                     "ambiguous",
                 ),
                 (
+                    ListingKind::Initial,
                     MutationError::EmptySelection,
+                    "\"listing\":{\"kind\":\"initial\"}",
                     "\"class\":\"contract\"",
                     "cannot be empty",
                 ),
                 (
+                    ListingKind::Initial,
                     MutationError::DuplicateSelection {
                         candidate: "duplicate".to_owned(),
                     },
+                    "\"listing\":{\"kind\":\"initial\"}",
                     "\"class\":\"contract\"",
                     "duplicate",
                 ),
+                (
+                    ListingKind::Global,
+                    MutationError::DuplicateTarget {
+                        qualified: "duplicate-target".to_owned(),
+                    },
+                    "\"listing\":{\"kind\":\"global\"}",
+                    "\"class\":\"contract\"",
+                    "duplicate-target",
+                ),
+                (
+                    ListingKind::Global,
+                    MutationError::UnrequestedTarget {
+                        qualified: "unrequested-target".to_owned(),
+                    },
+                    "\"listing\":{\"kind\":\"global\"}",
+                    "\"class\":\"discovery\"",
+                    "unrequested-target",
+                ),
             ];
 
-            for (cause_source, class, detail) in cases {
+            for (kind, cause_source, listing, class, detail) in cases {
                 let refusal = completed_listing_for_test(
-                    ListingKind::Initial,
+                    kind,
                     artifact_request.clone(),
                     Arc::clone(&shared_result),
                     cause_source,
@@ -8292,7 +9246,7 @@ fn main() {
                     .expect("the completed initial listing evidence must compose");
 
                 assert!(report.events.contains("\"kind\":\"listing_refusal\""));
-                assert!(report.events.contains("\"listing\":{\"kind\":\"initial\"}"));
+                assert!(report.events.contains(listing));
                 assert!(report.events.contains("\"arguments\":[\"listing\"]"));
                 assert!(report.events.contains(class));
                 assert!(report.events.contains(detail));
@@ -9619,7 +10573,7 @@ fn main() {
             ConfigurationInputs, Error as ConfigurationError, InheritedEnvironment,
         };
         use crate::cli::Mode;
-        use crate::contracts::map::Error as ContractMapError;
+        use crate::contracts::map::{Error as ContractMapError, Unmapped};
         use crate::failure::FailureClass;
         use crate::git::snapshot;
         use crate::model::function::{PackageName, TargetKind, TargetName};
@@ -10170,6 +11124,81 @@ fn main() {
                     .and_then(serde_json::Value::as_str),
                 Some("succeeded")
             );
+        }
+
+        #[test]
+        fn contract_mapping_refusals_retain_the_completed_inventory_child() {
+            let completed = inventory_for_run(
+                &Replay::new(vec![Ok(success(r#"{"test-count":0,"rust-suites":{}}"#))]),
+                Path::new("/workspace"),
+                Path::new("/owned"),
+                &inventory_versions(),
+                &super::super::fixture_build_configuration(),
+                &Cancellation::new(),
+            )
+            .expect("the empty inventory must retain its completed child");
+            let cases = [
+                ("missing_unit", "no unit contract was found"),
+                ("missing_property", "no property contract was found"),
+                ("collision", "one contract prefix names two functions"),
+            ];
+
+            for (qualified, detail) in cases {
+                let primary = Error::Contracts {
+                    source: ContractMapError::Unmapped {
+                        targets: vec![Unmapped {
+                            qualified: qualified.to_owned(),
+                            detail: detail.to_owned(),
+                            remedy: "repair the exact contract mapping",
+                        }],
+                    },
+                };
+                let RunFailure::BeforeReport(failure) = completed.contract_refusal(primary) else {
+                    return;
+                };
+                let report = before_report(
+                    &Request {
+                        selector: "HEAD".to_owned(),
+                        mode: Mode::Test,
+                        jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                        fail_fast: false,
+                        verbose: false,
+                    },
+                    &failure,
+                    Vec::new(),
+                )
+                .expect("the observed contract refusal must compose");
+                let event: serde_json::Value = serde_json::from_str(report.events.trim())
+                    .expect("the taskless contract refusal must parse");
+
+                assert_eq!(
+                    event
+                        .pointer("/failure/stage")
+                        .and_then(serde_json::Value::as_str),
+                    Some("contract_mapping")
+                );
+                assert_eq!(
+                    event
+                        .pointer("/failure/kind")
+                        .and_then(serde_json::Value::as_str),
+                    Some("child_refusal")
+                );
+                assert_eq!(
+                    event
+                        .pointer("/failure/request/program")
+                        .and_then(serde_json::Value::as_str),
+                    Some("cargo")
+                );
+                assert_eq!(
+                    event
+                        .pointer("/failure/child/completion/kind")
+                        .and_then(serde_json::Value::as_str),
+                    Some("succeeded")
+                );
+                assert!(report.events.contains("\"nextest\""));
+                assert!(report.events.contains("\"list\""));
+                assert!(report.events.contains(qualified));
+            }
         }
 
         #[test]
@@ -12251,7 +13280,19 @@ fn main() {
                 graph_failure
                     .report()
                     .events
-                    .contains("\"stage\":\"metadata\"")
+                    .contains("\"stage\":\"git_discovery\"")
+            );
+            assert!(
+                graph_failure
+                    .report()
+                    .events
+                    .contains("\"kind\":\"git_refusal\"")
+            );
+            assert!(
+                graph_failure
+                    .report()
+                    .events
+                    .contains("\"projection\":\"source_read\"")
             );
         }
 

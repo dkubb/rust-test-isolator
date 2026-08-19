@@ -2506,16 +2506,16 @@ fn prove_targets_with_cancellation(
     let mut requested = BTreeSet::new();
     for target in targets {
         if !requested.insert(target.key()) {
-            return Err(Error::DuplicateTarget {
+            return Err(source.proof().refusal(Error::DuplicateTarget {
                 qualified: target.key().qualified(),
-            });
+            }));
         }
     }
     for (target, _candidate) in source.attributed().candidates() {
         if !requested.contains(target) {
-            return Err(Error::UnrequestedTarget {
+            return Err(source.proof().refusal(Error::UnrequestedTarget {
                 qualified: target.qualified(),
-            });
+            }));
         }
     }
     let mut proven = Vec::with_capacity(targets.len());
@@ -4993,20 +4993,21 @@ mod tests {
             .expect("the exact listing must build")
     }
 
-    /// Proves one refusal delegates through the exact initial listing carrier.
+    /// Proves one refusal delegates through one exact completed listing carrier.
     #[expect(
         clippy::panic,
         reason = "the strict evidence oracle rejects every foreign refusal variant"
     )]
-    pub(super) fn completed_initial_source<'error>(
+    fn completed_listing_source<'error>(
         error: &'error MutationError,
+        kind: super::ListingKind,
         request: &ArtifactRequest,
         result: &Arc<ArtifactResult>,
     ) -> &'error MutationError {
         let MutationError::CompletedListing { failure } = error else {
             panic!("the refusal must retain completed listing evidence");
         };
-        assert_eq!(failure.kind(), super::ListingKind::Initial);
+        assert_eq!(failure.kind(), kind);
         assert_eq!(failure.request(), request);
         assert!(ptr::eq(failure.result(), result.as_ref()));
         assert_eq!(error.class(), failure.source().class());
@@ -5025,6 +5026,24 @@ mod tests {
             result.child().observation
         );
         failure.source()
+    }
+
+    /// Proves one refusal delegates through the exact initial listing carrier.
+    pub(super) fn completed_initial_source<'error>(
+        error: &'error MutationError,
+        request: &ArtifactRequest,
+        result: &Arc<ArtifactResult>,
+    ) -> &'error MutationError {
+        completed_listing_source(error, super::ListingKind::Initial, request, result)
+    }
+
+    /// Proves one refusal delegates through the exact global listing carrier.
+    pub(super) fn completed_global_source<'error>(
+        error: &'error MutationError,
+        request: &ArtifactRequest,
+        result: &Arc<ArtifactResult>,
+    ) -> &'error MutationError {
+        completed_listing_source(error, super::ListingKind::Global, request, result)
     }
 
     #[expect(
@@ -6149,11 +6168,12 @@ mod tests {
 
     mod prove_targets {
         use super::{
-            ATTRIBUTION_JSON, Fake, JSON, MutationError, RefusingFake, prove_targets, selection,
-            target, tree,
+            ATTRIBUTION_JSON, Fake, JSON, MutationError, RefusingFake, completed_global_source,
+            prove_targets, selection, target, tree,
         };
         use crate::process::Error as ProcessError;
         use std::path::Path;
+        use std::sync::Arc;
 
         #[test]
         fn production_entry_refuses_the_wrong_aggregate_budget() {
@@ -6222,40 +6242,47 @@ mod tests {
         fn refuses_a_duplicate_target() {
             let executor = Fake::new(ATTRIBUTION_JSON);
             let duplicate = target("double_until");
+            let selection = selection();
+            let expected_request = selection.proof().request().clone();
+            let expected_result = Arc::clone(&selection.proof().completed);
 
-            let result = prove_targets(
+            let error = prove_targets(
                 &executor,
                 Path::new("/workspace"),
-                selection(),
+                selection,
                 &[duplicate.clone(), duplicate],
-            );
+            )
+            .expect_err("a duplicate requested target must refuse");
+            let source = completed_global_source(&error, &expected_request, &expected_result);
 
             assert_eq!(
-                result,
-                Err(MutationError::DuplicateTarget {
+                source,
+                &MutationError::DuplicateTarget {
                     qualified: "double_until".to_owned(),
-                })
+                }
             );
+            assert!(executor.requests.borrow().is_empty());
         }
 
         #[test]
         fn refuses_a_candidate_outside_the_requested_targets() {
             let executor = Fake::new(ATTRIBUTION_JSON);
             let requested = target("untouched");
+            let selection = selection();
+            let expected_request = selection.proof().request().clone();
+            let expected_result = Arc::clone(&selection.proof().completed);
 
-            let result = prove_targets(
-                &executor,
-                Path::new("/workspace"),
-                selection(),
-                &[requested],
-            );
+            let error = prove_targets(&executor, Path::new("/workspace"), selection, &[requested])
+                .expect_err("a candidate outside the requested targets must refuse");
+            let source = completed_global_source(&error, &expected_request, &expected_result);
 
             assert_eq!(
-                result,
-                Err(MutationError::UnrequestedTarget {
+                source,
+                &MutationError::UnrequestedTarget {
                     qualified: "double_until".to_owned(),
-                })
+                }
             );
+            assert!(executor.requests.borrow().is_empty());
         }
 
         #[test]
@@ -10565,11 +10592,13 @@ mod proptests {
 
     mod prove_targets {
         use crate::adapters::mutation::tests::{
-            ATTRIBUTION_JSON, Fake, JSON, configuration, duplicate_listing, selection_on, target,
+            ATTRIBUTION_JSON, Fake, JSON, completed_global_source, configuration,
+            duplicate_listing, selection_on, target,
         };
         use crate::adapters::mutation::{Error as MutationError, prove_targets_with};
         use proptest::prelude::*;
         use std::path::PathBuf;
+        use std::sync::Arc;
 
         fn workspace(segment: &str) -> PathBuf {
             PathBuf::from(format!("/workspace/{segment}"))
@@ -10603,21 +10632,34 @@ mod proptests {
                         }
                         _ => (JSON, vec![selected], "projection"),
                     };
+                    let selection = selection_on(&directory);
+                    let expected_request = selection.proof().request().clone();
+                    let expected_result = Arc::clone(&selection.proof().completed);
                     let observed = prove_targets_with(
                         &Fake::new(output),
                         &directory,
-                        selection_on(&directory),
+                        selection,
                         &targets,
                         &configuration(),
                     );
                     let classified = match expected {
                         "accepted" => observed.is_ok(),
-                        "duplicate" => {
-                            matches!(observed, Err(MutationError::DuplicateTarget { .. }))
-                        }
-                        "unrequested" => {
-                            matches!(observed, Err(MutationError::UnrequestedTarget { .. }))
-                        }
+                        "duplicate" => observed.as_ref().is_err_and(|error| matches!(
+                            completed_global_source(
+                                error,
+                                &expected_request,
+                                &expected_result,
+                            ),
+                            MutationError::DuplicateTarget { .. }
+                        )),
+                        "unrequested" => observed.as_ref().is_err_and(|error| matches!(
+                            completed_global_source(
+                                error,
+                                &expected_request,
+                                &expected_result,
+                            ),
+                            MutationError::UnrequestedTarget { .. }
+                        )),
                         "projection" => matches!(
                             observed,
                             Err(MutationError::CompletedListing { failure })
