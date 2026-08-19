@@ -418,9 +418,9 @@ Proposed commits:
 
 1. `Harden hostile input and output boundaries`
 2. `Document installation and supported versions`
-3. `Dogfood isolated tests in git-precommit`
-4. `Dogfood isolated coverage in git-precommit`
-5. `Dogfood isolated mutation in git-precommit`
+3. `Dogfood isolated tests in git-split`
+4. `Dogfood isolated coverage in git-split`
+5. `Dogfood isolated mutation in git-split`
 6. `Publish the initial compatibility contract`
 
 Dogfood begins read-only: compare plans and verdicts with manually scoped
@@ -459,7 +459,7 @@ Current dogfood evidence:
   target override. The same witness observes a host built-in cfg as active,
   the default feature cfg as active, and an unsupported custom cfg as unknown.
   Architecture open issue 11 is therefore ratified rather than deferred.
-- A separate reviewable `git-precommit` consumer change adds sibling property
+- A separate reviewable `git-split` consumer change adds sibling property
   contracts for resume, abort, retry, and start; disambiguates the private
   recovery-id helper; and enables a hermetic binary dispatch contract. At
   consumer checkpoint `e916ba8`, default mode over `7541430^..HEAD` passes all
@@ -482,7 +482,7 @@ Current dogfood evidence:
 Next executable sequence:
 
 1. The initial product has no remaining implementation stage.
-2. `git-precommit` gate adoption remains a separate consumer decision. If it
+2. `git-split` gate adoption remains a separate consumer decision. If it
    adopts the strict modes, expand its unit and generated contracts until the
    recorded 70-task coverage and mutation comparisons pass; do not weaken this
    tool's class-independent claims to make adoption easier.
@@ -494,7 +494,7 @@ Acceptance:
 - cleanup removes only invocation-owned paths and reports every retained path;
 - no child tool writes build or verification artifacts inside the repository;
 - all three modes have end-to-end fixture witnesses;
-- `git-precommit` comparisons find no unexplained target, test, coverage, or
+- `git-split` comparisons find no unexplained target, test, coverage, or
   mutant differences;
 - installation pins or checks every correctness-relevant tool version; and
 - documentation states precisely what each mode proves and does not prove.

@@ -729,7 +729,7 @@ clock, CPU-count, and child-control adapters deterministically cover failure,
 cancellation, truncation, and postflight drift without sleeping.
 
 At least one end-to-end dogfood test runs each complete mode against a pinned
-fixture workspace. The target `git-precommit` repository is a later acceptance
+fixture workspace. The target `git-split` repository is a later acceptance
 consumer, not the only test fixture.
 
 ## 14. Reliability and Security
