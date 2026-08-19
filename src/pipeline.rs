@@ -4479,6 +4479,11 @@ fn coverage_tool_versions(
     cargo_environment: &[(String, String)],
     cancellation: &Cancellation,
 ) -> Result<ToolVersions, Error> {
+    let mut coverage_environment = cargo_environment.to_vec();
+    coverage_environment.push((
+        coverage_adapter::TOOLCHAIN_VARIABLE.to_owned(),
+        coverage_adapter::BRANCH_TOOLCHAIN.to_owned(),
+    ));
     let probes = vec![
         exact_tool_probe(
             executor,
@@ -4513,7 +4518,16 @@ fn coverage_tool_versions(
             "cargo",
             vec!["llvm-cov".to_owned(), "--version".to_owned()],
             ToolName::CargoLlvmCov,
-            cargo_environment,
+            &coverage_environment,
+            cancellation,
+        )?,
+        exact_tool_probe(
+            executor,
+            directory,
+            "cargo",
+            vec!["--version".to_owned()],
+            ToolName::CargoBranchCoverage,
+            &coverage_environment,
             cancellation,
         )?,
         exact_tool_probe(
@@ -5115,7 +5129,7 @@ mod tests {
         use core::cell::RefCell;
         use std::fs;
         use std::io;
-        use std::path::PathBuf;
+        use std::path::{Path, PathBuf};
         use std::thread;
         use tempfile::tempdir;
 
@@ -5127,7 +5141,23 @@ mod tests {
             /// The arranged compiler identity.
             rustc: &'static str,
             /// One exact command that must fail at the process seam.
-            refuses: Option<&'static str>,
+            refuses: Option<(&'static str, Option<&'static str>)>,
+        }
+
+        /// One exact diagnostic probe request.
+        fn probe_request(
+            directory: &Path,
+            program: &str,
+            arguments: &[&str],
+            environment: Vec<(String, String)>,
+        ) -> ChildRequest {
+            ChildRequest {
+                program: program.to_owned(),
+                arguments: arguments.iter().map(ToString::to_string).collect(),
+                directory: directory.to_path_buf(),
+                environment,
+                stdout_capture: StdoutCapture::Diagnostic,
+            }
         }
 
         impl Executor for Probes {
@@ -5138,22 +5168,30 @@ mod tests {
             )]
             fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
                 self.requests.borrow_mut().push(request.clone());
-                if self.refuses == Some(request.rendered().as_str()) {
+                let toolchain = request.environment.iter().find_map(|(name, value)| {
+                    (name == "RUSTUP_TOOLCHAIN").then_some(value.as_str())
+                });
+                if self.refuses == Some((request.rendered().as_str(), toolchain)) {
                     return Err(ProcessError::Spawn {
                         command: request.rendered(),
                         detail: "refused probe".to_owned(),
                     });
                 }
-                let output = match request.rendered().as_str() {
-                    "cargo --version" => "cargo 1.97.0 (c980f4866 2026-06-30)\n",
-                    "rustc --version" => self.rustc,
-                    "cargo nextest --version" => "cargo-nextest 0.9.122 (14513ce84 2026-01-14)\n",
-                    "cargo llvm-cov --version" => "cargo-llvm-cov 0.8.7\n",
-                    "cargo mutants --version" => "cargo-mutants 27.1.0\n",
-                    "rustup run nightly-2026-06-01 rustc --version" => {
+                let output = match (request.rendered().as_str(), toolchain) {
+                    ("cargo --version", Some("nightly-2026-06-01")) => {
+                        "cargo 1.98.0-nightly (fbb61be30 2026-05-26)\n"
+                    }
+                    ("cargo --version", None) => "cargo 1.97.0 (c980f4866 2026-06-30)\n",
+                    ("rustc --version", _) => self.rustc,
+                    ("cargo nextest --version", _) => {
+                        "cargo-nextest 0.9.122 (14513ce84 2026-01-14)\n"
+                    }
+                    ("cargo llvm-cov --version", _) => "cargo-llvm-cov 0.8.7\n",
+                    ("cargo mutants --version", _) => "cargo-mutants 27.1.0\n",
+                    ("rustup run nightly-2026-06-01 rustc --version", _) => {
                         "rustc 1.98.0-nightly (14210df0e 2026-05-31)\n"
                     }
-                    other => panic!("unexpected probe: {other}"),
+                    (other, _) => panic!("unexpected probe: {other}"),
                 };
                 let total = output.len().try_into().expect("the length must fit");
                 Ok(ChildResult {
@@ -5231,46 +5269,33 @@ mod tests {
                 refuses: None,
             };
             let expected_requests = vec![
-                ChildRequest {
-                    program: "cargo".to_owned(),
-                    arguments: vec!["--version".to_owned()],
-                    directory: directory.clone(),
-                    environment: Vec::new(),
-                    stdout_capture: StdoutCapture::Diagnostic,
-                },
-                ChildRequest {
-                    program: "rustc".to_owned(),
-                    arguments: vec!["--version".to_owned()],
-                    directory: directory.clone(),
-                    environment: Vec::new(),
-                    stdout_capture: StdoutCapture::Diagnostic,
-                },
-                ChildRequest {
-                    program: "cargo".to_owned(),
-                    arguments: vec!["nextest".to_owned(), "--version".to_owned()],
-                    directory: directory.clone(),
-                    environment: Vec::new(),
-                    stdout_capture: StdoutCapture::Diagnostic,
-                },
-                ChildRequest {
-                    program: "cargo".to_owned(),
-                    arguments: vec!["llvm-cov".to_owned(), "--version".to_owned()],
-                    directory: directory.clone(),
-                    environment: Vec::new(),
-                    stdout_capture: StdoutCapture::Diagnostic,
-                },
-                ChildRequest {
-                    program: "rustup".to_owned(),
-                    arguments: vec![
-                        "run".to_owned(),
+                probe_request(&directory, "cargo", &["--version"], Vec::new()),
+                probe_request(&directory, "rustc", &["--version"], Vec::new()),
+                probe_request(&directory, "cargo", &["nextest", "--version"], Vec::new()),
+                probe_request(
+                    &directory,
+                    "cargo",
+                    &["llvm-cov", "--version"],
+                    vec![(
+                        "RUSTUP_TOOLCHAIN".to_owned(),
                         "nightly-2026-06-01".to_owned(),
-                        "rustc".to_owned(),
-                        "--version".to_owned(),
-                    ],
-                    directory: directory.clone(),
-                    environment: Vec::new(),
-                    stdout_capture: StdoutCapture::Diagnostic,
-                },
+                    )],
+                ),
+                probe_request(
+                    &directory,
+                    "cargo",
+                    &["--version"],
+                    vec![(
+                        "RUSTUP_TOOLCHAIN".to_owned(),
+                        "nightly-2026-06-01".to_owned(),
+                    )],
+                ),
+                probe_request(
+                    &directory,
+                    "rustup",
+                    &["run", "nightly-2026-06-01", "rustc", "--version"],
+                    Vec::new(),
+                ),
             ];
 
             let versions = preflight_tool_versions(
@@ -5290,6 +5315,16 @@ mod tests {
                 Some(
                     &ToolProbe::parse(ToolName::CargoLlvmCov, "cargo-llvm-cov 0.8.7")
                         .expect("the expected coverage probe must parse")
+                )
+            );
+            assert_eq!(
+                versions.exact(ToolName::CargoBranchCoverage),
+                Some(
+                    &ToolProbe::parse(
+                        ToolName::CargoBranchCoverage,
+                        "cargo 1.98.0-nightly (fbb61be30 2026-05-26)",
+                    )
+                    .expect("the expected branch Cargo probe must parse")
                 )
             );
             assert_eq!(
@@ -5440,19 +5475,20 @@ mod tests {
 
         #[test]
         fn preserves_each_coverage_probe_process_refusal() {
-            let commands = [
-                "cargo --version",
-                "rustc --version",
-                "cargo nextest --version",
-                "cargo llvm-cov --version",
-                "rustup run nightly-2026-06-01 rustc --version",
+            let probes = [
+                ("cargo --version", None),
+                ("rustc --version", None),
+                ("cargo nextest --version", None),
+                ("cargo llvm-cov --version", Some("nightly-2026-06-01")),
+                ("cargo --version", Some("nightly-2026-06-01")),
+                ("rustup run nightly-2026-06-01 rustc --version", None),
             ];
 
-            for (index, command) in commands.into_iter().enumerate() {
+            for (index, refusal) in probes.into_iter().enumerate() {
                 let executor = Probes {
                     requests: RefCell::new(Vec::new()),
                     rustc: "rustc 1.97.0 (2d8144b78 2026-07-07)\n",
-                    refuses: Some(command),
+                    refuses: Some(refusal),
                 };
 
                 let error = preflight_tool_versions(
@@ -5471,18 +5507,18 @@ mod tests {
 
         #[test]
         fn preserves_each_mutation_probe_process_refusal() {
-            let commands = [
-                "cargo --version",
-                "rustc --version",
-                "cargo nextest --version",
-                "cargo mutants --version",
+            let probes = [
+                ("cargo --version", None),
+                ("rustc --version", None),
+                ("cargo nextest --version", None),
+                ("cargo mutants --version", None),
             ];
 
-            for (index, command) in commands.into_iter().enumerate() {
+            for (index, refusal) in probes.into_iter().enumerate() {
                 let executor = Probes {
                     requests: RefCell::new(Vec::new()),
                     rustc: "rustc 1.97.0 (2d8144b78 2026-07-07)\n",
-                    refuses: Some(command),
+                    refuses: Some(refusal),
                 };
 
                 let error = mutation_tool_versions(
@@ -5808,6 +5844,11 @@ mod tests {
             ToolVersions::from_probes(vec![
                 ToolProbe::parse(ToolName::Cargo, "cargo 1.97.0 (c980f4866 2026-06-30)")
                     .expect("the Cargo probe must parse"),
+                ToolProbe::parse(
+                    ToolName::CargoBranchCoverage,
+                    "cargo 1.98.0-nightly (fbb61be30 2026-05-26)",
+                )
+                .expect("the branch Cargo probe must parse"),
                 ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
                     .expect("the compiler probe must parse"),
                 ToolProbe::parse(

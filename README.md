@@ -29,7 +29,7 @@ planners compare those identities with the exact Stage 0 compatibility pins:
 | Boundary | Required compatibility |
 | --- | --- |
 | every plan | `cargo 1.97.0 (c980f4866 2026-06-30)`, `rustc 1.97.0 (2d8144b78 2026-07-07)`, and `cargo-nextest 0.9.122 (14513ce84 2026-01-14)` identities |
-| coverage plan | normalized `cargo-llvm-cov 0.8.7` and `rustc 1.98.0-nightly (14210df0e 2026-05-31)` identities |
+| coverage plan | normalized `cargo-llvm-cov 0.8.7`, `cargo 1.98.0-nightly (fbb61be30 2026-05-26)`, and `rustc 1.98.0-nightly (14210df0e 2026-05-31)` identities |
 | mutation plan | normalized `cargo-mutants 27.1.0` identity |
 | coverage report parser | `llvm.coverage.json.export` schema version `3.1.0` |
 

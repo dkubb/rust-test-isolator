@@ -560,7 +560,9 @@ only from an exit code.
 Each coverage task runs only one function's one test class through
 cargo-llvm-cov and nextest. It requests LLVM JSON and branch coverage. Branch
 coverage requires a nightly toolchain (`-Z coverage-options=branch`); the
-ratified pin is `nightly-2026-06-01`, and the accepted export schema is
+ratified pin is `nightly-2026-06-01`, including Cargo
+`1.98.0-nightly (fbb61be30 2026-05-26)` and rustc
+`1.98.0-nightly (14210df0e 2026-05-31)`, and the accepted export schema is
 `llvm.coverage.json.export` version 3.1.0 only. The stable-fallback trap is
 load-bearing: without `--branch`, branch arrays are empty and the summary
 branch count is zero — indistinguishable from branch-free code — so the
@@ -855,12 +857,14 @@ The following are blockers, ordered before broad implementation:
    under real concurrency, LLVM JSON mapping, and zero-count branch sides
    summing to the summary's uncovered count.
 7. **Coverage toolchain.** RATIFIED by the Stage 0.5 spike:
-   `nightly-2026-06-01` (rustc 1.98.0-nightly 14210df0e) for branch
+   `nightly-2026-06-01` (cargo 1.98.0-nightly fbb61be30 and rustc
+   1.98.0-nightly 14210df0e) for branch
    coverage, export schema 3.1.0 only, and the stable-fallback trap
    documented in Section 10.2. The preflight probe compares each tool's
    `--version` line including build metadata against the pinned table
    (cargo 1.97.0 c980f4866, cargo-nextest 0.9.122 14513ce84,
-   cargo-llvm-cov 0.8.7, cargo-mutants 27.1.0, rustc 1.97.0 2d8144b78);
+   cargo-llvm-cov 0.8.7, cargo-mutants 27.1.0, rustc 1.97.0 2d8144b78,
+   plus the coverage Cargo and rustc identities above);
    with no tool emitting schema versions, this table is the single schema
    gate.
 8. **Generic functions.** RATIFIED by the Stage 0.4 spike: a generic

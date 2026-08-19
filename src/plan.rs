@@ -79,6 +79,9 @@ const SUPPORTED_COMPILER: &str = "rustc 1.97.0 (2d8144b78 2026-07-07)";
 /// The exact Cargo report whose resolver and configuration interfaces are used.
 pub(crate) const SUPPORTED_CARGO: &str = "cargo 1.97.0 (c980f4866 2026-06-30)";
 
+/// The exact Cargo selected by the branch-coverage toolchain.
+const SUPPORTED_BRANCH_CARGO: &str = "cargo 1.98.0-nightly (fbb61be30 2026-05-26)";
+
 /// The exact test runner report proven by Stage 0.
 const SUPPORTED_RUNNER_PROBE: &str = "cargo-nextest 0.9.122 (14513ce84 2026-01-14)";
 
@@ -605,6 +608,12 @@ pub(crate) fn plan_mutation(
 /// are required: without the second, every branch array is empty and
 /// the branch dimension would silently pass.
 fn require_coverage_tools(versions: &ToolVersions) -> Result<CoverageCapability, Error> {
+    require_exact_probe(
+        versions,
+        ToolName::CargoBranchCoverage,
+        SUPPORTED_BRANCH_CARGO,
+        "coverage",
+    )?;
     require_exact_probe(
         versions,
         ToolName::CargoLlvmCov,
@@ -1207,8 +1216,18 @@ mod tests {
 
         /// A tool table carrying the given coverage reports.
         fn covered_with(driver: &str, compiler: &str) -> ToolVersions {
+            covered_with_branch_cargo(super::super::SUPPORTED_BRANCH_CARGO, driver, compiler)
+        }
+
+        /// A coverage table carrying an explicit branch-toolchain Cargo report.
+        fn covered_with_branch_cargo(
+            branch_cargo: &str,
+            driver: &str,
+            compiler: &str,
+        ) -> ToolVersions {
             ToolVersions::from_probes(vec![
                 probe(ToolName::Cargo, "cargo 1.97.0 (c980f4866 2026-06-30)"),
+                probe(ToolName::CargoBranchCoverage, branch_cargo),
                 probe(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)"),
                 probe(
                     ToolName::CargoNextest,
@@ -1503,6 +1522,10 @@ mod tests {
             let mapped = contracts(&targets);
             let declared = ToolVersions::new(vec![
                 (
+                    ToolName::CargoBranchCoverage,
+                    Version::parse("1.98.0-nightly").expect("the version must parse"),
+                ),
+                (
                     ToolName::Rustc,
                     Version::parse("1.97.0").expect("the version must parse"),
                 ),
@@ -1536,6 +1559,22 @@ mod tests {
             );
 
             assert!(error.to_string().contains("cargo-llvm-cov 0.8.7"));
+        }
+
+        #[test]
+        fn refuses_a_different_branch_cargo_version() {
+            let targets = vec![target("beta", "describe")];
+            let mapped = contracts(&targets);
+            let versions = covered_with_branch_cargo(
+                "cargo 1.99.0-nightly (fbb61be30 2026-05-26)",
+                super::super::SUPPORTED_COVERAGE_DRIVER,
+                super::super::SUPPORTED_BRANCH_COMPILER,
+            );
+
+            let error = plan_coverage(&targets, &mapped, &versions, jobs(), false)
+                .expect_err("a different coverage Cargo must refuse");
+
+            assert!(error.to_string().contains("1.98.0-nightly"));
         }
 
         #[test]

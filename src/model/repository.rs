@@ -680,6 +680,8 @@ pub struct BuildConfiguration {
 pub enum ToolName {
     /// Cargo, whose resolver and configuration interfaces every mode trusts.
     Cargo,
+    /// The Cargo selected by the pinned branch-coverage toolchain.
+    CargoBranchCoverage,
     /// The Rust compiler that builds every package under test.
     Rustc,
     /// The nightly Rust compiler that provides the unstable
@@ -700,6 +702,7 @@ impl ToolName {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Cargo => "cargo",
+            Self::CargoBranchCoverage => "cargo-branch-coverage",
             Self::Rustc => "rustc",
             Self::RustcBranchCoverage => "rustc-branch-coverage",
             Self::CargoNextest => "cargo-nextest",
@@ -712,7 +715,7 @@ impl ToolName {
     #[inline]
     const fn reported_name(self) -> &'static str {
         match self {
-            Self::Cargo => "cargo",
+            Self::Cargo | Self::CargoBranchCoverage => "cargo",
             Self::Rustc | Self::RustcBranchCoverage => "rustc",
             Self::CargoNextest => "cargo-nextest",
             Self::CargoLlvmCov => "cargo-llvm-cov",
@@ -1419,6 +1422,8 @@ mod tests {
         fn names_every_pinned_tool() {
             assert_eq!(
                 [
+                    ToolName::Cargo,
+                    ToolName::CargoBranchCoverage,
                     ToolName::Rustc,
                     ToolName::RustcBranchCoverage,
                     ToolName::CargoNextest,
@@ -1427,6 +1432,8 @@ mod tests {
                 ]
                 .map(ToolName::name),
                 [
+                    "cargo",
+                    "cargo-branch-coverage",
                     "rustc",
                     "rustc-branch-coverage",
                     "cargo-nextest",
