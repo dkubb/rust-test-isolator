@@ -10280,6 +10280,24 @@ fn main() {
         path = \"src/lib.rs\"\n\
         crate-type = [\"cdylib\"]\n";
 
+    /// A fixture manifest containing one binary that default features do not
+    /// enable.
+    const REQUIRED_FEATURE_MANIFEST: &str = "[package]\n\
+        name = \"witness\"\n\
+        version = \"0.1.0\"\n\
+        edition = \"2021\"\n\
+        \n\
+        [features]\n\
+        disabled = []\n\
+        \n\
+        [lib]\n\
+        path = \"src/lib.rs\"\n\
+        \n\
+        [[bin]]\n\
+        name = \"disabled\"\n\
+        path = \"src/bin/disabled.rs\"\n\
+        required-features = [\"disabled\"]\n";
+
     /// The fixture library, following the adopted test convention in
     /// both classes.
     const LIBRARY: &str = "//! Witness library following the adopted test convention.\n\
@@ -11751,8 +11769,9 @@ fn main() {
         use super::{
             BROKEN_CHANGE, CDYLIB_MANIFEST, COLLIDING_BODY, COLLIDING_CHANGE, COLLIDING_LIBRARY,
             CORRECT_CHANGE, FEATURE_LIBRARY, FEATURE_MANIFEST, LIBRARY, MANIFEST, ORIGINAL_BODY,
-            PRIVATE_BODY, PRIVATE_CHANGE, PRIVATE_LIBRARY, STRUCT_CHANGE, STRUCT_LIBRARY,
-            UNCOVERED_CHANGE, ZERO_INPUT_BODY, ZERO_INPUT_CHANGE, ZERO_INPUT_LIBRARY,
+            PRIVATE_BODY, PRIVATE_CHANGE, PRIVATE_LIBRARY, REQUIRED_FEATURE_MANIFEST,
+            STRUCT_CHANGE, STRUCT_LIBRARY, UNCOVERED_CHANGE, ZERO_INPUT_BODY, ZERO_INPUT_CHANGE,
+            ZERO_INPUT_LIBRARY,
         };
         use crate::cli::Mode;
         use crate::failure::{ExitStatus, FailureClass};
@@ -13154,6 +13173,24 @@ fn main() {
                 report.events
             );
             assert!(report.events.contains("\"target_kind\":\"lib\""));
+        }
+
+        #[test]
+        fn omits_a_default_disabled_required_feature_target_before_cargo_probing() {
+            let repo = packaged(REQUIRED_FEATURE_MANIFEST, LIBRARY);
+            repo.write_file(
+                "src/bin/disabled.rs",
+                "compile_error!(\"the disabled binary must never compile\");\nfn main() {}\n",
+            )
+            .expect("the disabled binary must be written");
+            repo.commit_all("Add the disabled binary")
+                .expect("the disabled binary must commit");
+
+            let report = changed(&repo, CORRECT_CHANGE);
+
+            assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+            assert!(report.events.contains("\"task_count\":1"));
+            assert!(!report.events.contains("disabled"));
         }
 
         #[test]

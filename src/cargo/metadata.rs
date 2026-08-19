@@ -380,6 +380,9 @@ struct RawTarget {
     kind: Vec<String>,
     /// The absolute path of the target's root source file.
     src_path: String,
+    /// Features that Cargo requires before it enables this target.
+    #[serde(default, rename = "required-features")]
+    required_features: Vec<String>,
 }
 
 /// The argument vector the metadata query issues.
@@ -546,10 +549,18 @@ pub fn parse(document: &str, root: &Path) -> Result<Vec<SourceTarget>, Error> {
     })?;
     let mut targets: Vec<SourceTarget> = Vec::new();
     for package in &raw.packages {
+        let enabled: BTreeSet<String> = enabled(package)?.into_iter().collect();
         for target in &package.targets {
             let Some(kind) = supported_kind(&target.kind) else {
                 continue;
             };
+            if !target
+                .required_features
+                .iter()
+                .all(|feature| enabled.contains(feature))
+            {
+                continue;
+            }
             targets.push(SourceTarget {
                 target: CargoTarget {
                     package: package_name(&package.name)?,
@@ -755,6 +766,48 @@ mod tests {
                     ("mixed", TargetKind::Library),
                 ]
             );
+        }
+
+        #[test]
+        fn retains_only_targets_whose_required_features_are_enabled_by_default() {
+            let document = r#"{"packages":[{"name":"alpha","features":{
+                "default":["enabled"],"enabled":["transitive"],"transitive":[],
+                "disabled":[]},"targets":[
+                {"name":"always","kind":["bin"],"src_path":"/repo/src/bin/always.rs"},
+                {"name":"empty","kind":["bin"],"src_path":"/repo/src/bin/empty.rs",
+                 "required-features":[]},
+                {"name":"active","kind":["bin"],"src_path":"/repo/src/bin/active.rs",
+                 "required-features":["transitive"]},
+                {"name":"inactive","kind":["bin"],"src_path":"/repo/src/bin/inactive.rs",
+                 "required-features":["disabled"]},
+                {"name":"mixed","kind":["bin"],"src_path":"/repo/src/bin/mixed.rs",
+                 "required-features":["transitive","disabled"]},
+                {"name":"missing","kind":["bin"],"src_path":"/repo/src/bin/missing.rs",
+                 "required-features":["missing"]},
+                {"name":"dependency","kind":["bin"],"src_path":"/repo/src/bin/dependency.rs",
+                 "required-features":["dep:serde"]},
+                {"name":"foreign","kind":["bin"],"src_path":"/repo/src/bin/foreign.rs",
+                 "required-features":["serde/derive"]}]}]}"#;
+
+            let targets = parse(document, Path::new("/repo")).expect("the document must parse");
+            let names: Vec<&str> = targets
+                .iter()
+                .map(|target| target.target.name.text())
+                .collect();
+
+            assert_eq!(names, vec!["always", "empty", "active"]);
+        }
+
+        #[test]
+        fn refuses_an_unresolvable_default_feature_before_filtering_targets() {
+            let document = r#"{"packages":[{"name":"alpha","features":{
+                "default":["missing"]},"targets":[
+                {"name":"alpha","kind":["lib"],"src_path":"/repo/src/lib.rs"}]}]}"#;
+
+            let error = parse(document, Path::new("/repo"))
+                .expect_err("an invalid default-feature graph must refuse");
+
+            assert!(matches!(error, Error::UnresolvableFeature { .. }));
         }
 
         #[test]
