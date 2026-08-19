@@ -125,14 +125,23 @@ pub(crate) const CONFIGURED_ARTIFACT_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The environment variables removed from every child so an inherited
 /// value cannot redirect build output or repository access.
-pub const REMOVED_VARIABLES: [&str; 7] = [
+pub const REMOVED_VARIABLES: [&str; 16] = [
+    "CARGO_LLVM_COV",
+    "CARGO_LLVM_COV_BUILD_DIR",
+    "CARGO_LLVM_COV_SHOW_ENV",
+    "CARGO_LLVM_COV_TARGET_DIR",
     "CARGO_TARGET_DIR",
     "CARGO_BUILD_TARGET_DIR",
     "CARGO_RESOLVER_LOCKFILE_PATH",
     "GIT_DIR",
     "GIT_INDEX_FILE",
     "GIT_WORK_TREE",
+    "LLVM_PROFILE_FILE",
+    "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
+    "__CARGO_LLVM_COV_RUSTC_WRAPPER",
+    "__CARGO_LLVM_COV_RUSTC_WRAPPER_CRATE_NAMES",
+    "__CARGO_LLVM_COV_RUSTC_WRAPPER_RUSTFLAGS",
 ];
 
 /// The environment that confines Cargo build artifacts to one owned target
@@ -6647,6 +6656,31 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
+
+    #[test]
+    fn child_scrub_closes_every_build_and_repository_redirector() {
+        assert_eq!(
+            super::REMOVED_VARIABLES,
+            [
+                "CARGO_LLVM_COV",
+                "CARGO_LLVM_COV_BUILD_DIR",
+                "CARGO_LLVM_COV_SHOW_ENV",
+                "CARGO_LLVM_COV_TARGET_DIR",
+                "CARGO_TARGET_DIR",
+                "CARGO_BUILD_TARGET_DIR",
+                "CARGO_RESOLVER_LOCKFILE_PATH",
+                "GIT_DIR",
+                "GIT_INDEX_FILE",
+                "GIT_WORK_TREE",
+                "LLVM_PROFILE_FILE",
+                "RUSTC_WRAPPER",
+                "RUSTC_WORKSPACE_WRAPPER",
+                "__CARGO_LLVM_COV_RUSTC_WRAPPER",
+                "__CARGO_LLVM_COV_RUSTC_WRAPPER_CRATE_NAMES",
+                "__CARGO_LLVM_COV_RUSTC_WRAPPER_RUSTFLAGS",
+            ]
+        );
+    }
 
     #[test]
     fn cargo_environment_separates_target_and_shared_lock_paths() {

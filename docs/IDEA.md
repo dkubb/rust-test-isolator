@@ -434,6 +434,9 @@ location; mutation failures MUST identify every surviving or unaccounted
 mutant. A failure before planning has no function or test class and MUST retain
 its exact phase, cause, and any observed request without inventing planned-task
 context.
+If that request completed before parsing or projection refused, the failure
+MUST also retain the bounded terminal child result rather than imply that the
+command was not observed.
 
 Exit zero means every required task passed and the recorded repository inputs
 remained stable. Usage, discovery, contract, verification, external-tool, and

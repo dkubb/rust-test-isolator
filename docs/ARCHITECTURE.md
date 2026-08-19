@@ -665,7 +665,7 @@ and mutation remain exclusive user-selected modes with distinct claims.
 
 ### 11.1. JSONL
 
-Every planned stdout line is a self-contained schema-V6 object with at least:
+Every planned stdout line is a self-contained schema-V7 object with at least:
 
 - `schema_version`;
 - `event`;
@@ -680,13 +680,14 @@ Every planned stdout line is a self-contained schema-V6 object with at least:
 - tool names and versions relevant to the event; and
 - typed result or failure data.
 
-Every planned-task failure object also carries what was checked and found, the
-exact function and task class, the exact relevant tool table, and the next
-useful corrective action required by IDEA. An observed child retains its exact
-program and argument boundaries with command state `attempted`; a refusal
-before the process boundary records `not-observed` rather than a fabricated
-command. The deterministic `run_id` correlates evidence; it is not a unique
-temporary-directory name and identical invocations intentionally share it.
+Every planned-task failure object also carries what was checked and found, an
+embedded structured target identity, its exact contract classes, the exact
+relevant tool table, and the next useful corrective action required by IDEA.
+An observed child retains its exact program and argument boundaries with
+command state `attempted`; a refusal before the process boundary records
+`not-observed` rather than a fabricated command. The deterministic `run_id`
+correlates evidence; it is not a unique temporary-directory name and identical
+invocations intentionally share it.
 An adapter cannot discard that observation during a later projection:
 nextest listing retains it through inventory parsing and selection round-trip,
 and mutation execution retains it through outcome parsing and accounting.
@@ -707,9 +708,11 @@ Execution, report-collection, postflight, and cleanup failures are additive.
 No later phase rewrites an earlier result or replaces already collected task
 outcomes. A retained cleanup state names only a revalidated invocation root;
 an unverified state carries a path-free failure. Before planning, bounded
-source proof instead emits one schema-V6 `invocation_failure` without a
-fabricated run ID, task, outcome, or verdict. Unknown schema versions are
-rejected by consumers.
+source proof instead emits one schema-V7 `invocation_failure` without a
+fabricated run ID, task, outcome, or verdict. It records the exact pre-plan
+stage. When a completed child is the source for a later parse or projection
+refusal, it retains both the exact request and bounded child result. Unknown
+schema versions are rejected by consumers.
 
 Child stdout and stderr are never copied unbounded into events. The observation
 records an explicit truncation marker and a retained-artifact path when
@@ -855,15 +858,14 @@ drift is not.
 
 The following are blockers, ordered before broad implementation:
 
-1. **Selector mechanics.** RATIFIED by the Stage 0.3 spike: dirty and clean
-   `HEAD` dispatch, checkout snapshot diffs including untracked additions,
-   first-parent merge behavior, empty-tree root behavior, explicit endpoint
-   tree diffs, omitted and aliased ends, two-step strict-ancestor checks,
-   empty-range refusal, renames, and deletes are proven with real Git fixtures
-   and a reference resolver in `fixture-harness` (`selector::resolve`), which
-   Stage 2 implements against as its parity oracle. Remaining production
-   obligations: distinguish `merge-base` operational errors from refusals,
-   quoted-path output, binary hunks, and a rename-with-modification fixture.
+1. **Selector mechanics.** RATIFIED by the Stage 0.3 spike and Stage 2
+   production fixtures: dirty and clean `HEAD` dispatch, checkout snapshot
+   diffs including untracked additions, first-parent merge behavior, empty-tree
+   root behavior, explicit endpoint tree diffs, omitted and aliased ends,
+   two-step strict-ancestor checks, empty-range refusal, renames, and deletes
+   agree with the `fixture-harness` reference resolver. Production tests also
+   distinguish `merge-base` operational failures from ancestry refusals and
+   cover quoted paths, binary hunks, and a rename with modification.
 2. **Source-adapter sufficiency.** RATIFIED by the Stage 0.4 spike:
    `syn` 3.0.3 plus Kleene cfg evaluation yields byte-exact owned spans,
    structured module/owner identity, and active/inactive/unknown results

@@ -185,11 +185,13 @@ pub enum SchemaVersion {
     V5,
     /// Adds complete planned-task failure context and exact observed commands.
     V6,
+    /// Adds structured failure identity and observed pre-plan child refusals.
+    V7,
 }
 
 impl SchemaVersion {
     /// The version this build emits.
-    pub const CURRENT: Self = Self::V6;
+    pub const CURRENT: Self = Self::V7;
 
     /// The version number carried on the wire.
     #[inline]
@@ -202,6 +204,7 @@ impl SchemaVersion {
             Self::V4 => 4,
             Self::V5 => 5,
             Self::V6 => 6,
+            Self::V7 => 7,
         }
     }
 
@@ -222,6 +225,7 @@ impl SchemaVersion {
             "4" => Ok(Self::V4),
             "5" => Ok(Self::V5),
             "6" => Ok(Self::V6),
+            "7" => Ok(Self::V7),
             unsupported => Err(Error::UnsupportedSchemaVersion {
                 version: unsupported.to_owned(),
             }),
@@ -420,10 +424,22 @@ impl From<PlanlessCancellationCause> for PlanlessCause {
 /// The pre-plan stage that produced bounded failure evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PlanlessStage {
+    /// Initial selector parsing.
+    Selector,
+    /// Repository and execution-input preflight.
+    Preflight,
+    /// Change-set resolution.
+    Resolve,
+    /// Changed-function discovery.
+    Discovery,
     /// Repository metadata acquisition.
     Metadata,
     /// One required tool or platform probe.
     Probe,
+    /// Contract convention mapping.
+    ContractMapping,
+    /// Typed task-plan construction.
+    Planning,
     /// Mutation listing acquisition.
     MutationListing,
 }
@@ -432,10 +448,16 @@ impl PlanlessStage {
     /// The stable JSONL name.
     #[inline]
     #[must_use]
-    const fn name(self) -> &'static str {
+    const fn stage_name(self) -> &'static str {
         match self {
+            Self::Selector => "selector",
+            Self::Preflight => "preflight",
+            Self::Resolve => "resolve",
+            Self::Discovery => "discovery",
             Self::Metadata => "metadata",
             Self::Probe => "probe",
+            Self::ContractMapping => "contract_mapping",
+            Self::Planning => "planning",
             Self::MutationListing => "mutation_listing",
         }
     }
@@ -454,7 +476,7 @@ impl PlanlessChildStage {
     /// Projects the narrow child domain into the public stage vocabulary.
     #[inline]
     #[must_use]
-    const fn planless(self) -> PlanlessStage {
+    pub(crate) const fn child_planless_stage(self) -> PlanlessStage {
         match self {
             Self::Metadata => PlanlessStage::Metadata,
             Self::Probe => PlanlessStage::Probe,
@@ -482,6 +504,17 @@ pub(crate) enum PlanlessGitStage {
 }
 
 impl PlanlessGitStage {
+    /// Projects the Git source stage into the ordinary pre-plan vocabulary.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn planless(self) -> PlanlessStage {
+        match self {
+            Self::Preflight => PlanlessStage::Preflight,
+            Self::Resolve => PlanlessStage::Resolve,
+            Self::Discovery => PlanlessStage::Discovery,
+        }
+    }
+
     /// The stable V3 JSONL stage name.
     #[inline]
     #[must_use]
@@ -637,6 +670,19 @@ enum PlanlessFailureKind {
         /// The bounded human diagnostic.
         detail: Diagnostic,
     },
+    /// A child completed before parsing or projection refused.
+    ChildRefusal {
+        /// The metadata or probe stage that refused.
+        stage: PlanlessChildStage,
+        /// The exact child request.
+        request: ChildRequest,
+        /// The public failure class.
+        class: FailureClass,
+        /// The bounded human diagnostic.
+        detail: Diagnostic,
+        /// The completed child's bounded result.
+        child: ChildResult,
+    },
     /// Metadata or probe cancellation with exact optional reaped evidence.
     ChildCancellation {
         /// The metadata or probe stage that was cancelled.
@@ -702,6 +748,25 @@ impl PlanlessFailure {
             stage,
             class,
             detail: Diagnostic::bounded(detail),
+        })
+    }
+
+    /// Constructs one ordinary post-child refusal from exact lifecycle evidence.
+    #[inline]
+    #[must_use]
+    pub(crate) fn child_refusal(
+        stage: PlanlessChildStage,
+        request: ChildRequest,
+        class: FailureClass,
+        detail: &str,
+        child: ChildResult,
+    ) -> Self {
+        Self(PlanlessFailureKind::ChildRefusal {
+            stage,
+            request,
+            class,
+            detail: Diagnostic::bounded(detail),
+            child,
         })
     }
 
@@ -964,7 +1029,9 @@ impl PlanlessFailure {
     #[must_use]
     const fn cause(&self) -> PlanlessCause {
         match &self.0 {
-            PlanlessFailureKind::Refusal { .. } => PlanlessCause::Open,
+            PlanlessFailureKind::Refusal { .. } | PlanlessFailureKind::ChildRefusal { .. } => {
+                PlanlessCause::Open
+            }
             PlanlessFailureKind::ChildCancellation { cause, .. }
             | PlanlessFailureKind::GitCancellation { cause, .. }
             | PlanlessFailureKind::ListingCancellation { cause, .. } => match cause {
@@ -1586,7 +1653,7 @@ impl Run {
                     retained_artifacts(&self.finalization.cleanup),
                 ));
             }
-            SchemaVersion::V4 | SchemaVersion::V5 | SchemaVersion::V6 => {
+            SchemaVersion::V4 | SchemaVersion::V5 | SchemaVersion::V6 | SchemaVersion::V7 => {
                 entries.push((
                     KnownKey::Execution.into(),
                     run_execution(&self.finalization.execution),
@@ -1650,14 +1717,17 @@ impl Run {
 
 /// One bounded failure before plan construction.
 fn planless_failure(failure: &PlanlessFailure) -> Value {
-    let mut entries = match &failure.0 {
+    let entries = match &failure.0 {
         PlanlessFailureKind::Refusal {
             stage,
             class,
             detail,
         } => vec![
             (KnownKey::Kind.into(), Value::Text("refusal".to_owned())),
-            (KnownKey::Stage.into(), Value::Text(stage.name().to_owned())),
+            (
+                KnownKey::Stage.into(),
+                Value::Text(stage.stage_name().to_owned()),
+            ),
             (
                 KnownKey::Cause.into(),
                 Value::Text(PlanlessCause::Open.name().to_owned()),
@@ -1668,6 +1738,13 @@ fn planless_failure(failure: &PlanlessFailure) -> Value {
                 Value::Text(detail.text().to_owned()),
             ),
         ],
+        PlanlessFailureKind::ChildRefusal {
+            stage,
+            request,
+            class,
+            detail,
+            child,
+        } => planless_child_refusal(*stage, request, *class, detail, child),
         PlanlessFailureKind::ChildCancellation {
             stage,
             request,
@@ -1682,7 +1759,7 @@ fn planless_failure(failure: &PlanlessFailure) -> Value {
             ),
             (
                 KnownKey::Stage.into(),
-                Value::Text(stage.planless().name().to_owned()),
+                Value::Text(stage.child_planless_stage().stage_name().to_owned()),
             ),
             (
                 KnownKey::Cause.into(),
@@ -1719,7 +1796,7 @@ fn planless_failure(failure: &PlanlessFailure) -> Value {
             ),
             (
                 KnownKey::Stage.into(),
-                Value::Text(PlanlessStage::MutationListing.name().to_owned()),
+                Value::Text(PlanlessStage::MutationListing.stage_name().to_owned()),
             ),
             (
                 KnownKey::Cause.into(),
@@ -1739,8 +1816,38 @@ fn planless_failure(failure: &PlanlessFailure) -> Value {
             ),
         ],
     };
-    entries.shrink_to_fit();
     Value::Object(Object::from_known(entries))
+}
+
+/// Renders one completed pre-plan child whose later projection refused.
+fn planless_child_refusal(
+    stage: PlanlessChildStage,
+    request: &ChildRequest,
+    class: FailureClass,
+    detail: &Diagnostic,
+    child: &ChildResult,
+) -> Vec<(Key, Value)> {
+    vec![
+        (
+            KnownKey::Kind.into(),
+            Value::Text("child_refusal".to_owned()),
+        ),
+        (
+            KnownKey::Stage.into(),
+            Value::Text(stage.child_planless_stage().stage_name().to_owned()),
+        ),
+        (
+            KnownKey::Cause.into(),
+            Value::Text(PlanlessCause::Open.name().to_owned()),
+        ),
+        (KnownKey::Class.into(), Value::Text(class.name().to_owned())),
+        (
+            KnownKey::Detail.into(),
+            Value::Text(detail.text().to_owned()),
+        ),
+        (KnownKey::Request.into(), child_request(request)),
+        (KnownKey::Child.into(), child_result(child)),
+    ]
 }
 
 /// One capability-free Git cancellation presentation.
@@ -2256,6 +2363,12 @@ fn task_failure(
             Value::Text(failure_remedy(failure).to_owned()),
         ),
     ]);
+    if schema_version >= SchemaVersion::V7 {
+        entries.extend([
+            (KnownKey::TargetDetail.into(), target_detail(task.target())),
+            (KnownKey::Contracts.into(), contracts(task.scope())),
+        ]);
+    }
     Value::Object(Object::from_known(entries))
 }
 
@@ -2299,6 +2412,12 @@ fn task_refusal(
             ),
         ),
     ]);
+    if schema_version >= SchemaVersion::V7 {
+        entries.extend([
+            (KnownKey::TargetDetail.into(), target_detail(task.target())),
+            (KnownKey::Contracts.into(), contracts(task.scope())),
+        ]);
+    }
     Value::Object(Object::from_known(entries))
 }
 
@@ -2748,12 +2867,12 @@ mod tests {
     }
 
     /// The fixture repository snapshot, with the given `HEAD`.
-    fn snapshot(head: char) -> RepositorySnapshot {
+    pub(super) fn snapshot(head: char) -> RepositorySnapshot {
         snapshot_with_roots(head, BTreeSet::new())
     }
 
     /// A function key in the `model` module with the given name.
-    fn key(name: &str) -> FunctionKey {
+    pub(super) fn key(name: &str) -> FunctionKey {
         FunctionKey {
             target: CargoTarget {
                 package: PackageName::parse("rust-test-isolator")
@@ -2768,7 +2887,7 @@ mod tests {
     }
 
     /// A contract set of one covered test for the given key.
-    fn contracts<Class>(function: &FunctionKey) -> ContractSet<Class>
+    pub(super) fn contracts<Class>(function: &FunctionKey) -> ContractSet<Class>
     where
         Class: ClassTag,
     {
@@ -2800,7 +2919,7 @@ mod tests {
     }
 
     /// An active public target for the given name.
-    fn target(name: &str) -> TargetFunction {
+    pub(super) fn target(name: &str) -> TargetFunction {
         let function = key(name);
         TargetFunction::new(
             FunctionId {
@@ -2816,7 +2935,7 @@ mod tests {
     }
 
     /// A default-mode task for the given name.
-    fn task(name: &str) -> Task {
+    pub(super) fn task(name: &str) -> Task {
         let function = key(name);
         Task::new(
             target(name),
@@ -2839,7 +2958,7 @@ mod tests {
     }
 
     /// The fixture run options.
-    fn options() -> RunOptions {
+    pub(super) fn options() -> RunOptions {
         RunOptions {
             jobs: JobLimit::new(NonZeroUsize::new(4).expect("four is positive"))
                 .expect("the fixture limit builds"),
@@ -2903,10 +3022,10 @@ mod tests {
 
         #[test]
         fn an_unsupported_version_has_no_source() {
-            let error = SchemaVersion::parse("7").expect_err("version seven is unsupported");
+            let error = SchemaVersion::parse("8").expect_err("version eight is unsupported");
             assert_eq!(
                 error.to_string(),
-                "evidence schema version \"7\" is not supported by this build"
+                "evidence schema version \"8\" is not supported by this build"
             );
             assert!(error.source().is_none());
         }
@@ -2944,7 +3063,7 @@ mod tests {
     }
 
     /// The `SchemaVersion::parse` contract.
-    mod schema_version_parse {
+    mod parse {
         use crate::evidence::{Error, SchemaVersion};
 
         #[test]
@@ -2978,6 +3097,11 @@ mod tests {
         }
 
         #[test]
+        fn accepts_the_structured_failure_identity_version() {
+            assert_eq!(SchemaVersion::parse("7"), Ok(SchemaVersion::V7));
+        }
+
+        #[test]
         fn the_current_version_round_trips_through_its_rendering() {
             let rendered = SchemaVersion::CURRENT.to_string();
             assert_eq!(SchemaVersion::parse(&rendered), Ok(SchemaVersion::CURRENT));
@@ -2986,9 +3110,9 @@ mod tests {
         #[test]
         fn fails_closed_on_a_newer_version() {
             assert_eq!(
-                SchemaVersion::parse("7"),
+                SchemaVersion::parse("8"),
                 Err(Error::UnsupportedSchemaVersion {
-                    version: "7".to_owned()
+                    version: "8".to_owned()
                 })
             );
         }
@@ -3024,8 +3148,125 @@ mod tests {
         }
     }
 
+    /// The `SchemaVersion::number` contract.
+    mod number {
+        use crate::evidence::SchemaVersion;
+
+        #[test]
+        fn maps_every_supported_version_to_its_wire_number() {
+            let versions = [
+                SchemaVersion::V1,
+                SchemaVersion::V2,
+                SchemaVersion::V3,
+                SchemaVersion::V4,
+                SchemaVersion::V5,
+                SchemaVersion::V6,
+                SchemaVersion::V7,
+            ];
+
+            let numbers = versions.map(SchemaVersion::number);
+
+            assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7]);
+        }
+    }
+
+    /// The `PlanlessChildStage::child_planless_stage` contract.
+    mod child_planless_stage {
+        use crate::evidence::{PlanlessChildStage, PlanlessStage};
+
+        #[test]
+        fn projects_each_child_stage_into_the_public_stage_domain() {
+            let stages = [PlanlessChildStage::Metadata, PlanlessChildStage::Probe];
+
+            let projected = stages.map(PlanlessChildStage::child_planless_stage);
+
+            assert_eq!(projected, [PlanlessStage::Metadata, PlanlessStage::Probe]);
+        }
+    }
+
+    /// The `PlanlessGitStage::planless` contract.
+    mod planless {
+        use crate::evidence::{PlanlessGitStage, PlanlessStage};
+
+        #[test]
+        fn projects_each_git_stage_into_the_public_stage_domain() {
+            let stages = [
+                PlanlessGitStage::Preflight,
+                PlanlessGitStage::Resolve,
+                PlanlessGitStage::Discovery,
+            ];
+
+            let projected = stages.map(PlanlessGitStage::planless);
+
+            assert_eq!(
+                projected,
+                [
+                    PlanlessStage::Preflight,
+                    PlanlessStage::Resolve,
+                    PlanlessStage::Discovery,
+                ]
+            );
+        }
+    }
+
+    /// The `PlanlessStage::stage_name` contract.
+    mod stage_name {
+        use crate::evidence::PlanlessStage;
+
+        #[test]
+        fn names_every_ordinary_pre_plan_stage_exactly() {
+            let stages = [
+                PlanlessStage::Selector,
+                PlanlessStage::Preflight,
+                PlanlessStage::Resolve,
+                PlanlessStage::Discovery,
+                PlanlessStage::Metadata,
+                PlanlessStage::Probe,
+                PlanlessStage::ContractMapping,
+                PlanlessStage::Planning,
+                PlanlessStage::MutationListing,
+            ];
+
+            let names = stages.map(PlanlessStage::stage_name);
+
+            assert_eq!(
+                names,
+                [
+                    "selector",
+                    "preflight",
+                    "resolve",
+                    "discovery",
+                    "metadata",
+                    "probe",
+                    "contract_mapping",
+                    "planning",
+                    "mutation_listing",
+                ]
+            );
+        }
+    }
+
+    /// The `PlanlessFailure::cause` contract.
+    mod cause {
+        use crate::evidence::{PlanlessCause, PlanlessFailure, PlanlessStage};
+        use crate::failure::FailureClass;
+
+        #[test]
+        fn ordinary_refusal_has_an_open_cause() {
+            let failure = PlanlessFailure::refusal(
+                PlanlessStage::Planning,
+                FailureClass::Contract,
+                "plan refused",
+            );
+
+            let cause = failure.cause();
+
+            assert_eq!(cause, PlanlessCause::Open);
+        }
+    }
+
     /// The `InvocationFailure::render` contract.
-    mod invocation_failure_render {
+    mod render {
         use crate::cli::Mode;
         use crate::evidence::json::{Key, Value};
         use crate::evidence::{
@@ -3090,13 +3331,64 @@ mod tests {
         #[test]
         fn child_cancellation_stage_domain_is_exact() {
             let stages = PlanlessChildStage::every();
-            let projected = stages.map(PlanlessChildStage::planless);
+            let projected = stages.map(PlanlessChildStage::child_planless_stage);
 
             assert_eq!(
                 stages,
                 [PlanlessChildStage::Metadata, PlanlessChildStage::Probe]
             );
             assert_eq!(projected, [PlanlessStage::Metadata, PlanlessStage::Probe]);
+        }
+
+        #[test]
+        fn ordinary_pre_plan_stage_names_are_exact() {
+            assert_eq!(
+                [
+                    PlanlessStage::Selector,
+                    PlanlessStage::Preflight,
+                    PlanlessStage::Resolve,
+                    PlanlessStage::Discovery,
+                    PlanlessStage::Metadata,
+                    PlanlessStage::Probe,
+                    PlanlessStage::ContractMapping,
+                    PlanlessStage::Planning,
+                    PlanlessStage::MutationListing,
+                ]
+                .map(PlanlessStage::stage_name),
+                [
+                    "selector",
+                    "preflight",
+                    "resolve",
+                    "discovery",
+                    "metadata",
+                    "probe",
+                    "contract_mapping",
+                    "planning",
+                    "mutation_listing",
+                ]
+            );
+        }
+
+        #[test]
+        fn renders_one_open_post_child_refusal() {
+            let failure = PlanlessFailure::child_refusal(
+                PlanlessChildStage::Probe,
+                child_request(),
+                FailureClass::Contract,
+                "inventory mapping refused",
+                child_result(),
+            );
+
+            assert_eq!(
+                field(&invocation(failure), "failure"),
+                "{\"cause\":\"open\",\"child\":{\"completion\":{\"kind\":\
+                 \"succeeded\"},\"stderr\":{\"retained\":\"\",\"total_bytes\":0,\
+                 \"truncated\":false},\"stdout\":{\"retained\":\"\",\"total_bytes\":0,\
+                 \"truncated\":false}},\"class\":\"contract\",\"detail\":\
+                 \"inventory mapping refused\",\"kind\":\"child_refusal\",\"request\":{\
+                 \"arguments\":[\"--version\"],\"directory\":\"/repo\",\"environment\":[],\
+                 \"program\":\"rustc\",\"stdout_capture\":\"structured\"},\"stage\":\"probe\"}"
+            );
         }
 
         #[test]
@@ -3110,7 +3402,6 @@ mod tests {
                     PlanlessGitStage::Discovery,
                 ]
             );
-
             let boundary = PlanlessFailure::git_boundary_before_start(
                 PlanlessGitStage::Preflight,
                 GitInvocationPresentation::Repository {
@@ -3205,6 +3496,18 @@ mod tests {
         }
 
         #[test]
+        fn git_stages_project_to_the_ordinary_pre_plan_domain() {
+            assert_eq!(
+                PlanlessGitStage::every().map(PlanlessGitStage::planless),
+                [
+                    PlanlessStage::Preflight,
+                    PlanlessStage::Resolve,
+                    PlanlessStage::Discovery,
+                ]
+            );
+        }
+
+        #[test]
         fn renders_one_exact_started_listing_interruption() {
             let request = ChildRequest {
                 program: "cargo".to_owned(),
@@ -3273,7 +3576,7 @@ mod tests {
                  \"total_bytes\":3,\"truncated\":false}},\"kind\":\"started_and_reaped\",\
                  \"written_bytes\":3}},\"jobs\":4,\"mode\":\"mutation\",\"phase\":\
                  \"pre_plan\",\"retained_artifacts\":[\"/tmp/a\",\"/tmp/z\"],\
-                 \"schema_version\":6,\"selector\":\"HEAD\",\"termination\":\
+                 \"schema_version\":7,\"selector\":\"HEAD\",\"termination\":\
                  \"interrupted\",\"verbose\":true}\n"
             );
             for forbidden in [
@@ -3406,6 +3709,159 @@ mod tests {
                     1
                 );
             }
+        }
+    }
+
+    /// The `PlanlessFailure::child_refusal` contract.
+    mod child_refusal {
+        use super::super::planless_failure;
+        use crate::evidence::{PlanlessChildStage, PlanlessFailure};
+        use crate::failure::FailureClass;
+        use crate::model::task::Observation;
+        use crate::process::{ChildRequest, ChildResult, Completion, StdoutCapture};
+        use std::path::PathBuf;
+
+        #[test]
+        fn retains_the_completed_child_and_its_exact_request() {
+            let request = ChildRequest {
+                program: "cargo".to_owned(),
+                arguments: vec!["nextest".to_owned(), "list".to_owned()],
+                directory: PathBuf::from("/repo"),
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Structured,
+            };
+            let child = ChildResult {
+                completion: Completion::Succeeded,
+                observation: Observation::blank(),
+            };
+
+            let failure = PlanlessFailure::child_refusal(
+                PlanlessChildStage::Probe,
+                request,
+                FailureClass::Contract,
+                "inventory mapping refused",
+                child,
+            );
+
+            assert_eq!(
+                planless_failure(&failure).render(),
+                "{\"cause\":\"open\",\"child\":{\"completion\":{\"kind\":\
+                 \"succeeded\"},\"stderr\":{\"retained\":\"\",\"total_bytes\":0,\
+                 \"truncated\":false},\"stdout\":{\"retained\":\"\",\"total_bytes\":0,\
+                 \"truncated\":false}},\"class\":\"contract\",\"detail\":\
+                 \"inventory mapping refused\",\"kind\":\"child_refusal\",\"request\":{\
+                 \"arguments\":[\"nextest\",\"list\"],\"directory\":\"/repo\",\
+                 \"environment\":[],\"program\":\"cargo\",\"stdout_capture\":\
+                 \"structured\"},\"stage\":\"probe\"}"
+            );
+        }
+    }
+
+    /// The `planless_child_refusal` contract.
+    mod planless_child_refusal {
+        use super::super::planless_child_refusal;
+        use crate::evidence::PlanlessChildStage;
+        use crate::evidence::json::{Object, Value};
+        use crate::failure::FailureClass;
+        use crate::model::task::{Diagnostic, Observation};
+        use crate::process::{ChildRequest, ChildResult, Completion, StdoutCapture};
+        use std::path::PathBuf;
+
+        #[test]
+        fn renders_the_open_post_child_shape() {
+            let request = ChildRequest {
+                program: "rustc".to_owned(),
+                arguments: vec!["--version".to_owned()],
+                directory: PathBuf::from("/repo"),
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Structured,
+            };
+            let child = ChildResult {
+                completion: Completion::Succeeded,
+                observation: Observation::blank(),
+            };
+            let detail = Diagnostic::bounded("probe projection refused");
+
+            let entries = planless_child_refusal(
+                PlanlessChildStage::Probe,
+                &request,
+                FailureClass::Tooling,
+                &detail,
+                &child,
+            );
+
+            assert_eq!(
+                Value::Object(Object::from_known(entries)).render(),
+                "{\"cause\":\"open\",\"child\":{\"completion\":{\"kind\":\
+                 \"succeeded\"},\"stderr\":{\"retained\":\"\",\"total_bytes\":0,\
+                 \"truncated\":false},\"stdout\":{\"retained\":\"\",\"total_bytes\":0,\
+                 \"truncated\":false}},\"class\":\"tooling\",\"detail\":\
+                 \"probe projection refused\",\"kind\":\"child_refusal\",\"request\":{\
+                 \"arguments\":[\"--version\"],\"directory\":\"/repo\",\
+                 \"environment\":[],\"program\":\"rustc\",\"stdout_capture\":\
+                 \"structured\"},\"stage\":\"probe\"}"
+            );
+        }
+    }
+
+    /// The `planless_failure` contract.
+    mod planless_failure {
+        use super::super::planless_failure;
+        use crate::evidence::{PlanlessFailure, PlanlessStage};
+        use crate::failure::FailureClass;
+
+        #[test]
+        fn renders_one_ordinary_refusal() {
+            let failure = PlanlessFailure::refusal(
+                PlanlessStage::Planning,
+                FailureClass::Contract,
+                "plan refused",
+            );
+
+            let rendered = planless_failure(&failure).render();
+
+            assert_eq!(
+                rendered,
+                "{\"cause\":\"open\",\"class\":\"contract\",\"detail\":\
+                 \"plan refused\",\"kind\":\"refusal\",\"stage\":\"planning\"}"
+            );
+        }
+    }
+
+    /// The `planless_git_failure` contract.
+    mod planless_git_failure {
+        use super::super::{PlanlessGitState, planless_git_failure};
+        use crate::evidence::json::{Object, Value};
+        use crate::evidence::{
+            GitInvocationPresentation, PlanlessCancellationCause, PlanlessGitStage,
+        };
+        use crate::failure::FailureClass;
+        use crate::model::task::Diagnostic;
+
+        #[test]
+        fn renders_one_boundary_before_start_cancellation() {
+            let invocation = GitInvocationPresentation::Repository {
+                arguments: vec!["rev-parse".to_owned(), "--show-toplevel".to_owned()],
+            };
+            let detail = Diagnostic::bounded("Git preflight interrupted");
+
+            let entries = planless_git_failure(
+                PlanlessGitStage::Preflight,
+                &invocation,
+                PlanlessCancellationCause::Interrupt,
+                FailureClass::Tooling,
+                &detail,
+                &PlanlessGitState::BoundaryBeforeStart,
+            );
+
+            assert_eq!(
+                Value::Object(Object::from_known(entries)).render(),
+                "{\"cause\":\"interrupt\",\"class\":\"tooling\",\"detail\":\
+                 \"Git preflight interrupted\",\"invocation\":{\"arguments\":[\
+                 \"rev-parse\",\"--show-toplevel\"],\"kind\":\"repository\"},\
+                 \"kind\":\"git_cancellation\",\"stage\":\"git_preflight\",\
+                 \"state\":{\"kind\":\"boundary_before_start\"}}"
+            );
         }
     }
 
@@ -3624,6 +4080,129 @@ mod tests {
         }
     }
 
+    /// The `Run::summary_event` contract.
+    mod summary_event {
+        use super::super::coverage_claim;
+        use super::run;
+        use crate::evidence::json::{Key, Value};
+
+        #[test]
+        fn renders_the_terminal_identity_and_empty_verdict() {
+            let run = run("HEAD", 'a', &[]);
+
+            let event = run
+                .summary_event(&mut coverage_claim)
+                .expect("the summary fixture must compose");
+            let observed = ["event", "verdict", "task_count", "termination"].map(|name| {
+                event
+                    .object()
+                    .get(&Key::parse(name).expect("the fixture key must parse"))
+                    .map(Value::render)
+                    .expect("the summary field must exist")
+            });
+
+            assert_eq!(
+                observed,
+                [
+                    "\"run_summary\"",
+                    "\"empty_selection\"",
+                    "0",
+                    "\"completed\"",
+                ]
+            );
+        }
+    }
+
+    /// The `task_failure` contract.
+    mod task_failure {
+        use super::super::task_failure;
+        use super::{snapshot, task};
+        use crate::evidence::SchemaVersion;
+        use crate::model::task::{Observation, TaskFailure};
+
+        #[test]
+        fn v7_retains_the_exact_failure_and_structured_target_identity() {
+            let failure = TaskFailure::ZeroTestsSelected;
+            let observation = Observation::blank();
+            let task = task("double");
+            let snapshot = snapshot('a');
+
+            let rendered =
+                task_failure(SchemaVersion::V7, &failure, &observation, &task, &snapshot).render();
+            let value: serde_json::Value =
+                serde_json::from_str(&rendered).expect("the failure object must parse");
+            let observed = [
+                "/kind",
+                "/checked",
+                "/found",
+                "/target_detail/package",
+                "/contracts/0/class",
+                "/contracts/1/class",
+            ]
+            .map(|pointer| value.pointer(pointer).and_then(serde_json::Value::as_str));
+
+            assert_eq!(
+                observed,
+                [
+                    Some("zero-tests-selected"),
+                    Some("the exact task selection contained at least one runnable test"),
+                    Some("zero selected tests"),
+                    Some("rust-test-isolator"),
+                    Some("unit"),
+                    Some("property"),
+                ]
+            );
+        }
+    }
+
+    /// The `task_refusal` contract.
+    mod task_refusal {
+        use super::super::task_refusal;
+        use super::{snapshot, task};
+        use crate::evidence::SchemaVersion;
+        use crate::failure::FailureClass;
+        use crate::model::task::Diagnostic;
+
+        #[test]
+        fn v7_retains_the_exact_refusal_and_structured_target_identity() {
+            let detail = Diagnostic::bounded("runner setup refused");
+            let task = task("double");
+            let snapshot = snapshot('a');
+
+            let rendered = task_refusal(
+                SchemaVersion::V7,
+                FailureClass::Tooling,
+                &detail,
+                &task,
+                &snapshot,
+            )
+            .render();
+            let value: serde_json::Value =
+                serde_json::from_str(&rendered).expect("the refusal object must parse");
+            let observed = [
+                "/kind",
+                "/detail",
+                "/command/state",
+                "/target_detail/package",
+                "/contracts/0/class",
+                "/contracts/1/class",
+            ]
+            .map(|pointer| value.pointer(pointer).and_then(serde_json::Value::as_str));
+
+            assert_eq!(
+                observed,
+                [
+                    Some("runner-failure"),
+                    Some("runner setup refused"),
+                    Some("not-observed"),
+                    Some("rust-test-isolator"),
+                    Some("unit"),
+                    Some("property"),
+                ]
+            );
+        }
+    }
+
     /// The closed `TaskFailure` evidence projection.
     mod failure_evidence {
         use super::super::{coverage_dimension, failed};
@@ -3687,7 +4266,7 @@ mod tests {
     }
 
     /// The `Run::render` contract.
-    mod run_render {
+    mod events {
         use super::super::{coverage_claim, failed};
         use super::{
             ToolProbe, contracts, key, options, run, snapshot, snapshot_with_tools, target, task,
@@ -4220,6 +4799,7 @@ mod tests {
                 RunSummary::new(snapshot('a'), Mode::Test, vec![outcome])
                     .expect("the signal outcome must record"),
             )
+            .with_schema_version_for_test(SchemaVersion::V6)
             .events()
             .expect("the V6 evidence must compose");
             let task = events.first().expect("one task event must exist");
@@ -4251,6 +4831,7 @@ mod tests {
                 RunSummary::new(snapshot('a'), Mode::Test, vec![outcome])
                     .expect("the refusal must record"),
             )
+            .with_schema_version_for_test(SchemaVersion::V6)
             .events()
             .expect("the V6 refusal must compose");
             let task = events.first().expect("one task event must exist");
@@ -4292,6 +4873,56 @@ mod tests {
         }
 
         #[test]
+        fn v7_failure_contains_structured_function_and_contract_identity() {
+            let outcome = TaskOutcome {
+                task: task("double"),
+                state: TerminalState::Refused {
+                    class: FailureClass::Tooling,
+                    detail: Diagnostic::bounded("runner setup refused"),
+                },
+            };
+            let events = Run::new(
+                Selector::parse("HEAD").expect("the fixture selector must parse"),
+                options(),
+                RunSummary::new(snapshot('a'), Mode::Test, vec![outcome])
+                    .expect("the refusal must record"),
+            )
+            .with_schema_version_for_test(SchemaVersion::V7)
+            .events()
+            .expect("the V7 refusal must compose");
+            let failure: serde_json::Value = serde_json::from_str(&field(
+                events.first().expect("one task event must exist"),
+                "failure",
+            ))
+            .expect("the V7 failure must parse");
+
+            assert_eq!(
+                failure
+                    .pointer("/target_detail/package")
+                    .and_then(serde_json::Value::as_str),
+                Some("rust-test-isolator")
+            );
+            assert_eq!(
+                failure
+                    .pointer("/target_detail/cargo_target")
+                    .and_then(serde_json::Value::as_str),
+                Some("rust-test-isolator")
+            );
+            assert_eq!(
+                failure
+                    .pointer("/contracts/0/class")
+                    .and_then(serde_json::Value::as_str),
+                Some("unit")
+            );
+            assert_eq!(
+                failure
+                    .pointer("/contracts/1/class")
+                    .and_then(serde_json::Value::as_str),
+                Some("property")
+            );
+        }
+
+        #[test]
         fn v6_skipped_tests_state_the_counted_fact_and_remedy() {
             let outcome = TaskOutcome {
                 task: task("double"),
@@ -4308,6 +4939,7 @@ mod tests {
                 RunSummary::new(snapshot('a'), Mode::Test, vec![outcome])
                     .expect("the skipped outcome must record"),
             )
+            .with_schema_version_for_test(SchemaVersion::V6)
             .events()
             .expect("the V6 failure must compose");
             let task = events.first().expect("one task event must exist");
@@ -5107,6 +5739,547 @@ mod tests {
                  \"task_id\":\"model::double#coverage-unit\",\
                  \"task_kind\":\"coverage-unit\"}]"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::inline_modules,
+    reason = "property contracts stay inline with the production function they verify"
+)]
+mod proptests {
+    #[expect(
+        clippy::expect_used,
+        reason = "the generated boundary witness must construct every closed evidence state"
+    )]
+    mod event {
+        use crate::cli::Mode;
+        use crate::evidence::{
+            ArtifactRequestPresentation, GitInvocationPresentation, InvocationFailure,
+            ListingKindPresentation, PlanlessCancellationCause, PlanlessChildStage,
+            PlanlessFailure, PlanlessGitStage, PlanlessStage,
+        };
+        use crate::failure::FailureClass;
+        use crate::model::repository::AbsolutePath;
+        use crate::model::task::{JobLimit, Observation};
+        use crate::process::{ChildRequest, ChildResult, Completion, StdoutCapture};
+        use core::num::{NonZeroU64, NonZeroUsize};
+        use proptest::prelude::*;
+        use std::path::PathBuf;
+
+        /// One exact child request for generated presentation states.
+        fn child_request() -> ChildRequest {
+            ChildRequest {
+                program: "cargo".to_owned(),
+                arguments: vec!["--version".to_owned()],
+                directory: PathBuf::from("/repo"),
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Structured,
+            }
+        }
+
+        /// One completed child result for every post-start state.
+        fn child_result() -> ChildResult {
+            ChildResult {
+                completion: Completion::Succeeded,
+                observation: Observation::blank(),
+            }
+        }
+
+        /// One presentation-only artifact request at the named output.
+        fn artifact(output: &str) -> ArtifactRequestPresentation {
+            ArtifactRequestPresentation::new(
+                child_request(),
+                AbsolutePath::parse(output).expect("the generated fixture path must parse"),
+                NonZeroU64::MIN,
+            )
+        }
+
+        /// Renders one failure through the public taskless evidence boundary.
+        fn rendered(failure: PlanlessFailure) -> String {
+            InvocationFailure::for_test(
+                "HEAD",
+                Mode::Mutation,
+                JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                false,
+                false,
+                failure,
+                Vec::new(),
+            )
+            .render()
+            .expect("every generated presentation must compose")
+        }
+
+        proptest! {
+            #[test]
+            fn renders_every_closed_pre_plan_state(detail in "[a-z]{1,24}") {
+                let detail_fragment = format!("\"detail\":\"{detail}\"");
+                let stages = [
+                    PlanlessStage::Selector,
+                    PlanlessStage::Preflight,
+                    PlanlessStage::Resolve,
+                    PlanlessStage::Discovery,
+                    PlanlessStage::Metadata,
+                    PlanlessStage::Probe,
+                    PlanlessStage::ContractMapping,
+                    PlanlessStage::Planning,
+                    PlanlessStage::MutationListing,
+                ];
+                for stage in stages {
+                    let evidence = rendered(PlanlessFailure::refusal(
+                        stage,
+                        FailureClass::Contract,
+                        &detail,
+                    ));
+                    prop_assert!(evidence.contains(&detail_fragment));
+                }
+
+                let failures = vec![
+                    PlanlessFailure::child_refusal(
+                        PlanlessChildStage::Metadata,
+                        child_request(),
+                        FailureClass::Tooling,
+                        &detail,
+                        child_result(),
+                    ),
+                    PlanlessFailure::child_before_start(
+                        PlanlessChildStage::Metadata,
+                        child_request(),
+                        PlanlessCancellationCause::FailFast,
+                        FailureClass::Tooling,
+                        &detail,
+                    ),
+                    PlanlessFailure::child_started(
+                        PlanlessChildStage::Probe,
+                        child_request(),
+                        PlanlessCancellationCause::Interrupt,
+                        FailureClass::Tooling,
+                        &detail,
+                        child_result(),
+                    ),
+                    PlanlessFailure::git_boundary_before_start(
+                        PlanlessGitStage::Preflight,
+                        GitInvocationPresentation::Repository {
+                            arguments: vec!["rev-parse".to_owned()],
+                        },
+                        PlanlessCancellationCause::Poisoned,
+                        FailureClass::Tooling,
+                        &detail,
+                    ),
+                    PlanlessFailure::git_process_before_start(
+                        PlanlessGitStage::Resolve,
+                        GitInvocationPresentation::Indexed {
+                            index_file: PathBuf::from("/owned/index"),
+                            arguments: vec!["write-tree".to_owned()],
+                        },
+                        PlanlessCancellationCause::FailFast,
+                        FailureClass::Tooling,
+                        &detail,
+                        artifact("/owned/git-before"),
+                        1,
+                    ),
+                    PlanlessFailure::git_process_started(
+                        PlanlessGitStage::Discovery,
+                        GitInvocationPresentation::Repository {
+                            arguments: vec!["cat-file".to_owned()],
+                        },
+                        PlanlessCancellationCause::Interrupt,
+                        FailureClass::Tooling,
+                        &detail,
+                        artifact("/owned/git-started"),
+                        child_result(),
+                        1,
+                        2,
+                    ),
+                    PlanlessFailure::listing_before_start(
+                        ListingKindPresentation::Initial,
+                        artifact("/owned/list-initial"),
+                        PlanlessCancellationCause::FailFast,
+                        FailureClass::Tooling,
+                        &detail,
+                        1,
+                    ),
+                    PlanlessFailure::listing_started(
+                        ListingKindPresentation::Global,
+                        artifact("/owned/list-global"),
+                        PlanlessCancellationCause::Interrupt,
+                        FailureClass::Tooling,
+                        &detail,
+                        child_result(),
+                        1,
+                        2,
+                    ),
+                    PlanlessFailure::listing_started(
+                        ListingKindPresentation::Target { index: 3 },
+                        artifact("/owned/list-target"),
+                        PlanlessCancellationCause::Poisoned,
+                        FailureClass::Tooling,
+                        &detail,
+                        child_result(),
+                        1,
+                        2,
+                    ),
+                ];
+                for failure in failures {
+                    prop_assert!(rendered(failure).contains(&detail_fragment));
+                }
+            }
+        }
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "the generated schema witness must construct only valid fixture states"
+    )]
+    mod events {
+        use super::super::tests::{contracts, key, options, snapshot, target, task};
+        use crate::cli::Mode;
+        use crate::evidence::{Error, Run, SchemaVersion, coverage_claim};
+        use crate::failure::FailureClass;
+        use crate::model::contract::Unit;
+        use crate::model::selector::Selector;
+        use crate::model::task::{
+            CoverageClaim, Diagnostic, MutationEvidence, Observation, RunSummary, Task,
+            TaskFailure, TaskOutcome, TaskScope, TerminalState, Withheld,
+        };
+        use core::num::NonZeroUsize;
+        use proptest::prelude::*;
+
+        /// One run in the given mode over exact generated outcomes.
+        fn run(mode: Mode, outcomes: Vec<TaskOutcome>) -> Run {
+            Run::new(
+                Selector::parse("HEAD").expect("the fixture selector must parse"),
+                options(),
+                RunSummary::new(snapshot('a'), mode, outcomes)
+                    .expect("the generated outcomes must record"),
+            )
+        }
+
+        /// One coverage task carrying the source-level union claim.
+        fn coverage_outcome() -> TaskOutcome {
+            let function = key("covered");
+            TaskOutcome {
+                task: Task::new(
+                    target("covered"),
+                    TaskScope::CoverageUnit {
+                        unit: contracts::<Unit>(&function),
+                    },
+                )
+                .expect("the coverage scope must build"),
+                state: TerminalState::Passed {
+                    observation: Observation::blank()
+                        .with_coverage_claim(CoverageClaim::source_level_union(NonZeroUsize::MIN)),
+                },
+            }
+        }
+
+        /// One mutation task carrying a complete empty evidence partition.
+        fn mutation_outcome() -> TaskOutcome {
+            let function = key("mutated");
+            TaskOutcome {
+                task: Task::new(
+                    target("mutated"),
+                    TaskScope::MutationUnit {
+                        unit: contracts::<Unit>(&function),
+                    },
+                )
+                .expect("the mutation scope must build"),
+                state: TerminalState::Passed {
+                    observation: Observation::blank()
+                        .with_mutation_evidence(MutationEvidence::new(Vec::new(), Vec::new())),
+                },
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn renders_every_schema_and_terminal_state(detail in "[a-z]{1,24}") {
+                let versions = [
+                    SchemaVersion::V1,
+                    SchemaVersion::V2,
+                    SchemaVersion::V3,
+                    SchemaVersion::V4,
+                    SchemaVersion::V5,
+                    SchemaVersion::V6,
+                    SchemaVersion::V7,
+                ];
+                for version in versions {
+                    let outcomes = vec![
+                        TaskOutcome {
+                            task: task("passed"),
+                            state: TerminalState::Passed {
+                                observation: Observation::blank(),
+                            },
+                        },
+                        TaskOutcome {
+                            task: task("failed"),
+                            state: TerminalState::Failed {
+                                observation: Observation::blank(),
+                                failure: TaskFailure::ZeroTestsSelected,
+                            },
+                        },
+                        TaskOutcome {
+                            task: task("refused"),
+                            state: TerminalState::Refused {
+                                class: FailureClass::Tooling,
+                                detail: Diagnostic::bounded(&detail),
+                            },
+                        },
+                        TaskOutcome {
+                            task: task("withheld"),
+                            state: TerminalState::Withheld {
+                                reason: Withheld::Cancelled,
+                            },
+                        },
+                    ];
+                    let rendered = run(Mode::Test, outcomes)
+                        .with_schema_version_for_test(version)
+                        .render()
+                        .expect("every generated schema must compose");
+
+                    let events = rendered
+                        .lines()
+                        .map(|line| {
+                            serde_json::from_str::<serde_json::Value>(line)
+                                .expect("every generated event must parse")
+                        })
+                        .collect::<Vec<_>>();
+                    let failed = events
+                        .iter()
+                        .find(|event| event["state"] == "failed")
+                        .and_then(|event| event.get("failure"))
+                        .expect("the failed task must carry failure evidence");
+                    let refused = events
+                        .iter()
+                        .find(|event| event["state"] == "refused")
+                        .and_then(|event| event.get("failure"))
+                        .expect("the refused task must carry failure evidence");
+                    let extended = matches!(version, SchemaVersion::V6 | SchemaVersion::V7);
+                    let structured = matches!(version, SchemaVersion::V7);
+
+                    for failure in [failed, refused] {
+                        prop_assert_eq!(failure.get("checked").is_some(), extended);
+                        prop_assert_eq!(failure.get("target_detail").is_some(), structured);
+                        prop_assert_eq!(failure.get("contracts").is_some(), structured);
+                    }
+
+                    prop_assert!(rendered.contains(&detail));
+                    prop_assert!(rendered.contains("\"state\":\"passed\""));
+                    prop_assert!(rendered.contains("\"state\":\"failed\""));
+                    prop_assert!(rendered.contains("\"state\":\"refused\""));
+                    prop_assert!(rendered.contains("\"state\":\"cancelled\""));
+                }
+
+                let coverage = run(Mode::Coverage, vec![coverage_outcome()])
+                    .render()
+                    .expect("the generated coverage evidence must compose");
+                let mutation = run(Mode::Mutation, vec![mutation_outcome()])
+                    .render()
+                    .expect("the generated mutation evidence must compose");
+                prop_assert!(coverage.contains("\"coverage_claim\""));
+                prop_assert!(mutation.contains("\"mutation_evidence\""));
+
+                let mut calls: u8 = 0;
+                let mut refuse_summary = |claim| {
+                    calls = calls.wrapping_add(1);
+                    if calls == 1 {
+                        coverage_claim(claim)
+                    } else {
+                        Err(Error::IntegerOutOfRange {
+                            domain: "generated function count",
+                            value: 2,
+                        })
+                    }
+                };
+                let refusal = run(Mode::Coverage, vec![coverage_outcome()])
+                    .composed_events(&mut refuse_summary)
+                    .expect_err("the generated summary refusal must propagate");
+                let is_integer_refusal = matches!(refusal, Error::IntegerOutOfRange { .. });
+                prop_assert!(is_integer_refusal);
+            }
+        }
+    }
+
+    mod number {
+        use crate::evidence::SchemaVersion;
+        use proptest::prelude::*;
+
+        const VERSION_1: u64 = 1;
+        const VERSION_2: u64 = 2;
+        const VERSION_3: u64 = 3;
+        const VERSION_4: u64 = 4;
+        const VERSION_5: u64 = 5;
+        const VERSION_6: u64 = 6;
+        const VERSION_7: u64 = 7;
+
+        proptest! {
+            #[test]
+            fn preserves_every_supported_wire_number(
+                (version, number) in prop_oneof![
+                    Just((SchemaVersion::V1, VERSION_1)),
+                    Just((SchemaVersion::V2, VERSION_2)),
+                    Just((SchemaVersion::V3, VERSION_3)),
+                    Just((SchemaVersion::V4, VERSION_4)),
+                    Just((SchemaVersion::V5, VERSION_5)),
+                    Just((SchemaVersion::V6, VERSION_6)),
+                    Just((SchemaVersion::V7, VERSION_7)),
+                ],
+            ) {
+                prop_assert_eq!(version.number(), number);
+            }
+        }
+    }
+
+    mod parse {
+        use crate::evidence::{Error, SchemaVersion};
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn round_trips_every_supported_wire_number(
+                (wire, expected) in prop_oneof![
+                    Just(("1", SchemaVersion::V1)),
+                    Just(("2", SchemaVersion::V2)),
+                    Just(("3", SchemaVersion::V3)),
+                    Just(("4", SchemaVersion::V4)),
+                    Just(("5", SchemaVersion::V5)),
+                    Just(("6", SchemaVersion::V6)),
+                    Just(("7", SchemaVersion::V7)),
+                ],
+            ) {
+                prop_assert_eq!(SchemaVersion::parse(wire), Ok(expected));
+            }
+
+            #[test]
+            fn rejects_every_generated_unsupported_wire_number(wire in "[0-9a-z.]{0,8}") {
+                prop_assume!(!matches!(wire.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7"));
+                let expected = Error::UnsupportedSchemaVersion {
+                    version: wire.clone(),
+                };
+
+                prop_assert_eq!(SchemaVersion::parse(&wire), Err(expected));
+            }
+        }
+    }
+
+    mod planless {
+        use crate::evidence::{PlanlessGitStage, PlanlessStage};
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn projects_every_generated_git_stage(
+                (stage, expected) in prop_oneof![
+                    Just((PlanlessGitStage::Preflight, PlanlessStage::Preflight)),
+                    Just((PlanlessGitStage::Resolve, PlanlessStage::Resolve)),
+                    Just((PlanlessGitStage::Discovery, PlanlessStage::Discovery)),
+                ],
+            ) {
+                prop_assert_eq!(stage.planless(), expected);
+            }
+        }
+    }
+
+    mod child_refusal {
+        use crate::evidence::{PlanlessCause, PlanlessChildStage, PlanlessFailure};
+        use crate::failure::FailureClass;
+        use crate::model::task::Observation;
+        use crate::process::{ChildRequest, ChildResult, Completion, StdoutCapture};
+        use proptest::prelude::*;
+        use std::path::PathBuf;
+
+        proptest! {
+            #[test]
+            fn retains_every_generated_stage_and_detail(
+                probe in any::<bool>(),
+                detail in "[a-z]{1,24}",
+            ) {
+                let stage = if probe {
+                    PlanlessChildStage::Probe
+                } else {
+                    PlanlessChildStage::Metadata
+                };
+                let failure = PlanlessFailure::child_refusal(
+                    stage,
+                    ChildRequest {
+                        program: "cargo".to_owned(),
+                        arguments: vec!["--version".to_owned()],
+                        directory: PathBuf::from("/repo"),
+                        environment: Vec::new(),
+                        stdout_capture: StdoutCapture::Structured,
+                    },
+                    FailureClass::Tooling,
+                    &detail,
+                    ChildResult {
+                        completion: Completion::Succeeded,
+                        observation: Observation::blank(),
+                    },
+                );
+
+                prop_assert_eq!(failure.cause(), PlanlessCause::Open);
+            }
+        }
+    }
+
+    mod child_planless_stage {
+        use super::super::{
+            PlanlessChildStage, PlanlessFailure, planless_child_refusal, planless_failure,
+        };
+        use crate::evidence::json::{Object, Value};
+        use crate::failure::FailureClass;
+        use crate::model::task::{Diagnostic, Observation};
+        use crate::process::{ChildRequest, ChildResult, Completion, StdoutCapture};
+        use proptest::prelude::*;
+        use std::path::PathBuf;
+
+        proptest! {
+            #[test]
+            fn renders_every_generated_child_refusal(
+                probe in any::<bool>(),
+                detail in "[a-z]{1,24}",
+            ) {
+                let stage = if probe {
+                    PlanlessChildStage::Probe
+                } else {
+                    PlanlessChildStage::Metadata
+                };
+                let request = ChildRequest {
+                    program: "cargo".to_owned(),
+                    arguments: vec!["--version".to_owned()],
+                    directory: PathBuf::from("/repo"),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Structured,
+                };
+                let child = ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                };
+                let diagnostic = Diagnostic::bounded(&detail);
+                let direct = Value::Object(Object::from_known(planless_child_refusal(
+                    stage,
+                    &request,
+                    FailureClass::Tooling,
+                    &diagnostic,
+                    &child,
+                )));
+                let wrapped = planless_failure(&PlanlessFailure::child_refusal(
+                    stage,
+                    request,
+                    FailureClass::Tooling,
+                    &detail,
+                    child,
+                ));
+                let expected_stage = if probe { "probe" } else { "metadata" };
+                let stage_fragment = format!("\"stage\":\"{expected_stage}\"");
+                let detail_fragment = format!("\"detail\":\"{detail}\"");
+                let direct_rendered = direct.render();
+                let wrapped_rendered = wrapped.render();
+
+                prop_assert_eq!(&direct_rendered, &wrapped_rendered);
+                prop_assert!(wrapped_rendered.contains(&stage_fragment));
+                prop_assert!(wrapped_rendered.contains(&detail_fragment));
+            }
         }
     }
 }

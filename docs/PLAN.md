@@ -15,8 +15,9 @@ Every implementation commit MUST:
 - introduce one reviewable behavior or one enabling mechanism, and exactly
   one: a commit carrying two reasons to change is split before it is
   published;
-- use a closed-set subject verb (Add, Remove, Fix, Move, Rename, Refactor,
-  Change, Upgrade, Downgrade);
+- use a conventional subject type such as `feat:`, `fix:`, `refactor:`,
+  `test:`, or `docs:`; recovered legacy history is not rewritten solely to
+  restyle a subject;
 - keep unit and property tests inline with the code under test, in
   `mod tests` and `mod proptests` blocks grouped by contract function;
 - include the smallest test that proves its claim;
@@ -41,11 +42,11 @@ subject or a passing unit test.
 | Stage | Status | Current evidence |
 | --- | --- | --- |
 | 0 | Delivered | The original spikes, exact production tool-pin parity, Cargo-driven cfg probes, ambient-target override, test-profile witness, and real adapter CLIs are in the full gate. |
-| 1 | Delivered | Validated identities, closed task states including observation-free refusal, failure classes, stable exits, additive run phases, V5 Cargo execution-input identities, and V6 planned-task failure context are implemented and tested. |
+| 1 | Delivered | Validated identities, closed task states including observation-free refusal, failure classes, stable exits, additive run phases, V5 Cargo execution-input identities, V6 command context, and V7 structured failure identity are implemented and tested. |
 | 2 | Delivered | Selector resolution and diff normalization replay the Stage 0 fixtures; the selected Cargo workspace, its configuration graph, lockfile, and compiler-visible target cfg sets are captured or reproduced and checked. |
 | 3 | Delivered | Production Cargo/module indexing, cfg evaluation, hunk classification, historical mapping, deduplication, and explicit module paths are in the full gate. |
 | 4 | Delivered | Exact inventory mapping covers public and private contracts, including optional-but-enforced properties for functions without runtime inputs. |
-| 5 | Delivered | Default-mode planning, execution, scheduling, exact common tool pins, effective Cargo configuration, nextest confinement, structured run-result parsing, and V6 terminal evidence are implemented and tested. |
+| 5 | Delivered | Default-mode planning, execution, scheduling, exact common tool pins, effective Cargo configuration, nextest confinement, structured run-result parsing, and V7 terminal evidence are implemented and tested. |
 | 6 | Delivered | Coverage execution, exact common and mode-specific pins, verdicts, preserved setup and collection refusals, and additive postflight evidence are implemented and tested. |
 | 7 | Delivered | Mutation execution, exact common and mode-specific pins, verdicts, preserved collection refusals, and additive postflight evidence are implemented and tested. |
 | 8 | Verification | Self-dogfood, consumer comparisons, exact compatibility enforcement, artifact confinement, and terminal-evidence reconciliation are implemented; a fresh independent audit and clean full gate remain before completion is reclaimed. |
@@ -480,12 +481,12 @@ Current dogfood evidence:
   class, source location, and mutation operator; the strict failure therefore
   agrees with the coverage diagnosis.
 - `README.md` publishes the exact stable and coverage toolchains, Cargo-tool
-  pins, supported report schema, schema-V6 document shapes, stable exit table,
+  pins, supported report schema, schema-V7 document shapes, stable exit table,
   mode claims, cleanup behavior, and trust boundary.
 
 Next executable sequence:
 
-1. Run the complete clean repository gate over the V6 provenance and
+1. Run the complete clean repository gate over the V7 provenance and
    terminal-evidence
    implementation and reconciled documents.
 2. Repeat an independent plan-to-implementation audit. Reclaim Delivered only
@@ -547,6 +548,13 @@ Nextest list observations now survive inventory and round-trip refusals, and
 cargo-mutants execution observations survive outcome parsing and accounting
 refusals. Adapter and boundary tests prove both paths produce observed failed
 tasks with their exact attempted commands.
+Schema V7 embeds the structured target identity and exact contract-class set
+inside each planned-task failure rather than requiring a consumer to infer
+them from surrounding fields. It also closes the taskless pre-plan surface:
+selector, repository, resolution, discovery, contract-mapping, planning,
+metadata, probe, and mutation-listing refusals name their exact stage. A child
+that completed before later inventory parsing refused retains both its exact
+request and bounded result; an unobserved child is never fabricated.
 
 Acceptance:
 
@@ -583,6 +591,6 @@ gate leaves a clean checkout, and the documentation matches the shipped JSONL
 and CLI compatibility surfaces.
 
 That definition remains pending until the clean full gate and a fresh
-independent PLAN-to-implementation audit confirm the reconciled V6 delivery.
+independent PLAN-to-implementation audit confirm the reconciled V7 delivery.
 Consumer adoption debt remains outside this repository and does not weaken or
 expand the product claims being repaired here.

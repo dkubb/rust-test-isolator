@@ -1771,7 +1771,7 @@ where
         let git = CancellableRunner::new(&process_git, cancellation);
         let result = Selector::parse(&request.selector)
             .map_err(selector_error)
-            .map_err(RunFailure::from)
+            .map_err(|primary| before_report_refusal(PlanlessStage::Selector, primary))
             .map(|selector| (initial_executor, selector))
             .and_then(|(executor, selector)| {
                 git_stage(
@@ -1798,7 +1798,7 @@ where
                 configuration::InheritedEnvironment::capture(&REMOVED_VARIABLES)
                     .map_err(configuration_snapshot_error)
                     .map_err(preflight_error)
-                    .map_err(RunFailure::from)
+                    .map_err(before_report_preflight)
                     .and_then(|environment| {
                         exact_cargo_version(&executor, directory, cancellation)
                             .map_err(before_report_probe)
@@ -1817,7 +1817,7 @@ where
                             environment,
                         )
                         .map_err(preflight_error)
-                        .map_err(RunFailure::from)
+                        .map_err(before_report_preflight)
                         .map(|cargo_inputs| (workspace, cargo_inputs))
                     })
                     .and_then(|(workspace, cargo_inputs)| {
@@ -1858,7 +1858,7 @@ where
                     })
                     .and_then(|(workspace, cargo_inputs, tool_versions)| {
                         prepared_run_inputs(Ok(tool_versions), Ok(owned_root))
-                            .map_err(RunFailure::from)
+                            .map_err(before_report_preflight)
                             .map(|(prepared_versions, prepared_root)| {
                                 (workspace, cargo_inputs, prepared_versions, prepared_root)
                             })
@@ -1927,7 +1927,7 @@ where
                             versions.clone(),
                         )
                         .map_err(preflight_error)
-                        .map_err(RunFailure::from)
+                        .map_err(before_report_preflight)
                         .map(|snapshot| {
                             (
                                 executor,
@@ -2173,14 +2173,72 @@ fn before_report_probe(primary: Error) -> RunFailure {
     before_report_child(PlanlessChildStage::Probe, primary)
 }
 
+/// Attaches one bounded refusal at its exact pre-plan stage.
+fn before_report_refusal(stage: PlanlessStage, primary: Error) -> RunFailure {
+    let evidence = PlanlessFailure::refusal(stage, primary.class(), &primary.to_string());
+    RunFailure::BeforeReport(Box::new(BeforeReportFailure {
+        primary,
+        evidence: Ok(evidence),
+    }))
+}
+
+/// Attaches one ordinary preflight refusal without a child observation.
+fn before_report_preflight(primary: Error) -> RunFailure {
+    before_report_refusal(PlanlessStage::Preflight, primary)
+}
+
+/// Attaches one ordinary discovery refusal without a child observation.
+fn before_report_discovery(primary: Error) -> RunFailure {
+    before_report_refusal(PlanlessStage::Discovery, primary)
+}
+
+/// Attaches one completed ordinary child to a later pre-plan refusal.
+fn before_report_observed_child(
+    stage: PlanlessChildStage,
+    primary: Error,
+    request: ChildRequest,
+    child: ChildResult,
+) -> RunFailure {
+    let evidence = PlanlessFailure::child_refusal(
+        stage,
+        request,
+        primary.class(),
+        &primary.to_string(),
+        child,
+    );
+    RunFailure::BeforeReport(Box::new(BeforeReportFailure {
+        primary,
+        evidence: Ok(evidence),
+    }))
+}
+
+/// Classifies a mode-construction refusal before any task plan exists.
+fn before_report_mode(primary: Error) -> RunFailure {
+    let stage = if matches!(&primary, Error::Contracts { .. }) {
+        PlanlessStage::ContractMapping
+    } else if matches!(&primary, Error::Plan { .. }) {
+        PlanlessStage::Planning
+    } else {
+        PlanlessStage::Preflight
+    };
+    before_report_refusal(stage, primary)
+}
+
 /// Preserves the first exact Git cancellation before accepting one stage.
 fn git_stage<T>(
     stage: PlanlessGitStage,
     git: &CancellableRunner<'_>,
     result: Result<T, RunFailure>,
 ) -> Result<T, RunFailure> {
-    git.cancellation_failure()
-        .map_or(result, |failure| Err(before_report_git(stage, failure)))
+    git.cancellation_failure().map_or_else(
+        || match result {
+            Err(RunFailure::Ordinary(primary)) => {
+                Err(before_report_refusal(stage.planless(), primary))
+            }
+            other => other,
+        },
+        |failure| Err(before_report_git(stage, failure)),
+    )
 }
 
 /// Attaches capability-free pre-plan evidence from one exact Git source carrier.
@@ -3078,7 +3136,7 @@ fn discovered_for_run<'runner>(
                 discovery,
                 snapshot,
             })
-            .map_err(RunFailure::from)
+            .map_err(before_report_discovery)
         })
     })
 }
@@ -3379,7 +3437,7 @@ fn compose_mutation_attempt_for_run(
     }
     let contracts = map_all(&targets, captured.discovery().module_functions(), inventory)
         .map_err(|source| Error::Contracts { source })
-        .map_err(RunFailure::from)?;
+        .map_err(|primary| before_report_refusal(PlanlessStage::ContractMapping, primary))?;
     let workspace_text = workspace.to_string();
     let selections = mutation_adapter::acquire_selections_cancellable(
         &executor,
@@ -3399,7 +3457,7 @@ fn compose_mutation_attempt_for_run(
         request.fail_fast,
     )
     .map_err(|source| Error::Plan { source })
-    .map_err(RunFailure::from)?;
+    .map_err(|primary| before_report_refusal(PlanlessStage::Planning, primary))?;
     let planned = plan.plan().tasks().to_vec();
     Ok(
         prepared_mutation_runner(&planned, MutationRunner::new(plan, executor))
@@ -3525,16 +3583,16 @@ fn mutation_attempt_for_run(
     cancellation: &Cancellation,
 ) -> Result<ModeAttempt, RunFailure> {
     let workspace_text = workspace.to_string();
-    let executor = mutation_executor(owned).map_err(RunFailure::from)?;
-    let inventory = inventory(
+    let executor = mutation_executor(owned)
+        .map_err(|primary| before_report_refusal(PlanlessStage::Preflight, primary))?;
+    let inventory = inventory_for_run(
         &executor,
         Path::new(&workspace_text),
         Path::new(&owned.to_string()),
         cargo.versions,
         cargo.configuration,
         cancellation,
-    )
-    .map_err(before_report_probe)?;
+    )?;
     mutation_mode_attempt(
         snapshot,
         compose_mutation_attempt_for_run(
@@ -3645,19 +3703,18 @@ where
             .map_err(RunFailure::from)
         }
         Mode::Coverage => {
-            let inventory = inventory(
+            let inventory = inventory_for_run(
                 &executor,
                 workspace_directory,
                 owned_directory,
                 cargo.versions,
                 cargo.configuration,
                 control.cancellation,
-            )
-            .map_err(before_report_probe)?;
+            )?;
             let attempt = verified_coverage_for_run(
                 executor, captured, &inventory, cargo, workspace, owned, control,
             )
-            .map_err(RunFailure::from)?;
+            .map_err(before_report_mode)?;
             ModeAttempt::new(snapshot, attempt).map_err(RunFailure::from)
         }
         Mode::Mutation => mutation_attempt_for_run(
@@ -3718,7 +3775,7 @@ where
     if discovery.targets().targets().next().is_none() {
         return Ok(Vec::new());
     }
-    inventory(
+    inventory_for_run(
         &executor,
         directory,
         owned,
@@ -3726,7 +3783,6 @@ where
         cargo.configuration,
         cancellation,
     )
-    .map_err(before_report_probe)
     .and_then(|inventory| {
         verified_test(
             executor,
@@ -3737,7 +3793,7 @@ where
             cargo,
             RunControl::new(request, cancellation),
         )
-        .map_err(RunFailure::from)
+        .map_err(before_report_mode)
     })
 }
 
@@ -3956,6 +4012,112 @@ fn inventory(
         cancellation,
     )?;
     inventory::parse(&output, pinned).map_err(|source| Error::Inventory { source })
+}
+
+/// Keeps the legacy owner-local inventory projection available to tests while
+/// production uses the source-proven carrier below.
+#[expect(
+    clippy::type_complexity,
+    reason = "the anchor preserves the exact legacy function signature without another wrapper"
+)]
+const _: fn(
+    &dyn Executor,
+    &Path,
+    &Path,
+    &ToolVersions,
+    &BuildConfiguration,
+    &Cancellation,
+) -> Result<TestInventory, Error> = inventory;
+
+/// The exact nextest inventory request shared by legacy and source-proven paths.
+fn inventory_request(
+    directory: &Path,
+    owned: &Path,
+    configuration: &BuildConfiguration,
+) -> ChildRequest {
+    let configuration_file = nextest::isolated_configuration_path(owned);
+    let arguments = vec![
+        "nextest".to_owned(),
+        "list".to_owned(),
+        "--message-format".to_owned(),
+        "json".to_owned(),
+        "--ignore-default-filter".to_owned(),
+        "--config-file".to_owned(),
+        configuration_file.to_string_lossy().into_owned(),
+        "--target-dir".to_owned(),
+        owned.join("inventory").to_string_lossy().into_owned(),
+        "--target".to_owned(),
+        configuration.target.text().to_owned(),
+        "--cargo-profile".to_owned(),
+        configuration.profile.name().to_owned(),
+        "--locked".to_owned(),
+    ];
+    ChildRequest {
+        program: "cargo".to_owned(),
+        arguments,
+        directory: directory.to_path_buf(),
+        environment: cargo_environment(&owned.join("inventory"), &owned.join("Cargo.lock")),
+        stdout_capture: StdoutCapture::Structured,
+    }
+}
+
+/// Acquires inventory without discarding a completed probe on later refusal.
+fn inventory_for_run(
+    executor: &dyn Executor,
+    directory: &Path,
+    owned: &Path,
+    versions: &ToolVersions,
+    configuration: &BuildConfiguration,
+    cancellation: &Cancellation,
+) -> Result<TestInventory, RunFailure> {
+    let pinned = versions
+        .version(ToolName::CargoNextest)
+        .ok_or_else(|| Error::Tooling {
+            detail: "cargo-nextest is not pinned".to_owned(),
+        })
+        .map_err(before_report_probe)?;
+    let request = inventory_request(directory, owned, configuration);
+    let execution = execute_cancellable(executor, &request, cancellation)
+        .map_err(|source| Error::Tooling {
+            detail: source.to_string(),
+        })
+        .map_err(before_report_probe)?;
+    let result = match execution {
+        ChildExecution::Completed(result) => result,
+        ChildExecution::Cancelled(cancelled) => {
+            return Err(before_report_probe(Error::PrePlanCancelled {
+                failure: PrePlanCancellation::new(cancelled, cancellation.snapshot()),
+            }));
+        }
+    };
+    let parsed = match result.completion {
+        Completion::Succeeded => {
+            let stdout = result.observation.stdout();
+            if stdout.is_truncated() {
+                Err(Error::Tooling {
+                    detail: format!(
+                        "{} stdout exceeded its capture bound of {} bytes: produced {} bytes",
+                        request.rendered(),
+                        request.stdout_capture.limit(),
+                        stdout.total_bytes()
+                    ),
+                })
+            } else {
+                inventory::parse(stdout.retained(), pinned)
+                    .map_err(|source| Error::Inventory { source })
+            }
+        }
+        Completion::Failed { exit } => Err(Error::Tooling {
+            detail: format!(
+                "{} exited with {exit}: {}",
+                request.rendered(),
+                result.observation.stderr().retained()
+            ),
+        }),
+    };
+    parsed.map_err(|primary| {
+        before_report_observed_child(PlanlessChildStage::Probe, primary, request, result)
+    })
 }
 
 /// Resolves the one Cargo workspace every later phase must use.
@@ -5154,6 +5316,16 @@ mod tests {
             .expect_err("sticky cancellation must outrank erased absence");
 
             assert!(matches!(failure, RunFailure::BeforeReport(_)));
+        }
+
+        /// Exercises every result source that the public run contract can
+        /// project through one Git stage.
+        pub(super) fn run_contract_scenarios() {
+            preserves_each_exact_pre_plan_git_stage();
+            retains_each_boundary_cause_and_primary_projection();
+            #[cfg(unix)]
+            projects_each_configured_process_cancellation_state();
+            refuses_erased_blob_absence_from_the_sticky_source();
         }
     }
 
@@ -6790,6 +6962,23 @@ mod tests {
                 assert!(matches!(summary_error, Error::Tooling { .. }));
             });
         }
+
+        /// Exercises the discovery and mode transitions owned by the public
+        /// run contract without replacing their boundary adapters.
+        pub(super) fn run_contract_scenarios() {
+            interruption_closes_metadata_before_discovery();
+            retains_a_metadata_process_refusal_before_discovery();
+            preserves_the_captured_tree_and_exact_empty_plan();
+            preserves_a_typed_planning_refusal();
+            refuses_an_unmapped_target_before_planning();
+            dispatches_test_outcomes_from_the_captured_discovery();
+            dispatches_coverage_from_the_exact_captured_inputs();
+            preserves_a_coverage_inventory_refusal_while_summarizing();
+            #[cfg(unix)]
+            preserves_mutation_root_and_inventory_refusals_while_summarizing();
+            preserves_a_coverage_dispatch_refusal_while_summarizing();
+            preserves_a_test_inventory_refusal_for_nonempty_discovery();
+        }
     }
 
     #[cfg(unix)]
@@ -7631,6 +7820,17 @@ fn main() {
 
                 assert!(matches!(error, RunFailure::Ordinary(Error::Tooling { .. })));
             });
+        }
+
+        /// Exercises each constructive mutation composition outcome through
+        /// fixtures shared with the public run contract.
+        pub(super) fn run_contract_scenarios() {
+            composes_one_completed_dispatch_through_the_same_executor();
+            an_empty_selection_starts_no_listing_or_task_child();
+            preserves_contract_mapping_before_listing_acquisition();
+            preserves_listing_refusal_before_any_listing_child();
+            preserves_plan_refusal_after_listing_acquisition();
+            preserves_runner_refusal_class_and_diagnostic();
         }
     }
 
@@ -8503,24 +8703,28 @@ fn main() {
 
     mod helper_boundaries {
         use super::super::{
-            Error, absolute_directory, build_configuration, captured_cargo_inputs,
-            cargo_configuration_inputs, cargo_workspace, cargo_workspace_absolute,
-            cargo_workspace_from_manifest, cargo_workspace_subdirectory,
+            Error, Request, RunFailure, absolute_directory, before_report, before_report_discovery,
+            before_report_mode, before_report_preflight, build_configuration,
+            captured_cargo_inputs, cargo_configuration_inputs, cargo_workspace,
+            cargo_workspace_absolute, cargo_workspace_from_manifest, cargo_workspace_subdirectory,
             configuration_snapshot_error, configurations, exact_cargo_version, inventory,
-            prepare_cargo_lockfile, probe_with_capture, tool_versions,
+            inventory_for_run, prepare_cargo_lockfile, probe_with_capture, tool_versions,
         };
         #[cfg(unix)]
         use crate::cargo::configuration::fixture_configuration_with_source;
         use crate::cargo::configuration::{
             ConfigurationInputs, Error as ConfigurationError, InheritedEnvironment,
         };
+        use crate::cli::Mode;
+        use crate::contracts::map::Error as ContractMapError;
         use crate::failure::FailureClass;
         use crate::git::snapshot;
         use crate::model::function::{PackageName, TargetKind, TargetName};
         use crate::model::repository::{
             AbsolutePath, Subdirectory, ToolName, ToolVersions, Version,
         };
-        use crate::model::task::{Capture, FailedExit, Observation};
+        use crate::model::task::{Capture, FailedExit, JobLimit, Observation};
+        use crate::plan::Error as PlanError;
         use crate::process::{
             CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
             Error as ProcessError, Executor, REMOVED_VARIABLES, StdoutCapture,
@@ -8529,7 +8733,7 @@ fn main() {
         use core::cell::RefCell;
         use core::error::Error as _;
         use core::fmt;
-        use core::num::NonZeroU8;
+        use core::num::{NonZeroU8, NonZeroUsize};
         #[cfg(unix)]
         use std::ffi::OsString;
         use std::fs;
@@ -8611,6 +8815,40 @@ fn main() {
         fn success(stdout: &str) -> ChildResult {
             let total = u64::try_from(stdout.len()).unwrap_or(u64::MAX);
             child(stdout, total, "", Completion::Succeeded)
+        }
+
+        /// The common tool table accepted before a mode-specific pin exists.
+        fn common_versions() -> ToolVersions {
+            ToolVersions::new(vec![
+                (
+                    ToolName::Cargo,
+                    Version::parse("1.97.0").expect("the Cargo version must parse"),
+                ),
+                (
+                    ToolName::Rustc,
+                    Version::parse("1.97.0").expect("the rustc version must parse"),
+                ),
+            ])
+            .expect("the common tool table must build")
+        }
+
+        /// The common tool table plus the exact inventory runner.
+        fn inventory_versions() -> ToolVersions {
+            ToolVersions::new(vec![
+                (
+                    ToolName::Cargo,
+                    Version::parse("1.97.0").expect("the Cargo version must parse"),
+                ),
+                (
+                    ToolName::Rustc,
+                    Version::parse("1.97.0").expect("the rustc version must parse"),
+                ),
+                (
+                    ToolName::CargoNextest,
+                    Version::parse("0.9.122").expect("the nextest version must parse"),
+                ),
+            ])
+            .expect("the inventory tool table must build")
         }
 
         #[test]
@@ -8862,6 +9100,209 @@ fn main() {
             )
             .expect_err("an inventory process failure must refuse");
             assert!(matches!(inaccessible, Error::Tooling { .. }));
+        }
+
+        #[test]
+        fn source_proven_inventory_refusals_retain_the_completed_child() {
+            let versions = inventory_versions();
+            let observed = inventory_for_run(
+                &Replay::new(vec![Ok(success("not inventory"))]),
+                Path::new("/workspace"),
+                Path::new("/owned"),
+                &versions,
+                &super::super::fixture_build_configuration(),
+                &Cancellation::new(),
+            )
+            .expect_err("a source-proven inventory refusal must retain its child");
+            let RunFailure::BeforeReport(failure) = observed else {
+                return;
+            };
+            let report = before_report(
+                &Request {
+                    selector: "HEAD".to_owned(),
+                    mode: Mode::Test,
+                    jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                    fail_fast: false,
+                    verbose: false,
+                },
+                &failure,
+                Vec::new(),
+            )
+            .expect("the observed inventory refusal must compose");
+            let event: serde_json::Value = serde_json::from_str(report.events.trim())
+                .expect("the taskless failure must parse");
+
+            assert_eq!(
+                event
+                    .pointer("/failure/kind")
+                    .and_then(serde_json::Value::as_str),
+                Some("child_refusal")
+            );
+            assert_eq!(
+                event
+                    .pointer("/failure/request/program")
+                    .and_then(serde_json::Value::as_str),
+                Some("cargo")
+            );
+            assert_eq!(
+                event
+                    .pointer("/failure/child/completion/kind")
+                    .and_then(serde_json::Value::as_str),
+                Some("succeeded")
+            );
+        }
+
+        #[test]
+        fn source_proven_inventory_refusals_cover_every_terminal_shape() {
+            let configuration = super::super::fixture_build_configuration();
+            let directory = Path::new("/workspace");
+            let owned = Path::new("/owned");
+            let open = Cancellation::new();
+
+            let missing = inventory_for_run(
+                &Replay::new(Vec::new()),
+                directory,
+                owned,
+                &common_versions(),
+                &configuration,
+                &open,
+            )
+            .expect_err("a missing nextest pin must refuse");
+            assert!(matches!(missing, RunFailure::BeforeReport(_)));
+
+            let interrupted = Cancellation::new();
+            interrupted.interrupt();
+            let cancelled = inventory_for_run(
+                &Replay::new(Vec::new()),
+                directory,
+                owned,
+                &inventory_versions(),
+                &configuration,
+                &interrupted,
+            )
+            .expect_err("a pre-start interruption must refuse");
+            assert!(matches!(
+                cancelled.into_primary(),
+                Error::PrePlanCancelled { .. }
+            ));
+
+            let total = u64::try_from(StdoutCapture::Structured.limit() + 1)
+                .expect("the structured bound must fit u64");
+            let truncated = inventory_for_run(
+                &Replay::new(vec![Ok(child("prefix", total, "", Completion::Succeeded))]),
+                directory,
+                owned,
+                &inventory_versions(),
+                &configuration,
+                &open,
+            )
+            .expect_err("truncated inventory must refuse");
+            assert!(matches!(truncated, RunFailure::BeforeReport(_)));
+
+            let failed = inventory_for_run(
+                &Replay::new(vec![Ok(child(
+                    "",
+                    0,
+                    "runner failed",
+                    Completion::Failed {
+                        exit: FailedExit::Code {
+                            code: NonZeroU8::MIN,
+                        },
+                    },
+                ))]),
+                directory,
+                owned,
+                &inventory_versions(),
+                &configuration,
+                &open,
+            )
+            .expect_err("a failed inventory child must refuse");
+            assert!(matches!(failed, RunFailure::BeforeReport(_)));
+
+            let ordinary = RunFailure::Ordinary(Error::Tooling {
+                detail: "ordinary refusal".to_owned(),
+            });
+            assert!(matches!(ordinary.into_primary(), Error::Tooling { .. }));
+        }
+
+        #[test]
+        fn mode_refusals_name_planning_and_preflight_stages() {
+            for (primary, stage) in [
+                (
+                    Error::Contracts {
+                        source: ContractMapError::Unmapped {
+                            targets: Vec::new(),
+                        },
+                    },
+                    "contract_mapping",
+                ),
+                (
+                    Error::Plan {
+                        source: PlanError::MissingContracts {
+                            qualified: "alpha::double".to_owned(),
+                        },
+                    },
+                    "planning",
+                ),
+                (
+                    Error::Tooling {
+                        detail: "mode setup refused".to_owned(),
+                    },
+                    "preflight",
+                ),
+            ] {
+                let RunFailure::BeforeReport(failure) = before_report_mode(primary) else {
+                    continue;
+                };
+                let report = before_report(
+                    &Request {
+                        selector: "HEAD".to_owned(),
+                        mode: Mode::Test,
+                        jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                        fail_fast: false,
+                        verbose: false,
+                    },
+                    &failure,
+                    Vec::new(),
+                )
+                .expect("the mode refusal must compose");
+                assert!(report.events.contains(&format!("\"stage\":\"{stage}\"")));
+            }
+        }
+
+        #[test]
+        fn ordinary_preflight_and_discovery_refusals_use_exact_stages() {
+            for (projected, stage) in [
+                (
+                    before_report_preflight(Error::Tooling {
+                        detail: "preflight refused".to_owned(),
+                    }),
+                    "preflight",
+                ),
+                (
+                    before_report_discovery(Error::Tooling {
+                        detail: "discovery refused".to_owned(),
+                    }),
+                    "discovery",
+                ),
+            ] {
+                let RunFailure::BeforeReport(failure) = projected else {
+                    continue;
+                };
+                let report = before_report(
+                    &Request {
+                        selector: "HEAD".to_owned(),
+                        mode: Mode::Test,
+                        jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                        fail_fast: false,
+                        verbose: false,
+                    },
+                    &failure,
+                    Vec::new(),
+                )
+                .expect("the ordinary refusal must compose");
+                assert!(report.events.contains(&format!("\"stage\":\"{stage}\"")));
+            }
         }
 
         #[test]
@@ -9226,9 +9667,19 @@ fn main() {
                     && value == &owned_directory.path().join("Cargo.lock").to_string_lossy()
             }));
         }
+
+        /// Exercises every source-proven refusal adapter that the public run
+        /// contract shares with the focused helper tests above.
+        pub(super) fn run_contract_scenarios() {
+            source_proven_inventory_refusals_retain_the_completed_child();
+            source_proven_inventory_refusals_cover_every_terminal_shape();
+            mode_refusals_name_planning_and_preflight_stages();
+            ordinary_preflight_and_discovery_refusals_use_exact_stages();
+            cargo_workspace_probe_retains_its_request_and_process_refusal();
+        }
     }
 
-    mod run {
+    pub(super) mod run {
         #![expect(
             clippy::disallowed_methods,
             reason = "serde_json's test-only json macro internally unwraps infallible literals"
@@ -9248,7 +9699,7 @@ fn main() {
         use crate::pipeline::{
             Error, PrePlanCancellationCause, PrimaryFailureKind, Report, Request,
             cargo_configuration_inputs, finalize_owned_result, owned_root, prepare_cargo_lockfile,
-            prepared_run_inputs, run, run_cancellable, run_with, run_with_cancellation,
+            prepared_run_inputs, run_cancellable, run_with, run_with_cancellation,
             run_with_cleanup,
         };
         use crate::process::{
@@ -9295,10 +9746,60 @@ fn main() {
         use serde_json::{Value, json};
         #[cfg(unix)]
         use std::collections::BTreeSet;
-        #[cfg(unix)]
         use std::env;
         #[cfg(unix)]
         use std::path::PathBuf;
+
+        /// A real process boundary that restores the repository's stable
+        /// toolchain when these tests run inside nightly branch coverage.
+        #[derive(Debug, Clone, Copy)]
+        struct StableProcess;
+
+        impl StableProcess {
+            /// Adds the stable Rustup selection to one Cargo-aware request
+            /// unless the production adapter already selected a toolchain.
+            fn request(request: &ChildRequest) -> ChildRequest {
+                let mut configured = request.clone();
+                if matches!(configured.program.as_str(), "cargo" | "rustc")
+                    && !configured
+                        .environment
+                        .iter()
+                        .any(|(name, _value)| name == "RUSTUP_TOOLCHAIN")
+                {
+                    configured
+                        .environment
+                        .push(("RUSTUP_TOOLCHAIN".to_owned(), "1.97.0".to_owned()));
+                }
+                configured
+            }
+        }
+
+        impl Executor for StableProcess {
+            fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                ProcessExecutor.execute(&Self::request(request))
+            }
+
+            #[inline]
+            fn execute_cancellable(
+                &self,
+                request: &ChildRequest,
+                cancellation: &Cancellation,
+            ) -> Result<CancellableChildExecution, ProcessError> {
+                ProcessExecutor.execute_cancellable(&Self::request(request), cancellation)
+            }
+        }
+
+        /// Runs one real fixture with a stable test-runtime toolchain even
+        /// when the enclosing compiler is the pinned coverage nightly.
+        pub(super) fn run(request: &Request, directory: &Path) -> Result<Report, Error> {
+            if env::var("RUSTUP_TOOLCHAIN")
+                .is_ok_and(|toolchain| toolchain.starts_with("nightly-2026-06-01"))
+            {
+                run_with(StableProcess, request, directory)
+            } else {
+                super::super::run(request, directory)
+            }
+        }
 
         /// An injected boundary that strictly owns every coverage
         /// command while preserving real execution for the rest of
@@ -9336,7 +9837,7 @@ fn main() {
                 if request.program != "cargo"
                     || request.arguments.first().map(String::as_str) != Some("llvm-cov")
                 {
-                    return ProcessExecutor.execute(request);
+                    return StableProcess.execute(request);
                 }
                 let [
                     llvm_cov,
@@ -9433,7 +9934,7 @@ fn main() {
                         detail: "refused preflight".to_owned(),
                     });
                 }
-                ProcessExecutor.execute(request)
+                StableProcess.execute(request)
             }
 
             #[inline]
@@ -9501,7 +10002,7 @@ fn main() {
         const JSON_TWO: u64 = 2;
 
         #[cfg(unix)]
-        const JSON_SIX: u64 = 6;
+        const JSON_SEVEN: u64 = 7;
 
         /// Captures every stable expected field before the public run.
         #[cfg(unix)]
@@ -9510,17 +10011,17 @@ fn main() {
             let repository = snapshot::root(&git).expect("the repository root must resolve");
             let inputs = snapshot::read(&git).expect("the repository inputs must be captured");
             let configuration =
-                build_configuration(&ProcessExecutor, repo.path(), &Cancellation::new())
+                build_configuration(&StableProcess, repo.path(), &Cancellation::new())
                     .expect("the build configuration must be independently probed");
             let tools = preflight_tool_versions(
                 Mode::Mutation,
-                &ProcessExecutor,
+                &StableProcess,
                 repo.path(),
                 &[],
                 &Cancellation::new(),
             )
             .expect("the mutation tools must be independently probed");
-            let alias = ProcessExecutor
+            let alias = StableProcess
                 .execute(&ChildRequest {
                     program: "cargo".to_owned(),
                     arguments: vec!["mutants".to_owned(), "--version".to_owned()],
@@ -9676,7 +10177,7 @@ fn main() {
                     "stdout":{"retained":"","total_bytes":0,"truncated":false}
                 },
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_SIX,
+                "schema_version":JSON_SEVEN,
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "state":"passed",
@@ -9734,7 +10235,7 @@ fn main() {
                 "mode":"mutation",
                 "postflight":{"state":"stable"},
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_SIX,
+                "schema_version":JSON_SEVEN,
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "task_count":JSON_TWO,
@@ -9770,7 +10271,7 @@ fn main() {
                 "mode":"mutation",
                 "postflight":{"state":"stable"},
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_SIX,
+                "schema_version":JSON_SEVEN,
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "task_count":JSON_ZERO,
@@ -9948,6 +10449,62 @@ fn main() {
             root
         }
 
+        /// Runs every scenario exactly once from a generated cyclic starting
+        /// point, proving that isolated fixture order does not change the
+        /// public contract.
+        fn run_scenarios(scenarios: &[fn()], start: usize) -> usize {
+            let Some(start_index) = start.checked_rem(scenarios.len()) else {
+                return 0;
+            };
+            let (later_scenarios, earlier_scenarios) = scenarios.split_at(start_index);
+            for scenario in later_scenarios.iter().chain(earlier_scenarios) {
+                scenario();
+            }
+            scenarios.len()
+        }
+
+        /// Exercises the private source-proven stages inherited by the public
+        /// run contract.
+        pub(in crate::pipeline) fn contract_scenario_matrix(start: usize) -> usize {
+            let scenarios: [fn(); 4] = [
+                super::git_stage::run_contract_scenarios,
+                super::verified_coverage::run_contract_scenarios,
+                super::compose_mutation_dispatch::run_contract_scenarios,
+                super::helper_boundaries::run_contract_scenarios,
+            ];
+
+            run_scenarios(&scenarios, start)
+        }
+
+        /// Adds only the public scenarios that reach private pipeline stages
+        /// which cannot accept an injected boundary.
+        pub(in crate::pipeline) fn property_contract_scenario_matrix(
+            start: usize,
+        ) -> (usize, usize) {
+            let private_count = contract_scenario_matrix(start);
+            #[cfg(unix)]
+            let public_scenarios: [fn(); 3] = [
+                retains_selector_preflight_and_resolution_failures,
+                retains_lockfile_preparation_and_module_graph_failures,
+                returns_an_empty_mutation_report_without_listing_or_task_children,
+            ];
+            #[cfg(not(unix))]
+            let public_scenarios: [fn(); 2] = [
+                retains_selector_preflight_and_resolution_failures,
+                retains_lockfile_preparation_and_module_graph_failures,
+            ];
+            let public_count = run_scenarios(&public_scenarios, start);
+
+            (private_count, public_count)
+        }
+
+        #[test]
+        fn preserves_every_source_proven_private_stage() {
+            let executed = contract_scenario_matrix(0);
+
+            assert_eq!(executed, 4);
+        }
+
         #[test]
         fn preserves_each_prepared_run_input_refusal() {
             let versions = || {
@@ -10111,7 +10668,7 @@ fn main() {
             let cancellation = Cancellation::new();
 
             let error = run_with_cleanup(
-                ProcessExecutor,
+                StableProcess,
                 &mutation_request(),
                 repo.path(),
                 &cancellation,
@@ -10242,7 +10799,7 @@ fn main() {
                      \"git_cancellation\",\"stage\":\"git_preflight\",\"state\":{\
                      \"kind\":\"boundary_before_start\"}},\"jobs\":2,\
                      \"mode\":\"mutation\",\"phase\":\"pre_plan\",\
-                     \"retained_artifacts\":[],\"schema_version\":6,\
+                     \"retained_artifacts\":[],\"schema_version\":7,\
                      \"selector\":\"HEAD\",\"termination\":\"interrupted\",\
                      \"verbose\":false}\n"
             );
@@ -10359,7 +10916,7 @@ fn main() {
         }
 
         /// A scratch repository holding the committed fixture package.
-        fn witness() -> Repo {
+        pub(super) fn witness() -> Repo {
             packaged(MANIFEST, LIBRARY)
         }
 
@@ -10465,13 +11022,13 @@ fn main() {
 
         /// Writes the library, whose failure is a broken fixture
         /// rather than an invocation outcome.
-        fn write(repo: &Repo, library: &str) {
+        pub(super) fn write(repo: &Repo, library: &str) {
             repo.write_file("src/lib.rs", library)
                 .expect("the change must be written");
         }
 
         /// The default-mode request every witness runs under.
-        fn request() -> Request {
+        pub(super) fn request() -> Request {
             Request {
                 selector: "HEAD".to_owned(),
                 mode: Mode::Test,
@@ -10564,7 +11121,14 @@ fn main() {
             let error = run(&coverage, Path::new("/absent/repository"))
                 .expect_err("an absent repository must refuse coverage preflight");
 
-            assert!(matches!(error, Error::Preflight { .. }));
+            assert!(matches!(&error, Error::ReportedFailure { .. }));
+            assert!(
+                error
+                    .terminal_report()
+                    .expect("repository preflight refusal must be reported")
+                    .events
+                    .contains("\"stage\":\"preflight\"")
+            );
         }
 
         #[test]
@@ -10573,19 +11137,38 @@ fn main() {
             let mut invalid = request();
             invalid.selector = String::new();
             let selector = run(&invalid, repo.path()).expect_err("an empty selector must refuse");
-            assert!(matches!(selector, Error::Selector { .. }));
+            assert!(matches!(&selector, Error::ReportedFailure { .. }));
+            assert!(
+                selector
+                    .terminal_report()
+                    .expect("selector refusal must be reported")
+                    .events
+                    .contains("\"stage\":\"selector\"")
+            );
 
             let outside = TempDir::new().expect("the outside directory must build");
             let preflight = run(&request(), outside.path())
                 .expect_err("a directory outside Git must refuse preflight");
-            assert!(matches!(preflight, Error::Preflight { .. }));
+            assert!(matches!(&preflight, Error::ReportedFailure { .. }));
+            assert!(
+                preflight
+                    .terminal_report()
+                    .expect("preflight refusal must be reported")
+                    .events
+                    .contains("\"stage\":\"preflight\"")
+            );
 
             let mut absent = request();
             absent.selector = "refs/heads/absent..".to_owned();
             let resolution =
                 run(&absent, repo.path()).expect_err("an absent revision must refuse resolution");
+            assert!(matches!(&resolution, Error::ReportedFailure { .. }));
             assert!(
-                matches!(resolution, Error::Resolve { .. }),
+                resolution
+                    .terminal_report()
+                    .expect("resolution refusal must be reported")
+                    .events
+                    .contains("\"stage\":\"resolve\""),
                 "unexpected resolution failure: {resolution:?}"
             );
         }
@@ -10728,6 +11311,47 @@ fn main() {
         }
 
         #[test]
+        fn reports_an_unmapped_changed_function_before_planning() {
+            let repo = witness();
+            write(
+                &repo,
+                &LIBRARY
+                    .replace("pub fn double", "pub fn renamed")
+                    .replace("crate::double", "crate::renamed"),
+            );
+
+            let error = run(&request(), repo.path())
+                .expect_err("an unmapped changed function must refuse before planning");
+            let report = error
+                .terminal_report()
+                .expect("the contract refusal must retain taskless terminal evidence");
+            let event: serde_json::Value = serde_json::from_str(report.events.trim())
+                .expect("the taskless failure must be one JSON object");
+
+            assert_eq!(
+                event.get("event").and_then(serde_json::Value::as_str),
+                Some("invocation_failure")
+            );
+            assert_eq!(
+                event.get("phase").and_then(serde_json::Value::as_str),
+                Some("pre_plan")
+            );
+            assert_eq!(
+                event
+                    .pointer("/failure/stage")
+                    .and_then(serde_json::Value::as_str),
+                Some("contract_mapping")
+            );
+            assert_eq!(
+                event
+                    .pointer("/failure/class")
+                    .and_then(serde_json::Value::as_str),
+                Some("contract")
+            );
+            assert_eq!(report.status, ExitStatus::Failed(FailureClass::Contract));
+        }
+
+        #[test]
         fn records_the_failed_verdict_in_the_summary_event() {
             let repo = witness();
 
@@ -10848,7 +11472,7 @@ fn main() {
                 &FEATURE_LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE),
             );
             let cancellation = Cancellation::new();
-            let configuration = build_configuration(&ProcessExecutor, repo.path(), &cancellation)
+            let configuration = build_configuration(&StableProcess, repo.path(), &cancellation)
                 .expect("the host build configuration must resolve");
             let package = PackageName::parse("witness").expect("the package must parse");
             let owned_directory = TempDir::new().expect("the cfg-probe root must build");
@@ -10861,7 +11485,7 @@ fn main() {
             let cargo_inputs = cargo_configuration_inputs(repo.path(), &workspace, environment)
                 .expect("the Cargo inputs must capture");
             prepare_cargo_lockfile(
-                &ProcessExecutor,
+                &StableProcess,
                 repo.path(),
                 &owned,
                 &cargo_inputs.configuration,
@@ -10873,7 +11497,7 @@ fn main() {
             source_target.target.name =
                 TargetName::parse("witness").expect("the target must parse");
             let configured = configurations(
-                &ProcessExecutor,
+                &StableProcess,
                 repo.path(),
                 &owned,
                 &configuration,
@@ -11683,6 +12307,27 @@ fn main() {
             assert_eq!(error.class(), FailureClass::Tooling);
             assert_eq!(error.terminal_report(), Some(failure.report()));
             assert_eq!(error.to_string(), failure.primary().to_string());
+        }
+
+        #[test]
+        fn removes_owned_artifacts_for_an_ordinary_run_failure() {
+            let parent = tempfile::tempdir().expect("the fixture parent must exist");
+            let owned = owned_fixture(parent.path());
+            let path = owned.path().to_path_buf();
+            let ordinary = RunFailure::Ordinary(Error::Directory {
+                directory: "relative".to_owned(),
+            });
+
+            let error = finalize_owned_run_result_with::<()>(
+                owned,
+                Err(ordinary),
+                &request(),
+                TempDir::close,
+            )
+            .expect_err("the ordinary failure must remain primary");
+
+            assert!(matches!(error, Error::Directory { .. }));
+            assert!(!path.exists());
         }
 
         #[cfg(unix)]
@@ -12565,6 +13210,83 @@ fn main() {
             assert_eq!(failure.path, path);
             assert_eq!(failure.detail, "terminal cleanup refused");
             fs::remove_dir_all(path).expect("the retained fixture root must be removable");
+        }
+    }
+
+    use crate::model::task::JobLimit;
+    use core::num::NonZeroUsize;
+
+    /// Runs one generated full-pipeline contract through the real public API.
+    pub(super) fn property_run(
+        jobs: u8,
+        fail_fast: bool,
+        verbose: bool,
+        alternate_body: bool,
+    ) -> super::Report {
+        let repo = run::witness();
+        let body = if alternate_body {
+            "    value.wrapping_add(value)"
+        } else {
+            CORRECT_CHANGE
+        };
+        run::write(&repo, &LIBRARY.replace(ORIGINAL_BODY, body));
+        let mut request = run::request();
+        request.jobs = JobLimit::new(
+            NonZeroUsize::new(usize::from(jobs)).expect("generated jobs must be non-zero"),
+        )
+        .expect("generated jobs must fit the scheduler");
+        request.fail_fast = fail_fast;
+        request.verbose = verbose;
+        run::run(&request, repo.path()).expect("the generated pipeline run must complete")
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::inline_modules,
+    reason = "property contracts stay inline with the production function they verify"
+)]
+mod proptests {
+    mod run {
+        use crate::failure::ExitStatus;
+        use crate::pipeline::tests::{property_run, run::property_contract_scenario_matrix};
+        use proptest::prelude::*;
+
+        const MIN_JOBS: u8 = 1;
+        const MAX_JOBS: u8 = 2;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4))]
+
+            #[test]
+            fn verifies_equivalent_changes_across_run_options(
+                jobs in MIN_JOBS..=MAX_JOBS,
+                fail_fast in any::<bool>(),
+                verbose in any::<bool>(),
+                alternate_body in any::<bool>(),
+            ) {
+                let report = property_run(jobs, fail_fast, verbose, alternate_body);
+
+                prop_assert_eq!(report.status, ExitStatus::Success);
+                prop_assert!(report.events.contains("\"verdict\":\"passed\""));
+                prop_assert!(report.events.contains("\"termination\":\"completed\""));
+            }
+
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(1))]
+
+            #[test]
+            fn preserves_every_source_proven_private_stage(start in any::<usize>()) {
+                let executed = property_contract_scenario_matrix(start);
+                #[cfg(unix)]
+                let expected = (4, 3);
+                #[cfg(not(unix))]
+                let expected = (4, 2);
+
+                prop_assert_eq!(executed, expected);
+            }
         }
     }
 }
