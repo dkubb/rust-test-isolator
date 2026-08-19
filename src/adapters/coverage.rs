@@ -1416,6 +1416,8 @@ mod tests {
         let contracts =
             map_all(from_ref(&target), &[], &inventory).expect("the target contracts must map");
         let versions = ToolVersions::from_probes(vec![
+            ToolProbe::parse(ToolName::Cargo, "cargo 1.97.0 (c980f4866 2026-06-30)")
+                .expect("the Cargo probe must parse"),
             ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
                 .expect("the compiler probe must parse"),
             ToolProbe::parse(

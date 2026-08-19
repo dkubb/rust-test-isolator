@@ -797,9 +797,10 @@ The following are blockers, ordered before broad implementation:
    coverage, export schema 3.1.0 only, and the stable-fallback trap
    documented in Section 10.2. The preflight probe compares each tool's
    `--version` line including build metadata against the pinned table
-   (cargo-nextest 0.9.122 14513ce84, cargo-llvm-cov 0.8.7, cargo-mutants
-   27.1.0, rustc 1.97.0 2d8144b78); with no tool emitting schema versions,
-   this table is the single schema gate.
+   (cargo 1.97.0 c980f4866, cargo-nextest 0.9.122 14513ce84,
+   cargo-llvm-cov 0.8.7, cargo-mutants 27.1.0, rustc 1.97.0 2d8144b78);
+   with no tool emitting schema versions, this table is the single schema
+   gate.
 8. **Generic functions.** RATIFIED by the Stage 0.4 spike: a generic
    function has one owned span; every verification claim is a source-level
    claim over the union of instantiations its tests exercise, and no

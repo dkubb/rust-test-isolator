@@ -59,7 +59,15 @@ pub struct Pin {
 }
 
 /// The supported verification tools, exactly as proven by this spike.
-pub const SUPPORTED: [Pin; 5] = [
+pub const SUPPORTED: [Pin; 6] = [
+    Pin {
+        tool: "cargo",
+        version: "1.97.0",
+        build: Some("(c980f4866 2026-06-30)"),
+        toolchain: STABLE_TOOLCHAIN,
+        program: "cargo",
+        arguments: &["--version"],
+    },
     Pin {
         tool: "cargo-nextest",
         version: "0.9.122",
@@ -302,6 +310,9 @@ impl Pin {
 mod tests {
     use super::{Pin, SUPPORTED, parse_first_line};
 
+    /// The checked-in pinned-stable Cargo version output.
+    const CARGO_VERSION: &str = include_str!("../fixtures/versions/cargo-stable.txt");
+
     /// The checked-in multi-line cargo-nextest version output.
     const NEXTEST_VERSION: &str = include_str!("../fixtures/versions/cargo-nextest.txt");
 
@@ -318,7 +329,8 @@ mod tests {
     const RUSTC_NIGHTLY_VERSION: &str = include_str!("../fixtures/versions/rustc-nightly.txt");
 
     /// The captured outputs, in the same order as the supported table.
-    const CAPTURES: [&str; 5] = [
+    const CAPTURES: [&str; 6] = [
+        CARGO_VERSION,
         NEXTEST_VERSION,
         LLVM_COV_VERSION,
         MUTANTS_VERSION,
@@ -374,7 +386,7 @@ mod tests {
                 SUPPORTED.first().expect("the table is non-empty"),
                 CAPTURES.first().expect("the captures are non-empty"),
             );
-            let drifted = capture.replace("0.9.122", "0.9.123");
+            let drifted = capture.replace("1.97.0", "1.98.0");
             assert!(pin.verify(&drifted).is_err());
         }
 
@@ -399,7 +411,7 @@ mod tests {
 
         #[test]
         fn rejects_unexpected_build_metadata_when_none_is_pinned() {
-            let llvm_cov = SUPPORTED.get(1).expect("the table has the coverage pin");
+            let llvm_cov = SUPPORTED.get(2).expect("the table has the coverage pin");
             assert!(llvm_cov.verify("cargo-llvm-cov 0.8.7 (deadbeef)").is_err());
         }
     }

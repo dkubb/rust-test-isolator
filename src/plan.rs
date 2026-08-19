@@ -76,6 +76,9 @@ const SUPPORTED_COVERAGE_DRIVER: &str = "cargo-llvm-cov 0.8.7";
 /// The exact stable compiler report proven by Stage 0.
 const SUPPORTED_COMPILER: &str = "rustc 1.97.0 (2d8144b78 2026-07-07)";
 
+/// The exact Cargo report whose resolver and configuration interfaces are used.
+const SUPPORTED_CARGO: &str = "cargo 1.97.0 (c980f4866 2026-06-30)";
+
 /// The exact test runner report proven by Stage 0.
 const SUPPORTED_RUNNER_PROBE: &str = "cargo-nextest 0.9.122 (14513ce84 2026-01-14)";
 
@@ -648,6 +651,7 @@ fn require_exact_probe(
 
 /// Refuses a tool table without the exact compiler and runner identities.
 fn require_common_tools(versions: &ToolVersions) -> Result<(), Error> {
+    require_exact_probe(versions, ToolName::Cargo, SUPPORTED_CARGO, "every")?;
     require_exact_probe(versions, ToolName::Rustc, SUPPORTED_COMPILER, "every")?;
     require_exact_probe(
         versions,
@@ -857,6 +861,8 @@ mod tests {
     /// The pinned tool table.
     fn versions() -> ToolVersions {
         ToolVersions::from_probes(vec![
+            ToolProbe::parse(ToolName::Cargo, "cargo 1.97.0 (c980f4866 2026-06-30)")
+                .expect("the Cargo probe must parse"),
             ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
                 .expect("the compiler probe must parse"),
             ToolProbe::parse(
@@ -1042,6 +1048,8 @@ mod tests {
             let targets = vec![target("beta", "describe")];
             let mapped = contracts(&targets);
             let compiler_only = ToolVersions::from_probes(vec![
+                ToolProbe::parse(ToolName::Cargo, "cargo 1.97.0 (c980f4866 2026-06-30)")
+                    .expect("the Cargo probe must parse"),
                 ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
                     .expect("the compiler probe must parse"),
             ])
@@ -1063,6 +1071,8 @@ mod tests {
             let targets = vec![target("beta", "describe")];
             let mapped = contracts(&targets);
             let older = ToolVersions::from_probes(vec![
+                ToolProbe::parse(ToolName::Cargo, "cargo 1.97.0 (c980f4866 2026-06-30)")
+                    .expect("the Cargo probe must parse"),
                 ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
                     .expect("the compiler probe must parse"),
                 ToolProbe::parse(ToolName::CargoNextest, "cargo-nextest 0.9.121")
@@ -1081,6 +1091,8 @@ mod tests {
             let targets = vec![target("beta", "describe")];
             let mapped = contracts(&targets);
             let drifted = ToolVersions::from_probes(vec![
+                ToolProbe::parse(ToolName::Cargo, "cargo 1.97.0 (c980f4866 2026-06-30)")
+                    .expect("the Cargo probe must parse"),
                 ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
                     .expect("the compiler probe must parse"),
                 ToolProbe::parse(
@@ -1102,6 +1114,8 @@ mod tests {
             let targets = vec![target("beta", "describe")];
             let mapped = contracts(&targets);
             let drifted = ToolVersions::from_probes(vec![
+                ToolProbe::parse(ToolName::Cargo, "cargo 1.97.0 (c980f4866 2026-06-30)")
+                    .expect("the Cargo probe must parse"),
                 ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (aaaaaaaaa 2026-07-01)")
                     .expect("the compiler probe must parse"),
                 ToolProbe::parse(
@@ -1116,6 +1130,52 @@ mod tests {
                 .expect_err("a same-semver compiler build must refuse");
 
             assert_eq!(error.class(), FailureClass::Tooling);
+        }
+
+        #[test]
+        fn refuses_a_plan_without_an_exact_cargo_probe() {
+            let targets = vec![target("beta", "describe")];
+            let mapped = contracts(&targets);
+            let without_cargo = ToolVersions::from_probes(vec![
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                    .expect("the compiler probe must parse"),
+                ToolProbe::parse(
+                    ToolName::CargoNextest,
+                    "cargo-nextest 0.9.122 (14513ce84 2026-01-14)",
+                )
+                .expect("the runner probe must parse"),
+            ])
+            .expect("the incomplete table must build");
+
+            let error = plan_default(&targets, &mapped, &without_cargo, jobs(), false)
+                .expect_err("Cargo itself must be pinned before planning");
+
+            assert_eq!(error.class(), FailureClass::Tooling);
+            assert!(error.to_string().contains("cargo has no exact probe"));
+        }
+
+        #[test]
+        fn refuses_drifted_cargo_build_at_the_same_semver() {
+            let targets = vec![target("beta", "describe")];
+            let mapped = contracts(&targets);
+            let drifted = ToolVersions::from_probes(vec![
+                ToolProbe::parse(ToolName::Cargo, "cargo 1.97.0 (aaaaaaaaa 2026-06-01)")
+                    .expect("the Cargo probe must parse"),
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                    .expect("the compiler probe must parse"),
+                ToolProbe::parse(
+                    ToolName::CargoNextest,
+                    "cargo-nextest 0.9.122 (14513ce84 2026-01-14)",
+                )
+                .expect("the runner probe must parse"),
+            ])
+            .expect("the table must build");
+
+            let error = plan_default(&targets, &mapped, &drifted, jobs(), false)
+                .expect_err("a same-semver Cargo build must refuse");
+
+            assert_eq!(error.class(), FailureClass::Tooling);
+            assert!(error.to_string().contains(super::super::SUPPORTED_CARGO));
         }
 
         #[test]
@@ -1148,6 +1208,7 @@ mod tests {
         /// A tool table carrying the given coverage reports.
         fn covered_with(driver: &str, compiler: &str) -> ToolVersions {
             ToolVersions::from_probes(vec![
+                probe(ToolName::Cargo, "cargo 1.97.0 (c980f4866 2026-06-30)"),
                 probe(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)"),
                 probe(
                     ToolName::CargoNextest,
@@ -1240,6 +1301,8 @@ mod tests {
             let targets = vec![target("beta", "describe")];
             let mapped = contracts(&targets);
             let compiler_only = ToolVersions::from_probes(vec![
+                ToolProbe::parse(ToolName::Cargo, "cargo 1.97.0 (c980f4866 2026-06-30)")
+                    .expect("the Cargo probe must parse"),
                 ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
                     .expect("the compiler probe must parse"),
             ])

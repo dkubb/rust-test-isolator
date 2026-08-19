@@ -678,6 +678,8 @@ pub struct BuildConfiguration {
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ToolName {
+    /// Cargo, whose resolver and configuration interfaces every mode trusts.
+    Cargo,
     /// The Rust compiler that builds every package under test.
     Rustc,
     /// The nightly Rust compiler that provides the unstable
@@ -697,6 +699,7 @@ impl ToolName {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
+            Self::Cargo => "cargo",
             Self::Rustc => "rustc",
             Self::RustcBranchCoverage => "rustc-branch-coverage",
             Self::CargoNextest => "cargo-nextest",
@@ -709,6 +712,7 @@ impl ToolName {
     #[inline]
     const fn reported_name(self) -> &'static str {
         match self {
+            Self::Cargo => "cargo",
             Self::Rustc | Self::RustcBranchCoverage => "rustc",
             Self::CargoNextest => "cargo-nextest",
             Self::CargoLlvmCov => "cargo-llvm-cov",

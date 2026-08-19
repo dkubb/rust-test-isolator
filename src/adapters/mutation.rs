@@ -4979,6 +4979,8 @@ mod tests {
 
     fn mutation_versions() -> ToolVersions {
         ToolVersions::from_probes(vec![
+            ToolProbe::parse(ToolName::Cargo, "cargo 1.97.0 (c980f4866 2026-06-30)")
+                .expect("the Cargo probe must parse"),
             ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
                 .expect("the compiler probe must parse"),
             ToolProbe::parse(
