@@ -5350,6 +5350,7 @@ mod tests {
             CancellableRunner, Completion, Error as GitError, GitCancellationFailure,
             GitCompletedFailure, GitProjectionCause, Runner,
         };
+        use crate::git::normalize::name_status_diff;
         use crate::model::repository::{
             AbsolutePath, Error as RepositoryError, ObjectId, RepositoryPath,
         };
@@ -5429,6 +5430,13 @@ mod tests {
         /// Builds one deterministic configured-process cancellation state.
         #[cfg(unix)]
         fn artifact(started: bool) -> ArtifactCancellation {
+            artifact_with_arguments(started, vec!["status".to_owned()])
+        }
+
+        /// Builds one deterministic configured-process state for exact logical
+        /// Git arguments.
+        #[cfg(unix)]
+        fn artifact_with_arguments(started: bool, arguments: Vec<String>) -> ArtifactCancellation {
             let directory = tempdir().expect("the artifact authority must exist");
             fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
                 .expect("the artifact authority must be owner-only");
@@ -5444,10 +5452,10 @@ mod tests {
                 .expect("the artifact authority must open");
             let output =
                 RepositoryPath::parse("git/stdout").expect("the artifact output path must parse");
-            let request = executor.request(
+            let artifact_request = executor.request(
                 ChildRequest {
                     program: "git".to_owned(),
-                    arguments: vec!["status".to_owned()],
+                    arguments,
                     directory: PathBuf::from("/workspace"),
                     environment: Vec::new(),
                     stdout_capture: StdoutCapture::Diagnostic,
@@ -5457,7 +5465,7 @@ mod tests {
             );
             if started {
                 ArtifactCancellation::started_and_reaped_for_test(
-                    request,
+                    artifact_request,
                     ChildResult {
                         completion: ProcessCompletion::Succeeded,
                         observation: Observation::captured(Capture::empty(), Capture::empty()),
@@ -5467,7 +5475,7 @@ mod tests {
                     3,
                 )
             } else {
-                ArtifactCancellation::before_start_for_test(request, 0)
+                ArtifactCancellation::before_start_for_test(artifact_request, 0)
             }
         }
 
@@ -5477,10 +5485,21 @@ mod tests {
             index_file: Option<PathBuf>,
             cause: GitProjectionCause,
         ) -> GitCompletedFailure {
-            let artifact = artifact(true);
+            completed_with_arguments(index_file, vec!["status".to_owned()], cause)
+        }
+
+        /// Builds one deterministic completed-child refusal for exact Git
+        /// arguments.
+        #[cfg(unix)]
+        fn completed_with_arguments(
+            index_file: Option<PathBuf>,
+            arguments: Vec<String>,
+            cause: GitProjectionCause,
+        ) -> GitCompletedFailure {
+            let artifact = artifact_with_arguments(true, arguments.clone());
             GitCompletedFailure::for_test(
                 index_file,
-                vec!["status".to_owned()],
+                arguments,
                 artifact.request().clone(),
                 artifact
                     .child()
@@ -5737,6 +5756,41 @@ mod tests {
                 assert!(report.events.contains("\"kind\":\"git_refusal\""));
                 assert!(report.events.contains("\"written_bytes\":3"));
             }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn renders_normalization_refusal_against_the_exact_name_status_child() {
+            let before = ObjectId::parse("1111111111111111111111111111111111111111")
+                .expect("the before tree must parse");
+            let after = ObjectId::parse("2222222222222222222222222222222222222222")
+                .expect("the after tree must parse");
+            let arguments = name_status_diff(before, after).to_vec();
+            let source = completed_with_arguments(
+                None,
+                arguments,
+                GitProjectionCause::Normalize {
+                    class: FailureClass::Discovery,
+                    detail: "name-status projection refused".to_owned(),
+                },
+            );
+            let RunFailure::BeforeReport(failure) = before_report_git_completed(
+                PlanlessGitStage::Discovery,
+                &source,
+                Error::Tooling {
+                    detail: "name-status projection refused".to_owned(),
+                },
+            ) else {
+                panic!("the normalization refusal must remain taskless")
+            };
+            let report = before_report(&request(), &failure, Vec::new())
+                .expect("the name-status evidence must compose");
+
+            assert!(report.events.contains("\"kind\":\"git_refusal\""));
+            assert!(report.events.contains("\"projection\":\"normalize\""));
+            assert!(report.events.contains("\"--name-status\""));
+            assert!(!report.events.contains("\"--patch\""));
+            assert!(report.events.contains("\"written_bytes\":3"));
         }
 
         #[cfg(unix)]
@@ -7713,6 +7767,7 @@ mod tests {
         use crate::adapters::mutation::{
             Error as MutationError, LISTING_AGGREGATE_LIMIT_BYTES, ListingCancellationCause,
             ListingKind, MutationRunFailure, cancelled_listing_for_test,
+            completed_listing_for_test,
         };
         use crate::cli::Mode;
         use crate::evidence;
@@ -7731,6 +7786,7 @@ mod tests {
         use std::fs;
         use std::os::unix::fs::PermissionsExt as _;
         use std::path::Path;
+        use std::sync::Arc;
         use std::thread;
         use tempfile::{TempDir, tempdir};
 
@@ -8167,6 +8223,81 @@ fn main() {
                     Err(evidence::Error::ArtifactPath { .. })
                 ));
             });
+        }
+
+        #[test]
+        fn renders_every_initial_listing_projection_with_its_completed_child() {
+            let (_owned, executor) = executor(LISTING_AGGREGATE_LIMIT_BYTES);
+            let artifact_request = executor.request(
+                ChildRequest {
+                    program: "printf".to_owned(),
+                    arguments: vec!["listing".to_owned()],
+                    directory: Path::new("/").to_path_buf(),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                },
+                RepositoryPath::parse("initial-projection.json")
+                    .expect("the listing output path must parse"),
+                NonZeroU64::new(64).expect("the listing limit must be non-zero"),
+            );
+            let execution = executor
+                .execute_artifact_cancellable(&artifact_request, &Cancellation::new())
+                .expect("the listing fixture must complete");
+            let ChildExecution::Completed(completed) = execution else {
+                return;
+            };
+            let shared_result = Arc::new(completed);
+            let cases = [
+                (
+                    MutationError::Unattributed {
+                        candidate: "wrong-span".to_owned(),
+                    },
+                    "\"class\":\"discovery\"",
+                    "wrong-span",
+                ),
+                (
+                    MutationError::Ambiguous {
+                        candidate: "ambiguous".to_owned(),
+                    },
+                    "\"class\":\"discovery\"",
+                    "ambiguous",
+                ),
+                (
+                    MutationError::EmptySelection,
+                    "\"class\":\"contract\"",
+                    "cannot be empty",
+                ),
+                (
+                    MutationError::DuplicateSelection {
+                        candidate: "duplicate".to_owned(),
+                    },
+                    "\"class\":\"contract\"",
+                    "duplicate",
+                ),
+            ];
+
+            for (cause_source, class, detail) in cases {
+                let refusal = completed_listing_for_test(
+                    ListingKind::Initial,
+                    artifact_request.clone(),
+                    Arc::clone(&shared_result),
+                    cause_source,
+                );
+                let projected = before_report_listing(refusal);
+                assert!(matches!(&projected, RunFailure::BeforeReport(_)));
+                let RunFailure::BeforeReport(failure) = projected else {
+                    return;
+                };
+                let report = before_report(&request(), &failure, Vec::new())
+                    .expect("the completed initial listing evidence must compose");
+
+                assert!(report.events.contains("\"kind\":\"listing_refusal\""));
+                assert!(report.events.contains("\"listing\":{\"kind\":\"initial\"}"));
+                assert!(report.events.contains("\"arguments\":[\"listing\"]"));
+                assert!(report.events.contains(class));
+                assert!(report.events.contains(detail));
+                assert!(report.events.contains("\"written_bytes\":7"));
+            }
         }
 
         #[test]

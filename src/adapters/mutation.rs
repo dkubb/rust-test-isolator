@@ -315,6 +315,20 @@ pub(crate) fn cancelled_listing_for_test(
     }
 }
 
+/// Constructs one source-authored completed listing refusal for owner-local
+/// presentation tests.
+#[cfg(test)]
+pub(crate) fn completed_listing_for_test(
+    kind: ListingKind,
+    request: ArtifactRequest,
+    result: Arc<ArtifactResult>,
+    source: Error,
+) -> Error {
+    Error::CompletedListing {
+        failure: CompletedListingRefusal::new(kind, request, result, source),
+    }
+}
+
 #[expect(
     clippy::missing_trait_methods,
     reason = "inequality is exactly shared cancellation-evidence identity"
@@ -901,6 +915,14 @@ impl Listing {
     /// Attaches one later projection refusal to this completed listing.
     fn refusal_parts(&self) -> (ListingKind, ArtifactRequest, Arc<ArtifactResult>) {
         (self.kind, self.request.clone(), Arc::clone(&self.completed))
+    }
+
+    /// Binds one later refusal to this exact completed listing.
+    fn refusal(&self, source: Error) -> Error {
+        let (kind, request, result) = self.refusal_parts();
+        Error::CompletedListing {
+            failure: CompletedListingRefusal::new(kind, request, result, source),
+        }
     }
 }
 
@@ -2086,20 +2108,28 @@ pub fn attribute(
         let source = match sources.entry(path.clone()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let source = snapshot
-                    .after_source(path)
-                    .map_err(|source| Error::SourceRead { source })?
-                    .ok_or_else(|| Error::Source { path: path.clone() })?;
+                let source = match snapshot.after_source(path) {
+                    Ok(Some(source)) => source,
+                    Ok(None) => {
+                        return Err(listing.refusal(Error::Source { path: path.clone() }));
+                    }
+                    Err(source) => {
+                        return Err(listing.refusal(Error::SourceRead { source }));
+                    }
+                };
                 entry.insert(source)
             }
         };
         let file = AbsolutePath::from_relative(path.clone());
-        let location = TargetSpan::of(file, source, target.id().span)
-            .map_err(|error| Error::Target {
-                function: Box::new(target.key().clone()),
-                detail: error.to_string(),
-            })?
-            .location;
+        let location = match TargetSpan::of(file, source, target.id().span) {
+            Ok(span) => span.location,
+            Err(error) => {
+                return Err(listing.refusal(Error::Target {
+                    function: Box::new(target.key().clone()),
+                    detail: error.to_string(),
+                }));
+            }
+        };
         prepared.push((target, location));
     }
     let candidates = mem::take(&mut listing.candidates);
@@ -2117,16 +2147,16 @@ pub fn attribute(
                     && function == &target.key().name
             });
             if claims_target {
-                return Err(Error::Unattributed {
+                return Err(listing.refusal(Error::Unattributed {
                     candidate: candidate.name().to_owned(),
-                });
+                }));
             }
             continue;
         };
         if matches.next().is_some() {
-            return Err(Error::Ambiguous {
+            return Err(listing.refusal(Error::Ambiguous {
                 candidate: candidate.name().to_owned(),
-            });
+            }));
         }
         attributed.push(target.key().clone());
         retained.push(candidate);
@@ -2374,7 +2404,7 @@ fn prove_selection_with_cancellation(
         .candidates()
         .map(|(_target, candidate)| candidate.name())
         .collect::<Vec<_>>();
-    let regex = exact_regex(&names)?;
+    let regex = exact_regex(&names).map_err(|source| attributed.listing().refusal(source))?;
     let files = attributed
         .candidates()
         .map(|(_target, candidate)| candidate.attribution().1)
@@ -3412,7 +3442,9 @@ mod tests {
         materialize_cancellation_poison,
     };
     use core::cell::RefCell;
+    use core::error::Error as _;
     use core::num::{NonZeroI32, NonZeroU8, NonZeroU64, NonZeroUsize};
+    use core::ptr;
     use core::slice::from_ref;
     use std::env;
     use std::fs;
@@ -4961,6 +4993,40 @@ mod tests {
             .expect("the exact listing must build")
     }
 
+    /// Proves one refusal delegates through the exact initial listing carrier.
+    #[expect(
+        clippy::panic,
+        reason = "the strict evidence oracle rejects every foreign refusal variant"
+    )]
+    pub(super) fn completed_initial_source<'error>(
+        error: &'error MutationError,
+        request: &ArtifactRequest,
+        result: &Arc<ArtifactResult>,
+    ) -> &'error MutationError {
+        let MutationError::CompletedListing { failure } = error else {
+            panic!("the refusal must retain completed listing evidence");
+        };
+        assert_eq!(failure.kind(), super::ListingKind::Initial);
+        assert_eq!(failure.request(), request);
+        assert!(ptr::eq(failure.result(), result.as_ref()));
+        assert_eq!(error.class(), failure.source().class());
+        assert_eq!(error.to_string(), failure.source().to_string());
+        assert_eq!(
+            error
+                .source()
+                .expect("the completed refusal source must remain exposed")
+                .to_string(),
+            failure.source().to_string()
+        );
+        assert_eq!(
+            error
+                .observation()
+                .expect("the completed listing observation must remain"),
+            result.child().observation
+        );
+        failure.source()
+    }
+
     #[expect(
         clippy::panic,
         reason = "the strict cancellation witness must reject every foreign error variant"
@@ -5305,7 +5371,12 @@ mod tests {
                 &super::configuration(),
             );
 
-            assert_eq!(result, Err(MutationError::EmptySelection));
+            assert!(matches!(
+                result,
+                Err(MutationError::CompletedListing { failure })
+                    if failure.kind() == super::super::ListingKind::Initial
+                        && matches!(failure.source(), MutationError::EmptySelection)
+            ));
             let requests = executor.requests.borrow();
             assert_eq!(requests.len(), 1);
             assert_eq!(
@@ -5347,7 +5418,12 @@ mod tests {
                 &super::configuration(),
             );
 
-            assert_eq!(result, Err(MutationError::EmptySelection));
+            assert!(matches!(
+                result,
+                Err(MutationError::CompletedListing { failure })
+                    if failure.kind() == super::super::ListingKind::Initial
+                        && matches!(failure.source(), MutationError::EmptySelection)
+            ));
             assert_eq!(executor.requests.borrow().len(), 1);
         }
 
@@ -5366,7 +5442,12 @@ mod tests {
                 &super::configuration(),
             );
 
-            assert!(matches!(result, Err(MutationError::Unattributed { .. })));
+            assert!(matches!(
+                result,
+                Err(MutationError::CompletedListing { failure })
+                    if failure.kind() == super::super::ListingKind::Initial
+                        && matches!(failure.source(), MutationError::Unattributed { .. })
+            ));
             assert_eq!(executor.requests.borrow().len(), 1);
         }
 
@@ -5710,7 +5791,7 @@ mod tests {
     mod attribute {
         use super::{
             ATTRIBUTION_JSON, Candidate, Captured, Missing, MutationError, SOURCE, attribute,
-            listed, raw_candidate, target, target_with_span, tree,
+            completed_initial_source, listed, raw_candidate, target, target_with_span, tree,
         };
         use crate::failure::FailureClass;
         use crate::git::blob::TreeSources;
@@ -5718,6 +5799,7 @@ mod tests {
         use core::error::Error as _;
         use core::slice::from_ref;
         use std::path::Path;
+        use std::sync::Arc;
 
         type CandidateChange = fn(&mut super::super::RawCandidate);
 
@@ -5817,10 +5899,15 @@ mod tests {
             let git = Captured;
             let snapshot = TreeSources::new(&git, tree(), tree());
             let requested = target_with_span("double_until", 0, 1);
+            let listing = listed();
+            let expected_request = listing.request().clone();
+            let expected_result = Arc::clone(&listing.completed);
 
-            let result = attribute(listed(), from_ref(&requested), &snapshot);
+            let error = attribute(listing, from_ref(&requested), &snapshot)
+                .expect_err("the wrong-span attribution must refuse");
+            let source = completed_initial_source(&error, &expected_request, &expected_result);
 
-            assert!(matches!(result, Err(MutationError::Unattributed { .. })));
+            assert!(matches!(source, MutationError::Unattributed { .. }));
         }
 
         #[test]
@@ -5828,15 +5915,20 @@ mod tests {
             let git = Captured;
             let snapshot = TreeSources::new(&git, tree(), tree());
             let duplicate = target("double_until");
+            let listing = listed();
+            let expected_request = listing.request().clone();
+            let expected_result = Arc::clone(&listing.completed);
 
-            let result = attribute(listed(), &[duplicate.clone(), duplicate], &snapshot);
+            let error = attribute(listing, &[duplicate.clone(), duplicate], &snapshot)
+                .expect_err("ambiguous attribution must refuse");
+            let source = completed_initial_source(&error, &expected_request, &expected_result);
 
             assert_eq!(
-                result,
-                Err(MutationError::Ambiguous {
+                source,
+                &MutationError::Ambiguous {
                     candidate: "alpha/src/lib.rs:2:5: replace double_until -> u64 with 0"
                         .to_owned(),
-                })
+                }
             );
         }
 
@@ -5845,14 +5937,19 @@ mod tests {
             let git = Missing;
             let snapshot = TreeSources::new(&git, tree(), tree());
             let target = target("double_until");
+            let listing = listed();
+            let expected_request = listing.request().clone();
+            let expected_result = Arc::clone(&listing.completed);
 
-            let result = attribute(listed(), from_ref(&target), &snapshot);
+            let error = attribute(listing, from_ref(&target), &snapshot)
+                .expect_err("missing captured source must refuse");
+            let source = completed_initial_source(&error, &expected_request, &expected_result);
 
             assert_eq!(
-                result,
-                Err(MutationError::Source {
+                source,
+                &MutationError::Source {
                     path: target.id().file.clone(),
-                })
+                }
             );
         }
 
@@ -5861,19 +5958,24 @@ mod tests {
             let git = RefusingSource;
             let snapshot = TreeSources::new(&git, tree(), tree());
             let requested = target("double_until");
+            let listing = listed();
+            let expected_request = listing.request().clone();
+            let expected_result = Arc::clone(&listing.completed);
 
-            let error = attribute(listed(), from_ref(&requested), &snapshot)
+            let error = attribute(listing, from_ref(&requested), &snapshot)
                 .expect_err("the refused Git source read must remain distinct from absence");
-            let rendered = error.to_string();
-            let exposed = error
-                .source()
-                .expect("the exact Git source-read error must remain exposed")
-                .to_string();
+            let source = completed_initial_source(&error, &expected_request, &expected_result);
 
             assert_eq!(error.class(), FailureClass::Tooling);
-            assert_eq!(rendered, exposed);
-            assert!(rendered.contains("source unavailable"));
-            assert!(matches!(error, MutationError::SourceRead { .. }));
+            assert!(source.to_string().contains("source unavailable"));
+            assert!(
+                source
+                    .source()
+                    .expect("the Git source-read refusal must remain exposed")
+                    .to_string()
+                    .contains("source unavailable")
+            );
+            assert!(matches!(source, MutationError::SourceRead { .. }));
         }
 
         #[test]
@@ -5886,18 +5988,23 @@ mod tests {
                 .try_into()
                 .expect("the fixture length must fit");
             let target = target_with_span("double_until", 0, length);
+            let listing = listed();
+            let expected_request = listing.request().clone();
+            let expected_result = Arc::clone(&listing.completed);
 
-            let result = attribute(listed(), from_ref(&target), &snapshot);
+            let error = attribute(listing, from_ref(&target), &snapshot)
+                .expect_err("an invalid target span must refuse");
+            let source = completed_initial_source(&error, &expected_request, &expected_result);
 
             assert_eq!(
-                result,
-                Err(MutationError::Target {
+                source,
+                &MutationError::Target {
                     function: Box::new(target.key().clone()),
                     detail: format!(
                         "the owned span 0..{} does not address the current /alpha/src/lib.rs",
                         SOURCE.len().wrapping_add(1)
                     ),
-                })
+                }
             );
         }
     }
@@ -5905,10 +6012,11 @@ mod tests {
     mod prove_selection {
         use super::{
             ATTRIBUTION_JSON, Fake, JSON, MutationError, RefusingFake, attributed,
-            empty_attributed, prove_selection,
+            completed_initial_source, empty_attributed, prove_selection,
         };
         use crate::process::Error as ProcessError;
         use std::path::Path;
+        use std::sync::Arc;
 
         #[test]
         fn production_entry_refuses_the_wrong_aggregate_budget() {
@@ -5980,10 +6088,49 @@ mod tests {
         #[test]
         fn refuses_an_empty_global_selection() {
             let executor = Fake::new("[]");
+            let attributed = empty_attributed();
+            let expected_request = attributed.listing().request().clone();
+            let expected_result = Arc::clone(&attributed.listing().completed);
 
-            let result = prove_selection(&executor, Path::new("/workspace"), empty_attributed());
+            let error = prove_selection(&executor, Path::new("/workspace"), attributed)
+                .expect_err("an empty selection must refuse before a global child");
+            let source = completed_initial_source(&error, &expected_request, &expected_result);
 
-            assert_eq!(result, Err(MutationError::EmptySelection));
+            assert_eq!(source, &MutationError::EmptySelection);
+            assert!(executor.requests.borrow().is_empty());
+        }
+
+        #[test]
+        fn refuses_duplicate_names_with_the_initial_listing_evidence() {
+            let executor = Fake::new(ATTRIBUTION_JSON);
+            let mut attributed = attributed();
+            let duplicate_candidate = attributed
+                .listing
+                .candidates
+                .first()
+                .expect("the fixture candidate must exist")
+                .clone();
+            let duplicate_target = attributed
+                .targets
+                .first()
+                .expect("the fixture target must exist")
+                .clone();
+            attributed.listing.candidates.push(duplicate_candidate);
+            attributed.targets.push(duplicate_target);
+            let expected_request = attributed.listing().request().clone();
+            let expected_result = Arc::clone(&attributed.listing().completed);
+
+            let error = prove_selection(&executor, Path::new("/workspace"), attributed)
+                .expect_err("duplicate names must refuse before a global child");
+            let source = completed_initial_source(&error, &expected_request, &expected_result);
+
+            assert!(matches!(
+                source,
+                MutationError::DuplicateSelection { candidate }
+                    if candidate
+                        == "alpha/src/lib.rs:2:5: replace double_until -> u64 with 0"
+            ));
+            assert!(executor.requests.borrow().is_empty());
         }
 
         #[test]
@@ -10278,12 +10425,13 @@ mod proptests {
 
     mod attribute {
         use crate::adapters::mutation::tests::{
-            Captured, Missing, listed, target, target_with_span, tree,
+            Captured, Missing, completed_initial_source, listed, target, target_with_span, tree,
         };
         use crate::adapters::mutation::{Error as MutationError, attribute};
         use crate::git::blob::TreeSources;
         use core::slice::from_ref;
         use proptest::prelude::*;
+        use std::sync::Arc;
 
         proptest! {
             #[test]
@@ -10305,17 +10453,42 @@ mod proptests {
                     targets.push(requested);
                 }
 
-                let observed = attribute(listed(), &targets, &snapshot)
+                let listing = listed();
+                let expected_request = listing.request().clone();
+                let expected_result = Arc::clone(&listing.completed);
+                let observed = attribute(listing, &targets, &snapshot)
                     .map(|attributed| attributed.candidates().len());
 
                 if !related {
                     prop_assert_eq!(observed, Ok(0));
                 } else if !matching_span {
-                    let refused = matches!(observed, Err(MutationError::Unattributed { .. }));
-                    prop_assert!(refused);
+                    if let Err(error) = observed {
+                        let source = completed_initial_source(
+                            &error,
+                            &expected_request,
+                            &expected_result,
+                        );
+                        prop_assert!(
+                            matches!(source, MutationError::Unattributed { .. }),
+                            "wrong-span refusal lost its source"
+                        );
+                    } else {
+                        prop_assert!(false, "the generated wrong span was accepted");
+                    }
                 } else if duplicate {
-                    let refused = matches!(observed, Err(MutationError::Ambiguous { .. }));
-                    prop_assert!(refused);
+                    if let Err(error) = observed {
+                        let source = completed_initial_source(
+                            &error,
+                            &expected_request,
+                            &expected_result,
+                        );
+                        prop_assert!(
+                            matches!(source, MutationError::Ambiguous { .. }),
+                            "ambiguous refusal lost its source"
+                        );
+                    } else {
+                        prop_assert!(false, "the generated ambiguity was accepted");
+                    }
                 } else {
                     prop_assert_eq!(observed, Ok(1));
                 }
@@ -10328,12 +10501,24 @@ mod proptests {
                 let git = Missing;
                 let snapshot = TreeSources::new(&git, tree(), tree());
                 let requested = target(&name);
+                let listing = listed();
+                let expected_request = listing.request().clone();
+                let expected_result = Arc::clone(&listing.completed);
 
-                let observed = attribute(listed(), from_ref(&requested), &snapshot);
-
-                let refused = matches!(observed, Err(MutationError::Source { .. }));
-
-                prop_assert!(refused);
+                let observed = attribute(listing, from_ref(&requested), &snapshot);
+                if let Err(error) = observed {
+                    let source = completed_initial_source(
+                        &error,
+                        &expected_request,
+                        &expected_result,
+                    );
+                    prop_assert!(
+                        matches!(source, MutationError::Source { .. }),
+                        "missing-source refusal lost its source"
+                    );
+                } else {
+                    prop_assert!(false, "the generated missing source was accepted");
+                }
             }
         }
     }

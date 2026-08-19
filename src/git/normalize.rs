@@ -301,8 +301,9 @@ fn normalized_change(
 /// Diffs two trees and normalizes the result.
 fn diff_trees(runner: &dyn Runner, before: ObjectId, after: ObjectId) -> Result<ChangeSet, Error> {
     let status = output(runner, &name_status_diff(before, after))?;
+    let kinds = parse_name_status(&status)?;
     let patch = output(runner, &patch_diff(before, after))?;
-    change_set(&status, &patch)
+    join(kinds, parse_patch(&patch)?)
 }
 
 /// Joins one name-status listing with one zero-context patch into the
@@ -316,8 +317,15 @@ fn diff_trees(runner: &dyn Runner, before: ObjectId, after: ObjectId) -> Result<
 /// contradicts the validated model.
 #[inline]
 pub fn change_set(status: &str, patch: &str) -> Result<ChangeSet, Error> {
-    let kinds = parse_name_status(status)?;
-    let mut hunks = parse_patch(patch)?;
+    join(parse_name_status(status)?, parse_patch(patch)?)
+}
+
+/// Joins already parsed status records and patch hunks without introducing a
+/// second parsing boundary.
+fn join(
+    kinds: Vec<ChangeKind>,
+    mut hunks: BTreeMap<String, Vec<Hunk>>,
+) -> Result<ChangeSet, Error> {
     let mut changes: Vec<FileChange> = Vec::with_capacity(kinds.len());
     for kind in kinds {
         let key = kind.key().to_string();
@@ -614,17 +622,31 @@ mod tests {
 
     /// A runner that returns prepared answers in call order.
     #[derive(Debug)]
-    struct QueueRunner(RefCell<VecDeque<Result<Completion, CommandError>>>);
+    struct QueueRunner {
+        /// The prepared answer queue.
+        answers: RefCell<VecDeque<Result<Completion, CommandError>>>,
+        /// Every exact Git argument vector in dispatch order.
+        calls: RefCell<Vec<Vec<String>>>,
+    }
 
     impl QueueRunner {
         /// Builds one answer queue.
         fn new(answers: Vec<Result<Completion, CommandError>>) -> Self {
-            Self(RefCell::new(answers.into()))
+            Self {
+                answers: RefCell::new(answers.into()),
+                calls: RefCell::new(Vec::new()),
+            }
         }
 
         /// Removes the next prepared answer.
-        fn next(&self) -> Result<Completion, CommandError> {
-            self.0
+        fn next(&self, arguments: &[&str]) -> Result<Completion, CommandError> {
+            self.calls.borrow_mut().push(
+                arguments
+                    .iter()
+                    .map(|argument| (*argument).to_owned())
+                    .collect(),
+            );
+            self.answers
                 .borrow_mut()
                 .pop_front()
                 .expect("the fixture must prepare every call")
@@ -636,16 +658,16 @@ mod tests {
         reason = "the fixture intentionally retains the cancellable defaults"
     )]
     impl Runner for QueueRunner {
-        fn run(&self, _arguments: &[&str]) -> Result<Completion, CommandError> {
-            self.next()
+        fn run(&self, arguments: &[&str]) -> Result<Completion, CommandError> {
+            self.next(arguments)
         }
 
         fn run_with_index(
             &self,
             _index_file: &Path,
-            _arguments: &[&str],
+            arguments: &[&str],
         ) -> Result<Completion, CommandError> {
-            self.next()
+            self.next(arguments)
         }
     }
 
@@ -817,6 +839,87 @@ mod tests {
                 error.to_string().contains("outside UTF-8"),
                 "unexpected rendering: {error}"
             );
+        }
+    }
+
+    mod diff_trees {
+        use super::super::{change_set, diff_trees, name_status_diff, patch_diff};
+        use super::{QueueRunner, success};
+        use crate::model::repository::ObjectId;
+        use proptest::prelude::*;
+
+        fn before() -> ObjectId {
+            ObjectId::parse("1111111111111111111111111111111111111111")
+                .expect("the before tree must parse")
+        }
+
+        fn after() -> ObjectId {
+            ObjectId::parse("2222222222222222222222222222222222222222")
+                .expect("the after tree must parse")
+        }
+
+        #[test]
+        fn parses_status_before_dispatching_patch_and_preserves_public_join_behavior() {
+            let status = "M\u{0}alpha.txt\u{0}";
+            let patch = "--- a/alpha.txt\n+++ b/alpha.txt\n@@ -1 +1 @@\n-old\n+new\n";
+            let runner = QueueRunner::new(vec![Ok(success(status)), Ok(success(patch))]);
+            let expected = change_set(status, patch).expect("the public join must normalize");
+
+            let actual = diff_trees(&runner, before(), after())
+                .expect("the staged projections must normalize identically");
+
+            assert_eq!(actual, expected);
+            assert_eq!(
+                runner.calls.into_inner(),
+                vec![
+                    name_status_diff(before(), after()).to_vec(),
+                    patch_diff(before(), after()).to_vec(),
+                ]
+            );
+            assert!(runner.answers.into_inner().is_empty());
+        }
+
+        #[test]
+        fn parses_patch_after_its_child_and_preserves_that_exact_refusal() {
+            let status = "M\u{0}alpha.txt\u{0}";
+            let malformed_patch = "--- \"a/\\q\"\n";
+            let runner = QueueRunner::new(vec![Ok(success(status)), Ok(success(malformed_patch))]);
+
+            let error = diff_trees(&runner, before(), after())
+                .expect_err("the malformed patch must refuse after its child");
+
+            assert!(error.to_string().contains("unknown"));
+            assert_eq!(
+                runner.calls.into_inner(),
+                vec![
+                    name_status_diff(before(), after()).to_vec(),
+                    patch_diff(before(), after()).to_vec(),
+                ]
+            );
+            assert!(runner.answers.into_inner().is_empty());
+        }
+
+        proptest! {
+            #[test]
+            fn every_unknown_status_refuses_before_patch_dispatch(
+                status in "[B-CE-LN-QS-Z]"
+            ) {
+                let malformed = format!("{status}\u{0}src/lib.rs\u{0}");
+                let runner = QueueRunner::new(vec![
+                    Ok(success(&malformed)),
+                    Ok(success("patch must not run")),
+                ]);
+
+                let error = diff_trees(&runner, before(), after())
+                    .expect_err("an unknown status must refuse immediately");
+
+                prop_assert!(error.to_string().contains("outside the ratified set"));
+                prop_assert_eq!(
+                    runner.calls.into_inner(),
+                    vec![name_status_diff(before(), after()).to_vec()]
+                );
+                prop_assert_eq!(runner.answers.into_inner().len(), 1);
+            }
         }
     }
 
