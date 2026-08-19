@@ -2262,11 +2262,16 @@ fn before_report_probe(primary: Error) -> RunFailure {
 
 /// Attaches one bounded refusal at its exact pre-plan stage.
 fn before_report_refusal(stage: PlanlessStage, primary: Error) -> RunFailure {
+    RunFailure::BeforeReport(Box::new(before_report_failure(stage, primary)))
+}
+
+/// Binds one ordinary pre-plan refusal to its exact taskless evidence.
+fn before_report_failure(stage: PlanlessStage, primary: Error) -> BeforeReportFailure {
     let evidence = PlanlessFailure::refusal(stage, primary.class(), &primary.to_string());
-    RunFailure::BeforeReport(Box::new(BeforeReportFailure {
+    BeforeReportFailure {
         primary,
         evidence: Ok(evidence),
-    }))
+    }
 }
 
 /// Attaches one ordinary preflight refusal without a child observation.
@@ -2986,10 +2991,7 @@ fn before_report(
 
 /// Composes one taskless terminal report when no invocation root was created.
 fn report_without_owned_root(request: &Request, primary_failure: Error) -> Error {
-    let failure = match before_report_preflight(primary_failure) {
-        RunFailure::BeforeReport(failure) => *failure,
-        RunFailure::Ordinary(ordinary_failure) => return ordinary_failure,
-    };
+    let failure = before_report_failure(PlanlessStage::Preflight, primary_failure);
     reported_before_report_failure(
         failure,
         request,
@@ -6376,6 +6378,7 @@ mod tests {
         use super::{CORRECT_CHANGE, LIBRARY, MANIFEST, ORIGINAL_BODY};
         use crate::adapters::nextest;
         use crate::cargo::configuration::InheritedEnvironment;
+        use crate::cargo::metadata::Error as MetadataError;
         use crate::cli::Mode;
         use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
         use crate::evidence::RunTermination;
@@ -6391,7 +6394,11 @@ mod tests {
         use crate::model::selector::Selector;
         use crate::model::task::JobLimit;
         use crate::plan;
-        use crate::process::{Cancellation, ProcessExecutor, REMOVED_VARIABLES};
+        use crate::process::{
+            CancellableChildExecution, Cancellation, ChildRequest, ChildResult,
+            Error as ProcessError, Executor, ProcessExecutor, REMOVED_VARIABLES,
+            default_execute_cancellable,
+        };
         use crate::scheduler::RunnerFailure;
         use core::num::NonZeroUsize;
         use fixture_harness::scratch::Repo;
@@ -6403,6 +6410,28 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         use std::path::PathBuf;
         use tempfile::tempdir;
+
+        /// A process boundary that refuses the metadata child before start.
+        #[derive(Debug)]
+        struct RefusingMetadata;
+
+        impl Executor for RefusingMetadata {
+            fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                Err(ProcessError::Spawn {
+                    command: request.rendered(),
+                    detail: "refused metadata".to_owned(),
+                })
+            }
+
+            #[inline]
+            fn execute_cancellable(
+                &self,
+                request: &ChildRequest,
+                cancellation: &Cancellation,
+            ) -> Result<CancellableChildExecution, ProcessError> {
+                default_execute_cancellable(self, request, cancellation)
+            }
+        }
 
         /// Runs one assertion against a real empty discovery and its
         /// exact captured after snapshot.
@@ -6600,6 +6629,63 @@ mod tests {
             let report = before_report(&request(Mode::Test), &failure, Vec::new())
                 .expect("the metadata refusal evidence must compose");
             assert!(report.events.contains("\"stage\":\"metadata\""));
+        }
+
+        #[test]
+        fn retains_an_unstarted_metadata_refusal_without_child_evidence() {
+            let repo = Repo::init().expect("the repository must initialize");
+            repo.write_file("Cargo.toml", MANIFEST)
+                .expect("the manifest must be written");
+            repo.write_file("src/lib.rs", LIBRARY)
+                .expect("the library must be written");
+            repo.commit_all("Add the witness package")
+                .expect("the commit must apply");
+            repo.write_file("README.md", "changed documentation\n")
+                .expect("the non-Rust change must be written");
+            let git = ProcessRunner::new(repo.path().to_path_buf());
+            let selector = Selector::parse("HEAD").expect("the selector must parse");
+            let root = snapshot::root(&git).expect("the repository root must resolve");
+            let owned_directory = tempdir().expect("the owned root must build");
+            let owned = AbsolutePath::parse(&owned_directory.path().to_string_lossy())
+                .expect("the owned root must parse");
+            let inputs = snapshot::read(&git).expect("the repository inputs must read");
+            let change = resolved_change(&git, &selector, inputs).expect("the change must resolve");
+
+            let error = discovered_for_run(
+                &git,
+                &RefusingMetadata,
+                repo.path(),
+                DiscoveryContext::new(&root, &owned, &super::super::fixture_build_configuration()),
+                &change,
+                &Cancellation::new(),
+            )
+            .expect_err("an unstarted metadata child must stop discovery");
+
+            let RunFailure::BeforeReport(failure) = error else {
+                return;
+            };
+            assert!(matches!(
+                &failure.primary,
+                Error::Workspace {
+                    source: MetadataError::Child { .. }
+                }
+            ));
+            let report = before_report(&request(Mode::Test), &failure, Vec::new())
+                .expect("the metadata spawn refusal evidence must compose");
+            let event: serde_json::Value = serde_json::from_str(report.events.trim())
+                .expect("the taskless metadata refusal must parse");
+            assert_eq!(
+                event
+                    .pointer("/failure/kind")
+                    .and_then(serde_json::Value::as_str),
+                Some("refusal")
+            );
+            assert_eq!(
+                event
+                    .pointer("/failure/stage")
+                    .and_then(serde_json::Value::as_str),
+                Some("metadata")
+            );
         }
 
         /// An empty inventory for an empty target selection.
@@ -8887,10 +8973,11 @@ fn main() {
 
     mod helper_boundaries {
         use super::super::{
-            Error, Request, RunFailure, absolute_directory, before_report, before_report_discovery,
-            before_report_mode, before_report_preflight, before_report_probe, build_configuration,
-            captured_cargo_inputs, cargo_configuration_inputs, cargo_workspace,
-            cargo_workspace_absolute, cargo_workspace_from_manifest, cargo_workspace_subdirectory,
+            Error, PrimaryFailure, Request, RunFailure, absolute_directory, before_report,
+            before_report_discovery, before_report_mode, before_report_preflight,
+            before_report_probe, build_configuration, captured_cargo_inputs,
+            cargo_configuration_inputs, cargo_workspace, cargo_workspace_absolute,
+            cargo_workspace_from_manifest, cargo_workspace_subdirectory,
             configuration_snapshot_error, configurations, current_directory_failure,
             exact_cargo_version, inventory, inventory_for_run, prepare_cargo_lockfile,
             probe_with_capture, run_with_cleanup_and_root, tool_versions,
@@ -9112,6 +9199,14 @@ fn main() {
             )
             .expect_err("an invalid exact identity must refuse after completion");
             assert!(matches!(source, Error::CompletedChild { .. }));
+            assert_eq!(source.class(), FailureClass::Tooling);
+            assert_eq!(
+                source.source().map(ToString::to_string),
+                Some(source.to_string())
+            );
+            let primary = PrimaryFailure::from_error(source.clone())
+                .expect("a completed-child refusal must retain its primary");
+            assert_eq!(primary.class(), FailureClass::Tooling);
             let RunFailure::BeforeReport(failure) = before_report_probe(source) else {
                 return;
             };
@@ -9171,6 +9266,11 @@ fn main() {
             )
             .expect_err("root creation refusal must report before cleanup");
             let current = current_directory_failure(&request, io::ErrorKind::NotFound);
+
+            assert_eq!(
+                current.to_string(),
+                "the current directory could not be read: entity not found"
+            );
 
             for error in [&root, &current] {
                 let report = error
@@ -12232,13 +12332,14 @@ fn main() {
         use crate::pipeline::CleanupRetentionReason;
         use crate::pipeline::{
             BeforeReportFailure, CleanupAfterFailure, CleanupAttempt, CleanupEvidence,
-            CleanupRefusal, Error, EvidenceFailureCleanup, OwnedRoot, PrimaryFailure, RenderedRun,
-            Report, ReportedFailure, ReportedRunFailure, Request, RunFailure, before_report,
-            before_report_git, before_report_probe, cleanup_after_unverified_failure,
-            finalize_before_report_failure_with, finalize_owned_result_with,
-            finalize_owned_run_result_with, finalize_owned_run_result_with_evidence,
-            finalize_terminal_report, finalized_result, probe_with_capture,
-            reported_before_report_cleanup_failure, reported_before_report_failure,
+            CleanupRefusal, Error, EvidenceAfterFailure, EvidenceFailureCleanup, OwnedRoot,
+            PrimaryFailure, RenderedRun, Report, ReportedFailure, ReportedRunFailure, Request,
+            RunFailure, before_report, before_report_git, before_report_probe,
+            cleanup_after_unverified_failure, finalize_before_report_failure_with,
+            finalize_owned_result_with, finalize_owned_run_result_with,
+            finalize_owned_run_result_with_evidence, finalize_terminal_report, finalized_result,
+            probe_with_capture, reported_before_report_cleanup_failure,
+            reported_before_report_failure,
         };
         #[cfg(unix)]
         use crate::process::OwnedRootRetentionError;
@@ -12835,6 +12936,29 @@ fn main() {
                     .contains(&retained_path.display().to_string())
             );
             assert!(retained_path.exists());
+        }
+
+        #[test]
+        fn renders_rootless_evidence_refusal_without_implying_cleanup() {
+            let primary = PrimaryFailure::from_error(Error::Directory {
+                directory: "relative".to_owned(),
+            })
+            .expect("the directory refusal must become a primary");
+            let error = Error::EvidenceAfterFailure {
+                failure: Box::new(EvidenceAfterFailure {
+                    primary,
+                    evidence: evidence::Error::UnsupportedSchemaVersion {
+                        version: "refused".to_owned(),
+                    },
+                    cleanup: EvidenceFailureCleanup::NotCreated,
+                }),
+            };
+
+            assert_eq!(
+                error.to_string(),
+                "terminal evidence could not be composed before an invocation root existed: \
+                 evidence schema version \"refused\" is not supported by this build"
+            );
         }
 
         #[cfg(unix)]

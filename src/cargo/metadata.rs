@@ -903,8 +903,9 @@ mod tests {
     }
 
     mod acquire {
-        use crate::cargo::metadata::{acquire, acquire_cancellable};
+        use crate::cargo::metadata::{ObservedFailure, acquire, acquire_cancellable};
         use crate::cargo::{self, metadata::Error as MetadataError};
+        use crate::failure::FailureClass;
         use crate::model::function;
         use crate::model::repository::RepositoryPath;
         use crate::model::task::{Capture, FailedExit, Observation};
@@ -914,6 +915,7 @@ mod tests {
             default_execute_cancellable,
         };
         use core::cell::RefCell;
+        use core::error::Error as _;
         use core::fmt;
         use core::num::NonZeroU8;
         use std::path::Path;
@@ -1102,6 +1104,61 @@ mod tests {
             ));
 
             assert_eq!(result.err(), expected);
+        }
+
+        #[test]
+        fn exposes_every_exact_observed_failure_component() {
+            let request = metadata_request(Vec::new());
+            let completed = child("{}", "", Completion::Succeeded);
+            let underlying = MetadataError::Schema {
+                detail: "invalid metadata".to_owned(),
+            };
+            let failure =
+                ObservedFailure::new(request.clone(), completed.clone(), underlying.clone());
+
+            assert_eq!(failure.request(), &request);
+            assert_eq!(failure.child(), &completed);
+            assert_eq!(failure.underlying(), &underlying);
+            assert_eq!(
+                failure.to_string(),
+                "cargo metadata returned an unusable document: invalid metadata"
+            );
+            assert_eq!(
+                failure.source().map(ToString::to_string),
+                Some("cargo metadata returned an unusable document: invalid metadata".to_owned())
+            );
+        }
+
+        #[test]
+        fn delegates_an_observed_error_boundary_to_its_underlying_refusal() {
+            let error = MetadataError::observed(
+                metadata_request(Vec::new()),
+                child("{}", "", Completion::Succeeded),
+                MetadataError::Schema {
+                    detail: "invalid metadata".to_owned(),
+                },
+            );
+
+            assert_eq!(error.class(), FailureClass::Tooling);
+            assert_eq!(
+                error.to_string(),
+                "cargo metadata returned an unusable document: invalid metadata"
+            );
+            assert_eq!(
+                error.source().map(ToString::to_string),
+                Some("cargo metadata returned an unusable document: invalid metadata".to_owned())
+            );
+        }
+
+        #[test]
+        fn keeps_an_ordinary_error_outside_the_observed_carrier() {
+            let error = MetadataError::Schema {
+                detail: "invalid metadata".to_owned(),
+            };
+
+            let result = error.clone().into_observed();
+
+            assert_eq!(result, Err(error));
         }
 
         #[test]
