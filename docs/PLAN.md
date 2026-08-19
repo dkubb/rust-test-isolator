@@ -483,8 +483,10 @@ Current dogfood evidence:
 Next executable sequence:
 
 1. Prove how Cargo configuration and environment enter the effective
-   host/default/test build, then make discovery, inventory, metadata, and all
-   three verification modes share or refuse that exact configuration.
+   host/default/test build, then make discovery and metadata share or refuse
+   that exact configuration. Inventory and all three verification modes now
+   reproduce the captured host target, test profile, and locked resolution;
+   mutation also disables cargo-mutants configuration.
 2. Define versioned terminal evidence for every failure after planning, then
    preserve collected task outcomes through setup, collection, postflight,
    interruption, and cleanup failures.
@@ -506,7 +508,10 @@ generated for every later Cargo child. Those children run from the selected
 workspace, freeze resolution directly or through their Cargo-driver interface,
 and leave metadata and phase-specific targets below the invocation root.
 Postflight rechecks the selected workspace's source lock and configuration
-graph. Effective Cargo configuration remains the next independent boundary.
+graph. Inventory and every verification adapter now select the captured host
+target and test profile explicitly while retaining the owned lock; mutation
+also refuses cargo-mutants configuration. Cargo-driven discovery of the
+compiler-visible configuration remains the next independent boundary.
 
 Acceptance:
 

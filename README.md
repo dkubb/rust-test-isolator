@@ -199,8 +199,12 @@ that root. Metadata, inventory, tool probes, test, coverage, and mutation
 children all run from the selected workspace and share that one lockfile
 through `CARGO_RESOLVER_LOCKFILE_PATH`. Every dependency-resolving command
 after preparation also carries `--locked`, directly or as its driver-specific
-Cargo argument. Postflight rechecks the selected workspace's lockfile and every
-captured Cargo configuration source, so the command neither creates nor
+Cargo argument. Inventory and every verification task also select the captured
+host target and `test` profile explicitly. The mutation adapter disables
+cargo-mutants configuration and forwards the target and lock options through
+its Cargo-argument interface. Postflight rechecks the selected workspace's
+lockfile and every captured Cargo configuration source, so the command neither
+creates nor
 silently updates the repository lockfile.
 
 Coverage has a separate pathname boundary: its adapter creates target and report

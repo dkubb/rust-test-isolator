@@ -18,7 +18,7 @@ use crate::git::blob::TreeSources;
 use crate::model::contract::TestId;
 use crate::model::function::{FunctionKey, Identifier, PackageName, TargetFunction};
 use crate::model::mutation::MutationCandidate;
-use crate::model::repository::{AbsolutePath, ObjectId, RepositoryPath};
+use crate::model::repository::{AbsolutePath, BuildConfiguration, ObjectId, RepositoryPath};
 use crate::model::task::{
     Diagnostic, FailedExit, MutationEvidence, MutationFailure, MutationFailureKind,
     MutationFailures, Observation, SourceLocation, SourcePosition, Task, TaskFailure, TaskId,
@@ -54,6 +54,18 @@ pub const STABLE_TOOLCHAIN: &str = "1.97.0";
 
 /// The explicit per-mutant test budget proven by the Stage 0 fixture.
 pub const MUTANT_TIMEOUT_SECONDS: u16 = 60;
+
+/// The common cargo-mutants axes every listing and execution reproduces.
+fn cargo_mutants_arguments(configuration: &BuildConfiguration) -> Vec<String> {
+    vec![
+        "mutants".to_owned(),
+        "--no-config".to_owned(),
+        "--profile".to_owned(),
+        configuration.profile.name().to_owned(),
+        format!("--cargo-arg=--target={}", configuration.target),
+        "--cargo-arg=--locked".to_owned(),
+    ]
+}
 
 /// The complete-output limit for each cargo-mutants listing.
 pub const LISTING_ARTIFACT_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
@@ -891,9 +903,16 @@ impl TargetSelection {
 pub struct TargetSelections {
     source: Selection,
     targets: Vec<TargetSelection>,
+    configuration: BuildConfiguration,
 }
 
 impl TargetSelections {
+    /// The effective Cargo axes proven by every listing request.
+    #[inline]
+    #[must_use]
+    pub const fn configuration(&self) -> &BuildConfiguration {
+        &self.configuration
+    }
     /// Finds one target's explicit candidate set.
     #[inline]
     #[must_use]
@@ -1577,6 +1596,7 @@ impl ExecutionInput<'_> {
                     &self.selection.file,
                     regex,
                     &self.filterset,
+                    self.authority.configuration(),
                     workspace,
                     output.root(),
                 )
@@ -1778,33 +1798,34 @@ fn execution_request(
     file: &RepositoryPath,
     regex: &str,
     filterset: &str,
+    configuration: &BuildConfiguration,
     workspace: &AbsolutePath,
     owned: &AbsolutePath,
 ) -> Result<ChildRequest, Error> {
     let root = artifact_root(task, workspace, owned)?;
     let target = root.join("target");
     let output = root.join("output");
+    let mut arguments = cargo_mutants_arguments(configuration);
+    arguments.extend([
+        "--package".to_owned(),
+        task.id().target.target.package.text().to_owned(),
+        "--test-tool".to_owned(),
+        "nextest".to_owned(),
+        "--timeout".to_owned(),
+        MUTANT_TIMEOUT_SECONDS.to_string(),
+        "--output".to_owned(),
+        output.to_string_lossy().into_owned(),
+        "--file".to_owned(),
+        file.to_string(),
+        "--re".to_owned(),
+        regex.to_owned(),
+        "--".to_owned(),
+        "-E".to_owned(),
+        filterset.to_owned(),
+    ]);
     Ok(ChildRequest {
         program: PROGRAM.to_owned(),
-        arguments: vec![
-            "mutants".to_owned(),
-            "--cargo-arg=--locked".to_owned(),
-            "--package".to_owned(),
-            task.id().target.target.package.text().to_owned(),
-            "--test-tool".to_owned(),
-            "nextest".to_owned(),
-            "--timeout".to_owned(),
-            MUTANT_TIMEOUT_SECONDS.to_string(),
-            "--output".to_owned(),
-            output.to_string_lossy().into_owned(),
-            "--file".to_owned(),
-            file.to_string(),
-            "--re".to_owned(),
-            regex.to_owned(),
-            "--".to_owned(),
-            "-E".to_owned(),
-            filterset.to_owned(),
-        ],
+        arguments,
         directory: PathBuf::from(workspace.to_string()),
         environment: {
             let lockfile = PathBuf::from(owned.to_string()).join("Cargo.lock");
@@ -2030,8 +2051,9 @@ pub fn acquire_selections(
     directory: &Path,
     targets: &[TargetFunction],
     snapshot: &TreeSources<'_>,
+    configuration: &BuildConfiguration,
 ) -> Result<TargetSelections, Error> {
-    acquire_selections_with(executor, directory, targets, snapshot)
+    acquire_selections_with(executor, directory, targets, snapshot, configuration)
 }
 
 /// Acquires every listing under the caller's exact cancellation authority.
@@ -2041,9 +2063,17 @@ pub(crate) fn acquire_selections_cancellable(
     directory: &Path,
     targets: &[TargetFunction],
     snapshot: &TreeSources<'_>,
+    configuration: &BuildConfiguration,
     cancellation: &Cancellation,
 ) -> Result<TargetSelections, Error> {
-    acquire_selections_with_cancellation(executor, directory, targets, snapshot, cancellation)
+    acquire_selections_with_cancellation(
+        executor,
+        directory,
+        targets,
+        snapshot,
+        configuration,
+        cancellation,
+    )
 }
 
 /// Generic core retained only so deterministic fakes exercise ordering.
@@ -2052,12 +2082,14 @@ fn acquire_selections_with(
     directory: &Path,
     targets: &[TargetFunction],
     snapshot: &TreeSources<'_>,
+    configuration: &BuildConfiguration,
 ) -> Result<TargetSelections, Error> {
     acquire_selections_with_cancellation(
         executor,
         directory,
         targets,
         snapshot,
+        configuration,
         &Cancellation::new(),
     )
 }
@@ -2068,13 +2100,26 @@ fn acquire_selections_with_cancellation(
     directory: &Path,
     targets: &[TargetFunction],
     snapshot: &TreeSources<'_>,
+    configuration: &BuildConfiguration,
     cancellation: &Cancellation,
 ) -> Result<TargetSelections, Error> {
-    let listing = list_with_cancellation(executor, directory, cancellation)?;
+    let listing = list_with_cancellation(executor, directory, configuration, cancellation)?;
     let attributed = attribute(listing, targets, snapshot)?;
-    let selection =
-        prove_selection_with_cancellation(executor, directory, attributed, cancellation)?;
-    prove_targets_with_cancellation(executor, directory, selection, targets, cancellation)
+    let selection = prove_selection_with_cancellation(
+        executor,
+        directory,
+        attributed,
+        configuration,
+        cancellation,
+    )?;
+    prove_targets_with_cancellation(
+        executor,
+        directory,
+        selection,
+        targets,
+        configuration,
+        cancellation,
+    )
 }
 
 /// Proves an attributed candidate selection with a second exact list.
@@ -2088,8 +2133,9 @@ pub fn prove_selection(
     executor: &ProcessArtifactExecutor,
     directory: &Path,
     attributed: AttributedListing,
+    configuration: &BuildConfiguration,
 ) -> Result<Selection, Error> {
-    prove_selection_with(executor, directory, attributed)
+    prove_selection_with(executor, directory, attributed, configuration)
 }
 
 /// Generic core retained only so deterministic fakes exercise projection.
@@ -2097,8 +2143,15 @@ fn prove_selection_with(
     executor: &dyn ListingExecutor,
     directory: &Path,
     attributed: AttributedListing,
+    configuration: &BuildConfiguration,
 ) -> Result<Selection, Error> {
-    prove_selection_with_cancellation(executor, directory, attributed, &Cancellation::new())
+    prove_selection_with_cancellation(
+        executor,
+        directory,
+        attributed,
+        configuration,
+        &Cancellation::new(),
+    )
 }
 
 /// Cancellable generic core retained so deterministic fakes exercise projection.
@@ -2106,6 +2159,7 @@ fn prove_selection_with_cancellation(
     executor: &dyn ListingExecutor,
     directory: &Path,
     attributed: AttributedListing,
+    configuration: &BuildConfiguration,
     cancellation: &Cancellation,
 ) -> Result<Selection, Error> {
     let names = attributed
@@ -2117,12 +2171,8 @@ fn prove_selection_with_cancellation(
         .candidates()
         .map(|(_target, candidate)| candidate.attribution().1)
         .collect::<BTreeSet<_>>();
-    let mut arguments = vec![
-        "mutants".to_owned(),
-        "--cargo-arg=--locked".to_owned(),
-        "--list".to_owned(),
-        "--json".to_owned(),
-    ];
+    let mut arguments = cargo_mutants_arguments(configuration);
+    arguments.extend(["--list".to_owned(), "--json".to_owned()]);
     for file in files {
         arguments.push("--file".to_owned());
         arguments.push(file.to_string());
@@ -2179,8 +2229,9 @@ pub fn prove_targets(
     directory: &Path,
     source: Selection,
     targets: &[TargetFunction],
+    configuration: &BuildConfiguration,
 ) -> Result<TargetSelections, Error> {
-    prove_targets_with(executor, directory, source, targets)
+    prove_targets_with(executor, directory, source, targets, configuration)
 }
 
 /// Generic core retained only so deterministic fakes exercise projection.
@@ -2189,8 +2240,16 @@ fn prove_targets_with(
     directory: &Path,
     source: Selection,
     targets: &[TargetFunction],
+    configuration: &BuildConfiguration,
 ) -> Result<TargetSelections, Error> {
-    prove_targets_with_cancellation(executor, directory, source, targets, &Cancellation::new())
+    prove_targets_with_cancellation(
+        executor,
+        directory,
+        source,
+        targets,
+        configuration,
+        &Cancellation::new(),
+    )
 }
 
 /// Cancellable generic core retained so deterministic fakes exercise projection.
@@ -2199,6 +2258,7 @@ fn prove_targets_with_cancellation(
     directory: &Path,
     source: Selection,
     targets: &[TargetFunction],
+    configuration: &BuildConfiguration,
     cancellation: &Cancellation,
 ) -> Result<TargetSelections, Error> {
     let mut requested = BTreeSet::new();
@@ -2239,18 +2299,18 @@ fn prove_targets_with_cancellation(
         }
         let name_refs = names.iter().map(String::as_str).collect::<Vec<_>>();
         let regex = render_exact_regex(&name_refs);
+        let mut arguments = cargo_mutants_arguments(configuration);
+        arguments.extend([
+            "--list".to_owned(),
+            "--json".to_owned(),
+            "--file".to_owned(),
+            target.id().file.to_string(),
+            "--re".to_owned(),
+            regex.clone(),
+        ]);
         let child = ChildRequest {
             program: "cargo".to_owned(),
-            arguments: vec![
-                "mutants".to_owned(),
-                "--cargo-arg=--locked".to_owned(),
-                "--list".to_owned(),
-                "--json".to_owned(),
-                "--file".to_owned(),
-                target.id().file.to_string(),
-                "--re".to_owned(),
-                regex.clone(),
-            ],
+            arguments,
             directory: directory.to_path_buf(),
             environment: Vec::new(),
             stdout_capture: StdoutCapture::Diagnostic,
@@ -2282,6 +2342,7 @@ fn prove_targets_with_cancellation(
     Ok(TargetSelections {
         source,
         targets: proven,
+        configuration: configuration.clone(),
     })
 }
 
@@ -2292,31 +2353,37 @@ fn prove_targets_with_cancellation(
 /// Returns an error when the child cannot run, exits unsuccessfully,
 /// or reports a listing outside the pinned schema.
 #[inline]
-pub fn list(executor: &ProcessArtifactExecutor, directory: &Path) -> Result<Listing, Error> {
-    list_with(executor, directory)
+pub fn list(
+    executor: &ProcessArtifactExecutor,
+    directory: &Path,
+    configuration: &BuildConfiguration,
+) -> Result<Listing, Error> {
+    list_with(executor, directory, configuration)
 }
 
 /// Generic core retained only so deterministic fakes exercise acquisition.
-fn list_with(executor: &dyn ListingExecutor, directory: &Path) -> Result<Listing, Error> {
-    list_with_cancellation(executor, directory, &Cancellation::new())
+fn list_with(
+    executor: &dyn ListingExecutor,
+    directory: &Path,
+    configuration: &BuildConfiguration,
+) -> Result<Listing, Error> {
+    list_with_cancellation(executor, directory, configuration, &Cancellation::new())
 }
 
 /// Cancellable generic core retained so deterministic fakes exercise acquisition.
 fn list_with_cancellation(
     executor: &dyn ListingExecutor,
     directory: &Path,
+    configuration: &BuildConfiguration,
     cancellation: &Cancellation,
 ) -> Result<Listing, Error> {
+    let mut arguments = cargo_mutants_arguments(configuration);
+    arguments.extend(["--list".to_owned(), "--json".to_owned()]);
     acquire_cancellable(
         executor,
         ChildRequest {
             program: "cargo".to_owned(),
-            arguments: vec![
-                "mutants".to_owned(),
-                "--cargo-arg=--locked".to_owned(),
-                "--list".to_owned(),
-                "--json".to_owned(),
-            ],
+            arguments,
             directory: directory.to_path_buf(),
             environment: Vec::new(),
             stdout_capture: StdoutCapture::Diagnostic,
@@ -3092,9 +3159,8 @@ mod tests {
     use super::{
         AttributedListing, Candidate, Error as MutationError, Execution, ListingExecutor,
         OutcomeSummary, RawCandidate, RawFunction, RawPosition, RawSpan, TargetSelections, account,
-        attribute, bind_execution_input, exact_regex, execution_input, gating_failures,
-        list_with as list, parse, parse_outcomes, prove_selection_with as prove_selection,
-        prove_targets_with as prove_targets,
+        attribute, bind_execution_input, exact_regex, execution_input, gating_failures, parse,
+        parse_outcomes,
     };
     use crate::contracts::inventory::{SUPPORTED_RUNNER, parse as parse_inventory};
     use crate::contracts::map::{ContractMap, map_all};
@@ -3106,7 +3172,8 @@ mod tests {
         Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
     };
     use crate::model::repository::{
-        AbsolutePath, ObjectId, RepositoryPath, ToolName, ToolProbe, ToolVersions, Version,
+        AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile, RepositoryPath,
+        TargetTriple, ToolName, ToolProbe, ToolVersions, Version,
     };
     use crate::model::task::{Capture, FailedExit, JobLimit, Observation};
     use crate::plan::plan_mutation;
@@ -3114,7 +3181,8 @@ mod tests {
         ArtifactCancellation, ArtifactExecutor, ArtifactRequest, ArtifactResult,
         CancellableChildExecution, Cancellation, CancellationSnapshot, ChildExecution,
         ChildRequest, ChildResult, Completion, Error, Executor, ProcessArtifactExecutor,
-        StdoutCapture, default_execute_cancellable, materialize_cancellation_poison,
+        ProcessExecutor, StdoutCapture, default_execute_cancellable,
+        materialize_cancellation_poison,
     };
     use core::cell::RefCell;
     use core::num::{NonZeroI32, NonZeroU8, NonZeroU64, NonZeroUsize};
@@ -3126,6 +3194,65 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use tempfile::{TempDir, tempdir};
+
+    /// The fixed effective Cargo axes used by mutation adapter fixtures.
+    pub(super) fn configuration() -> BuildConfiguration {
+        BuildConfiguration {
+            target: TargetTriple::parse("x86_64-unknown-linux-gnu").expect("the target must parse"),
+            profile: Profile::Test,
+            features: FeatureSelection::Default,
+        }
+    }
+
+    #[test]
+    fn pinned_cargo_mutants_accepts_the_effective_configuration_axes() {
+        let mut arguments = super::cargo_mutants_arguments(&configuration());
+        arguments.push("--version".to_owned());
+        let request = ChildRequest {
+            program: "cargo".to_owned(),
+            arguments,
+            directory: env::current_dir().expect("the test directory must resolve"),
+            environment: Vec::new(),
+            stdout_capture: StdoutCapture::Diagnostic,
+        };
+
+        let result = ProcessExecutor
+            .execute(&request)
+            .expect("the pinned cargo-mutants command must run");
+
+        assert_eq!(result.completion, Completion::Succeeded);
+        assert_eq!(
+            result.observation.stdout().retained(),
+            "cargo-mutants 27.1.0\n"
+        );
+    }
+
+    /// Runs one fixture listing under the fixed effective configuration.
+    fn list(
+        executor: &dyn ListingExecutor,
+        directory: &Path,
+    ) -> Result<super::Listing, MutationError> {
+        super::list_with(executor, directory, &configuration())
+    }
+
+    /// Proves one fixture selection under the fixed effective configuration.
+    fn prove_selection(
+        executor: &dyn ListingExecutor,
+        directory: &Path,
+        attributed: AttributedListing,
+    ) -> Result<super::Selection, MutationError> {
+        super::prove_selection_with(executor, directory, attributed, &configuration())
+    }
+
+    /// Proves fixture targets under the fixed effective configuration.
+    fn prove_targets(
+        executor: &dyn ListingExecutor,
+        directory: &Path,
+        source: super::Selection,
+        targets: &[TargetFunction],
+    ) -> Result<TargetSelections, MutationError> {
+        super::prove_targets_with(executor, directory, source, targets, &configuration())
+    }
 
     pub(super) const ATTRIBUTION_JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":1,"column":1},"end":{"line":3,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:2:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":2,"column":5},"end":{"line":2,"column":6}}}]"#;
     pub(super) const JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":4,"column":1},"end":{"line":10,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:6:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":6,"column":5},"end":{"line":9,"column":10}}}]"#;
@@ -3270,7 +3397,7 @@ mod tests {
 
             assert_eq!(
                 rendered,
-                "cargo mutants --cargo-arg=--locked --list --json exited with exit code 2"
+                "cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --list --json exited with exit code 2"
             );
         }
 
@@ -3790,7 +3917,11 @@ mod tests {
                 .expect("the wrong budget must remain non-zero");
             let (_owned, executor) = super::artifact_executor(found);
 
-            let result = super::super::list(&executor, PathBuf::from("/workspace").as_path());
+            let result = super::super::list(
+                &executor,
+                PathBuf::from("/workspace").as_path(),
+                &super::configuration(),
+            );
 
             assert_eq!(
                 result,
@@ -3968,6 +4099,10 @@ mod tests {
                 program: "cargo".to_owned(),
                 arguments: vec![
                     "mutants".to_owned(),
+                    "--no-config".to_owned(),
+                    "--profile".to_owned(),
+                    "test".to_owned(),
+                    "--cargo-arg=--target=x86_64-unknown-linux-gnu".to_owned(),
                     "--cargo-arg=--locked".to_owned(),
                     "--list".to_owned(),
                     "--json".to_owned(),
@@ -3984,7 +4119,7 @@ mod tests {
             let executed = requests.first().expect("one listing must execute");
             assert_eq!(
                 listing.request().child().rendered(),
-                "cargo mutants --cargo-arg=--locked --list --json"
+                "cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --list --json"
             );
             assert_eq!(requests.len(), 1);
             assert_eq!(executed.child(), &expected);
@@ -4016,6 +4151,10 @@ mod tests {
                 program: "cargo".to_owned(),
                 arguments: vec![
                     "mutants".to_owned(),
+                    "--no-config".to_owned(),
+                    "--profile".to_owned(),
+                    "test".to_owned(),
+                    "--cargo-arg=--target=x86_64-unknown-linux-gnu".to_owned(),
                     "--cargo-arg=--locked".to_owned(),
                     "--list".to_owned(),
                     "--json".to_owned(),
@@ -4425,15 +4564,19 @@ mod tests {
                 materialize_cancellation_poison(&cancellation);
             }
         }
-        let error =
-            super::list_with_cancellation(&Fake::new(JSON), Path::new("/workspace"), &cancellation)
-                .expect_err("closed cancellation must refuse listing admission");
+        let error = super::list_with_cancellation(
+            &Fake::new(JSON),
+            Path::new("/workspace"),
+            &configuration(),
+            &cancellation,
+        )
+        .expect_err("closed cancellation must refuse listing admission");
 
         assert!(error.observation().is_none());
         assert_eq!(
             error.to_string(),
             format!(
-                "mutation listing cargo mutants --cargo-arg=--locked --list --json stopped by {expected}"
+                "mutation listing cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --list --json stopped by {expected}"
             )
         );
         let MutationError::Cancelled { failure } = error else {
@@ -4550,7 +4693,13 @@ mod tests {
         let targets = vec![target("double_until")];
         let git = Captured;
         let snapshot = TreeSources::new(&git, tree(), tree());
-        let selections = super::acquire_selections_with(&executor, directory, &targets, &snapshot)?;
+        let selections = super::acquire_selections_with(
+            &executor,
+            directory,
+            &targets,
+            &snapshot,
+            &configuration(),
+        )?;
         let plan = plan_mutation(
             &targets,
             &contracts(&targets),
@@ -4611,6 +4760,7 @@ mod tests {
                 Path::new("/workspace"),
                 &targets,
                 &snapshot,
+                &super::configuration(),
             );
 
             assert_eq!(
@@ -4634,6 +4784,7 @@ mod tests {
                 Path::new("/workspace"),
                 &targets,
                 &snapshot,
+                &super::configuration(),
             )
             .expect("the complete listing sequence must prove");
 
@@ -4691,6 +4842,7 @@ mod tests {
                     Path::new("/workspace"),
                     &targets,
                     &snapshot,
+                    &super::configuration(),
                     &cancellation,
                 )
                 .expect_err("the selected listing boundary must cancel");
@@ -4736,6 +4888,7 @@ mod tests {
                 Path::new("/workspace"),
                 &targets,
                 &snapshot,
+                &super::configuration(),
             );
 
             assert_eq!(result, Err(MutationError::EmptySelection));
@@ -4777,6 +4930,7 @@ mod tests {
                 Path::new("/workspace"),
                 &[],
                 &snapshot,
+                &super::configuration(),
             );
 
             assert_eq!(result, Err(MutationError::EmptySelection));
@@ -4795,6 +4949,7 @@ mod tests {
                 Path::new("/workspace"),
                 &targets,
                 &snapshot,
+                &super::configuration(),
             );
 
             assert!(matches!(result, Err(MutationError::Unattributed { .. })));
@@ -4820,6 +4975,7 @@ mod tests {
                     Path::new("/workspace"),
                     &targets,
                     &snapshot,
+                    &super::configuration(),
                 );
 
                 let requests = executor.requests.borrow();
@@ -5165,8 +5321,12 @@ mod tests {
                 .expect("the wrong budget must remain non-zero");
             let (_owned, executor) = super::artifact_executor(found);
 
-            let result =
-                super::super::prove_selection(&executor, Path::new("/workspace"), attributed());
+            let result = super::super::prove_selection(
+                &executor,
+                Path::new("/workspace"),
+                attributed(),
+                &super::configuration(),
+            );
 
             assert_eq!(
                 result,
@@ -5191,7 +5351,7 @@ mod tests {
             assert_eq!(
                 selection.proof().request().child().rendered(),
                 format!(
-                    "cargo mutants --cargo-arg=--locked --list --json --file alpha/src/lib.rs --re {}",
+                    "cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --list --json --file alpha/src/lib.rs --re {}",
                     selection.regex()
                 )
             );
@@ -5260,6 +5420,7 @@ mod tests {
                 Path::new("/workspace"),
                 selection(),
                 &[requested],
+                &super::configuration(),
             );
 
             assert_eq!(
@@ -5299,7 +5460,7 @@ mod tests {
             assert_eq!(
                 proof.request().child().rendered(),
                 format!(
-                    "cargo mutants --cargo-arg=--locked --list --json --file alpha/src/lib.rs --re {}",
+                    "cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --list --json --file alpha/src/lib.rs --re {}",
                     selected.regex().expect("the target regex must exist")
                 )
             );
@@ -5687,8 +5848,14 @@ mod tests {
             .expect("the attributed listing fixture must be writable");
             let git = super::Captured;
             let snapshot = TreeSources::new(&git, super::tree(), super::tree());
-            super::super::acquire_selections(executor, workspace, targets, &snapshot)
-                .expect("the executor must acquire every listing proof")
+            super::super::acquire_selections(
+                executor,
+                workspace,
+                targets,
+                &snapshot,
+                &super::configuration(),
+            )
+            .expect("the executor must acquire every listing proof")
         }
 
         #[cfg(unix)]
@@ -7209,6 +7376,10 @@ mod tests {
                     program: "cargo".to_owned(),
                     arguments: vec![
                         "mutants".to_owned(),
+                        "--no-config".to_owned(),
+                        "--profile".to_owned(),
+                        "test".to_owned(),
+                        "--cargo-arg=--target=x86_64-unknown-linux-gnu".to_owned(),
                         "--cargo-arg=--locked".to_owned(),
                         "--package".to_owned(),
                         "alpha".to_owned(),
@@ -7994,6 +8165,7 @@ fn main() {
                 workspace.path(),
                 &targets,
                 &snapshot,
+                &super::configuration(),
             )
             .expect("the proving executor must acquire every listing");
             let plan = plan_mutation(
@@ -8080,9 +8252,14 @@ fn main() {
             let targets = vec![target("double_until")];
             let git = super::Captured;
             let snapshot = TreeSources::new(&git, super::tree(), super::tree());
-            let selections =
-                super::super::acquire_selections(&executor, workspace.path(), &targets, &snapshot)
-                    .expect("the executor must acquire every listing proof");
+            let selections = super::super::acquire_selections(
+                &executor,
+                workspace.path(),
+                &targets,
+                &snapshot,
+                &super::configuration(),
+            )
+            .expect("the executor must acquire every listing proof");
             let cases: [(&str, ReplaceArtifact); 3] = [
                 ("mutation/listings/initial.json", replace_initial),
                 ("mutation/listings/global.json", replace_global),
@@ -8974,8 +9151,8 @@ fn main() {
                 property.child().environment.first()
             );
             assert_ne!(
-                unit.child().arguments.get(9),
-                property.child().arguments.get(9)
+                unit.child().arguments.get(13),
+                property.child().arguments.get(13)
             );
             assert_ne!(
                 unit.child().arguments.last(),
@@ -9421,7 +9598,7 @@ mod proptests {
     mod prove_selection {
         use crate::adapters::mutation::prove_selection_with;
         use crate::adapters::mutation::tests::{
-            ATTRIBUTION_JSON, Fake, JSON, attributed_on, duplicate_listing,
+            ATTRIBUTION_JSON, Fake, JSON, attributed_on, configuration, duplicate_listing,
         };
         use proptest::prelude::*;
         use std::path::PathBuf;
@@ -9450,6 +9627,7 @@ mod proptests {
                         &Fake::new(output),
                         &directory,
                         attributed_on(&directory),
+                        &configuration(),
                     );
                     prop_assert_eq!(observed.is_ok(), accepted);
                 }
@@ -9459,7 +9637,7 @@ mod proptests {
 
     mod prove_targets {
         use crate::adapters::mutation::tests::{
-            ATTRIBUTION_JSON, Fake, JSON, duplicate_listing, selection_on, target,
+            ATTRIBUTION_JSON, Fake, JSON, configuration, duplicate_listing, selection_on, target,
         };
         use crate::adapters::mutation::{Error as MutationError, prove_targets_with};
         use proptest::prelude::*;
@@ -9502,6 +9680,7 @@ mod proptests {
                         &directory,
                         selection_on(&directory),
                         &targets,
+                        &configuration(),
                     );
                     let classified = match expected {
                         "accepted" => observed.is_ok(),

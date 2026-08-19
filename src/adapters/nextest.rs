@@ -48,7 +48,7 @@ use crate::contracts::inventory::{self, TestInventory};
 use crate::contracts::selection::{self, IGNORE_DEFAULT_FILTER, render, union, verify};
 use crate::failure::FailureClass;
 use crate::model::contract::TestId;
-use crate::model::repository::Version;
+use crate::model::repository::{BuildConfiguration, Version};
 use crate::model::task::{
     FailedExit, MAX_STRUCTURED_CAPTURE_BYTES, Task, TaskFailure, TaskScope, TerminalState, Withheld,
 };
@@ -214,7 +214,7 @@ impl From<selection::Error> for Error {
 /// Where one task's children run and write.
 #[expect(
     clippy::exhaustive_structs,
-    reason = "the context is exactly the workspace, the owned target directory, and the runner pin: a new component must break every constructor"
+    reason = "the context is exactly the workspace, owned Cargo paths, effective build configuration, and runner pin: a new component must break every constructor"
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Context {
@@ -225,6 +225,8 @@ pub struct Context {
     pub target_directory: PathBuf,
     /// The invocation-owned lockfile shared by every Cargo child.
     pub lockfile: PathBuf,
+    /// The effective Cargo axes every task must reproduce.
+    pub configuration: BuildConfiguration,
     /// The pinned runner version whose schema is accepted.
     pub runner: Version,
 }
@@ -241,6 +243,10 @@ impl Context {
     #[inline]
     #[must_use]
     pub fn request(&self, mut arguments: Vec<String>) -> ChildRequest {
+        arguments.push("--target".to_owned());
+        arguments.push(self.configuration.target.text().to_owned());
+        arguments.push("--cargo-profile".to_owned());
+        arguments.push(self.configuration.profile.name().to_owned());
         arguments.push("--locked".to_owned());
         ChildRequest {
             program: PROGRAM.to_owned(),
@@ -545,7 +551,9 @@ mod tests {
         CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier, ModulePath,
         Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
     };
-    use crate::model::repository::{RepositoryPath, Version};
+    use crate::model::repository::{
+        BuildConfiguration, FeatureSelection, Profile, RepositoryPath, TargetTriple, Version,
+    };
     use crate::model::task::{Capture, Observation, Task, TaskScope};
     use crate::process::{
         CancellableChildExecution, Cancellation, CancelledChild, ChildExecution, ChildRequest,
@@ -566,6 +574,12 @@ mod tests {
             workspace: PathBuf::from("/workspace"),
             target_directory: PathBuf::from("/owned/target"),
             lockfile: PathBuf::from("/owned/Cargo.lock"),
+            configuration: BuildConfiguration {
+                target: TargetTriple::parse("x86_64-unknown-linux-gnu")
+                    .expect("the target must parse"),
+                profile: Profile::Test,
+                features: FeatureSelection::Default,
+            },
             runner: runner(),
         }
     }

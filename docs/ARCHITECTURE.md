@@ -201,7 +201,12 @@ lockfile there. A seeded lock is checked by `cargo generate-lockfile --locked`.
 All later Cargo-aware probes and tasks run from the selected workspace and
 share the prepared lock through `CARGO_RESOLVER_LOCKFILE_PATH`;
 dependency-resolving commands also pass `--locked` directly or through the
-driver's Cargo-argument interface. Metadata uses `--no-deps`, a disjoint
+driver's Cargo-argument interface. Nextest inventory and test execution pass
+the captured host target and `test` profile explicitly. Coverage passes the
+same target and profile through cargo-llvm-cov. Mutation disables
+cargo-mutants configuration, selects profile `test`, and forwards the target
+and lock options through cargo-mutants' Cargo-argument interface. Metadata uses
+`--no-deps`, a disjoint
 invocation-owned target, and the same lock environment. Postflight rereads both
 the selected workspace lockfile and the complete captured Cargo configuration
 graph.
@@ -497,7 +502,9 @@ including an external `CARGO_TARGET_DIR`. Every Cargo child in the invocation
 also receives the same invocation-owned `CARGO_RESOLVER_LOCKFILE_PATH`, so
 disjoint build roots cannot independently resolve different dependency graphs.
 The prepared lock is the only resolution authority: inventory, test, coverage,
-and mutation commands carry `--locked`, while metadata is the pinned
+and mutation commands carry `--locked`; inventory and all verification tasks
+also reproduce the captured host target and `test` profile explicitly. Metadata
+is the pinned
 `cargo metadata --no-deps` interface and receives the same external lock and
 target environment.
 An adapter that cannot prevent its tool from writing inside the repository is

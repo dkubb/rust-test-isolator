@@ -1526,6 +1526,30 @@ impl<'invocation> RunControl<'invocation> {
     }
 }
 
+/// The pinned tools and effective Cargo axes shared by one run.
+#[derive(Debug, Clone, Copy)]
+struct CargoExecutionContext<'invocation> {
+    /// Exact tool identities admitted by preflight.
+    versions: &'invocation ToolVersions,
+    /// The effective Cargo axes every child reproduces.
+    configuration: &'invocation BuildConfiguration,
+}
+
+impl<'invocation> CargoExecutionContext<'invocation> {
+    /// Binds admitted tools to the effective Cargo axes they must reproduce.
+    #[inline]
+    #[must_use]
+    const fn new(
+        versions: &'invocation ToolVersions,
+        configuration: &'invocation BuildConfiguration,
+    ) -> Self {
+        Self {
+            versions,
+            configuration,
+        }
+    }
+}
+
 /// Runs one invocation from the given directory.
 ///
 /// # Errors
@@ -2835,6 +2859,7 @@ fn coverage_dispatch<E>(
     snapshot: &TreeSources<'_>,
     workspace: &AbsolutePath,
     owned: &AbsolutePath,
+    configuration: &BuildConfiguration,
     plan: CoveragePlan,
     cancellation: &Cancellation,
 ) -> Result<CoverageDispatch, Error>
@@ -2850,7 +2875,7 @@ where
     prepared_coverage_dispatch(
         executor,
         tasks,
-        CoverageExecution::from_snapshot(plan, snapshot, workspace, owned),
+        CoverageExecution::from_snapshot(plan, snapshot, workspace, owned, configuration),
         cancellation,
     )
 }
@@ -2894,7 +2919,7 @@ fn verified_coverage<E>(
     executor: E,
     captured: &CapturedDiscovery<'_>,
     inventory: &TestInventory,
-    versions: &ToolVersions,
+    cargo: CargoExecutionContext<'_>,
     workspace: &AbsolutePath,
     owned: &AbsolutePath,
     control: RunControl<'_>,
@@ -2908,7 +2933,7 @@ where
     let plan = plan::plan_coverage(
         &targets,
         &contracts,
-        versions,
+        cargo.versions,
         control.request.jobs,
         control.request.fail_fast,
     )
@@ -2918,6 +2943,7 @@ where
         captured.snapshot(),
         workspace,
         owned,
+        cargo.configuration,
         plan,
         control.cancellation,
     )
@@ -2929,7 +2955,7 @@ fn compose_mutation_dispatch(
     executor: ProcessArtifactExecutor,
     captured: &CapturedDiscovery<'_>,
     inventory: &TestInventory,
-    versions: &ToolVersions,
+    cargo: CargoExecutionContext<'_>,
     workspace: &AbsolutePath,
     request: &Request,
     cancellation: &Cancellation,
@@ -2938,7 +2964,7 @@ fn compose_mutation_dispatch(
         executor,
         captured,
         inventory,
-        versions,
+        cargo,
         workspace,
         request,
         cancellation,
@@ -2955,7 +2981,7 @@ fn compose_mutation_dispatch_for_run(
     executor: ProcessArtifactExecutor,
     captured: &CapturedDiscovery<'_>,
     inventory: &TestInventory,
-    versions: &ToolVersions,
+    cargo: CargoExecutionContext<'_>,
     workspace: &AbsolutePath,
     request: &Request,
     cancellation: &Cancellation,
@@ -2980,13 +3006,14 @@ fn compose_mutation_dispatch_for_run(
         Path::new(&workspace_text),
         &targets,
         captured.snapshot(),
+        cargo.configuration,
         cancellation,
     )
     .map_err(before_report_listing)?;
     let plan = plan::plan_mutation(
         &targets,
         &contracts,
-        versions,
+        cargo.versions,
         selections,
         request.jobs,
         request.fail_fast,
@@ -3020,7 +3047,7 @@ fn dispatch_mode<E>(
     executor: E,
     captured: &CapturedDiscovery<'_>,
     inventory: &TestInventory,
-    versions: &ToolVersions,
+    cargo: CargoExecutionContext<'_>,
     workspace: &AbsolutePath,
     owned: &AbsolutePath,
     control: RunControl<'_>,
@@ -3035,12 +3062,12 @@ where
             Path::new(&owned.to_string()),
             captured.discovery(),
             inventory,
-            versions,
+            cargo,
             control,
         )
         .map(ModeDispatch::Test),
         Mode::Coverage => verified_coverage(
-            executor, captured, inventory, versions, workspace, owned, control,
+            executor, captured, inventory, cargo, workspace, owned, control,
         )
         .map(ModeDispatch::Coverage),
         Mode::Mutation => Err(Error::Mutation {
@@ -3058,7 +3085,7 @@ where
 )]
 fn mutation_summary_for_run(
     captured: &CapturedDiscovery<'_>,
-    versions: &ToolVersions,
+    cargo: CargoExecutionContext<'_>,
     workspace: &AbsolutePath,
     owned: &AbsolutePath,
     snapshot: RepositorySnapshot,
@@ -3073,7 +3100,8 @@ fn mutation_summary_for_run(
                 &executor,
                 Path::new(&workspace_text),
                 Path::new(&owned.to_string()),
-                versions,
+                cargo.versions,
+                cargo.configuration,
                 cancellation,
             )
             .map_err(before_report_probe)
@@ -3084,7 +3112,7 @@ fn mutation_summary_for_run(
                 executor,
                 captured,
                 &inventory,
-                versions,
+                cargo,
                 workspace,
                 request,
                 cancellation,
@@ -3155,6 +3183,8 @@ fn mode_summary_for_run<E>(
 where
     E: Executor + Sync,
 {
+    let configuration = snapshot.build_configuration().clone();
+    let cargo = CargoExecutionContext::new(versions, &configuration);
     let workspace_path = workspace.to_string();
     let workspace_directory = Path::new(&workspace_path);
     let owned_path = owned.to_string();
@@ -3165,7 +3195,7 @@ where
             workspace_directory,
             owned_directory,
             captured.discovery(),
-            versions,
+            cargo,
             control.request,
             control.cancellation,
         )
@@ -3175,19 +3205,20 @@ where
                 &executor,
                 workspace_directory,
                 owned_directory,
-                versions,
+                cargo.versions,
+                cargo.configuration,
                 control.cancellation,
             )
             .map_err(before_report_probe)?;
             dispatch_mode(
-                executor, captured, &inventory, versions, workspace, owned, control,
+                executor, captured, &inventory, cargo, workspace, owned, control,
             )
             .map_err(RunFailure::from)?
         }
         Mode::Mutation => {
             return mutation_summary_for_run(
                 captured,
-                versions,
+                cargo,
                 workspace,
                 owned,
                 snapshot,
@@ -3206,7 +3237,7 @@ fn verified<E>(
     directory: &Path,
     owned: &Path,
     discovery: &Discovery,
-    versions: &ToolVersions,
+    cargo: CargoExecutionContext<'_>,
     request: &Request,
     cancellation: &Cancellation,
 ) -> Result<Vec<TaskOutcome>, Error>
@@ -3218,7 +3249,7 @@ where
         directory,
         owned,
         discovery,
-        versions,
+        cargo,
         request,
         cancellation,
     )
@@ -3235,7 +3266,7 @@ fn verified_for_run<E>(
     directory: &Path,
     owned: &Path,
     discovery: &Discovery,
-    versions: &ToolVersions,
+    cargo: CargoExecutionContext<'_>,
     request: &Request,
     cancellation: &Cancellation,
 ) -> Result<Vec<TaskOutcome>, RunFailure>
@@ -3245,20 +3276,27 @@ where
     if discovery.targets().targets().next().is_none() {
         return Ok(Vec::new());
     }
-    inventory(&executor, directory, owned, versions, cancellation)
-        .map_err(before_report_probe)
-        .and_then(|inventory| {
-            verified_test(
-                executor,
-                directory,
-                owned,
-                discovery,
-                &inventory,
-                versions,
-                RunControl::new(request, cancellation),
-            )
-            .map_err(RunFailure::from)
-        })
+    inventory(
+        &executor,
+        directory,
+        owned,
+        cargo.versions,
+        cargo.configuration,
+        cancellation,
+    )
+    .map_err(before_report_probe)
+    .and_then(|inventory| {
+        verified_test(
+            executor,
+            directory,
+            owned,
+            discovery,
+            &inventory,
+            cargo,
+            RunControl::new(request, cancellation),
+        )
+        .map_err(RunFailure::from)
+    })
 }
 
 /// The terminal states of a default test plan with captured inventory.
@@ -3268,7 +3306,7 @@ fn verified_test<E>(
     owned: &Path,
     discovery: &Discovery,
     inventory: &TestInventory,
-    versions: &ToolVersions,
+    cargo: CargoExecutionContext<'_>,
     control: RunControl<'_>,
 ) -> Result<Vec<TaskOutcome>, Error>
 where
@@ -3280,10 +3318,17 @@ where
     }
     let contracts: ContractMap = map_all(&targets, discovery.module_functions(), inventory)
         .map_err(|source| Error::Contracts { source })?;
-    default_plan(&targets, &contracts, versions, control.request).map(|plan| {
+    default_plan(&targets, &contracts, cargo.versions, control.request).map(|plan| {
         run_all_with_cancellation(
             &plan,
-            &tasks(executor, directory, owned, &plan, versions),
+            &tasks(
+                executor,
+                directory,
+                owned,
+                &plan,
+                cargo.versions,
+                cargo.configuration,
+            ),
             control.cancellation,
         )
     })
@@ -3318,6 +3363,7 @@ fn tasks<E>(
     owned: &Path,
     plan: &Plan,
     versions: &ToolVersions,
+    configuration: &BuildConfiguration,
 ) -> NextestRunner<E>
 where
     E: Executor + Sync,
@@ -3339,6 +3385,7 @@ where
         workspace: directory.to_path_buf(),
         runner: runner.clone(),
         lockfile: owned.join("Cargo.lock"),
+        configuration: configuration.clone(),
         roots,
     }
 }
@@ -3354,6 +3401,8 @@ struct NextestRunner<E> {
     runner: Version,
     /// The one dependency resolution shared by every task.
     lockfile: PathBuf,
+    /// The effective Cargo axes every task must reproduce.
+    configuration: BuildConfiguration,
     /// Each task's invocation-owned target directory, by root name.
     roots: Vec<(String, PathBuf)>,
 }
@@ -3375,6 +3424,7 @@ impl<E: Executor + Sync> TaskRunner for NextestRunner<E> {
                 workspace: self.workspace.clone(),
                 target_directory: directory,
                 lockfile: self.lockfile.clone(),
+                configuration: self.configuration.clone(),
                 runner: self.runner.clone(),
             };
             nextest::verified_run(&self.executor, &context, task, cancellation)
@@ -3416,6 +3466,7 @@ fn inventory(
     directory: &Path,
     owned: &Path,
     versions: &ToolVersions,
+    configuration: &BuildConfiguration,
     cancellation: &Cancellation,
 ) -> Result<TestInventory, Error> {
     let pinned = versions
@@ -3429,6 +3480,10 @@ fn inventory(
         "--message-format".to_owned(),
         "json".to_owned(),
         "--ignore-default-filter".to_owned(),
+        "--target".to_owned(),
+        configuration.target.text().to_owned(),
+        "--cargo-profile".to_owned(),
+        configuration.profile.name().to_owned(),
         "--locked".to_owned(),
     ];
     let output = probe_with_capture_environment(
@@ -3726,6 +3781,20 @@ fn build_configuration(
         profile: Profile::Test,
         features: FeatureSelection::Default,
     })
+}
+
+/// The fixed effective Cargo axes used by pipeline fixtures.
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "the fixed test identity must fail loudly if its grammar changes"
+)]
+fn fixture_build_configuration() -> BuildConfiguration {
+    BuildConfiguration {
+        target: TargetTriple::parse("x86_64-unknown-linux-gnu").expect("the target must parse"),
+        profile: Profile::Test,
+        features: FeatureSelection::Default,
+    }
 }
 
 /// The evaluation set of every package under discovery.
@@ -4938,7 +5007,7 @@ mod tests {
                 (ProbeFamily::EffectiveConfiguration, "rustc --print cfg"),
                 (
                     ProbeFamily::StructuredInventory,
-                    "cargo nextest list --message-format json --ignore-default-filter --locked",
+                    "cargo nextest list --message-format json --ignore-default-filter --target x86_64-unknown-linux-gnu --cargo-profile test --locked",
                 ),
             ];
 
@@ -4972,6 +5041,7 @@ mod tests {
                         &directory,
                         &owned,
                         &inventory_versions(),
+                        &super::super::fixture_build_configuration(),
                         &cancellation,
                     )
                     .map(|_inventory| ()),
@@ -5183,6 +5253,7 @@ mod tests {
                 &snapshot,
                 &workspace,
                 &owned,
+                &super::super::fixture_build_configuration(),
                 plan,
                 &Cancellation::new(),
             )
@@ -5527,7 +5598,10 @@ mod tests {
                     ProcessExecutor,
                     captured,
                     &inventory(),
-                    &versions(),
+                    super::super::CargoExecutionContext::new(
+                        &versions(),
+                        &super::super::fixture_build_configuration(),
+                    ),
                     root,
                     &owned,
                     RunControl::new(&request(Mode::Coverage), &Cancellation::new()),
@@ -5550,7 +5624,10 @@ mod tests {
                     ProcessExecutor,
                     captured,
                     &inventory(),
-                    &incomplete_versions(),
+                    super::super::CargoExecutionContext::new(
+                        &incomplete_versions(),
+                        &super::super::fixture_build_configuration(),
+                    ),
                     root,
                     &owned,
                     RunControl::new(&request(Mode::Coverage), &Cancellation::new()),
@@ -5575,7 +5652,10 @@ mod tests {
                     ProcessExecutor,
                     captured,
                     &inventory(),
-                    &versions(),
+                    super::super::CargoExecutionContext::new(
+                        &versions(),
+                        &super::super::fixture_build_configuration(),
+                    ),
                     root,
                     &owned,
                     RunControl::new(&request(Mode::Coverage), &Cancellation::new()),
@@ -5593,7 +5673,10 @@ mod tests {
                     ProcessExecutor,
                     captured,
                     &contract_inventory(),
-                    &versions(),
+                    super::super::CargoExecutionContext::new(
+                        &versions(),
+                        &super::super::fixture_build_configuration(),
+                    ),
                     root,
                     root,
                     RunControl::new(&request(Mode::Coverage), &Cancellation::new()),
@@ -5613,7 +5696,10 @@ mod tests {
                     ProcessExecutor,
                     captured,
                     &inventory(),
-                    &versions(),
+                    super::super::CargoExecutionContext::new(
+                        &versions(),
+                        &super::super::fixture_build_configuration(),
+                    ),
                     root,
                     &owned,
                     RunControl::new(&request(Mode::Test), &Cancellation::new()),
@@ -5658,7 +5744,10 @@ mod tests {
                     ProcessExecutor,
                     captured,
                     &inventory(),
-                    &versions(),
+                    super::super::CargoExecutionContext::new(
+                        &versions(),
+                        &super::super::fixture_build_configuration(),
+                    ),
                     root,
                     &owned,
                     RunControl::new(&request(Mode::Coverage), &Cancellation::new()),
@@ -5707,7 +5796,10 @@ mod tests {
                     ProcessExecutor,
                     captured,
                     &inventory(),
-                    &versions(),
+                    super::super::CargoExecutionContext::new(
+                        &versions(),
+                        &super::super::fixture_build_configuration(),
+                    ),
                     root,
                     &owned,
                     RunControl::new(&request(Mode::Mutation), &Cancellation::new()),
@@ -5780,7 +5872,10 @@ mod tests {
                     &missing,
                     &owned,
                     captured.discovery(),
-                    &versions(),
+                    super::super::CargoExecutionContext::new(
+                        &versions(),
+                        &super::super::fixture_build_configuration(),
+                    ),
                     &request(Mode::Test),
                     &Cancellation::new(),
                 )
@@ -6076,7 +6171,10 @@ fn main() {
                     executor,
                     captured,
                     &contract_inventory(),
-                    &versions(),
+                    super::super::CargoExecutionContext::new(
+                        &versions(),
+                        &super::super::fixture_build_configuration(),
+                    ),
                     workspace,
                     &request(),
                     &Cancellation::new(),
@@ -6131,7 +6229,10 @@ fn main() {
                     executor,
                     captured,
                     &inventory(),
-                    &versions(),
+                    super::super::CargoExecutionContext::new(
+                        &versions(),
+                        &super::super::fixture_build_configuration(),
+                    ),
                     workspace,
                     &request(),
                     &Cancellation::new(),
@@ -6161,7 +6262,10 @@ fn main() {
                     executor,
                     captured,
                     &inventory(),
-                    &versions(),
+                    super::super::CargoExecutionContext::new(
+                        &versions(),
+                        &super::super::fixture_build_configuration(),
+                    ),
                     workspace,
                     &request(),
                     &Cancellation::new(),
@@ -6188,7 +6292,10 @@ fn main() {
                     executor,
                     captured,
                     &contract_inventory(),
-                    &versions(),
+                    super::super::CargoExecutionContext::new(
+                        &versions(),
+                        &super::super::fixture_build_configuration(),
+                    ),
                     workspace,
                     &request(),
                     &Cancellation::new(),
@@ -6230,7 +6337,10 @@ fn main() {
                     executor,
                     captured,
                     &contract_inventory(),
-                    &versions(),
+                    super::super::CargoExecutionContext::new(
+                        &versions(),
+                        &super::super::fixture_build_configuration(),
+                    ),
                     workspace,
                     &request(),
                     &cancellation,
@@ -6260,7 +6370,7 @@ fn main() {
                     );
                     assert_eq!(
                         cancellation_failure.request().child().rendered(),
-                        "cargo mutants --cargo-arg=--locked --list --json"
+                        "cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --list --json"
                     );
                     assert!(cancellation_failure.child().is_none());
                     assert!(cancellation_failure.partial().is_none());
@@ -6431,7 +6541,10 @@ fn main() {
                     executor,
                     captured,
                     &contract_inventory(),
-                    &versions(),
+                    super::super::CargoExecutionContext::new(
+                        &versions(),
+                        &super::super::fixture_build_configuration(),
+                    ),
                     workspace,
                     &request(),
                     &cancellation,
@@ -6519,7 +6632,10 @@ fn main() {
                     executor,
                     captured,
                     &contract_inventory(),
-                    &incomplete_versions(),
+                    super::super::CargoExecutionContext::new(
+                        &incomplete_versions(),
+                        &super::super::fixture_build_configuration(),
+                    ),
                     workspace,
                     &request(),
                     &Cancellation::new(),
@@ -6613,7 +6729,10 @@ fn main() {
                     &owned,
                     captured.discovery(),
                     &inventory,
-                    &versions,
+                    super::super::CargoExecutionContext::new(
+                        &versions,
+                        &super::super::fixture_build_configuration(),
+                    ),
                     RunControl::new(&request, &Cancellation::new()),
                 )
                 .expect_err("a plan without cargo-nextest must be refused");
@@ -6861,7 +6980,10 @@ fn main() {
                     &owned,
                     captured.discovery(),
                     &contract_inventory(),
-                    &versions,
+                    super::super::CargoExecutionContext::new(
+                        &versions,
+                        &super::super::fixture_build_configuration(),
+                    ),
                     RunControl::new(&request, &Cancellation::new()),
                 )
                 .expect_err("a plan without cargo-nextest must be refused");
@@ -7630,14 +7752,22 @@ fn main() {
                 directory,
                 owned,
                 &missing,
+                &super::super::fixture_build_configuration(),
                 &cancellation,
             )
             .expect_err("inventory requires a nextest pin");
             assert!(matches!(no_runner, Error::Tooling { .. }));
 
             let malformed = Replay::new(vec![Ok(success("not inventory"))]);
-            let invalid = inventory(&malformed, directory, owned, &versions, &cancellation)
-                .expect_err("an invalid inventory must refuse");
+            let invalid = inventory(
+                &malformed,
+                directory,
+                owned,
+                &versions,
+                &super::super::fixture_build_configuration(),
+                &cancellation,
+            )
+            .expect_err("an invalid inventory must refuse");
             assert!(matches!(invalid, Error::Inventory { .. }));
 
             let inaccessible = inventory(
@@ -7645,6 +7775,7 @@ fn main() {
                 directory,
                 owned,
                 &versions,
+                &super::super::fixture_build_configuration(),
                 &cancellation,
             )
             .expect_err("an inventory process failure must refuse");
@@ -7935,7 +8066,9 @@ fn main() {
         };
         use crate::cli::Mode;
         use crate::failure::{ExitStatus, FailureClass};
-        use crate::model::repository::{AbsolutePath, ToolName, ToolVersions, Version};
+        use crate::model::repository::{
+            AbsolutePath, TargetTriple, ToolName, ToolVersions, Version,
+        };
         use crate::model::task::{Capture, JobLimit, Observation};
         use crate::pipeline::{
             Error, PrePlanCancellationCause, PrimaryFailureKind, Report, Request,
@@ -8030,6 +8163,10 @@ fn main() {
                 let [
                     llvm_cov,
                     locked,
+                    target_flag,
+                    target,
+                    profile_flag,
+                    profile,
                     branch,
                     json,
                     output_path,
@@ -8047,6 +8184,9 @@ fn main() {
                     [
                         llvm_cov.as_str(),
                         locked.as_str(),
+                        target_flag.as_str(),
+                        profile_flag.as_str(),
+                        profile.as_str(),
                         branch.as_str(),
                         json.as_str(),
                         output_path.as_str(),
@@ -8058,6 +8198,9 @@ fn main() {
                     [
                         "llvm-cov",
                         "--locked",
+                        "--target",
+                        "--profile",
+                        "test",
                         "--branch",
                         "--json",
                         "--output-path",
@@ -8067,6 +8210,7 @@ fn main() {
                         "-E",
                     ]
                 );
+                TargetTriple::parse(target).expect("the explicit coverage target must parse");
                 self.requests
                     .lock()
                     .expect("the request lock must remain usable")
@@ -8153,6 +8297,8 @@ fn main() {
             run_id: RunId,
             /// The independently observed or exactly parsed root path.
             owned: PathBuf,
+            /// The independently probed host target reproduced by cargo-mutants.
+            target: TargetTriple,
             /// The independently observed Cargo alias diagnostic.
             stderr: Capture,
         }
@@ -8223,6 +8369,7 @@ fn main() {
             let excluded =
                 AbsolutePath::parse(owned.to_str().expect("the invocation root must be UTF-8"))
                     .expect("the invocation root must be absolute");
+            let target = seed.configuration.target.clone();
             let snapshot = RepositorySnapshot::new(
                 seed.repository,
                 seed.head,
@@ -8250,6 +8397,7 @@ fn main() {
                 checkout: seed.checkout,
                 run_id,
                 owned,
+                target,
                 stderr: seed.stderr,
             }
         }
@@ -8668,18 +8816,20 @@ fn main() {
             let expected_human = format!(
                 "rust-test-isolator: mutation after tree {} produced 2 report(s) for 2 task(s)\n\
                  rust-test-isolator: mutation task double#mutation-unit\n\
-                 rust-test-isolator: mutation command cargo mutants --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {} --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=tests::double::doubles_two))\n\
+                 rust-test-isolator: mutation command cargo mutants --no-config --profile test --cargo-arg=--target={} --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {} --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=tests::double::doubles_two))\n\
                  rust-test-isolator: mutation outcomes {}/mutants.out/outcomes.json (727 bytes)\n\
                  rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
                  rust-test-isolator: mutation task double#mutation-property\n\
-                 rust-test-isolator: mutation command cargo mutants --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {} --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=proptests::double::doubles_every_small_value))\n\
+                 rust-test-isolator: mutation command cargo mutants --no-config --profile test --cargo-arg=--target={} --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {} --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=proptests::double::doubles_every_small_value))\n\
                  rust-test-isolator: mutation outcomes {}/mutants.out/outcomes.json (727 bytes)\n\
                  rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
                  rust-test-isolator: selector HEAD resolved to 2 task(s); verdict passed\n\
                  rust-test-isolator: invocation-owned artifacts removed from {}\n",
                 expected.checkout,
+                expected.target,
                 unit.display(),
                 unit.display(),
+                expected.target,
                 property.display(),
                 property.display(),
                 expected.owned.display(),
@@ -8750,17 +8900,19 @@ fn main() {
             let expected_human = format!(
                 "rust-test-isolator: mutation after tree {} produced 2 report(s) for 2 task(s)\n\
                  rust-test-isolator: mutation task double#mutation-unit\n\
-                 rust-test-isolator: mutation command cargo mutants --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {}/task-17910218d0c8a3992a1891b1257dcb1f/output --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=tests::double::doubles_two))\n\
+                 rust-test-isolator: mutation command cargo mutants --no-config --profile test --cargo-arg=--target={} --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {}/task-17910218d0c8a3992a1891b1257dcb1f/output --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=tests::double::doubles_two))\n\
                  rust-test-isolator: mutation outcomes {}/task-17910218d0c8a3992a1891b1257dcb1f/output/mutants.out/outcomes.json (727 bytes)\n\
                  rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
                  rust-test-isolator: mutation task double#mutation-property\n\
-                 rust-test-isolator: mutation command cargo mutants --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {}/task-c290ccfac94686383c961f121653e28c/output --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=proptests::double::doubles_every_small_value))\n\
+                 rust-test-isolator: mutation command cargo mutants --no-config --profile test --cargo-arg=--target={} --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {}/task-c290ccfac94686383c961f121653e28c/output --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=proptests::double::doubles_every_small_value))\n\
                  rust-test-isolator: mutation outcomes {}/task-c290ccfac94686383c961f121653e28c/output/mutants.out/outcomes.json (727 bytes)\n\
                  rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
                  rust-test-isolator: selector HEAD resolved to 2 task(s); verdict passed\n",
                 expected.checkout,
+                expected.target,
                 expected.owned.display(),
                 expected.owned.display(),
+                expected.target,
                 expected.owned.display(),
                 expected.owned.display(),
             );
@@ -9458,13 +9610,11 @@ fn main() {
             let mutation = run(&mutation_request(), repo.path())
                 .expect("the mutation invocation must use the shared configuration");
             let coverage_requests = coverage_executor.requests();
-            let override_flags = [
+            let forbidden_flags = [
                 "--all-features",
                 "--features",
                 "--no-default-features",
-                "--profile",
                 "--release",
-                "--target",
             ];
 
             assert_eq!(configuration.profile, Profile::Test);
@@ -9489,7 +9639,16 @@ fn main() {
                         && child
                             .arguments
                             .iter()
-                            .all(|argument| !override_flags.contains(&argument.as_str()))
+                            .all(|argument| !forbidden_flags.contains(&argument.as_str()))
+                        && child.arguments.windows(2).any(|pair| {
+                            pair.first().map(String::as_str) == Some("--target")
+                                && pair.get(1).map(String::as_str)
+                                    == Some(configuration.target.text())
+                        })
+                        && child.arguments.windows(2).any(|pair| {
+                            pair.first().map(String::as_str) == Some("--profile")
+                                && pair.get(1).map(String::as_str) == Some("test")
+                        })
                         && child
                             .arguments
                             .last()
@@ -9502,10 +9661,18 @@ fn main() {
                     && report
                         .summary
                         .split_whitespace()
-                        .all(|token| !override_flags.contains(&token))
+                        .all(|token| !forbidden_flags.contains(&token))
             }));
             assert_eq!(mutation.summary.matches("--package witness").count(), 2);
             assert_eq!(mutation.summary.matches("--file src/lib.rs").count(), 2);
+            assert_eq!(mutation.summary.matches("--profile test").count(), 2);
+            assert_eq!(
+                mutation
+                    .summary
+                    .matches(&format!("--cargo-arg=--target={}", configuration.target))
+                    .count(),
+                2
+            );
         }
 
         #[test]

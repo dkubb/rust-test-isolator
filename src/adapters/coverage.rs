@@ -47,7 +47,7 @@ use crate::coverage::{self as coverage_model, TargetSpan};
 use crate::failure::FailureClass;
 use crate::git::blob::TreeSources;
 use crate::model::contract::TestId;
-use crate::model::repository::{AbsolutePath, ObjectId, RepositoryPath};
+use crate::model::repository::{AbsolutePath, BuildConfiguration, ObjectId, RepositoryPath};
 use crate::model::task::{
     Diagnostic, FailedExit, Observation, Task, TaskFailure, TaskId, TaskOutcome, TaskScope,
     TerminalState, Withheld,
@@ -427,7 +427,7 @@ impl Executor for CoverageFixtureExecutor {
         if let Some(export) = self.export {
             let report = request
                 .arguments
-                .get(5)
+                .get(9)
                 .expect("the report argument must exist");
             fs::write(report, export).expect("the arranged export must be writable");
         }
@@ -594,6 +594,7 @@ impl CoverageExecution {
         snapshot: &TreeSources<'_>,
         workspace: &AbsolutePath,
         owned: &AbsolutePath,
+        configuration: &BuildConfiguration,
     ) -> Result<Self, Error> {
         let mut sources: BTreeMap<RepositoryPath, String> = BTreeMap::new();
         let mut entries = Vec::with_capacity(plan.plan().len());
@@ -611,7 +612,7 @@ impl CoverageExecution {
             let file = input_path(workspace, &path.to_string())?;
             let root = input_path(owned, &task_root_name(task.id()))?;
             let lockfile = PathBuf::from(owned.to_string()).join("Cargo.lock");
-            let context = Context::new(workspace, &root, &lockfile)?;
+            let context = Context::new(workspace, &root, &lockfile, configuration)?;
             let target = TargetSpan::of(file, text, task.target().id().span)
                 .map_err(|cause| Error::TargetSpan { source: cause })?;
             entries.push((task.id().clone(), context, target));
@@ -733,6 +734,8 @@ pub struct Context {
     task_root: PathBuf,
     /// The invocation-owned lockfile shared by every coverage task.
     lockfile: PathBuf,
+    /// The effective Cargo axes this coverage task must reproduce.
+    configuration: BuildConfiguration,
 }
 
 impl Context {
@@ -748,6 +751,7 @@ impl Context {
         workspace: &AbsolutePath,
         task_root: &AbsolutePath,
         lockfile: &Path,
+        configuration: &BuildConfiguration,
     ) -> Result<Self, Error> {
         let overlap = if workspace == task_root {
             Some("the workspace and task root are equal")
@@ -765,6 +769,7 @@ impl Context {
             workspace: PathBuf::from(workspace.to_string()),
             task_root: PathBuf::from(task_root.to_string()),
             lockfile: lockfile.to_path_buf(),
+            configuration: configuration.clone(),
         })
     }
 
@@ -822,10 +827,18 @@ impl Context {
 /// The argument vector that runs one class's coverage.
 #[inline]
 #[must_use]
-pub fn run_arguments(filterset: &str, report: &Path) -> Vec<String> {
+pub fn run_arguments(
+    filterset: &str,
+    report: &Path,
+    configuration: &BuildConfiguration,
+) -> Vec<String> {
     vec![
         "llvm-cov".to_owned(),
         "--locked".to_owned(),
+        "--target".to_owned(),
+        configuration.target.text().to_owned(),
+        "--profile".to_owned(),
+        configuration.profile.name().to_owned(),
         "--branch".to_owned(),
         "--json".to_owned(),
         "--output-path".to_owned(),
@@ -945,7 +958,7 @@ where
     let report = context.report_path();
     let request = ChildRequest {
         program: PROGRAM.to_owned(),
-        arguments: run_arguments(&filterset, &report),
+        arguments: run_arguments(&filterset, &report, &context.configuration),
         directory: context.workspace.clone(),
         environment: context.environment(),
         stdout_capture: StdoutCapture::Diagnostic,
@@ -1068,7 +1081,9 @@ mod tests {
         CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier, ModulePath,
         Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
     };
-    use crate::model::repository::{AbsolutePath, RepositoryPath};
+    use crate::model::repository::{
+        AbsolutePath, BuildConfiguration, FeatureSelection, Profile, RepositoryPath, TargetTriple,
+    };
     use crate::model::repository::{ToolName, ToolProbe, ToolVersions, Version};
     use crate::model::task::{Capture, JobLimit, Observation, Task, TaskScope};
     use crate::plan::{CoveragePlan, plan_coverage};
@@ -1088,12 +1103,22 @@ mod tests {
         AbsolutePath::parse(&path.as_ref().to_string_lossy()).expect("the absolute path must parse")
     }
 
+    /// The fixed effective Cargo axes used by adapter fixtures.
+    fn configuration() -> BuildConfiguration {
+        BuildConfiguration {
+            target: TargetTriple::parse("x86_64-unknown-linux-gnu").expect("the target must parse"),
+            profile: Profile::Test,
+            features: FeatureSelection::Default,
+        }
+    }
+
     /// A context rooted at the given owned directory.
     fn context(owned: impl Into<PathBuf>) -> Context {
         Context::new(
             &absolute("/workspace"),
             &absolute(owned.into()),
             Path::new("/owned/Cargo.lock"),
+            &configuration(),
         )
         .expect("the coverage context must build")
     }
@@ -1105,6 +1130,10 @@ mod tests {
             arguments: vec![
                 "llvm-cov".to_owned(),
                 "--locked".to_owned(),
+                "--target".to_owned(),
+                "x86_64-unknown-linux-gnu".to_owned(),
+                "--profile".to_owned(),
+                "test".to_owned(),
                 "--branch".to_owned(),
                 "--json".to_owned(),
                 "--output-path".to_owned(),
@@ -2191,7 +2220,7 @@ mod tests {
 
     mod new {
         use super::super::{Context, Error};
-        use super::absolute;
+        use super::{absolute, configuration};
         use std::path::{Path, PathBuf};
 
         #[test]
@@ -2203,6 +2232,7 @@ mod tests {
                 &absolute(workspace),
                 &absolute(&task_root),
                 Path::new("/owned/Cargo.lock"),
+                &configuration(),
             )
             .expect("the disjoint context must build");
             let expected = (
@@ -2231,6 +2261,7 @@ mod tests {
                 &absolute(workspace),
                 &absolute(task_root),
                 Path::new("/owned/Cargo.lock"),
+                &configuration(),
             )
             .expect_err("equal repository and artifact roots must be refused");
 
@@ -2249,6 +2280,7 @@ mod tests {
                 &absolute(workspace),
                 &absolute(task_root),
                 Path::new("/owned/Cargo.lock"),
+                &configuration(),
             )
             .expect_err("a repository-internal task root must be refused");
 
@@ -2267,6 +2299,7 @@ mod tests {
                 &absolute(workspace),
                 &absolute(task_root),
                 Path::new("/owned/Cargo.lock"),
+                &configuration(),
             )
             .expect_err("a task root containing the repository must be refused");
 
@@ -2298,8 +2331,8 @@ mod tests {
             Context, CoverageExecution, CoverageFixtureExecutor, CoverageRunner, Error, TaskReport,
         };
         use super::{
-            absolute, context, expected_request, foreign_task, observation, plan, plan_with_jobs,
-            task,
+            absolute, configuration, context, expected_request, foreign_task, observation, plan,
+            plan_with_jobs, task,
         };
         use crate::coverage::TargetSpan;
         use crate::failure::FailureClass;
@@ -2418,7 +2451,7 @@ mod tests {
                 }
                 let report = request
                     .arguments
-                    .get(5)
+                    .get(9)
                     .expect("the report argument must exist");
                 fs::write(report, self.export).expect("the coverage report must be writable");
                 Ok(ChildResult {
@@ -2741,8 +2774,14 @@ mod tests {
             let captured = snapshot(&git);
             let plan = plan();
 
-            let execution = CoverageExecution::from_snapshot(plan, &captured, &workspace, &owned)
-                .expect("captured sources must become isolated inputs");
+            let execution = CoverageExecution::from_snapshot(
+                plan,
+                &captured,
+                &workspace,
+                &owned,
+                &configuration(),
+            )
+            .expect("captured sources must become isolated inputs");
 
             assert_eq!(execution.after_tree(), captured.after_tree());
             for task in execution.plan().plan().tasks() {
@@ -2770,8 +2809,14 @@ mod tests {
             let git = Captured { source: None };
             let captured = snapshot(&git);
 
-            let error = CoverageExecution::from_snapshot(plan(), &captured, &workspace, &owned)
-                .expect_err("an absent captured target must refuse execution");
+            let error = CoverageExecution::from_snapshot(
+                plan(),
+                &captured,
+                &workspace,
+                &owned,
+                &configuration(),
+            )
+            .expect_err("an absent captured target must refuse execution");
 
             assert_eq!(error, expected);
         }
@@ -2793,7 +2838,13 @@ mod tests {
                 path,
             };
 
-            let result = CoverageExecution::from_snapshot(plan(), &captured, &workspace, &owned);
+            let result = CoverageExecution::from_snapshot(
+                plan(),
+                &captured,
+                &workspace,
+                &owned,
+                &configuration(),
+            );
 
             assert_eq!(result, Err(expected));
         }
@@ -2821,7 +2872,13 @@ mod tests {
                 path,
             };
 
-            let result = CoverageExecution::from_snapshot(plan(), &captured, &workspace, &owned);
+            let result = CoverageExecution::from_snapshot(
+                plan(),
+                &captured,
+                &workspace,
+                &owned,
+                &configuration(),
+            );
 
             assert_eq!(result, Err(expected));
         }
@@ -2837,8 +2894,13 @@ mod tests {
                 detail: "the task root lies inside the repository",
             };
 
-            let result =
-                CoverageExecution::from_snapshot(plan(), &captured, &workspace, &workspace);
+            let result = CoverageExecution::from_snapshot(
+                plan(),
+                &captured,
+                &workspace,
+                &workspace,
+                &configuration(),
+            );
 
             assert_eq!(result, Err(expected));
         }
@@ -2852,8 +2914,14 @@ mod tests {
             };
             let captured = snapshot(&git);
 
-            let error = CoverageExecution::from_snapshot(plan(), &captured, &workspace, &owned)
-                .expect_err("a stale target span must refuse execution");
+            let error = CoverageExecution::from_snapshot(
+                plan(),
+                &captured,
+                &workspace,
+                &owned,
+                &configuration(),
+            )
+            .expect_err("a stale target span must refuse execution");
 
             assert!(matches!(error, Error::TargetSpan { .. }));
         }
@@ -2937,7 +3005,7 @@ mod tests {
                 .map(|request| {
                     let path = request
                         .arguments
-                        .get(5)
+                        .get(9)
                         .expect("the report argument must exist");
                     (
                         request.rendered(),
