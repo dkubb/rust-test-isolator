@@ -749,7 +749,8 @@ mod tests {
     fn bounds_the_recursive_configuration_graph() {
         let (_root, workspace, cargo_home) = roots();
         let config = workspace.join(".cargo/config.toml");
-        let includes = (0usize..300)
+        let source_count: usize = 300;
+        let includes = (0..source_count)
             .map(|index| format!("{{ path = \"missing-{index}.toml\", optional = true }}"))
             .collect::<Vec<_>>()
             .join(", ");
