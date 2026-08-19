@@ -55,7 +55,6 @@
 )]
 
 use crate::adapters::mutation::{TargetSelection, TargetSelections};
-use crate::contracts::inventory::{SUPPORTED_RUNNER, require_supported};
 use crate::contracts::map::ContractMap;
 use crate::contracts::public::Contracts;
 use crate::contracts::{inventory, selection};
@@ -73,6 +72,12 @@ pub const TASK_ROOT_DOMAIN: &str = "rust-test-isolator/task-root";
 
 /// The exact coverage-driver report proven by Stage 0.
 const SUPPORTED_COVERAGE_DRIVER: &str = "cargo-llvm-cov 0.8.7";
+
+/// The exact stable compiler report proven by Stage 0.
+const SUPPORTED_COMPILER: &str = "rustc 1.97.0 (2d8144b78 2026-07-07)";
+
+/// The exact test runner report proven by Stage 0.
+const SUPPORTED_RUNNER_PROBE: &str = "cargo-nextest 0.9.122 (14513ce84 2026-01-14)";
 
 /// The exact branch-coverage compiler report proven by Stage 0.
 const SUPPORTED_BRANCH_COMPILER: &str = "rustc 1.98.0-nightly (14210df0e 2026-05-31)";
@@ -402,7 +407,7 @@ fn plan_default_with(
     validate: &mut SelectionValidator<'_>,
     build: &mut TaskBuilder<'_>,
 ) -> Result<Plan, Error> {
-    require_runner(versions)?;
+    require_common_tools(versions)?;
     let mut tasks: Vec<Task> = Vec::with_capacity(targets.len());
     for target in targets {
         let mapped = contract_map
@@ -474,7 +479,7 @@ fn plan_coverage_with(
     validate: &mut SelectionValidator<'_>,
     build: &mut TaskBuilder<'_>,
 ) -> Result<CoveragePlan, Error> {
-    require_runner(versions)?;
+    require_common_tools(versions)?;
     let capability = require_coverage_tools(versions)?;
     let mut tasks: Vec<Task> = Vec::new();
     for target in targets {
@@ -526,7 +531,7 @@ pub(crate) fn plan_mutation(
     jobs: JobLimit,
     fail_fast: bool,
 ) -> Result<MutationPlan, Error> {
-    require_runner(versions)?;
+    require_common_tools(versions)?;
     require_exact_probe(
         versions,
         ToolName::CargoMutants,
@@ -641,14 +646,15 @@ fn require_exact_probe(
     })
 }
 
-/// Refuses a tool table whose runner is absent or unsupported.
-fn require_runner(versions: &ToolVersions) -> Result<(), Error> {
-    let pinned = versions
-        .version(ToolName::CargoNextest)
-        .ok_or_else(|| Error::Runner {
-            detail: format!("cargo-nextest is not pinned; {SUPPORTED_RUNNER} is required"),
-        })?;
-    Ok(require_supported(pinned)?)
+/// Refuses a tool table without the exact compiler and runner identities.
+fn require_common_tools(versions: &ToolVersions) -> Result<(), Error> {
+    require_exact_probe(versions, ToolName::Rustc, SUPPORTED_COMPILER, "every")?;
+    require_exact_probe(
+        versions,
+        ToolName::CargoNextest,
+        SUPPORTED_RUNNER_PROBE,
+        "every",
+    )
 }
 
 /// Refuses a plan whose tasks would share an output root.
@@ -722,7 +728,7 @@ mod tests {
         CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier, ModulePath,
         Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
     };
-    use crate::model::repository::{RepositoryPath, ToolName, ToolVersions, Version};
+    use crate::model::repository::{RepositoryPath, ToolName, ToolProbe, ToolVersions, Version};
     use crate::model::task::JobLimit;
     use core::num::NonZeroUsize;
     use core::slice::from_ref;
@@ -850,15 +856,14 @@ mod tests {
 
     /// The pinned tool table.
     fn versions() -> ToolVersions {
-        ToolVersions::new(vec![
-            (
-                ToolName::Rustc,
-                Version::parse("1.97.0").expect("the version must parse"),
-            ),
-            (
+        ToolVersions::from_probes(vec![
+            ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                .expect("the compiler probe must parse"),
+            ToolProbe::parse(
                 ToolName::CargoNextest,
-                Version::parse(SUPPORTED_RUNNER).expect("the version must parse"),
-            ),
+                "cargo-nextest 0.9.122 (14513ce84 2026-01-14)",
+            )
+            .expect("the runner probe must parse"),
         ])
         .expect("the table must build")
     }
@@ -874,7 +879,7 @@ mod tests {
         use crate::cli::Mode;
         use crate::contracts::selection;
         use crate::failure::FailureClass;
-        use crate::model::repository::{ToolName, ToolVersions, Version};
+        use crate::model::repository::{ToolName, ToolProbe, ToolVersions};
         use crate::model::task::{self, Task, TaskScope};
 
         #[test]
@@ -1036,17 +1041,19 @@ mod tests {
         fn refuses_an_unpinned_runner() {
             let targets = vec![target("beta", "describe")];
             let mapped = contracts(&targets);
-            let compiler_only = ToolVersions::new(vec![(
-                ToolName::Rustc,
-                Version::parse("1.97.0").expect("the version must parse"),
-            )])
+            let compiler_only = ToolVersions::from_probes(vec![
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                    .expect("the compiler probe must parse"),
+            ])
             .expect("the table must build");
 
             let error = plan_default(&targets, &mapped, &compiler_only, jobs(), false)
                 .expect_err("an unpinned runner must refuse");
 
             assert!(
-                error.to_string().contains("cargo-nextest is not pinned"),
+                error
+                    .to_string()
+                    .contains("cargo-nextest has no exact probe"),
                 "unexpected rendering: {error}"
             );
         }
@@ -1055,20 +1062,58 @@ mod tests {
         fn refuses_an_unsupported_runner_version() {
             let targets = vec![target("beta", "describe")];
             let mapped = contracts(&targets);
-            let older = ToolVersions::new(vec![
-                (
-                    ToolName::Rustc,
-                    Version::parse("1.97.0").expect("the version must parse"),
-                ),
-                (
-                    ToolName::CargoNextest,
-                    Version::parse("0.9.121").expect("the version must parse"),
-                ),
+            let older = ToolVersions::from_probes(vec![
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                    .expect("the compiler probe must parse"),
+                ToolProbe::parse(ToolName::CargoNextest, "cargo-nextest 0.9.121")
+                    .expect("the runner probe must parse"),
             ])
             .expect("the table must build");
 
             let error = plan_default(&targets, &mapped, &older, jobs(), false)
                 .expect_err("an unsupported runner must refuse");
+
+            assert_eq!(error.class(), FailureClass::Tooling);
+        }
+
+        #[test]
+        fn refuses_drifted_runner_build_at_the_same_semver() {
+            let targets = vec![target("beta", "describe")];
+            let mapped = contracts(&targets);
+            let drifted = ToolVersions::from_probes(vec![
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                    .expect("the compiler probe must parse"),
+                ToolProbe::parse(
+                    ToolName::CargoNextest,
+                    "cargo-nextest 0.9.122 (aaaaaaaaa 2026-01-01)",
+                )
+                .expect("the runner probe must parse"),
+            ])
+            .expect("the table must build");
+
+            let error = plan_default(&targets, &mapped, &drifted, jobs(), false)
+                .expect_err("a same-semver runner build must refuse");
+
+            assert_eq!(error.class(), FailureClass::Tooling);
+        }
+
+        #[test]
+        fn refuses_drifted_compiler_build_at_the_same_semver() {
+            let targets = vec![target("beta", "describe")];
+            let mapped = contracts(&targets);
+            let drifted = ToolVersions::from_probes(vec![
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (aaaaaaaaa 2026-07-01)")
+                    .expect("the compiler probe must parse"),
+                ToolProbe::parse(
+                    ToolName::CargoNextest,
+                    "cargo-nextest 0.9.122 (14513ce84 2026-01-14)",
+                )
+                .expect("the runner probe must parse"),
+            ])
+            .expect("the table must build");
+
+            let error = plan_default(&targets, &mapped, &drifted, jobs(), false)
+                .expect_err("a same-semver compiler build must refuse");
 
             assert_eq!(error.class(), FailureClass::Tooling);
         }
@@ -1194,16 +1239,20 @@ mod tests {
         fn refuses_an_unpinned_runner_before_coverage_capability() {
             let targets = vec![target("beta", "describe")];
             let mapped = contracts(&targets);
-            let compiler_only = ToolVersions::new(vec![(
-                ToolName::Rustc,
-                Version::parse("1.97.0").expect("the version must parse"),
-            )])
+            let compiler_only = ToolVersions::from_probes(vec![
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                    .expect("the compiler probe must parse"),
+            ])
             .expect("the table must build");
 
             let error = plan_coverage(&targets, &mapped, &compiler_only, jobs(), false)
                 .expect_err("an unpinned runner must refuse");
 
-            assert!(error.to_string().contains("cargo-nextest is not pinned"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("cargo-nextest has no exact probe")
+            );
         }
 
         #[test]
@@ -1396,7 +1445,7 @@ mod tests {
                 ),
                 (
                     ToolName::CargoNextest,
-                    Version::parse(super::super::SUPPORTED_RUNNER).expect("the version must parse"),
+                    Version::parse("0.9.122").expect("the version must parse"),
                 ),
                 (
                     ToolName::CargoLlvmCov,

@@ -4981,8 +4981,11 @@ mod tests {
         ToolVersions::from_probes(vec![
             ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
                 .expect("the compiler probe must parse"),
-            ToolProbe::parse(ToolName::CargoNextest, "cargo-nextest 0.9.122")
-                .expect("the runner probe must parse"),
+            ToolProbe::parse(
+                ToolName::CargoNextest,
+                "cargo-nextest 0.9.122 (14513ce84 2026-01-14)",
+            )
+            .expect("the runner probe must parse"),
             ToolProbe::parse(ToolName::CargoMutants, "cargo-mutants 27.1.0")
                 .expect("the mutation probe must parse"),
         ])
@@ -9174,7 +9177,10 @@ fn main() {
             let requested = vec![target("double_until")];
             let tools = probes(&[
                 (ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)"),
-                (ToolName::CargoNextest, "cargo-nextest 0.9.122"),
+                (
+                    ToolName::CargoNextest,
+                    "cargo-nextest 0.9.122 (14513ce84 2026-01-14)",
+                ),
             ]);
 
             let error = plan_mutation(

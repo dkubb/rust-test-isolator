@@ -139,25 +139,22 @@ mod tests {
         }
 
         #[test]
-        fn separates_semantic_version_tokens_from_planner_compatibility() {
+        fn documents_exact_tool_identity_compatibility() {
             let expected = concat!(
-                "Version validation is split between syntax and compatibility. Preflight parses\n",
-                "usable semantic version tokens for Rust and cargo-nextest in every mode. The\n",
-                "planners then enforce the compatibility each mode needs:\n\n",
+                "Preflight retains each tool's complete normalized first-line identity. The\n",
+                "planners compare those identities with the exact Stage 0 compatibility pins:\n\n",
                 "| Boundary | Required compatibility |\n",
                 "| --- | --- |\n",
-                "| every preflight | usable semantic Rust and cargo-nextest version tokens |\n",
-                "| every plan | cargo-nextest semantic version `0.9.122` |\n",
+                "| every plan | `rustc 1.97.0 (2d8144b78 2026-07-07)` and `cargo-nextest ",
+                "0.9.122 (14513ce84 2026-01-14)` identities |\n",
                 "| coverage plan | normalized `cargo-llvm-cov 0.8.7` and `rustc ",
                 "1.98.0-nightly (14210df0e 2026-05-31)` identities |\n",
                 "| mutation plan | normalized `cargo-mutants 27.1.0` identity |\n",
                 "| coverage report parser | `llvm.coverage.json.export` schema version ",
                 "`3.1.0` |\n\n",
-                "The stable Rust pin above is the build toolchain for this project; preflight\n",
-                "does not compare its complete `rustc --version` report. Coverage and mutation\n",
-                "retain cargo-nextest build evidence when present, but every planner decides\n",
-                "cargo-nextest compatibility from its semantic version. No tool check compares\n",
-                "complete `--version` standard output byte-for-byte.\n",
+                "The comparison includes normalized build metadata, so another build with the\n",
+                "same semantic version refuses. It does not compare irrelevant trailing lines or\n",
+                "whitespace from `--version` output.\n",
             );
 
             let actual = block_between("```\n\n", "\n## Use");

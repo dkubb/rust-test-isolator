@@ -23,23 +23,19 @@ cargo +1.97.0 install --locked --version 27.1.0 cargo-mutants
 cargo +1.97.0 install --locked --path .
 ```
 
-Version validation is split between syntax and compatibility. Preflight parses
-usable semantic version tokens for Rust and cargo-nextest in every mode. The
-planners then enforce the compatibility each mode needs:
+Preflight retains each tool's complete normalized first-line identity. The
+planners compare those identities with the exact Stage 0 compatibility pins:
 
 | Boundary | Required compatibility |
 | --- | --- |
-| every preflight | usable semantic Rust and cargo-nextest version tokens |
-| every plan | cargo-nextest semantic version `0.9.122` |
+| every plan | `rustc 1.97.0 (2d8144b78 2026-07-07)` and `cargo-nextest 0.9.122 (14513ce84 2026-01-14)` identities |
 | coverage plan | normalized `cargo-llvm-cov 0.8.7` and `rustc 1.98.0-nightly (14210df0e 2026-05-31)` identities |
 | mutation plan | normalized `cargo-mutants 27.1.0` identity |
 | coverage report parser | `llvm.coverage.json.export` schema version `3.1.0` |
 
-The stable Rust pin above is the build toolchain for this project; preflight
-does not compare its complete `rustc --version` report. Coverage and mutation
-retain cargo-nextest build evidence when present, but every planner decides
-cargo-nextest compatibility from its semantic version. No tool check compares
-complete `--version` standard output byte-for-byte.
+The comparison includes normalized build metadata, so another build with the
+same semantic version refuses. It does not compare irrelevant trailing lines or
+whitespace from `--version` output.
 
 ## Use
 

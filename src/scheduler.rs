@@ -210,7 +210,7 @@ mod tests {
         CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier, ModulePath,
         Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
     };
-    use crate::model::repository::{RepositoryPath, ToolName, ToolVersions, Version};
+    use crate::model::repository::{RepositoryPath, ToolName, ToolProbe, ToolVersions, Version};
     use crate::model::task::{JobLimit, Observation, Task, TerminalState, Withheld};
     use crate::plan::{Plan, plan_default};
     use crate::process::Cancellation;
@@ -369,15 +369,14 @@ mod tests {
             })
             .collect();
         let mapped = map_all(&targets, &module, &inventory()).expect("the targets must map");
-        let versions = ToolVersions::new(vec![
-            (
-                ToolName::Rustc,
-                Version::parse("1.97.0").expect("the version must parse"),
-            ),
-            (
+        let versions = ToolVersions::from_probes(vec![
+            ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                .expect("the compiler probe must parse"),
+            ToolProbe::parse(
                 ToolName::CargoNextest,
-                Version::parse(SUPPORTED_RUNNER).expect("the version must parse"),
-            ),
+                "cargo-nextest 0.9.122 (14513ce84 2026-01-14)",
+            )
+            .expect("the runner probe must parse"),
         ])
         .expect("the table must build");
         let limit = JobLimit::new(NonZeroUsize::new(jobs).expect("the limit is non-zero"))

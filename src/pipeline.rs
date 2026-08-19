@@ -3494,36 +3494,27 @@ fn tool_versions(
     directory: &Path,
     cancellation: &Cancellation,
 ) -> Result<ToolVersions, Error> {
-    let compiler = version_token(
-        executor,
-        directory,
-        "rustc",
-        vec!["--version".to_owned()],
-        "rustc",
-        cancellation,
-    )?;
-    let runner = version_token(
-        executor,
-        directory,
-        "cargo",
-        vec!["nextest".to_owned(), "--version".to_owned()],
-        "cargo-nextest",
-        cancellation,
-    )?;
-    Ok(pinned_versions(compiler, runner))
-}
-
-/// Composes the fixed required-tool table from parsed version tokens.
-#[expect(
-    clippy::expect_used,
-    reason = "the fixed table names the required compiler and runner exactly once"
-)]
-fn pinned_versions(compiler: Version, runner: Version) -> ToolVersions {
-    ToolVersions::new(vec![
-        (ToolName::Rustc, compiler),
-        (ToolName::CargoNextest, runner),
-    ])
-    .expect("the fixed tool table names rustc and cargo-nextest exactly once")
+    exact_tool_versions(
+        vec![
+            exact_tool_probe(
+                executor,
+                directory,
+                "rustc",
+                vec!["--version".to_owned()],
+                ToolName::Rustc,
+                cancellation,
+            )?,
+            exact_tool_probe(
+                executor,
+                directory,
+                "cargo",
+                vec!["nextest".to_owned(), "--version".to_owned()],
+                ToolName::CargoNextest,
+                cancellation,
+            )?,
+        ],
+        "test",
+    )
 }
 
 /// The exact raw tool evidence coverage planning requires.
@@ -3642,28 +3633,6 @@ fn exact_tool_probe(
     let output = probe(executor, directory, program, arguments, cancellation)?;
     ToolProbe::parse(tool, &output).map_err(|source| Error::Tooling {
         detail: format!("{tool} reported an unusable exact identity: {source}"),
-    })
-}
-
-/// The version token one tool's `--version` output reports.
-fn version_token(
-    executor: &dyn Executor,
-    directory: &Path,
-    program: &str,
-    arguments: Vec<String>,
-    tool: &str,
-    cancellation: &Cancellation,
-) -> Result<Version, Error> {
-    let output = probe(executor, directory, program, arguments, cancellation)?;
-    let line = output.lines().next().unwrap_or_default();
-    let mut tokens = line.split_whitespace();
-    let (Some(_name), Some(token)) = (tokens.next(), tokens.next()) else {
-        return Err(Error::Tooling {
-            detail: format!("{tool} reported no version: {line}"),
-        });
-    };
-    Version::parse(token).map_err(|source| Error::Tooling {
-        detail: format!("{tool} reported an unusable version {token}: {source}"),
     })
 }
 
@@ -4156,7 +4125,7 @@ mod tests {
                 }
                 let output = match request.rendered().as_str() {
                     "rustc --version" => self.rustc,
-                    "cargo nextest --version" => "cargo-nextest 0.9.122\n",
+                    "cargo nextest --version" => "cargo-nextest 0.9.122 (14513ce84 2026-01-14)\n",
                     "cargo llvm-cov --version" => "cargo-llvm-cov 0.8.7\n",
                     "cargo mutants --version" => "cargo-mutants 27.1.0\n",
                     "rustup run nightly-2026-06-01 rustc --version" => {
@@ -4204,8 +4173,11 @@ mod tests {
             ToolVersions::from_probes(vec![
                 ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
                     .expect("the compiler probe must parse"),
-                ToolProbe::parse(ToolName::CargoNextest, "cargo-nextest 0.9.122")
-                    .expect("the runner probe must parse"),
+                ToolProbe::parse(
+                    ToolName::CargoNextest,
+                    "cargo-nextest 0.9.122 (14513ce84 2026-01-14)",
+                )
+                .expect("the runner probe must parse"),
             ])
             .expect("the inventory tool table must build")
         }
@@ -4285,7 +4257,7 @@ mod tests {
         }
 
         #[test]
-        fn keeps_existing_pins_for_test_mode() {
+        fn retains_exact_common_probes_for_test_mode() {
             let directory = PathBuf::from("/workspace");
             let executor = Probes {
                 requests: RefCell::new(Vec::new()),
@@ -4314,10 +4286,8 @@ mod tests {
                     .expect("the existing test probes must build a table");
 
             assert_eq!(executor.requests.into_inner(), expected_requests);
-            assert!(versions.version(ToolName::Rustc).is_some());
-            assert!(versions.version(ToolName::CargoNextest).is_some());
-            assert!(versions.exact(ToolName::Rustc).is_none());
-            assert!(versions.exact(ToolName::CargoNextest).is_none());
+            assert!(versions.exact(ToolName::Rustc).is_some());
+            assert!(versions.exact(ToolName::CargoNextest).is_some());
         }
 
         #[test]
@@ -4739,8 +4709,11 @@ mod tests {
             ToolVersions::from_probes(vec![
                 ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
                     .expect("the compiler probe must parse"),
-                ToolProbe::parse(ToolName::CargoNextest, "cargo-nextest 0.9.122")
-                    .expect("the runner probe must parse"),
+                ToolProbe::parse(
+                    ToolName::CargoNextest,
+                    "cargo-nextest 0.9.122 (14513ce84 2026-01-14)",
+                )
+                .expect("the runner probe must parse"),
                 ToolProbe::parse(ToolName::CargoLlvmCov, "cargo-llvm-cov 0.8.7")
                     .expect("the coverage probe must parse"),
                 ToolProbe::parse(
@@ -4999,8 +4972,11 @@ mod tests {
             ToolVersions::from_probes(vec![
                 ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
                     .expect("the compiler probe must parse"),
-                ToolProbe::parse(ToolName::CargoNextest, "cargo-nextest 0.9.122")
-                    .expect("the runner probe must parse"),
+                ToolProbe::parse(
+                    ToolName::CargoNextest,
+                    "cargo-nextest 0.9.122 (14513ce84 2026-01-14)",
+                )
+                .expect("the runner probe must parse"),
             ])
             .expect("the incomplete tool table must build")
         }
@@ -5513,8 +5489,11 @@ fn main() {
             ToolVersions::from_probes(vec![
                 ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
                     .expect("the compiler probe must parse"),
-                ToolProbe::parse(ToolName::CargoNextest, "cargo-nextest 0.9.122")
-                    .expect("the runner probe must parse"),
+                ToolProbe::parse(
+                    ToolName::CargoNextest,
+                    "cargo-nextest 0.9.122 (14513ce84 2026-01-14)",
+                )
+                .expect("the runner probe must parse"),
                 ToolProbe::parse(ToolName::CargoMutants, "cargo-mutants 27.1.0")
                     .expect("the mutation probe must parse"),
             ])
@@ -5567,8 +5546,11 @@ fn main() {
             ToolVersions::from_probes(vec![
                 ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
                     .expect("the compiler probe must parse"),
-                ToolProbe::parse(ToolName::CargoNextest, "cargo-nextest 0.9.122")
-                    .expect("the runner probe must parse"),
+                ToolProbe::parse(
+                    ToolName::CargoNextest,
+                    "cargo-nextest 0.9.122 (14513ce84 2026-01-14)",
+                )
+                .expect("the runner probe must parse"),
             ])
             .expect("the incomplete mutation tool table must build")
         }
@@ -6868,7 +6850,7 @@ fn main() {
     mod helper_boundaries {
         use super::super::{
             Error, absolute_directory, build_configuration, configurations, inventory,
-            probe_with_capture, tool_versions, version_token,
+            probe_with_capture, tool_versions,
         };
         use crate::model::function::PackageName;
         use crate::model::repository::{ToolName, ToolVersions, Version};
@@ -7020,7 +7002,7 @@ fn main() {
         }
 
         #[test]
-        fn version_and_configuration_helpers_retain_invalid_reports() {
+        fn configuration_helpers_retain_invalid_reports() {
             let directory = Path::new("/workspace");
             let cancellation = Cancellation::new();
             let unavailable = || {
@@ -7029,43 +7011,6 @@ fn main() {
                     detail: "injected".to_owned(),
                 })
             };
-            assert!(matches!(
-                version_token(
-                    &Replay::new(vec![unavailable()]),
-                    directory,
-                    "rustc",
-                    Vec::new(),
-                    "rustc",
-                    &cancellation,
-                ),
-                Err(Error::Tooling { .. })
-            ));
-            let missing = Replay::new(vec![Ok(success("rustc\n"))]);
-            assert!(matches!(
-                version_token(
-                    &missing,
-                    directory,
-                    "rustc",
-                    Vec::new(),
-                    "rustc",
-                    &cancellation,
-                ),
-                Err(Error::Tooling { .. })
-            ));
-
-            let invalid = Replay::new(vec![Ok(success("rustc not-a-version\n"))]);
-            assert!(matches!(
-                version_token(
-                    &invalid,
-                    directory,
-                    "rustc",
-                    Vec::new(),
-                    "rustc",
-                    &cancellation,
-                ),
-                Err(Error::Tooling { .. })
-            ));
-
             let triple = Replay::new(vec![Ok(success("not a target\n"))]);
             assert!(matches!(
                 build_configuration(&triple, directory, &cancellation),

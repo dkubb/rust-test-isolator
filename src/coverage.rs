@@ -998,8 +998,11 @@ mod tests {
         let versions = ToolVersions::from_probes(vec![
             ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
                 .expect("the compiler probe must parse"),
-            ToolProbe::parse(ToolName::CargoNextest, "cargo-nextest 0.9.122")
-                .expect("the runner probe must parse"),
+            ToolProbe::parse(
+                ToolName::CargoNextest,
+                "cargo-nextest 0.9.122 (14513ce84 2026-01-14)",
+            )
+            .expect("the runner probe must parse"),
             ToolProbe::parse(ToolName::CargoLlvmCov, "cargo-llvm-cov 0.8.7")
                 .expect("the coverage-driver probe must parse"),
             ToolProbe::parse(
