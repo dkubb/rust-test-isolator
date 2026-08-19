@@ -326,7 +326,7 @@ unit and applicable property results.
 Delivered capabilities, implemented as smaller gate-green commits:
 
 1. `Plan default verification tasks`
-2. `Run bounded nextest tasks`
+2. `Run bounded nextest tasks and account pinned structured results`
 3. `Aggregate all default-mode failures`
 4. `Cancel owned tasks on fail-fast`
 5. `Emit the default-mode JSONL contract`
@@ -340,6 +340,9 @@ Acceptance:
 
 - one task per changed function runs exactly its planned unit and any property
   tests;
+- pass requires cargo-nextest 0.9.122 `libtest-json-plus` format `0.1` to
+  account for every intended test and suite; malformed, missing, duplicate,
+  unexpected, truncated, skipped, or exit-inconsistent results fail closed;
 - `--jobs` bounds admitted work and `--jobs 1` is serial;
 - default parallelism uses available CPU count through an injectable adapter;
 - aggregate mode reaches every task terminal state;
@@ -520,6 +523,12 @@ Exact nextest filters now project the retained package, runner binary ID, and
 fully qualified test name. The real fixture duplicates one name across two
 packages and two binaries in one package, proving that package-only projection
 is insufficient and the binary-qualified projection round-trips exactly.
+Default execution now also opts into cargo-nextest's pinned
+`libtest-json-plus` format `0.1`. Its bounded parser accounts for every intended
+test lifecycle and package/target/kind suite summary, accepts interleaving,
+and refuses malformed, missing, duplicate, unexpected, overflowing, negative,
+truncated, skipped, or exit-inconsistent results. Passing no longer follows
+from a zero process exit alone.
 
 Acceptance:
 

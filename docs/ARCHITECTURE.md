@@ -555,14 +555,25 @@ summary records `indeterminate` termination and the status fails closed.
 ### 10.1. Test Adapter
 
 The default adapter runs cargo-nextest with the prevalidated union of the exact
-unit and any property `TestId` values for one function. It rejects default filters or
-ignored-test behavior that would silently remove a required test. The spike
-must decide whether `--ignore-default-filter` is mandatory and how ignored
-tests appear in the contract.
+unit and any property `TestId` values for one function. It rejects default
+filters or ignored-test behavior that would silently remove a required test.
+Both list and run pass the mandatory `--ignore-default-filter`; the list
+round-trip fails before execution when an intended ignored test is not in the
+matched set.
 
 Pass requires successful runner startup, the exact intended selected set, and
-all selected tests passing. Runner summaries are parsed rather than inferred
-only from an exit code.
+all selected tests passing. The run requests cargo-nextest 0.9.122's
+`libtest-json-plus` result with `--message-format-version 0.1` and the exact
+`NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1` opt-in. Standard output uses the 16 MiB
+structured-capture boundary. The parser accepts interleaved suite execution
+but requires exactly one start and terminal event for every intended test,
+exactly one start and summary for every intended package/target/kind suite,
+and consistent test and suite totals. Malformed, unknown, missing, duplicate,
+unexpected, negative-duration, overflowing, or truncated results become an
+observed runner failure. A skipped required test becomes a typed verification
+failure. A successful process exit that reports a failed test is also a runner
+failure. Runner summaries therefore determine the verdict together with the
+process completion; an exit code alone can never produce a pass.
 
 ### 10.2. Coverage Adapter
 

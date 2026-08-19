@@ -45,12 +45,14 @@
 )]
 
 use crate::contracts::inventory::{self, TestInventory};
+use crate::contracts::nextest_result;
 use crate::contracts::selection::{self, IGNORE_DEFAULT_FILTER, render, union, verify};
 use crate::failure::FailureClass;
 use crate::model::contract::TestId;
 use crate::model::repository::{BuildConfiguration, Version};
 use crate::model::task::{
-    FailedExit, MAX_STRUCTURED_CAPTURE_BYTES, Task, TaskFailure, TaskScope, TerminalState, Withheld,
+    Diagnostic, FailedExit, MAX_STRUCTURED_CAPTURE_BYTES, Observation, Task, TaskFailure,
+    TaskScope, TerminalState, Withheld,
 };
 use crate::process::{
     self, Cancellation, CancelledChild, ChildExecution, ChildRequest, ChildResult, Completion,
@@ -58,7 +60,7 @@ use crate::process::{
 };
 use core::error;
 use core::fmt;
-use core::num::NonZeroU8;
+use core::num::{NonZeroU8, NonZeroU32};
 use std::fs::{self, OpenOptions};
 use std::io;
 #[cfg(unix)]
@@ -71,6 +73,12 @@ pub const PROGRAM: &str = "cargo";
 /// The exit code cargo-nextest uses when its filterset matched no
 /// test at all.
 pub const NO_TESTS_CODE: u8 = 4;
+
+/// The environment opt-in cargo-nextest requires for structured run results.
+pub const EXPERIMENTAL_RESULT_ENVIRONMENT: &str = "NEXTEST_EXPERIMENTAL_LIBTEST_JSON";
+
+/// The value enabling cargo-nextest's structured run-result interface.
+pub const EXPERIMENTAL_RESULT_ENABLED: &str = "1";
 
 /// The generated nextest configuration file suffix.
 pub(crate) const CONFIGURATION_FILE: &str = "rust-test-isolator-nextest.toml";
@@ -324,11 +332,26 @@ pub fn run_arguments(filterset: &str) -> Vec<String> {
     vec![
         "nextest".to_owned(),
         "run".to_owned(),
+        "--message-format".to_owned(),
+        "libtest-json-plus".to_owned(),
+        "--message-format-version".to_owned(),
+        nextest_result::SUPPORTED_FORMAT.to_owned(),
         IGNORE_DEFAULT_FILTER.to_owned(),
         "--no-fail-fast".to_owned(),
         "-E".to_owned(),
         filterset.to_owned(),
     ]
+}
+
+/// One structured run request through the exact pinned output boundary.
+fn run_request(context: &Context, filterset: &str) -> ChildRequest {
+    let mut request = context.request(run_arguments(filterset));
+    request.environment.push((
+        EXPERIMENTAL_RESULT_ENVIRONMENT.to_owned(),
+        EXPERIMENTAL_RESULT_ENABLED.to_owned(),
+    ));
+    request.stdout_capture = StdoutCapture::Structured;
+    request
 }
 
 /// One affine result from a cancellable nextest listing.
@@ -502,11 +525,11 @@ fn verified_run_with(
         return Ok(cancelled());
     }
     let ChildExecution::Completed(result) =
-        execute(&context.request(run_arguments(&filterset)), cancellation)?
+        execute(&run_request(context, &filterset), cancellation)?
     else {
         return Ok(cancelled());
     };
-    Ok(terminal_state(result))
+    Ok(terminal_state(&intended, result))
 }
 
 /// Lists one admitted selection through the cancellable child boundary.
@@ -565,13 +588,48 @@ const fn cancelled() -> TerminalState {
     }
 }
 
-/// The terminal state one completed run reports.
-fn terminal_state(result: ChildResult) -> TerminalState {
+/// The terminal state one fully accounted completed run reports.
+fn terminal_state(intended: &[&TestId], result: ChildResult) -> TerminalState {
     let ChildResult {
         completion,
         observation,
     } = result;
+    if matches!(completion, Completion::Failed { exit } if is_no_tests(exit)) {
+        return TerminalState::Failed {
+            observation,
+            failure: TaskFailure::ZeroTestsSelected,
+        };
+    }
+    let document = observation.stdout();
+    if document.is_truncated() {
+        let total = document.total_bytes();
+        return result_refusal(
+            observation,
+            &format!(
+                "the nextest result stream exceeded its capture bound of \
+                 {MAX_STRUCTURED_CAPTURE_BYTES} bytes: produced {total} bytes"
+            ),
+        );
+    }
+    let report = match nextest_result::parse(document.retained(), intended) {
+        Ok(report) => report,
+        Err(error) => return result_refusal(observation, &error.to_string()),
+    };
     match completion {
+        Completion::Succeeded if report.failed() > 0 => result_refusal(
+            observation,
+            &format!(
+                "nextest exited successfully after reporting {} failed selected tests",
+                report.failed()
+            ),
+        ),
+        Completion::Succeeded if report.skipped_nonzero().is_some() => {
+            let count = report.skipped_nonzero().unwrap_or(NonZeroU32::MAX);
+            TerminalState::Failed {
+                observation,
+                failure: TaskFailure::SkippedRequiredTests { count },
+            }
+        }
         Completion::Succeeded => TerminalState::Passed { observation },
         Completion::Failed { exit } => TerminalState::Failed {
             observation,
@@ -580,12 +638,25 @@ fn terminal_state(result: ChildResult) -> TerminalState {
     }
 }
 
-/// The typed failure one unsuccessful runner exit names.
-fn failure_of(exit: FailedExit) -> TaskFailure {
-    match exit {
-        FailedExit::Code { code } if code == no_tests() => TaskFailure::ZeroTestsSelected,
-        FailedExit::Code { .. } | FailedExit::Signal { .. } => TaskFailure::ChildExit { exit },
+/// One observed runner-result refusal retained as a failed task.
+fn result_refusal(observation: Observation, detail: &str) -> TerminalState {
+    TerminalState::Failed {
+        observation,
+        failure: TaskFailure::RunnerFailure {
+            class: FailureClass::Tooling,
+            detail: Diagnostic::bounded(detail),
+        },
     }
+}
+
+/// Whether one failed exit is nextest's exact zero-selection result.
+fn is_no_tests(exit: FailedExit) -> bool {
+    matches!(exit, FailedExit::Code { code } if code == no_tests())
+}
+
+/// The typed failure one unsuccessful runner exit names.
+const fn failure_of(exit: FailedExit) -> TaskFailure {
+    TaskFailure::ChildExit { exit }
 }
 
 /// The runner's zero-match exit code, as a non-zero value.
@@ -889,6 +960,45 @@ mod tests {
             .to_owned()
     }
 
+    /// A complete pinned result stream matching exactly the task's two tests.
+    fn matching_run() -> String {
+        [
+            r#"{"type":"suite","event":"started","test_count":2,"nextest":{"crate":"alpha","test_binary":"alpha","kind":"lib"}}"#,
+            r#"{"type":"test","event":"started","name":"alpha::alpha$tests::double::doubles_two"}"#,
+            r#"{"type":"test","event":"started","name":"alpha::alpha$proptests::double::holds"}"#,
+            r#"{"type":"test","event":"ok","name":"alpha::alpha$tests::double::doubles_two","exec_time":0.01}"#,
+            r#"{"type":"test","event":"ok","name":"alpha::alpha$proptests::double::holds","exec_time":0.02}"#,
+            r#"{"type":"suite","event":"ok","passed":2,"failed":0,"ignored":0,"measured":0,"filtered_out":3,"exec_time":0.03,"nextest":{"crate":"alpha","test_binary":"alpha","kind":"lib"}}"#,
+        ]
+        .join("\n")
+    }
+
+    /// A complete pinned result stream with one selected test failure.
+    fn failing_run() -> String {
+        [
+            r#"{"type":"suite","event":"started","test_count":2,"nextest":{"crate":"alpha","test_binary":"alpha","kind":"lib"}}"#,
+            r#"{"type":"test","event":"started","name":"alpha::alpha$tests::double::doubles_two"}"#,
+            r#"{"type":"test","event":"started","name":"alpha::alpha$proptests::double::holds"}"#,
+            r#"{"type":"test","event":"failed","name":"alpha::alpha$tests::double::doubles_two","exec_time":0.01,"stdout":"assertion failed"}"#,
+            r#"{"type":"test","event":"ok","name":"alpha::alpha$proptests::double::holds","exec_time":0.02}"#,
+            r#"{"type":"suite","event":"failed","passed":1,"failed":1,"ignored":0,"measured":0,"filtered_out":3,"exec_time":0.03,"nextest":{"crate":"alpha","test_binary":"alpha","kind":"lib"}}"#,
+        ]
+        .join("\n")
+    }
+
+    /// A complete pinned result stream with one selected ignored test.
+    fn skipped_run() -> String {
+        [
+            r#"{"type":"suite","event":"started","test_count":2,"nextest":{"crate":"alpha","test_binary":"alpha","kind":"lib"}}"#,
+            r#"{"type":"test","event":"started","name":"alpha::alpha$tests::double::doubles_two"}"#,
+            r#"{"type":"test","event":"started","name":"alpha::alpha$proptests::double::holds"}"#,
+            r#"{"type":"test","event":"ok","name":"alpha::alpha$tests::double::doubles_two","exec_time":0.01}"#,
+            r#"{"type":"test","event":"ignored","name":"alpha::alpha$proptests::double::holds"}"#,
+            r#"{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":1,"measured":0,"filtered_out":3,"exec_time":0.01,"nextest":{"crate":"alpha","test_binary":"alpha","kind":"lib"}}"#,
+        ]
+        .join("\n")
+    }
+
     mod boundary_contract {
         use crate::adapters::nextest::Error;
         use crate::contracts::{inventory, selection};
@@ -1133,16 +1243,21 @@ mod tests {
     }
 
     mod verified_run {
-        use super::super::{Error, verified_run, verified_run_with};
-        use super::{Replay, context, matching_list, result, task};
+        use super::super::{
+            EXPERIMENTAL_RESULT_ENABLED, EXPERIMENTAL_RESULT_ENVIRONMENT, Error, verified_run,
+            verified_run_with,
+        };
+        use super::{
+            Replay, context, failing_run, matching_list, matching_run, result, skipped_run, task,
+        };
         use crate::contracts::selection;
         use crate::model::contract::TestId;
         use crate::model::task::{
-            FailedExit, Task, TaskFailure, TaskScope, TerminalState, Withheld,
+            Capture, FailedExit, Observation, Task, TaskFailure, TaskScope, TerminalState, Withheld,
         };
         use crate::process::{
             CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
-            Error as ProcessError, Executor, default_execute_cancellable,
+            Error as ProcessError, Executor, StdoutCapture, default_execute_cancellable,
         };
         use core::num::NonZeroU8;
 
@@ -1176,7 +1291,7 @@ mod tests {
         fn passes_when_the_selection_round_trips_and_the_run_succeeds() {
             let executor = Replay::new(vec![
                 Ok(result(&matching_list(), Completion::Succeeded)),
-                Ok(result("", Completion::Succeeded)),
+                Ok(result(&matching_run(), Completion::Succeeded)),
             ]);
 
             let state = verified_run(&executor, &context(), &task(), &Cancellation::new())
@@ -1186,6 +1301,117 @@ mod tests {
                 matches!(state, TerminalState::Passed { .. }),
                 "unexpected state: {state:?}"
             );
+        }
+
+        #[test]
+        fn requests_the_pinned_structured_result_boundary() {
+            let executor = Replay::new(vec![
+                Ok(result(&matching_list(), Completion::Succeeded)),
+                Ok(result(&matching_run(), Completion::Succeeded)),
+            ]);
+
+            verified_run(&executor, &context(), &task(), &Cancellation::new())
+                .expect("the task must run");
+
+            let requests = executor.requests.borrow();
+            let run = requests.last().expect("the run request must exist");
+            assert_eq!(run.stdout_capture, StdoutCapture::Structured);
+            assert!(
+                run.arguments
+                    .windows(2)
+                    .any(|pair| pair == ["--message-format", "libtest-json-plus"])
+            );
+            assert!(
+                run.arguments
+                    .windows(2)
+                    .any(|pair| pair == ["--message-format-version", "0.1"])
+            );
+            assert!(run.environment.iter().any(|(name, value)| {
+                name == EXPERIMENTAL_RESULT_ENVIRONMENT && value == EXPERIMENTAL_RESULT_ENABLED
+            }));
+        }
+
+        #[test]
+        fn fails_the_task_when_a_required_test_is_skipped() {
+            let executor = Replay::new(vec![
+                Ok(result(&matching_list(), Completion::Succeeded)),
+                Ok(result(&skipped_run(), Completion::Succeeded)),
+            ]);
+
+            let state = verified_run(&executor, &context(), &task(), &Cancellation::new())
+                .expect("the task must run");
+
+            assert!(matches!(
+                state,
+                TerminalState::Failed {
+                    failure: TaskFailure::SkippedRequiredTests { .. },
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn fails_the_task_when_the_runner_result_is_unparseable() {
+            let executor = Replay::new(vec![
+                Ok(result(&matching_list(), Completion::Succeeded)),
+                Ok(result("not JSONL", Completion::Succeeded)),
+            ]);
+
+            let state = verified_run(&executor, &context(), &task(), &Cancellation::new())
+                .expect("the observed malformed result must become a task failure");
+
+            assert!(matches!(
+                state,
+                TerminalState::Failed {
+                    failure: TaskFailure::RunnerFailure { .. },
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn fails_the_task_when_successful_exit_disagrees_with_failed_results() {
+            let executor = Replay::new(vec![
+                Ok(result(&matching_list(), Completion::Succeeded)),
+                Ok(result(&failing_run(), Completion::Succeeded)),
+            ]);
+
+            let state = verified_run(&executor, &context(), &task(), &Cancellation::new())
+                .expect("the inconsistent observed result must become a task failure");
+
+            assert!(matches!(
+                state,
+                TerminalState::Failed {
+                    failure: TaskFailure::RunnerFailure { .. },
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn fails_the_task_when_the_runner_result_is_truncated() {
+            let run = ChildResult {
+                completion: Completion::Succeeded,
+                observation: Observation::captured(
+                    Capture::new("{}", 20_000_000).expect("the truncated capture must build"),
+                    Capture::empty(),
+                ),
+            };
+            let executor = Replay::new(vec![
+                Ok(result(&matching_list(), Completion::Succeeded)),
+                Ok(run),
+            ]);
+
+            let state = verified_run(&executor, &context(), &task(), &Cancellation::new())
+                .expect("the observed truncated result must become a task failure");
+
+            assert!(matches!(
+                state,
+                TerminalState::Failed {
+                    failure: TaskFailure::RunnerFailure { .. },
+                    ..
+                }
+            ));
         }
 
         #[test]
@@ -1230,7 +1456,7 @@ mod tests {
         fn lists_before_running() {
             let executor = Replay::new(vec![
                 Ok(result(&matching_list(), Completion::Succeeded)),
-                Ok(result("", Completion::Succeeded)),
+                Ok(result(&matching_run(), Completion::Succeeded)),
             ]);
 
             verified_run(&executor, &context(), &task(), &Cancellation::new())
@@ -1252,7 +1478,7 @@ mod tests {
         fn passes_the_default_filter_override_to_both_children() {
             let executor = Replay::new(vec![
                 Ok(result(&matching_list(), Completion::Succeeded)),
-                Ok(result("", Completion::Succeeded)),
+                Ok(result(&matching_run(), Completion::Succeeded)),
             ]);
 
             verified_run(&executor, &context(), &task(), &Cancellation::new())
@@ -1271,7 +1497,7 @@ mod tests {
         fn gives_every_child_the_owned_target_directory() {
             let executor = Replay::new(vec![
                 Ok(result(&matching_list(), Completion::Succeeded)),
-                Ok(result("", Completion::Succeeded)),
+                Ok(result(&matching_run(), Completion::Succeeded)),
             ]);
 
             verified_run(&executor, &context(), &task(), &Cancellation::new())
@@ -1335,7 +1561,7 @@ mod tests {
             let executor = Replay::new(vec![
                 Ok(result(&matching_list(), Completion::Succeeded)),
                 Ok(result(
-                    "",
+                    &failing_run(),
                     Completion::Failed {
                         exit: FailedExit::Code {
                             code: NonZeroU8::new(100).expect("one hundred is non-zero"),

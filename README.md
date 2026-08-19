@@ -100,9 +100,14 @@ diagnostics without turning the constructs into targets or failures.
 The default mode creates one task per changed function and runs the exact union
 of its unit and property contract tests. Every filter names the retained
 package, nextest binary ID, and fully qualified test name, so a duplicate name
-in another binary cannot enter the run. Success proves that every selected test
-passed. It does not prove dynamic reachability of a private function, coverage,
-mutation sensitivity, or behavior across several components.
+in another binary cannot enter the run. The run then requests pinned
+`libtest-json-plus` format `0.1`; every intended test lifecycle and every
+intended suite summary must be complete and mutually consistent before the
+task can pass. A missing, malformed, truncated, skipped, unexpected, or
+exit-inconsistent result fails closed. Success therefore proves that every
+selected test passed. It does not prove dynamic reachability of a private
+function, coverage, mutation sensitivity, or behavior across several
+components.
 
 ### Coverage
 

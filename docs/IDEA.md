@@ -316,6 +316,8 @@ or mutation claim.
 
 Every selected test MUST pass. Zero selected tests, skipped required tests,
 runner startup failure, or an unparseable runner result MUST fail the task.
+Pass MUST be derived from a pinned machine-readable runner result that accounts
+for every intended test and suite; the process exit alone is not a verdict.
 
 When no supported current function is targeted, including when every selected
 Rust change is a recognized non-targeting construct, the tool MUST emit an

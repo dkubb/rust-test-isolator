@@ -30,3 +30,7 @@ pub mod public;
 /// The pinned nextest inventory (ARCHITECTURE Section 8.1).
 #[path = "contracts/inventory.rs"]
 pub mod inventory;
+
+/// The pinned nextest run-result stream (ARCHITECTURE Section 10.1).
+#[path = "contracts/nextest_result.rs"]
+pub mod nextest_result;
