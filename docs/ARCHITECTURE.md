@@ -195,9 +195,10 @@ Cargo build identity before trusting the external-lockfile interface, then
 uses that Cargo's `locate-project --workspace` result to select and canonicalize
 one workspace at or below the Git repository. The repository-relative
 workspace is recorded in `RepositorySnapshot` and `RunId`. Preparation then
-captures that workspace's `Cargo.lock` as present bytes or explicit absence,
-copies present bytes mode 0600 into the invocation root, or generates an absent
-lockfile there. A seeded lock is checked by `cargo generate-lockfile --locked`.
+captures that workspace's `Cargo.lock` as present bytes or explicit absence.
+Present bytes are copied mode 0600 into the invocation root without
+regeneration, then validated by the following metadata probe and later locked
+Cargo children. Only an absent source lock invokes `cargo generate-lockfile`.
 All later Cargo-aware probes and tasks run from the selected workspace and
 share the prepared lock through `CARGO_RESOLVER_LOCKFILE_PATH`;
 dependency-resolving commands also pass `--locked` directly or through the

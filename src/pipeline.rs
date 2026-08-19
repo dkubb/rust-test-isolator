@@ -4060,15 +4060,14 @@ fn prepare_cargo_lockfile(
         .map_err(|source| Error::Preflight {
             source: snapshot::Error::Configuration { source },
         })?;
-    let mut arguments = vec!["generate-lockfile".to_owned()];
     if seeded {
-        arguments.push("--locked".to_owned());
+        return Ok(());
     }
     probe_with_capture_environment(
         executor,
         directory,
         "cargo",
-        arguments,
+        vec!["generate-lockfile".to_owned()],
         cargo_environment(&owned_path.join("lock-target"), &lockfile),
         StdoutCapture::Diagnostic,
         cancellation,
@@ -8812,6 +8811,36 @@ fn main() {
             .expect_err("an occupied lockfile seed must refuse preparation");
 
             assert!(matches!(error, Error::Preflight { .. }));
+        }
+
+        #[test]
+        fn copies_an_existing_lock_without_regenerating_it() {
+            let root = tempdir().expect("the fixture root must build");
+            let workspace = root.path().join("workspace");
+            let cargo_home = root.path().join("cargo-home");
+            let owned_directory = root.path().join("owned");
+            fs::create_dir_all(&workspace).expect("the workspace must build");
+            fs::create_dir_all(&cargo_home).expect("the Cargo home must build");
+            fs::create_dir_all(&owned_directory).expect("the owned root must build");
+            let expected = b"version = 4\n";
+            fs::write(workspace.join("Cargo.lock"), expected)
+                .expect("the source lockfile must be written");
+            let inputs =
+                ConfigurationInputs::capture_for_workspace(&workspace, &cargo_home, &workspace)
+                    .expect("the Cargo inputs must capture");
+            let owned = AbsolutePath::parse(&owned_directory.to_string_lossy())
+                .expect("the owned root must parse");
+            let executor = Replay::new(Vec::new());
+
+            prepare_cargo_lockfile(&executor, &workspace, &owned, &inputs, &Cancellation::new())
+                .expect("an existing lock needs no regeneration");
+
+            assert!(executor.requests.borrow().is_empty());
+            assert_eq!(
+                fs::read(owned_directory.join("Cargo.lock"))
+                    .expect("the owned lock must remain readable"),
+                expected
+            );
         }
 
         #[test]

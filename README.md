@@ -199,9 +199,10 @@ checks the exact Cargo build identity and uses that Cargo to select a workspace
 inside the Git repository with `cargo locate-project --workspace`. It records
 that workspace relative to the repository and captures the selected workspace's
 `Cargo.lock` as present bytes or explicit absence. A present lockfile is copied
-mode 0600 into the invocation root and verified with
-`cargo generate-lockfile --locked`; an absent lockfile is generated only in
-that root. Metadata, inventory, tool probes, test, coverage, and mutation
+mode 0600 into the invocation root without regeneration; the following metadata
+probe and every dependency-resolving child validate it with `--locked`. An
+absent lockfile is generated only in that root. Metadata, inventory, tool
+probes, test, coverage, and mutation
 children all run from the selected workspace and share that one lockfile
 through `CARGO_RESOLVER_LOCKFILE_PATH`. Every dependency-resolving command
 after preparation also carries `--locked`, directly or as its driver-specific
