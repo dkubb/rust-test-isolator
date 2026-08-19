@@ -606,6 +606,36 @@ pub(crate) enum GitInvocationPresentation {
     },
 }
 
+/// The closed Git projection that refused one completed child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GitProjectionPresentation {
+    /// The configured command boundary could not project complete output.
+    Command,
+    /// Repository snapshot acquisition rejected completed output.
+    Snapshot,
+    /// Selector resolution rejected completed output.
+    Resolve,
+    /// Diff normalization rejected completed output.
+    Normalize,
+    /// Source lookup or reading rejected completed output.
+    SourceRead,
+}
+
+impl GitProjectionPresentation {
+    /// The stable V7 projection name.
+    #[inline]
+    #[must_use]
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Command => "command",
+            Self::Snapshot => "snapshot",
+            Self::Resolve => "resolve",
+            Self::Normalize => "normalize",
+            Self::SourceRead => "source_read",
+        }
+    }
+}
+
 /// The three constructively valid Git cancellation transitions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PlanlessGitState {
@@ -713,6 +743,25 @@ enum PlanlessFailureKind {
         /// Exact boundary, process-prestart, or reaped state.
         state: PlanlessGitState,
     },
+    /// A Git child completed before a later source-owned projection refused.
+    GitRefusal {
+        /// The exact pre-plan Git phase.
+        stage: PlanlessGitStage,
+        /// The logical repository or indexed invocation.
+        invocation: GitInvocationPresentation,
+        /// The source-owned projection that rejected the completed output.
+        projection: GitProjectionPresentation,
+        /// The request stripped of affine authority.
+        request: ArtifactRequestPresentation,
+        /// The public failure class.
+        class: FailureClass,
+        /// The bounded human diagnostic.
+        detail: Diagnostic,
+        /// The completed child's bounded result.
+        child: ChildResult,
+        /// The complete artifact byte count.
+        written_bytes: u64,
+    },
     /// Mutation listing cancellation with bounded artifact presentation.
     ListingCancellation {
         /// The deterministic listing identity.
@@ -729,6 +778,21 @@ enum PlanlessFailureKind {
         state: PlanlessListingState,
         /// The aggregate-used snapshot at cancellation observation.
         aggregate_used_bytes: u64,
+    },
+    /// A mutation listing completed before parsing or projection refused.
+    ListingRefusal {
+        /// The deterministic listing identity.
+        listing: ListingKindPresentation,
+        /// The request stripped of affine authority.
+        request: ArtifactRequestPresentation,
+        /// The public failure class.
+        class: FailureClass,
+        /// The bounded human diagnostic.
+        detail: Diagnostic,
+        /// The completed child's bounded result.
+        child: ChildResult,
+        /// The complete artifact byte count.
+        written_bytes: u64,
     },
 }
 
@@ -889,6 +953,35 @@ impl PlanlessFailure {
         })
     }
 
+    /// Constructs one completed Git refusal from exact artifact evidence.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the source supplies every independent Git evidence coordinate"
+    )]
+    #[inline]
+    #[must_use]
+    pub(crate) fn git_refusal(
+        stage: PlanlessGitStage,
+        invocation: GitInvocationPresentation,
+        projection: GitProjectionPresentation,
+        request: ArtifactRequestPresentation,
+        class: FailureClass,
+        detail: &str,
+        child: ChildResult,
+        written_bytes: u64,
+    ) -> Self {
+        Self(PlanlessFailureKind::GitRefusal {
+            stage,
+            invocation,
+            projection,
+            request,
+            class,
+            detail: Diagnostic::bounded(detail),
+            child,
+            written_bytes,
+        })
+    }
+
     /// Constructs one before-start listing cancellation from lifecycle evidence.
     #[inline]
     #[must_use]
@@ -939,6 +1032,27 @@ impl PlanlessFailure {
                 written_bytes,
             },
             aggregate_used_bytes,
+        })
+    }
+
+    /// Constructs one completed listing refusal from exact artifact evidence.
+    #[inline]
+    #[must_use]
+    pub(crate) fn listing_refusal(
+        listing: ListingKindPresentation,
+        request: ArtifactRequestPresentation,
+        class: FailureClass,
+        detail: &str,
+        child: ChildResult,
+        written_bytes: u64,
+    ) -> Self {
+        Self(PlanlessFailureKind::ListingRefusal {
+            listing,
+            request,
+            class,
+            detail: Diagnostic::bounded(detail),
+            child,
+            written_bytes,
         })
     }
 
@@ -1029,9 +1143,10 @@ impl PlanlessFailure {
     #[must_use]
     const fn cause(&self) -> PlanlessCause {
         match &self.0 {
-            PlanlessFailureKind::Refusal { .. } | PlanlessFailureKind::ChildRefusal { .. } => {
-                PlanlessCause::Open
-            }
+            PlanlessFailureKind::Refusal { .. }
+            | PlanlessFailureKind::ChildRefusal { .. }
+            | PlanlessFailureKind::GitRefusal { .. }
+            | PlanlessFailureKind::ListingRefusal { .. } => PlanlessCause::Open,
             PlanlessFailureKind::ChildCancellation { cause, .. }
             | PlanlessFailureKind::GitCancellation { cause, .. }
             | PlanlessFailureKind::ListingCancellation { cause, .. } => match cause {
@@ -1716,6 +1831,10 @@ impl Run {
 }
 
 /// One bounded failure before plan construction.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one exhaustive match keeps the closed taskless wire domain visible together"
+)]
 fn planless_failure(failure: &PlanlessFailure) -> Value {
     let entries = match &failure.0 {
         PlanlessFailureKind::Refusal {
@@ -1781,6 +1900,36 @@ fn planless_failure(failure: &PlanlessFailure) -> Value {
             detail,
             state,
         } => planless_git_failure(*stage, invocation, *cause, *class, detail, state),
+        PlanlessFailureKind::GitRefusal {
+            stage,
+            invocation,
+            projection,
+            request,
+            class,
+            detail,
+            child,
+            written_bytes,
+        } => vec![
+            (KnownKey::Kind.into(), Value::Text("git_refusal".to_owned())),
+            (KnownKey::Stage.into(), Value::Text(stage.name().to_owned())),
+            (
+                KnownKey::Cause.into(),
+                Value::Text(PlanlessCause::Open.name().to_owned()),
+            ),
+            (KnownKey::Class.into(), Value::Text(class.name().to_owned())),
+            (
+                KnownKey::Detail.into(),
+                Value::Text(detail.text().to_owned()),
+            ),
+            (KnownKey::Invocation.into(), git_invocation(invocation)),
+            (
+                KnownKey::Projection.into(),
+                Value::Text(projection.name().to_owned()),
+            ),
+            (KnownKey::Request.into(), artifact_request(request)),
+            (KnownKey::Child.into(), child_result(child)),
+            (KnownKey::WrittenBytes.into(), Value::Number(*written_bytes)),
+        ],
         PlanlessFailureKind::ListingCancellation {
             listing,
             request,
@@ -1814,6 +1963,36 @@ fn planless_failure(failure: &PlanlessFailure) -> Value {
                 KnownKey::AggregateUsedBytes.into(),
                 Value::Number(*aggregate_used_bytes),
             ),
+        ],
+        PlanlessFailureKind::ListingRefusal {
+            listing,
+            request,
+            class,
+            detail,
+            child,
+            written_bytes,
+        } => vec![
+            (
+                KnownKey::Kind.into(),
+                Value::Text("listing_refusal".to_owned()),
+            ),
+            (
+                KnownKey::Stage.into(),
+                Value::Text(PlanlessStage::MutationListing.stage_name().to_owned()),
+            ),
+            (
+                KnownKey::Cause.into(),
+                Value::Text(PlanlessCause::Open.name().to_owned()),
+            ),
+            (KnownKey::Class.into(), Value::Text(class.name().to_owned())),
+            (
+                KnownKey::Detail.into(),
+                Value::Text(detail.text().to_owned()),
+            ),
+            (KnownKey::Listing.into(), listing_kind(*listing)),
+            (KnownKey::Request.into(), artifact_request(request)),
+            (KnownKey::Child.into(), child_result(child)),
+            (KnownKey::WrittenBytes.into(), Value::Number(*written_bytes)),
         ],
     };
     Value::Object(Object::from_known(entries))
@@ -3356,9 +3535,9 @@ mod tests {
         use crate::cli::Mode;
         use crate::evidence::json::{Key, Value};
         use crate::evidence::{
-            ArtifactRequestPresentation, GitInvocationPresentation, InvocationFailure,
-            ListingKindPresentation, PlanlessCancellationCause, PlanlessChildStage,
-            PlanlessFailure, PlanlessGitStage, PlanlessStage,
+            ArtifactRequestPresentation, GitInvocationPresentation, GitProjectionPresentation,
+            InvocationFailure, ListingKindPresentation, PlanlessCancellationCause,
+            PlanlessChildStage, PlanlessFailure, PlanlessGitStage, PlanlessStage,
         };
         use crate::failure::FailureClass;
         use crate::model::repository::AbsolutePath;
@@ -3452,6 +3631,21 @@ mod tests {
                     "planning",
                     "mutation_listing",
                 ]
+            );
+        }
+
+        #[test]
+        fn git_projection_names_are_exact() {
+            assert_eq!(
+                [
+                    GitProjectionPresentation::Command,
+                    GitProjectionPresentation::Snapshot,
+                    GitProjectionPresentation::Resolve,
+                    GitProjectionPresentation::Normalize,
+                    GitProjectionPresentation::SourceRead,
+                ]
+                .map(GitProjectionPresentation::name),
+                ["command", "snapshot", "resolve", "normalize", "source_read"]
             );
         }
 

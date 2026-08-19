@@ -567,6 +567,13 @@ execution fixes cargo-mutants' inner limit at `--jobs 1`, independently of the
 outer scheduler. Tool evidence deliberately records logical command boundaries,
 exact reported identities, and the inherited-environment fingerprint rather
 than claiming an unproved physical executable pathname.
+Git command, snapshot, resolution, normalization, and source-read projections
+now retain the exact completed child and artifact. Source absence requires a
+successful root-anchored literal tree listing, and one typed per-tree/path
+cache reuses the same present, absent, or refused result through later mode
+preparation. Completed cargo-mutants initial, global, and target listings
+likewise retain their exact request and bounded artifact through failed exits,
+parse refusals, and selection-projection refusals.
 
 Acceptance:
 

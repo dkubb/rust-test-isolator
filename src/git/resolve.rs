@@ -47,7 +47,7 @@
 )]
 
 use crate::failure::FailureClass;
-use crate::git::command::{self, Completion, Runner, output, probe};
+use crate::git::command::{self, Completion, GitProjectionCause, Runner, output, probe};
 use crate::git::snapshot::{self, RecordedInputs, object_id, peel_to_commit, tree_of};
 use crate::model::repository::ObjectId;
 use crate::model::selector::{
@@ -242,11 +242,26 @@ pub fn dispatch(
     selector: &Selector,
     inputs: RecordedInputs,
 ) -> Result<Dispatch, Error> {
-    let head = commit_tree(runner, inputs.head())?;
-    match selector.kind() {
-        SelectorKind::CurrentChange => current_change(runner, head, inputs),
-        SelectorKind::BaseToHead { start } => range(runner, head, start.text()),
+    let result = (|| {
+        let head = commit_tree(runner, inputs.head())?;
+        match selector.kind() {
+            SelectorKind::CurrentChange => current_change(runner, head, inputs),
+            SelectorKind::BaseToHead { start } => range(runner, head, start.text()),
+        }
+    })();
+    observed(runner, result)
+}
+
+/// Retains one selector-resolution projection refusal against the exact most
+/// recent completed Git child while preserving the typed resolution error.
+fn observed<Value>(runner: &dyn Runner, result: Result<Value, Error>) -> Result<Value, Error> {
+    if let Err(source) = &result {
+        runner.observe_completed(GitProjectionCause::Resolve {
+            class: source.class(),
+            detail: source.to_string(),
+        });
     }
+    result
 }
 
 /// Applies the pending-checkout, first-parent, or root rule.

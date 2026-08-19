@@ -61,13 +61,16 @@ use crate::contracts::inventory::{self, TestInventory};
 use crate::contracts::map::{self, ContractMap, map_all};
 use crate::discover::targets::{self, Configurations, Discovery, Sources as _, discover};
 use crate::evidence::{
-    self, GitInvocationPresentation, InvocationFailure, PlanlessCancellationCause,
-    PlanlessChildStage, PlanlessFailure, PlanlessGitStage, PlanlessStage, Run, RunOptions,
-    RunTermination,
+    self, GitInvocationPresentation, GitProjectionPresentation, InvocationFailure,
+    PlanlessCancellationCause, PlanlessChildStage, PlanlessFailure, PlanlessGitStage,
+    PlanlessStage, Run, RunOptions, RunTermination,
 };
 use crate::failure::{ExitStatus, FailureClass, InputStability};
 use crate::git::blob::TreeSources;
-use crate::git::command::{CancellableRunner, GitCancellationFailure, ProcessRunner, Runner};
+use crate::git::command::{
+    CancellableRunner, GitCancellationFailure, GitCompletedFailure, GitProjectionCause,
+    ProcessRunner, Runner,
+};
 use crate::git::normalize::{self, resolved_change};
 use crate::git::postflight;
 use crate::git::resolve::{after_tree, snapshot_tree};
@@ -92,6 +95,7 @@ use crate::process::{
 };
 use crate::scheduler::{RunnerFailure, TaskRunner, run_all_with_cancellation};
 use crate::source::config::{BUILTIN_KEYS, BUILTIN_NAMES, Configuration, FEATURE_KEY};
+use core::cell::RefCell;
 use core::error;
 use core::fmt;
 use core::num::NonZeroU64;
@@ -2322,6 +2326,16 @@ fn git_stage<T>(
     git: &CancellableRunner<'_>,
     result: Result<T, RunFailure>,
 ) -> Result<T, RunFailure> {
+    if let Some(source) = git.completed_failure() {
+        let primary = match result {
+            Ok(_value) => Error::Tooling {
+                detail: source.to_string(),
+            },
+            Err(RunFailure::Ordinary(primary)) => primary,
+            Err(RunFailure::BeforeReport(failure)) => failure.primary,
+        };
+        return Err(before_report_git_completed(stage, &source, primary));
+    }
     git.cancellation_failure().map_or_else(
         || match result {
             Err(RunFailure::Ordinary(primary)) => {
@@ -2331,6 +2345,64 @@ fn git_stage<T>(
         },
         |failure| Err(before_report_git(stage, failure)),
     )
+}
+
+/// Attaches one completed Git child to its later source-owned refusal.
+fn before_report_git_completed(
+    stage: PlanlessGitStage,
+    source: &GitCompletedFailure,
+    primary: Error,
+) -> RunFailure {
+    before_report_git_completed_with(stage, source, primary, AbsolutePath::join)
+}
+
+/// Attaches completed Git evidence through one bounded artifact projection.
+fn before_report_git_completed_with(
+    stage: PlanlessGitStage,
+    source: &GitCompletedFailure,
+    primary: Error,
+    project: fn(&AbsolutePath, &RepositoryPath) -> Result<AbsolutePath, RepositoryError>,
+) -> RunFailure {
+    let class = primary.class();
+    let detail = primary.to_string();
+    let invocation = source.index_file().map_or_else(
+        || GitInvocationPresentation::Repository {
+            arguments: source.arguments().to_vec(),
+        },
+        |index_file| GitInvocationPresentation::Indexed {
+            index_file: index_file.to_path_buf(),
+            arguments: source.arguments().to_vec(),
+        },
+    );
+    let projection = match source.projection_cause() {
+        GitProjectionCause::Command { .. } => GitProjectionPresentation::Command,
+        GitProjectionCause::Snapshot { .. } => GitProjectionPresentation::Snapshot,
+        GitProjectionCause::Resolve { .. } => GitProjectionPresentation::Resolve,
+        GitProjectionCause::Normalize { .. } => GitProjectionPresentation::Normalize,
+        GitProjectionCause::SourceRead { .. } => GitProjectionPresentation::SourceRead,
+    };
+    let request = source.request();
+    let evidence = project(request.stdout().root(), request.stdout().relative())
+        .map_err(|path_source| evidence::Error::ArtifactPath {
+            source: path_source,
+        })
+        .map(|output| {
+            PlanlessFailure::git_refusal(
+                stage,
+                invocation,
+                projection,
+                evidence::ArtifactRequestPresentation::new(
+                    request.child().clone(),
+                    output,
+                    request.limit(),
+                ),
+                class,
+                &detail,
+                source.child().clone(),
+                source.artifact_total_bytes(),
+            )
+        });
+    RunFailure::BeforeReport(Box::new(BeforeReportFailure { primary, evidence }))
 }
 
 /// Attaches capability-free pre-plan evidence from one exact Git source carrier.
@@ -2424,6 +2496,10 @@ fn before_report_listing(source: mutation_adapter::Error) -> RunFailure {
 }
 
 /// Attaches listing evidence through one bounded path projection.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one exhaustive source match keeps every listing lifecycle projection visible"
+)]
 fn before_report_listing_with(
     source: mutation_adapter::Error,
     project: fn(&AbsolutePath, &RepositoryPath) -> Result<AbsolutePath, RepositoryError>,
@@ -2432,17 +2508,7 @@ fn before_report_listing_with(
     let detail = source.to_string();
     let evidence = match &source {
         mutation_adapter::Error::Cancelled { failure } => {
-            let listing = match failure.kind() {
-                mutation_adapter::ListingKind::Initial => {
-                    evidence::ListingKindPresentation::Initial
-                }
-                mutation_adapter::ListingKind::Global => evidence::ListingKindPresentation::Global,
-                mutation_adapter::ListingKind::Target { index } => {
-                    evidence::ListingKindPresentation::Target {
-                        index: u64::from(index),
-                    }
-                }
-            };
+            let listing = listing_presentation(failure.kind());
             let request = failure.request();
             let cause = match failure.cause() {
                 mutation_adapter::ListingCancellationCause::FailFast => {
@@ -2492,6 +2558,27 @@ fn before_report_listing_with(
                     }
                 })
         }
+        mutation_adapter::Error::CompletedListing { failure } => {
+            let request = failure.request();
+            project(request.stdout().root(), request.stdout().relative())
+                .map_err(|path_source| evidence::Error::ArtifactPath {
+                    source: path_source,
+                })
+                .map(|output| {
+                    PlanlessFailure::listing_refusal(
+                        listing_presentation(failure.kind()),
+                        evidence::ArtifactRequestPresentation::new(
+                            request.child().clone(),
+                            output,
+                            request.limit(),
+                        ),
+                        class,
+                        &detail,
+                        failure.result().child().clone(),
+                        failure.result().stdout().total_bytes(),
+                    )
+                })
+        }
         mutation_adapter::Error::Ambiguous { .. }
         | mutation_adapter::Error::ArtifactBudget { .. }
         | mutation_adapter::Error::ArtifactPath { .. }
@@ -2511,6 +2598,7 @@ fn before_report_listing_with(
         | mutation_adapter::Error::Process { .. }
         | mutation_adapter::Error::Projection { .. }
         | mutation_adapter::Error::Source { .. }
+        | mutation_adapter::Error::SourceRead { .. }
         | mutation_adapter::Error::Target { .. }
         | mutation_adapter::Error::TargetProjection { .. }
         | mutation_adapter::Error::Unattributed { .. }
@@ -2523,6 +2611,19 @@ fn before_report_listing_with(
     };
     let primary = Error::Mutation { source };
     RunFailure::BeforeReport(Box::new(BeforeReportFailure { primary, evidence }))
+}
+
+/// Projects one mutation-listing phase into the taskless wire vocabulary.
+fn listing_presentation(kind: mutation_adapter::ListingKind) -> evidence::ListingKindPresentation {
+    match kind {
+        mutation_adapter::ListingKind::Initial => evidence::ListingKindPresentation::Initial,
+        mutation_adapter::ListingKind::Global => evidence::ListingKindPresentation::Global,
+        mutation_adapter::ListingKind::Target { index } => {
+            evidence::ListingKindPresentation::Target {
+                index: u64::from(index),
+            }
+        }
+    }
 }
 
 /// One completed cleanup attempt paired with its immutable cancellation
@@ -3132,6 +3233,23 @@ struct DiscoveryContext<'invocation> {
     build: &'invocation BuildConfiguration,
 }
 
+/// Returns one source while retaining the first source-reader refusal.
+fn source_or_record(
+    result: Result<Option<String>, targets::SourceReadError>,
+    first: &RefCell<Option<targets::SourceReadError>>,
+) -> Option<String> {
+    match result {
+        Ok(source) => source,
+        Err(source) => {
+            let mut retained = first.borrow_mut();
+            if retained.is_none() {
+                *retained = Some(source);
+            }
+            None
+        }
+    }
+}
+
 impl<'invocation> DiscoveryContext<'invocation> {
     /// Binds the three immutable discovery authorities.
     #[inline]
@@ -3229,33 +3347,37 @@ fn discovered_for_run<'runner>(
     )
     .map_err(before_report_probe)
     .and_then(|configurations| {
-        ModuleIndex::from_sources(
+        let source_refusal = RefCell::new(None);
+        let indexed = ModuleIndex::from_sources(
             source_targets,
-            &|path| snapshot.before(path),
-            &|path| snapshot.after(path),
+            &|path| source_or_record(snapshot.before(path), &source_refusal),
+            &|path| source_or_record(snapshot.after(path), &source_refusal),
             &|package| configurations.get(package),
-        )
-        .map_err(|source| {
+        );
+        if let Some(source) = source_refusal.into_inner() {
+            return Err(before_report_discovery(discovery_error(
+                targets::Error::SourceRead { source },
+            )));
+        }
+        let index = indexed.map_err(|source| {
             before_report_child(
                 PlanlessChildStage::Metadata,
                 Error::Workspace {
                     source: metadata::Error::Index { source },
                 },
             )
+        })?;
+        checked_discovery(discover(
+            change.changes(),
+            &index,
+            &snapshot,
+            &configurations,
+        ))
+        .map(|discovery| CapturedDiscovery {
+            discovery,
+            snapshot,
         })
-        .and_then(|index| {
-            checked_discovery(discover(
-                change.changes(),
-                &index,
-                &snapshot,
-                &configurations,
-            ))
-            .map(|discovery| CapturedDiscovery {
-                discovery,
-                snapshot,
-            })
-            .map_err(before_report_discovery)
-        })
+        .map_err(before_report_discovery)
     })
 }
 
@@ -5175,6 +5297,40 @@ fn completed_child_refusal(primary: Error, request: ChildRequest, child: ChildRe
     reason = "unit tests live inline with the code under test"
 )]
 mod tests {
+    mod source_or_record {
+        use super::super::source_or_record;
+        use crate::discover::targets::SourceReadError;
+        use core::cell::RefCell;
+
+        #[test]
+        fn returns_success_and_retains_only_the_first_refusal() {
+            let first = RefCell::new(None);
+
+            let present = source_or_record(Ok(Some("source".to_owned())), &first);
+            let absent = source_or_record(Ok(None), &first);
+            let refused = source_or_record(
+                Err(SourceReadError::new("first refusal".to_owned())),
+                &first,
+            );
+            let repeated = source_or_record(
+                Err(SourceReadError::new("later refusal".to_owned())),
+                &first,
+            );
+
+            assert_eq!(present.as_deref(), Some("source"));
+            assert_eq!(absent, None);
+            assert_eq!(refused, None);
+            assert_eq!(repeated, None);
+            assert_eq!(
+                first
+                    .into_inner()
+                    .expect("the first refusal must be retained")
+                    .to_string(),
+                "first refusal"
+            );
+        }
+    }
+
     #[expect(
         clippy::panic,
         reason = "let-else destructuring in strict Git fixtures refuses by panicking"
@@ -5182,13 +5338,17 @@ mod tests {
     mod git_stage {
         use super::super::{
             Error, PrePlanCancellationCause, PrePlanGitCancellation, PrimaryFailure, RunFailure,
-            before_report, before_report_git, before_report_git_with, git_stage,
+            before_report, before_report_git, before_report_git_completed,
+            before_report_git_completed_with, before_report_git_with, before_report_refusal,
+            git_stage,
         };
         use crate::cli::Mode;
-        use crate::evidence::{Error as EvidenceError, PlanlessGitStage};
+        use crate::evidence::{Error as EvidenceError, PlanlessGitStage, PlanlessStage};
+        use crate::failure::FailureClass;
         use crate::git::blob;
         use crate::git::command::{
-            CancellableRunner, Completion, Error as GitError, GitCancellationFailure, Runner,
+            CancellableRunner, Completion, Error as GitError, GitCancellationFailure,
+            GitCompletedFailure, GitProjectionCause, Runner,
         };
         use crate::model::repository::{
             AbsolutePath, Error as RepositoryError, ObjectId, RepositoryPath,
@@ -5220,6 +5380,30 @@ mod tests {
         impl Runner for NeverRuns {
             fn run(&self, _arguments: &[&str]) -> Result<Completion, GitError> {
                 panic!("the closed Git boundary must start no child")
+            }
+
+            fn run_with_index(
+                &self,
+                _index_file: &Path,
+                arguments: &[&str],
+            ) -> Result<Completion, GitError> {
+                self.run(arguments)
+            }
+        }
+
+        /// One boundary returning an already source-authored completed refusal.
+        #[derive(Debug)]
+        struct Observed(GitCompletedFailure);
+
+        #[expect(
+            clippy::missing_trait_methods,
+            reason = "the fixture intentionally retains the cancellable defaults"
+        )]
+        impl Runner for Observed {
+            fn run(&self, _arguments: &[&str]) -> Result<Completion, GitError> {
+                Err(GitError::Observed {
+                    failure: Box::new(self.0.clone()),
+                })
             }
 
             fn run_with_index(
@@ -5285,6 +5469,26 @@ mod tests {
             } else {
                 ArtifactCancellation::before_start_for_test(request, 0)
             }
+        }
+
+        /// Builds one deterministic completed-child projection refusal.
+        #[cfg(unix)]
+        fn completed(
+            index_file: Option<PathBuf>,
+            cause: GitProjectionCause,
+        ) -> GitCompletedFailure {
+            let artifact = artifact(true);
+            GitCompletedFailure::for_test(
+                index_file,
+                vec!["status".to_owned()],
+                artifact.request().clone(),
+                artifact
+                    .child()
+                    .expect("the completed fixture must retain a child")
+                    .clone(),
+                3,
+                cause,
+            )
         }
 
         /// Deterministically refuses one artifact presentation path.
@@ -5466,6 +5670,158 @@ mod tests {
             ));
         }
 
+        #[cfg(unix)]
+        #[test]
+        fn projects_every_completed_git_cause_and_index_identity() {
+            let causes = [
+                (
+                    GitProjectionCause::Command {
+                        source: Box::new(GitError::Spawn {
+                            arguments: vec!["status".to_owned()],
+                            detail: "command projection refused".to_owned(),
+                        }),
+                    },
+                    "command",
+                ),
+                (
+                    GitProjectionCause::Snapshot {
+                        class: FailureClass::Repository,
+                        detail: "snapshot projection refused".to_owned(),
+                    },
+                    "snapshot",
+                ),
+                (
+                    GitProjectionCause::Resolve {
+                        class: FailureClass::Selector,
+                        detail: "resolve projection refused".to_owned(),
+                    },
+                    "resolve",
+                ),
+                (
+                    GitProjectionCause::Normalize {
+                        class: FailureClass::Discovery,
+                        detail: "normalize projection refused".to_owned(),
+                    },
+                    "normalize",
+                ),
+                (
+                    GitProjectionCause::SourceRead {
+                        class: FailureClass::Tooling,
+                        detail: "source projection refused".to_owned(),
+                    },
+                    "source_read",
+                ),
+            ];
+
+            for (ordinal, (cause, expected)) in causes.into_iter().enumerate() {
+                let index_file = (ordinal == 0).then(|| PathBuf::from("/owned/index"));
+                let source = completed(index_file, cause);
+                let RunFailure::BeforeReport(failure) = before_report_git_completed(
+                    PlanlessGitStage::Discovery,
+                    &source,
+                    Error::Tooling {
+                        detail: "Git projection refused".to_owned(),
+                    },
+                ) else {
+                    panic!("completed Git evidence must remain taskless")
+                };
+                let report = before_report(&request(), &failure, Vec::new())
+                    .expect("completed Git evidence must compose");
+
+                assert!(
+                    report
+                        .events
+                        .contains(&format!("\"projection\":\"{expected}\""))
+                );
+                assert_eq!(report.events.contains("\"index_file\":"), ordinal == 0);
+                assert!(report.events.contains("\"kind\":\"git_refusal\""));
+                assert!(report.events.contains("\"written_bytes\":3"));
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn completed_git_evidence_outranks_success_and_prior_taskless_projection() {
+            let cancellation = Cancellation::new();
+            let source = completed(
+                None,
+                GitProjectionCause::Snapshot {
+                    class: FailureClass::Repository,
+                    detail: "snapshot projection refused".to_owned(),
+                },
+            );
+            let observed = Observed(source);
+            let runner = CancellableRunner::new(&observed, &cancellation);
+            assert!(matches!(
+                runner.run(&["status"]),
+                Err(GitError::Observed { .. })
+            ));
+            assert!(matches!(
+                runner.run(&["status"]),
+                Err(GitError::Observed { .. })
+            ));
+
+            let successful = git_stage(PlanlessGitStage::Preflight, &runner, Ok(()))
+                .expect_err("completed Git refusal must outrank derived success");
+            assert!(matches!(successful, RunFailure::BeforeReport(_)));
+
+            let second_cancellation = Cancellation::new();
+            let second_source = completed(
+                None,
+                GitProjectionCause::Snapshot {
+                    class: FailureClass::Repository,
+                    detail: "second snapshot projection refused".to_owned(),
+                },
+            );
+            let second_observed = Observed(second_source);
+            let second = CancellableRunner::new(&second_observed, &second_cancellation);
+            assert!(matches!(
+                second.run(&["status"]),
+                Err(GitError::Observed { .. })
+            ));
+            let prior = before_report_refusal(
+                PlanlessStage::Preflight,
+                Error::Tooling {
+                    detail: "prior taskless refusal".to_owned(),
+                },
+            );
+
+            let enriched = git_stage::<()>(PlanlessGitStage::Preflight, &second, Err(prior))
+                .expect_err("completed Git evidence must enrich a prior taskless refusal");
+            let RunFailure::BeforeReport(retained) = enriched else {
+                panic!("the enriched refusal must remain taskless")
+            };
+            assert_eq!(retained.primary.to_string(), "prior taskless refusal");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn retains_completed_git_when_its_presentation_path_refuses() {
+            let source = completed(
+                Some(PathBuf::from("/owned/index")),
+                GitProjectionCause::Normalize {
+                    class: FailureClass::Discovery,
+                    detail: "diff projection refused".to_owned(),
+                },
+            );
+
+            let RunFailure::BeforeReport(failure) = before_report_git_completed_with(
+                PlanlessGitStage::Discovery,
+                &source,
+                Error::Tooling {
+                    detail: "diff projection refused".to_owned(),
+                },
+                refuse_artifact_path,
+            ) else {
+                panic!("the artifact path refusal must remain taskless")
+            };
+
+            assert!(matches!(
+                failure.evidence,
+                Err(EvidenceError::ArtifactPath { .. })
+            ));
+        }
+
         #[test]
         #[should_panic(expected = "Git cancellation evidence requires closed cancellation")]
         fn rejects_open_git_cancellation_evidence() {
@@ -5507,6 +5863,10 @@ mod tests {
             retains_each_boundary_cause_and_primary_projection();
             #[cfg(unix)]
             projects_each_configured_process_cancellation_state();
+            #[cfg(unix)]
+            projects_every_completed_git_cause_and_index_identity();
+            #[cfg(unix)]
+            completed_git_evidence_outranks_success_and_prior_taskless_projection();
             refuses_erased_blob_absence_from_the_sticky_source();
         }
     }
@@ -6381,9 +6741,12 @@ mod tests {
         use crate::cargo::metadata::Error as MetadataError;
         use crate::cli::Mode;
         use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
+        use crate::discover::targets::Error as TargetError;
         use crate::evidence::RunTermination;
         use crate::failure::{ExitStatus, FailureClass, InputStability};
-        use crate::git::command::ProcessRunner;
+        use crate::git::command::{
+            Completion as GitCompletion, Error as GitError, ProcessRunner, Runner,
+        };
         use crate::git::normalize::resolved_change;
         use crate::git::{postflight, snapshot};
         use crate::model::repository::{
@@ -6408,7 +6771,7 @@ mod tests {
         use std::io;
         #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt as _;
-        use std::path::PathBuf;
+        use std::path::{Path, PathBuf};
         use tempfile::tempdir;
 
         /// A process boundary that refuses the metadata child before start.
@@ -6430,6 +6793,37 @@ mod tests {
                 cancellation: &Cancellation,
             ) -> Result<CancellableChildExecution, ProcessError> {
                 default_execute_cancellable(self, request, cancellation)
+            }
+        }
+
+        /// One real repository boundary with source listing refused.
+        #[derive(Debug)]
+        struct RefusingSource<'runner>(&'runner ProcessRunner);
+
+        #[expect(
+            clippy::missing_trait_methods,
+            reason = "the fixture intentionally retains the cancellable defaults"
+        )]
+        impl Runner for RefusingSource<'_> {
+            fn run(&self, arguments: &[&str]) -> Result<GitCompletion, GitError> {
+                if arguments.first() == Some(&"ls-tree") {
+                    return Err(GitError::Spawn {
+                        arguments: arguments
+                            .iter()
+                            .map(|argument| (*argument).to_owned())
+                            .collect(),
+                        detail: "source listing refused".to_owned(),
+                    });
+                }
+                self.0.run(arguments)
+            }
+
+            fn run_with_index(
+                &self,
+                index_file: &Path,
+                arguments: &[&str],
+            ) -> Result<GitCompletion, GitError> {
+                self.0.run_with_index(index_file, arguments)
             }
         }
 
@@ -6587,6 +6981,57 @@ mod tests {
                 .expect("metadata cancellation evidence must compose");
             assert!(report.events.contains("\"stage\":\"metadata\""));
             assert!(report.events.contains("\"cause\":\"interrupt\""));
+        }
+
+        #[expect(
+            clippy::panic,
+            reason = "the strict source fixture rejects any foreign refusal shape"
+        )]
+        #[test]
+        fn retains_a_source_reader_refusal_before_discovery_completes() {
+            let repo = Repo::init().expect("the repository must initialize");
+            repo.write_file("Cargo.toml", MANIFEST)
+                .expect("the manifest must be written");
+            repo.write_file("src/lib.rs", LIBRARY)
+                .expect("the library must be written");
+            repo.commit_all("Add the witness package")
+                .expect("the commit must apply");
+            repo.write_file(
+                "src/lib.rs",
+                &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE),
+            )
+            .expect("the Rust change must be written");
+            let git = ProcessRunner::new(repo.path().to_path_buf());
+            let selector = Selector::parse("HEAD").expect("the selector must parse");
+            let root = snapshot::root(&git).expect("the repository root must resolve");
+            let owned_directory = tempdir().expect("the owned root must build");
+            let owned = AbsolutePath::parse(&owned_directory.path().to_string_lossy())
+                .expect("the owned root must parse");
+            let inputs = snapshot::read(&git).expect("the repository inputs must read");
+            let change =
+                resolved_change(&git, &selector, inputs).expect("the Rust change must resolve");
+            let build = super::super::fixture_build_configuration();
+            prepare_owned_lockfile(&root, &owned);
+            let refusing = RefusingSource(&git);
+
+            let error = discovered_for_run(
+                &refusing,
+                &ProcessExecutor,
+                repo.path(),
+                DiscoveryContext::new(&root, &owned, &build),
+                &change,
+                &Cancellation::new(),
+            )
+            .expect_err("the source-reader refusal must stop discovery");
+
+            let RunFailure::BeforeReport(failure) = error else {
+                panic!("the source-reader refusal must remain taskless")
+            };
+            assert!(matches!(
+                failure.primary,
+                Error::Discovery { source }
+                    if matches!(*source, TargetError::SourceRead { .. })
+            ));
         }
 
         #[test]
@@ -7666,6 +8111,61 @@ fn main() {
                         .count(),
                     0
                 );
+            });
+        }
+
+        #[expect(
+            clippy::panic,
+            reason = "the strict listing fixture rejects any foreign refusal shape"
+        )]
+        #[test]
+        fn preserves_a_completed_listing_refusal_and_its_artifact() {
+            with_changed_discovery(|captured, workspace| {
+                let workspace_text = workspace.to_string();
+                let workspace_path = Path::new(&workspace_text);
+                install_fixture_with(workspace_path, "{", OUTCOMES);
+                let (_owned, executor) = executor(LISTING_AGGREGATE_LIMIT_BYTES);
+
+                let error = compose_mutation_dispatch_for_run(
+                    executor,
+                    captured,
+                    &contract_inventory(),
+                    super::super::CargoExecutionContext::new(
+                        &versions(),
+                        &super::super::fixture_build_configuration(),
+                    ),
+                    workspace,
+                    &request(),
+                    &Cancellation::new(),
+                )
+                .expect_err("the malformed completed listing must refuse before planning");
+                let RunFailure::BeforeReport(failure) = error else {
+                    panic!("the completed listing must carry taskless evidence")
+                };
+
+                let report = before_report(&request(), &failure, Vec::new())
+                    .expect("the completed listing evidence must compose");
+                assert!(report.events.contains("\"kind\":\"listing_refusal\""));
+                assert!(report.events.contains("\"listing\":{\"kind\":\"initial\"}"));
+                assert!(report.events.contains("\"written_bytes\":1"));
+                assert!(
+                    report
+                        .events
+                        .contains("\"completion\":{\"kind\":\"succeeded\"}")
+                );
+
+                let Error::Mutation { source } = failure.primary else {
+                    panic!("the completed listing primary must remain typed")
+                };
+                assert!(matches!(source, MutationError::CompletedListing { .. }));
+                let path_projection = before_report_listing_with(source, one_over_listing_output);
+                let RunFailure::BeforeReport(projected) = path_projection else {
+                    panic!("the path refusal must retain before-report evidence")
+                };
+                assert!(matches!(
+                    projected.evidence,
+                    Err(evidence::Error::ArtifactPath { .. })
+                ));
             });
         }
 
@@ -11552,7 +12052,7 @@ fn main() {
                     .terminal_report()
                     .expect("preflight refusal must be reported")
                     .events
-                    .contains("\"stage\":\"preflight\"")
+                    .contains("\"stage\":\"git_preflight\"")
             );
 
             let mut absent = request();
@@ -11565,7 +12065,7 @@ fn main() {
                     .terminal_report()
                     .expect("resolution refusal must be reported")
                     .events
-                    .contains("\"stage\":\"resolve\""),
+                    .contains("\"stage\":\"git_resolve\""),
                 "unexpected resolution failure: {resolution:?}"
             );
         }

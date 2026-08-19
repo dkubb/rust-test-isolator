@@ -263,6 +263,15 @@ stability checks.
 All Git calls use argument vectors. No selector enters a shell program. Object
 IDs returned by Git are parsed and then used for later calls.
 
+Source acquisition distinguishes absence from failure constructively. A
+successful `git ls-tree -z --full-name` query with one root-anchored literal
+path proves either absence or one exact blob identity; only that identity is
+then read. Non-zero exits, malformed listings, disappearing objects, and
+non-UTF-8 content remain typed refusals. The identity-coupled source reader
+caches the complete typed result for each tree and path, so discovery,
+coverage preparation, and mutation attribution reuse the same proven bytes,
+absence, or refusal without starting a later unaccounted Git child.
+
 The checkout snapshot is a Git tree object built under an invocation-owned
 index file: `read-tree HEAD`, then `add --all`, then `write-tree`, using the
 repository's object store but never its real index. This capture is
@@ -720,10 +729,12 @@ fabricated run ID, task, outcome, or verdict. It records the exact pre-plan
 stage. When a completed child is the source for a later parse or projection
 refusal, it retains both the exact request and bounded child result. This rule
 applies to metadata, workspace and compiler probes, tool-identity probes, and
-inventory. Current-directory and invocation-root creation failures occur before
-a root exists, so they emit the same taskless document with no fabricated
-cleanup path and an empty retained-artifact set. Unknown schema versions are
-rejected by consumers.
+inventory; it also applies to Git command, snapshot, resolution, normalization,
+and source-read projections and to every completed initial, global, or target
+cargo-mutants listing. Current-directory and invocation-root creation failures
+occur before a root exists, so they emit the same taskless document with no
+fabricated cleanup path and an empty retained-artifact set. Unknown schema
+versions are rejected by consumers.
 
 Child stdout and stderr are never copied unbounded into events. The observation
 records an explicit truncation marker and a retained-artifact path when

@@ -47,13 +47,12 @@ use crate::model::task::FailedExit;
 #[cfg(all(test, unix))]
 use crate::process::CONFIGURED_ARTIFACT_LIMIT_BYTES;
 use crate::process::{
-    ArtifactCancellation, ArtifactCause, Cancellation, CancellationCause, CancellationSnapshot,
-    ChildExecution, Error as ProcessError, OwnedRootIdentity,
+    ArtifactCancellation, ArtifactCause, ArtifactRequest, Cancellation, CancellationCause,
+    CancellationSnapshot, ChildExecution, ChildRequest, ChildResult, Error as ProcessError,
+    OwnedRootIdentity,
 };
 #[cfg(unix)]
-use crate::process::{
-    ArtifactResult, ChildRequest, ChildResult, Completion as ProcessCompletion, StdoutCapture,
-};
+use crate::process::{ArtifactResult, Completion as ProcessCompletion, StdoutCapture};
 use alloc::sync::Arc;
 use core::cell::RefCell;
 use core::error;
@@ -139,6 +138,12 @@ pub enum Error {
         /// The exact process or artifact refusal.
         source: Box<ProcessError>,
     },
+    /// A Git child completed before its output projection refused.
+    Observed {
+        /// The inseparable logical invocation, request, child, artifact, and
+        /// later projection refusal.
+        failure: Box<GitCompletedFailure>,
+    },
 }
 
 #[expect(
@@ -215,6 +220,14 @@ impl PartialEq for Error {
                     source: right_source,
                 },
             ) => left_arguments == right_arguments && left_source == right_source,
+            (
+                Self::Observed {
+                    failure: left_failure,
+                },
+                Self::Observed {
+                    failure: right_failure,
+                },
+            ) => left_failure == right_failure,
             _ => false,
         }
     }
@@ -275,6 +288,7 @@ impl fmt::Display for Error {
                 "git {} could not complete its owned child",
                 rendered(arguments)
             ),
+            Self::Observed { failure } => write!(f, "{failure}"),
         }
     }
 }
@@ -288,12 +302,227 @@ impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::DescriptorRead { source, .. } => Some(source.as_ref()),
+            Self::Observed { failure } => Some(failure),
             Self::Process { source, .. } => Some(source.as_ref()),
             Self::Cancelled { .. }
             | Self::ArtifactRoot { .. }
             | Self::Spawn { .. }
             | Self::Failed { .. }
             | Self::Encoding { .. } => None,
+        }
+    }
+}
+
+/// The Git-side projection that rejected one naturally completed child.
+///
+/// This is deliberately a closed, typed domain rather than an arbitrary
+/// string label. The ordinary module error still travels through its normal
+/// typed return path; this value tells terminal evidence which projection
+/// owned the exact child observation.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the pre-plan Git projections are a closed architectural set"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitProjectionCause {
+    /// The command boundary could not project a completed child or artifact.
+    Command {
+        /// The exact ordinary command refusal.
+        source: Box<Error>,
+    },
+    /// Repository snapshot acquisition rejected completed Git output.
+    Snapshot {
+        /// The exact class of the typed snapshot refusal.
+        class: FailureClass,
+        /// The exact typed snapshot refusal rendered at its owner boundary.
+        detail: String,
+    },
+    /// Selector dispatch rejected completed Git output.
+    Resolve {
+        /// The exact class of the typed resolution refusal.
+        class: FailureClass,
+        /// The exact typed resolution refusal rendered at its owner boundary.
+        detail: String,
+    },
+    /// Diff normalization rejected completed Git output.
+    Normalize {
+        /// The exact class of the typed normalization refusal.
+        class: FailureClass,
+        /// The exact typed normalization refusal rendered at its owner boundary.
+        detail: String,
+    },
+    /// Source lookup or reading rejected completed Git output.
+    SourceRead {
+        /// The exact class of the typed source-read refusal.
+        class: FailureClass,
+        /// The exact typed source-read refusal rendered at its owner boundary.
+        detail: String,
+    },
+}
+
+impl GitProjectionCause {
+    /// The broad failure class owned by this projection.
+    #[inline]
+    #[must_use]
+    pub const fn class(&self) -> FailureClass {
+        match self {
+            Self::Command { source } => source.class(),
+            Self::Snapshot { class, .. }
+            | Self::Resolve { class, .. }
+            | Self::Normalize { class, .. }
+            | Self::SourceRead { class, .. } => *class,
+        }
+    }
+
+    /// The stable projection name used by evidence presentation.
+    #[inline]
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Command { .. } => "command",
+            Self::Snapshot { .. } => "snapshot",
+            Self::Resolve { .. } => "resolve",
+            Self::Normalize { .. } => "normalize",
+            Self::SourceRead { .. } => "source_read",
+        }
+    }
+}
+
+impl fmt::Display for GitProjectionCause {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Command { source } => write!(f, "{source}"),
+            Self::Snapshot { detail, .. }
+            | Self::Resolve { detail, .. }
+            | Self::Normalize { detail, .. }
+            | Self::SourceRead { detail, .. } => f.write_str(detail),
+        }
+    }
+}
+
+/// Exact evidence for a refusal projected after one Git child completed.
+///
+/// Every field and the constructor are private. Public callers can inspect a
+/// carrier authored by the Git boundary but cannot manufacture a request,
+/// child, or artifact association of their own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitCompletedFailure {
+    /// The exact logical invocation before process-runner decoration.
+    invocation: GitInvocation,
+    /// The exact bounded artifact request admitted to the process boundary.
+    request: ArtifactRequest,
+    /// The naturally completed child's unchanged bounded observation.
+    child: ChildResult,
+    /// The proven-complete standard-output artifact size.
+    artifact_total_bytes: u64,
+    /// The later source-owned projection refusal.
+    cause: GitProjectionCause,
+}
+
+impl GitCompletedFailure {
+    /// Builds one deterministic completed-projection carrier for pipeline
+    /// presentation tests without exposing production construction authority.
+    #[cfg(test)]
+    #[expect(
+        clippy::single_call_fn,
+        reason = "one pipeline presentation fixture constructs exact completed Git evidence"
+    )]
+    #[inline]
+    #[must_use]
+    pub(crate) fn for_test(
+        index_file: Option<PathBuf>,
+        arguments: Vec<String>,
+        request: ArtifactRequest,
+        child: ChildResult,
+        artifact_total_bytes: u64,
+        cause: GitProjectionCause,
+    ) -> Self {
+        let invocation = match index_file {
+            None => GitInvocation::Repository { arguments },
+            Some(owned_index) => GitInvocation::Indexed {
+                index_file: owned_index,
+                arguments,
+            },
+        };
+        Self {
+            invocation,
+            request,
+            child,
+            artifact_total_bytes,
+            cause,
+        }
+    }
+
+    /// The exact logical Git argument vector.
+    #[inline]
+    #[must_use]
+    pub fn arguments(&self) -> &[String] {
+        self.invocation.arguments()
+    }
+
+    /// The invocation-owned index path, only for indexed dispatch.
+    #[inline]
+    #[must_use]
+    pub fn index_file(&self) -> Option<&Path> {
+        self.invocation.index_file()
+    }
+
+    /// The exact bounded artifact request admitted for this Git child.
+    #[inline]
+    #[must_use]
+    pub const fn request(&self) -> &ArtifactRequest {
+        &self.request
+    }
+
+    /// The naturally completed child's bounded result.
+    #[inline]
+    #[must_use]
+    pub const fn child(&self) -> &ChildResult {
+        &self.child
+    }
+
+    /// The complete standard-output byte count proven by the artifact seam.
+    #[inline]
+    #[must_use]
+    pub const fn artifact_total_bytes(&self) -> u64 {
+        self.artifact_total_bytes
+    }
+
+    /// The exact typed Git projection that rejected the completed result.
+    #[inline]
+    #[must_use]
+    pub const fn projection_cause(&self) -> &GitProjectionCause {
+        &self.cause
+    }
+}
+
+impl fmt::Display for GitCompletedFailure {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "git {} completed before {} projection refused: {}",
+            rendered(self.arguments()),
+            self.cause.name(),
+            self.cause
+        )
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the provided source is the exact later Git projection refusal"
+)]
+impl error::Error for GitCompletedFailure {
+    #[inline]
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match &self.cause {
+            GitProjectionCause::Command { source } => Some(source.as_ref()),
+            GitProjectionCause::Snapshot { .. }
+            | GitProjectionCause::Resolve { .. }
+            | GitProjectionCause::Normalize { .. }
+            | GitProjectionCause::SourceRead { .. } => None,
         }
     }
 }
@@ -372,7 +601,7 @@ impl fmt::Display for Completion {
 /// }
 /// ```
 #[derive(Debug)]
-pub struct CancellableGitExecution(ChildExecution<Completion, GitCancellation>);
+pub struct CancellableGitExecution(ChildExecution<CompletedGit, GitCancellation>);
 
 impl CancellableGitExecution {
     /// Whether cancellation prevented this exact Git dispatch.
@@ -387,15 +616,64 @@ impl CancellableGitExecution {
     #[must_use]
     pub const fn completed(&self) -> Option<&Completion> {
         match &self.0 {
-            ChildExecution::Completed(completion) => Some(completion),
+            ChildExecution::Completed(completed) => Some(&completed.completion),
             ChildExecution::Cancelled(_cancelled) => None,
         }
     }
 
     /// Consumes the affine boundary into its exact owner-local state.
     #[inline]
-    fn into_inner(self) -> ChildExecution<Completion, GitCancellation> {
+    fn into_inner(self) -> ChildExecution<CompletedGit, GitCancellation> {
         self.0
+    }
+}
+
+/// One completed Git outcome and its optional source-authored artifact proof.
+#[derive(Debug)]
+struct CompletedGit {
+    /// The ordinary Git completion returned to existing callers.
+    completion: Completion,
+    /// Exact bounded evidence, present only for the owned artifact boundary.
+    evidence: Option<CompletedGitEvidence>,
+}
+
+impl CompletedGit {
+    /// Wraps a completion from a runner that does not own artifact evidence.
+    #[inline]
+    #[must_use]
+    const fn unobserved(completion: Completion) -> Self {
+        Self {
+            completion,
+            evidence: None,
+        }
+    }
+}
+
+/// Exact completed-child evidence before a later projection has a cause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompletedGitEvidence {
+    /// The logical invocation without process-runner decoration.
+    invocation: GitInvocation,
+    /// The exact bounded artifact request.
+    request: ArtifactRequest,
+    /// The naturally completed bounded child result.
+    child: ChildResult,
+    /// The proven-complete output size.
+    artifact_total_bytes: u64,
+}
+
+impl CompletedGitEvidence {
+    /// Attaches the exact later refusal without exposing a public constructor.
+    #[inline]
+    #[must_use]
+    fn refused(self, cause: GitProjectionCause) -> GitCompletedFailure {
+        GitCompletedFailure {
+            invocation: self.invocation,
+            request: self.request,
+            child: self.child,
+            artifact_total_bytes: self.artifact_total_bytes,
+            cause,
+        }
     }
 }
 
@@ -506,7 +784,7 @@ impl PartialEq for GitCancellationFailure {
 impl Eq for GitCancellationFailure {}
 
 /// The exact Git invocation whose admission cancellation closed.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum GitInvocation {
     /// One call using the repository's ordinary index.
     Repository {
@@ -642,6 +920,7 @@ pub trait Runner: fmt::Debug {
             )));
         }
         self.run(arguments)
+            .map(CompletedGit::unobserved)
             .map(ChildExecution::Completed)
             .map(CancellableGitExecution)
     }
@@ -653,6 +932,20 @@ pub trait Runner: fmt::Debug {
     ///
     /// Returns an error under the same conditions as [`Runner::run`].
     fn run_with_index(&self, index_file: &Path, arguments: &[&str]) -> Result<Completion, Error>;
+
+    /// Retains the exact most recent completed child when a later Git
+    /// projection rejects it.
+    ///
+    /// Runners without an owned artifact boundary have no evidence to attach
+    /// and deliberately do nothing. The invocation-bound cancellable runner
+    /// overrides this hook and authors the non-fabricable carrier.
+    #[inline]
+    fn observe_completed(&self, _cause: GitProjectionCause) {}
+
+    /// Discards any completed child before entering an unrelated fallible
+    /// boundary that cannot legitimately project that child.
+    #[inline]
+    fn discard_completed(&self) {}
 
     /// Dispatches one indexed argument vector unless cancellation already
     /// closed admission at this boundary.
@@ -683,6 +976,7 @@ pub trait Runner: fmt::Debug {
             )));
         }
         self.run_with_index(index_file, arguments)
+            .map(CompletedGit::unobserved)
             .map(ChildExecution::Completed)
             .map(CancellableGitExecution)
     }
@@ -690,9 +984,9 @@ pub trait Runner: fmt::Debug {
 
 /// One private Git seam bound to an invocation's cancellation authority.
 ///
-/// The first exact cancellation remains sticky because source-blob reads
-/// intentionally collapse ordinary Git errors to absence. Retaining it here
-/// lets the pipeline reject that derived absence before accepting discovery.
+/// The first exact cancellation remains sticky across the multi-command Git
+/// stage. Retaining it here lets the pipeline report the source-authored
+/// cancellation even when a caller subsequently attempts another read.
 #[derive(Debug)]
 pub(crate) struct CancellableRunner<'runner> {
     /// The configured process boundary for every Git call.
@@ -701,6 +995,10 @@ pub(crate) struct CancellableRunner<'runner> {
     cancellation: &'runner Cancellation,
     /// The first exact cancellation, never overwritten by later reads.
     cancelled: RefCell<Option<GitCancellationFailure>>,
+    /// The most recent naturally completed owned Git child.
+    completed: RefCell<Option<CompletedGitEvidence>>,
+    /// The first later refusal paired constructively with that completion.
+    observed: RefCell<Option<GitCompletedFailure>>,
 }
 
 impl<'runner> CancellableRunner<'runner> {
@@ -722,6 +1020,8 @@ impl<'runner> CancellableRunner<'runner> {
             runner,
             cancellation,
             cancelled: RefCell::new(None),
+            completed: RefCell::new(None),
+            observed: RefCell::new(None),
         }
     }
 
@@ -732,16 +1032,45 @@ impl<'runner> CancellableRunner<'runner> {
         self.cancelled.borrow().clone()
     }
 
+    /// Borrows the first completed-child projection failure.
+    #[inline]
+    #[must_use]
+    pub(crate) fn completed_failure(&self) -> Option<GitCompletedFailure> {
+        self.observed.borrow().clone()
+    }
+
     /// Projects one affine cancellable execution through the sticky carrier.
     fn finish(&self, execution: CancellableGitExecution) -> Result<Completion, Error> {
         match execution.into_inner() {
-            ChildExecution::Completed(completion) => Ok(completion),
+            ChildExecution::Completed(completed) => {
+                *self.completed.borrow_mut() = completed.evidence;
+                Ok(completed.completion)
+            }
             ChildExecution::Cancelled(cancelled) => {
                 let failure = GitCancellationFailure(Arc::new(cancelled));
                 let mut first = self.cancelled.borrow_mut();
                 let retained = first.get_or_insert_with(|| failure.clone()).clone();
                 Err(Error::Cancelled { failure: retained })
             }
+        }
+    }
+
+    /// Projects one runner result while retaining completed-artifact refusal
+    /// evidence that arose before the ordinary completion model existed.
+    fn finish_result(
+        &self,
+        result: Result<CancellableGitExecution, Error>,
+    ) -> Result<Completion, Error> {
+        match result {
+            Ok(execution) => self.finish(execution),
+            Err(Error::Observed { failure }) => {
+                let retained = (*failure).clone();
+                if self.observed.borrow().is_none() {
+                    *self.observed.borrow_mut() = Some(retained);
+                }
+                Err(Error::Observed { failure })
+            }
+            Err(source) => Err(source),
         }
     }
 
@@ -762,7 +1091,8 @@ impl Runner for CancellableRunner<'_> {
         if let Some(refusal) = self.sticky_refusal() {
             return Err(refusal);
         }
-        self.finish(self.runner.run_cancellable(arguments, self.cancellation)?)
+        *self.completed.borrow_mut() = None;
+        self.finish_result(self.runner.run_cancellable(arguments, self.cancellation))
     }
 
     #[inline]
@@ -770,11 +1100,27 @@ impl Runner for CancellableRunner<'_> {
         if let Some(refusal) = self.sticky_refusal() {
             return Err(refusal);
         }
-        self.finish(self.runner.run_with_index_cancellable(
+        *self.completed.borrow_mut() = None;
+        self.finish_result(self.runner.run_with_index_cancellable(
             index_file,
             arguments,
             self.cancellation,
-        )?)
+        ))
+    }
+
+    #[inline]
+    fn observe_completed(&self, cause: GitProjectionCause) {
+        if self.observed.borrow().is_some() {
+            return;
+        }
+        if let Some(evidence) = self.completed.borrow_mut().take() {
+            *self.observed.borrow_mut() = Some(evidence.refused(cause));
+        }
+    }
+
+    #[inline]
+    fn discard_completed(&self) {
+        *self.completed.borrow_mut() = None;
     }
 }
 
@@ -926,7 +1272,9 @@ impl ProcessRunner {
                         arguments: owned(arguments),
                         source: Box::new(source),
                     })? {
-                    ChildExecution::Completed(result) => complete_artifact(&result, arguments),
+                    ChildExecution::Completed(result) => {
+                        complete_artifact(&request, invocation, &result, arguments)
+                    }
                     ChildExecution::Cancelled(evidence) => Ok(CancellableGitExecution(
                         ChildExecution::Cancelled(GitCancellation::ProcessBacked {
                             invocation,
@@ -999,6 +1347,10 @@ fn output_artifact(text: &str, arguments: &[&str]) -> Result<RepositoryPath, Err
     })
 }
 
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "a bare process runner intentionally uses the no-evidence defaults; the invocation-bound wrapper owns projection state"
+)]
 impl Runner for ProcessRunner {
     #[inline]
     fn run(&self, arguments: &[&str]) -> Result<Completion, Error> {
@@ -1023,6 +1375,7 @@ impl Runner for ProcessRunner {
         self.artifact_root.as_ref().map_or_else(
             || {
                 self.run(arguments)
+                    .map(CompletedGit::unobserved)
                     .map(ChildExecution::Completed)
                     .map(CancellableGitExecution)
             },
@@ -1056,6 +1409,7 @@ impl Runner for ProcessRunner {
         self.artifact_root.as_ref().map_or_else(
             || {
                 self.run_with_index(index_file, arguments)
+                    .map(CompletedGit::unobserved)
                     .map(ChildExecution::Completed)
                     .map(CancellableGitExecution)
             },
@@ -1086,12 +1440,26 @@ fn git_invocation(index_file: Option<&Path>, arguments: &[&str]) -> GitInvocatio
 )]
 #[cfg(unix)]
 fn complete_artifact(
+    request: &ArtifactRequest,
+    invocation: GitInvocation,
     result: &ArtifactResult,
     arguments: &[&str],
 ) -> Result<CancellableGitExecution, Error> {
+    let evidence = CompletedGitEvidence {
+        invocation,
+        request: request.clone(),
+        child: result.child().clone(),
+        artifact_total_bytes: result.stdout().total_bytes(),
+    };
     let mut reader = result.stdout().reader();
-    read_complete_output(&mut reader, arguments)
-        .map(|output| complete_child(result.child(), output))
+    match read_complete_output(&mut reader, arguments) {
+        Err(source) => Err(Error::Observed {
+            failure: Box::new(evidence.refused(GitProjectionCause::Command {
+                source: Box::new(source),
+            })),
+        }),
+        Ok(output) => Ok(complete_child(result.child(), output, evidence)),
+    }
 }
 
 /// Projects one owned child and its proven-complete output.
@@ -1100,7 +1468,11 @@ fn complete_artifact(
     clippy::single_call_fn,
     reason = "one owned-process completion has one typed Git projection"
 )]
-fn complete_child(child: &ChildResult, output: String) -> CancellableGitExecution {
+fn complete_child(
+    child: &ChildResult,
+    output: String,
+    evidence: CompletedGitEvidence,
+) -> CancellableGitExecution {
     let completion = match child.completion {
         ProcessCompletion::Succeeded => Completion::Succeeded { stdout: output },
         ProcessCompletion::Failed {
@@ -1113,7 +1485,10 @@ fn complete_child(child: &ChildResult, output: String) -> CancellableGitExecutio
             exit: FailedExit::Signal { .. },
         } => Completion::Signalled,
     };
-    CancellableGitExecution(ChildExecution::Completed(completion))
+    CancellableGitExecution(ChildExecution::Completed(CompletedGit {
+        completion,
+        evidence: Some(evidence),
+    }))
 }
 
 /// Reads one complete output from the retained descriptor authority.
@@ -1191,10 +1566,16 @@ where
     let arguments: Vec<&str> = vector.iter().map(AsRef::as_ref).collect();
     match runner.run(&arguments)? {
         Completion::Succeeded { stdout } => Ok(trimmed(&stdout)),
-        completion @ (Completion::Refused { .. } | Completion::Signalled) => Err(Error::Failed {
-            arguments: owned(&arguments),
-            completion: completion.to_string(),
-        }),
+        completion @ (Completion::Refused { .. } | Completion::Signalled) => {
+            let source = Error::Failed {
+                arguments: owned(&arguments),
+                completion: completion.to_string(),
+            };
+            runner.observe_completed(GitProjectionCause::Command {
+                source: Box::new(source.clone()),
+            });
+            Err(source)
+        }
     }
 }
 
@@ -1217,10 +1598,16 @@ where
     match runner.run(&arguments)? {
         Completion::Succeeded { stdout } => Ok(Some(trimmed(&stdout))),
         Completion::Refused { .. } => Ok(None),
-        Completion::Signalled => Err(Error::Failed {
-            arguments: owned(&arguments),
-            completion: Completion::Signalled.to_string(),
-        }),
+        Completion::Signalled => {
+            let source = Error::Failed {
+                arguments: owned(&arguments),
+                completion: Completion::Signalled.to_string(),
+            };
+            runner.observe_completed(GitProjectionCause::Command {
+                source: Box::new(source.clone()),
+            });
+            Err(source)
+        }
     }
 }
 
@@ -1241,10 +1628,16 @@ where
     match runner.run(&arguments)? {
         Completion::Succeeded { stdout } => Ok(Some(stdout)),
         Completion::Refused { .. } => Ok(None),
-        Completion::Signalled => Err(Error::Failed {
-            arguments: owned(&arguments),
-            completion: Completion::Signalled.to_string(),
-        }),
+        Completion::Signalled => {
+            let source = Error::Failed {
+                arguments: owned(&arguments),
+                completion: Completion::Signalled.to_string(),
+            };
+            runner.observe_completed(GitProjectionCause::Command {
+                source: Box::new(source.clone()),
+            });
+            Err(source)
+        }
     }
 }
 
@@ -1779,7 +2172,10 @@ mod tests {
     }
 
     mod run_cancellable {
-        use super::super::{GitCancellation, GitCancellationFailure, GitInvocation, Runner};
+        use super::super::{
+            CancellableRunner, GitCancellation, GitCancellationFailure, GitCompletedFailure,
+            GitInvocation, GitProjectionCause, Runner, output,
+        };
         #[cfg(unix)]
         use super::super::{OUTPUT_LIMIT_BYTES, OwnedRootIdentity, ProcessRunner};
         use super::{Call, Completion, Error, Replay};
@@ -1790,9 +2186,9 @@ mod tests {
         #[cfg(unix)]
         use crate::model::repository::AbsolutePath;
         #[cfg(unix)]
-        use crate::model::task::MAX_CAPTURE_BYTES;
+        use crate::model::task::{FailedExit, MAX_CAPTURE_BYTES};
         #[cfg(unix)]
-        use crate::process::{ArtifactCause, Error as ProcessError};
+        use crate::process::{ArtifactCause, Completion as ChildCompletion, Error as ProcessError};
         use crate::process::{
             Cancellation, CancellationCause, CancellationSnapshot, ChildExecution,
             materialize_cancellation_poison,
@@ -1802,7 +2198,7 @@ mod tests {
         #[cfg(unix)]
         use core::error::Error as _;
         #[cfg(unix)]
-        use core::num::NonZeroI32;
+        use core::num::{NonZeroI32, NonZeroU8};
         #[cfg(unix)]
         use core::ptr;
         #[cfg(unix)]
@@ -2207,6 +2603,136 @@ mod tests {
                     stderr: "fixed git refusal".to_owned(),
                 })
             );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn retains_the_exact_completed_request_child_and_artifact_on_projection_failure() {
+            let linear = Linear::build().expect("the scenario must build");
+            let (_artifact_root, process) = configured_runner(&linear);
+            let cancellation = Cancellation::new();
+            let runner = CancellableRunner::new(&process, &cancellation);
+
+            let error = output(&runner, &["-c", "alias.refuse=!exit 23", "refuse"])
+                .expect_err("a required successful output must refuse non-zero exit");
+            let failure = runner
+                .completed_failure()
+                .expect("the completed child must stay paired with the refusal");
+
+            assert_eq!(
+                failure.arguments(),
+                ["-c", "alias.refuse=!exit 23", "refuse"]
+            );
+            assert!(failure.index_file().is_none());
+            assert_eq!(failure.request().child().program, "git");
+            assert_eq!(
+                failure
+                    .request()
+                    .child()
+                    .arguments
+                    .last()
+                    .map(String::as_str),
+                Some("refuse")
+            );
+            assert_eq!(
+                failure.child().completion,
+                ChildCompletion::Failed {
+                    exit: FailedExit::Code {
+                        code: NonZeroU8::new(23).expect("the fixture code is non-zero")
+                    }
+                }
+            );
+            assert_eq!(failure.artifact_total_bytes(), 0);
+            assert!(matches!(
+                failure.projection_cause(),
+                GitProjectionCause::Command { .. }
+            ));
+            assert_eq!(failure.projection_cause().class(), FailureClass::Tooling);
+            assert_eq!(failure.projection_cause().name(), "command");
+            assert_eq!(failure.projection_cause().to_string(), error.to_string());
+            assert!(failure.source().is_some());
+            let observed = Error::Observed {
+                failure: Box::new(failure.clone()),
+            };
+            assert_eq!(observed.clone(), observed);
+            assert_eq!(observed.to_string(), failure.to_string());
+            assert!(observed.source().is_some());
+            assert_eq!(error.class(), FailureClass::Tooling);
+
+            for (cause, class, name, detail) in [
+                (
+                    GitProjectionCause::Snapshot {
+                        class: FailureClass::Repository,
+                        detail: "snapshot detail".to_owned(),
+                    },
+                    FailureClass::Repository,
+                    "snapshot",
+                    "snapshot detail",
+                ),
+                (
+                    GitProjectionCause::Resolve {
+                        class: FailureClass::Selector,
+                        detail: "resolve detail".to_owned(),
+                    },
+                    FailureClass::Selector,
+                    "resolve",
+                    "resolve detail",
+                ),
+                (
+                    GitProjectionCause::Normalize {
+                        class: FailureClass::Tooling,
+                        detail: "normalize detail".to_owned(),
+                    },
+                    FailureClass::Tooling,
+                    "normalize",
+                    "normalize detail",
+                ),
+                (
+                    GitProjectionCause::SourceRead {
+                        class: FailureClass::Tooling,
+                        detail: "source detail".to_owned(),
+                    },
+                    FailureClass::Tooling,
+                    "source_read",
+                    "source detail",
+                ),
+            ] {
+                assert_eq!(cause.class(), class);
+                assert_eq!(cause.name(), name);
+                assert_eq!(cause.to_string(), detail);
+                let projected = GitCompletedFailure {
+                    cause,
+                    ..failure.clone()
+                };
+                assert!(projected.source().is_none());
+                assert!(projected.to_string().contains(detail));
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn retains_a_completed_artifact_when_utf8_projection_refuses() {
+            let linear = Linear::build().expect("the scenario must build");
+            let (_artifact_root, process) = configured_runner(&linear);
+            let cancellation = Cancellation::new();
+            let runner = CancellableRunner::new(&process, &cancellation);
+
+            let error = runner
+                .run(&["-c", "alias.invalid=!printf '\\377'", "invalid"])
+                .expect_err("invalid UTF-8 must refuse after the child completes");
+            let failure = runner
+                .completed_failure()
+                .expect("the descriptor projection must retain its completed child");
+
+            assert!(matches!(error, Error::Observed { .. }));
+            assert!(matches!(
+                failure.projection_cause(),
+                GitProjectionCause::Command {
+                    source
+                } if matches!(source.as_ref(), Error::Encoding { .. })
+            ));
+            assert_eq!(failure.child().completion, ChildCompletion::Succeeded);
+            assert_eq!(failure.artifact_total_bytes(), 1);
         }
 
         #[cfg(unix)]

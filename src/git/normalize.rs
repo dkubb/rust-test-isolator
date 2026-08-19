@@ -49,7 +49,7 @@
 )]
 
 use crate::failure::FailureClass;
-use crate::git::command::{self, Runner, output};
+use crate::git::command::{self, GitProjectionCause, Runner, output};
 use crate::git::resolve::{self, after_tree, dispatch, snapshot_tree};
 use crate::git::snapshot::RecordedInputs;
 use crate::model::repository::{ObjectId, RepositoryPath};
@@ -267,11 +267,26 @@ pub fn resolved_change(
     selector: &Selector,
     inputs: RecordedInputs,
 ) -> Result<ResolvedChange, Error> {
-    let rule = dispatch(runner, selector, inputs)?;
-    let before = snapshot_tree(rule.before());
-    let after = after_tree(rule.after());
-    let changes = diff_trees(runner, before, after)?;
-    normalized_change(selector.clone(), rule, changes)
+    let result = (|| {
+        let rule = dispatch(runner, selector, inputs)?;
+        let before = snapshot_tree(rule.before());
+        let after = after_tree(rule.after());
+        let changes = diff_trees(runner, before, after)?;
+        normalized_change(selector.clone(), rule, changes)
+    })();
+    observed(runner, result)
+}
+
+/// Retains one diff-normalization projection refusal against the exact most
+/// recent completed Git child while preserving the typed normalization error.
+fn observed<Value>(runner: &dyn Runner, result: Result<Value, Error>) -> Result<Value, Error> {
+    if let Err(source) = &result {
+        runner.observe_completed(GitProjectionCause::Normalize {
+            class: source.class(),
+            detail: source.to_string(),
+        });
+    }
+    result
 }
 
 /// Composes a normalized change after its selector has dispatched.

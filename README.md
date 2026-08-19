@@ -177,6 +177,11 @@ Nextest list observations remain attached through inventory parsing and exact
 selection comparison. Cargo-mutants execution observations likewise remain
 attached through outcome parsing and total accounting, so either post-child
 refusal is an observed failed task rather than an observation-free refusal.
+Completed Git children also remain attached through command, snapshot,
+resolution, normalization, and source-read projection; a source path is absent
+only after a successful exact-path tree listing proves absence. Completed
+cargo-mutants initial, global, and target listings retain their exact bounded
+artifact through exit, parse, and selection-projection refusals.
 
 The V7 summary retains V4's execution, postflight, cleanup, and termination
 independently. Execution or report collection can be refused while postflight

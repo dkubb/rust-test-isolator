@@ -15,7 +15,7 @@ use crate::adapters::nextest;
 use crate::contracts::selection::{self, IGNORE_DEFAULT_FILTER};
 use crate::coverage::TargetSpan;
 use crate::failure::FailureClass;
-use crate::git::blob::TreeSources;
+use crate::git::blob::{self, TreeSources};
 use crate::model::contract::TestId;
 use crate::model::function::{FunctionKey, Identifier, PackageName, TargetFunction};
 use crate::model::mutation::MutationCandidate;
@@ -123,6 +123,89 @@ pub struct ListingCancellation {
     /// The sole process-owned streamed cancellation evidence.
     evidence: Arc<ArtifactCancellation>,
 }
+
+/// Exact evidence from one completed listing whose later projection refused.
+///
+/// Construction stays inside this adapter so callers cannot pair a request,
+/// completed artifact, listing phase, and later cause that did not arise from
+/// the same acquisition path. Clones share the original affine artifact
+/// result, including its retained complete-output reader.
+#[derive(Debug, Clone)]
+pub struct CompletedListingRefusal {
+    /// The deterministic listing phase that completed.
+    kind: ListingKind,
+    /// The exact root-bound request admitted to the child boundary.
+    request: Box<ArtifactRequest>,
+    /// The original bounded result and complete-output capability.
+    result: Arc<ArtifactResult>,
+    /// The refusal reached only after the child completed.
+    source: Box<Error>,
+}
+
+impl CompletedListingRefusal {
+    /// Binds one post-completion refusal to the child that enabled it.
+    fn new(
+        kind: ListingKind,
+        request: ArtifactRequest,
+        result: Arc<ArtifactResult>,
+        source: Error,
+    ) -> Self {
+        Self {
+            kind,
+            request: Box::new(request),
+            result,
+            source: Box::new(source),
+        }
+    }
+
+    /// The exact listing phase that owned the completed child.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn kind(&self) -> ListingKind {
+        self.kind
+    }
+
+    /// The exact root-bound request admitted to the listing boundary.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn request(&self) -> &ArtifactRequest {
+        &self.request
+    }
+
+    /// The original bounded child and complete-output artifact.
+    #[inline]
+    #[must_use]
+    pub(crate) fn result(&self) -> &ArtifactResult {
+        &self.result
+    }
+
+    /// The later refusal reached after the listing child completed.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn source(&self) -> &Error {
+        &self.source
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "inequality is exactly request, cause, and shared completion identity"
+)]
+impl PartialEq for CompletedListingRefusal {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.request == other.request
+            && self.source == other.source
+            && Arc::ptr_eq(&self.result, &other.result)
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the marker methods add no behavior to completed-listing identity"
+)]
+impl Eq for CompletedListingRefusal {}
 
 /// One constructively paired mutation-listing cancellation state.
 pub(crate) enum ListingCancellationState<'evidence> {
@@ -276,6 +359,11 @@ pub enum Error {
         /// The typed cause and shared affine artifact evidence.
         failure: ListingCancellation,
     },
+    /// A completed listing reached a later refusal with exact evidence.
+    CompletedListing {
+        /// The exact completed request, result, phase, and later cause.
+        failure: CompletedListingRefusal,
+    },
     /// One candidate mapped to more than one target.
     Ambiguous {
         /// The candidate's exact cargo-mutants identity.
@@ -370,6 +458,11 @@ pub enum Error {
         /// The missing repository-relative path.
         path: RepositoryPath,
     },
+    /// The captured after-tree source could not be read from Git.
+    SourceRead {
+        /// The exact Git source-read refusal.
+        source: blob::Error,
+    },
     /// One target span could not be derived from captured bytes.
     Target {
         /// The target's structured identity.
@@ -407,6 +500,7 @@ impl Error {
     /// The broad failure class this exact refusal belongs to.
     pub(crate) const fn class(&self) -> FailureClass {
         match self {
+            Self::CompletedListing { failure } => failure.source().class(),
             Self::ObservedOutcome { source, .. } => source.class(),
             Self::ContractSelection { .. }
             | Self::DuplicateSelection { .. }
@@ -418,6 +512,7 @@ impl Error {
             | Self::Target { .. }
             | Self::Unattributed { .. }
             | Self::UnrequestedTarget { .. } => FailureClass::Discovery,
+            Self::SourceRead { source } => source.class(),
             Self::ArtifactBudget { .. }
             | Self::ArtifactPath { .. }
             | Self::InvalidTopology { .. }
@@ -439,6 +534,9 @@ impl Error {
     fn observation(&self) -> Option<Observation> {
         match self {
             Self::Cancelled { failure } => failure.child().map(listing_child_observation),
+            Self::CompletedListing { failure } => {
+                Some(failure.result().child().observation.clone())
+            }
             Self::ObservedOutcome { observation, .. } | Self::Failed { observation, .. } => {
                 Some((**observation).clone())
             }
@@ -465,6 +563,7 @@ impl Error {
             | Self::Process { .. }
             | Self::Projection { .. }
             | Self::Source { .. }
+            | Self::SourceRead { .. }
             | Self::Target { .. }
             | Self::TargetProjection { .. }
             | Self::Unattributed { .. }
@@ -505,6 +604,7 @@ impl fmt::Display for Error {
                 failure.request().child().rendered(),
                 failure.cause()
             ),
+            Self::CompletedListing { failure } => write!(f, "{}", failure.source()),
             Self::DuplicateSelection { candidate } => {
                 write!(f, "cargo-mutants candidate `{candidate}` is selected twice")
             }
@@ -547,6 +647,7 @@ impl fmt::Display for Error {
             Self::Source { path } => {
                 write!(f, "captured after tree has no UTF-8 source for {path}")
             }
+            Self::SourceRead { source } => write!(f, "{source}"),
             Self::Target { function, detail } => {
                 write!(
                     f,
@@ -586,8 +687,10 @@ impl error::Error for Error {
     #[inline]
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
+            Self::CompletedListing { failure } => Some(failure.source()),
             Self::ObservedOutcome { source, .. } => Some(source),
             Self::Process { source } => Some(source),
+            Self::SourceRead { source } => Some(source),
             Self::Ambiguous { .. }
             | Self::ArtifactBudget { .. }
             | Self::ArtifactPath { .. }
@@ -757,12 +860,13 @@ impl ListingArtifact {
 }
 
 /// One successful exact listing with its complete child evidence.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Listing {
     artifact: ListingArtifact,
     candidates: Vec<Candidate>,
+    completed: Arc<ArtifactResult>,
+    kind: ListingKind,
     request: ArtifactRequest,
-    result: ChildResult,
 }
 
 impl Listing {
@@ -790,10 +894,36 @@ impl Listing {
     /// The complete successful child result.
     #[inline]
     #[must_use]
-    pub const fn result(&self) -> &ChildResult {
-        &self.result
+    pub fn result(&self) -> &ChildResult {
+        self.completed.child()
+    }
+
+    /// Attaches one later projection refusal to this completed listing.
+    fn refusal_parts(&self) -> (ListingKind, ArtifactRequest, Arc<ArtifactResult>) {
+        (self.kind, self.request.clone(), Arc::clone(&self.completed))
     }
 }
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the retained file capability has no semantic equality beyond its proven projections"
+)]
+impl PartialEq for Listing {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.artifact == other.artifact
+            && self.candidates == other.candidates
+            && self.kind == other.kind
+            && self.request == other.request
+            && self.result() == other.result()
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the marker methods add no behavior to listing equality"
+)]
+impl Eq for Listing {}
 
 /// One listing whose candidates each map to exactly one target.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1958,6 +2088,7 @@ pub fn attribute(
             Entry::Vacant(entry) => {
                 let source = snapshot
                     .after_source(path)
+                    .map_err(|source| Error::SourceRead { source })?
                     .ok_or_else(|| Error::Source { path: path.clone() })?;
                 entry.insert(source)
             }
@@ -2278,9 +2409,13 @@ fn prove_selection_with_cancellation(
         .map(|candidate| (candidate.name(), candidate))
         .collect::<BTreeMap<_, _>>();
     if projected.len() != proof.candidates().len() || intended != projected {
-        return Err(Error::Projection {
+        let (kind, request, result) = proof.refusal_parts();
+        let source = Error::Projection {
             intended: Box::new(attributed),
             proof: Box::new(proof),
+        };
+        return Err(Error::CompletedListing {
+            failure: CompletedListingRefusal::new(kind, request, result, source),
         });
     }
     Ok(Selection {
@@ -2400,10 +2535,14 @@ fn prove_targets_with_cancellation(
             .map(|candidate| (candidate.name(), candidate))
             .collect::<BTreeMap<_, _>>();
         if projected.len() != proof.candidates().len() || intended != projected {
-            return Err(Error::TargetProjection {
+            let (kind, request, result) = proof.refusal_parts();
+            let cause = Error::TargetProjection {
                 intended: names.into_boxed_slice(),
                 proof: Box::new(proof),
                 target: Box::new(target.key().clone()),
+            };
+            return Err(Error::CompletedListing {
+                failure: CompletedListingRefusal::new(kind, request, result, cause),
             });
         }
         proven.push(TargetSelection {
@@ -2541,7 +2680,7 @@ fn acquire_with_cancellation(
         .execute_listing_cancellable(&request, cancellation)
         .map_err(|source| Error::Process { source })?;
     let result = match execution {
-        ChildExecution::Completed(result) => result,
+        ChildExecution::Completed(result) => Arc::new(result),
         ChildExecution::Cancelled(cancelled) => {
             return Err(Error::Cancelled {
                 failure: ListingCancellation::new(kind, cancelled, cancellation.snapshot()),
@@ -2549,21 +2688,32 @@ fn acquire_with_cancellation(
         }
     };
     if let Completion::Failed { exit } = result.child().completion {
-        return Err(Error::Failed {
+        let source = Error::Failed {
             exit,
             observation: Box::new(result.child().observation.clone()),
-            request: Box::new(request),
+            request: Box::new(request.clone()),
+        };
+        return Err(Error::CompletedListing {
+            failure: CompletedListingRefusal::new(kind, request, result, source),
         });
     }
-    let candidates = parse_reader(result.stdout().reader())?;
+    let candidates = match parse_reader(result.stdout().reader()) {
+        Ok(candidates) => candidates,
+        Err(source) => {
+            return Err(Error::CompletedListing {
+                failure: CompletedListingRefusal::new(kind, request, result, source),
+            });
+        }
+    };
     Ok(Listing {
         artifact: ListingArtifact {
             path: request.stdout().clone(),
             total_bytes: result.stdout().total_bytes(),
         },
         candidates,
+        completed: Arc::clone(&result),
+        kind,
         request,
-        result: result.child().clone(),
     })
 }
 
@@ -3693,7 +3843,7 @@ mod tests {
             Self::with_completion(output, "", None)
         }
 
-        fn failed(output: &str, stderr: &str, exit: NonZeroU8) -> Self {
+        pub(super) fn failed(output: &str, stderr: &str, exit: NonZeroU8) -> Self {
             Self::with_completion(output, stderr, Some(exit))
         }
 
@@ -3933,14 +4083,20 @@ mod tests {
         (owned, executor)
     }
 
+    #[expect(
+        clippy::panic,
+        reason = "listing tests reject every unexpected completed-evidence variant"
+    )]
     mod list {
         use super::{Fake, JSON, MutationError, RefusingFake, list};
+        use crate::failure::FailureClass;
         use crate::model::repository::AbsolutePath;
         use crate::model::task::{FailedExit, MAX_CAPTURE_BYTES};
         use crate::process::{
-            ArtifactCause, ChildRequest, Error as ProcessError, ProcessArtifactExecutor,
-            StdoutCapture,
+            ArtifactCause, ArtifactRequest, ChildRequest, Error as ProcessError,
+            ProcessArtifactExecutor, StdoutCapture,
         };
+        use core::error::Error as _;
         use core::num::{NonZeroU8, NonZeroU64};
         use std::env;
         use std::fs;
@@ -3957,6 +4113,77 @@ mod tests {
                 environment: Vec::new(),
                 stdout_capture: StdoutCapture::Diagnostic,
             }
+        }
+
+        fn completed_parse_failure() -> super::super::CompletedListingRefusal {
+            let error = list(&Fake::new("{"), PathBuf::from("/workspace").as_path())
+                .expect_err("the malformed completed listing must refuse");
+            let MutationError::CompletedListing { failure } = error else {
+                panic!("the parse refusal must retain completed listing evidence");
+            };
+            failure
+        }
+
+        #[test]
+        fn completed_listing_identity_compares_every_bound_component() {
+            let failure = completed_parse_failure();
+            assert_eq!(failure, failure.clone());
+
+            let mut changed_kind = failure.clone();
+            changed_kind.kind = super::super::ListingKind::Global;
+            assert_ne!(failure, changed_kind);
+
+            let mut changed_request = failure.clone();
+            let mut child = failure.request().child().clone();
+            child.directory = PathBuf::from("/other-workspace");
+            *changed_request.request = ArtifactRequest::new(
+                child,
+                failure.request().stdout().clone(),
+                failure.request().limit(),
+            );
+            assert_ne!(failure, changed_request);
+
+            let mut changed_source = failure.clone();
+            *changed_source.source = MutationError::Parse {
+                detail: "another schema refusal".to_owned(),
+            };
+            assert_ne!(failure, changed_source);
+
+            let mut changed_result = failure.clone();
+            changed_result.result = completed_parse_failure().result;
+            assert_ne!(failure, changed_result);
+        }
+
+        #[test]
+        fn listing_equality_compares_every_proven_projection() {
+            let listing = super::listed();
+            assert_eq!(listing, listing.clone());
+            assert_ne!(listing, super::listed());
+
+            let mut changed_candidates = listing.clone();
+            changed_candidates.candidates.clear();
+            assert_ne!(listing, changed_candidates);
+
+            let mut changed_kind = listing.clone();
+            changed_kind.kind = super::super::ListingKind::Global;
+            assert_ne!(listing, changed_kind);
+
+            let mut changed_request = listing.clone();
+            let mut child = listing.request().child().clone();
+            child.directory = PathBuf::from("/other-workspace");
+            changed_request.request = ArtifactRequest::new(
+                child,
+                listing.request().stdout().clone(),
+                listing.request().limit(),
+            );
+            assert_ne!(listing, changed_request);
+
+            let mut changed_result = listing.clone();
+            changed_result.completed =
+                list(&Fake::new("[]"), PathBuf::from("/workspace").as_path())
+                    .expect("the alternate listing must complete")
+                    .completed;
+            assert_ne!(listing, changed_result);
         }
 
         #[test]
@@ -4246,22 +4473,30 @@ mod tests {
                 .clone();
             assert_eq!(expected_request.child(), &request);
 
-            assert!(matches!(result, Err(MutationError::Failed { .. })));
-            let Err(MutationError::Failed {
+            let Err(MutationError::CompletedListing { failure }) = result else {
+                return;
+            };
+            let MutationError::Failed {
                 exit: found_exit,
                 observation,
                 request: found_request,
-            }) = result
+            } = failure.source()
             else {
-                return;
+                panic!("the completed listing cause must be a failed exit");
             };
-            let command = observation
+            let command = failure
+                .result()
+                .child()
+                .observation
                 .command()
                 .expect("the physical listing command must be retained");
-            assert_eq!(found_exit, exit);
+            assert_eq!(failure.kind(), super::super::ListingKind::Initial);
+            assert_eq!(*found_exit, exit);
+            assert_eq!(failure.request(), &expected_request);
             assert_eq!(found_request.as_ref(), &expected_request);
             assert_eq!(observation.stdout().retained(), "out");
             assert_eq!(observation.stderr().retained(), "err");
+            assert_eq!(failure.result().child().observation, **observation);
             assert_eq!(command.program(), "sh");
             assert_eq!(
                 command.arguments(),
@@ -4295,12 +4530,81 @@ mod tests {
 
             let result = list(&executor, PathBuf::from("/workspace").as_path());
 
+            let error = result.expect_err("the completed malformed listing must refuse");
+            let MutationError::CompletedListing { failure } = error else {
+                panic!("the malformed listing must retain its completed child");
+            };
+            assert_eq!(failure.kind(), super::super::ListingKind::Initial);
             assert_eq!(
-                result,
-                Err(MutationError::Parse {
-                    detail: "invalid type: map, expected a sequence at line 1 column 1".to_owned(),
-                })
+                failure.request().child().directory,
+                PathBuf::from("/workspace")
             );
+            assert_eq!(failure.result().stdout().total_bytes(), 1);
+            assert_eq!(
+                failure.source(),
+                &MutationError::Parse {
+                    detail: "invalid type: map, expected a sequence at line 1 column 1".to_owned(),
+                }
+            );
+        }
+
+        #[test]
+        fn retains_parse_refusals_for_every_completed_listing_phase() {
+            let cases = [
+                super::super::ListingKind::Initial,
+                super::super::ListingKind::Global,
+                super::super::ListingKind::Target { index: 7 },
+            ];
+
+            for kind in cases {
+                let executor = Fake::new("{");
+                let expected = child();
+                let error = super::super::acquire(&executor, expected.clone(), kind)
+                    .expect_err("the malformed completed listing must refuse");
+                let MutationError::CompletedListing { failure } = error else {
+                    panic!("the parse refusal must retain completed listing evidence");
+                };
+
+                assert_eq!(failure.kind(), kind);
+                assert_eq!(failure.request().child(), &expected);
+                assert_eq!(failure.result().stdout().total_bytes(), 1);
+                assert!(matches!(failure.source(), MutationError::Parse { .. }));
+            }
+        }
+
+        #[test]
+        fn retains_a_completed_listing_for_candidate_model_projection() {
+            let malformed = JSON.replacen(r#""package":"alpha""#, r#""package":"1alpha""#, 1);
+            let executor = Fake::new(&malformed);
+
+            let error = list(&executor, PathBuf::from("/workspace").as_path())
+                .expect_err("the invalid candidate must refuse after listing completion");
+            assert_eq!(error.class(), FailureClass::Discovery);
+            assert_eq!(
+                error
+                    .observation()
+                    .expect("the completed child observation must remain")
+                    .stdout()
+                    .retained(),
+                malformed
+            );
+            assert_eq!(
+                error
+                    .source()
+                    .expect("the later candidate refusal must remain exposed")
+                    .to_string(),
+                error.to_string()
+            );
+            let MutationError::CompletedListing { failure } = error else {
+                panic!("the candidate refusal must retain completed listing evidence");
+            };
+
+            assert_eq!(failure.kind(), super::super::ListingKind::Initial);
+            assert_eq!(
+                failure.result().stdout().total_bytes(),
+                u64::try_from(malformed.len()).expect("the fixture length must fit")
+            );
+            assert!(matches!(failure.source(), MutationError::Candidate { .. }));
         }
     }
 
@@ -4600,10 +4904,17 @@ mod tests {
         reason = "the source fixture intentionally retains the cancellable defaults"
     )]
     impl Runner for Captured {
-        fn run(&self, _arguments: &[&str]) -> Result<GitCompletion, GitError> {
-            Ok(GitCompletion::Succeeded {
-                stdout: SOURCE.to_owned(),
-            })
+        fn run(&self, arguments: &[&str]) -> Result<GitCompletion, GitError> {
+            let stdout = if arguments.first() == Some(&"ls-tree") {
+                let path = arguments
+                    .last()
+                    .and_then(|argument| argument.strip_prefix(":(top,literal)"))
+                    .expect("the exact-path listing must carry a root-relative literal path");
+                format!("100644 blob {}\t{path}\0", tree())
+            } else {
+                SOURCE.to_owned()
+            };
+            Ok(GitCompletion::Succeeded { stdout })
         }
 
         fn run_with_index(
@@ -4623,11 +4934,17 @@ mod tests {
         reason = "the source fixture intentionally retains the cancellable defaults"
     )]
     impl Runner for Missing {
-        fn run(&self, _arguments: &[&str]) -> Result<GitCompletion, GitError> {
-            Ok(GitCompletion::Refused {
-                code: NonZeroI32::new(128).expect("the exit must be non-zero"),
-                stderr: "missing".to_owned(),
-            })
+        fn run(&self, arguments: &[&str]) -> Result<GitCompletion, GitError> {
+            if arguments.first() == Some(&"ls-tree") {
+                Ok(GitCompletion::Succeeded {
+                    stdout: String::new(),
+                })
+            } else {
+                Ok(GitCompletion::Refused {
+                    code: NonZeroI32::new(128).expect("the exit must be non-zero"),
+                    stderr: "missing".to_owned(),
+                })
+            }
         }
 
         fn run_with_index(
@@ -4816,6 +5133,10 @@ mod tests {
         Ok(request.child().clone())
     }
 
+    #[expect(
+        clippy::panic,
+        reason = "acquisition tests reject every unexpected completed-evidence variant"
+    )]
     mod acquire_selections {
         use super::{
             ATTRIBUTION_JSON, Captured, Fake, MutationError, execution_request_at, target,
@@ -5074,23 +5395,34 @@ mod tests {
                 let requests = executor.requests.borrow();
                 assert_eq!(requests.len(), failure_ordinal + 1);
                 let error = result.expect_err("the configured listing must fail");
-                assert!(matches!(error, MutationError::Failed { .. }));
-                if let MutationError::Failed {
+                let MutationError::CompletedListing { failure } = error else {
+                    panic!("the failed listing must retain completed evidence");
+                };
+                let MutationError::Failed {
                     exit,
                     observation,
                     request,
-                } = error
-                {
-                    assert_eq!(exit, FailedExit::Code { code });
-                    assert_eq!(
-                        request.as_ref(),
-                        requests
-                            .get(failure_ordinal)
-                            .expect("the failing request must remain")
-                    );
-                    assert_eq!(observation.stdout().retained(), ATTRIBUTION_JSON);
-                    assert_eq!(observation.stderr().retained(), "stopped");
-                }
+                } = failure.source()
+                else {
+                    panic!("the completed listing cause must be a failed exit");
+                };
+                let expected_kind = match failure_ordinal {
+                    0 => super::super::ListingKind::Initial,
+                    1 => super::super::ListingKind::Global,
+                    _ => super::super::ListingKind::Target { index: 0 },
+                };
+                assert_eq!(failure.kind(), expected_kind);
+                assert_eq!(*exit, FailedExit::Code { code });
+                assert_eq!(
+                    request.as_ref(),
+                    requests
+                        .get(failure_ordinal)
+                        .expect("the failing request must remain")
+                );
+                assert_eq!(failure.request(), request.as_ref());
+                assert_eq!(observation.stdout().retained(), ATTRIBUTION_JSON);
+                assert_eq!(observation.stderr().retained(), "stopped");
+                assert_eq!(failure.result().child().observation, **observation);
                 for (ordinal, path) in expected_paths.iter().enumerate() {
                     assert_eq!(
                         executor.owned.path().join(path).exists(),
@@ -5182,6 +5514,129 @@ mod tests {
         }
     }
 
+    mod completed_listing_refusals {
+        use crate::adapters::mutation::tests::{
+            Fake, JSON, attributed_on, configuration, selection_on, target,
+        };
+        use crate::adapters::mutation::{
+            Error as MutationError, ListingKind, list_with, prove_selection_with,
+            prove_targets_with,
+        };
+        use crate::failure::FailureClass;
+        use crate::model::task::FailedExit;
+        use crate::process::Completion;
+        use core::error::Error as _;
+        use core::num::NonZeroU8;
+        use proptest::prelude::*;
+        use std::path::PathBuf;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4))]
+
+            #[test]
+            fn retains_every_post_completion_class_for_generated_workspaces(
+                segment in "[a-z][a-z0-9]{0,7}"
+            ) {
+                let directory = PathBuf::from(format!("/workspace/{segment}"));
+                for class in ["failed", "parse", "projection", "target-projection"] {
+                    let (observed, expected_kind) = match class {
+                        "failed" => (
+                            list_with(
+                                &Fake::failed(
+                                    "out",
+                                    "err",
+                                    NonZeroU8::new(2).expect("the exit must be non-zero"),
+                                ),
+                                &directory,
+                                &configuration(),
+                            )
+                            .map(|_listing| ()),
+                            ListingKind::Initial,
+                        ),
+                        "parse" => (
+                            list_with(&Fake::new("{"), &directory, &configuration())
+                                .map(|_listing| ()),
+                            ListingKind::Initial,
+                        ),
+                        "projection" => (
+                            prove_selection_with(
+                                &Fake::new(JSON),
+                                &directory,
+                                attributed_on(&directory),
+                                &configuration(),
+                            )
+                            .map(|_selection| ()),
+                            ListingKind::Global,
+                        ),
+                        _ => (
+                            prove_targets_with(
+                                &Fake::new(JSON),
+                                &directory,
+                                selection_on(&directory),
+                                &[target("double_until")],
+                                &configuration(),
+                            )
+                            .map(|_selections| ()),
+                            ListingKind::Target { index: 0 },
+                        ),
+                    };
+                    let error = match observed {
+                        Err(error) => error,
+                        result => {
+                            prop_assert!(false, "{class} returned {result:?}");
+                            continue;
+                        }
+                    };
+                    prop_assert_eq!(error.class(), FailureClass::Tooling);
+                    prop_assert!(error.observation().is_some());
+                    prop_assert!(!error.to_string().is_empty());
+                    prop_assert!(error.source().is_some());
+                    let MutationError::CompletedListing { failure } = error else {
+                        prop_assert!(false, "{class} lost completed-listing evidence");
+                        continue;
+                    };
+                    let source_matches = match (class, failure.source()) {
+                        (
+                            "failed",
+                            MutationError::Failed {
+                                exit: FailedExit::Code { code },
+                                ..
+                            },
+                        ) => code.get() == 2,
+                        ("parse", MutationError::Parse { .. })
+                        | ("projection", MutationError::Projection { .. })
+                        | (
+                            "target-projection",
+                            MutationError::TargetProjection { .. },
+                        ) => true,
+                        _ => false,
+                    };
+
+                    prop_assert_eq!(failure.kind(), expected_kind);
+                    prop_assert_eq!(&failure.request().child().directory, &directory);
+                    prop_assert_eq!(
+                        failure.result().stdout().path(),
+                        failure.request().stdout().path()
+                    );
+                    prop_assert_eq!(
+                        failure.result().child().completion,
+                        if class == "failed" {
+                            Completion::Failed {
+                                exit: FailedExit::Code {
+                                    code: NonZeroU8::new(2)
+                                        .expect("the exit must be non-zero"),
+                                },
+                            }
+                        } else {
+                            Completion::Succeeded
+                        }
+                    );
+                    prop_assert!(source_matches, "wrong retained cause for {class}");
+                }
+            }
+        }
+    }
+
     fn contracts(targets: &[TargetFunction]) -> ContractMap {
         let inventory = parse_inventory(
             INVENTORY,
@@ -5257,10 +5712,38 @@ mod tests {
             ATTRIBUTION_JSON, Candidate, Captured, Missing, MutationError, SOURCE, attribute,
             listed, raw_candidate, target, target_with_span, tree,
         };
+        use crate::failure::FailureClass;
         use crate::git::blob::TreeSources;
+        use crate::git::command::{Completion as GitCompletion, Error as GitError, Runner};
+        use core::error::Error as _;
         use core::slice::from_ref;
+        use std::path::Path;
 
         type CandidateChange = fn(&mut super::super::RawCandidate);
+
+        #[derive(Debug)]
+        struct RefusingSource;
+
+        #[expect(
+            clippy::missing_trait_methods,
+            reason = "the source fixture intentionally retains the cancellable defaults"
+        )]
+        impl Runner for RefusingSource {
+            fn run(&self, arguments: &[&str]) -> Result<GitCompletion, GitError> {
+                Err(GitError::Spawn {
+                    arguments: arguments.iter().map(ToString::to_string).collect(),
+                    detail: "source unavailable".to_owned(),
+                })
+            }
+
+            fn run_with_index(
+                &self,
+                _index_file: &Path,
+                arguments: &[&str],
+            ) -> Result<GitCompletion, GitError> {
+                self.run(arguments)
+            }
+        }
 
         #[test]
         fn retains_one_to_one_attribution_and_provenance() {
@@ -5374,6 +5857,26 @@ mod tests {
         }
 
         #[test]
+        fn retains_a_git_source_read_refusal_instead_of_claiming_absence() {
+            let git = RefusingSource;
+            let snapshot = TreeSources::new(&git, tree(), tree());
+            let requested = target("double_until");
+
+            let error = attribute(listed(), from_ref(&requested), &snapshot)
+                .expect_err("the refused Git source read must remain distinct from absence");
+            let rendered = error.to_string();
+            let exposed = error
+                .source()
+                .expect("the exact Git source-read error must remain exposed")
+                .to_string();
+
+            assert_eq!(error.class(), FailureClass::Tooling);
+            assert_eq!(rendered, exposed);
+            assert!(rendered.contains("source unavailable"));
+            assert!(matches!(error, MutationError::SourceRead { .. }));
+        }
+
+        #[test]
         fn refuses_a_target_span_outside_captured_source() {
             let git = Captured;
             let snapshot = TreeSources::new(&git, tree(), tree());
@@ -5466,7 +5969,12 @@ mod tests {
 
             let result = prove_selection(&executor, Path::new("/workspace"), attributed());
 
-            assert!(matches!(result, Err(MutationError::Projection { .. })));
+            assert!(matches!(
+                result,
+                Err(MutationError::CompletedListing { failure })
+                    if failure.kind() == super::super::ListingKind::Global
+                        && matches!(failure.source(), MutationError::Projection { .. })
+            ));
         }
 
         #[test]
@@ -5617,13 +6125,15 @@ mod tests {
 
             assert!(matches!(
                 result,
-                Err(MutationError::TargetProjection {
-                    intended,
-                    target,
-                    ..
-                }) if intended.as_ref()
-                    == ["alpha/src/lib.rs:2:5: replace double_until -> u64 with 0"]
-                    && target.qualified() == "double_until"
+                Err(MutationError::CompletedListing { failure })
+                    if failure.kind() == super::super::ListingKind::Target { index: 0 }
+                        && matches!(
+                            failure.source(),
+                            MutationError::TargetProjection { intended, target, .. }
+                                if intended.as_ref()
+                                    == ["alpha/src/lib.rs:2:5: replace double_until -> u64 with 0"]
+                                    && target.qualified() == "double_until"
+                        )
             ));
         }
 
@@ -9923,9 +10433,14 @@ mod proptests {
                         "unrequested" => {
                             matches!(observed, Err(MutationError::UnrequestedTarget { .. }))
                         }
-                        "projection" => {
-                            matches!(observed, Err(MutationError::TargetProjection { .. }))
-                        }
+                        "projection" => matches!(
+                            observed,
+                            Err(MutationError::CompletedListing { failure })
+                                if matches!(
+                                    failure.source(),
+                                    MutationError::TargetProjection { .. }
+                                )
+                        ),
                         _ => false,
                     };
 

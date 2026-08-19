@@ -91,6 +91,11 @@ use std::collections::BTreeMap;
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
+    /// One source side could not be read from its authoritative snapshot.
+    SourceRead {
+        /// The exact source-boundary refusal.
+        source: SourceReadError,
+    },
     /// A change's current side did not classify.
     Classify {
         /// The underlying classification failure.
@@ -125,6 +130,7 @@ impl Error {
     #[must_use]
     pub const fn class(&self) -> FailureClass {
         match self {
+            Self::SourceRead { source } => source.class(),
             Self::Classify { source } => source.class(),
             Self::History { source } => source.class(),
             Self::Spans { source } => source.class(),
@@ -137,6 +143,7 @@ impl fmt::Display for Error {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SourceRead { source } => write!(f, "{source}"),
             Self::Classify { source } => write!(f, "{source}"),
             Self::History { source } => write!(f, "{source}"),
             Self::Spans { source } => write!(f, "{source}"),
@@ -156,6 +163,7 @@ impl error::Error for Error {
     #[inline]
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
+            Self::SourceRead { source } => Some(source),
             Self::Classify { source } => Some(source.as_ref()),
             Self::History { source } => Some(source.as_ref()),
             Self::Spans { source } => Some(source),
@@ -164,6 +172,46 @@ impl error::Error for Error {
         }
     }
 }
+
+/// One typed refusal from the source-reading seam.
+///
+/// The Git implementation retains exact completed-child evidence separately;
+/// this ordinary value preserves the source-read cause through discovery's
+/// typed error path rather than weakening it to an absent blob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceReadError {
+    /// The exact source-owned diagnostic.
+    detail: String,
+}
+
+impl SourceReadError {
+    /// Adapts one source implementation refusal at the discovery seam.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(detail: String) -> Self {
+        Self { detail }
+    }
+
+    /// Source acquisition failures are external-tool failures.
+    #[inline]
+    #[must_use]
+    pub const fn class(&self) -> FailureClass {
+        FailureClass::Tooling
+    }
+}
+
+impl fmt::Display for SourceReadError {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the provided Error defaults are correct for this source-owned leaf refusal"
+)]
+impl error::Error for SourceReadError {}
 
 impl From<classify::Error> for Error {
     #[inline]
@@ -245,10 +293,20 @@ impl Configurations {
 /// the path does not exist on that side.
 pub trait Sources {
     /// The historical text of one path.
-    fn before(&self, path: &RepositoryPath) -> Option<String>;
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source-boundary refusal instead of weakening it to
+    /// an absent historical path.
+    fn before(&self, path: &RepositoryPath) -> Result<Option<String>, SourceReadError>;
 
     /// The current text of one path.
-    fn after(&self, path: &RepositoryPath) -> Option<String>;
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact source-boundary refusal instead of weakening it to
+    /// an absent current path.
+    fn after(&self, path: &RepositoryPath) -> Result<Option<String>, SourceReadError>;
 }
 
 /// Which side of one change selected a target.
@@ -437,7 +495,9 @@ fn discover_with(
             continue;
         };
         let configuration = configurations.require(&location.target.package)?;
-        let after = sources.after(path);
+        let after = sources
+            .after(path)
+            .map_err(|source| Error::SourceRead { source })?;
         let outcome = classify(change, index, after.as_deref(), configuration)?;
         let parsed = current_index(&outcome, change, index, after.as_deref(), configuration)?;
         if let Some(file) = parsed.as_ref() {
@@ -471,7 +531,9 @@ fn discover_with(
             Some(before_location) => configurations.require(&before_location.target.package)?,
             None => configuration,
         };
-        let before = sources.before(historical_path);
+        let before = sources
+            .before(historical_path)
+            .map_err(|source| Error::SourceRead { source })?;
         let historical = map(
             change,
             index,
@@ -629,6 +691,7 @@ mod tests {
         use crate::model::repository::RepositoryPath;
         use crate::source::config::Configuration;
         use core::error::Error as _;
+        use proptest::prelude::*;
 
         fn path() -> RepositoryPath {
             RepositoryPath::parse("src/model.rs").expect("the path must parse")
@@ -665,6 +728,22 @@ mod tests {
 
             assert_eq!(configurations.get(&package), Some(&configuration));
         }
+
+        proptest! {
+            #[test]
+            fn source_read_errors_preserve_generated_diagnostics(detail in ".{0,96}") {
+                let source = targets::SourceReadError::new(detail.clone());
+                let error = targets::Error::SourceRead {
+                    source: source.clone(),
+                };
+
+                prop_assert_eq!(source.class(), FailureClass::Tooling);
+                prop_assert_eq!(source.to_string(), detail.as_str());
+                prop_assert_eq!(error.class(), FailureClass::Tooling);
+                prop_assert_eq!(error.to_string(), detail.as_str());
+                prop_assert!(error.source().is_some());
+            }
+        }
     }
 
     mod discover {
@@ -673,8 +752,10 @@ mod tests {
         use crate::discover::classify::Outcome;
         use crate::discover::spans::FileIndex;
         use crate::discover::targets::{
-            Configurations, Discovery, Error, Side, SkippedConstruct, Sources, discover,
+            Configurations, Discovery, Error, Side, SkippedConstruct, SourceReadError, Sources,
+            discover,
         };
+        use crate::failure::FailureClass;
         use crate::model::function::{
             CargoTarget, ExplicitInputs, PackageName, TargetKind, TargetName, Visibility,
         };
@@ -701,15 +782,29 @@ mod tests {
             before: BTreeMap<String, String>,
             /// The current text of each path.
             after: BTreeMap<String, String>,
+            /// An injected historical source-boundary refusal.
+            before_failure: Option<SourceReadError>,
+            /// An injected current source-boundary refusal.
+            after_failure: Option<SourceReadError>,
         }
 
         impl Sources for Fixed {
-            fn before(&self, path: &RepositoryPath) -> Option<String> {
-                self.before.get(&path.to_string()).cloned()
+            fn before(
+                &self,
+                path: &RepositoryPath,
+            ) -> Result<Option<String>, super::super::SourceReadError> {
+                self.before_failure
+                    .clone()
+                    .map_or_else(|| Ok(self.before.get(&path.to_string()).cloned()), Err)
             }
 
-            fn after(&self, path: &RepositoryPath) -> Option<String> {
-                self.after.get(&path.to_string()).cloned()
+            fn after(
+                &self,
+                path: &RepositoryPath,
+            ) -> Result<Option<String>, super::super::SourceReadError> {
+                self.after_failure
+                    .clone()
+                    .map_or_else(|| Ok(self.after.get(&path.to_string()).cloned()), Err)
             }
         }
 
@@ -881,6 +976,32 @@ mod tests {
             .expect("the change set must discover");
 
             assert_eq!(qualified(&discovery), vec!["model::double".to_owned()]);
+        }
+
+        #[test]
+        fn preserves_current_and_historical_source_boundary_refusals() {
+            let text = Assembly::new().with(FREE_FUNCTION).text();
+            let change = modified(
+                "src/model.rs",
+                vec![hunk(line_of(&text, "    value * 2"), 1)],
+            );
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+
+            for (current, detail) in [(true, "current refused"), (false, "historical refused")] {
+                let mut sources = both("src/model.rs", &text);
+                if current {
+                    sources.after_failure = Some(SourceReadError::new(detail.to_owned()));
+                } else {
+                    sources.before_failure = Some(SourceReadError::new(detail.to_owned()));
+                }
+
+                let error = discover(&changes, &targets(), &sources, &configuration())
+                    .expect_err("a source boundary refusal must remain typed");
+
+                assert!(matches!(error, Error::SourceRead { .. }));
+                assert_eq!(error.class(), FailureClass::Tooling);
+                assert_eq!(error.to_string(), detail);
+            }
         }
 
         #[test]

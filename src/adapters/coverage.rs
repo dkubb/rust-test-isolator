@@ -46,7 +46,7 @@ use crate::adapters::nextest;
 use crate::contracts::selection::{self, IGNORE_DEFAULT_FILTER, render};
 use crate::coverage::{self as coverage_model, TargetSpan};
 use crate::failure::FailureClass;
-use crate::git::blob::TreeSources;
+use crate::git::blob::{self, TreeSources};
 use crate::model::contract::TestId;
 use crate::model::repository::{AbsolutePath, BuildConfiguration, ObjectId, RepositoryPath};
 use crate::model::task::{
@@ -122,6 +122,11 @@ pub enum Error {
         /// The target path missing from the exact snapshot.
         path: RepositoryPath,
     },
+    /// The captured after-tree source could not be read from Git.
+    CapturedSourceRead {
+        /// The exact Git source-read refusal.
+        source: blob::Error,
+    },
     /// A derived absolute input path cannot enter the path model.
     InputPath {
         /// The exact derived path that was refused.
@@ -185,6 +190,7 @@ impl Error {
             Self::Child { source } => source.class(),
             Self::Selection { source } => source.class(),
             Self::CapturedSource { .. } | Self::TargetSpan { .. } => FailureClass::Repository,
+            Self::CapturedSourceRead { source } => source.class(),
             Self::Coverage { .. }
             | Self::Directory { .. }
             | Self::Report { .. }
@@ -218,6 +224,7 @@ impl Error {
             }),
             Self::Child { .. }
             | Self::CapturedSource { .. }
+            | Self::CapturedSourceRead { .. }
             | Self::Directory { .. }
             | Self::ForeignScope { .. }
             | Self::InputPath { .. }
@@ -241,6 +248,7 @@ impl fmt::Display for Error {
                 f,
                 "the captured after tree has no UTF-8 source for coverage target {path}"
             ),
+            Self::CapturedSourceRead { source } => write!(f, "{source}"),
             Self::InputPath { path, detail } => {
                 write!(f, "coverage input path {path} is unusable: {detail}")
             }
@@ -290,6 +298,7 @@ impl error::Error for Error {
         match self {
             Self::Child { source } => Some(source),
             Self::Selection { source } => Some(source),
+            Self::CapturedSourceRead { source } => Some(source),
             Self::Coverage { source, .. } | Self::TargetSpan { source } => Some(source),
             Self::CapturedSource { .. }
             | Self::Directory { .. }
@@ -606,6 +615,7 @@ impl CoverageExecution {
                 Entry::Vacant(entry) => {
                     let source = snapshot
                         .after_source(path)
+                        .map_err(|source| Error::CapturedSourceRead { source })?
                         .ok_or_else(|| Error::CapturedSource { path: path.clone() })?;
                     entry.insert(source)
                 }
@@ -2375,6 +2385,7 @@ mod tests {
             Error as ProcessError, Executor, default_execute_cancellable,
         };
         use crate::scheduler::{RunnerFailure, TaskRunner};
+        use core::error::Error as _;
         use core::fmt;
         use core::num::{NonZeroI32, NonZeroU8, NonZeroUsize};
         use std::collections::BTreeSet;
@@ -2417,12 +2428,25 @@ mod tests {
             reason = "the source fixture intentionally retains the cancellable defaults"
         )]
         impl Runner for Captured {
-            fn run(&self, _arguments: &[&str]) -> Result<GitCompletion, GitError> {
+            fn run(&self, arguments: &[&str]) -> Result<GitCompletion, GitError> {
+                if arguments.first() == Some(&"ls-tree") {
+                    return Ok(GitCompletion::Succeeded {
+                        stdout: self.source.as_ref().map_or_else(String::new, |_source| {
+                            let path = arguments
+                                .last()
+                                .and_then(|argument| argument.strip_prefix(":(top,literal)"))
+                                .expect(
+                                    "the exact-path listing must carry a root-relative literal path",
+                                );
+                            format!("100644 blob {}\t{path}\0", after_tree())
+                        }),
+                    });
+                }
                 self.source.as_ref().map_or_else(
                     || {
                         Ok(GitCompletion::Refused {
                             code: NonZeroI32::MIN,
-                            stderr: "the captured source is absent".to_owned(),
+                            stderr: "the captured source disappeared".to_owned(),
                         })
                     },
                     |source| {
@@ -2442,8 +2466,36 @@ mod tests {
             }
         }
 
+        /// A Git seam that refuses before source lookup can complete.
+        #[derive(Debug)]
+        struct RefusingSource;
+
+        #[expect(
+            clippy::missing_trait_methods,
+            reason = "the source fixture intentionally retains the cancellable defaults"
+        )]
+        impl Runner for RefusingSource {
+            fn run(&self, arguments: &[&str]) -> Result<GitCompletion, GitError> {
+                Err(GitError::Spawn {
+                    arguments: arguments
+                        .iter()
+                        .map(|argument| (*argument).to_owned())
+                        .collect(),
+                    detail: "Git source lookup unavailable".to_owned(),
+                })
+            }
+
+            fn run_with_index(
+                &self,
+                _index_file: &Path,
+                arguments: &[&str],
+            ) -> Result<GitCompletion, GitError> {
+                self.run(arguments)
+            }
+        }
+
         /// One concrete source carrier over the recording Git seam.
-        fn snapshot(runner: &Captured) -> TreeSources<'_> {
+        fn snapshot(runner: &dyn Runner) -> TreeSources<'_> {
             TreeSources::new(runner, after_tree(), after_tree())
         }
 
@@ -2846,6 +2898,28 @@ mod tests {
             .expect_err("an absent captured target must refuse execution");
 
             assert_eq!(error, expected);
+        }
+
+        #[test]
+        fn retains_an_operational_captured_source_refusal() {
+            let owned = absolute("/owned");
+            let workspace = absolute("/workspace");
+            let refusing = RefusingSource;
+            let captured = snapshot(&refusing);
+
+            let error = CoverageExecution::from_snapshot(
+                plan(),
+                &captured,
+                &workspace,
+                &owned,
+                &configuration(),
+            )
+            .expect_err("an operational source refusal must not become absence");
+
+            assert_eq!(error.class(), FailureClass::Tooling);
+            assert!(error.to_string().contains("Git source lookup unavailable"));
+            assert!(error.source().is_some());
+            assert!(matches!(error, Error::CapturedSourceRead { .. }));
         }
 
         #[test]

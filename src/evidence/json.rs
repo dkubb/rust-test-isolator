@@ -143,6 +143,8 @@ pub(super) enum KnownKey {
     Phase,
     /// One child program.
     Program,
+    /// The source-owned projection that refused completed output.
+    Projection,
     /// One bounded request presentation.
     Request,
     /// One pre-plan operation stage.
@@ -351,6 +353,7 @@ impl From<KnownKey> for Key {
             KnownKey::Output => "output",
             KnownKey::Phase => "phase",
             KnownKey::Program => "program",
+            KnownKey::Projection => "projection",
             KnownKey::Request => "request",
             KnownKey::Stage => "stage",
             KnownKey::Postflight => "postflight",

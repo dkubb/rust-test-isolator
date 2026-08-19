@@ -38,7 +38,7 @@
 
 use crate::cargo::configuration;
 use crate::failure::FailureClass;
-use crate::git::command::{self, Runner, output, probe};
+use crate::git::command::{self, GitProjectionCause, Runner, output, probe};
 use crate::model::repository::{
     AbsolutePath, BuildConfiguration, CargoExecutionInputs, ObjectId, RepositorySnapshot,
     Subdirectory, ToolVersions,
@@ -242,11 +242,15 @@ impl RecordedInputs {
 /// validated absolute-path grammar.
 #[inline]
 pub fn root(runner: &dyn Runner) -> Result<AbsolutePath, Error> {
-    let text = output(runner, &TOPLEVEL)?;
-    AbsolutePath::parse(&text).map_err(|source| Error::Identity {
-        domain: "repository root",
-        detail: source.to_string(),
-    })
+    let result = output(runner, &TOPLEVEL)
+        .map_err(Error::from)
+        .and_then(|text| {
+            AbsolutePath::parse(&text).map_err(|source| Error::Identity {
+                domain: "repository root",
+                detail: source.to_string(),
+            })
+        });
+    observed(runner, result)
 }
 
 /// Records the invocation inputs: the initial `HEAD` commit and the
@@ -273,9 +277,13 @@ pub fn read(runner: &dyn Runner) -> Result<RecordedInputs, Error> {
 /// the resolved ID lies outside the validated grammar.
 #[inline]
 pub fn head(runner: &dyn Runner) -> Result<ObjectId, Error> {
-    let text = probe(runner, &peel_to_commit("HEAD"))?
-        .ok_or(Error::Unresolvable { expression: "HEAD" })?;
-    object_id(&text, "HEAD commit")
+    let result = probe(runner, &peel_to_commit("HEAD"))
+        .map_err(Error::from)
+        .and_then(|answer| {
+            let text = answer.ok_or(Error::Unresolvable { expression: "HEAD" })?;
+            object_id(&text, "HEAD commit")
+        });
+    observed(runner, result)
 }
 
 /// Captures the current checkout as a tree object under an
@@ -288,7 +296,8 @@ pub fn head(runner: &dyn Runner) -> Result<ObjectId, Error> {
 /// validated grammar.
 #[inline]
 pub fn checkout(runner: &dyn Runner) -> Result<ObjectId, Error> {
-    checkout_with(runner, TempDir::new)
+    let result = checkout_with(runner, TempDir::new);
+    observed(runner, result)
 }
 
 /// Captures a checkout with an injectable index-root creator.
@@ -303,6 +312,7 @@ fn checkout_with(
     runner: &dyn Runner,
     create: fn() -> io::Result<TempDir>,
 ) -> Result<ObjectId, Error> {
+    runner.discard_completed();
     let index_root = create().map_err(|source| Error::IndexRoot {
         detail: source.to_string(),
     })?;
@@ -312,12 +322,14 @@ fn checkout_with(
         match completion {
             command::Completion::Succeeded { .. } => {}
             command::Completion::Refused { .. } | command::Completion::Signalled => {
-                return Err(Error::Git {
-                    source: command::Error::Failed {
-                        arguments: step.iter().map(|part| (*part).to_owned()).collect(),
-                        completion: completion.to_string(),
-                    },
+                let source = command::Error::Failed {
+                    arguments: step.iter().map(|part| (*part).to_owned()).collect(),
+                    completion: completion.to_string(),
+                };
+                runner.observe_completed(GitProjectionCause::Command {
+                    source: Box::new(source.clone()),
                 });
+                return Err(Error::Git { source });
             }
         }
     }
@@ -327,15 +339,42 @@ fn checkout_with(
             object_id(stdout.trim_end_matches(['\n', '\r']), "checkout tree")
         }
         command::Completion::Refused { .. } | command::Completion::Signalled => Err(Error::Git {
-            source: command::Error::Failed {
-                arguments: SNAPSHOT_WRITE_TREE
-                    .iter()
-                    .map(|part| (*part).to_owned())
-                    .collect(),
-                completion: completion.to_string(),
-            },
+            source: observed_command_failure(
+                runner,
+                command::Error::Failed {
+                    arguments: SNAPSHOT_WRITE_TREE
+                        .iter()
+                        .map(|part| (*part).to_owned())
+                        .collect(),
+                    completion: completion.to_string(),
+                },
+            ),
         }),
     }
+}
+
+/// Retains one command-owned refusal against the exact completed Git child.
+#[expect(
+    clippy::single_call_fn,
+    reason = "the named adapter keeps the final indexed snapshot refusal source-authored"
+)]
+fn observed_command_failure(runner: &dyn Runner, source: command::Error) -> command::Error {
+    runner.observe_completed(GitProjectionCause::Command {
+        source: Box::new(source.clone()),
+    });
+    source
+}
+
+/// Retains one snapshot projection refusal against the exact completed Git
+/// child without changing its ordinary typed return path.
+fn observed<Value>(runner: &dyn Runner, result: Result<Value, Error>) -> Result<Value, Error> {
+    if let Err(source) = &result {
+        runner.observe_completed(GitProjectionCause::Snapshot {
+            class: source.class(),
+            detail: source.to_string(),
+        });
+    }
+    result
 }
 
 /// The resolve-and-peel vector for one revision expression: verify it
