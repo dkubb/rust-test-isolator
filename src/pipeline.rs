@@ -6935,6 +6935,7 @@ fn main() {
             Error as ProcessError, Executor, StdoutCapture, default_execute_cancellable,
         };
         use core::cell::RefCell;
+        use core::error::Error as _;
         use core::fmt;
         use core::num::NonZeroU8;
         use std::collections::BTreeMap;
@@ -7190,7 +7191,7 @@ fn main() {
             assert!(matches!(error, snapshot::Error::Configuration { .. }));
             assert_eq!(error.class(), FailureClass::Repository);
             assert!(error.to_string().contains("not absolute"));
-            assert!(core::error::Error::source(&error).is_some());
+            assert!(error.source().is_some());
         }
     }
 

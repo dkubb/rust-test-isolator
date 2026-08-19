@@ -265,9 +265,11 @@ pub fn verify_with_configuration(
 mod tests {
     use super::{inspect, verify, verify_with_configuration};
     use crate::cargo::configuration::ConfigurationInputs;
+    use crate::failure::{FailureClass, InputStability};
     use crate::git::command::{Completion, Error as CommandError, ProcessRunner, Runner};
     use crate::git::snapshot::{RecordedInputs, read};
     use core::cell::RefCell;
+    use core::error::Error as _;
     use fixture_harness::scenario::Linear;
     use fixture_harness::scratch::Repo;
     use std::collections::VecDeque;
@@ -345,10 +347,10 @@ mod tests {
             .expect_err("Cargo configuration drift must refuse postflight");
 
         assert!(matches!(error, super::Error::Configuration { .. }));
-        assert_eq!(error.class(), crate::failure::FailureClass::Repository);
-        assert_eq!(error.stability(), crate::failure::InputStability::Drifted);
+        assert_eq!(error.class(), FailureClass::Repository);
+        assert_eq!(error.stability(), InputStability::Drifted);
         assert!(error.to_string().contains("Cargo configuration"));
-        assert!(core::error::Error::source(&error).is_some());
+        assert!(error.source().is_some());
     }
 
     /// Postflight evidence and error contracts.
