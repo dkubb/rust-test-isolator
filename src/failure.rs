@@ -416,5 +416,4 @@ mod tests {
             assert_eq!(ExitStatus::Success.code(), 0);
         }
     }
-
 }
