@@ -6106,7 +6106,7 @@ fn main() {
                     );
                     assert_eq!(
                         cancellation_failure.request().child().rendered(),
-                        "cargo mutants --locked --list --json"
+                        "cargo mutants --cargo-arg=--locked --list --json"
                     );
                     assert!(cancellation_failure.child().is_none());
                     assert!(cancellation_failure.partial().is_none());
@@ -8307,11 +8307,11 @@ fn main() {
             let expected_human = format!(
                 "rust-test-isolator: mutation after tree {} produced 2 report(s) for 2 task(s)\n\
                  rust-test-isolator: mutation task double#mutation-unit\n\
-                 rust-test-isolator: mutation command cargo mutants --locked --package witness --test-tool nextest --timeout 60 --output {} --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=tests::double::doubles_two))\n\
+                 rust-test-isolator: mutation command cargo mutants --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {} --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=tests::double::doubles_two))\n\
                  rust-test-isolator: mutation outcomes {}/mutants.out/outcomes.json (727 bytes)\n\
                  rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
                  rust-test-isolator: mutation task double#mutation-property\n\
-                 rust-test-isolator: mutation command cargo mutants --locked --package witness --test-tool nextest --timeout 60 --output {} --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=proptests::double::doubles_every_small_value))\n\
+                 rust-test-isolator: mutation command cargo mutants --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {} --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=proptests::double::doubles_every_small_value))\n\
                  rust-test-isolator: mutation outcomes {}/mutants.out/outcomes.json (727 bytes)\n\
                  rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
                  rust-test-isolator: selector HEAD resolved to 2 task(s); verdict passed\n\
@@ -8389,11 +8389,11 @@ fn main() {
             let expected_human = format!(
                 "rust-test-isolator: mutation after tree {} produced 2 report(s) for 2 task(s)\n\
                  rust-test-isolator: mutation task double#mutation-unit\n\
-                 rust-test-isolator: mutation command cargo mutants --locked --package witness --test-tool nextest --timeout 60 --output {}/task-17910218d0c8a3992a1891b1257dcb1f/output --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=tests::double::doubles_two))\n\
+                 rust-test-isolator: mutation command cargo mutants --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {}/task-17910218d0c8a3992a1891b1257dcb1f/output --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=tests::double::doubles_two))\n\
                  rust-test-isolator: mutation outcomes {}/task-17910218d0c8a3992a1891b1257dcb1f/output/mutants.out/outcomes.json (727 bytes)\n\
                  rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
                  rust-test-isolator: mutation task double#mutation-property\n\
-                 rust-test-isolator: mutation command cargo mutants --locked --package witness --test-tool nextest --timeout 60 --output {}/task-c290ccfac94686383c961f121653e28c/output --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=proptests::double::doubles_every_small_value))\n\
+                 rust-test-isolator: mutation command cargo mutants --cargo-arg=--locked --package witness --test-tool nextest --timeout 60 --output {}/task-c290ccfac94686383c961f121653e28c/output --file src/lib.rs --re ^(?:src/lib\\.rs:6:5: replace double \\-> u64 with 0)$ -- -E package(=witness) & (test(=proptests::double::doubles_every_small_value))\n\
                  rust-test-isolator: mutation outcomes {}/task-c290ccfac94686383c961f121653e28c/output/mutants.out/outcomes.json (727 bytes)\n\
                  rust-test-isolator: mutation result caught 1, surviving 0, timed-out 0, unaccounted 0, unviable 0\n\
                  rust-test-isolator: selector HEAD resolved to 2 task(s); verdict passed\n",

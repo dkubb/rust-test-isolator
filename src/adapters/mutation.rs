@@ -1788,7 +1788,7 @@ fn execution_request(
         program: PROGRAM.to_owned(),
         arguments: vec![
             "mutants".to_owned(),
-            "--locked".to_owned(),
+            "--cargo-arg=--locked".to_owned(),
             "--package".to_owned(),
             task.id().target.target.package.text().to_owned(),
             "--test-tool".to_owned(),
@@ -2119,7 +2119,7 @@ fn prove_selection_with_cancellation(
         .collect::<BTreeSet<_>>();
     let mut arguments = vec![
         "mutants".to_owned(),
-        "--locked".to_owned(),
+        "--cargo-arg=--locked".to_owned(),
         "--list".to_owned(),
         "--json".to_owned(),
     ];
@@ -2243,7 +2243,7 @@ fn prove_targets_with_cancellation(
             program: "cargo".to_owned(),
             arguments: vec![
                 "mutants".to_owned(),
-                "--locked".to_owned(),
+                "--cargo-arg=--locked".to_owned(),
                 "--list".to_owned(),
                 "--json".to_owned(),
                 "--file".to_owned(),
@@ -2313,7 +2313,7 @@ fn list_with_cancellation(
             program: "cargo".to_owned(),
             arguments: vec![
                 "mutants".to_owned(),
-                "--locked".to_owned(),
+                "--cargo-arg=--locked".to_owned(),
                 "--list".to_owned(),
                 "--json".to_owned(),
             ],
@@ -3270,7 +3270,7 @@ mod tests {
 
             assert_eq!(
                 rendered,
-                "cargo mutants --locked --list --json exited with exit code 2"
+                "cargo mutants --cargo-arg=--locked --list --json exited with exit code 2"
             );
         }
 
@@ -3968,7 +3968,7 @@ mod tests {
                 program: "cargo".to_owned(),
                 arguments: vec![
                     "mutants".to_owned(),
-                    "--locked".to_owned(),
+                    "--cargo-arg=--locked".to_owned(),
                     "--list".to_owned(),
                     "--json".to_owned(),
                 ],
@@ -3984,7 +3984,7 @@ mod tests {
             let executed = requests.first().expect("one listing must execute");
             assert_eq!(
                 listing.request().child().rendered(),
-                "cargo mutants --locked --list --json"
+                "cargo mutants --cargo-arg=--locked --list --json"
             );
             assert_eq!(requests.len(), 1);
             assert_eq!(executed.child(), &expected);
@@ -4016,7 +4016,7 @@ mod tests {
                 program: "cargo".to_owned(),
                 arguments: vec![
                     "mutants".to_owned(),
-                    "--locked".to_owned(),
+                    "--cargo-arg=--locked".to_owned(),
                     "--list".to_owned(),
                     "--json".to_owned(),
                 ],
@@ -4432,7 +4432,9 @@ mod tests {
         assert!(error.observation().is_none());
         assert_eq!(
             error.to_string(),
-            format!("mutation listing cargo mutants --locked --list --json stopped by {expected}")
+            format!(
+                "mutation listing cargo mutants --cargo-arg=--locked --list --json stopped by {expected}"
+            )
         );
         let MutationError::Cancelled { failure } = error else {
             panic!("closed cancellation must retain listing evidence");
@@ -5189,7 +5191,7 @@ mod tests {
             assert_eq!(
                 selection.proof().request().child().rendered(),
                 format!(
-                    "cargo mutants --locked --list --json --file alpha/src/lib.rs --re {}",
+                    "cargo mutants --cargo-arg=--locked --list --json --file alpha/src/lib.rs --re {}",
                     selection.regex()
                 )
             );
@@ -5297,7 +5299,7 @@ mod tests {
             assert_eq!(
                 proof.request().child().rendered(),
                 format!(
-                    "cargo mutants --locked --list --json --file alpha/src/lib.rs --re {}",
+                    "cargo mutants --cargo-arg=--locked --list --json --file alpha/src/lib.rs --re {}",
                     selected.regex().expect("the target regex must exist")
                 )
             );
@@ -7207,7 +7209,7 @@ mod tests {
                     program: "cargo".to_owned(),
                     arguments: vec![
                         "mutants".to_owned(),
-                        "--locked".to_owned(),
+                        "--cargo-arg=--locked".to_owned(),
                         "--package".to_owned(),
                         "alpha".to_owned(),
                         "--test-tool".to_owned(),
