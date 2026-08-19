@@ -424,11 +424,16 @@ deterministic order with its source path, construct description, and owned
 byte range. Enabling verbosity MUST NOT add prose to standard output or change
 the JSONL verdict.
 
-Every failure object MUST state what was checked, what was found, the exact
-function and test class, the external command and tool version, and the next
-useful corrective action. Coverage failures MUST identify every uncovered
-dimension and location; mutation failures MUST identify every surviving or
-unaccounted mutant.
+Every planned-task failure object MUST state what was checked, what was found,
+the exact function and test class, the relevant exact tool versions, and the
+next useful corrective action. When a child reached the process boundary, the
+failure MUST retain the exact program and argument boundaries; a refusal
+before that point MUST state that no command was observed rather than
+fabricating one. Coverage failures MUST identify every uncovered dimension and
+location; mutation failures MUST identify every surviving or unaccounted
+mutant. A failure before planning has no function or test class and MUST retain
+its exact phase, cause, and any observed request without inventing planned-task
+context.
 
 Exit zero means every required task passed and the recorded repository inputs
 remained stable. Usage, discovery, contract, verification, external-tool, and

@@ -9468,7 +9468,7 @@ fn main() {
         const JSON_TWO: u64 = 2;
 
         #[cfg(unix)]
-        const JSON_FIVE: u64 = 5;
+        const JSON_SIX: u64 = 6;
 
         /// Captures every stable expected field before the public run.
         #[cfg(unix)]
@@ -9580,7 +9580,7 @@ fn main() {
             ])
         }
 
-        /// The exact V5 Cargo execution-input identity object.
+        /// The exact V6 Cargo execution-input identity object.
         #[cfg(unix)]
         fn cargo_execution_inputs_json(expected: &MutationExpectation) -> Value {
             json!({
@@ -9643,7 +9643,7 @@ fn main() {
                     "stdout":{"retained":"","total_bytes":0,"truncated":false}
                 },
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_FIVE,
+                "schema_version":JSON_SIX,
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "state":"passed",
@@ -9701,7 +9701,7 @@ fn main() {
                 "mode":"mutation",
                 "postflight":{"state":"stable"},
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_FIVE,
+                "schema_version":JSON_SIX,
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "task_count":JSON_TWO,
@@ -9737,7 +9737,7 @@ fn main() {
                 "mode":"mutation",
                 "postflight":{"state":"stable"},
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_FIVE,
+                "schema_version":JSON_SIX,
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "task_count":JSON_ZERO,
@@ -10209,7 +10209,7 @@ fn main() {
                      \"git_cancellation\",\"stage\":\"git_preflight\",\"state\":{\
                      \"kind\":\"boundary_before_start\"}},\"jobs\":2,\
                      \"mode\":\"mutation\",\"phase\":\"pre_plan\",\
-                     \"retained_artifacts\":[],\"schema_version\":5,\
+                     \"retained_artifacts\":[],\"schema_version\":6,\
                      \"selector\":\"HEAD\",\"termination\":\"interrupted\",\
                      \"verbose\":false}\n"
             );

@@ -165,26 +165,31 @@ mod tests {
         }
 
         #[test]
-        fn documents_constructive_v5_terminal_reports_after_planning() {
+        fn documents_constructive_v6_terminal_reports_after_planning() {
             let expected = concat!(
-                "This release emits JSONL schema version `5`. The schema number, event names,\n",
+                "This release emits JSONL schema version `6`. The schema number, event names,\n",
                 "field meanings, and exit-status table are compatibility surface. Consumers\n",
                 "must inspect `schema_version` and reject any version they do not implement;\n",
                 "they must not guess that a newer document preserves an older meaning. Schema\n",
-                "V5 has two document shapes: planned reports contain `task_observation` events\n",
+                "V6 has two document shapes: planned reports contain `task_observation` events\n",
                 "followed by `run_summary`, while a source-proven refusal before planning emits\n",
                 "one `invocation_failure` event.\n\n",
-                "Every planned V5 event carries `cargo_execution_inputs`: independent non-secret\n",
-                "fingerprints for the complete captured Cargo configuration graph, selected\n",
-                "workspace lock state and bytes, and inherited child environment after the\n",
-                "mandatory scrub policy. Those identities contribute to `run_id`. Raw\n",
+                "Every planned V6 event retains V5's `cargo_execution_inputs`: independent\n",
+                "non-secret fingerprints for the complete captured Cargo configuration graph,\n",
+                "selected workspace lock state and bytes, and inherited child environment after\n",
+                "the mandatory scrub policy. Those identities contribute to `run_id`. Raw\n",
                 "configuration, lock, and environment values are not published.\n\n",
                 "Once a plan exists, every planned task receives one terminal state and the\n",
                 "invocation emits one current-schema task event per task in canonical order,\n",
                 "followed by one canonical `run_summary`. A setup refusal that has no child\n",
                 "observation uses `refused`; it does not fabricate empty output. A later report-\n",
                 "collection refusal preserves the exact task outcomes already collected.\n\n",
-                "The V5 summary retains V4's execution, postflight, cleanup, and termination\n",
+                "Every V6 planned-task failure states what was checked and found, its exact\n",
+                "function and task class, the relevant exact tool table, and the next useful\n",
+                "corrective action. If a child reached the process boundary, `command` retains\n",
+                "its program and argument boundaries with state `attempted`; a refusal before\n",
+                "that boundary records state `not-observed` instead of fabricating a command.\n\n",
+                "The V6 summary retains V4's execution, postflight, cleanup, and termination\n",
                 "independently. Execution or report collection can be refused while postflight\n",
                 "still records stable or refused inputs; cleanup can be removed, retained, or\n",
                 "unverified without erasing either earlier result. Combined failures remain\n",
@@ -192,7 +197,7 @@ mod tests {
                 "with internal status.\n\n",
                 "An empty successful production selection emits only an explicit summary saying\n",
                 "that no function verification ran. A source-proven refusal before a plan exists\n",
-                "emits one schema-V5 `invocation_failure` instead: it has no fabricated run ID,\n",
+                "emits one schema-V6 `invocation_failure` instead: it has no fabricated run ID,\n",
                 "task, outcome, or verdict. A refusal without enough bounded source evidence emits\n",
                 "no partial JSONL document.\n",
             );

@@ -3893,7 +3893,7 @@ mod tests {
     mod list {
         use super::{Fake, JSON, MutationError, RefusingFake, list};
         use crate::model::repository::AbsolutePath;
-        use crate::model::task::{Capture, FailedExit, MAX_CAPTURE_BYTES, Observation};
+        use crate::model::task::{FailedExit, MAX_CAPTURE_BYTES};
         use crate::process::{
             ArtifactCause, ChildRequest, Error as ProcessError, ProcessArtifactExecutor,
             StdoutCapture,
@@ -4175,10 +4175,6 @@ mod tests {
         fn retains_an_unsuccessful_exit_and_both_streams() {
             let code = NonZeroU8::new(2).expect("the exit must be non-zero");
             let exit = FailedExit::Code { code };
-            let observation = Observation::captured(
-                Capture::new("out", 3).expect("stdout must build"),
-                Capture::new("err", 3).expect("stderr must build"),
-            );
             let executor = Fake::failed("out", "err", code);
             let directory = PathBuf::from("/workspace");
             let request = ChildRequest {
@@ -4207,13 +4203,33 @@ mod tests {
                 .clone();
             assert_eq!(expected_request.child(), &request);
 
+            assert!(matches!(result, Err(MutationError::Failed { .. })));
+            let Err(MutationError::Failed {
+                exit: found_exit,
+                observation,
+                request: found_request,
+            }) = result
+            else {
+                return;
+            };
+            let command = observation
+                .command()
+                .expect("the physical listing command must be retained");
+            assert_eq!(found_exit, exit);
+            assert_eq!(found_request.as_ref(), &expected_request);
+            assert_eq!(observation.stdout().retained(), "out");
+            assert_eq!(observation.stderr().retained(), "err");
+            assert_eq!(command.program(), "sh");
             assert_eq!(
-                result,
-                Err(MutationError::Failed {
-                    exit,
-                    observation: Box::new(observation),
-                    request: Box::new(expected_request),
-                })
+                command.arguments(),
+                &[
+                    "-c",
+                    "cat \"$1\"; printf '%s' \"$2\" >&2; exit \"$3\"",
+                    "listing",
+                    executor.source.to_str().expect("the path must be UTF-8"),
+                    "err",
+                    "2",
+                ]
             );
         }
 
@@ -5623,8 +5639,8 @@ mod tests {
         };
         use crate::model::selector::Selector;
         use crate::model::task::{
-            Capture, Diagnostic, FailedExit, JobLimit, MutationFailureKind, Observation, Task,
-            TaskDiscriminator, TaskFailure, TaskId, TerminalState, Withheld,
+            Capture, Diagnostic, ExternalCommand, FailedExit, JobLimit, MutationFailureKind,
+            Observation, Task, TaskDiscriminator, TaskFailure, TaskId, TerminalState, Withheld,
         };
         use crate::pipeline::{mutation_dispatch, summarize_mutation};
         use crate::plan::{MutationPlan, plan_default, task_root_name};
@@ -6968,16 +6984,29 @@ mod tests {
             let terminal = observed_error(&error)
                 .expect("the exact reaped observation must become terminal evidence");
 
-            assert_eq!(
+            assert!(matches!(
                 terminal,
                 TerminalState::Failed {
-                    observation,
-                    failure: TaskFailure::RunnerFailure {
-                        class: FailureClass::Tooling,
-                        detail: Diagnostic::bounded(&detail),
-                    },
+                    failure: TaskFailure::RunnerFailure { .. },
+                    ..
                 }
-            );
+            ));
+            let TerminalState::Failed {
+                observation: found,
+                failure:
+                    TaskFailure::RunnerFailure {
+                        class,
+                        detail: found_detail,
+                    },
+            } = terminal
+            else {
+                return;
+            };
+            assert_eq!(class, FailureClass::Tooling);
+            assert_eq!(found_detail, Diagnostic::bounded(&detail));
+            assert_eq!(found.stdout(), observation.stdout());
+            assert_eq!(found.stderr(), observation.stderr());
+            assert!(found.command().is_some());
         }
 
         #[test]
@@ -7104,6 +7133,13 @@ mod tests {
                 .expect("the exact completed task must seal")
         }
 
+        fn same_result_with_retained_command(found: &ChildResult, expected: &ChildResult) -> bool {
+            found.completion == expected.completion
+                && found.observation.stdout() == expected.observation.stdout()
+                && found.observation.stderr() == expected.observation.stderr()
+                && found.observation.command().is_some()
+        }
+
         #[expect(
             clippy::panic,
             reason = "the expected completed report cannot be derived from an empty fixture"
@@ -7139,7 +7175,7 @@ mod tests {
             )
         }
 
-        fn execution_case(report: ReportFixture, result: ChildResult) -> ExecutionCase {
+        fn execution_case(report: ReportFixture, expected_result: ChildResult) -> ExecutionCase {
             let targets = vec![target("double_until")];
             let plan = mutation_plan_fixture(&targets);
             let task = plan.plan().tasks().first().expect("the unit task");
@@ -7169,14 +7205,14 @@ mod tests {
             }
             assert!(
                 !matches!(
-                    result.completion,
+                    expected_result.completion,
                     Completion::Failed {
                         exit: FailedExit::Signal { .. },
                     }
                 ),
                 "the generated fixture requires an exit-code completion"
             );
-            let exit = match result.completion {
+            let exit = match expected_result.completion {
                 Completion::Succeeded
                 | Completion::Failed {
                     exit: FailedExit::Signal { .. },
@@ -7198,13 +7234,22 @@ mod tests {
                     source.to_string_lossy().into_owned(),
                     path.to_string_lossy().into_owned(),
                     foreign_argument,
-                    result.observation.stdout().retained().to_owned(),
-                    result.observation.stderr().retained().to_owned(),
+                    expected_result.observation.stdout().retained().to_owned(),
+                    expected_result.observation.stderr().retained().to_owned(),
                     exit.to_string(),
                 ],
                 directory: fixture.path().to_path_buf(),
                 environment: Vec::new(),
                 stdout_capture: StdoutCapture::Diagnostic,
+            };
+            let result = ChildResult {
+                observation: expected_result
+                    .observation
+                    .with_command(ExternalCommand::new(
+                        child.program.clone(),
+                        child.arguments.clone(),
+                    )),
+                ..expected_result
             };
             let request = executor.generated_request(
                 child,
@@ -7900,7 +7945,7 @@ mod tests {
                 task: retained_task,
                 result: retained,
             } if retained_task.as_ref() == analysis.task()
-                && retained.child() == &result
+                && same_result_with_retained_command(retained.child(), &result)
                 && retained.artifact().total_bytes()
                     == u64::try_from(document.len())
                         .expect("the document length must fit")));
@@ -7945,7 +7990,8 @@ mod tests {
             };
             assert!(
                 matches!(execution, Execution::Completed { task: found, result: retained }
-                if found.as_ref() == task.id() && retained.child() == &result)
+                if found.as_ref() == task.id()
+                    && same_result_with_retained_command(retained.child(), &result))
             );
             assert_eq!(outcomes.items.len(), 2);
             assert_eq!(accounted.entries().len(), 1);
@@ -7995,7 +8041,7 @@ mod tests {
                         ..
                     },
                     ..
-                } if retained.child() == &result
+                } if same_result_with_retained_command(retained.child(), &result)
                     && retained.artifact().total_bytes()
                         == u64::try_from(document.len()).expect("the length must fit")
             ));

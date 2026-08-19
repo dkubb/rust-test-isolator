@@ -734,6 +734,9 @@ impl CoverageClaim {
 /// so a passing task cannot carry a failing exit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Observation {
+    /// The exact external command that produced this observation, when the
+    /// process boundary retained it.
+    command: Option<Box<ExternalCommand>>,
     /// The bounded capture of the child's standard output.
     stdout: Capture,
     /// The bounded capture of the child's standard error.
@@ -752,6 +755,7 @@ impl Observation {
     #[must_use]
     pub const fn captured(stdout: Capture, stderr: Capture) -> Self {
         Self {
+            command: None,
             stdout,
             stderr,
             coverage_claim: None,
@@ -765,6 +769,22 @@ impl Observation {
     #[must_use]
     pub const fn blank() -> Self {
         Self::captured(Capture::empty(), Capture::empty())
+    }
+
+    /// Attaches the exact external command admitted at the process boundary.
+    #[inline]
+    #[must_use]
+    pub(crate) fn with_command(mut self, command: ExternalCommand) -> Self {
+        self.command = Some(Box::new(command));
+        self
+    }
+
+    /// The exact external command that produced this observation, when one
+    /// reached the process boundary.
+    #[inline]
+    #[must_use]
+    pub fn command(&self) -> Option<&ExternalCommand> {
+        self.command.as_deref()
     }
 
     /// The bounded capture of the child's standard output.
@@ -811,6 +831,38 @@ impl Observation {
     #[must_use]
     pub fn mutation_evidence(&self) -> Option<&MutationEvidence> {
         self.mutation_evidence.as_deref()
+    }
+}
+
+/// One exact external command admitted for a task observation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalCommand {
+    /// The executable name or path passed to the process boundary.
+    program: String,
+    /// The exact ordered argument vector, without lossy shell re-parsing.
+    arguments: Vec<String>,
+}
+
+impl ExternalCommand {
+    /// Retains one already-admitted executable and argument vector.
+    #[inline]
+    #[must_use]
+    pub const fn new(program: String, arguments: Vec<String>) -> Self {
+        Self { program, arguments }
+    }
+
+    /// The admitted executable name or path.
+    #[inline]
+    #[must_use]
+    pub fn program(&self) -> &str {
+        &self.program
+    }
+
+    /// The exact ordered argument vector.
+    #[inline]
+    #[must_use]
+    pub fn arguments(&self) -> &[String] {
+        &self.arguments
     }
 }
 

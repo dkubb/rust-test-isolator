@@ -41,11 +41,11 @@ subject or a passing unit test.
 | Stage | Status | Current evidence |
 | --- | --- | --- |
 | 0 | Delivered | The original spikes, exact production tool-pin parity, Cargo-driven cfg probes, ambient-target override, test-profile witness, and real adapter CLIs are in the full gate. |
-| 1 | Delivered | Validated identities, closed task states including observation-free refusal, failure classes, stable exits, additive run phases, and V5 Cargo execution-input identities are implemented and tested. |
+| 1 | Delivered | Validated identities, closed task states including observation-free refusal, failure classes, stable exits, additive run phases, V5 Cargo execution-input identities, and V6 planned-task failure context are implemented and tested. |
 | 2 | Delivered | Selector resolution and diff normalization replay the Stage 0 fixtures; the selected Cargo workspace, its configuration graph, lockfile, and compiler-visible target cfg sets are captured or reproduced and checked. |
 | 3 | Delivered | Production Cargo/module indexing, cfg evaluation, hunk classification, historical mapping, deduplication, and explicit module paths are in the full gate. |
 | 4 | Delivered | Exact inventory mapping covers public and private contracts, including optional-but-enforced properties for functions without runtime inputs. |
-| 5 | Delivered | Default-mode planning, execution, scheduling, exact common tool pins, effective Cargo configuration, nextest confinement, and V5 terminal evidence are implemented and tested. |
+| 5 | Delivered | Default-mode planning, execution, scheduling, exact common tool pins, effective Cargo configuration, nextest confinement, structured run-result parsing, and V6 terminal evidence are implemented and tested. |
 | 6 | Delivered | Coverage execution, exact common and mode-specific pins, verdicts, preserved setup and collection refusals, and additive postflight evidence are implemented and tested. |
 | 7 | Delivered | Mutation execution, exact common and mode-specific pins, verdicts, preserved collection refusals, and additive postflight evidence are implemented and tested. |
 | 8 | Verification | Self-dogfood, consumer comparisons, exact compatibility enforcement, artifact confinement, and terminal-evidence reconciliation are implemented; a fresh independent audit and clean full gate remain before completion is reclaimed. |
@@ -480,12 +480,12 @@ Current dogfood evidence:
   class, source location, and mutation operator; the strict failure therefore
   agrees with the coverage diagnosis.
 - `README.md` publishes the exact stable and coverage toolchains, Cargo-tool
-  pins, supported report schema, schema-V5 document shapes, stable exit table,
+  pins, supported report schema, schema-V6 document shapes, stable exit table,
   mode claims, cleanup behavior, and trust boundary.
 
 Next executable sequence:
 
-1. Run the complete clean repository gate over the V5 provenance and
+1. Run the complete clean repository gate over the V6 provenance and
    terminal-evidence
    implementation and reconciled documents.
 2. Repeat an independent plan-to-implementation audit. Reclaim Delivered only
@@ -508,8 +508,9 @@ workspace, freeze resolution directly or through their Cargo-driver interface,
 and leave metadata and phase-specific targets below the invocation root.
 Postflight rechecks the selected workspace's source lock, configuration graph,
 and complete inherited child environment after the scrub policy. Their three
-non-secret identities are required by `RepositorySnapshot`, V5 `run_id`, and
-every planned V5 event. Cargo-driven rustc probes now obtain the
+non-secret identities are required by `RepositorySnapshot`, V5-and-later
+`run_id`, and every planned V5-and-later event. Cargo-driven rustc probes now
+obtain the
 compiler-visible cfg and resolved feature set under the same explicit host
 target, test profile, and owned lock used by inventory and every verification
 adapter. Package targets must agree. Mutation refuses cargo-mutants
@@ -531,6 +532,12 @@ test lifecycle and package/target/kind suite summary, accepts interleaving,
 and refuses malformed, missing, duplicate, unexpected, overflowing, negative,
 truncated, skipped, or exit-inconsistent results. Passing no longer follows
 from a zero process exit alone.
+Schema V6 retains the exact program and ordered arguments admitted by the
+process boundary for observed task failures. Every planned-task failure now
+states what was checked and found, its exact function and task class, the
+relevant exact tool table, and the next useful corrective action. A refusal
+before the process boundary records a `not-observed` command state instead of
+inventing a command. V1 through V5 rendering remains byte-compatible.
 
 Acceptance:
 
@@ -567,6 +574,6 @@ gate leaves a clean checkout, and the documentation matches the shipped JSONL
 and CLI compatibility surfaces.
 
 That definition remains pending until the clean full gate and a fresh
-independent PLAN-to-implementation audit confirm the reconciled V4 delivery.
+independent PLAN-to-implementation audit confirm the reconciled V6 delivery.
 Consumer adoption debt remains outside this repository and does not weaken or
 expand the product claims being repaired here.

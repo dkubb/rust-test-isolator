@@ -312,7 +312,7 @@ pub(crate) enum TaskResult {
         /// The task-owned export path.
         report: PathBuf,
         /// The judged terminal state carrying the child observation.
-        state: TerminalState,
+        state: Box<TerminalState>,
         /// The human coverage rendering derived from the same analysis.
         summary: String,
     },
@@ -544,7 +544,7 @@ impl<E: Executor + Sync> TaskRunner for CoverageRunner<E> {
                             summary,
                         },
                     );
-                Ok(state)
+                Ok(*state)
             }
             Ok(TaskResult::Withheld { reason }) => Ok(TerminalState::Withheld { reason }),
             Err(error) => {
@@ -1077,7 +1077,7 @@ pub(crate) fn verified_run(
     Ok(TaskResult::Observed {
         command,
         report,
-        state,
+        state: Box::new(state),
         summary,
     })
 }
@@ -2130,7 +2130,7 @@ mod tests {
             let TaskResult::Observed { state, summary, .. } = result else {
                 panic!("the task must produce a verdict");
             };
-            let TerminalState::Passed { observation: found } = state else {
+            let TerminalState::Passed { observation: found } = *state else {
                 panic!("the covered target must pass");
             };
             assert_eq!(found.stdout(), observation().stdout());

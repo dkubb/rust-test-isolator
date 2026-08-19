@@ -215,7 +215,7 @@ invocation-owned target, and the same lock environment. Postflight rereads the
 selected workspace lockfile and complete captured Cargo configuration graph,
 and recaptures the scrubbed inherited environment. The three independently
 domain-separated fingerprints are required fields of `RepositorySnapshot`,
-contribute to `RunId`, and appear in planned V5 evidence; raw configuration
+contribute to `RunId`, and appear in planned V5-and-later evidence; raw configuration
 bytes, lock bytes, and environment values are not emitted.
 
 Preflight also creates one mode-0600 nextest configuration below the owned
@@ -658,7 +658,7 @@ and mutation remain exclusive user-selected modes with distinct claims.
 
 ### 11.1. JSONL
 
-Every planned stdout line is a self-contained schema-V5 object with at least:
+Every planned stdout line is a self-contained schema-V6 object with at least:
 
 - `schema_version`;
 - `event`;
@@ -673,8 +673,12 @@ Every planned stdout line is a self-contained schema-V5 object with at least:
 - tool names and versions relevant to the event; and
 - typed result or failure data.
 
-Every failure object also carries the next useful corrective action required by
-IDEA. The deterministic `run_id` correlates evidence; it is not a unique
+Every planned-task failure object also carries what was checked and found, the
+exact function and task class, the exact relevant tool table, and the next
+useful corrective action required by IDEA. An observed child retains its exact
+program and argument boundaries with command state `attempted`; a refusal
+before the process boundary records `not-observed` rather than a fabricated
+command. The deterministic `run_id` correlates evidence; it is not a unique
 temporary-directory name and identical invocations intentionally share it.
 
 Task events may be emitted in completion order for streaming. The final
@@ -691,7 +695,7 @@ Execution, report-collection, postflight, and cleanup failures are additive.
 No later phase rewrites an earlier result or replaces already collected task
 outcomes. A retained cleanup state names only a revalidated invocation root;
 an unverified state carries a path-free failure. Before planning, bounded
-source proof instead emits one schema-V5 `invocation_failure` without a
+source proof instead emits one schema-V6 `invocation_failure` without a
 fabricated run ID, task, outcome, or verdict. Unknown schema versions are
 rejected by consumers.
 

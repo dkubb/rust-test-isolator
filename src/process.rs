@@ -44,7 +44,8 @@
 use crate::failure::FailureClass;
 use crate::model::repository::{AbsolutePath, Error as RepositoryError, RepositoryPath};
 use crate::model::task::{
-    self, Capture, FailedExit, MAX_CAPTURE_BYTES, MAX_STRUCTURED_CAPTURE_BYTES, Observation,
+    self, Capture, ExternalCommand, FailedExit, MAX_CAPTURE_BYTES, MAX_STRUCTURED_CAPTURE_BYTES,
+    Observation,
 };
 #[cfg(unix)]
 use alloc::collections::BTreeMap;
@@ -6174,7 +6175,7 @@ fn finish_captured_child(
         request,
         drained,
         |child_request, failure| ordinary_drain_failure(child_request, failure, true),
-        captured_child_result,
+        |status, stdout, stderr| captured_child_result(request, status, stdout, stderr),
     )
 }
 
@@ -6211,7 +6212,7 @@ fn finish_artifact_child(
     };
     let child = ChildResult {
         completion: completion_of(reaped.status.code(), signal_of(reaped.status)),
-        observation: Observation::captured(stdout_capture, stderr_capture),
+        observation: captured_observation(request.child(), stdout_capture, stderr_capture),
     };
     let primary = stdout_cause
         .or(stdout_capture_cause)
@@ -6311,11 +6312,24 @@ fn artifact_execution_error(
 }
 
 /// Projects the ordinary bounded stream evidence into one child result.
-fn captured_child_result(status: ExitStatus, stdout: Capture, stderr: Capture) -> ChildResult {
+fn captured_child_result(
+    request: &ChildRequest,
+    status: ExitStatus,
+    stdout: Capture,
+    stderr: Capture,
+) -> ChildResult {
     ChildResult {
         completion: completion_of(status.code(), signal_of(status)),
-        observation: Observation::captured(stdout, stderr),
+        observation: captured_observation(request, stdout, stderr),
     }
+}
+
+/// Retains the exact command beside the bounded streams it produced.
+fn captured_observation(request: &ChildRequest, stdout: Capture, stderr: Capture) -> Observation {
+    Observation::captured(stdout, stderr).with_command(ExternalCommand::new(
+        request.program.clone(),
+        request.arguments.clone(),
+    ))
 }
 
 /// Exercises the captured-output projection against explicit lifecycle states.
@@ -10747,7 +10761,14 @@ mod tests {
 
             assert_eq!(result.request(), &evidence);
             assert_eq!(result.child().completion, Completion::Succeeded);
-            assert_eq!(result.child().observation, Observation::blank());
+            assert_eq!(
+                result.child().observation,
+                super::super::captured_observation(
+                    evidence.child(),
+                    Capture::empty(),
+                    Capture::empty(),
+                )
+            );
             assert_eq!(
                 result.artifact().path(),
                 directory.path().join("generated.json")
@@ -10996,7 +11017,14 @@ mod tests {
                     observed: Some(7),
                 }
             );
-            assert_eq!(failure.child().observation, Observation::blank());
+            assert_eq!(
+                failure.child().observation,
+                super::super::captured_observation(
+                    evidence.child(),
+                    Capture::empty(),
+                    Capture::empty(),
+                )
+            );
             assert_eq!(executor.used_bytes(), 0);
             assert_eq!(
                 fs::read(output).expect("the residue must remain"),
@@ -11064,7 +11092,14 @@ mod tests {
                     observed: Some(7),
                 }
             );
-            assert_eq!(failure.child().observation, Observation::blank());
+            assert_eq!(
+                failure.child().observation,
+                super::super::captured_observation(
+                    evidence.child(),
+                    Capture::empty(),
+                    Capture::empty(),
+                )
+            );
             assert_eq!(executor.used_bytes(), 4);
             assert_eq!(fs::read(output).expect("the residue must remain"), b"567");
             assert!(!release.exists());
@@ -15011,7 +15046,10 @@ mod tests {
                 .child()
                 .expect("started cancellation must retain the reaped child");
             assert!(matches!(child.completion, Completion::Failed { .. }));
-            assert_eq!(child.observation, Observation::blank());
+            assert_eq!(
+                child.observation,
+                super::super::captured_observation(&request, Capture::empty(), Capture::empty(),)
+            );
         }
 
         #[test]
@@ -15091,7 +15129,10 @@ mod tests {
                 .child()
                 .expect("started cancellation must retain the reaped child");
             assert!(matches!(child.completion, Completion::Failed { .. }));
-            assert_eq!(child.observation, Observation::blank());
+            assert_eq!(
+                child.observation,
+                super::super::captured_observation(&request, Capture::empty(), Capture::empty(),)
+            );
         }
 
         #[test]
@@ -15965,7 +16006,8 @@ mod tests {
             let exact_total = u64::try_from(total_bytes).expect("the capture size must fit u64");
             let expected = ChildResult {
                 completion: Completion::Succeeded,
-                observation: Observation::captured(
+                observation: super::super::captured_observation(
+                    &request,
                     Capture::new(&"o".repeat(MAX_CAPTURE_BYTES), exact_total)
                         .expect("the stdout capture must build"),
                     Capture::new(&"e".repeat(MAX_CAPTURE_BYTES), exact_total)

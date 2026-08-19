@@ -117,6 +117,8 @@ pub(super) enum KnownKey {
     Child,
     /// One child completion presentation.
     Completion,
+    /// What one failure checked.
+    Checked,
     /// One invocation cleanup phase result.
     Cleanup,
     /// One child working directory.
@@ -125,6 +127,8 @@ pub(super) enum KnownKey {
     Environment,
     /// One invocation execution phase result.
     Execution,
+    /// The exact external command associated with a failure.
+    Command,
     /// One invocation-owned Git index path.
     IndexFile,
     /// One logical Git invocation.
@@ -203,6 +207,8 @@ pub(super) enum KnownKey {
     FailureClass,
     /// One function name.
     Function,
+    /// What one failure found.
+    Found,
     /// One function kind.
     FunctionKind,
     /// One complete function source span.
@@ -243,6 +249,8 @@ pub(super) enum KnownKey {
     Prefix,
     /// One retained stream prefix.
     Retained,
+    /// The next useful corrective action for one failure.
+    Remedy,
     /// Every cleanup-proven invocation-owned path that remains.
     RetainedArtifacts,
     /// One mutation replacement text.
@@ -323,9 +331,11 @@ impl From<KnownKey> for Key {
             KnownKey::Arguments => "arguments",
             KnownKey::Cause => "cause",
             KnownKey::Child => "child",
+            KnownKey::Checked => "checked",
             KnownKey::Completion => "completion",
             KnownKey::Cleanup => "cleanup",
             KnownKey::Directory => "directory",
+            KnownKey::Command => "command",
             KnownKey::Environment => "environment",
             KnownKey::Execution => "execution",
             KnownKey::IndexFile => "index_file",
@@ -367,6 +377,7 @@ impl From<KnownKey> for Key {
             KnownKey::Failure => "failure",
             KnownKey::FailureClass => "failure_class",
             KnownKey::Function => "function",
+            KnownKey::Found => "found",
             KnownKey::FunctionKind => "function_kind",
             KnownKey::FunctionSpan => "function_span",
             KnownKey::GeneratedFunctionCount => "generated_function_count",
@@ -387,6 +398,7 @@ impl From<KnownKey> for Key {
             KnownKey::Package => "package",
             KnownKey::Prefix => "prefix",
             KnownKey::Retained => "retained",
+            KnownKey::Remedy => "remedy",
             KnownKey::RetainedArtifacts => "retained_artifacts",
             KnownKey::Replacement => "replacement",
             KnownKey::ReportedName => "reported_name",

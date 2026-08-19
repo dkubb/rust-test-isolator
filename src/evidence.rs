@@ -58,9 +58,10 @@ use crate::model::mutation::MutationCandidate;
 use crate::model::repository::{AbsolutePath, Error as RepositoryError, RepositorySnapshot};
 use crate::model::selector::{Selector, SelectorKind};
 use crate::model::task::{
-    Capture, CoverageClaim, CoverageDimension, Diagnostic, JobLimit, MutationEvidence,
-    MutationFailure, MutationFailures, Observation, RunSummary, SourceLocation, SourcePosition,
-    TaskFailure, TaskOutcome, TaskScope, TerminalState, UncoveredItem, UncoveredItems,
+    Capture, CoverageClaim, CoverageDimension, Diagnostic, ExternalCommand, JobLimit,
+    MutationEvidence, MutationFailure, MutationFailures, Observation, RunSummary, SourceLocation,
+    SourcePosition, Task, TaskFailure, TaskOutcome, TaskScope, TerminalState, UncoveredItem,
+    UncoveredItems,
 };
 use crate::process::{ChildRequest, ChildResult, Completion, StdoutCapture};
 use alloc::collections::BTreeSet;
@@ -182,11 +183,13 @@ pub enum SchemaVersion {
     /// Adds Cargo configuration, source-lock, and inherited-environment
     /// provenance.
     V5,
+    /// Adds complete planned-task failure context and exact observed commands.
+    V6,
 }
 
 impl SchemaVersion {
     /// The version this build emits.
-    pub const CURRENT: Self = Self::V5;
+    pub const CURRENT: Self = Self::V6;
 
     /// The version number carried on the wire.
     #[inline]
@@ -198,6 +201,7 @@ impl SchemaVersion {
             Self::V3 => 3,
             Self::V4 => 4,
             Self::V5 => 5,
+            Self::V6 => 6,
         }
     }
 
@@ -217,6 +221,7 @@ impl SchemaVersion {
             "3" => Ok(Self::V3),
             "4" => Ok(Self::V4),
             "5" => Ok(Self::V5),
+            "6" => Ok(Self::V6),
             unsupported => Err(Error::UnsupportedSchemaVersion {
                 version: unsupported.to_owned(),
             }),
@@ -1521,10 +1526,28 @@ impl Run {
                 failure,
             } => {
                 entries.push((KnownKey::Observation.into(), observed(observation)));
-                entries.push((KnownKey::Failure.into(), failed(failure)));
+                entries.push((
+                    KnownKey::Failure.into(),
+                    task_failure(
+                        self.schema_version,
+                        failure,
+                        observation,
+                        &outcome.task,
+                        self.summary.snapshot(),
+                    ),
+                ));
             }
             TerminalState::Refused { class, detail } => {
-                entries.push((KnownKey::Failure.into(), refused(*class, detail)));
+                entries.push((
+                    KnownKey::Failure.into(),
+                    task_refusal(
+                        self.schema_version,
+                        *class,
+                        detail,
+                        &outcome.task,
+                        self.summary.snapshot(),
+                    ),
+                ));
             }
             TerminalState::Withheld { .. } => {}
         }
@@ -1563,7 +1586,7 @@ impl Run {
                     retained_artifacts(&self.finalization.cleanup),
                 ));
             }
-            SchemaVersion::V4 | SchemaVersion::V5 => {
+            SchemaVersion::V4 | SchemaVersion::V5 | SchemaVersion::V6 => {
                 entries.push((
                     KnownKey::Execution.into(),
                     run_execution(&self.finalization.execution),
@@ -2193,6 +2216,94 @@ fn captured(capture: &Capture) -> Value {
 
 /// One task failure's evidence.
 fn failed(failure: &TaskFailure) -> Value {
+    Value::Object(Object::from_known(failure_entries(failure)))
+}
+
+/// One task failure's schema-dependent evidence.
+fn task_failure(
+    schema_version: SchemaVersion,
+    failure: &TaskFailure,
+    observation: &Observation,
+    task: &Task,
+    snapshot: &RepositorySnapshot,
+) -> Value {
+    if schema_version < SchemaVersion::V6 {
+        return failed(failure);
+    }
+
+    let mut entries = failure_entries(failure);
+    entries.extend([
+        (
+            KnownKey::Checked.into(),
+            Value::Text(failure_checked(failure).to_owned()),
+        ),
+        (KnownKey::Found.into(), Value::Text(failure_found(failure))),
+        (
+            KnownKey::Target.into(),
+            Value::Text(task.id().target.qualified()),
+        ),
+        (
+            KnownKey::TaskKind.into(),
+            Value::Text(task.id().discriminator.name().to_owned()),
+        ),
+        (
+            KnownKey::Command.into(),
+            external_command(observation.command()),
+        ),
+        (KnownKey::Tools.into(), tools(snapshot)),
+        (
+            KnownKey::Remedy.into(),
+            Value::Text(failure_remedy(failure).to_owned()),
+        ),
+    ]);
+    Value::Object(Object::from_known(entries))
+}
+
+/// One task refusal's schema-dependent evidence.
+fn task_refusal(
+    schema_version: SchemaVersion,
+    class: FailureClass,
+    detail: &Diagnostic,
+    task: &Task,
+    snapshot: &RepositorySnapshot,
+) -> Value {
+    if schema_version < SchemaVersion::V6 {
+        return refused(class, detail);
+    }
+
+    let mut entries = refusal_entries(class, detail);
+    entries.extend([
+        (
+            KnownKey::Checked.into(),
+            Value::Text("the task runner reached an observable child result".to_owned()),
+        ),
+        (
+            KnownKey::Found.into(),
+            Value::Text(detail.text().to_owned()),
+        ),
+        (
+            KnownKey::Target.into(),
+            Value::Text(task.id().target.qualified()),
+        ),
+        (
+            KnownKey::TaskKind.into(),
+            Value::Text(task.id().discriminator.name().to_owned()),
+        ),
+        (KnownKey::Command.into(), external_command(None)),
+        (KnownKey::Tools.into(), tools(snapshot)),
+        (
+            KnownKey::Remedy.into(),
+            Value::Text(
+                "restore the pinned runner and task preconditions, then rerun this exact task"
+                    .to_owned(),
+            ),
+        ),
+    ]);
+    Value::Object(Object::from_known(entries))
+}
+
+/// The fields shared by every schema version of one task failure.
+fn failure_entries(failure: &TaskFailure) -> Vec<(Key, Value)> {
     let mut entries = vec![
         (
             KnownKey::Class.into(),
@@ -2234,12 +2345,17 @@ fn failed(failure: &TaskFailure) -> Value {
         }
         TaskFailure::ZeroTestsSelected => {}
     }
-    Value::Object(Object::from_known(entries))
+    entries
 }
 
 /// One task refusal that reached no child observation.
 fn refused(class: FailureClass, detail: &Diagnostic) -> Value {
-    Value::Object(Object::from_known(vec![
+    Value::Object(Object::from_known(refusal_entries(class, detail)))
+}
+
+/// The fields shared by every schema version of one task refusal.
+fn refusal_entries(class: FailureClass, detail: &Diagnostic) -> Vec<(Key, Value)> {
+    vec![
         (KnownKey::Class.into(), Value::Text(class.name().to_owned())),
         (
             KnownKey::Detail.into(),
@@ -2249,7 +2365,105 @@ fn refused(class: FailureClass, detail: &Diagnostic) -> Value {
             KnownKey::Kind.into(),
             Value::Text("runner-failure".to_owned()),
         ),
-    ]))
+    ]
+}
+
+/// The precise invariant checked by one task-failure kind.
+const fn failure_checked(failure: &TaskFailure) -> &'static str {
+    match failure {
+        TaskFailure::ChildExit { .. } => {
+            "the selected external verification command completed successfully"
+        }
+        TaskFailure::ZeroTestsSelected => {
+            "the exact task selection contained at least one runnable test"
+        }
+        TaskFailure::SkippedRequiredTests { .. } => "every required selected test executed",
+        TaskFailure::RunnerFailure { .. } => {
+            "the pinned task runner produced a supported complete result"
+        }
+        TaskFailure::UncoveredItems { .. } => "every required target coverage item executed",
+        TaskFailure::MutationFailures { .. } => {
+            "every planned mutant satisfied the task-class policy"
+        }
+    }
+}
+
+/// The observed fact that violated one task invariant.
+fn failure_found(failure: &TaskFailure) -> String {
+    match failure {
+        TaskFailure::ChildExit { exit } => exit.to_string(),
+        TaskFailure::ZeroTestsSelected => "zero selected tests".to_owned(),
+        TaskFailure::SkippedRequiredTests { count } => {
+            format!("{} required selected tests were skipped", count.get())
+        }
+        TaskFailure::RunnerFailure { detail, .. } => detail.text().to_owned(),
+        TaskFailure::UncoveredItems { findings } => format!(
+            "{} required coverage items were uncovered",
+            findings.iter().count()
+        ),
+        TaskFailure::MutationFailures { findings } => format!(
+            "{} planned mutants violated the task-class policy",
+            findings.iter().count()
+        ),
+    }
+}
+
+/// The next useful corrective action for one task-failure kind.
+const fn failure_remedy(failure: &TaskFailure) -> &'static str {
+    match failure {
+        TaskFailure::ChildExit { .. } => {
+            "inspect the bounded observation, repair the selected tests or invocation, and rerun this exact task"
+        }
+        TaskFailure::ZeroTestsSelected => {
+            "repair the exact contract mapping so this task selects at least one runnable test"
+        }
+        TaskFailure::SkippedRequiredTests { .. } => {
+            "remove the skip or ignore condition so every required selected test executes"
+        }
+        TaskFailure::RunnerFailure { .. } => {
+            "restore the pinned runner, configuration, and supported result shape, then rerun this exact task"
+        }
+        TaskFailure::UncoveredItems { .. } => {
+            "add or narrow tests until every reported target coverage item executes"
+        }
+        TaskFailure::MutationFailures { .. } => {
+            "strengthen this task class until it catches every reported planned mutant"
+        }
+    }
+}
+
+/// One exact attempted command, or an honest statement that no command was
+/// observed at the process boundary.
+fn external_command(command: Option<&ExternalCommand>) -> Value {
+    let fields = command.map_or_else(
+        || {
+            vec![(
+                KnownKey::State.into(),
+                Value::Text("not-observed".to_owned()),
+            )]
+        },
+        |observed| {
+            vec![
+                (
+                    KnownKey::Arguments.into(),
+                    Value::Array(
+                        observed
+                            .arguments()
+                            .iter()
+                            .cloned()
+                            .map(Value::Text)
+                            .collect(),
+                    ),
+                ),
+                (
+                    KnownKey::Program.into(),
+                    Value::Text(observed.program().to_owned()),
+                ),
+                (KnownKey::State.into(), Value::Text("attempted".to_owned())),
+            ]
+        },
+    );
+    Value::Object(Object::from_known(fields))
 }
 
 /// Every cleanup-proven retained artifact in canonical order.
@@ -2689,10 +2903,10 @@ mod tests {
 
         #[test]
         fn an_unsupported_version_has_no_source() {
-            let error = SchemaVersion::parse("6").expect_err("version six is unsupported");
+            let error = SchemaVersion::parse("7").expect_err("version seven is unsupported");
             assert_eq!(
                 error.to_string(),
-                "evidence schema version \"6\" is not supported by this build"
+                "evidence schema version \"7\" is not supported by this build"
             );
             assert!(error.source().is_none());
         }
@@ -2759,6 +2973,11 @@ mod tests {
         }
 
         #[test]
+        fn accepts_the_complete_task_failure_version() {
+            assert_eq!(SchemaVersion::parse("6"), Ok(SchemaVersion::V6));
+        }
+
+        #[test]
         fn the_current_version_round_trips_through_its_rendering() {
             let rendered = SchemaVersion::CURRENT.to_string();
             assert_eq!(SchemaVersion::parse(&rendered), Ok(SchemaVersion::CURRENT));
@@ -2767,9 +2986,9 @@ mod tests {
         #[test]
         fn fails_closed_on_a_newer_version() {
             assert_eq!(
-                SchemaVersion::parse("6"),
+                SchemaVersion::parse("7"),
                 Err(Error::UnsupportedSchemaVersion {
-                    version: "6".to_owned()
+                    version: "7".to_owned()
                 })
             );
         }
@@ -3054,7 +3273,7 @@ mod tests {
                  \"total_bytes\":3,\"truncated\":false}},\"kind\":\"started_and_reaped\",\
                  \"written_bytes\":3}},\"jobs\":4,\"mode\":\"mutation\",\"phase\":\
                  \"pre_plan\",\"retained_artifacts\":[\"/tmp/a\",\"/tmp/z\"],\
-                 \"schema_version\":5,\"selector\":\"HEAD\",\"termination\":\
+                 \"schema_version\":6,\"selector\":\"HEAD\",\"termination\":\
                  \"interrupted\",\"verbose\":true}\n"
             );
             for forbidden in [
@@ -3485,12 +3704,12 @@ mod tests {
         };
         use crate::model::selector::Selector;
         use crate::model::task::{
-            BranchSide, Capture, CoverageClaim, CoverageDimension, Diagnostic, FailedExit,
-            MutationEvidence, MutationFailure, MutationFailureKind, MutationFailures, Observation,
-            RunSummary, SourceLocation, SourcePosition, Task, TaskFailure, TaskOutcome, TaskScope,
-            TerminalState, UncoveredItem, UncoveredItems, Withheld,
+            BranchSide, Capture, CoverageClaim, CoverageDimension, Diagnostic, ExternalCommand,
+            FailedExit, MutationEvidence, MutationFailure, MutationFailureKind, MutationFailures,
+            Observation, RunSummary, SourceLocation, SourcePosition, Task, TaskFailure,
+            TaskOutcome, TaskScope, TerminalState, UncoveredItem, UncoveredItems, Withheld,
         };
-        use core::num::{NonZeroU8, NonZeroUsize};
+        use core::num::{NonZeroU8, NonZeroU32, NonZeroUsize};
 
         /// Canonical JSON for the source-level union boundary.
         const CLAIM_JSON: &str = "{\"boundary\":\"task-target-owned-source-span\",\
@@ -3900,7 +4119,7 @@ mod tests {
         }
 
         #[test]
-        fn signal_failure_renders_exact_task_and_completed_summary() {
+        fn v5_signal_failure_renders_exact_task_and_completed_summary() {
             let outcome = TaskOutcome {
                 task: task("double"),
                 state: TerminalState::Failed {
@@ -3917,7 +4136,8 @@ mod tests {
                 options(),
                 RunSummary::new(snapshot('a'), Mode::Test, vec![outcome])
                     .expect("the signal outcome must record"),
-            );
+            )
+            .with_schema_version_for_test(SchemaVersion::V5);
 
             let rendered = evidence.render().expect("the signal evidence must compose");
 
@@ -3970,6 +4190,149 @@ mod tests {
                  \"task_kind\":\"test\"}],\"termination\":\"completed\",\
                  \"tools\":[{\"name\":\"rustc\",\"version\":\"1.97.0\"}],\
                  \"verdict\":\"failed\"}\n"
+            );
+        }
+
+        #[test]
+        fn v6_task_failure_names_the_exact_command_and_corrective_context() {
+            let observation = Observation::blank().with_command(ExternalCommand::new(
+                "cargo".to_owned(),
+                vec![
+                    "nextest".to_owned(),
+                    "run".to_owned(),
+                    "--locked".to_owned(),
+                ],
+            ));
+            let outcome = TaskOutcome {
+                task: task("double"),
+                state: TerminalState::Failed {
+                    observation,
+                    failure: TaskFailure::ChildExit {
+                        exit: FailedExit::Signal {
+                            signal: NonZeroU8::new(9).expect("nine is non-zero"),
+                        },
+                    },
+                },
+            };
+            let events = Run::new(
+                Selector::parse("HEAD").expect("the fixture selector must parse"),
+                options(),
+                RunSummary::new(snapshot('a'), Mode::Test, vec![outcome])
+                    .expect("the signal outcome must record"),
+            )
+            .events()
+            .expect("the V6 evidence must compose");
+            let task = events.first().expect("one task event must exist");
+            assert_eq!(
+                field(task, "failure"),
+                "{\"checked\":\"the selected external verification command completed \
+                 successfully\",\"class\":\"verification\",\"command\":{\"arguments\":\
+                 [\"nextest\",\"run\",\"--locked\"],\"program\":\"cargo\",\"state\":\
+                 \"attempted\"},\"exit\":\"signal 9\",\"found\":\"signal 9\",\"kind\":\
+                 \"child-exit\",\"remedy\":\"inspect the bounded observation, repair the \
+                 selected tests or invocation, and rerun this exact task\",\"target\":\
+                 \"model::double\",\"task_kind\":\"test\",\"tools\":[{\"name\":\"rustc\",\
+                 \"version\":\"1.97.0\"}]}"
+            );
+        }
+
+        #[test]
+        fn v6_task_refusal_states_that_no_command_was_observed() {
+            let outcome = TaskOutcome {
+                task: task("double"),
+                state: TerminalState::Refused {
+                    class: FailureClass::Tooling,
+                    detail: Diagnostic::bounded("runner setup refused"),
+                },
+            };
+            let events = Run::new(
+                Selector::parse("HEAD").expect("the fixture selector must parse"),
+                options(),
+                RunSummary::new(snapshot('a'), Mode::Test, vec![outcome])
+                    .expect("the refusal must record"),
+            )
+            .events()
+            .expect("the V6 refusal must compose");
+            let task = events.first().expect("one task event must exist");
+            let failure: serde_json::Value = serde_json::from_str(&field(task, "failure"))
+                .expect("the failure object must parse");
+
+            assert_eq!(
+                failure
+                    .pointer("/command/state")
+                    .and_then(serde_json::Value::as_str),
+                Some("not-observed")
+            );
+            assert_eq!(
+                failure
+                    .pointer("/checked")
+                    .and_then(serde_json::Value::as_str),
+                Some("the task runner reached an observable child result")
+            );
+            assert_eq!(
+                failure
+                    .pointer("/found")
+                    .and_then(serde_json::Value::as_str),
+                Some("runner setup refused")
+            );
+            assert_eq!(
+                failure
+                    .pointer("/target")
+                    .and_then(serde_json::Value::as_str),
+                Some("model::double")
+            );
+            assert_eq!(
+                failure
+                    .pointer("/task_kind")
+                    .and_then(serde_json::Value::as_str),
+                Some("test")
+            );
+            assert!(failure.pointer("/tools/0/version").is_some());
+            assert!(failure.pointer("/remedy").is_some());
+        }
+
+        #[test]
+        fn v6_skipped_tests_state_the_counted_fact_and_remedy() {
+            let outcome = TaskOutcome {
+                task: task("double"),
+                state: TerminalState::Failed {
+                    observation: Observation::blank(),
+                    failure: TaskFailure::SkippedRequiredTests {
+                        count: NonZeroU32::new(2).expect("two skipped tests is non-zero"),
+                    },
+                },
+            };
+            let events = Run::new(
+                Selector::parse("HEAD").expect("the fixture selector must parse"),
+                options(),
+                RunSummary::new(snapshot('a'), Mode::Test, vec![outcome])
+                    .expect("the skipped outcome must record"),
+            )
+            .events()
+            .expect("the V6 failure must compose");
+            let task = events.first().expect("one task event must exist");
+            let failure: serde_json::Value = serde_json::from_str(&field(task, "failure"))
+                .expect("the failure object must parse");
+
+            assert_eq!(
+                failure
+                    .pointer("/checked")
+                    .and_then(serde_json::Value::as_str),
+                Some("every required selected test executed")
+            );
+            assert_eq!(
+                failure
+                    .pointer("/found")
+                    .and_then(serde_json::Value::as_str),
+                Some("2 required selected tests were skipped")
+            );
+            assert_eq!(
+                failure
+                    .pointer("/remedy")
+                    .and_then(serde_json::Value::as_str),
+                Some(
+                    "remove the skip or ignore condition so every required selected test executes"
+                )
             );
         }
 
@@ -4422,28 +4785,62 @@ mod tests {
             let evidence = field(task, "mutation_evidence");
             let rendered_failure = field(task, "failure");
             let tasks = field(summary, "tasks");
+            let failure: serde_json::Value =
+                serde_json::from_str(&rendered_failure).expect("the failure object must parse");
 
             assert_eq!(
-                (rendered_failure, tasks),
-                (
-                    "{\"class\":\"verification\",\"count\":1,\"items\":[{\
-                     \"candidate\":{\"file\":\"alpha/src/lib.rs\",\"function\":\"double\",\
-                     \"function_span\":{\"end_exclusive\":{\"column\":2,\"line\":9},\
-                     \"start\":{\"column\":1,\"line\":1}},\"genre\":\"FnValue\",\
-                     \"mutation_span\":{\"end_exclusive\":{\"column\":6,\"line\":4},\
-                     \"start\":{\"column\":5,\"line\":4}},\"name\":\"survivor\",\
-                     \"package\":\"alpha\",\"replacement\":\"0\",\
-                     \"return_type\":\"-> u64\"},\"kind\":\"surviving\"}],\
-                     \"kind\":\"mutation-failures\"}"
-                        .to_owned(),
-                    format!(
-                        "[{{\"failure_class\":\"verification\",\"mutation_evidence\":\
-                         {evidence},\"state\":\"failed\",\
-                         \"task_id\":\"model::double#mutation-unit\",\
-                         \"task_kind\":\"mutation-unit\"}}]"
-                    ),
+                tasks,
+                format!(
+                    "[{{\"failure_class\":\"verification\",\"mutation_evidence\":\
+                     {evidence},\"state\":\"failed\",\
+                     \"task_id\":\"model::double#mutation-unit\",\
+                     \"task_kind\":\"mutation-unit\"}}]"
                 )
             );
+            assert_eq!(
+                failure
+                    .pointer("/checked")
+                    .and_then(serde_json::Value::as_str),
+                Some("every planned mutant satisfied the task-class policy")
+            );
+            assert_eq!(
+                failure
+                    .pointer("/found")
+                    .and_then(serde_json::Value::as_str),
+                Some("1 planned mutants violated the task-class policy")
+            );
+            assert_eq!(
+                failure
+                    .pointer("/target")
+                    .and_then(serde_json::Value::as_str),
+                Some("model::double")
+            );
+            assert_eq!(
+                failure
+                    .pointer("/task_kind")
+                    .and_then(serde_json::Value::as_str),
+                Some("mutation-unit")
+            );
+            assert_eq!(
+                failure
+                    .pointer("/command/state")
+                    .and_then(serde_json::Value::as_str),
+                Some("not-observed")
+            );
+            assert_eq!(
+                failure
+                    .pointer("/items/0/kind")
+                    .and_then(serde_json::Value::as_str),
+                Some("surviving")
+            );
+            assert_eq!(
+                failure
+                    .pointer("/items/0/candidate/name")
+                    .and_then(serde_json::Value::as_str),
+                Some("survivor")
+            );
+            assert!(failure.pointer("/tools/0/version").is_some());
+            assert!(failure.pointer("/remedy").is_some());
         }
 
         #[test]
@@ -4542,7 +4939,6 @@ mod tests {
                 "contracts",
                 "tools",
                 "coverage_claim",
-                "failure",
             ]
             .map(|name| field(event, name));
 
@@ -4561,17 +4957,61 @@ mod tests {
                         .to_owned(),
                     coverage_tools(),
                     CLAIM_JSON.to_owned(),
-                    "{\"class\":\"verification\",\"count\":2,\"items\":[{\"dimension\":{\
-                     \"kind\":\"function\"},\
-                     \"execution_count\":0,\"location\":{\"end_exclusive\":{\"column\":4,\
-                     \"line\":7},\"start\":{\"column\":2,\"line\":3}}},{\"dimension\":{\
-                     \"kind\":\"branch\",\"side\":\"not-taken\"},\"execution_count\":0,\
-                     \"location\":{\"end_exclusive\":{\"column\":9,\"line\":4},\"start\":{\
-                     \"column\":1,\"line\":4}}}],\"kind\":\"uncovered-items\"}"
-                        .to_owned(),
                 ],
                 "one self-contained event must bind exact findings to their function and class"
             );
+            let failure: serde_json::Value =
+                serde_json::from_str(&field(event, "failure")).expect("the failure must parse");
+            assert_eq!(
+                failure
+                    .pointer("/checked")
+                    .and_then(serde_json::Value::as_str),
+                Some("every required target coverage item executed")
+            );
+            assert_eq!(
+                failure
+                    .pointer("/found")
+                    .and_then(serde_json::Value::as_str),
+                Some("2 required coverage items were uncovered")
+            );
+            assert_eq!(
+                failure
+                    .pointer("/target")
+                    .and_then(serde_json::Value::as_str),
+                Some("model::double")
+            );
+            assert_eq!(
+                failure
+                    .pointer("/task_kind")
+                    .and_then(serde_json::Value::as_str),
+                Some("coverage-unit")
+            );
+            assert_eq!(
+                failure
+                    .pointer("/command/state")
+                    .and_then(serde_json::Value::as_str),
+                Some("not-observed")
+            );
+            assert_eq!(
+                failure
+                    .pointer("/count")
+                    .and_then(serde_json::Value::as_u64),
+                Some(2)
+            );
+            assert_eq!(
+                failure
+                    .pointer("/items/1/dimension/side")
+                    .and_then(serde_json::Value::as_str),
+                Some("not-taken")
+            );
+            assert_eq!(
+                failure.pointer("/tools"),
+                Some(
+                    &serde_json::from_str(&coverage_tools())
+                        .expect("the exact tool evidence must parse")
+                )
+            );
+            assert!(failure.pointer("/remedy").is_some());
         }
 
         #[test]

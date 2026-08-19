@@ -143,18 +143,18 @@ After command-line parsing succeeds, standard output is reserved for JSONL.
 Human progress, summaries, skipped-construct diagnostics, and refusal details
 go to standard error.
 
-This release emits JSONL schema version `5`. The schema number, event names,
+This release emits JSONL schema version `6`. The schema number, event names,
 field meanings, and exit-status table are compatibility surface. Consumers
 must inspect `schema_version` and reject any version they do not implement;
 they must not guess that a newer document preserves an older meaning. Schema
-V5 has two document shapes: planned reports contain `task_observation` events
+V6 has two document shapes: planned reports contain `task_observation` events
 followed by `run_summary`, while a source-proven refusal before planning emits
 one `invocation_failure` event.
 
-Every planned V5 event carries `cargo_execution_inputs`: independent non-secret
-fingerprints for the complete captured Cargo configuration graph, selected
-workspace lock state and bytes, and inherited child environment after the
-mandatory scrub policy. Those identities contribute to `run_id`. Raw
+Every planned V6 event retains V5's `cargo_execution_inputs`: independent
+non-secret fingerprints for the complete captured Cargo configuration graph,
+selected workspace lock state and bytes, and inherited child environment after
+the mandatory scrub policy. Those identities contribute to `run_id`. Raw
 configuration, lock, and environment values are not published.
 
 Once a plan exists, every planned task receives one terminal state and the
@@ -163,7 +163,13 @@ followed by one canonical `run_summary`. A setup refusal that has no child
 observation uses `refused`; it does not fabricate empty output. A later report-
 collection refusal preserves the exact task outcomes already collected.
 
-The V5 summary retains V4's execution, postflight, cleanup, and termination
+Every V6 planned-task failure states what was checked and found, its exact
+function and task class, the relevant exact tool table, and the next useful
+corrective action. If a child reached the process boundary, `command` retains
+its program and argument boundaries with state `attempted`; a refusal before
+that boundary records state `not-observed` instead of fabricating a command.
+
+The V6 summary retains V4's execution, postflight, cleanup, and termination
 independently. Execution or report collection can be refused while postflight
 still records stable or refused inputs; cleanup can be removed, retained, or
 unverified without erasing either earlier result. Combined failures remain
@@ -172,7 +178,7 @@ with internal status.
 
 An empty successful production selection emits only an explicit summary saying
 that no function verification ran. A source-proven refusal before a plan exists
-emits one schema-V5 `invocation_failure` instead: it has no fabricated run ID,
+emits one schema-V6 `invocation_failure` instead: it has no fabricated run ID,
 task, outcome, or verdict. A refusal without enough bounded source evidence emits
 no partial JSONL document.
 
