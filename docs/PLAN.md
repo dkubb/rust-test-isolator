@@ -49,13 +49,15 @@ subject or a passing unit test.
 | 5 | Delivered | Default-mode planning, execution, scheduling, exact common tool pins, effective Cargo configuration, nextest confinement, structured run-result parsing, and V7 terminal evidence are implemented and tested. |
 | 6 | Delivered | Coverage execution, exact common and mode-specific pins, verdicts, preserved setup and collection refusals, and additive postflight evidence are implemented and tested. |
 | 7 | Delivered | Mutation execution, exact common and mode-specific pins, verdicts, preserved collection refusals, and additive postflight evidence are implemented and tested. |
-| 8 | Verification | Self-dogfood, consumer comparisons, exact compatibility enforcement, artifact confinement, and terminal-evidence reconciliation are implemented; a fresh independent audit and clean full gate remain before completion is reclaimed. |
+| 8 | Verification | Self-dogfood, consumer comparisons, exact compatibility enforcement, artifact confinement, and terminal-evidence reconciliation are implemented; the clean full gate and all three exact-head modes pass, and a fresh independent audit remains before completion is reclaimed. |
 
-Verification checkpoint: on 2026-08-18, `just ci` passed from clean `main` at
-`787d361`. That gate proves formatting, linting, tests, doctests, zero-uncovered
-library coverage, dependency policy, documentation checks, and cleanliness. A
-fresh semantic audit nevertheless reopened the cross-stage boundaries above;
-green mechanics alone do not satisfy the Completion Definition.
+Verification checkpoint: on 2026-08-19, `just ci` passed from clean `main` at
+`7de76a5`. That gate proves formatting, linting, tests, doctests, zero-uncovered
+library coverage, dependency policy, documentation checks, and cleanliness.
+Exact-head default and coverage self-dogfood then passed with `--jobs 1`; exact-
+head mutation passed all 56 planned tasks. A fresh semantic audit remains the
+final independent check because green mechanics alone do not satisfy the
+Completion Definition.
 
 ## Stage 0: Resolve the Constraint Wall
 
@@ -434,6 +436,11 @@ change after discrepancies are resolved.
 
 Current dogfood evidence:
 
+- The 2026-08-19 closure replay at `7de76a5` passes clean `just ci` and all
+  three exact-head modes. Default and coverage ran serially with `--jobs 1`;
+  mutation passed all 56 planned tasks after its focused evidence-schema replay
+  caught all eight viable V6/V7 boundary mutants. Every successful run ended
+  with completed termination, a clean postflight, and reset success logs.
 - Default-mode self-dogfood over `04501b4^..63b80bb` passes end to end under
   the pinned Rust 1.97.0 toolchain. The repair added one runtime-input property
   contract, disambiguated the private module-directory helper, admitted Cargo's
@@ -486,16 +493,13 @@ Current dogfood evidence:
 
 Next executable sequence:
 
-1. Run the complete clean repository gate over the V7 provenance and
-   terminal-evidence
-   implementation and reconciled documents.
-2. Repeat an independent plan-to-implementation audit. Reclaim Delivered only
+1. Repeat an independent plan-to-implementation audit. Reclaim Delivered only
    when that audit finds no unexplained acceptance gap and clean `just ci`
    still passes.
-3. Repeat the three real self-dogfood modes and one consumer comparison if the
+2. Repeat the three real self-dogfood modes and one consumer comparison if the
    independent audit identifies a behavior boundary not exercised by the
    existing witnesses.
-4. Keep `git-split` gate adoption separate. If it adopts the strict modes,
+3. Keep `git-split` gate adoption separate. If it adopts the strict modes,
    expand its unit and generated contracts until the recorded 70-task coverage
    and mutation comparisons pass; do not weaken this tool's class-independent
    claims to make adoption easier.
@@ -590,7 +594,8 @@ spike is either ratified or explicitly deferred outside those claims, the full
 gate leaves a clean checkout, and the documentation matches the shipped JSONL
 and CLI compatibility surfaces.
 
-That definition remains pending until the clean full gate and a fresh
-independent PLAN-to-implementation audit confirm the reconciled V7 delivery.
-Consumer adoption debt remains outside this repository and does not weaken or
-expand the product claims being repaired here.
+That definition remains pending until a fresh independent
+PLAN-to-implementation audit confirms the reconciled V7 delivery. The clean
+full gate and all three exact-head modes pass at the recorded 2026-08-19
+checkpoint. Consumer adoption debt remains outside this repository and does
+not weaken or expand the product claims being repaired here.
