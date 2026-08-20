@@ -447,6 +447,16 @@ change after discrepancies are resolved.
 
 Current dogfood evidence:
 
+- On 2026-08-20, canonical empty-tree coverage self-dogfood first reached the
+  strict pre-plan contract boundary with 1,494 unmapped production targets.
+  Removing the test profile's false `cfg(test)` targets and repairing the
+  first four deterministic contract failures reduced that backlog to 1,402 at
+  `d107403`; each repair passed focused coverage, focused mutation, and clean
+  `just ci`. The sweep is functioning as specified but cannot plan coverage
+  tasks until every production target has usable unit and, where required,
+  property contracts. The next exact failure is
+  `adapters::coverage::<error::Error for Error>::source` without a property
+  contract.
 - The 2026-08-19 closure replay at `7de76a5` passes clean `just ci` and all
   three exact-head modes. Default and coverage ran serially with `--jobs 1`;
   mutation passed all 56 planned tasks after its focused evidence-schema replay
@@ -511,6 +521,11 @@ Post-delivery sequence:
    expand its unit and generated contracts until the recorded 70-task coverage
    and mutation comparisons pass; do not weaken this tool's class-independent
    claims to make adoption easier.
+3. Continue the canonical empty-tree coverage sweep from the first reported
+   contract failure. For each repair, run focused coverage and mutation with a
+   production-owned selector hunk when the final change is test-only, then run
+   clean `just ci`. After pre-plan mapping is complete, repair source-coverage
+   failures in the same order before beginning the empty-tree mutation sweep.
 
 The 2026-08-19 workspace, lockfile, and ambient-input repairs completed the former
 configuration-input and artifact item. The pinned Cargo build selects one root
