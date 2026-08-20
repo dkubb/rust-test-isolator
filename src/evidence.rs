@@ -1513,6 +1513,8 @@ impl PlanlessFailure {
 /// existing refusal; callers cannot fabricate child or artifact lifecycle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvocationFailure {
+    /// The schema version this evidence is emitted under.
+    schema_version: SchemaVersion,
     /// The caller's exact unnormalized selector input.
     selector: String,
     /// The requested verification mode.
@@ -1543,6 +1545,7 @@ impl InvocationFailure {
         retained_artifacts: Vec<AbsolutePath>,
     ) -> Self {
         Self {
+            schema_version: SchemaVersion::CURRENT,
             selector: selector.to_owned(),
             mode,
             jobs,
@@ -1577,6 +1580,18 @@ impl InvocationFailure {
         )
     }
 
+    /// Selects one frozen schema for compatibility tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn with_schema_version_for_test(
+        mut self,
+        schema_version: SchemaVersion,
+    ) -> Self {
+        self.schema_version = schema_version;
+        self
+    }
+
     /// The sole taskless event for this failed invocation.
     ///
     /// # Errors
@@ -1589,7 +1604,7 @@ impl InvocationFailure {
         Ok(Event(Object::from_known(vec![
             (
                 KnownKey::SchemaVersion.into(),
-                Value::Number(SchemaVersion::CURRENT.number()),
+                Value::Number(self.schema_version.number()),
             ),
             (
                 KnownKey::Event.into(),
@@ -4064,7 +4079,7 @@ mod tests {
             ArtifactRequestPresentation, CompletedChildPresentation, GitCallPresentation,
             GitInvocationPresentation, GitProjectionPresentation, GitSourceAcquisitionPresentation,
             InvocationFailure, ListingKindPresentation, PlanlessCancellationCause,
-            PlanlessChildStage, PlanlessFailure, PlanlessGitStage, PlanlessStage,
+            PlanlessChildStage, PlanlessFailure, PlanlessGitStage, PlanlessStage, SchemaVersion,
             SourceAcquisitionPresentation,
         };
         use crate::failure::FailureClass;
@@ -4108,6 +4123,7 @@ mod tests {
                 failure,
                 Vec::new(),
             )
+            .with_schema_version_for_test(SchemaVersion::V8)
         }
 
         /// One exactly rendered top-level event field.
@@ -4189,7 +4205,7 @@ mod tests {
         }
 
         #[test]
-        fn renders_one_open_post_child_refusal() {
+        fn v7_renders_one_open_post_child_refusal_as_exact_jsonl() {
             let failure = PlanlessFailure::child_refusal(
                 PlanlessChildStage::Probe,
                 child_request(),
@@ -4198,15 +4214,24 @@ mod tests {
                 child_result(),
             );
 
+            let rendered = invocation(failure)
+                .with_schema_version_for_test(SchemaVersion::V7)
+                .render()
+                .expect("the frozen V7 evidence must compose");
+
             assert_eq!(
-                field(&invocation(failure), "failure"),
-                "{\"cause\":\"open\",\"child\":{\"completion\":{\"kind\":\
+                rendered,
+                "{\"event\":\"invocation_failure\",\"fail_fast\":false,\
+                 \"failure\":{\"cause\":\"open\",\"child\":{\"completion\":{\"kind\":\
                  \"succeeded\"},\"stderr\":{\"retained\":\"\",\"total_bytes\":0,\
                  \"truncated\":false},\"stdout\":{\"retained\":\"\",\"total_bytes\":0,\
                  \"truncated\":false}},\"class\":\"contract\",\"detail\":\
                  \"inventory mapping refused\",\"kind\":\"child_refusal\",\"request\":{\
                  \"arguments\":[\"--version\"],\"directory\":\"/repo\",\"environment\":[],\
-                 \"program\":\"rustc\",\"stdout_capture\":\"structured\"},\"stage\":\"probe\"}"
+                 \"program\":\"rustc\",\"stdout_capture\":\"structured\"},\"stage\":\"probe\"},\
+                 \"jobs\":1,\"mode\":\"mutation\",\"phase\":\"pre_plan\",\
+                 \"retained_artifacts\":[],\"schema_version\":7,\"selector\":\"HEAD\",\
+                 \"termination\":\"failed\",\"verbose\":false}\n"
             );
         }
 

@@ -5856,7 +5856,8 @@ mod tests {
         use crate::cli::Mode;
         use crate::discover::targets::Error as TargetError;
         use crate::evidence::{
-            Error as EvidenceError, PlanlessChildStage, PlanlessGitStage, PlanlessStage,
+            Error as EvidenceError, InvocationFailure, PlanlessChildStage, PlanlessGitStage,
+            PlanlessStage, SchemaVersion,
         };
         use crate::failure::FailureClass;
         use crate::git::blob;
@@ -6173,6 +6174,14 @@ mod tests {
             Err(RepositoryError::Empty {
                 domain: "Git artifact presentation",
             })
+        }
+
+        /// Projects every frozen-schema fixture onto one stable artifact path.
+        fn frozen_v7_artifact_path(
+            _root: &AbsolutePath,
+            _relative: &RepositoryPath,
+        ) -> Result<AbsolutePath, RepositoryError> {
+            AbsolutePath::parse("/owned/v7-artifact")
         }
 
         /// Resets the current test thread's deterministic projection call
@@ -6811,29 +6820,73 @@ mod tests {
                 Error::Tooling {
                     detail: "frozen V7 source projection".to_owned(),
                 },
-                AbsolutePath::join,
+                frozen_v7_artifact_path,
             ) else {
                 panic!("the frozen V7 projection must remain taskless")
             };
-            let report = before_report(&request(), &failure, Vec::new())
-                .expect("the frozen V7 source evidence must compose");
-            let event: serde_json::Value = serde_json::from_str(report.events.trim())
-                .expect("the frozen V7 source event must parse");
+            let invocation_request = request();
+            let evidence = failure
+                .evidence
+                .expect("the frozen V7 source evidence must project");
+            let rendered = InvocationFailure::new(
+                &invocation_request.selector,
+                invocation_request.mode,
+                invocation_request.jobs,
+                invocation_request.fail_fast,
+                invocation_request.verbose,
+                evidence,
+                Vec::new(),
+            )
+            .with_schema_version_for_test(SchemaVersion::V7)
+            .render()
+            .expect("the frozen V7 source evidence must compose");
 
             assert_eq!(
-                event
-                    .pointer("/failure/acquisitions")
-                    .and_then(serde_json::Value::as_array)
-                    .map(Vec::len),
-                Some(3)
+                rendered,
+                concat!(
+                    "{\"event\":\"invocation_failure\",\"fail_fast\":false,",
+                    "\"failure\":{\"acquisitions\":[{\"child\":{",
+                    "\"completion\":{\"kind\":\"succeeded\"},\"stderr\":{",
+                    "\"retained\":\"\",\"total_bytes\":0,\"truncated\":false},",
+                    "\"stdout\":{\"retained\":\"\",\"total_bytes\":0,",
+                    "\"truncated\":false}},\"file\":\"src/lib.rs\",",
+                    "\"invocation\":{\"arguments\":[\"first\"],",
+                    "\"index_file\":\"/owned/v7-index\",\"kind\":\"indexed\"},",
+                    "\"request\":{\"child\":{\"arguments\":[\"first\"],",
+                    "\"directory\":\"/workspace\",\"environment\":[],",
+                    "\"program\":\"git\",\"stdout_capture\":\"diagnostic\"},",
+                    "\"limit_bytes\":64,\"output\":\"/owned/v7-artifact\"},",
+                    "\"state\":\"present\",\"written_bytes\":3},{\"child\":{",
+                    "\"completion\":{\"kind\":\"succeeded\"},\"stderr\":{",
+                    "\"retained\":\"\",\"total_bytes\":0,\"truncated\":false},",
+                    "\"stdout\":{\"retained\":\"\",\"total_bytes\":0,",
+                    "\"truncated\":false}},\"file\":\"src/missing.rs\",",
+                    "\"invocation\":{\"arguments\":[\"second\"],",
+                    "\"kind\":\"repository\"},\"request\":{\"child\":{",
+                    "\"arguments\":[\"second\"],\"directory\":\"/workspace\",",
+                    "\"environment\":[],\"program\":\"git\",",
+                    "\"stdout_capture\":\"diagnostic\"},\"limit_bytes\":64,",
+                    "\"output\":\"/owned/v7-artifact\"},\"state\":\"absent\",",
+                    "\"written_bytes\":3},{\"child\":{\"completion\":{",
+                    "\"kind\":\"succeeded\"},\"stderr\":{\"retained\":\"\",",
+                    "\"total_bytes\":0,\"truncated\":false},\"stdout\":{",
+                    "\"retained\":\"\",\"total_bytes\":0,\"truncated\":false}},",
+                    "\"file\":\"src/missing/mod.rs\",\"invocation\":{",
+                    "\"arguments\":[\"third\"],\"kind\":\"repository\"},",
+                    "\"request\":{\"child\":{\"arguments\":[\"third\"],",
+                    "\"directory\":\"/workspace\",\"environment\":[],",
+                    "\"program\":\"git\",\"stdout_capture\":\"diagnostic\"},",
+                    "\"limit_bytes\":64,\"output\":\"/owned/v7-artifact\"},",
+                    "\"state\":\"absent\",\"written_bytes\":3}],",
+                    "\"cause\":\"open\",\"class\":\"tooling\",",
+                    "\"detail\":\"frozen V7 source projection\",",
+                    "\"kind\":\"git_refusal\",\"projection\":\"source_read\",",
+                    "\"stage\":\"git_discovery\"},\"jobs\":1,\"mode\":\"test\",",
+                    "\"phase\":\"pre_plan\",\"retained_artifacts\":[],",
+                    "\"schema_version\":7,\"selector\":\"HEAD\",",
+                    "\"termination\":\"failed\",\"verbose\":false}\n",
+                )
             );
-            assert_eq!(
-                event
-                    .pointer("/failure/acquisitions/0/invocation/index_file")
-                    .and_then(serde_json::Value::as_str),
-                Some("/owned/v7-index")
-            );
-            assert!(event.pointer("/failure/acquisitions/0/calls").is_none());
         }
 
         #[cfg(unix)]
