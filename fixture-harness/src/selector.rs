@@ -445,13 +445,66 @@ fn resolve_range(
     start: &str,
     end: Option<&str>,
 ) -> Result<Resolution, Error> {
+    let operations = RangeOperations {
+        commit: Box::new(|expression| {
+            capture::probe(repo, &capture::peel_to_commit(expression)).map_err(Error::from)
+        }),
+        ancestor: Box::new(|resolved_start, resolved_head| {
+            capture::probe(repo, &capture::is_ancestor(resolved_start, resolved_head))
+                .map_err(Error::from)
+        }),
+        tree: Box::new(|expression| {
+            capture::run(repo, &capture::tree_of(expression)).map_err(Error::from)
+        }),
+        checkout: Box::new(|| capture::snapshot_tree(repo).map_err(Error::from)),
+        diff: Box::new(|before, after| diff_trees(repo, before, after)),
+    };
+    resolve_range_with(&operations, head, start, end)
+}
+
+/// One commit-resolution operation used by the range resolver.
+type CommitOperation<'repo> = dyn Fn(&str) -> Result<Option<String>, Error> + 'repo;
+
+/// One ancestry operation used by the range resolver.
+type AncestorOperation<'repo> = dyn Fn(&str, &str) -> Result<Option<String>, Error> + 'repo;
+
+/// One tree-resolution operation used by the range resolver.
+type TreeOperation<'repo> = dyn Fn(&str) -> Result<String, Error> + 'repo;
+
+/// One checkout-capture operation used by the range resolver.
+type CheckoutOperation<'repo> = dyn Fn() -> Result<String, Error> + 'repo;
+
+/// One tree-diff operation used by the range resolver.
+type DiffOperation<'repo> = dyn Fn(&str, &str) -> Result<Vec<Change>, Error> + 'repo;
+
+/// The exact fallible operations consumed by one range resolution.
+struct RangeOperations<'repo> {
+    /// Resolves one expression to a commit when possible.
+    commit: Box<CommitOperation<'repo>>,
+    /// Proves that one resolved start is an ancestor of `HEAD`.
+    ancestor: Box<AncestorOperation<'repo>>,
+    /// Resolves one commit to its tree.
+    tree: Box<TreeOperation<'repo>>,
+    /// Captures the current checkout tree.
+    checkout: Box<CheckoutOperation<'repo>>,
+    /// Normalizes the diff between two trees.
+    diff: Box<DiffOperation<'repo>>,
+}
+
+/// Resolves one range through an explicit operation boundary so every external
+/// refusal remains directly testable.
+fn resolve_range_with(
+    operations: &RangeOperations<'_>,
+    head: &str,
+    start: &str,
+    end: Option<&str>,
+) -> Result<Resolution, Error> {
     let end_expression = end.unwrap_or("HEAD");
-    let resolved_end =
-        capture::probe(repo, &capture::peel_to_commit(end_expression))?.ok_or_else(|| {
-            Error::UnresolvableExpression {
-                expression: end_expression.to_owned(),
-            }
-        })?;
+    let Some(resolved_end) = (operations.commit)(end_expression)? else {
+        return Err(Error::UnresolvableExpression {
+            expression: end_expression.to_owned(),
+        });
+    };
     if resolved_end != head {
         return Err(Error::EndNotHead {
             expression: end_expression.to_owned(),
@@ -459,28 +512,31 @@ fn resolve_range(
             head: head.to_owned(),
         });
     }
-    let resolved_start =
-        capture::probe(repo, &capture::peel_to_commit(start))?.ok_or_else(|| {
-            Error::UnresolvableExpression {
+    let before_tree = if start == capture::EMPTY_TREE_ID {
+        capture::EMPTY_TREE_ID.to_owned()
+    } else {
+        let Some(resolved_start) = (operations.commit)(start)? else {
+            return Err(Error::UnresolvableExpression {
                 expression: start.to_owned(),
-            }
-        })?;
-    if resolved_start == head {
-        return Err(Error::EmptyRange {
-            start: start.to_owned(),
-            head: head.to_owned(),
-        });
-    }
-    if capture::probe(repo, &capture::is_ancestor(&resolved_start, head))?.is_none() {
-        return Err(Error::NonAncestor {
-            start: start.to_owned(),
-            resolved: resolved_start,
-        });
-    }
-    let before_tree = capture::run(repo, &capture::tree_of(&resolved_start))?;
-    let after_tree = capture::run(repo, &capture::tree_of(head))?;
-    let checkout = capture::snapshot_tree(repo)?;
-    let changes = diff_trees(repo, &before_tree, &after_tree)?;
+            });
+        };
+        if resolved_start == head {
+            return Err(Error::EmptyRange {
+                start: start.to_owned(),
+                head: head.to_owned(),
+            });
+        }
+        if (operations.ancestor)(&resolved_start, head)?.is_none() {
+            return Err(Error::NonAncestor {
+                start: start.to_owned(),
+                resolved: resolved_start,
+            });
+        }
+        (operations.tree)(&resolved_start)?
+    };
+    let after_tree = (operations.tree)(head)?;
+    let checkout = (operations.checkout)()?;
+    let changes = (operations.diff)(&before_tree, &after_tree)?;
     Ok(Resolution {
         dispatch: Dispatch::Range,
         head: head.to_owned(),
@@ -666,6 +722,140 @@ fn parse_line_range(text: &str) -> Result<(u32, u32), Error> {
 mod tests {
     use super::{Change, Hunk, Kind};
 
+    /// Deterministic range operations shared by unit and property contracts.
+    pub(super) mod range_fixtures {
+        use super::super::{Error, RangeOperations, resolve_range_with};
+        use crate::capture::EMPTY_TREE_ID;
+        use crate::scratch::Error as FixtureError;
+
+        /// One external operation that may refuse.
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum Stage {
+            EndCommit,
+            StartCommit,
+            Ancestry,
+            StartTree,
+            AfterTree,
+            Checkout,
+            Diff,
+        }
+
+        /// One deterministic external refusal.
+        fn refusal() -> Error {
+            Error::Fixture {
+                source: FixtureError::Git {
+                    detail: "scripted range refusal".to_owned(),
+                },
+            }
+        }
+
+        /// Builds operations that refuse at one exact stage when requested.
+        fn operations(head: &str, start: &str, failure: Option<Stage>) -> RangeOperations<'static> {
+            let head_for_commit = head.to_owned();
+            let head_for_tree = head.to_owned();
+            let start_for_tree = start.to_owned();
+            RangeOperations {
+                commit: Box::new(move |expression| {
+                    let end_expression = expression == "HEAD";
+                    if failure == Some(Stage::EndCommit) && end_expression {
+                        return Err(refusal());
+                    }
+                    if failure == Some(Stage::StartCommit) && !end_expression {
+                        return Err(refusal());
+                    }
+                    match expression {
+                        "HEAD" | "identity" => Ok(Some(head_for_commit.clone())),
+                        "missing-end" | "missing-start" => Ok(None),
+                        other => Ok(Some(other.to_owned())),
+                    }
+                }),
+                ancestor: Box::new(move |resolved, _head| {
+                    if failure == Some(Stage::Ancestry) {
+                        return Err(refusal());
+                    }
+                    if resolved == "non-ancestor" {
+                        Ok(None)
+                    } else {
+                        Ok(Some(String::new()))
+                    }
+                }),
+                tree: Box::new(move |expression| {
+                    if failure == Some(Stage::StartTree) && expression == start_for_tree {
+                        return Err(refusal());
+                    }
+                    if failure == Some(Stage::AfterTree) && expression == head_for_tree {
+                        return Err(refusal());
+                    }
+                    Ok(format!("{expression}-tree"))
+                }),
+                checkout: Box::new(move || {
+                    if failure == Some(Stage::Checkout) {
+                        Err(refusal())
+                    } else {
+                        Ok("checkout-tree".to_owned())
+                    }
+                }),
+                diff: Box::new(move |_before, _after| {
+                    if failure == Some(Stage::Diff) {
+                        Err(refusal())
+                    } else {
+                        Ok(Vec::new())
+                    }
+                }),
+            }
+        }
+
+        /// Exercises every semantic outcome and fallible operation boundary.
+        pub(in crate::selector) fn verify(head: &str, start: &str) {
+            let successful = operations(head, start, None);
+            let ordinary = resolve_range_with(&successful, head, start, None)
+                .expect("the strict ancestor range must resolve");
+            assert_eq!(ordinary.before_tree, format!("{start}-tree"));
+
+            let empty = resolve_range_with(&successful, head, EMPTY_TREE_ID, Some("HEAD"))
+                .expect("the empty-tree range must resolve");
+            assert_eq!(empty.before_tree, EMPTY_TREE_ID);
+
+            let missing_end = resolve_range_with(&successful, head, start, Some("missing-end"))
+                .expect_err("an unresolvable end must refuse");
+            assert!(matches!(missing_end, Error::UnresolvableExpression { .. }));
+
+            let wrong_end = resolve_range_with(&successful, head, start, Some("other-end"))
+                .expect_err("an end other than HEAD must refuse");
+            assert!(matches!(wrong_end, Error::EndNotHead { .. }));
+
+            let missing_start = resolve_range_with(&successful, head, "missing-start", None)
+                .expect_err("an unresolvable start must refuse");
+            assert!(matches!(
+                missing_start,
+                Error::UnresolvableExpression { .. }
+            ));
+
+            let identity = resolve_range_with(&successful, head, "identity", None)
+                .expect_err("an identity range must refuse");
+            assert!(matches!(identity, Error::EmptyRange { .. }));
+
+            let non_ancestor = resolve_range_with(&successful, head, "non-ancestor", None)
+                .expect_err("a non-ancestor range must refuse");
+            assert!(matches!(non_ancestor, Error::NonAncestor { .. }));
+
+            for stage in [
+                Stage::EndCommit,
+                Stage::StartCommit,
+                Stage::Ancestry,
+                Stage::StartTree,
+                Stage::AfterTree,
+                Stage::Checkout,
+                Stage::Diff,
+            ] {
+                let refusing = operations(head, start, Some(stage));
+                let error = resolve_range_with(&refusing, head, start, None)
+                    .expect_err("the scripted external operation must refuse");
+                assert!(matches!(error, Error::Fixture { .. }));
+            }
+        }
+    }
+
     /// Builds one expected change from its kind and hunks.
     fn change(kind: Kind, hunks: &[Hunk]) -> Change {
         Change {
@@ -803,12 +993,18 @@ mod tests {
 
     mod resolve {
         use super::super::{Dispatch, Error, Kind, Selector, resolve};
+        use super::range_fixtures::verify;
         use super::{change, hunk, linear_committed_changes};
         use crate::capture::EMPTY_TREE_ID;
         use crate::scenario::{
             Forked, Linear, Merged, Rewritten, Rooted, add_ignored, add_untracked, modify_tracked,
             stage_index_only,
         };
+
+        #[test]
+        fn preserves_every_injected_range_operation_outcome() {
+            verify("head-object", "start-object");
+        }
 
         #[test]
         fn dispatches_pending_checkout_for_a_tracked_modification() {
@@ -959,7 +1155,6 @@ mod tests {
         }
 
         #[test]
-        #[should_panic(expected = "the empty-tree range must resolve")]
         fn resolves_the_canonical_empty_tree_as_a_range_start() {
             let linear = Linear::build().expect("the scenario must build");
             let selector = Selector::Range {
@@ -1040,6 +1235,20 @@ mod tests {
             assert!(
                 matches!(error, Error::EndNotHead { .. }),
                 "expected an end-not-HEAD refusal: {error}"
+            );
+        }
+
+        #[test]
+        fn refuses_an_unresolvable_end_expression() {
+            let linear = Linear::build().expect("the scenario must build");
+            let selector = Selector::Range {
+                start: linear.first,
+                end: Some("no-such-end".to_owned()),
+            };
+            let error = resolve(&linear.repo, &selector).expect_err("the range must refuse");
+            assert!(
+                matches!(error, Error::UnresolvableExpression { .. }),
+                "expected an unresolvable expression: {error}"
             );
         }
 
@@ -1372,6 +1581,115 @@ mod proptests {
             #[test]
             fn never_panics_on_arbitrary_text(text in ".{0,40}") {
                 drop(Selector::parse(&text));
+            }
+        }
+    }
+
+    mod resolve {
+        use super::super::tests::range_fixtures::verify;
+        use super::super::{Dispatch, Error, Selector, resolve};
+        use crate::capture::EMPTY_TREE_ID;
+        use crate::scenario::{Forked, Linear, modify_tracked};
+        use proptest::prelude::{ProptestConfig, any, prop_assert, prop_assert_eq, proptest};
+        use proptest::string::string_regex;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4))]
+
+            #[test]
+            fn preserves_every_range_outcome(dirty_checkout in any::<bool>()) {
+                let linear = Linear::build().expect("the scenario must build");
+                if dirty_checkout {
+                    modify_tracked(&linear.repo).expect("the checkout mutation must apply");
+                }
+
+                let ordinary = resolve(
+                    &linear.repo,
+                    &Selector::Range {
+                        start: linear.first.clone(),
+                        end: Some("HEAD".to_owned()),
+                    },
+                )
+                .expect("the strict ancestor range must resolve");
+                prop_assert_eq!(ordinary.dispatch, Dispatch::Range);
+
+                let omitted_end = resolve(
+                    &linear.repo,
+                    &Selector::Range {
+                        start: EMPTY_TREE_ID.to_owned(),
+                        end: None,
+                    },
+                )
+                .expect("the empty-tree range must resolve");
+                prop_assert_eq!(omitted_end.before_tree, EMPTY_TREE_ID);
+
+                let missing_end = resolve(
+                    &linear.repo,
+                    &Selector::Range {
+                        start: linear.first.clone(),
+                        end: Some("no-such-end".to_owned()),
+                    },
+                )
+                .expect_err("an unresolvable end must refuse");
+                let is_missing_end =
+                    matches!(missing_end, Error::UnresolvableExpression { .. });
+                prop_assert!(is_missing_end);
+
+                let wrong_end = resolve(
+                    &linear.repo,
+                    &Selector::Range {
+                        start: linear.first.clone(),
+                        end: Some(linear.first.clone()),
+                    },
+                )
+                .expect_err("an end other than HEAD must refuse");
+                let is_wrong_end = matches!(wrong_end, Error::EndNotHead { .. });
+                prop_assert!(is_wrong_end);
+
+                let missing_start = resolve(
+                    &linear.repo,
+                    &Selector::Range {
+                        start: "no-such-start".to_owned(),
+                        end: None,
+                    },
+                )
+                .expect_err("an unresolvable start must refuse");
+                let is_missing_start =
+                    matches!(missing_start, Error::UnresolvableExpression { .. });
+                prop_assert!(is_missing_start);
+
+                let identity = resolve(
+                    &linear.repo,
+                    &Selector::Range {
+                        start: "HEAD".to_owned(),
+                        end: None,
+                    },
+                )
+                .expect_err("an identity range must refuse");
+                let is_identity = matches!(identity, Error::EmptyRange { .. });
+                prop_assert!(is_identity);
+
+                let forked = Forked::build().expect("the scenario must build");
+                let non_ancestor = resolve(
+                    &forked.repo,
+                    &Selector::Range {
+                        start: "side".to_owned(),
+                        end: None,
+                    },
+                )
+                .expect_err("a non-ancestor start must refuse");
+                let is_non_ancestor = matches!(non_ancestor, Error::NonAncestor { .. });
+                prop_assert!(is_non_ancestor);
+            }
+
+            #[test]
+            fn preserves_every_generated_identity_across_all_outcomes(
+                head in string_regex("h[a-z0-9]{1,12}")
+                    .expect("the head pattern must compile"),
+                start in string_regex("s[a-z0-9]{1,12}")
+                    .expect("the start pattern must compile"),
+            ) {
+                verify(&head, &start);
             }
         }
     }

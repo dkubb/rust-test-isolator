@@ -491,6 +491,12 @@ pub enum Dispatch {
         /// The recorded `HEAD` commit and its tree.
         head: CommitTree,
     },
+    /// An explicit range from Git's canonical empty tree through
+    /// `HEAD`.
+    EmptyTreeRange {
+        /// The recorded `HEAD` commit and its tree.
+        head: CommitTree,
+    },
     /// An explicit range: the start tree against the `HEAD` tree.
     Range {
         /// The range start's commit and tree.
@@ -504,23 +510,23 @@ impl Dispatch {
     /// The stable name used in diagnostics and evidence.
     #[inline]
     #[must_use]
-    pub const fn name(&self) -> &'static str {
+    pub const fn dispatch_name(&self) -> &'static str {
         match *self {
             Self::PendingCheckout { .. } => "pending-checkout",
             Self::FirstParent { .. } => "first-parent",
             Self::Root { .. } => "root",
-            Self::Range { .. } => "range",
+            Self::EmptyTreeRange { .. } | Self::Range { .. } => "range",
         }
     }
 
     /// The before side this rule compares.
     #[inline]
     #[must_use]
-    pub const fn before(&self) -> SourceSnapshot {
+    pub const fn before_snapshot(&self) -> SourceSnapshot {
         match *self {
             Self::PendingCheckout { head, .. } => SourceSnapshot::Commit(head),
             Self::FirstParent { parent, .. } => SourceSnapshot::Commit(parent),
-            Self::Root { .. } => SourceSnapshot::EmptyTree,
+            Self::Root { .. } | Self::EmptyTreeRange { .. } => SourceSnapshot::EmptyTree,
             Self::Range { start, .. } => SourceSnapshot::Commit(start),
         }
     }
@@ -528,12 +534,13 @@ impl Dispatch {
     /// The after side this rule compares.
     #[inline]
     #[must_use]
-    pub const fn after(&self) -> AfterSnapshot {
+    pub const fn after_snapshot(&self) -> AfterSnapshot {
         match *self {
             Self::PendingCheckout { checkout, .. } => AfterSnapshot::Checkout { tree: checkout },
-            Self::FirstParent { head, .. } | Self::Root { head } | Self::Range { head, .. } => {
-                AfterSnapshot::Commit(head)
-            }
+            Self::FirstParent { head, .. }
+            | Self::Root { head }
+            | Self::EmptyTreeRange { head }
+            | Self::Range { head, .. } => AfterSnapshot::Commit(head),
         }
     }
 
@@ -545,6 +552,7 @@ impl Dispatch {
             Self::PendingCheckout { head, .. }
             | Self::FirstParent { head, .. }
             | Self::Root { head }
+            | Self::EmptyTreeRange { head }
             | Self::Range { head, .. } => head,
         }
     }
@@ -554,12 +562,15 @@ impl Dispatch {
     #[must_use]
     pub const fn follows(&self, kind: &SelectorKind) -> bool {
         match (self, kind) {
-            (Self::Range { .. }, &SelectorKind::BaseToHead { .. })
+            (
+                Self::EmptyTreeRange { .. } | Self::Range { .. },
+                &SelectorKind::BaseToHead { .. },
+            )
             | (
                 Self::PendingCheckout { .. } | Self::FirstParent { .. } | Self::Root { .. },
                 &SelectorKind::CurrentChange,
             ) => true,
-            (Self::Range { .. }, &SelectorKind::CurrentChange)
+            (Self::EmptyTreeRange { .. } | Self::Range { .. }, &SelectorKind::CurrentChange)
             | (
                 Self::PendingCheckout { .. } | Self::FirstParent { .. } | Self::Root { .. },
                 &SelectorKind::BaseToHead { .. },
@@ -902,11 +913,15 @@ impl ResolvedChange {
     /// rule, and only the `HEAD` shorthand resolves through the
     /// pending-checkout, first-parent, and root rules.
     #[inline]
-    pub fn new(selector: Selector, dispatch: Dispatch, changes: ChangeSet) -> Result<Self, Error> {
+    pub fn compose(
+        selector: Selector,
+        dispatch: Dispatch,
+        changes: ChangeSet,
+    ) -> Result<Self, Error> {
         if !dispatch.follows(selector.kind()) {
             return Err(Error::DispatchMismatch {
                 selector: selector.kind().name(),
-                dispatch: dispatch.name(),
+                dispatch: dispatch.dispatch_name(),
             });
         }
         Ok(Self {
@@ -1563,29 +1578,77 @@ mod tests {
         }
     }
 
-    /// The `Dispatch::before` and `Dispatch::after` contracts.
-    mod dispatch_snapshots {
+    /// The `Dispatch::before_snapshot` contract.
+    mod before_snapshot {
         use super::{commit_tree, object_id};
-        use crate::model::selector::{AfterSnapshot, Dispatch, SourceSnapshot};
+        use crate::model::selector::{Dispatch, SourceSnapshot};
 
         #[test]
-        fn the_root_rule_compares_the_empty_tree_against_head() {
+        fn the_root_rule_starts_at_the_empty_tree() {
             let dispatch = Dispatch::Root {
                 head: commit_tree('b'),
             };
-            assert_eq!(dispatch.before(), SourceSnapshot::EmptyTree);
-            assert_eq!(dispatch.after(), AfterSnapshot::Commit(commit_tree('b')));
+            assert_eq!(dispatch.before_snapshot(), SourceSnapshot::EmptyTree);
         }
 
         #[test]
-        fn the_pending_checkout_rule_compares_head_against_the_capture() {
+        fn the_pending_checkout_rule_starts_at_head() {
             let dispatch = Dispatch::PendingCheckout {
                 head: commit_tree('b'),
                 checkout: object_id('c'),
             };
-            assert_eq!(dispatch.before(), SourceSnapshot::Commit(commit_tree('b')));
             assert_eq!(
-                dispatch.after(),
+                dispatch.before_snapshot(),
+                SourceSnapshot::Commit(commit_tree('b'))
+            );
+        }
+
+        #[test]
+        fn the_first_parent_rule_starts_at_the_parent() {
+            let dispatch = Dispatch::FirstParent {
+                parent: commit_tree('a'),
+                head: commit_tree('b'),
+            };
+            assert_eq!(
+                dispatch.before_snapshot(),
+                SourceSnapshot::Commit(commit_tree('a'))
+            );
+        }
+
+        #[test]
+        fn the_range_rule_starts_at_its_commit() {
+            let dispatch = Dispatch::Range {
+                start: commit_tree('a'),
+                head: commit_tree('b'),
+            };
+            assert_eq!(
+                dispatch.before_snapshot(),
+                SourceSnapshot::Commit(commit_tree('a'))
+            );
+        }
+
+        #[test]
+        fn the_empty_tree_range_starts_at_the_empty_tree() {
+            let dispatch = Dispatch::EmptyTreeRange {
+                head: commit_tree('b'),
+            };
+            assert_eq!(dispatch.before_snapshot(), SourceSnapshot::EmptyTree);
+        }
+    }
+
+    /// The `Dispatch::after_snapshot` contract.
+    mod after_snapshot {
+        use super::{commit_tree, object_id, range_dispatch};
+        use crate::model::selector::{AfterSnapshot, Dispatch};
+
+        #[test]
+        fn the_pending_checkout_rule_ends_at_the_capture() {
+            let dispatch = Dispatch::PendingCheckout {
+                head: commit_tree('b'),
+                checkout: object_id('c'),
+            };
+            assert_eq!(
+                dispatch.after_snapshot(),
                 AfterSnapshot::Checkout {
                     tree: object_id('c')
                 }
@@ -1593,28 +1656,31 @@ mod tests {
         }
 
         #[test]
-        fn the_first_parent_rule_compares_the_parent_against_head() {
-            let dispatch = Dispatch::FirstParent {
-                parent: commit_tree('a'),
-                head: commit_tree('b'),
-            };
-            assert_eq!(dispatch.before(), SourceSnapshot::Commit(commit_tree('a')));
-            assert_eq!(dispatch.after(), AfterSnapshot::Commit(commit_tree('b')));
-        }
-
-        #[test]
-        fn the_range_rule_compares_the_start_against_head() {
-            let dispatch = Dispatch::Range {
-                start: commit_tree('a'),
-                head: commit_tree('b'),
-            };
-            assert_eq!(dispatch.before(), SourceSnapshot::Commit(commit_tree('a')));
-            assert_eq!(dispatch.after(), AfterSnapshot::Commit(commit_tree('b')));
+        fn every_committed_rule_ends_at_head() {
+            let dispatches = [
+                Dispatch::FirstParent {
+                    parent: commit_tree('a'),
+                    head: commit_tree('b'),
+                },
+                Dispatch::Root {
+                    head: commit_tree('b'),
+                },
+                Dispatch::EmptyTreeRange {
+                    head: commit_tree('b'),
+                },
+                range_dispatch(),
+            ];
+            for dispatch in dispatches {
+                assert_eq!(
+                    dispatch.after_snapshot(),
+                    AfterSnapshot::Commit(commit_tree('b'))
+                );
+            }
         }
     }
 
     /// The `Dispatch::head` contract.
-    mod dispatch_head {
+    mod head {
         use super::{commit_tree, object_id, range_dispatch};
         use crate::model::selector::Dispatch;
 
@@ -1645,12 +1711,20 @@ mod tests {
         }
 
         #[test]
+        fn the_empty_tree_range_anchors_at_the_recorded_head() {
+            let dispatch = Dispatch::EmptyTreeRange {
+                head: commit_tree('b'),
+            };
+            assert_eq!(dispatch.head(), commit_tree('b'));
+        }
+
+        #[test]
         fn the_range_rule_anchors_at_the_recorded_head() {
             assert_eq!(range_dispatch().head(), commit_tree('b'));
         }
     }
 
-    /// The `Dispatch::name` contract.
+    /// The `Dispatch::dispatch_name` contract.
     mod dispatch_name {
         use super::{commit_tree, object_id, range_dispatch};
         use crate::model::selector::Dispatch;
@@ -1670,13 +1744,70 @@ mod tests {
             };
             assert_eq!(
                 [
-                    pending.name(),
-                    first_parent.name(),
-                    root.name(),
-                    range_dispatch().name(),
+                    pending.dispatch_name(),
+                    first_parent.dispatch_name(),
+                    root.dispatch_name(),
+                    Dispatch::EmptyTreeRange {
+                        head: commit_tree('b')
+                    }
+                    .dispatch_name(),
+                    range_dispatch().dispatch_name(),
                 ],
-                ["pending-checkout", "first-parent", "root", "range"]
+                ["pending-checkout", "first-parent", "root", "range", "range"]
             );
+        }
+    }
+
+    /// The `Dispatch::follows` contract.
+    mod follows {
+        use super::{commit_tree, object_id, range_dispatch};
+        use crate::model::selector::{Dispatch, RevisionExpression, SelectorKind};
+
+        /// One explicit-range selector kind.
+        fn range() -> SelectorKind {
+            SelectorKind::BaseToHead {
+                start: RevisionExpression::parse("base")
+                    .expect("the fixture expression must parse"),
+            }
+        }
+
+        #[test]
+        fn current_change_rules_follow_only_the_shorthand() {
+            let current = SelectorKind::CurrentChange;
+            let range = range();
+            let dispatches = [
+                Dispatch::PendingCheckout {
+                    head: commit_tree('b'),
+                    checkout: object_id('c'),
+                },
+                Dispatch::FirstParent {
+                    parent: commit_tree('a'),
+                    head: commit_tree('b'),
+                },
+                Dispatch::Root {
+                    head: commit_tree('b'),
+                },
+            ];
+            for dispatch in dispatches {
+                assert!(dispatch.follows(&current));
+                assert!(!dispatch.follows(&range));
+            }
+        }
+
+        #[test]
+        fn range_rules_follow_only_an_explicit_range() {
+            let current = SelectorKind::CurrentChange;
+            let range = range();
+            let dispatches = [
+                Dispatch::EmptyTreeRange {
+                    head: commit_tree('b'),
+                },
+                range_dispatch(),
+            ];
+            for dispatch in dispatches {
+                assert!(dispatch.follows(&range));
+                assert!(!dispatch.follows(&current));
+            }
         }
     }
 
@@ -1757,8 +1888,8 @@ mod tests {
         }
     }
 
-    /// The `ResolvedChange::new` contract.
-    mod resolved_change_new {
+    /// The `ResolvedChange::compose` contract.
+    mod compose {
         use super::{commit_tree, object_id, range_dispatch};
         use crate::model::selector::{ChangeSet, Dispatch, Error, ResolvedChange, Selector};
 
@@ -1774,7 +1905,7 @@ mod tests {
 
         #[test]
         fn accepts_a_range_selector_through_the_range_rule() {
-            let resolved = ResolvedChange::new(selector("main.."), range_dispatch(), changes())
+            let resolved = ResolvedChange::compose(selector("main.."), range_dispatch(), changes())
                 .expect("a range resolves through the range rule");
             assert_eq!(resolved.dispatch(), range_dispatch());
         }
@@ -1785,7 +1916,7 @@ mod tests {
                 head: commit_tree('b'),
                 checkout: object_id('c'),
             };
-            let resolved = ResolvedChange::new(selector("HEAD"), dispatch, changes())
+            let resolved = ResolvedChange::compose(selector("HEAD"), dispatch, changes())
                 .expect("the shorthand resolves through the pending-checkout rule");
             assert_eq!(resolved.selector().original(), "HEAD");
         }
@@ -1795,7 +1926,7 @@ mod tests {
             let dispatch = Dispatch::Root {
                 head: commit_tree('b'),
             };
-            let resolved = ResolvedChange::new(selector("HEAD"), dispatch, changes())
+            let resolved = ResolvedChange::compose(selector("HEAD"), dispatch, changes())
                 .expect("the shorthand resolves through the root rule");
             assert_eq!(resolved.dispatch(), dispatch);
         }
@@ -1803,7 +1934,7 @@ mod tests {
         #[test]
         fn rejects_the_shorthand_through_the_range_rule() {
             assert_eq!(
-                ResolvedChange::new(selector("HEAD"), range_dispatch(), changes()),
+                ResolvedChange::compose(selector("HEAD"), range_dispatch(), changes()),
                 Err(Error::DispatchMismatch {
                     selector: "current-change",
                     dispatch: "range",
@@ -1817,7 +1948,7 @@ mod tests {
                 head: commit_tree('b'),
             };
             assert_eq!(
-                ResolvedChange::new(selector("main.."), dispatch, changes()),
+                ResolvedChange::compose(selector("main.."), dispatch, changes()),
                 Err(Error::DispatchMismatch {
                     selector: "base-to-head",
                     dispatch: "root",
@@ -1836,7 +1967,7 @@ mod tests {
             let change = FileChange::new(ChangeKind::Modified(path("src/lib.rs")), Vec::new())
                 .expect("the fixture change builds");
             let recorded = ChangeSet::new(vec![change]).expect("one change builds");
-            let resolved = ResolvedChange::new(
+            let resolved = ResolvedChange::compose(
                 Selector::parse("main..").expect("the fixture selector must parse"),
                 range_dispatch(),
                 recorded.clone(),
@@ -1854,6 +1985,226 @@ mod tests {
     reason = "property tests fail by panicking; the harness reports the message"
 )]
 mod proptests {
+    use crate::model::repository::ObjectId;
+    use crate::model::selector::{CommitTree, Dispatch};
+    use proptest::prelude::{BoxedStrategy, Strategy as _, prop_oneof};
+    use proptest::string::string_regex;
+
+    /// Generated valid Git object identity.
+    fn object_id() -> BoxedStrategy<ObjectId> {
+        string_regex("[0-9a-f]{40}")
+            .expect("the pattern must compile")
+            .prop_map(|text| ObjectId::parse(&text).expect("the generated object ID must parse"))
+            .boxed()
+    }
+
+    /// Generated commit and tree identity.
+    fn commit_tree() -> BoxedStrategy<CommitTree> {
+        (object_id(), object_id())
+            .prop_map(|(commit, tree)| CommitTree { commit, tree })
+            .boxed()
+    }
+
+    /// Generated dispatch identity across every closed variant.
+    fn dispatch() -> BoxedStrategy<Dispatch> {
+        prop_oneof![
+            (commit_tree(), object_id())
+                .prop_map(|(head, checkout)| { Dispatch::PendingCheckout { head, checkout } }),
+            (commit_tree(), commit_tree())
+                .prop_map(|(parent, head)| { Dispatch::FirstParent { parent, head } }),
+            commit_tree().prop_map(|head| Dispatch::Root { head }),
+            commit_tree().prop_map(|head| Dispatch::EmptyTreeRange { head }),
+            (commit_tree(), commit_tree())
+                .prop_map(|(start, head)| Dispatch::Range { start, head }),
+        ]
+        .boxed()
+    }
+
+    /// The `Dispatch::before_snapshot` contract.
+    mod before_snapshot {
+        use super::dispatch;
+        use crate::model::selector::{Dispatch, SourceSnapshot};
+        use proptest::prelude::{prop_assert_eq, proptest};
+
+        proptest! {
+            #[test]
+            fn returns_the_variant_owned_before_side(dispatch in dispatch()) {
+                let expected = match dispatch {
+                    Dispatch::PendingCheckout { head, .. } => SourceSnapshot::Commit(head),
+                    Dispatch::FirstParent { parent, .. } => SourceSnapshot::Commit(parent),
+                    Dispatch::Root { .. } | Dispatch::EmptyTreeRange { .. } => {
+                        SourceSnapshot::EmptyTree
+                    }
+                    Dispatch::Range { start, .. } => SourceSnapshot::Commit(start),
+                };
+                prop_assert_eq!(dispatch.before_snapshot(), expected);
+            }
+        }
+    }
+
+    /// The `Dispatch::after_snapshot` contract.
+    mod after_snapshot {
+        use super::dispatch;
+        use crate::model::selector::{AfterSnapshot, Dispatch};
+        use proptest::prelude::{prop_assert_eq, proptest};
+
+        proptest! {
+            #[test]
+            fn returns_the_variant_owned_after_side(dispatch in dispatch()) {
+                let expected = match dispatch {
+                    Dispatch::PendingCheckout { checkout, .. } => {
+                        AfterSnapshot::Checkout { tree: checkout }
+                    }
+                    Dispatch::FirstParent { head, .. }
+                    | Dispatch::Root { head }
+                    | Dispatch::EmptyTreeRange { head }
+                    | Dispatch::Range { head, .. } => AfterSnapshot::Commit(head),
+                };
+                prop_assert_eq!(dispatch.after_snapshot(), expected);
+            }
+        }
+    }
+
+    /// The `Dispatch::dispatch_name` contract.
+    mod dispatch_name {
+        use super::dispatch;
+        use crate::model::selector::Dispatch;
+        use proptest::prelude::{prop_assert_eq, proptest};
+
+        proptest! {
+            #[test]
+            fn returns_the_stable_rule_name(dispatch in dispatch()) {
+                let expected = match dispatch {
+                    Dispatch::PendingCheckout { .. } => "pending-checkout",
+                    Dispatch::FirstParent { .. } => "first-parent",
+                    Dispatch::Root { .. } => "root",
+                    Dispatch::EmptyTreeRange { .. } | Dispatch::Range { .. } => "range",
+                };
+                prop_assert_eq!(dispatch.dispatch_name(), expected);
+            }
+        }
+    }
+
+    /// The `Dispatch::follows` contract.
+    mod follows {
+        use super::dispatch;
+        use crate::model::selector::{Dispatch, RevisionExpression, SelectorKind};
+        use proptest::prelude::{Strategy as _, prop_assert_eq, prop_oneof, proptest};
+        use proptest::strategy::Just;
+        use proptest::string::string_regex;
+
+        proptest! {
+            #[test]
+            fn accepts_exactly_the_selector_family_owned_by_the_rule(
+                dispatch in dispatch(),
+                kind in prop_oneof![
+                    Just(SelectorKind::CurrentChange),
+                    string_regex("[a-z][a-z0-9]{0,15}")
+                        .expect("the pattern must compile")
+                        .prop_map(|start| SelectorKind::BaseToHead {
+                            start: RevisionExpression::parse(&start)
+                                .expect("the generated expression must parse"),
+                        }),
+                ],
+            ) {
+                let range_rule = matches!(
+                    dispatch,
+                    Dispatch::EmptyTreeRange { .. } | Dispatch::Range { .. }
+                );
+                let range_selector = matches!(kind, SelectorKind::BaseToHead { .. });
+                prop_assert_eq!(dispatch.follows(&kind), range_rule == range_selector);
+            }
+        }
+    }
+
+    /// The `Dispatch::head` contract.
+    mod head {
+        use super::dispatch;
+        use crate::model::selector::Dispatch;
+        use proptest::prelude::{prop_assert_eq, proptest};
+
+        proptest! {
+            #[test]
+            fn returns_the_variant_owned_head(dispatch in dispatch()) {
+                let expected = match dispatch {
+                    Dispatch::PendingCheckout { head, .. }
+                    | Dispatch::FirstParent { head, .. }
+                    | Dispatch::Root { head }
+                    | Dispatch::EmptyTreeRange { head }
+                    | Dispatch::Range { head, .. } => head,
+                };
+                prop_assert_eq!(dispatch.head(), expected);
+            }
+        }
+    }
+
+    /// The `ResolvedChange::compose` contract.
+    mod compose {
+        use super::dispatch;
+        use crate::model::repository::RepositoryPath;
+        use crate::model::selector::{
+            ChangeKind, ChangeSet, Error, FileChange, ResolvedChange, Selector,
+        };
+        use proptest::collection::vec;
+        use proptest::prelude::{any, prop_assert, prop_assert_eq, proptest};
+        use proptest::string::string_regex;
+
+        proptest! {
+            #[test]
+            fn accepts_exactly_compatible_selector_dispatch_pairs_and_preserves_changes(
+                dispatch in dispatch(),
+                range_selector in any::<bool>(),
+                generated_names in vec(
+                    string_regex("[a-z]{1,8}").expect("the pattern must compile"),
+                    0..6,
+                ),
+            ) {
+                let selector = if range_selector {
+                    Selector::parse("base..").expect("the range selector must parse")
+                } else {
+                    Selector::parse("HEAD").expect("the shorthand must parse")
+                };
+                let mut names = generated_names;
+                names.sort();
+                names.dedup();
+                let changes = ChangeSet::new(
+                    names
+                        .into_iter()
+                        .map(|name| {
+                            let path = RepositoryPath::parse(&name)
+                                .expect("the generated path must parse");
+                            FileChange::new(ChangeKind::Modified(path), Vec::new())
+                                .expect("the generated change must build")
+                        })
+                        .collect(),
+                )
+                .expect("distinct generated paths must compose");
+                let compatible = dispatch.follows(selector.kind());
+                let expected_selector = selector.kind().name();
+                let expected_dispatch = dispatch.dispatch_name();
+
+                let result = ResolvedChange::compose(selector, dispatch, changes.clone());
+
+                match result {
+                    Ok(resolved) => {
+                        prop_assert!(compatible);
+                        prop_assert_eq!(resolved.dispatch(), dispatch);
+                        prop_assert_eq!(resolved.changes(), &changes);
+                    }
+                    Err(Error::DispatchMismatch {
+                        selector: refused_selector,
+                        dispatch: refused_dispatch,
+                    }) => {
+                        prop_assert!(!compatible);
+                        prop_assert_eq!(refused_selector, expected_selector);
+                        prop_assert_eq!(refused_dispatch, expected_dispatch);
+                    }
+                    Err(error) => prop_assert!(false, "unexpected composition refusal: {error}"),
+                }
+            }
+        }
+    }
+
     /// The `Selector::parse` contract.
     mod selector_parse {
         use crate::model::selector::{Selector, SelectorKind};

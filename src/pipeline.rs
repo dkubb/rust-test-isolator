@@ -3677,8 +3677,8 @@ fn discovered_for_run<'runner>(
         }
     };
     let dispatch = change.dispatch();
-    let before = snapshot_tree(dispatch.before());
-    let after = after_tree(dispatch.after());
+    let before = snapshot_tree(dispatch.before_snapshot());
+    let after = after_tree(dispatch.after_snapshot());
     let snapshot = TreeSources::new(git, before, after);
     let source_targets: Vec<SourceTarget> = workspace_context.index.targets().cloned().collect();
     configurations(
@@ -9431,6 +9431,8 @@ mod tests {
         pub(super) fn run_contract_scenarios() {
             interruption_closes_metadata_before_discovery();
             retains_a_metadata_process_refusal_before_discovery();
+            retains_an_unstarted_metadata_refusal_without_child_evidence();
+            retains_a_source_reader_refusal_before_discovery_completes();
             preserves_the_captured_tree_and_exact_empty_plan();
             preserves_a_typed_planning_refusal();
             refuses_an_unmapped_target_before_planning();

@@ -16,8 +16,8 @@ affects, maps those functions to conventionally named unit and applicable proper
 contract modules, and runs the smallest useful verification task for each
 function. The shorthand `HEAD` selects pending checkout changes when they
 exist and otherwise selects the current commit. An explicit range selects a
-strict ancestor through `HEAD`. Verification always executes the current
-checkout, including caller-owned pending changes. The default mode runs the
+strict ancestor or Git's canonical empty tree through `HEAD`. Verification
+always executes the current checkout, including caller-owned pending changes. The default mode runs the
 scoped tests. Coverage mode runs each applicable test class separately so neither
 class can supply incidental coverage for the other. Mutation mode runs
 function-scoped mutation testing. Every ambiguous mapping, missing required
@@ -91,14 +91,16 @@ current change:
 - otherwise, for a root `HEAD`, compare Git's empty tree to the `HEAD` tree.
 
 A two-dot range has the form `<start>..<end>` or `<start>..`. An omitted end
-means `HEAD`. Both expressions MUST resolve to commits, the resolved end MUST
-equal the current `HEAD`, and the resolved start MUST be a strict ancestor of
-`HEAD`. A start that resolves to `HEAD` is an empty range and MUST fail. An
-explicit expression such as `HEAD^1` that does not exist at a root commit also
-MUST fail; only the `HEAD` shorthand receives the empty-tree root behavior.
-Standalone historical revisions, multiple selectors, unions, three-dot
-ranges, and other revision-set syntax are outside the initial selector
-language.
+means `HEAD`. The end MUST resolve to the current `HEAD` commit. The start MUST
+either resolve to a strict ancestor commit or equal Git's exact canonical
+empty-tree object ID. The empty-tree form selects the complete endpoint tree
+as additions and provides a strict full-project verification sweep without an
+invented commit. A start that resolves to `HEAD` is an empty range and MUST
+fail. An explicit expression such as `HEAD^1` that does not exist at a root
+commit also MUST fail; only `HEAD` at a root and the exact canonical empty-tree
+range start receive empty-tree behavior. Standalone historical revisions,
+multiple selectors, unions, three-dot ranges, and other revision-set syntax
+are outside the initial selector language.
 
 Explicit ranges select the committed endpoint tree diff from their start to
 `HEAD`. Pending checkout changes do not widen that target set, but they remain
@@ -226,10 +228,11 @@ postflight. Cargo home resolution MUST use that same captured environment.
 Every selector MUST be parsed as structured input and resolved by Git without
 shell interpolation. For an explicit range, an omitted end MUST normalize to
 `HEAD`; a supplied end MUST resolve to the same commit as `HEAD`; and the start
-MUST resolve to a commit that is both a strict ancestor of `HEAD` and distinct
-from it. A missing start, invalid expression, non-commit object, non-ancestor
-start, identity-empty range, or unsupported selector form MUST be refused with
-the selector and reason.
+MUST either be Git's exact canonical empty-tree object ID or resolve to a
+commit that is both a strict ancestor of `HEAD` and distinct from it. A missing
+start, invalid expression, non-commit object other than that exact empty tree,
+non-ancestor start, identity-empty range, or unsupported selector form MUST be
+refused with the selector and reason.
 
 For `HEAD`, the tool MUST choose exactly one of the pending-checkout,
 first-parent, or root rules from Section 3. A merge commit uses its first parent

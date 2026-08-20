@@ -85,7 +85,8 @@ rust-test-isolator [--coverage | --mutate] [--jobs N] [--fail-fast]
 `HEAD`, `<start>..<end>`, and `<start>..`. Clap preserves the value, but
 selector meaning belongs to the Git adapter rather than to a shell. A range's
 omitted end normalizes to `HEAD`; a supplied end may use any expression that
-resolves to the current `HEAD` commit.
+resolves to the current `HEAD` commit. A range start is either a strict
+ancestor commit or Git's exact canonical empty-tree object ID.
 
 `--coverage` and `--mutate` conflict. With neither present, the mode is
 `test`. `--jobs` is a non-zero integer and defaults to the platform's available
@@ -310,26 +311,28 @@ an ordinary commit series, so `HEAD` selects only its current change; selecting
 the complete fast-forward requires an explicit base.
 
 An explicit selector has the form `<start>..<end>` or `<start>..`. The adapter
-normalizes an omitted end to `HEAD`, resolves and peels both expressions to
-commits (`rev-parse --verify <expr>^{commit}`: annotated tags peel to their
-commits, so a tag end that peels to `HEAD` is accepted; blobs and trees
-refuse; an unresolvable expression such as `HEAD^1` at a root commit refuses
-with no special casing), and requires the end object ID to equal the current
-`HEAD`. It requires the start to be a strict ancestor of `HEAD`; equality is an
-identity-empty range, and a valid non-ancestor is refused. Strictness is two
-checks in order, because `merge-base --is-ancestor` treats equal commits as
-ancestors: the identity-empty refusal fires on object-ID equality first, then
-the ancestor probe decides the non-ancestor refusal. The probe's exit statuses
-must be distinguished: 1 means not an ancestor; greater than 1 is an
-operational error, never a refusal. The selected change is the endpoint
-tree diff from the start commit to `HEAD`. Pending checkout changes may affect
-execution and current-source mapping but do not widen an explicit range's
-hunks.
+normalizes an omitted end to `HEAD`, peels the end to a commit, and requires
+its object ID to equal the current `HEAD`. An annotated tag end that peels to
+`HEAD` is accepted. The exact canonical empty-tree object ID is the only start
+that bypasses commit peeling and ancestry: it produces the existing empty
+`SourceSnapshot` and selects the complete endpoint tree as additions. Every
+other start peels through `rev-parse --verify <expr>^{commit}`; blobs and trees
+refuse, and an unresolvable expression such as `HEAD^1` at a root commit
+refuses with no special casing. A commit start must be a strict ancestor of
+`HEAD`; equality is an identity-empty range, and a valid non-ancestor is
+refused. Strictness is two checks in order, because
+`merge-base --is-ancestor` treats equal commits as ancestors: the
+identity-empty refusal fires on object-ID equality first, then the ancestor
+probe decides the non-ancestor refusal. The probe's exit statuses must be
+distinguished: 1 means not an ancestor; greater than 1 is an operational
+error, never a refusal. Pending checkout changes may affect execution and
+current-source mapping but do not widen an explicit range's hunks.
 
-Missing starts, invalid or non-commit expressions, non-`HEAD` ends, explicit
-nonexistent parents such as `HEAD^1` at a root commit, standalone historical
-revisions, multiple selectors, three-dot ranges, exclusions, and other revision
-set syntax are unsupported initially.
+Missing starts, invalid or non-commit expressions other than the exact
+canonical empty tree, non-`HEAD` ends, explicit nonexistent parents such as
+`HEAD^1` at a root commit, standalone historical revisions, multiple
+selectors, three-dot ranges, exclusions, and other revision set syntax are
+unsupported initially.
 
 ### 6.3. Diff Normalization
 
@@ -858,8 +861,9 @@ ordering, bounded scheduling, and total mutant accounting.
 
 Deterministic scratch repositories cover clean ordinary, merge, and root
 `HEAD` selection; tracked and untracked pending changes; explicit ranges with
-present and omitted ends; end aliases; invalid, equal, and non-ancestor starts;
-non-`HEAD` ends; renames; deletes; moves; and input drift. Rust fixtures include
+present and omitted ends; the canonical empty-tree start; end aliases;
+invalid, equal, non-ancestor, and other non-commit starts; non-`HEAD` ends;
+renames; deletes; moves; and input drift. Rust fixtures include
 free functions, inherent methods, trait implementations, generics, attributes,
 nested modules, same-named methods, private helpers, macros, test-only hunks,
 structs and fields, conventional and explicitly attributed source modules, and
@@ -913,9 +917,10 @@ The following are blockers, ordered before broad implementation:
 1. **Selector mechanics.** RATIFIED by the Stage 0.3 spike and Stage 2
    production fixtures: dirty and clean `HEAD` dispatch, checkout snapshot
    diffs including untracked additions, first-parent merge behavior, empty-tree
-   root behavior, explicit endpoint tree diffs, omitted and aliased ends,
-   two-step strict-ancestor checks, empty-range refusal, renames, and deletes
-   agree with the `fixture-harness` reference resolver. Production tests also
+   root behavior, explicit endpoint tree diffs including the canonical
+   empty-tree start, omitted and aliased ends, two-step strict-ancestor checks,
+   empty-range refusal, renames, and deletes agree with the `fixture-harness`
+   reference resolver. Production tests also
    distinguish `merge-base` operational failures from ancestry refusals and
    cover quoted paths, binary hunks, and a rename with modification.
 2. **Source-adapter sufficiency.** RATIFIED by the Stage 0.4 spike:

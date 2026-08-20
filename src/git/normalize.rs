@@ -269,8 +269,8 @@ pub fn resolved_change(
 ) -> Result<ResolvedChange, Error> {
     let result = (|| {
         let rule = dispatch(runner, selector, inputs)?;
-        let before = snapshot_tree(rule.before());
-        let after = after_tree(rule.after());
+        let before = snapshot_tree(rule.before_snapshot());
+        let after = after_tree(rule.after_snapshot());
         let changes = diff_trees(runner, before, after)?;
         normalized_change(selector.clone(), rule, changes)
     })();
@@ -295,7 +295,7 @@ fn normalized_change(
     rule: Dispatch,
     changes: ChangeSet,
 ) -> Result<ResolvedChange, Error> {
-    Ok(ResolvedChange::new(selector, rule, changes)?)
+    Ok(ResolvedChange::compose(selector, rule, changes)?)
 }
 
 /// Diffs two trees and normalizes the result.
@@ -1307,7 +1307,7 @@ mod tests {
             let text = format!("{}..", linear.first);
             let change = resolve(&linear.repo, &text);
             assert_eq!(change.selector().original(), text);
-            assert_eq!(change.dispatch().name(), "range");
+            assert_eq!(change.dispatch().dispatch_name(), "range");
         }
 
         #[test]
@@ -1520,6 +1520,133 @@ mod tests {
         fn matches_the_reference_on_a_root_head() {
             let rooted = Rooted::build().expect("the scenario must build");
             agree(&rooted.repo, "HEAD");
+        }
+    }
+}
+
+#[cfg(test)]
+/// Generated normalization contracts exercised through real repositories.
+#[expect(
+    clippy::expect_used,
+    reason = "property tests fail by panicking; the harness reports the message"
+)]
+mod proptests {
+    /// The `resolved_change` composition contract.
+    mod resolved_change {
+        use super::super::{Error, diff_trees, normalized_change, resolved_change};
+        use crate::git::command::{Completion, Error as CommandError, ProcessRunner, Runner};
+        use crate::git::resolve::{EMPTY_TREE_ID, after_tree, dispatch, snapshot_tree};
+        use crate::git::snapshot::read;
+        use crate::model::repository::ObjectId;
+        use crate::model::selector::{ChangeSet, CommitTree, Dispatch, Selector};
+        use fixture_harness::scenario::{Linear, modify_tracked};
+        use proptest::prelude::{ProptestConfig, any, prop_assert, prop_assert_eq, proptest};
+        use proptest::string::string_regex;
+        use std::path::Path;
+
+        /// A real Git runner that refuses only normalized tree diffs.
+        #[derive(Debug)]
+        struct RefusingDiff(ProcessRunner);
+
+        #[expect(
+            clippy::missing_trait_methods,
+            reason = "the generated fixture intentionally retains the cancellable defaults"
+        )]
+        impl Runner for RefusingDiff {
+            fn run(&self, arguments: &[&str]) -> Result<Completion, CommandError> {
+                if arguments.first() == Some(&"diff-tree") {
+                    return Err(CommandError::Spawn {
+                        arguments: arguments
+                            .iter()
+                            .map(|argument| (*argument).to_owned())
+                            .collect(),
+                        detail: "generated diff refusal".to_owned(),
+                    });
+                }
+                self.0.run(arguments)
+            }
+
+            fn run_with_index(
+                &self,
+                index_file: &Path,
+                arguments: &[&str],
+            ) -> Result<Completion, CommandError> {
+                self.0.run_with_index(index_file, arguments)
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn one_shot_resolution_equals_its_explicit_phases(
+                empty_tree_range in any::<bool>(),
+                explicit_end in any::<bool>(),
+                dirty_checkout in any::<bool>(),
+                missing_ref in string_regex("[a-z][a-z0-9]{0,15}")
+                    .expect("the pattern must compile"),
+            ) {
+                let linear = Linear::build().expect("the scenario must build");
+                if dirty_checkout {
+                    modify_tracked(&linear.repo).expect("the checkout mutation must apply");
+                }
+                let text = if empty_tree_range {
+                    let end = if explicit_end { "HEAD" } else { "" };
+                    format!("{EMPTY_TREE_ID}..{end}")
+                } else {
+                    "HEAD".to_owned()
+                };
+                let runner = ProcessRunner::new(linear.repo.path().to_path_buf());
+                let inputs = read(&runner).expect("the invocation inputs must record");
+                let selector = Selector::parse(&text).expect("the generated selector must parse");
+
+                let actual = resolved_change(&runner, &selector, inputs)
+                    .expect("the generated selector must normalize");
+                let rule = dispatch(&runner, &selector, inputs)
+                    .expect("the generated selector must dispatch");
+                let before = snapshot_tree(rule.before_snapshot());
+                let after = after_tree(rule.after_snapshot());
+                let changes = diff_trees(&runner, before, after)
+                    .expect("the generated tree pair must normalize");
+                let expected = normalized_change(selector, rule, changes)
+                    .expect("the explicit phases must compose");
+
+                prop_assert_eq!(actual, expected);
+
+                let missing = Selector::parse(&format!("refs/heads/absent-{missing_ref}.."))
+                    .expect("the generated missing selector must parse");
+                let missing_refusal = resolved_change(&runner, &missing, inputs)
+                    .expect_err("a missing range start must refuse dispatch");
+                let is_resolve = matches!(missing_refusal, Error::Resolve { .. });
+                prop_assert!(is_resolve);
+
+                let exact_range = Selector::parse(&format!("{EMPTY_TREE_ID}.."))
+                    .expect("the empty-tree selector must parse");
+                let refusing = RefusingDiff(ProcessRunner::new(linear.repo.path().to_path_buf()));
+                let git_refusal = resolved_change(&refusing, &exact_range, inputs)
+                    .expect_err("a refused normalized diff must propagate");
+                let is_git = matches!(git_refusal, Error::Git { .. });
+                prop_assert!(is_git);
+
+                let object = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                    .expect("the fixture object ID must parse");
+                let incompatible = Dispatch::Root {
+                    head: CommitTree {
+                        commit: object,
+                        tree: object,
+                    },
+                };
+                let incompatible_changes = ChangeSet::new(Vec::new())
+                    .expect("the empty generated change set must build");
+                let model_refusal = normalized_change(
+                    exact_range,
+                    incompatible,
+                    incompatible_changes,
+                )
+                    .expect_err("an incompatible rule must refuse composition");
+                let is_model = matches!(model_refusal, Error::Model { .. });
+                prop_assert!(is_model);
+            }
         }
     }
 }

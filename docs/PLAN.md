@@ -128,15 +128,17 @@ Delivered commits:
 
 Build an executable spike around real Git repositories for dirty and clean
 `HEAD` selection, ordinary and merge commits, root commits, two-dot ranges with
-present and omitted ends, end aliases, strict-ancestor validation, renames,
-deletes, moves, empty ranges, untracked additions, and input drift. Record the
-exact Git argument vectors and expected normalized hunks.
+present and omitted ends, the canonical empty-tree start, end aliases,
+strict-ancestor validation, renames, deletes, moves, empty ranges, untracked
+additions, and input drift. Record the exact Git argument vectors and expected
+normalized hunks.
 
 Acceptance:
 
 - every selector form has a fixture and expected before/after snapshots;
 - dirty `HEAD`, first-parent ordinary and merge commits, empty-tree roots,
-  explicit endpoint tree diffs, and strict-start ancestry match IDEA exactly;
+  explicit endpoint tree diffs from commits or the canonical empty tree, and
+  strict-start ancestry match IDEA exactly;
 - tracked, untracked, ignored, and index-only fixtures distinguish execution
   inputs, selected changes, and invocation-owned outputs;
 - no shell evaluates selectors; and
@@ -253,10 +255,11 @@ Acceptance:
 
 - all Stage 0 Git fixtures pass through the production adapter;
 - equivalent selector spellings normalize identically;
-- invalid, unsupported, identity-empty, non-ancestor, and non-`HEAD`-ended
-  ranges fail before source discovery;
+- invalid, unsupported, identity-empty, non-ancestor, non-canonical tree, and
+  non-`HEAD`-ended ranges fail before source discovery;
 - dirty and clean `HEAD` dispatch, first-parent merge behavior, empty-tree root
-  behavior, end peeling, and endpoint tree diffs use the ratified semantics;
+  and explicit-range behavior, end peeling, and endpoint tree diffs use the
+  ratified semantics;
 - dirty tracked and untracked inputs are accepted and captured;
 - changed postflight inputs have a distinct stale-input failure; and
 - child commands cannot mutate the recorded source state unnoticed.

@@ -52,6 +52,10 @@ rust-test-isolator --coverage HEAD^1..HEAD
 # Verify every commit after main through the current HEAD with mutation.
 rust-test-isolator --mutate main..
 
+# Treat every current production function as added and audit its coverage.
+empty_tree=$(git mktree </dev/null)
+rust-test-isolator --coverage "$empty_tree..HEAD"
+
 # Run serially and cancel remaining work after the first decisive failure.
 rust-test-isolator --jobs 1 --fail-fast HEAD
 
@@ -61,9 +65,9 @@ rust-test-isolator --verbose HEAD
 
 The selector is required and accepts only `HEAD`, `<start>..<end>`, or
 `<start>..`. An omitted end means `HEAD`; an explicit end must resolve to the
-current `HEAD`; and the start must be a strict ancestor of `HEAD`. At a root
-commit, use `HEAD`; `HEAD^1..HEAD` correctly refuses because `HEAD^1` does not
-exist.
+current `HEAD`; and the start must be a strict ancestor commit or Git's exact
+canonical empty-tree object ID. At a root commit, use `HEAD`; `HEAD^1..HEAD`
+correctly refuses because `HEAD^1` does not exist.
 
 `HEAD` means the current change:
 
@@ -76,7 +80,9 @@ For an explicit range, pending checkout changes do not widen the selected
 target set, but verification still executes the current checkout bytes. A
 dirty index, tracked worktree, or untracked and ignored paths are not
 preflight errors. The command never cleans, stashes, resets, or checks out
-another tree.
+another tree. The canonical empty-tree range is the strict full-project sweep:
+every supported current production function is selected as an addition, while
+the ordinary inactive and unsupported-construct skip rules still apply.
 
 ## Verification Claims
 

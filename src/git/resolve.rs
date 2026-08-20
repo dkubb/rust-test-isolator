@@ -12,13 +12,16 @@
 //! case needs no special casing, because peeling `HEAD^1` simply does
 //! not resolve.
 //!
-//! An explicit range validates in the order ARCHITECTURE Section 6.2
-//! fixes, because `merge-base --is-ancestor` treats a commit as its
-//! own ancestor: object-ID equality refuses the identity-empty range
-//! first, and only then does the ancestry probe decide the
-//! non-ancestor refusal. The probe's exit statuses are distinguished
-//! rather than collapsed: exit one means not an ancestor, and any
-//! greater exit is an operational failure, never a refusal.
+//! The exact canonical empty-tree object ID is the one explicit-range
+//! start that is not a commit; it reuses the root rule's empty source
+//! snapshot. Every commit range validates in the order ARCHITECTURE
+//! Section 6.2 fixes, because `merge-base --is-ancestor` treats a
+//! commit as its own ancestor: object-ID equality refuses the
+//! identity-empty range first, and only then does the ancestry probe
+//! decide the non-ancestor refusal. The probe's exit statuses are
+//! distinguished rather than collapsed: exit one means not an
+//! ancestor, and any greater exit is an operational failure, never a
+//! refusal.
 //!
 //! The validated selector of [`crate::model::selector::Selector`]
 //! already normalizes an omitted end to `HEAD` and refuses every other
@@ -297,9 +300,14 @@ fn pending(runner: &dyn Runner) -> Result<bool, Error> {
 /// Validates one explicit range and resolves it to the endpoint tree
 /// pair from its start to `HEAD`.
 fn range(runner: &dyn Runner, head: CommitTree, start: &str) -> Result<Dispatch, Error> {
-    let text = probe(runner, &peel_to_commit(start))?.ok_or_else(|| Error::Unresolvable {
-        expression: start.to_owned(),
-    })?;
+    if start == EMPTY_TREE_ID {
+        return Ok(Dispatch::EmptyTreeRange { head });
+    }
+    let Some(text) = probe(runner, &peel_to_commit(start))? else {
+        return Err(Error::Unresolvable {
+            expression: start.to_owned(),
+        });
+    };
     let resolved = object_id(&text, "range start")?;
     if resolved == head.commit {
         return Err(Error::EmptyRange {
@@ -486,8 +494,8 @@ mod tests {
 
     /// The rendered before and after tree IDs of one dispatch.
     fn trees(dispatch: Dispatch) -> (String, String) {
-        let before = snapshot_tree(dispatch.before());
-        let after = after_tree(dispatch.after());
+        let before = snapshot_tree(dispatch.before_snapshot());
+        let after = after_tree(dispatch.after_snapshot());
         (before.to_string(), after.to_string())
     }
 
@@ -681,7 +689,8 @@ mod tests {
 
     mod dispatch {
         use super::super::dispatch;
-        use super::{Repo, inputs, runner, selector, trees};
+        use super::{QueueRunner, Repo, inputs, refused, runner, selector, success, trees};
+        use crate::git::command::Error as CommandError;
         use crate::model::selector::{Dispatch, SourceSnapshot};
         use fixture_harness::scenario::{
             Forked, Linear, Merged, Rooted, add_ignored, add_untracked, modify_tracked,
@@ -698,7 +707,7 @@ mod tests {
         fn takes_the_first_parent_rule_for_a_clean_head() {
             let linear = Linear::build().expect("the scenario must build");
             let dispatch = resolved(&linear.repo, "HEAD");
-            assert_eq!(dispatch.name(), "first-parent");
+            assert_eq!(dispatch.dispatch_name(), "first-parent");
             assert_eq!(dispatch.head().commit.to_string(), linear.second);
         }
 
@@ -707,7 +716,7 @@ mod tests {
             let linear = Linear::build().expect("the scenario must build");
             modify_tracked(&linear.repo).expect("the mutation must apply");
             let dispatch = resolved(&linear.repo, "HEAD");
-            assert_eq!(dispatch.name(), "pending-checkout");
+            assert_eq!(dispatch.dispatch_name(), "pending-checkout");
         }
 
         #[test]
@@ -715,7 +724,7 @@ mod tests {
             let linear = Linear::build().expect("the scenario must build");
             add_untracked(&linear.repo).expect("the mutation must apply");
             let dispatch = resolved(&linear.repo, "HEAD");
-            assert_eq!(dispatch.name(), "pending-checkout");
+            assert_eq!(dispatch.dispatch_name(), "pending-checkout");
         }
 
         #[test]
@@ -723,7 +732,7 @@ mod tests {
             let linear = Linear::build().expect("the scenario must build");
             stage_index_only(&linear.repo).expect("the mutation must apply");
             let dispatch = resolved(&linear.repo, "HEAD");
-            assert_eq!(dispatch.name(), "first-parent");
+            assert_eq!(dispatch.dispatch_name(), "first-parent");
         }
 
         #[test]
@@ -731,7 +740,7 @@ mod tests {
             let linear = Linear::build().expect("the scenario must build");
             add_ignored(&linear.repo).expect("the mutation must apply");
             let dispatch = resolved(&linear.repo, "HEAD");
-            assert_eq!(dispatch.name(), "first-parent");
+            assert_eq!(dispatch.dispatch_name(), "first-parent");
         }
 
         #[test]
@@ -748,7 +757,7 @@ mod tests {
         fn takes_the_root_rule_for_a_parentless_head() {
             let rooted = Rooted::build().expect("the scenario must build");
             let dispatch = resolved(&rooted.repo, "HEAD");
-            assert_eq!(dispatch.name(), "root");
+            assert_eq!(dispatch.dispatch_name(), "root");
             assert_eq!(trees(dispatch).0, super::super::EMPTY_TREE_ID);
         }
 
@@ -764,7 +773,6 @@ mod tests {
         }
 
         #[test]
-        #[should_panic(expected = "the empty-tree range must dispatch")]
         fn resolves_the_canonical_empty_tree_as_a_range_start() {
             let linear = Linear::build().expect("the scenario must build");
             let dispatch = dispatch(
@@ -773,8 +781,8 @@ mod tests {
                 inputs(&linear.repo),
             )
             .expect("the empty-tree range must dispatch");
-            assert_eq!(dispatch.name(), "range");
-            assert_eq!(dispatch.before(), SourceSnapshot::EmptyTree);
+            assert_eq!(dispatch.dispatch_name(), "range");
+            assert_eq!(dispatch.before_snapshot(), SourceSnapshot::EmptyTree);
             assert_eq!(trees(dispatch).0, super::super::EMPTY_TREE_ID);
         }
 
@@ -876,6 +884,57 @@ mod tests {
                 "unexpected rendering: {error}"
             );
         }
+
+        #[test]
+        fn retains_each_scripted_range_projection_refusal() {
+            let linear = Linear::build().expect("the scenario must build");
+            let range = format!("{}..", linear.first);
+            let cases = [
+                (
+                    range.clone(),
+                    vec![Ok(success(&linear.second)), Ok(refused(1))],
+                    "does not resolve",
+                ),
+                (
+                    range.clone(),
+                    vec![
+                        Ok(success(&linear.second)),
+                        Err(CommandError::Spawn {
+                            arguments: vec!["rev-parse".to_owned()],
+                            detail: "scripted range probe refusal".to_owned(),
+                        }),
+                    ],
+                    "scripted range probe refusal",
+                ),
+                (
+                    range.clone(),
+                    vec![Ok(success(&linear.second)), Ok(success("malformed"))],
+                    "object ID",
+                ),
+                (
+                    range,
+                    vec![
+                        Ok(success(&linear.second)),
+                        Ok(success(&linear.first)),
+                        Ok(success("")),
+                        Ok(success("malformed")),
+                    ],
+                    "object ID",
+                ),
+            ];
+            for (text, answers, expected) in cases {
+                let error = dispatch(
+                    &QueueRunner::new(answers),
+                    &selector(&text),
+                    inputs(&linear.repo),
+                )
+                .expect_err("the scripted range projection must refuse");
+                assert!(
+                    error.to_string().contains(expected),
+                    "unexpected rendering: {error}"
+                );
+            }
+        }
     }
 
     mod parity {
@@ -898,7 +957,7 @@ mod tests {
             let (before, after) = trees(actual);
             assert_eq!(
                 (
-                    actual.name(),
+                    actual.dispatch_name(),
                     recorded.head().to_string(),
                     before,
                     after,
@@ -974,6 +1033,215 @@ mod tests {
         fn matches_the_reference_on_a_range_with_an_omitted_end() {
             let linear = Linear::build().expect("the scenario must build");
             agree(&linear.repo, &format!("{}..", linear.first));
+        }
+    }
+}
+
+#[cfg(test)]
+/// Generated selector-dispatch contracts that exercise the public boundary.
+#[expect(
+    clippy::expect_used,
+    reason = "property tests fail by panicking; the harness reports the message"
+)]
+mod proptests {
+    /// The `dispatch` contract for the canonical empty-tree range.
+    mod dispatch {
+        use super::super::{EMPTY_TREE_ID, Error, dispatch, snapshot_tree};
+        use crate::git::command::{Completion, Error as CommandError, ProcessRunner, Runner};
+        use crate::git::snapshot::read;
+        use crate::model::selector::{Dispatch, Selector};
+        use alloc::collections::VecDeque;
+        use core::cell::RefCell;
+        use core::num::NonZeroI32;
+        use fixture_harness::scenario::{Linear, modify_tracked};
+        use proptest::prelude::{ProptestConfig, any, prop_assert, prop_assert_eq, proptest};
+        use proptest::string::string_regex;
+        use std::path::Path;
+
+        /// A runner that returns prepared answers in call order.
+        #[derive(Debug)]
+        struct QueueRunner(RefCell<VecDeque<Result<Completion, CommandError>>>);
+
+        impl QueueRunner {
+            /// Builds one answer queue.
+            fn new(answers: Vec<Result<Completion, CommandError>>) -> Self {
+                Self(RefCell::new(answers.into()))
+            }
+
+            /// Removes the next prepared answer.
+            fn next(&self) -> Result<Completion, CommandError> {
+                self.0
+                    .borrow_mut()
+                    .pop_front()
+                    .expect("the generated fixture must prepare every call")
+            }
+        }
+
+        #[expect(
+            clippy::missing_trait_methods,
+            reason = "the generated fixture intentionally retains the cancellable defaults"
+        )]
+        impl Runner for QueueRunner {
+            fn run(&self, _arguments: &[&str]) -> Result<Completion, CommandError> {
+                self.next()
+            }
+
+            fn run_with_index(
+                &self,
+                _index_file: &Path,
+                _arguments: &[&str],
+            ) -> Result<Completion, CommandError> {
+                self.next()
+            }
+        }
+
+        /// One successful command answer.
+        fn success(stdout: &str) -> Completion {
+            Completion::Succeeded {
+                stdout: stdout.to_owned(),
+            }
+        }
+
+        /// One ordinary command refusal.
+        fn refused(code: i32) -> Completion {
+            Completion::Refused {
+                code: NonZeroI32::new(code).expect("the refusal code must be non-zero"),
+                stderr: "generated refusal".to_owned(),
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn the_empty_tree_range_is_independent_of_end_spelling_and_checkout_state(
+                explicit_end in any::<bool>(),
+                dirty_checkout in any::<bool>(),
+            ) {
+                let linear = Linear::build().expect("the scenario must build");
+                if dirty_checkout {
+                    modify_tracked(&linear.repo).expect("the checkout mutation must apply");
+                }
+                let runner = ProcessRunner::new(linear.repo.path().to_path_buf());
+                let inputs = read(&runner).expect("the invocation inputs must record");
+                let text = if explicit_end {
+                    format!("{EMPTY_TREE_ID}..HEAD")
+                } else {
+                    format!("{EMPTY_TREE_ID}..")
+                };
+                let selector = Selector::parse(&text).expect("the generated selector must parse");
+
+                let resolved = dispatch(&runner, &selector, inputs)
+                    .expect("the canonical empty-tree range must dispatch");
+
+                let is_empty_tree_range = matches!(resolved, Dispatch::EmptyTreeRange { .. });
+                prop_assert!(is_empty_tree_range);
+                prop_assert_eq!(resolved.head().commit.to_string(), linear.second);
+                prop_assert_eq!(
+                    snapshot_tree(resolved.before_snapshot()).to_string(),
+                    EMPTY_TREE_ID
+                );
+            }
+
+            #[test]
+            fn every_ordinary_range_projection_preserves_its_exact_outcome(
+                invalid_object in string_regex("[g-z]{1,16}")
+                    .expect("the pattern must compile"),
+            ) {
+                let linear = Linear::build().expect("the scenario must build");
+                let process = ProcessRunner::new(linear.repo.path().to_path_buf());
+                let inputs = read(&process).expect("the invocation inputs must record");
+                let range = Selector::parse(&format!("{}..", linear.first))
+                    .expect("the strict range must parse");
+                let head_tree = || Ok(success(&linear.second));
+
+                let strict = dispatch(
+                    &QueueRunner::new(vec![
+                        head_tree(),
+                        Ok(success(&linear.first)),
+                        Ok(success("")),
+                        Ok(success(&linear.first)),
+                    ]),
+                    &range,
+                    inputs,
+                )
+                .expect("a strict generated ancestor must dispatch");
+                let is_range = matches!(strict, Dispatch::Range { .. });
+                prop_assert!(is_range);
+
+                let unresolvable = dispatch(
+                    &QueueRunner::new(vec![head_tree(), Ok(refused(1))]),
+                    &range,
+                    inputs,
+                )
+                .expect_err("a refused start probe must remain unresolvable");
+                let is_unresolvable = matches!(unresolvable, Error::Unresolvable { .. });
+                prop_assert!(is_unresolvable);
+
+                let operational = dispatch(
+                    &QueueRunner::new(vec![
+                        head_tree(),
+                        Err(CommandError::Spawn {
+                            arguments: vec!["rev-parse".to_owned()],
+                            detail: "generated range probe refusal".to_owned(),
+                        }),
+                    ]),
+                    &range,
+                    inputs,
+                )
+                .expect_err("a failed start probe must remain operational");
+                let is_git = matches!(operational, Error::Git { .. });
+                prop_assert!(is_git);
+
+                let malformed_start = dispatch(
+                    &QueueRunner::new(vec![head_tree(), Ok(success(&invalid_object))]),
+                    &range,
+                    inputs,
+                )
+                .expect_err("a malformed start object must refuse");
+                let is_snapshot = matches!(malformed_start, Error::Snapshot { .. });
+                prop_assert!(is_snapshot);
+
+                let identity = Selector::parse("HEAD..").expect("the identity range must parse");
+                let empty = dispatch(
+                    &QueueRunner::new(vec![
+                        head_tree(),
+                        Ok(success(&inputs.head().to_string())),
+                    ]),
+                    &identity,
+                    inputs,
+                )
+                .expect_err("an identity-empty range must refuse");
+                let is_empty = matches!(empty, Error::EmptyRange { .. });
+                prop_assert!(is_empty);
+
+                let non_ancestor = dispatch(
+                    &QueueRunner::new(vec![
+                        head_tree(),
+                        Ok(success(&linear.first)),
+                        Ok(refused(1)),
+                    ]),
+                    &range,
+                    inputs,
+                )
+                .expect_err("a refused ancestry probe must reject the start");
+                let is_non_ancestor = matches!(non_ancestor, Error::NonAncestor { .. });
+                prop_assert!(is_non_ancestor);
+
+                let malformed_tree = dispatch(
+                    &QueueRunner::new(vec![
+                        head_tree(),
+                        Ok(success(&linear.first)),
+                        Ok(success("")),
+                        Ok(success(&invalid_object)),
+                    ]),
+                    &range,
+                    inputs,
+                )
+                .expect_err("a malformed range tree must refuse");
+                let is_tree_snapshot = matches!(malformed_tree, Error::Snapshot { .. });
+                prop_assert!(is_tree_snapshot);
+            }
         }
     }
 }
