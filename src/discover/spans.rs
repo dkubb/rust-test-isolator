@@ -6,10 +6,10 @@
 //! owned byte span covering outer attributes through closing brace.
 //! This module lifts that report into the canonical identity of IDEA
 //! Section 5.2 by prefixing the file's own module path and naming the
-//! Cargo target that compiles it, and it parses every component into
-//! the validated model types, so a name, path, or span that the model
-//! refuses is a typed discovery refusal rather than a silently
-//! truncated identity.
+//! Cargo target that compiles it. Exact parser-origin identities
+//! outside the model's grammar or bounds become explicit unsupported
+//! projections; every other name, path, or span failure is a typed
+//! discovery refusal rather than a silently truncated identity.
 //!
 //! The raw index is retained beside its projections because the
 //! ratified historical-to-current mapper reads it directly. Every raw
@@ -203,6 +203,20 @@ pub struct UnsupportedFunction {
     pub span: Range<usize>,
 }
 
+/// One newly parsed function projection before it enters the file-owned
+/// supported or unsupported collection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the private one-step projection preserves affine ownership without allocation"
+)]
+enum ParsedFunction {
+    /// The raw function lifted into the exact model.
+    Lifted(IndexedFunction),
+    /// The parser-origin identity lies outside the exact model projection.
+    Unsupported(UnsupportedFunction),
+}
+
 /// The exact projection of one raw function in a [`FileIndex`].
 #[expect(
     clippy::exhaustive_enums,
@@ -240,16 +254,33 @@ impl FileIndex {
     /// # Errors
     ///
     /// Returns an error when the file does not parse, a configuration
-    /// gate cannot be evaluated, a non-extended reported identity is
-    /// malformed, a span is unusable, or raw-to-projection
-    /// correspondence is corrupted. Parser-confirmed raw and
-    /// non-ASCII identities become explicit unsupported projections.
+    /// gate cannot be evaluated, a parser-origin identity fails for a
+    /// reason other than the model's exact grammar or bounds, a span
+    /// is unusable, or raw-to-projection correspondence is corrupted.
+    /// Parser-confirmed identities outside the model's exact grammar
+    /// or bounds become explicit unsupported projections.
     #[inline]
     pub fn parse(
         source: &str,
         file: RepositoryPath,
         location: Location,
         configuration: &Configuration,
+    ) -> Result<Self, Error> {
+        Self::parse_with(source, file, location, configuration, lift)
+    }
+
+    /// Parses through one injected raw-to-model projection boundary.
+    fn parse_with(
+        source: &str,
+        file: RepositoryPath,
+        location: Location,
+        configuration: &Configuration,
+        lift_function: fn(
+            &Function,
+            &str,
+            &RepositoryPath,
+            &Location,
+        ) -> Result<IndexedFunction, Error>,
     ) -> Result<Self, Error> {
         let raw = Index::parse(source, configuration).map_err(|failure| Error::Index {
             file: file.clone(),
@@ -265,17 +296,13 @@ impl FileIndex {
                 });
                 continue;
             }
-            match lift(function, source, &file, &location) {
-                Ok(lifted) => functions.push(lifted),
-                Err(failure @ Error::Identity { .. })
-                    if function.identity.has_extended_identifier() =>
-                {
-                    unsupported.push(UnsupportedFunction {
-                        description: unsupported_description(function, &location, &failure),
-                        span: function.span.clone(),
-                    });
-                }
-                Err(failure) => return Err(failure),
+            match parsed_function(
+                function,
+                &location,
+                lift_function(function, source, &file, &location),
+            )? {
+                ParsedFunction::Lifted(lifted) => functions.push(lifted),
+                ParsedFunction::Unsupported(skipped) => unsupported.push(skipped),
             }
         }
         Ok(Self {
@@ -385,6 +412,48 @@ fn unsupported_description(function: &Function, location: &Location, failure: &E
         format!("{}::{qualified}", location.module)
     };
     format!("function {located} has an unsupported identity: {failure}")
+}
+
+/// Separates one successful or explicitly unsupported parser-origin identity
+/// from every failure that must remain fail-closed.
+fn parsed_function(
+    function: &Function,
+    location: &Location,
+    projection: Result<IndexedFunction, Error>,
+) -> Result<ParsedFunction, Error> {
+    match projection {
+        Ok(candidate) => Ok(ParsedFunction::Lifted(candidate)),
+        Err(failure @ Error::Identity { .. })
+            if function.identity.has_extended_identifier()
+                || exceeds_model_identity_bound(&failure) =>
+        {
+            Ok(ParsedFunction::Unsupported(UnsupportedFunction {
+                description: unsupported_description(function, location, &failure),
+                span: function.span.clone(),
+            }))
+        }
+        Err(failure) => Err(failure),
+    }
+}
+
+/// Whether one parser-origin identity projection failed only at an exact
+/// model length or depth bound.
+fn exceeds_model_identity_bound(failure: &Error) -> bool {
+    let Error::Identity { source, .. } = failure else {
+        return false;
+    };
+    let function::Error::TooLong {
+        domain,
+        limit,
+        length,
+    } = source.as_ref()
+    else {
+        return false;
+    };
+    ((*domain == "identifier length" && *limit == function::MAX_IDENTIFIER_BYTES)
+        || ((*domain == "module path depth" || *domain == "type path depth")
+            && *limit == function::MAX_PATH_COMPONENTS))
+        && *length > *limit
 }
 
 /// Lifts one raw indexed function into model identity.
@@ -618,13 +687,18 @@ mod tests {
     /// Error and raw-to-model boundary contracts.
     mod boundary_contract {
         use super::super::{
-            Error, module_path, owner, source_range, target, unsupported_description,
+            Error, IndexedFunction, exceeds_model_identity_bound, module_path, owner, source_range,
+            target, unsupported_description,
         };
-        use super::{Function, Owner, file, function, identity, lift, location};
+        use super::{
+            FileIndex, Function, Owner, configuration, file, function, identity, lift, location,
+        };
         use crate::cargo::{Location, ModuleIndex, SourceTarget};
         use crate::discover::activity;
         use crate::failure::FailureClass;
-        use crate::model::function::{Identifier, MAX_PATH_COMPONENTS, ModulePath, PackageName};
+        use crate::model::function::{
+            self, Identifier, MAX_IDENTIFIER_BYTES, MAX_PATH_COMPONENTS, ModulePath, PackageName,
+        };
         use crate::model::repository::RepositoryPath;
         use crate::source::config::{Activity, Configuration};
         use crate::source::index;
@@ -708,6 +782,98 @@ mod tests {
                     Err(Error::Identity { .. })
                 ));
             }
+        }
+
+        #[test]
+        fn unsupported_bound_classification_accepts_only_exact_identity_bounds() {
+            let classified = |domain, limit, length| {
+                exceeds_model_identity_bound(&Error::Identity {
+                    file: file(),
+                    component: "parser-origin identity".to_owned(),
+                    source: Box::new(function::Error::TooLong {
+                        domain,
+                        limit,
+                        length,
+                    }),
+                })
+            };
+            let observed = [
+                classified(
+                    "identifier length",
+                    MAX_IDENTIFIER_BYTES,
+                    MAX_IDENTIFIER_BYTES + 1,
+                ),
+                classified(
+                    "module path depth",
+                    MAX_PATH_COMPONENTS,
+                    MAX_PATH_COMPONENTS + 1,
+                ),
+                classified(
+                    "type path depth",
+                    MAX_PATH_COMPONENTS,
+                    MAX_PATH_COMPONENTS + 1,
+                ),
+                classified(
+                    "package name length",
+                    MAX_IDENTIFIER_BYTES,
+                    MAX_IDENTIFIER_BYTES + 1,
+                ),
+                classified(
+                    "identifier length",
+                    MAX_IDENTIFIER_BYTES + 1,
+                    MAX_IDENTIFIER_BYTES + 2,
+                ),
+                classified(
+                    "identifier length",
+                    MAX_IDENTIFIER_BYTES,
+                    MAX_IDENTIFIER_BYTES,
+                ),
+                exceeds_model_identity_bound(&Error::Span {
+                    file: file(),
+                    span: 0..1,
+                }),
+                exceeds_model_identity_bound(&Error::Identity {
+                    file: file(),
+                    component: "parser-origin identity".to_owned(),
+                    source: Box::new(function::Error::Malformed {
+                        domain: "identifier",
+                        detail: "unexpected parser drift".to_owned(),
+                    }),
+                }),
+            ];
+
+            assert_eq!(
+                observed,
+                [true, true, true, false, false, false, false, false]
+            );
+        }
+
+        #[test]
+        fn file_parse_propagates_an_injected_non_identity_lift_failure() {
+            fn span_failure(
+                function: &Function,
+                _source: &str,
+                file: &RepositoryPath,
+                _location: &Location,
+            ) -> Result<IndexedFunction, Error> {
+                Err(Error::Span {
+                    file: file.clone(),
+                    span: function.span.clone(),
+                })
+            }
+            let source = "fn run() {}\n";
+
+            let error =
+                FileIndex::parse_with(source, file(), location(), &configuration(), span_failure)
+                    .expect_err("a non-identity lift failure must remain fail-closed");
+
+            assert!(matches!(
+                error,
+                Error::Span {
+                    file: observed_file,
+                    span,
+                } if observed_file == file() && source.get(span.clone()) == Some("fn run() {}")
+            ));
         }
 
         #[test]
@@ -868,10 +1034,10 @@ mod tests {
     }
 
     mod parse {
-        use super::super::{Error, FileIndex, FunctionProjection};
+        use super::super::{FileIndex, FunctionProjection};
         use super::{Assembly, configuration, indexed, location, qualified};
         use crate::model::function::{
-            ExplicitInputs, FunctionKind, MAX_IDENTIFIER_BYTES, Visibility,
+            ExplicitInputs, FunctionKind, MAX_IDENTIFIER_BYTES, MAX_PATH_COMPONENTS, Visibility,
         };
         use crate::model::repository::RepositoryPath;
         use fixture_harness::source::{
@@ -1009,23 +1175,133 @@ mod tests {
         }
 
         #[test]
-        fn refuses_a_parser_origin_ordinary_identity_outside_the_model_bound() {
-            let name = "a".repeat(
+        #[expect(
+            clippy::too_many_lines,
+            reason = "the table covers every bounded function identity component"
+        )]
+        fn records_each_parser_origin_identity_beyond_a_model_bound_as_unsupported() {
+            let overlong = "a".repeat(
                 MAX_IDENTIFIER_BYTES
                     .checked_add(1)
                     .expect("the model bound must permit a boundary witness"),
             );
-            let source = format!("fn {name}() {{}}\n");
+            let deep_type = vec!["Type"; MAX_PATH_COMPONENTS + 1].join("::");
+            let module_depth = MAX_PATH_COMPONENTS;
+            let nested = "nested";
+            let deep_module = vec![nested; module_depth].join("::");
+            let cases = [
+                (
+                    format!("fn {overlong}() {{}}\nfn ordinary() {{}}\n"),
+                    overlong.clone(),
+                    format!("fn {overlong}() {{}}"),
+                    format!("model::{overlong}"),
+                    format!("function name {overlong}"),
+                    "identifier length",
+                    MAX_IDENTIFIER_BYTES,
+                    overlong.len(),
+                ),
+                (
+                    format!("impl {overlong} {{ fn affected() {{}} }}\nfn ordinary() {{}}\n"),
+                    "affected".to_owned(),
+                    "fn affected() {}".to_owned(),
+                    format!("model::{overlong}::affected"),
+                    format!("type path {overlong}"),
+                    "identifier length",
+                    MAX_IDENTIFIER_BYTES,
+                    overlong.len(),
+                ),
+                (
+                    format!(
+                        "impl {overlong} for Type {{ fn affected() {{}} }}\nfn ordinary() {{}}\n"
+                    ),
+                    "affected".to_owned(),
+                    "fn affected() {}".to_owned(),
+                    format!("model::<{overlong} for Type>::affected"),
+                    format!("type path {overlong}"),
+                    "identifier length",
+                    MAX_IDENTIFIER_BYTES,
+                    overlong.len(),
+                ),
+                (
+                    format!(
+                        "impl Trait for {overlong} {{ fn affected() {{}} }}\nfn ordinary() {{}}\n"
+                    ),
+                    "affected".to_owned(),
+                    "fn affected() {}".to_owned(),
+                    format!("model::<Trait for {overlong}>::affected"),
+                    format!("type path {overlong}"),
+                    "identifier length",
+                    MAX_IDENTIFIER_BYTES,
+                    overlong.len(),
+                ),
+                (
+                    format!("mod {overlong} {{ fn affected() {{}} }}\nfn ordinary() {{}}\n"),
+                    "affected".to_owned(),
+                    "fn affected() {}".to_owned(),
+                    format!("model::{overlong}::affected"),
+                    format!("module component {overlong}"),
+                    "identifier length",
+                    MAX_IDENTIFIER_BYTES,
+                    overlong.len(),
+                ),
+                (
+                    format!("impl {deep_type} {{ fn affected() {{}} }}\nfn ordinary() {{}}\n"),
+                    "affected".to_owned(),
+                    "fn affected() {}".to_owned(),
+                    format!("model::{deep_type}::affected"),
+                    format!("type path {deep_type}"),
+                    "type path depth",
+                    MAX_PATH_COMPONENTS,
+                    MAX_PATH_COMPONENTS + 1,
+                ),
+                (
+                    format!(
+                        "{}fn affected() {{}}{}\nfn ordinary() {{}}\n",
+                        format!("mod {nested} {{").repeat(module_depth),
+                        "}".repeat(module_depth),
+                    ),
+                    "affected".to_owned(),
+                    "fn affected() {}".to_owned(),
+                    format!("model::{deep_module}::affected"),
+                    "module path".to_owned(),
+                    "module path depth",
+                    MAX_PATH_COMPONENTS,
+                    MAX_PATH_COMPONENTS + 1,
+                ),
+            ];
 
-            let error = FileIndex::parse(
-                &source,
-                RepositoryPath::parse("src/model.rs").expect("the path must parse"),
-                location(),
-                &configuration(),
-            )
-            .expect_err("an overlong ordinary identifier must still refuse the file");
+            for (source, name, owned, expected_qualified, component, domain, limit, length) in cases
+            {
+                let index = FileIndex::parse(
+                    &source,
+                    RepositoryPath::parse("src/model.rs").expect("the path must parse"),
+                    location(),
+                    &configuration(),
+                )
+                .expect("a parser-origin model-bound identity must not refuse its file");
+                let raw = index
+                    .raw()
+                    .functions()
+                    .into_iter()
+                    .find(|function| function.identity.name == name)
+                    .expect("the model-bound function must remain in the raw index");
+                let FunctionProjection::Unsupported(unsupported) = index
+                    .projection(raw)
+                    .expect("the raw function must have one exact projection")
+                else {
+                    panic!("a model-bound identity must not lift");
+                };
 
-            assert!(matches!(error, Error::Identity { .. }));
+                assert_eq!(qualified(&index), vec!["model::ordinary".to_owned()]);
+                assert_eq!(source.get(unsupported.span.clone()), Some(owned.as_str()));
+                assert_eq!(
+                    unsupported.description.as_str(),
+                    format!(
+                        "function {expected_qualified} has an unsupported identity: src/model.rs names an unusable {component}: {domain} is {length}, above the limit of {limit}"
+                    )
+                    .as_str()
+                );
+            }
         }
 
         #[test]
@@ -1299,8 +1575,11 @@ mod tests {
         use super::super::FunctionProjection;
         use super::{configuration, location};
         use crate::discover::spans::FileIndex;
+        use crate::model::function::MAX_IDENTIFIER_BYTES;
         use crate::model::repository::RepositoryPath;
         use proptest::prelude::*;
+
+        const MAX_IDENTITY_EXCESS: usize = 8;
 
         proptest! {
             #[test]
@@ -1344,6 +1623,60 @@ mod tests {
                     ));
                 };
                 prop_assert_eq!(ordinary.id.key.name.text(), "ordinary");
+            }
+
+            #[test]
+            fn generated_overlong_functions_keep_one_exact_skip_and_supported_sibling(
+                excess in 1..=MAX_IDENTITY_EXCESS,
+                suffix in "[a-z0-9_]{0,15}",
+            ) {
+                let length = MAX_IDENTIFIER_BYTES
+                    .checked_add(excess)
+                    .expect("the generated identifier length must fit");
+                let name = "a".repeat(length);
+                let sibling = format!("ordinary_{suffix}");
+                let owned = format!("fn {name}() {{}}");
+                let source = format!("{owned}\nfn {sibling}() {{}}\n");
+                let index = FileIndex::parse(
+                    &source,
+                    RepositoryPath::parse("src/model.rs").expect("the path must parse"),
+                    location(),
+                    &configuration(),
+                )
+                .expect("the generated model-bound identity must index");
+                let raw = index
+                    .raw()
+                    .functions()
+                    .into_iter()
+                    .find(|function| function.identity.name == name)
+                    .expect("the generated model-bound function must remain raw");
+
+                let projection = index
+                    .projection(raw)
+                    .expect("the raw function must have one projection");
+
+                let FunctionProjection::Unsupported(unsupported) = projection else {
+                    prop_assert!(false, "a generated model-bound identity must not lift");
+                    return Ok(());
+                };
+                prop_assert_eq!(
+                    source.get(unsupported.span.clone()),
+                    Some(owned.as_str()),
+                );
+                let expected_description = format!(
+                    "function model::{name} has an unsupported identity: src/model.rs names an unusable function name {name}: identifier length is {length}, above the limit of {MAX_IDENTIFIER_BYTES}"
+                );
+                prop_assert_eq!(
+                    unsupported.description.as_str(),
+                    expected_description.as_str(),
+                );
+                prop_assert_eq!(index.functions().len(), 1);
+                let Some(ordinary) = index.functions().first() else {
+                    return Err(TestCaseError::fail(
+                        "the generated supported sibling must remain indexed",
+                    ));
+                };
+                prop_assert_eq!(ordinary.id.key.name.text(), sibling.as_str());
             }
         }
     }

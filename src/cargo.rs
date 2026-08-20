@@ -57,7 +57,8 @@ pub mod configuration;
 use crate::failure::FailureClass;
 use crate::git::blob::{AcquiredSource, AcquiredSources, SourceProjectionFailure};
 use crate::model::function::{
-    CargoTarget, Error as FunctionError, Identifier, ModulePath, PackageName,
+    CargoTarget, Error as FunctionError, Identifier, MAX_IDENTIFIER_BYTES, MAX_PATH_COMPONENTS,
+    ModulePath, PackageName,
 };
 use crate::model::repository::{PathSegment, RepositoryPath};
 use crate::source::config::{self, Activity, Configuration, attributes_activity};
@@ -245,7 +246,7 @@ impl ModuleBase {
 }
 
 /// One parser-origin logical module path that is valid Rust but cannot enter
-/// the supported ASCII-only [`ModulePath`] model.
+/// the supported [`ModulePath`] model's exact grammar or bounds.
 ///
 /// Construction remains inside this adapter, so every inhabitant came from a
 /// successfully parsed non-empty logical module identity.
@@ -280,7 +281,7 @@ impl fmt::Display for UnsupportedModulePath {
 pub enum LocatedModule {
     /// A logical path admitted by the function-identity model.
     Supported(ModulePath),
-    /// Valid parser-origin identity outside the ASCII-only model.
+    /// Valid parser-origin identity outside the exact model projection.
     Unsupported(UnsupportedModulePath),
 }
 
@@ -316,20 +317,52 @@ impl LocatedModule {
     }
 
     /// Appends one successfully parsed logical identifier without widening
-    /// [`Identifier`]'s ASCII-only grammar.
+    /// [`Identifier`]'s grammar or bounds.
+    #[expect(
+        clippy::single_call_fn,
+        reason = "the named production projection is injected into recursive traversal"
+    )]
     fn extended(&self, identifier: &syn::Ident) -> Result<Self, FunctionError> {
-        let rendered = identifier.to_string();
+        self.extended_with(identifier.to_string(), Identifier::parse, ModulePath::new)
+    }
+
+    /// Appends one rendered parser identity through injected model projections.
+    fn extended_with(
+        &self,
+        rendered: String,
+        identifier: fn(&str) -> Result<Identifier, FunctionError>,
+        module_path: fn(Vec<Identifier>) -> Result<ModulePath, FunctionError>,
+    ) -> Result<Self, FunctionError> {
         match self {
-            Self::Supported(path) if rendered.is_ascii() && !rendered.starts_with("r#") => {
-                let mut components = path.components().to_vec();
-                components.push(Identifier::parse(&rendered)?);
-                ModulePath::new(components).map(Self::Supported)
-            }
             Self::Supported(path) => {
-                let mut components: Vec<String> =
-                    path.components().iter().map(ToString::to_string).collect();
-                components.push(rendered);
-                Ok(Self::Unsupported(UnsupportedModulePath { components }))
+                let unsupported = || {
+                    let mut components: Vec<String> =
+                        path.components().iter().map(ToString::to_string).collect();
+                    components.push(rendered.clone());
+                    Self::Unsupported(UnsupportedModulePath { components })
+                };
+                if !rendered.is_ascii() || rendered.starts_with("r#") {
+                    return Ok(unsupported());
+                }
+                let Some(parsed) = retain_model_bound(
+                    identifier(&rendered),
+                    "identifier length",
+                    MAX_IDENTIFIER_BYTES,
+                )?
+                else {
+                    return Ok(unsupported());
+                };
+                let mut components = path.components().to_vec();
+                components.push(parsed);
+                let Some(module) = retain_model_bound(
+                    module_path(components),
+                    "module path depth",
+                    MAX_PATH_COMPONENTS,
+                )?
+                else {
+                    return Ok(unsupported());
+                };
+                Ok(Self::Supported(module))
             }
             Self::Unsupported(path) => {
                 let mut components = path.components.clone();
@@ -337,6 +370,24 @@ impl LocatedModule {
                 Ok(Self::Unsupported(UnsupportedModulePath { components }))
             }
         }
+    }
+}
+
+/// Retains a successful model projection, converts only its exact requested
+/// bound into an unsupported result, and propagates every other failure.
+fn retain_model_bound<T>(
+    projection: Result<T, FunctionError>,
+    domain: &'static str,
+    limit: usize,
+) -> Result<Option<T>, FunctionError> {
+    match projection {
+        Ok(value) => Ok(Some(value)),
+        Err(FunctionError::TooLong {
+            domain: found,
+            limit: found_limit,
+            length,
+        }) if found == domain && found_limit == limit && length > found_limit => Ok(None),
+        Err(failure) => Err(failure),
     }
 }
 
@@ -627,6 +678,7 @@ fn resolve_graph(
         configuration,
         claims,
         provenance,
+        LocatedModule::extended,
     )
 }
 
@@ -654,6 +706,7 @@ fn walk_modules(
     configuration: &Configuration,
     claims: &mut BTreeMap<RepositoryPath, Vec<Location>>,
     provenance: &mut BTreeMap<RepositoryPath, AcquiredSources>,
+    extend: fn(&LocatedModule, &syn::Ident) -> Result<LocatedModule, FunctionError>,
 ) -> Result<(), Error> {
     for item in items {
         let Item::Mod(declaration) = item else {
@@ -687,15 +740,12 @@ fn walk_modules(
             }
             Activity::Active => {}
         }
-        let nested = module.extended(&declaration.ident).map_err(|failure| {
-            projected(
-                acquisition.clone(),
-                graph_error(
-                    source,
-                    format!("module {} is unusable: {failure}", declaration.ident),
-                ),
-            )
-        })?;
+        let nested = nested_module(
+            source,
+            declaration,
+            acquisition,
+            extend(module, &declaration.ident),
+        )?;
         let physical = declaration.ident.unraw().to_string();
         match &declaration.content {
             Some((_brace, nested_items)) => {
@@ -720,6 +770,7 @@ fn walk_modules(
                     configuration,
                     claims,
                     provenance,
+                    extend,
                 )?;
             }
             None => resolve_external(
@@ -733,10 +784,34 @@ fn walk_modules(
                 claims,
                 provenance,
                 overridden.as_deref(),
+                extend,
             )?,
         }
     }
     Ok(())
+}
+
+/// Retains one nested logical projection or attaches an unexpected model
+/// refusal to the exact source acquisition that produced it.
+#[expect(
+    clippy::single_call_fn,
+    reason = "the named projection boundary admits direct fail-closed provenance oracles"
+)]
+fn nested_module(
+    source: &SourceTarget,
+    declaration: &ItemMod,
+    acquisition: &AcquiredSource,
+    nested: Result<LocatedModule, FunctionError>,
+) -> Result<LocatedModule, Error> {
+    nested.map_err(|failure| {
+        projected(
+            acquisition.clone(),
+            graph_error(
+                source,
+                format!("module {} is unusable: {failure}", declaration.ident),
+            ),
+        )
+    })
 }
 
 /// The one active source-path override an attributed module applies.
@@ -877,6 +952,7 @@ fn resolve_external(
     claims: &mut BTreeMap<RepositoryPath, Vec<Location>>,
     provenance: &mut BTreeMap<RepositoryPath, AcquiredSources>,
     overridden: Option<&str>,
+    extend: fn(&LocatedModule, &syn::Ident) -> Result<LocatedModule, FunctionError>,
 ) -> Result<(), Error> {
     let physical = declaration.ident.unraw().to_string();
     let (path, acquisition, text) = if let Some(value) = overridden {
@@ -982,6 +1058,7 @@ fn resolve_external(
         configuration,
         claims,
         provenance,
+        extend,
     )
 }
 
@@ -1180,16 +1257,17 @@ mod tests {
     }
 
     mod located_module {
-        use super::super::LocatedModule;
-        use crate::model::function::{Error, MAX_IDENTIFIER_BYTES, ModulePath};
+        use super::super::{LocatedModule, UnsupportedModulePath};
+        use crate::model::function::{Error, Identifier, MAX_IDENTIFIER_BYTES, ModulePath};
 
         #[test]
         fn extends_a_supported_logical_module_inside_the_model() {
             let root = LocatedModule::from(ModulePath::default());
-            let identifier = syn::parse_str("model").expect("the supported identifier must parse");
+            let identifier: syn::Ident =
+                syn::parse_str("model").expect("the supported identifier must parse");
 
             let module = root
-                .extended(&identifier)
+                .extended_with(identifier.to_string(), Identifier::parse, ModulePath::new)
                 .expect("the supported module must extend");
 
             assert_eq!(
@@ -1200,34 +1278,71 @@ mod tests {
         }
 
         #[test]
-        fn refuses_a_supported_identifier_beyond_the_model_bound() {
+        fn retains_a_parser_origin_identifier_beyond_the_model_bound() {
             let root = LocatedModule::from(ModulePath::default());
             let length = MAX_IDENTIFIER_BYTES
                 .checked_add(1)
                 .expect("the model bound must permit a boundary witness");
             let rendered = "a".repeat(length);
-            let identifier = syn::parse_str(&rendered)
+            let identifier: syn::Ident = syn::parse_str(&rendered)
                 .expect("the overlong identifier remains valid Rust syntax");
 
-            let result = root.extended(&identifier);
+            let module = root
+                .extended_with(identifier.to_string(), Identifier::parse, ModulePath::new)
+                .expect("the parser-origin module must remain traversable");
 
             assert_eq!(
-                result,
-                Err(Error::TooLong {
-                    domain: "identifier length",
-                    limit: MAX_IDENTIFIER_BYTES,
-                    length,
+                module.unsupported().map(UnsupportedModulePath::components),
+                Some([rendered].as_slice())
+            );
+            assert!(module.supported().is_none());
+        }
+
+        #[test]
+        fn propagates_each_injected_nonmatching_model_projection_failure() {
+            fn identifier_failure(_rendered: &str) -> Result<Identifier, Error> {
+                Err(Error::Malformed {
+                    domain: "identifier",
+                    detail: "unexpected identifier drift".to_owned(),
                 })
+            }
+            fn module_failure(_components: Vec<Identifier>) -> Result<ModulePath, Error> {
+                Err(Error::Malformed {
+                    domain: "module path",
+                    detail: "unexpected module drift".to_owned(),
+                })
+            }
+            let root = LocatedModule::from(ModulePath::default());
+            let observed = [
+                root.extended_with("model".to_owned(), identifier_failure, ModulePath::new)
+                    .expect_err("an unexpected identifier failure must propagate"),
+                root.extended_with("model".to_owned(), Identifier::parse, module_failure)
+                    .expect_err("an unexpected module failure must propagate"),
+            ];
+
+            assert_eq!(
+                observed,
+                [
+                    Error::Malformed {
+                        domain: "identifier",
+                        detail: "unexpected identifier drift".to_owned(),
+                    },
+                    Error::Malformed {
+                        domain: "module path",
+                        detail: "unexpected module drift".to_owned(),
+                    },
+                ]
             );
         }
 
         #[test]
         fn exposes_every_unsupported_logical_projection() {
             let root = LocatedModule::from(ModulePath::default());
-            let identifier = syn::parse_str("r#type").expect("the raw identifier must parse");
+            let identifier: syn::Ident =
+                syn::parse_str("r#type").expect("the raw identifier must parse");
 
             let module = root
-                .extended(&identifier)
+                .extended_with(identifier.to_string(), Identifier::parse, ModulePath::new)
                 .expect("the raw module must remain representable");
             let unsupported = module
                 .unsupported()
@@ -1241,6 +1356,70 @@ mod tests {
             assert_eq!(
                 observed,
                 (vec!["r#type".to_owned()], false, "r#type".to_owned())
+            );
+        }
+    }
+
+    mod nested_module {
+        use super::super::{Error, LocatedModule, ModuleBase, ModuleDirectories, walk_modules};
+        use super::{Configuration, TargetKind, path, source};
+        use crate::git::blob::AcquiredSource;
+        use crate::model::function::{Error as FunctionError, ModulePath};
+        use crate::model::repository::RepositoryPath;
+        use std::collections::BTreeMap;
+
+        #[test]
+        fn module_walk_propagates_an_injected_model_failure_with_its_acquisition() {
+            fn extension_failure(
+                _module: &LocatedModule,
+                _identifier: &syn::Ident,
+            ) -> Result<LocatedModule, FunctionError> {
+                Err(FunctionError::Malformed {
+                    domain: "identifier",
+                    detail: "unexpected parser drift".to_owned(),
+                })
+            }
+            let target = source("alpha", TargetKind::Library, "src/lib.rs");
+            let acquisition =
+                AcquiredSource::unobserved(path("src/lib.rs"), Some("mod child;".to_owned()));
+            let parsed = syn::parse_file("mod child;").expect("the source file must parse");
+            let directory = ModuleBase::Directory(path("src"));
+            let directories = ModuleDirectories {
+                conventional: directory.clone(),
+                attributed: directory,
+            };
+            let read = |_path: &RepositoryPath| None;
+            let configuration =
+                Configuration::new(&["unix"], &[], &[]).expect("the configuration must build");
+            let mut claims = BTreeMap::new();
+            let mut provenance = BTreeMap::new();
+
+            let error = walk_modules(
+                &target,
+                &parsed.items,
+                &directories,
+                &LocatedModule::from(ModulePath::default()),
+                &acquisition,
+                &read,
+                &configuration,
+                &mut claims,
+                &mut provenance,
+                extension_failure,
+            )
+            .expect_err("an unexpected logical projection failure must refuse");
+            let projection = error
+                .into_source_projection()
+                .expect("the refusal must retain its exact acquisition");
+
+            assert_eq!(projection.acquisitions().as_single(), Some(&acquisition));
+            assert_eq!(
+                projection.cause(),
+                &Error::ModuleGraph {
+                    target: "alpha:lib:alpha".to_owned(),
+                    detail:
+                        "module child is unusable: identifier is malformed: unexpected parser drift"
+                            .to_owned(),
+                }
             );
         }
     }
@@ -1747,26 +1926,59 @@ mod tests {
         }
 
         #[test]
-        fn refuses_an_overdeep_logical_module() {
+        fn retains_an_overdeep_logical_module_its_descendant_and_supported_sibling() {
             let depth = MAX_PATH_COMPONENTS + 1;
             let root_text = format!(
-                "{}mod leaf;{}",
+                "mod ordinary; {}mod leaf;{}",
                 "mod nested {".repeat(depth),
                 "}".repeat(depth)
             );
             let leaf_path = format!("src/{}leaf.rs", "nested/".repeat(depth));
+            let child_path = format!("src/{}leaf/child.rs", "nested/".repeat(depth));
             let files = [
                 ("src/lib.rs", root_text.as_str()),
-                (leaf_path.as_str(), "pub fn value() {}"),
+                ("src/ordinary.rs", "pub fn ordinary() {}"),
+                (leaf_path.as_str(), "mod child;"),
+                (child_path.as_str(), "pub fn value() {}"),
             ];
 
-            let error = resolved(
+            let index = resolved(
                 vec![source("alpha", TargetKind::Library, "src/lib.rs")],
                 &files,
             )
-            .expect_err("an overdeep logical module must refuse");
+            .expect("an overdeep logical identity must not stop graph traversal");
+            let ordinary = index
+                .locate(&path("src/ordinary.rs"))
+                .expect("the supported sibling must locate")
+                .expect("the supported sibling must be claimed");
+            let leaf = index
+                .locate(&path(&leaf_path))
+                .expect("the overdeep module must locate")
+                .expect("the overdeep module must be claimed");
+            let child = index
+                .locate(&path(&child_path))
+                .expect("the overdeep descendant must locate")
+                .expect("the overdeep descendant must be claimed");
 
-            assert!(error.to_string().contains("module path depth"));
+            assert_eq!(ordinary.module.to_string(), "ordinary");
+            assert!(ordinary.module.supported().is_some());
+            assert_eq!(
+                leaf.module
+                    .unsupported()
+                    .expect("the overdeep logical module must be unsupported")
+                    .components()
+                    .len(),
+                depth + 1
+            );
+            assert_eq!(
+                child
+                    .module
+                    .unsupported()
+                    .expect("the descendant must retain unsupported ownership")
+                    .components()
+                    .len(),
+                depth + 2
+            );
         }
 
         #[test]
@@ -2411,13 +2623,15 @@ mod tests {
 mod proptests {
     use super::{Error, ModuleIndex, SourceTarget};
     use crate::model::function::{
-        CargoTarget, MAX_PATH_COMPONENTS, PackageName, TargetKind, TargetName,
+        CargoTarget, MAX_IDENTIFIER_BYTES, MAX_PATH_COMPONENTS, PackageName, TargetKind, TargetName,
     };
     use crate::model::repository::RepositoryPath;
     use crate::source::config::Configuration;
     use proptest::collection::btree_set;
     use proptest::prelude::*;
     use std::collections::{BTreeMap, BTreeSet};
+
+    const MAX_IDENTITY_EXCESS: usize = 8;
 
     /// One valid source target derived independently from the contract under
     /// test.
@@ -2922,6 +3136,41 @@ mod proptests {
             }
 
             #[test]
+            fn follows_generated_descendants_of_overlong_modules(
+                value in u8::MIN..=31,
+                excess in 1..=MAX_IDENTITY_EXCESS,
+                child in "child_[a-z0-9_]{0,15}",
+            ) {
+                let length = MAX_IDENTIFIER_BYTES
+                    .checked_add(excess)
+                    .expect("the generated identifier length must fit");
+                let module = "m".repeat(length);
+                let directory = format!("overlong_{value}");
+                let path = RepositoryPath::parse(
+                    &format!("src/bin/{directory}/{child}.rs"),
+                )
+                .expect("the attributed descendant path must parse");
+                let declaration = format!(
+                    "#[path = \"{directory}\"] mod {module} {{ mod {child}; }}"
+                );
+
+                let location = module_graph(value, declaration, path.clone())
+                    .and_then(|index| index.locate(&path))
+                    .expect("an overlong module descendant must locate")
+                    .expect("the overlong module must claim its descendant");
+                let unsupported = location
+                    .module
+                    .unsupported()
+                    .expect("the overlong logical path must be unsupported");
+
+                prop_assert_eq!(
+                    unsupported.components(),
+                    &[module, child],
+                );
+                prop_assert!(location.module.supported().is_none());
+            }
+
+            #[test]
             fn refuses_generated_overlong_inline_module_directories(
                 value in u8::MIN..=31,
                 module in "module_[a-z0-9_]{0,15}",
@@ -3150,9 +3399,10 @@ mod proptests {
             }
 
             #[test]
-            fn refuses_generated_overdeep_logical_modules(
+            fn follows_generated_descendants_of_overdeep_logical_modules(
                 value in u8::MIN..=31,
                 module in "module_[a-z0-9_]{0,15}",
+                child in "child_[a-z0-9_]{0,15}",
             ) {
                 let depth = MAX_PATH_COMPONENTS + 1;
                 let declaration = format!(
@@ -3165,11 +3415,28 @@ mod proptests {
                     "nested/".repeat(depth)
                 ))
                 .expect("the deep source path must parse");
+                let descendant = RepositoryPath::parse(&format!(
+                    "src/bin/tool{value}/{}{module}/{child}.rs",
+                    "nested/".repeat(depth)
+                ))
+                .expect("the deep descendant path must parse");
+                let files = BTreeMap::from([
+                    (path, format!("mod {child};")),
+                    (descendant.clone(), "pub fn value() {}".to_owned()),
+                ]);
 
-                let result = module_graph(value, declaration, path);
+                let location = graph_with_files(value, declaration, files)
+                    .and_then(|index| index.locate(&descendant))
+                    .expect("an overdeep descendant must locate")
+                    .expect("the overdeep module must claim its descendant");
+                let unsupported = location
+                    .module
+                    .unsupported()
+                    .expect("the overdeep logical path must be unsupported");
 
-                prop_assert!(module_graph_refusal(&result),
-                    "an overdeep logical module must refuse");
+                prop_assert_eq!(unsupported.components().len(), depth + 2);
+                prop_assert_eq!(unsupported.components().last(), Some(&child));
+                prop_assert!(location.module.supported().is_none());
             }
 
             #[test]
