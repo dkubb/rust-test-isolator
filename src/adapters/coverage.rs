@@ -437,7 +437,12 @@ impl Executor for CoverageFixtureExecutor {
         if let Some(export) = self.export {
             let report = request
                 .arguments
-                .get(9)
+                .windows(2)
+                .find(|pair| {
+                    pair.first()
+                        .is_some_and(|argument| argument == "--output-path")
+                })
+                .and_then(|pair| pair.get(1))
                 .expect("the report argument must exist");
             fs::write(report, export).expect("the arranged export must be writable");
         }
@@ -854,6 +859,7 @@ pub fn run_arguments(
     vec![
         "llvm-cov".to_owned(),
         "--locked".to_owned(),
+        "--workspace".to_owned(),
         "--target".to_owned(),
         configuration.target.text().to_owned(),
         "--no-cfg-coverage".to_owned(),
@@ -1100,7 +1106,10 @@ pub(crate) fn verified_run(
     reason = "tests fail by panicking; the harness reports the message"
 )]
 mod tests {
-    use super::{BRANCH_TOOLCHAIN, Context, IGNORE_DEFAULT_FILTER, PROGRAM, TOOLCHAIN_VARIABLE};
+    use super::{
+        BRANCH_TOOLCHAIN, Context, IGNORE_DEFAULT_FILTER, PROGRAM, TOOLCHAIN_VARIABLE,
+        run_arguments,
+    };
     use crate::model::contract::{
         BinaryKind, ContractPrefix, ContractSet, Property, RunnerBinaryId, TestBinaryId, TestId,
         TestName, Unit,
@@ -1158,6 +1167,7 @@ mod tests {
             arguments: vec![
                 "llvm-cov".to_owned(),
                 "--locked".to_owned(),
+                "--workspace".to_owned(),
                 "--target".to_owned(),
                 "x86_64-unknown-linux-gnu".to_owned(),
                 "--no-cfg-coverage".to_owned(),
@@ -1514,6 +1524,49 @@ mod tests {
 
         plan_coverage(&[target], &contracts, &versions, jobs, false)
             .expect("the coverage plan must build")
+    }
+
+    /// The `run_arguments` contract.
+    mod run_arguments {
+        use super::{configuration, run_arguments};
+        use std::path::Path;
+
+        #[test]
+        fn selects_every_workspace_member_before_forwarding_the_exact_nextest_filter() {
+            let arguments = run_arguments(
+                "package(=member) & test(=tests::member)",
+                Path::new("/owned/report.json"),
+                &configuration(),
+                Path::new("/owned/nextest.toml"),
+            );
+
+            assert_eq!(
+                arguments,
+                [
+                    "llvm-cov",
+                    "--locked",
+                    "--workspace",
+                    "--target",
+                    "x86_64-unknown-linux-gnu",
+                    "--no-cfg-coverage",
+                    "--no-cfg-coverage-nightly",
+                    "--branch",
+                    "--json",
+                    "--output-path",
+                    "/owned/report.json",
+                    "nextest",
+                    "--cargo-profile",
+                    "test",
+                    "--config-file",
+                    "/owned/nextest.toml",
+                    "--ignore-default-filter",
+                    "--no-fail-fast",
+                    "-E",
+                    "package(=member) & test(=tests::member)",
+                ]
+                .map(str::to_owned)
+            );
+        }
     }
 
     mod run {
@@ -2530,7 +2583,12 @@ mod tests {
                 }
                 let report = request
                     .arguments
-                    .get(9)
+                    .windows(2)
+                    .find(|pair| {
+                        pair.first()
+                            .is_some_and(|argument| argument == "--output-path")
+                    })
+                    .and_then(|pair| pair.get(1))
                     .expect("the report argument must exist");
                 fs::write(report, self.export).expect("the coverage report must be writable");
                 Ok(ChildResult {
@@ -3106,7 +3164,12 @@ mod tests {
                 .map(|request| {
                     let path = request
                         .arguments
-                        .get(9)
+                        .windows(2)
+                        .find(|pair| {
+                            pair.first()
+                                .is_some_and(|argument| argument == "--output-path")
+                        })
+                        .and_then(|pair| pair.get(1))
                         .expect("the report argument must exist");
                     (
                         request.rendered(),
@@ -3417,6 +3480,81 @@ mod tests {
             let result = class_tests(&mutation);
 
             assert_eq!(result, Err(Error::ForeignScope { mode: "mutation" }));
+        }
+    }
+}
+
+#[cfg(test)]
+/// Generated coverage-command contracts grouped by production function.
+#[expect(
+    clippy::expect_used,
+    reason = "property tests fail by panicking; the harness reports the message"
+)]
+mod proptests {
+    /// The `run_arguments` contract.
+    mod run_arguments {
+        use super::super::run_arguments;
+        use crate::model::repository::{
+            BuildConfiguration, FeatureSelection, Profile, TargetTriple,
+        };
+        use proptest::prelude::{prop_assert, prop_assert_eq, proptest};
+        use proptest::string::string_regex;
+        use std::path::PathBuf;
+
+        proptest! {
+            #[test]
+            fn preserves_generated_axes_while_selecting_the_workspace_once(
+                architecture in string_regex("[a-z]{2,8}").expect("the pattern must compile"),
+                vendor in string_regex("[a-z]{2,8}").expect("the pattern must compile"),
+                system in string_regex("[a-z]{2,8}").expect("the pattern must compile"),
+                package in string_regex("[a-z][a-z0-9]{0,7}")
+                    .expect("the pattern must compile"),
+                test in string_regex("[a-z][a-z0-9_]{0,15}")
+                    .expect("the pattern must compile"),
+                report_name in string_regex("[a-z][a-z0-9]{0,7}")
+                    .expect("the pattern must compile"),
+            ) {
+                let target = format!("{architecture}-{vendor}-{system}");
+                let configuration = BuildConfiguration {
+                    target: TargetTriple::parse(&target)
+                        .expect("the generated target triple must parse"),
+                    profile: Profile::Test,
+                    features: FeatureSelection::Default,
+                };
+                let filter = format!("package(={package}) & test(={test})");
+                let report = PathBuf::from(format!("/owned/{report_name}.json"));
+                let nextest = PathBuf::from(format!("/owned/{report_name}.toml"));
+
+                let arguments = run_arguments(&filter, &report, &configuration, &nextest);
+
+                let workspace_positions: Vec<_> = arguments
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(position, argument)| {
+                        (argument == "--workspace").then_some(position)
+                    })
+                    .collect();
+                let nextest_position = arguments
+                    .iter()
+                    .position(|argument| argument == "nextest")
+                    .expect("the driver subcommand must be present");
+                let expected_target = ["--target".to_owned(), target];
+                prop_assert_eq!(workspace_positions.len(), 1);
+                let workspace_position = workspace_positions
+                    .first()
+                    .copied()
+                    .expect("the workspace selector must be present");
+                prop_assert!(workspace_position < nextest_position);
+                prop_assert_eq!(
+                    arguments
+                        .windows(2)
+                        .find(|pair| pair.first().is_some_and(|argument| argument == "--target")),
+                    Some(expected_target.as_slice())
+                );
+                prop_assert_eq!(arguments.last(), Some(&filter));
+                prop_assert!(arguments.contains(&report.to_string_lossy().into_owned()));
+                prop_assert!(arguments.contains(&nextest.to_string_lossy().into_owned()));
+            }
         }
     }
 }

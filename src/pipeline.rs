@@ -12953,6 +12953,7 @@ fn main() {
                 let [
                     llvm_cov,
                     locked,
+                    workspace,
                     target_flag,
                     target,
                     no_cfg_coverage,
@@ -12978,6 +12979,7 @@ fn main() {
                     [
                         llvm_cov.as_str(),
                         locked.as_str(),
+                        workspace.as_str(),
                         target_flag.as_str(),
                         no_cfg_coverage.as_str(),
                         no_cfg_coverage_nightly.as_str(),
@@ -12995,6 +12997,7 @@ fn main() {
                     [
                         "llvm-cov",
                         "--locked",
+                        "--workspace",
                         "--target",
                         "--no-cfg-coverage",
                         "--no-cfg-coverage-nightly",

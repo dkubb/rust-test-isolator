@@ -523,8 +523,9 @@ compiler-visible cfg and resolved feature set under the same explicit host
 target, test profile, and owned lock used by inventory and every verification
 adapter. Package targets must agree. Mutation refuses cargo-mutants
 configuration; nextest receives an owned configuration/store in every mode;
-coverage suppresses instrumentation
-cfgs that would change source activity. Schema V5 retains V4's sealed plan
+coverage suppresses instrumentation cfgs that would change source activity and
+passes `--workspace` to cargo-llvm-cov so member-package contracts are built.
+Schema V5 retains V4's sealed plan
 and exact collected outcomes across setup and collection refusals, records
 execution, postflight, cleanup, and termination independently, and fails
 indeterminate termination closed. Indeterminate termination is the outer exit
