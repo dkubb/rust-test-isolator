@@ -56,7 +56,7 @@ use core::iter;
 )]
 #[expect(
     clippy::exhaustive_enums,
-    reason = "source lookup either fails at Git or rejects one completed listing"
+    reason = "source lookup has a closed set of Git, projection, and evidence-coherence refusals"
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -79,14 +79,31 @@ pub enum Error {
         /// The exact listed blob identity.
         blob: ObjectId,
     },
+    /// A present source retained its listing child but not its blob child.
+    ListingEvidenceWithoutBlob {
+        /// The exact canonical source path.
+        path: RepositoryPath,
+    },
+    /// A present source retained its blob child but not its listing child.
+    BlobEvidenceWithoutListing {
+        /// The exact canonical source path.
+        path: RepositoryPath,
+    },
 }
 
 impl Error {
-    /// Every source-read refusal is an external-tool failure.
+    /// The broad failure class this source-read refusal belongs to.
     #[inline]
     #[must_use]
     pub const fn class(&self) -> FailureClass {
-        FailureClass::Tooling
+        match self {
+            Self::Git { .. } | Self::Listing { .. } | Self::Disappeared { .. } => {
+                FailureClass::Tooling
+            }
+            Self::ListingEvidenceWithoutBlob { .. } | Self::BlobEvidenceWithoutListing { .. } => {
+                FailureClass::Internal
+            }
+        }
     }
 }
 
@@ -104,6 +121,14 @@ impl fmt::Display for Error {
             Self::Disappeared { path, blob } => {
                 write!(f, "listed source blob {blob} for {path} could not be read")
             }
+            Self::ListingEvidenceWithoutBlob { path } => write!(
+                f,
+                "source acquisition for {path} retained its listing child but not its blob child"
+            ),
+            Self::BlobEvidenceWithoutListing { path } => write!(
+                f,
+                "source acquisition for {path} retained its blob child but not its listing child"
+            ),
         }
     }
 }
@@ -117,7 +142,10 @@ impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Git { source } => Some(source),
-            Self::Listing { .. } | Self::Disappeared { .. } => None,
+            Self::Listing { .. }
+            | Self::Disappeared { .. }
+            | Self::ListingEvidenceWithoutBlob { .. }
+            | Self::BlobEvidenceWithoutListing { .. } => None,
         }
     }
 }
@@ -137,11 +165,12 @@ impl From<Error> for SourceReadError {
 }
 
 /// One source value constructively paired with the exact path and successful
-/// Git child that acquired it, when the runner owns completed-child evidence.
+/// Git children that acquired it, when the runner owns completed-child evidence.
 ///
-/// The two variants make present bytes and proven absence disjoint. Production
-/// construction remains inside this module, so a caller cannot attach an
-/// unrelated successful child to arbitrary source bytes.
+/// Present bytes and proven absence are disjoint from each other and from their
+/// unobserved seams. Production construction remains inside this module, so a
+/// caller cannot attach unrelated successful children to arbitrary source bytes
+/// or construct an observed present source with only one of its two calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcquiredSource {
     /// The exact canonical path read from the source tree.
@@ -153,18 +182,67 @@ pub struct AcquiredSource {
 /// The closed set of successful source-acquisition outcomes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AcquiredSourceState {
-    /// Git proved and returned one UTF-8 blob.
-    Present {
+    /// An unobserved seam returned one UTF-8 source.
+    PresentUnobserved {
         /// The exact source bytes interpreted as UTF-8.
         text: String,
-        /// Exact successful Git evidence, when the runner owns it.
-        git: Option<GitCompletedSuccess>,
     },
+    /// Git proved and returned one UTF-8 blob with both causal children.
+    PresentObserved {
+        /// The exact source bytes interpreted as UTF-8.
+        text: String,
+        /// The exact successful listing child.
+        listing: GitCompletedSuccess,
+        /// The exact successful blob child.
+        blob: Box<GitCompletedSuccess>,
+    },
+    /// An unobserved seam reported the exact path absent.
+    AbsentUnobserved,
     /// Git proved the exact path absent from the tree.
-    Absent {
-        /// Exact successful Git evidence, when the runner owns it.
-        git: Option<GitCompletedSuccess>,
+    AbsentObserved {
+        /// The exact successful listing child.
+        listing: GitCompletedSuccess,
     },
+}
+
+/// The closed ordered Git-call projection for one acquired source.
+///
+/// Observed present source acquisition is always the listing child followed by
+/// the blob child. Proven observed absence has only its listing child, while an
+/// unobserved seam has no Git children to project.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the projection is deliberately closed over the three possible owned call sequences"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcquiredSourceCalls<'source> {
+    /// No Git child evidence belongs to this acquisition.
+    Unobserved,
+    /// Proven absence retains its exact successful listing child.
+    ObservedAbsent {
+        /// The exact successful `ls-tree` child.
+        listing: &'source GitCompletedSuccess,
+    },
+    /// Present source retains both successful children in causal order.
+    ObservedPresent {
+        /// The exact successful `ls-tree` child.
+        listing: &'source GitCompletedSuccess,
+        /// The exact successful `cat-file` child.
+        blob: &'source GitCompletedSuccess,
+    },
+}
+
+impl<'source> AcquiredSourceCalls<'source> {
+    /// Iterates over every retained Git child in causal order.
+    #[inline]
+    pub fn iter(self) -> impl Iterator<Item = &'source GitCompletedSuccess> {
+        let calls = match self {
+            Self::Unobserved => [None, None],
+            Self::ObservedAbsent { listing } => [Some(listing), None],
+            Self::ObservedPresent { listing, blob } => [Some(listing), Some(blob)],
+        };
+        calls.into_iter().flatten()
+    }
 }
 
 impl AcquiredSource {
@@ -180,18 +258,30 @@ impl AcquiredSource {
     #[must_use]
     pub fn text(&self) -> Option<&str> {
         match &self.state {
-            AcquiredSourceState::Present { text, .. } => Some(text),
-            AcquiredSourceState::Absent { .. } => None,
+            AcquiredSourceState::PresentUnobserved { text }
+            | AcquiredSourceState::PresentObserved { text, .. } => Some(text),
+            AcquiredSourceState::AbsentUnobserved | AcquiredSourceState::AbsentObserved { .. } => {
+                None
+            }
         }
     }
 
-    /// The exact successful Git child that acquired this state, when owned.
+    /// The exact successful Git children that acquired this state, in causal
+    /// order, when owned.
     #[inline]
     #[must_use]
-    pub const fn git(&self) -> Option<&GitCompletedSuccess> {
+    pub fn calls(&self) -> AcquiredSourceCalls<'_> {
         match &self.state {
-            AcquiredSourceState::Present { git, .. } | AcquiredSourceState::Absent { git } => {
-                git.as_ref()
+            AcquiredSourceState::PresentUnobserved { .. }
+            | AcquiredSourceState::AbsentUnobserved => AcquiredSourceCalls::Unobserved,
+            AcquiredSourceState::PresentObserved { listing, blob, .. } => {
+                AcquiredSourceCalls::ObservedPresent {
+                    listing,
+                    blob: blob.as_ref(),
+                }
+            }
+            AcquiredSourceState::AbsentObserved { listing } => {
+                AcquiredSourceCalls::ObservedAbsent { listing }
             }
         }
     }
@@ -201,8 +291,11 @@ impl AcquiredSource {
     #[must_use]
     pub fn into_text(self) -> Option<String> {
         match self.state {
-            AcquiredSourceState::Present { text, .. } => Some(text),
-            AcquiredSourceState::Absent { .. } => None,
+            AcquiredSourceState::PresentUnobserved { text }
+            | AcquiredSourceState::PresentObserved { text, .. } => Some(text),
+            AcquiredSourceState::AbsentUnobserved | AcquiredSourceState::AbsentObserved { .. } => {
+                None
+            }
         }
     }
 
@@ -212,25 +305,35 @@ impl AcquiredSource {
     #[must_use]
     pub(crate) fn unobserved(path: RepositoryPath, text: Option<String>) -> Self {
         match text {
-            Some(source) => Self::present(path, source, None),
-            None => Self::absent(path, None),
+            Some(source) => Self::present_unobserved(path, source),
+            None => Self::absent_unobserved(path),
         }
     }
 
-    /// Builds one path-specific observed acquisition for pipeline-owner tests
+    /// Builds one path-specific observed present acquisition for owner tests
     /// without exposing production construction authority.
     #[cfg(test)]
     #[inline]
     #[must_use]
-    pub(crate) fn observed_for_test(
+    pub(crate) fn observed_present_for_test(
         path: RepositoryPath,
-        text: Option<String>,
-        git: GitCompletedSuccess,
+        text: String,
+        listing: GitCompletedSuccess,
+        blob: GitCompletedSuccess,
     ) -> Self {
-        match text {
-            Some(source) => Self::present(path, source, Some(git)),
-            None => Self::absent(path, Some(git)),
-        }
+        Self::present_observed(path, text, listing, blob)
+    }
+
+    /// Builds one path-specific observed absence for owner tests without
+    /// exposing production construction authority.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn observed_absent_for_test(
+        path: RepositoryPath,
+        listing: GitCompletedSuccess,
+    ) -> Self {
+        Self::absent_observed(path, listing)
     }
 
     /// Attaches one later projection refusal to this exact acquisition.
@@ -240,23 +343,52 @@ impl AcquiredSource {
         AcquiredSources::one(self).refused(cause)
     }
 
-    /// Constructs one source blob from its acquisition boundary.
+    /// Constructs one unobserved source blob from its acquisition boundary.
     #[inline]
     #[must_use]
-    const fn present(path: RepositoryPath, text: String, git: Option<GitCompletedSuccess>) -> Self {
+    const fn present_unobserved(path: RepositoryPath, text: String) -> Self {
         Self {
             path,
-            state: AcquiredSourceState::Present { text, git },
+            state: AcquiredSourceState::PresentUnobserved { text },
         }
     }
 
-    /// Constructs one proven absence from its acquisition boundary.
+    /// Constructs one observed source blob from its acquisition boundary.
     #[inline]
     #[must_use]
-    const fn absent(path: RepositoryPath, git: Option<GitCompletedSuccess>) -> Self {
+    fn present_observed(
+        path: RepositoryPath,
+        text: String,
+        listing: GitCompletedSuccess,
+        blob: GitCompletedSuccess,
+    ) -> Self {
         Self {
             path,
-            state: AcquiredSourceState::Absent { git },
+            state: AcquiredSourceState::PresentObserved {
+                text,
+                listing,
+                blob: Box::new(blob),
+            },
+        }
+    }
+
+    /// Constructs one unobserved absence from its acquisition boundary.
+    #[inline]
+    #[must_use]
+    const fn absent_unobserved(path: RepositoryPath) -> Self {
+        Self {
+            path,
+            state: AcquiredSourceState::AbsentUnobserved,
+        }
+    }
+
+    /// Constructs one observed proven absence from its acquisition boundary.
+    #[inline]
+    #[must_use]
+    const fn absent_observed(path: RepositoryPath, listing: GitCompletedSuccess) -> Self {
+        Self {
+            path,
+            state: AcquiredSourceState::AbsentObserved { listing },
         }
     }
 }
@@ -391,8 +523,10 @@ fn cat_blob(blob: ObjectId) -> [String; 3] {
 ///
 /// # Errors
 ///
-/// Returns a typed failure when Git cannot locate or read the object, or when
-/// a successful listing lies outside the accepted machine-readable grammar.
+/// Returns a typed failure when Git cannot locate or read the object, when a
+/// successful listing lies outside the accepted machine-readable grammar, or
+/// when a runner exposes only one of a present source's two successful
+/// children.
 #[inline]
 pub fn read(
     runner: &dyn Runner,
@@ -403,12 +537,14 @@ pub fn read(
 }
 
 /// Acquires one path's present UTF-8 bytes or proven absence together with
-/// the exact successful Git child that supplied that state, when owned.
+/// every exact successful Git child that supplied that state, when owned.
 ///
 /// # Errors
 ///
-/// Returns a typed failure when Git cannot locate or read the object, or when
-/// a successful listing lies outside the accepted machine-readable grammar.
+/// Returns a typed failure when Git cannot locate or read the object, when a
+/// successful listing lies outside the accepted machine-readable grammar, or
+/// when a runner exposes only one of a present source's two successful
+/// children.
 #[inline]
 pub fn acquire(
     runner: &dyn Runner,
@@ -419,7 +555,10 @@ pub fn acquire(
         let listing = output(runner, &ls_tree(tree, path)).map_err(Error::from)?;
         let listing_git = runner.completed_success();
         let Some(identity) = listed_blob(&listing, path)? else {
-            return Ok(AcquiredSource::absent(path.clone(), listing_git));
+            return Ok(listing_git.map_or_else(
+                || AcquiredSource::absent_unobserved(path.clone()),
+                |listing_evidence| AcquiredSource::absent_observed(path.clone(), listing_evidence),
+            ));
         };
         let source = verbatim(runner, &cat_blob(identity)).map_err(Error::from)?;
         let blob_git = runner.completed_success();
@@ -427,7 +566,17 @@ pub fn acquire(
             path: path.clone(),
             blob: identity,
         })?;
-        Ok(AcquiredSource::present(path.clone(), text, blob_git))
+        match (listing_git, blob_git) {
+            (Some(listing_evidence), Some(blob_evidence)) => Ok(AcquiredSource::present_observed(
+                path.clone(),
+                text,
+                listing_evidence,
+                blob_evidence,
+            )),
+            (None, None) => Ok(AcquiredSource::present_unobserved(path.clone(), text)),
+            (Some(_), None) => Err(Error::ListingEvidenceWithoutBlob { path: path.clone() }),
+            (None, Some(_)) => Err(Error::BlobEvidenceWithoutListing { path: path.clone() }),
+        }
     })();
     observed(runner, result)
 }
@@ -689,10 +838,14 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::panic,
+        reason = "let-else destructuring in strict source-carrier fixtures refuses by panicking"
+    )]
     mod read_boundary {
         use super::super::{
-            AcquiredSource, AcquiredSources, Error, TreeSources, cat_blob, cat_file, listed_blob,
-            ls_tree, read,
+            AcquiredSource, AcquiredSourceCalls, AcquiredSources, Error, TreeSources, acquire,
+            cat_blob, cat_file, listed_blob, ls_tree, read,
         };
         use crate::discover::targets::{SourceReadError, Sources as _};
         use crate::failure::FailureClass;
@@ -736,7 +889,7 @@ mod tests {
         #[derive(Debug)]
         struct EvidenceAnswers {
             /// Every ordinary Git completion and its exact successful carrier.
-            answers: RefCell<VecDeque<(Completion, GitCompletedSuccess)>>,
+            answers: RefCell<VecDeque<(Completion, Option<GitCompletedSuccess>)>>,
             /// The exact ordinary call ledger.
             calls: RefCell<Vec<Vec<String>>>,
             /// The last naturally successful child.
@@ -785,7 +938,7 @@ mod tests {
                     .borrow_mut()
                     .pop_front()
                     .expect("each Git call must have an evidenced answer");
-                *self.completed.borrow_mut() = Some(evidence);
+                *self.completed.borrow_mut() = evidence;
                 Ok(completion)
             }
 
@@ -956,19 +1109,56 @@ mod tests {
             );
         }
 
+        #[test]
+        fn unobserved_present_and_absent_sources_expose_no_git_calls() {
+            let present = AcquiredSource::unobserved(path(), Some("fn value() {}".to_owned()));
+            let absent = AcquiredSource::unobserved(path(), None);
+
+            assert_eq!(present.text(), Some("fn value() {}"));
+            assert_eq!(present.calls(), AcquiredSourceCalls::Unobserved);
+            assert_eq!(present.calls().iter().count(), 0);
+            assert_eq!(absent.text(), None);
+            assert_eq!(absent.calls(), AcquiredSourceCalls::Unobserved);
+            assert_eq!(absent.calls().iter().count(), 0);
+        }
+
         #[cfg(unix)]
         #[test]
         fn observed_absence_retains_its_exact_successful_listing() {
             let arguments = ls_tree(tree(), &path()).to_vec();
             let evidence = completed(arguments.clone(), 0);
 
-            let acquisition = AcquiredSource::observed_for_test(path(), None, evidence);
+            let acquisition = AcquiredSource::observed_absent_for_test(path(), evidence);
 
             assert_eq!(acquisition.path(), &path());
             assert_eq!(acquisition.text(), None);
+            let AcquiredSourceCalls::ObservedAbsent { listing } = acquisition.calls() else {
+                panic!("the observed absence must retain exactly its listing child");
+            };
+            assert_eq!(listing.arguments(), arguments);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn observed_present_source_retains_listing_then_blob() {
+            let listing_arguments = ls_tree(tree(), &path()).to_vec();
+            let blob_arguments = cat_blob(blob()).to_vec();
+            let acquisition = AcquiredSource::observed_present_for_test(
+                path(),
+                "fn value() {}".to_owned(),
+                completed(listing_arguments.clone(), 72),
+                completed(blob_arguments.clone(), 13),
+            );
+
+            assert_eq!(acquisition.path(), &path());
+            assert_eq!(acquisition.text(), Some("fn value() {}"));
             assert_eq!(
-                acquisition.git().map(GitCompletedSuccess::arguments),
-                Some(arguments.as_slice())
+                acquisition
+                    .calls()
+                    .iter()
+                    .map(GitCompletedSuccess::arguments)
+                    .collect::<Vec<_>>(),
+                vec![listing_arguments.as_slice(), blob_arguments.as_slice()]
             );
         }
 
@@ -1141,35 +1331,35 @@ mod tests {
                     vec![
                         (
                             success(historical_listing_text),
-                            completed(
+                            Some(completed(
                                 historical_listing.clone(),
                                 u64::try_from(historical_listing_text.len())
                                     .expect("the historical listing length must fit"),
-                            ),
+                            )),
                         ),
                         (
                             success(historical_text),
-                            completed(
+                            Some(completed(
                                 historical_blob_arguments.clone(),
                                 u64::try_from(historical_text.len())
                                     .expect("the historical source length must fit"),
-                            ),
+                            )),
                         ),
                         (
                             success(current_listing_text),
-                            completed(
+                            Some(completed(
                                 current_listing.clone(),
                                 u64::try_from(current_listing_text.len())
                                     .expect("the current listing length must fit"),
-                            ),
+                            )),
                         ),
                         (
                             success(current_text),
-                            completed(
+                            Some(completed(
                                 current_blob_arguments.clone(),
                                 u64::try_from(current_text.len())
                                     .expect("the current source length must fit"),
-                            ),
+                            )),
                         ),
                     ]
                     .into(),
@@ -1194,18 +1384,23 @@ mod tests {
             assert_eq!(historical.text(), Some(historical_text));
             assert_eq!(
                 historical
-                    .git()
-                    .expect("the historical acquisition must retain Git")
-                    .arguments(),
-                historical_blob_arguments
+                    .calls()
+                    .iter()
+                    .map(GitCompletedSuccess::arguments)
+                    .collect::<Vec<_>>(),
+                vec![
+                    historical_listing.as_slice(),
+                    historical_blob_arguments.as_slice()
+                ]
             );
             assert_eq!(current.path(), &path());
             assert_eq!(current.text(), Some(current_text));
+            let AcquiredSourceCalls::ObservedPresent { listing, blob } = current.calls() else {
+                panic!("the current source must retain both Git children");
+            };
+            assert_eq!(listing.arguments(), current_listing);
             assert_eq!(
-                current
-                    .git()
-                    .expect("the current acquisition must retain Git")
-                    .artifact_total_bytes(),
+                blob.artifact_total_bytes(),
                 u64::try_from(current_text.len()).expect("the current source length must fit")
             );
             assert_eq!(
@@ -1225,7 +1420,9 @@ mod tests {
         fn cached_absence_keeps_the_exact_successful_listing_child() {
             let arguments = ls_tree(tree(), &path()).to_vec();
             let runner = EvidenceAnswers {
-                answers: RefCell::new(vec![(success(""), completed(arguments.clone(), 0))].into()),
+                answers: RefCell::new(
+                    vec![(success(""), Some(completed(arguments.clone(), 0)))].into(),
+                ),
                 calls: RefCell::new(Vec::new()),
                 completed: RefCell::new(None),
             };
@@ -1241,14 +1438,83 @@ mod tests {
             assert_eq!(cached, absence);
             assert_eq!(absence.path(), &path());
             assert_eq!(absence.text(), None);
-            assert_eq!(
-                absence
-                    .git()
-                    .expect("proven absence must retain its listing child")
-                    .arguments(),
-                arguments
-            );
+            let AcquiredSourceCalls::ObservedAbsent { listing } = absence.calls() else {
+                panic!("proven absence must retain its listing child");
+            };
+            assert_eq!(listing.arguments(), arguments);
             assert_eq!(*runner.calls.borrow(), vec![arguments]);
+            assert!(runner.answers.borrow().is_empty());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_present_source_with_listing_evidence_but_no_blob_evidence() {
+            let listing_text = concat!(
+                "100644 blob 2222222222222222222222222222222222222222\t",
+                "src/lib.rs\0"
+            );
+            let listing_arguments = ls_tree(tree(), &path()).to_vec();
+            let blob_arguments = cat_blob(blob()).to_vec();
+            let runner = EvidenceAnswers {
+                answers: RefCell::new(
+                    vec![
+                        (
+                            success(listing_text),
+                            Some(completed(listing_arguments.clone(), 72)),
+                        ),
+                        (success("fn value() {}"), None),
+                    ]
+                    .into(),
+                ),
+                calls: RefCell::new(Vec::new()),
+                completed: RefCell::new(None),
+            };
+
+            let error = acquire(&runner, tree(), &path())
+                .expect_err("one of two present-source children must not be accepted");
+
+            assert_eq!(error, Error::ListingEvidenceWithoutBlob { path: path() });
+            assert_eq!(error.class(), FailureClass::Internal);
+            assert_eq!(
+                *runner.calls.borrow(),
+                vec![listing_arguments, blob_arguments]
+            );
+            assert!(runner.answers.borrow().is_empty());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_present_source_with_blob_evidence_but_no_listing_evidence() {
+            let listing_text = concat!(
+                "100644 blob 2222222222222222222222222222222222222222\t",
+                "src/lib.rs\0"
+            );
+            let listing_arguments = ls_tree(tree(), &path()).to_vec();
+            let blob_arguments = cat_blob(blob()).to_vec();
+            let runner = EvidenceAnswers {
+                answers: RefCell::new(
+                    vec![
+                        (success(listing_text), None),
+                        (
+                            success("fn value() {}"),
+                            Some(completed(blob_arguments.clone(), 13)),
+                        ),
+                    ]
+                    .into(),
+                ),
+                calls: RefCell::new(Vec::new()),
+                completed: RefCell::new(None),
+            };
+
+            let error = acquire(&runner, tree(), &path())
+                .expect_err("one of two present-source children must not be accepted");
+
+            assert_eq!(error, Error::BlobEvidenceWithoutListing { path: path() });
+            assert_eq!(error.class(), FailureClass::Internal);
+            assert_eq!(
+                *runner.calls.borrow(),
+                vec![listing_arguments, blob_arguments]
+            );
             assert!(runner.answers.borrow().is_empty());
         }
 

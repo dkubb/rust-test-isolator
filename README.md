@@ -145,15 +145,15 @@ After command-line parsing succeeds, standard output is reserved for JSONL.
 Human progress, summaries, skipped-construct diagnostics, and refusal details
 go to standard error.
 
-This release emits JSONL schema version `7`. The schema number, event names,
+This release emits JSONL schema version `8`. The schema number, event names,
 field meanings, and exit-status table are compatibility surface. Consumers
 must inspect `schema_version` and reject any version they do not implement;
 they must not guess that a newer document preserves an older meaning. Schema
-V7 has two document shapes: planned reports contain `task_observation` events
+V8 has two document shapes: planned reports contain `task_observation` events
 followed by `run_summary`, while a source-proven refusal before planning emits
 one `invocation_failure` event.
 
-Every planned V7 event retains V5's `cargo_execution_inputs`: independent
+Every planned V8 event retains V5's `cargo_execution_inputs`: independent
 non-secret fingerprints for the complete captured Cargo configuration graph,
 selected workspace lock state and bytes, and inherited child environment after
 the mandatory scrub policy. Those identities contribute to `run_id`. Raw
@@ -165,7 +165,7 @@ followed by one canonical `run_summary`. A setup refusal that has no child
 observation uses `refused`; it does not fabricate empty output. A later report-
 collection refusal preserves the exact task outcomes already collected.
 
-Every V7 planned-task failure states what was checked and found, embeds its
+Every V8 planned-task failure states what was checked and found, embeds its
 structured function identity and exact contract classes, retains the relevant
 exact tool table, and gives the next useful corrective action. If a child
 reached the process boundary, `command` retains its program and argument
@@ -183,7 +183,7 @@ only after a successful exact-path tree listing proves absence. Completed
 cargo-mutants initial, global, and target listings retain their exact bounded
 artifact through exit, parse, and selection-projection refusals.
 
-The V7 summary retains V4's execution, postflight, cleanup, and termination
+The V8 summary retains V4's execution, postflight, cleanup, and termination
 independently. Execution or report collection can be refused while postflight
 still records stable or refused inputs; cleanup can be removed, retained, or
 unverified without erasing either earlier result. Combined failures remain
@@ -192,7 +192,7 @@ with internal status.
 
 An empty successful production selection emits only an explicit summary saying
 that no function verification ran. A source-proven refusal before a plan exists
-emits one schema-V7 `invocation_failure` instead: it has no fabricated run ID,
+emits one schema-V8 `invocation_failure` instead: it has no fabricated run ID,
 task, outcome, or verdict. It names the exact pre-plan stage; when a child
 completed before a later refusal, it also retains the exact request and bounded
 child result. Metadata, workspace, compiler, exact-tool, and inventory
@@ -200,6 +200,18 @@ projections all preserve that completed evidence. Current-directory and
 invocation-root creation failures emit the same taskless document with an empty
 retained-artifact set because no root existed. Failures before a valid request
 model exists, such as command-line parsing, emit no partial JSONL document.
+
+Schema V8 retains every completed child that causally contributed to a later
+taskless refusal. An ordinary completed-child refusal carries a non-empty
+`children` array of exact request and bounded-result pairs in issue order; a
+Cargo configuration disagreement therefore keeps both the first target probe
+and the conflicting probe. A source-read projection after acquisition carries
+a non-empty `acquisitions` array. Each acquisition names its path and present-
+or-absent state and contains a non-empty `calls` array: present source has the
+successful exact-path `ls-tree` call followed by `cat-file`, while proven
+absence has only the successful listing. Unobserved seams never fabricate a
+call. V1 through V7 rendering remains byte-compatible; consumers that
+implement only those versions must reject V8.
 
 During an active CLI invocation, Ctrl-C requests cooperative interruption.
 Cancellation before admission starts no child. An admitted child is stopped at

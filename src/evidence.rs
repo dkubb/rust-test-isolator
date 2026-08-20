@@ -67,6 +67,7 @@ use crate::process::{ChildRequest, ChildResult, Completion, StdoutCapture};
 use alloc::collections::BTreeSet;
 use core::error;
 use core::fmt;
+use core::iter::once;
 use core::num::NonZeroU64;
 use std::path::PathBuf;
 
@@ -187,11 +188,14 @@ pub enum SchemaVersion {
     V6,
     /// Adds structured failure identity and observed pre-plan child refusals.
     V7,
+    /// Retains every completed pre-plan child and source-acquisition call that
+    /// jointly caused a refusal.
+    V8,
 }
 
 impl SchemaVersion {
     /// The version this build emits.
-    pub const CURRENT: Self = Self::V7;
+    pub const CURRENT: Self = Self::V8;
 
     /// The version number carried on the wire.
     #[inline]
@@ -205,6 +209,7 @@ impl SchemaVersion {
             Self::V5 => 5,
             Self::V6 => 6,
             Self::V7 => 7,
+            Self::V8 => 8,
         }
     }
 
@@ -226,6 +231,7 @@ impl SchemaVersion {
             "5" => Ok(Self::V5),
             "6" => Ok(Self::V6),
             "7" => Ok(Self::V7),
+            "8" => Ok(Self::V8),
             unsupported => Err(Error::UnsupportedSchemaVersion {
                 version: unsupported.to_owned(),
             }),
@@ -680,6 +686,13 @@ pub(crate) struct GitAcquisitionPresentation {
 
 impl GitAcquisitionPresentation {
     /// Binds one exact observed source acquisition for taskless evidence.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the frozen V7 constructor remains available to compatibility tests"
+        )
+    )]
     #[inline]
     #[must_use]
     pub(crate) const fn new(
@@ -698,6 +711,126 @@ impl GitAcquisitionPresentation {
             child,
             written_bytes,
         }
+    }
+}
+
+/// One completed child request and result stripped of process authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompletedChildPresentation {
+    /// The exact child request.
+    request: ChildRequest,
+    /// The completed child's bounded result.
+    child: ChildResult,
+}
+
+impl CompletedChildPresentation {
+    /// Binds one completed child to the exact request that produced it.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(request: ChildRequest, child: ChildResult) -> Self {
+        Self { request, child }
+    }
+}
+
+/// One exact successful Git call stripped of runner authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GitCallPresentation {
+    /// The logical repository or indexed invocation.
+    invocation: GitInvocationPresentation,
+    /// The request stripped of affine authority.
+    request: ArtifactRequestPresentation,
+    /// The completed child's bounded result.
+    child: ChildResult,
+    /// The complete artifact byte count.
+    written_bytes: u64,
+}
+
+impl GitCallPresentation {
+    /// Binds one exact observed successful Git call for taskless evidence.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(
+        invocation: GitInvocationPresentation,
+        request: ArtifactRequestPresentation,
+        child: ChildResult,
+        written_bytes: u64,
+    ) -> Self {
+        Self {
+            invocation,
+            request,
+            child,
+            written_bytes,
+        }
+    }
+}
+
+/// One exact successful Git source acquisition with a constructively non-empty
+/// sequence of calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GitSourceAcquisitionPresentation {
+    /// The exact repository-relative source path.
+    file: String,
+    /// Whether acquisition returned bytes or proved absence.
+    state: SourceAcquisitionPresentation,
+    /// The required first call in causal order.
+    first: GitCallPresentation,
+    /// Every later call in causal order.
+    rest: Vec<GitCallPresentation>,
+}
+
+impl GitSourceAcquisitionPresentation {
+    /// Binds one acquisition to one or more exact successful calls.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(
+        file: String,
+        state: SourceAcquisitionPresentation,
+        first: GitCallPresentation,
+        rest: Vec<GitCallPresentation>,
+    ) -> Self {
+        Self {
+            file,
+            state,
+            first,
+            rest,
+        }
+    }
+
+    /// Iterates every call in causal order.
+    fn calls(&self) -> impl Iterator<Item = &GitCallPresentation> {
+        once(&self.first).chain(self.rest.iter())
+    }
+}
+
+/// One constructively non-empty sequence of completed children.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlanlessCompletedChildren {
+    /// The required first child in causal order.
+    first: CompletedChildPresentation,
+    /// Every later child in causal order.
+    rest: Vec<CompletedChildPresentation>,
+}
+
+impl PlanlessCompletedChildren {
+    /// Iterates every child in causal order.
+    fn iter(&self) -> impl Iterator<Item = &CompletedChildPresentation> {
+        once(&self.first).chain(self.rest.iter())
+    }
+}
+
+/// One constructively non-empty sequence of source acquisitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlanlessGitSourceAcquisitions {
+    /// The required first acquisition in causal order.
+    first: GitSourceAcquisitionPresentation,
+    /// Every later acquisition in causal order.
+    rest: Vec<GitSourceAcquisitionPresentation>,
+}
+
+impl PlanlessGitSourceAcquisitions {
+    /// Iterates every acquisition in causal order.
+    fn iter(&self) -> impl Iterator<Item = &GitSourceAcquisitionPresentation> {
+        once(&self.first).chain(self.rest.iter())
     }
 }
 
@@ -786,6 +919,10 @@ enum PlanlessFailureKind {
         detail: Diagnostic,
     },
     /// A child completed before parsing or projection refused.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the frozen V7 wire variant remains renderable")
+    )]
     ChildRefusal {
         /// The metadata or probe stage that refused.
         stage: PlanlessChildStage,
@@ -797,6 +934,17 @@ enum PlanlessFailureKind {
         detail: Diagnostic,
         /// The completed child's bounded result.
         child: ChildResult,
+    },
+    /// One or more children completed before parsing or projection refused.
+    CausalChildRefusal {
+        /// The metadata or probe stage that refused.
+        stage: PlanlessChildStage,
+        /// Every completed child in causal order; at least one is required.
+        children: Box<PlanlessCompletedChildren>,
+        /// The public failure class.
+        class: FailureClass,
+        /// The bounded human diagnostic.
+        detail: Diagnostic,
     },
     /// Metadata or probe cancellation with exact optional reaped evidence.
     ChildCancellation {
@@ -849,6 +997,10 @@ enum PlanlessFailureKind {
     },
     /// Several successful Git source acquisitions jointly caused one later
     /// source-owned projection refusal.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the frozen V7 wire variant remains renderable")
+    )]
     GitSourceRefusal {
         /// The exact pre-plan Git phase.
         stage: PlanlessGitStage,
@@ -856,6 +1008,20 @@ enum PlanlessFailureKind {
         projection: GitProjectionPresentation,
         /// Every exact acquisition in causal order; at least two are required.
         acquisitions: Box<PlanlessGitAcquisitions>,
+        /// The public failure class.
+        class: FailureClass,
+        /// The bounded human diagnostic.
+        detail: Diagnostic,
+    },
+    /// One or more successful Git source acquisitions, each retaining every
+    /// causal call, jointly caused one later source-owned projection refusal.
+    CausalGitSourceRefusal {
+        /// The exact pre-plan Git phase.
+        stage: PlanlessGitStage,
+        /// The source-owned projection that rejected the acquisitions.
+        projection: GitProjectionPresentation,
+        /// Every exact acquisition in causal order; at least one is required.
+        acquisitions: Box<PlanlessGitSourceAcquisitions>,
         /// The public failure class.
         class: FailureClass,
         /// The bounded human diagnostic.
@@ -915,6 +1081,13 @@ impl PlanlessFailure {
     }
 
     /// Constructs one ordinary post-child refusal from exact lifecycle evidence.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the frozen V7 constructor remains available to compatibility tests"
+        )
+    )]
     #[inline]
     #[must_use]
     pub(crate) fn child_refusal(
@@ -930,6 +1103,25 @@ impl PlanlessFailure {
             class,
             detail: Diagnostic::bounded(detail),
             child,
+        })
+    }
+
+    /// Constructs one schema-V8 post-child refusal from one or more exact
+    /// completed children in causal order.
+    #[inline]
+    #[must_use]
+    pub(crate) fn causal_child_refusal(
+        stage: PlanlessChildStage,
+        first: CompletedChildPresentation,
+        rest: Vec<CompletedChildPresentation>,
+        class: FailureClass,
+        detail: &str,
+    ) -> Self {
+        Self(PlanlessFailureKind::CausalChildRefusal {
+            stage,
+            children: Box::new(PlanlessCompletedChildren { first, rest }),
+            class,
+            detail: Diagnostic::bounded(detail),
         })
     }
 
@@ -1083,6 +1275,13 @@ impl PlanlessFailure {
 
     /// Constructs one completed Git refusal jointly caused by at least two
     /// exact source acquisitions.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the frozen V7 constructor remains available to compatibility tests"
+        )
+    )]
     #[inline]
     #[must_use]
     pub(crate) fn git_source_refusal(
@@ -1102,6 +1301,27 @@ impl PlanlessFailure {
                 second,
                 rest,
             }),
+            class,
+            detail: Diagnostic::bounded(detail),
+        })
+    }
+
+    /// Constructs one schema-V8 completed Git refusal jointly caused by one or
+    /// more exact source acquisitions in causal order.
+    #[inline]
+    #[must_use]
+    pub(crate) fn causal_git_source_refusal(
+        stage: PlanlessGitStage,
+        projection: GitProjectionPresentation,
+        first: GitSourceAcquisitionPresentation,
+        rest: Vec<GitSourceAcquisitionPresentation>,
+        class: FailureClass,
+        detail: &str,
+    ) -> Self {
+        Self(PlanlessFailureKind::CausalGitSourceRefusal {
+            stage,
+            projection,
+            acquisitions: Box::new(PlanlessGitSourceAcquisitions { first, rest }),
             class,
             detail: Diagnostic::bounded(detail),
         })
@@ -1270,8 +1490,10 @@ impl PlanlessFailure {
         match &self.0 {
             PlanlessFailureKind::Refusal { .. }
             | PlanlessFailureKind::ChildRefusal { .. }
+            | PlanlessFailureKind::CausalChildRefusal { .. }
             | PlanlessFailureKind::GitRefusal { .. }
             | PlanlessFailureKind::GitSourceRefusal { .. }
+            | PlanlessFailureKind::CausalGitSourceRefusal { .. }
             | PlanlessFailureKind::ListingRefusal { .. } => PlanlessCause::Open,
             PlanlessFailureKind::ChildCancellation { cause, .. }
             | PlanlessFailureKind::GitCancellation { cause, .. }
@@ -1894,7 +2116,11 @@ impl Run {
                     retained_artifacts(&self.finalization.cleanup),
                 ));
             }
-            SchemaVersion::V4 | SchemaVersion::V5 | SchemaVersion::V6 | SchemaVersion::V7 => {
+            SchemaVersion::V4
+            | SchemaVersion::V5
+            | SchemaVersion::V6
+            | SchemaVersion::V7
+            | SchemaVersion::V8 => {
                 entries.push((
                     KnownKey::Execution.into(),
                     run_execution(&self.finalization.execution),
@@ -1990,6 +2216,12 @@ fn planless_failure(failure: &PlanlessFailure) -> Value {
             detail,
             child,
         } => planless_child_refusal(*stage, request, *class, detail, child),
+        PlanlessFailureKind::CausalChildRefusal {
+            stage,
+            children,
+            class,
+            detail,
+        } => planless_causal_child_refusal(*stage, children, *class, detail),
         PlanlessFailureKind::ChildCancellation {
             stage,
             request,
@@ -2081,6 +2313,33 @@ fn planless_failure(failure: &PlanlessFailure) -> Value {
             (
                 KnownKey::Acquisitions.into(),
                 Value::Array(acquisitions.iter().map(git_acquisition).collect()),
+            ),
+        ],
+        PlanlessFailureKind::CausalGitSourceRefusal {
+            stage,
+            projection,
+            acquisitions,
+            class,
+            detail,
+        } => vec![
+            (KnownKey::Kind.into(), Value::Text("git_refusal".to_owned())),
+            (KnownKey::Stage.into(), Value::Text(stage.name().to_owned())),
+            (
+                KnownKey::Cause.into(),
+                Value::Text(PlanlessCause::Open.name().to_owned()),
+            ),
+            (KnownKey::Class.into(), Value::Text(class.name().to_owned())),
+            (
+                KnownKey::Detail.into(),
+                Value::Text(detail.text().to_owned()),
+            ),
+            (
+                KnownKey::Projection.into(),
+                Value::Text(projection.name().to_owned()),
+            ),
+            (
+                KnownKey::Acquisitions.into(),
+                Value::Array(acquisitions.iter().map(git_source_acquisition).collect()),
             ),
         ],
         PlanlessFailureKind::ListingCancellation {
@@ -2179,6 +2438,48 @@ fn planless_child_refusal(
         ),
         (KnownKey::Request.into(), child_request(request)),
         (KnownKey::Child.into(), child_result(child)),
+    ]
+}
+
+/// Renders every completed pre-plan child whose joint projection refused.
+fn planless_causal_child_refusal(
+    stage: PlanlessChildStage,
+    children: &PlanlessCompletedChildren,
+    class: FailureClass,
+    detail: &Diagnostic,
+) -> Vec<(Key, Value)> {
+    vec![
+        (
+            KnownKey::Kind.into(),
+            Value::Text("child_refusal".to_owned()),
+        ),
+        (
+            KnownKey::Stage.into(),
+            Value::Text(stage.child_planless_stage().stage_name().to_owned()),
+        ),
+        (
+            KnownKey::Cause.into(),
+            Value::Text(PlanlessCause::Open.name().to_owned()),
+        ),
+        (KnownKey::Class.into(), Value::Text(class.name().to_owned())),
+        (
+            KnownKey::Detail.into(),
+            Value::Text(detail.text().to_owned()),
+        ),
+        (
+            KnownKey::Children.into(),
+            Value::Array(
+                children
+                    .iter()
+                    .map(|completed| {
+                        Value::Object(Object::from_known(vec![
+                            (KnownKey::Request.into(), child_request(&completed.request)),
+                            (KnownKey::Child.into(), child_result(&completed.child)),
+                        ]))
+                    })
+                    .collect(),
+            ),
+        ),
     ]
 }
 
@@ -2289,6 +2590,37 @@ fn git_acquisition(acquisition: &GitAcquisitionPresentation) -> Value {
         (
             KnownKey::WrittenBytes.into(),
             Value::Number(acquisition.written_bytes),
+        ),
+    ]))
+}
+
+/// One exact successful source acquisition retaining every causal Git call.
+fn git_source_acquisition(acquisition: &GitSourceAcquisitionPresentation) -> Value {
+    Value::Object(Object::from_known(vec![
+        (KnownKey::File.into(), Value::Text(acquisition.file.clone())),
+        (
+            KnownKey::State.into(),
+            Value::Text(acquisition.state.name().to_owned()),
+        ),
+        (
+            KnownKey::Calls.into(),
+            Value::Array(acquisition.calls().map(git_call).collect()),
+        ),
+    ]))
+}
+
+/// One exact successful Git call without runner authority.
+fn git_call(call: &GitCallPresentation) -> Value {
+    Value::Object(Object::from_known(vec![
+        (
+            KnownKey::Invocation.into(),
+            git_invocation(&call.invocation),
+        ),
+        (KnownKey::Request.into(), artifact_request(&call.request)),
+        (KnownKey::Child.into(), child_result(&call.child)),
+        (
+            KnownKey::WrittenBytes.into(),
+            Value::Number(call.written_bytes),
         ),
     ]))
 }
@@ -3464,10 +3796,10 @@ mod tests {
 
         #[test]
         fn an_unsupported_version_has_no_source() {
-            let error = SchemaVersion::parse("8").expect_err("version eight is unsupported");
+            let error = SchemaVersion::parse("9").expect_err("version nine is unsupported");
             assert_eq!(
                 error.to_string(),
-                "evidence schema version \"8\" is not supported by this build"
+                "evidence schema version \"9\" is not supported by this build"
             );
             assert!(error.source().is_none());
         }
@@ -3544,6 +3876,11 @@ mod tests {
         }
 
         #[test]
+        fn accepts_the_complete_pre_plan_provenance_version() {
+            assert_eq!(SchemaVersion::parse("8"), Ok(SchemaVersion::V8));
+        }
+
+        #[test]
         fn the_current_version_round_trips_through_its_rendering() {
             let rendered = SchemaVersion::CURRENT.to_string();
             assert_eq!(SchemaVersion::parse(&rendered), Ok(SchemaVersion::CURRENT));
@@ -3552,9 +3889,9 @@ mod tests {
         #[test]
         fn fails_closed_on_a_newer_version() {
             assert_eq!(
-                SchemaVersion::parse("8"),
+                SchemaVersion::parse("9"),
                 Err(Error::UnsupportedSchemaVersion {
-                    version: "8".to_owned()
+                    version: "9".to_owned()
                 })
             );
         }
@@ -3604,11 +3941,12 @@ mod tests {
                 SchemaVersion::V5,
                 SchemaVersion::V6,
                 SchemaVersion::V7,
+                SchemaVersion::V8,
             ];
 
             let numbers = versions.map(SchemaVersion::number);
 
-            assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7]);
+            assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8]);
         }
     }
 
@@ -3723,9 +4061,11 @@ mod tests {
         use crate::cli::Mode;
         use crate::evidence::json::{Key, Value};
         use crate::evidence::{
-            ArtifactRequestPresentation, GitInvocationPresentation, GitProjectionPresentation,
+            ArtifactRequestPresentation, CompletedChildPresentation, GitCallPresentation,
+            GitInvocationPresentation, GitProjectionPresentation, GitSourceAcquisitionPresentation,
             InvocationFailure, ListingKindPresentation, PlanlessCancellationCause,
             PlanlessChildStage, PlanlessFailure, PlanlessGitStage, PlanlessStage,
+            SourceAcquisitionPresentation,
         };
         use crate::failure::FailureClass;
         use crate::model::repository::AbsolutePath;
@@ -3867,6 +4207,101 @@ mod tests {
                  \"inventory mapping refused\",\"kind\":\"child_refusal\",\"request\":{\
                  \"arguments\":[\"--version\"],\"directory\":\"/repo\",\"environment\":[],\
                  \"program\":\"rustc\",\"stdout_capture\":\"structured\"},\"stage\":\"probe\"}"
+            );
+        }
+
+        #[test]
+        fn v8_renders_every_causal_completed_child_without_singular_root_fields() {
+            let first = CompletedChildPresentation::new(child_request(), child_result());
+            let mut second_request = child_request();
+            second_request.program = "cargo".to_owned();
+            second_request.arguments = vec!["metadata".to_owned()];
+            let second = CompletedChildPresentation::new(second_request, child_result());
+            let failure = PlanlessFailure::causal_child_refusal(
+                PlanlessChildStage::Probe,
+                first,
+                vec![second],
+                FailureClass::Contract,
+                "configuration mismatch",
+            );
+
+            assert_eq!(
+                field(&invocation(failure), "failure"),
+                "{\"cause\":\"open\",\"children\":[{\"child\":{\"completion\":{\"kind\":\
+                 \"succeeded\"},\"stderr\":{\"retained\":\"\",\"total_bytes\":0,\
+                 \"truncated\":false},\"stdout\":{\"retained\":\"\",\"total_bytes\":0,\
+                 \"truncated\":false}},\"request\":{\"arguments\":[\"--version\"],\
+                 \"directory\":\"/repo\",\"environment\":[],\"program\":\"rustc\",\
+                 \"stdout_capture\":\"structured\"}},{\"child\":{\"completion\":{\"kind\":\
+                 \"succeeded\"},\"stderr\":{\"retained\":\"\",\"total_bytes\":0,\
+                 \"truncated\":false},\"stdout\":{\"retained\":\"\",\"total_bytes\":0,\
+                 \"truncated\":false}},\"request\":{\"arguments\":[\"metadata\"],\
+                 \"directory\":\"/repo\",\"environment\":[],\"program\":\"cargo\",\
+                 \"stdout_capture\":\"structured\"}}],\"class\":\"contract\",\"detail\":\
+                 \"configuration mismatch\",\"kind\":\"child_refusal\",\"stage\":\"probe\"}"
+            );
+        }
+
+        #[test]
+        fn v8_renders_every_call_of_one_present_source_acquisition() {
+            let artifact = |output: &str| {
+                ArtifactRequestPresentation::for_test(
+                    child_request(),
+                    AbsolutePath::parse(output).expect("the output fixture must parse"),
+                    NonZeroU64::new(64).expect("the limit is non-zero"),
+                )
+            };
+            let listing = GitCallPresentation::new(
+                GitInvocationPresentation::Repository {
+                    arguments: vec!["ls-tree".to_owned(), "HEAD".to_owned()],
+                },
+                artifact("/owned/listing"),
+                child_result(),
+                4,
+            );
+            let blob = GitCallPresentation::new(
+                GitInvocationPresentation::Repository {
+                    arguments: vec!["cat-file".to_owned(), "blob".to_owned()],
+                },
+                artifact("/owned/blob"),
+                child_result(),
+                8,
+            );
+            let acquisition = GitSourceAcquisitionPresentation::new(
+                "src/lib.rs".to_owned(),
+                SourceAcquisitionPresentation::Present,
+                listing,
+                vec![blob],
+            );
+            let failure = PlanlessFailure::causal_git_source_refusal(
+                PlanlessGitStage::Discovery,
+                GitProjectionPresentation::SourceRead,
+                acquisition,
+                Vec::new(),
+                FailureClass::Repository,
+                "source projection refused",
+            );
+
+            assert_eq!(
+                field(&invocation(failure), "failure"),
+                "{\"acquisitions\":[{\"calls\":[{\"child\":{\"completion\":{\"kind\":\
+                 \"succeeded\"},\"stderr\":{\"retained\":\"\",\"total_bytes\":0,\
+                 \"truncated\":false},\"stdout\":{\"retained\":\"\",\"total_bytes\":0,\
+                 \"truncated\":false}},\"invocation\":{\"arguments\":[\"ls-tree\",\
+                 \"HEAD\"],\"kind\":\"repository\"},\"request\":{\"child\":{\"arguments\":\
+                 [\"--version\"],\"directory\":\"/repo\",\"environment\":[],\"program\":\
+                 \"rustc\",\"stdout_capture\":\"structured\"},\"limit_bytes\":64,\"output\":\
+                 \"/owned/listing\"},\"written_bytes\":4},{\"child\":{\"completion\":{\"kind\":\
+                 \"succeeded\"},\"stderr\":{\"retained\":\"\",\"total_bytes\":0,\
+                 \"truncated\":false},\"stdout\":{\"retained\":\"\",\"total_bytes\":0,\
+                 \"truncated\":false}},\"invocation\":{\"arguments\":[\"cat-file\",\
+                 \"blob\"],\"kind\":\"repository\"},\"request\":{\"child\":{\"arguments\":\
+                 [\"--version\"],\"directory\":\"/repo\",\"environment\":[],\"program\":\
+                 \"rustc\",\"stdout_capture\":\"structured\"},\"limit_bytes\":64,\"output\":\
+                 \"/owned/blob\"},\"written_bytes\":8}],\"file\":\"src/lib.rs\",\"state\":\
+                 \"present\"}],\"cause\":\"open\",\"class\":\"repository\",\"detail\":\
+                 \"source projection refused\",\"kind\":\"git_refusal\",\"projection\":\
+                 \"source_read\",\"stage\":\"git_discovery\"}"
             );
         }
 
@@ -4055,7 +4490,7 @@ mod tests {
                  \"total_bytes\":3,\"truncated\":false}},\"kind\":\"started_and_reaped\",\
                  \"written_bytes\":3}},\"jobs\":4,\"mode\":\"mutation\",\"phase\":\
                  \"pre_plan\",\"retained_artifacts\":[\"/tmp/a\",\"/tmp/z\"],\
-                 \"schema_version\":7,\"selector\":\"HEAD\",\"termination\":\
+                 \"schema_version\":8,\"selector\":\"HEAD\",\"termination\":\
                  \"interrupted\",\"verbose\":true}\n"
             );
             for forbidden in [
@@ -6706,6 +7141,7 @@ mod proptests {
                     SchemaVersion::V5,
                     SchemaVersion::V6,
                     SchemaVersion::V7,
+                    SchemaVersion::V8,
                 ];
                 for version in versions {
                     let outcomes = vec![
@@ -6758,8 +7194,11 @@ mod proptests {
                         .find(|event| event["state"] == "refused")
                         .and_then(|event| event.get("failure"))
                         .expect("the refused task must carry failure evidence");
-                    let extended = matches!(version, SchemaVersion::V6 | SchemaVersion::V7);
-                    let structured = matches!(version, SchemaVersion::V7);
+                    let extended = matches!(
+                        version,
+                        SchemaVersion::V6 | SchemaVersion::V7 | SchemaVersion::V8
+                    );
+                    let structured = matches!(version, SchemaVersion::V7 | SchemaVersion::V8);
 
                     for failure in [failed, refused] {
                         prop_assert_eq!(failure.get("checked").is_some(), extended);
@@ -6828,6 +7267,7 @@ mod proptests {
         const VERSION_5: u64 = 5;
         const VERSION_6: u64 = 6;
         const VERSION_7: u64 = 7;
+        const VERSION_8: u64 = 8;
 
         proptest! {
             #[test]
@@ -6840,6 +7280,7 @@ mod proptests {
                     Just((SchemaVersion::V5, VERSION_5)),
                     Just((SchemaVersion::V6, VERSION_6)),
                     Just((SchemaVersion::V7, VERSION_7)),
+                    Just((SchemaVersion::V8, VERSION_8)),
                 ],
             ) {
                 prop_assert_eq!(version.number(), number);
@@ -6862,6 +7303,7 @@ mod proptests {
                     Just(("5", SchemaVersion::V5)),
                     Just(("6", SchemaVersion::V6)),
                     Just(("7", SchemaVersion::V7)),
+                    Just(("8", SchemaVersion::V8)),
                 ],
             ) {
                 prop_assert_eq!(SchemaVersion::parse(wire), Ok(expected));
@@ -6869,7 +7311,10 @@ mod proptests {
 
             #[test]
             fn rejects_every_generated_unsupported_wire_number(wire in "[0-9a-z.]{0,8}") {
-                prop_assume!(!matches!(wire.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7"));
+                prop_assume!(!matches!(
+                    wire.as_str(),
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8"
+                ));
                 let expected = Error::UnsupportedSchemaVersion {
                     version: wire.clone(),
                 };
@@ -6933,6 +7378,177 @@ mod proptests {
                 );
 
                 prop_assert_eq!(failure.cause(), PlanlessCause::Open);
+            }
+        }
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "the generated V8 provenance witness uses valid fixture paths"
+    )]
+    mod v8_provenance {
+        use super::super::planless_failure;
+        use crate::evidence::{
+            ArtifactRequestPresentation, CompletedChildPresentation, GitCallPresentation,
+            GitInvocationPresentation, GitProjectionPresentation, GitSourceAcquisitionPresentation,
+            PlanlessChildStage, PlanlessFailure, PlanlessGitStage, SourceAcquisitionPresentation,
+        };
+        use crate::failure::FailureClass;
+        use crate::model::repository::AbsolutePath;
+        use crate::model::task::Observation;
+        use crate::process::{ChildRequest, ChildResult, Completion, StdoutCapture};
+        use core::num::NonZeroU64;
+        use proptest::prelude::*;
+        use std::path::PathBuf;
+
+        const MAX_ACQUISITIONS: usize = 4;
+        const MAX_REST_CALLS: usize = 3;
+        const MAX_REST_CHILDREN: usize = 4;
+
+        fn request(program: String) -> ChildRequest {
+            ChildRequest {
+                program,
+                arguments: Vec::new(),
+                directory: PathBuf::from("/repo"),
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Structured,
+            }
+        }
+
+        fn child() -> ChildResult {
+            ChildResult {
+                completion: Completion::Succeeded,
+                observation: Observation::blank(),
+            }
+        }
+
+        fn git_call(acquisition: usize, call: usize) -> GitCallPresentation {
+            let output = format!("/owned/{acquisition}-{call}");
+            GitCallPresentation::new(
+                GitInvocationPresentation::Repository {
+                    arguments: vec![acquisition.to_string(), call.to_string()],
+                },
+                ArtifactRequestPresentation::new(
+                    request("git".to_owned()),
+                    AbsolutePath::parse(&output).expect("the generated path must parse"),
+                    NonZeroU64::MIN,
+                ),
+                child(),
+                u64::try_from(call).expect("the bounded call index must fit"),
+            )
+        }
+
+        proptest! {
+            #[test]
+            fn child_refusals_are_nonempty_and_preserve_causal_order(
+                rest_count in 0..MAX_REST_CHILDREN,
+            ) {
+                let first = CompletedChildPresentation::new(request("0".to_owned()), child());
+                let rest = (1..=rest_count)
+                    .map(|index| {
+                        CompletedChildPresentation::new(request(index.to_string()), child())
+                    })
+                    .collect();
+                let failure = PlanlessFailure::causal_child_refusal(
+                    PlanlessChildStage::Probe,
+                    first,
+                    rest,
+                    FailureClass::Contract,
+                    "projection refused",
+                );
+                let value: serde_json::Value = serde_json::from_str(
+                    &planless_failure(&failure).render(),
+                )
+                .expect("the generated V8 child refusal must parse");
+                let children = value
+                    .get("children")
+                    .and_then(serde_json::Value::as_array)
+                    .expect("V8 must carry a children array");
+                let programs = children
+                    .iter()
+                    .map(|completed| {
+                        completed
+                            .pointer("/request/program")
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .collect::<Vec<_>>();
+                let expected = (0..=rest_count)
+                    .map(|index| index.to_string())
+                    .collect::<Vec<_>>();
+
+                prop_assert_eq!(programs, expected.iter().map(String::as_str).map(Some).collect::<Vec<_>>());
+                prop_assert!(value.get("request").is_none());
+                prop_assert!(value.get("child").is_none());
+            }
+
+            #[test]
+            fn source_refusals_preserve_every_acquisition_and_call_in_causal_order(
+                acquisition_count in 1..MAX_ACQUISITIONS,
+                rest_call_count in 0..MAX_REST_CALLS,
+            ) {
+                let mut generated = (0..acquisition_count)
+                    .map(|acquisition| {
+                        GitSourceAcquisitionPresentation::new(
+                            format!("src/{acquisition}.rs"),
+                            SourceAcquisitionPresentation::Present,
+                            git_call(acquisition, 0),
+                            (1..=rest_call_count)
+                                .map(|call| git_call(acquisition, call))
+                                .collect(),
+                        )
+                    });
+                let first = generated
+                    .next()
+                    .expect("the generated acquisition sequence is non-empty");
+                let failure = PlanlessFailure::causal_git_source_refusal(
+                    PlanlessGitStage::Discovery,
+                    GitProjectionPresentation::SourceRead,
+                    first,
+                    generated.collect(),
+                    FailureClass::Repository,
+                    "projection refused",
+                );
+                let value: serde_json::Value = serde_json::from_str(
+                    &planless_failure(&failure).render(),
+                )
+                .expect("the generated V8 source refusal must parse");
+                let rendered = value
+                    .get("acquisitions")
+                    .and_then(serde_json::Value::as_array)
+                    .expect("V8 must carry an acquisitions array");
+
+                prop_assert_eq!(rendered.len(), acquisition_count);
+                for (acquisition_index, acquisition) in rendered.iter().enumerate() {
+                    let expected_file = format!("src/{acquisition_index}.rs");
+                    prop_assert_eq!(
+                        acquisition
+                            .get("file")
+                            .and_then(serde_json::Value::as_str),
+                        Some(expected_file.as_str())
+                    );
+                    let calls = acquisition
+                        .get("calls")
+                        .and_then(serde_json::Value::as_array)
+                        .expect("V8 must carry a calls array");
+                    let expected_call_count = rest_call_count
+                        .checked_add(1)
+                        .expect("the generated call count must fit");
+                    prop_assert_eq!(calls.len(), expected_call_count);
+                    for (call_index, call) in calls.iter().enumerate() {
+                        let expected_acquisition = acquisition_index.to_string();
+                        let expected_call = call_index.to_string();
+                        prop_assert_eq!(
+                            call.pointer("/invocation/arguments/0")
+                                .and_then(serde_json::Value::as_str),
+                            Some(expected_acquisition.as_str()),
+                        );
+                        prop_assert_eq!(
+                            call.pointer("/invocation/arguments/1")
+                                .and_then(serde_json::Value::as_str),
+                            Some(expected_call.as_str()),
+                        );
+                    }
+                }
             }
         }
     }

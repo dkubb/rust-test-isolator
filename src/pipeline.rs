@@ -60,14 +60,16 @@ use crate::cli::Mode;
 use crate::contracts::inventory::{self, TestInventory};
 use crate::contracts::map::{self, ContractMap, map_all};
 use crate::discover::targets::{self, Configurations, Discovery, Sources as _, discover};
+#[cfg(test)]
+use crate::evidence::GitAcquisitionPresentation;
 use crate::evidence::{
-    self, GitAcquisitionPresentation, GitInvocationPresentation, GitProjectionPresentation,
-    InvocationFailure, PlanlessCancellationCause, PlanlessChildStage, PlanlessFailure,
-    PlanlessGitStage, PlanlessStage, Run, RunOptions, RunTermination,
-    SourceAcquisitionPresentation,
+    self, CompletedChildPresentation, GitCallPresentation, GitInvocationPresentation,
+    GitProjectionPresentation, GitSourceAcquisitionPresentation, InvocationFailure,
+    PlanlessCancellationCause, PlanlessChildStage, PlanlessFailure, PlanlessGitStage,
+    PlanlessStage, Run, RunOptions, RunTermination, SourceAcquisitionPresentation,
 };
 use crate::failure::{ExitStatus, FailureClass, InputStability};
-use crate::git::blob::{AcquiredSource, AcquiredSources, TreeSources};
+use crate::git::blob::{AcquiredSource, AcquiredSourceCalls, AcquiredSources, TreeSources};
 use crate::git::command::{
     CancellableRunner, GitCancellationFailure, GitCompletedFailure, GitCompletedSuccess,
     GitProjectionCause, ProcessRunner, Runner,
@@ -99,8 +101,9 @@ use crate::source::config::{BUILTIN_KEYS, BUILTIN_NAMES, Configuration, FEATURE_
 use core::cell::RefCell;
 use core::error;
 use core::fmt;
+use core::iter::once;
 use core::num::NonZeroU64;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fs;
 use std::io;
 #[cfg(unix)]
@@ -497,20 +500,112 @@ impl PartialEq for PrePlanCancellation {
 )]
 impl Eq for PrePlanCancellation {}
 
-/// One ordinary pre-plan refusal that occurred after its exact child completed.
-///
-/// The fields are private so callers cannot pair an arbitrary refusal with an
-/// unrelated request or observation. The pipeline constructs this carrier only
-/// at the completed process boundary and consumes it while composing taskless
-/// evidence.
+/// One exact completed request paired with its bounded child result.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompletedChildRefusal {
-    /// The unchanged refusal produced while validating the completed child.
-    primary: Error,
+struct CompletedChild {
     /// The exact request admitted at the process boundary.
     request: ChildRequest,
     /// The bounded completed child result.
     child: ChildResult,
+}
+
+impl CompletedChild {
+    /// Binds one admitted request to its exact completed result.
+    #[inline]
+    #[must_use]
+    const fn new(request: ChildRequest, child: ChildResult) -> Self {
+        Self { request, child }
+    }
+
+    /// Separates the exact request and result.
+    #[inline]
+    #[must_use]
+    fn into_parts(self) -> (ChildRequest, ChildResult) {
+        (self.request, self.child)
+    }
+}
+
+/// A non-empty ordered sequence of exact completed children.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompletedChildren {
+    /// The required first completion.
+    first: CompletedChild,
+    /// Every later completion in issue order, including duplicates.
+    rest: Vec<CompletedChild>,
+}
+
+impl CompletedChildren {
+    /// Starts one non-empty completed-child sequence.
+    #[inline]
+    #[must_use]
+    const fn one(first: CompletedChild) -> Self {
+        Self {
+            first,
+            rest: Vec::new(),
+        }
+    }
+
+    /// Binds two completed children in their exact issue order.
+    #[inline]
+    #[must_use]
+    fn pair(first: CompletedChild, second: CompletedChild) -> Self {
+        Self {
+            first,
+            rest: vec![second],
+        }
+    }
+
+    /// Every completed child in exact issue order.
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = &CompletedChild> {
+        once(&self.first).chain(self.rest.iter())
+    }
+
+    /// Separates the required first completion from every later completion.
+    #[inline]
+    #[must_use]
+    fn into_parts(self) -> (CompletedChild, Vec<CompletedChild>) {
+        (self.first, self.rest)
+    }
+}
+
+/// One ordinary pre-plan refusal that occurred after one or more exact children
+/// completed.
+///
+/// The fields are private so callers cannot pair an arbitrary refusal with an
+/// unrelated request or observation. The non-empty sequence preserves every
+/// causally relevant completion in issue order, including duplicate requests.
+/// The pipeline constructs this carrier only at the completed process boundary
+/// and consumes it while composing taskless evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedChildRefusal {
+    /// The unchanged refusal produced while validating the completed children.
+    primary: Error,
+    /// The exact non-empty completed request/result sequence.
+    children: CompletedChildren,
+}
+
+impl CompletedChildRefusal {
+    /// The unchanged refusal produced after the completed children.
+    #[inline]
+    #[must_use]
+    pub const fn primary(&self) -> &Error {
+        &self.primary
+    }
+
+    /// Every exact request and bounded child result in issue order.
+    #[inline]
+    pub fn children(&self) -> impl Iterator<Item = (&ChildRequest, &ChildResult)> {
+        self.children
+            .iter()
+            .map(|completed| (&completed.request, &completed.child))
+    }
+
+    /// Separates the refusal from its non-empty completed-child evidence.
+    #[inline]
+    fn into_parts(self) -> (Error, CompletedChildren) {
+        (self.primary, self.children)
+    }
 }
 
 /// One failure while running the pipeline.
@@ -2179,12 +2274,25 @@ const fn resolve_error(source: normalize::Error) -> Error {
 /// Attaches a source-proven child-stage presentation before error erasure.
 fn before_report_child(stage: PlanlessChildStage, failure_source: Error) -> RunFailure {
     if let Error::CompletedChild { failure } = failure_source {
-        let CompletedChildRefusal {
+        let (primary, children) = failure.into_parts();
+        let class = primary.class();
+        let detail = primary.to_string();
+        let (first, rest) = children.into_parts();
+        let present = |completed: CompletedChild| {
+            let (request, child) = completed.into_parts();
+            CompletedChildPresentation::new(request, child)
+        };
+        let evidence = PlanlessFailure::causal_child_refusal(
+            stage,
+            present(first),
+            rest.into_iter().map(present).collect(),
+            class,
+            &detail,
+        );
+        return RunFailure::BeforeReport(Box::new(BeforeReportFailure {
             primary,
-            request,
-            child,
-        } = *failure;
-        return before_report_observed_child(stage, primary, request, child);
+            evidence: Ok(evidence),
+        }));
     }
     let class = failure_source.class();
     let detail = failure_source.to_string();
@@ -2297,12 +2405,12 @@ fn before_report_observed_child(
     request: ChildRequest,
     child: ChildResult,
 ) -> RunFailure {
-    let evidence = PlanlessFailure::child_refusal(
+    let evidence = PlanlessFailure::causal_child_refusal(
         stage,
-        request,
+        CompletedChildPresentation::new(request, child),
+        Vec::new(),
         primary.class(),
         &primary.to_string(),
-        child,
     );
     RunFailure::BeforeReport(Box::new(BeforeReportFailure {
         primary,
@@ -2409,12 +2517,14 @@ fn before_report_git_completed_with(
 
 /// Attaches one path-specific successful Git child to a later source
 /// projection refusal.
+#[cfg(test)]
 fn before_report_git_source_projection(source: &GitCompletedSuccess, primary: Error) -> RunFailure {
     before_report_git_source_projection_with(source, primary, AbsolutePath::join)
 }
 
 /// Attaches one path-specific Git acquisition through a bounded artifact
 /// projection.
+#[cfg(test)]
 fn before_report_git_source_projection_with(
     source: &GitCompletedSuccess,
     primary: Error,
@@ -2462,25 +2572,114 @@ fn before_report_git_source_projections(
     primary: Error,
     fallback: PlanlessStage,
 ) -> RunFailure {
-    let observed: Vec<(&AcquiredSource, &GitCompletedSuccess)> = acquisitions
+    before_report_git_source_projections_projecting(
+        acquisitions,
+        primary,
+        fallback,
+        AbsolutePath::join,
+    )
+}
+
+/// Attaches causal source acquisitions through an injectable bounded artifact
+/// projection so every presentation refusal remains directly testable.
+fn before_report_git_source_projections_projecting(
+    acquisitions: &AcquiredSources,
+    primary: Error,
+    fallback: PlanlessStage,
+    project: fn(&AbsolutePath, &RepositoryPath) -> Result<AbsolutePath, RepositoryError>,
+) -> RunFailure {
+    let projected = acquisitions
         .iter()
-        .filter_map(|acquisition| acquisition.git().map(|git| (acquisition, git)))
-        .collect();
-    match observed.as_slice() {
-        [] => before_report_refusal(fallback, primary),
-        [(_acquisition, git)] => before_report_git_source_projection(git, primary),
-        [first, second, rest @ ..] => before_report_git_source_projections_with(
-            *first,
-            *second,
-            rest,
-            primary,
-            AbsolutePath::join,
+        .map(|acquisition| git_source_acquisition_presentation(acquisition, project))
+        .filter_map(Result::transpose)
+        .collect::<Result<Vec<_>, _>>();
+    let collected = match projected {
+        Ok(value) => value,
+        Err(source) => {
+            return RunFailure::BeforeReport(Box::new(BeforeReportFailure {
+                primary,
+                evidence: Err(source),
+            }));
+        }
+    };
+    let mut ordered = collected.into_iter();
+    let Some(first) = ordered.next() else {
+        return before_report_refusal(fallback, primary);
+    };
+    let evidence = PlanlessFailure::causal_git_source_refusal(
+        PlanlessGitStage::Discovery,
+        GitProjectionPresentation::SourceRead,
+        first,
+        ordered.collect(),
+        primary.class(),
+        &primary.to_string(),
+    );
+    RunFailure::BeforeReport(Box::new(BeforeReportFailure {
+        primary,
+        evidence: Ok(evidence),
+    }))
+}
+
+/// Projects one observed source acquisition and every causal Git call without
+/// runner authority; unobserved seams produce no fabricated presentation.
+fn git_source_acquisition_presentation(
+    acquisition: &AcquiredSource,
+    project: fn(&AbsolutePath, &RepositoryPath) -> Result<AbsolutePath, RepositoryError>,
+) -> Result<Option<GitSourceAcquisitionPresentation>, evidence::Error> {
+    let presentation = match acquisition.calls() {
+        AcquiredSourceCalls::Unobserved => return Ok(None),
+        AcquiredSourceCalls::ObservedAbsent { listing } => GitSourceAcquisitionPresentation::new(
+            acquisition.path().to_string(),
+            SourceAcquisitionPresentation::Absent,
+            git_call_presentation(listing, project)?,
+            Vec::new(),
         ),
-    }
+        AcquiredSourceCalls::ObservedPresent { listing, blob } => {
+            GitSourceAcquisitionPresentation::new(
+                acquisition.path().to_string(),
+                SourceAcquisitionPresentation::Present,
+                git_call_presentation(listing, project)?,
+                vec![git_call_presentation(blob, project)?],
+            )
+        }
+    };
+    Ok(Some(presentation))
+}
+
+/// Projects one exact successful Git call without runner authority.
+fn git_call_presentation(
+    git: &GitCompletedSuccess,
+    project: fn(&AbsolutePath, &RepositoryPath) -> Result<AbsolutePath, RepositoryError>,
+) -> Result<GitCallPresentation, evidence::Error> {
+    let invocation = git.index_file().map_or_else(
+        || GitInvocationPresentation::Repository {
+            arguments: git.arguments().to_vec(),
+        },
+        |index_file| GitInvocationPresentation::Indexed {
+            index_file: index_file.to_path_buf(),
+            arguments: git.arguments().to_vec(),
+        },
+    );
+    let request = git.request();
+    project(request.stdout().root(), request.stdout().relative())
+        .map_err(|source| evidence::Error::ArtifactPath { source })
+        .map(|output| {
+            GitCallPresentation::new(
+                invocation,
+                evidence::ArtifactRequestPresentation::new(
+                    request.child().clone(),
+                    output,
+                    request.limit(),
+                ),
+                git.child().clone(),
+                git.artifact_total_bytes(),
+            )
+        })
 }
 
 /// Projects several exact successful Git source acquisitions into one bounded
 /// taskless refusal.
+#[cfg(test)]
 fn before_report_git_source_projections_with(
     first: (&AcquiredSource, &GitCompletedSuccess),
     second: (&AcquiredSource, &GitCompletedSuccess),
@@ -2513,6 +2712,7 @@ fn before_report_git_source_projections_with(
 
 /// Projects one exact successful Git source acquisition without runner
 /// authority.
+#[cfg(test)]
 fn git_acquisition_presentation(
     (acquisition, git): (&AcquiredSource, &GitCompletedSuccess),
     project: fn(&AbsolutePath, &RepositoryPath) -> Result<AbsolutePath, RepositoryError>,
@@ -5024,7 +5224,8 @@ fn configurations(
         &owned_path.join("configuration-target"),
         &owned_path.join("Cargo.lock"),
     );
-    let mut packages: BTreeMap<PackageName, (Configuration, String)> = BTreeMap::new();
+    let mut packages: BTreeMap<PackageName, (Configuration, String, CompletedProbe)> =
+        BTreeMap::new();
     for target in targets {
         let output = completed_probe_with_capture_environment(
             executor,
@@ -5037,22 +5238,30 @@ fn configurations(
         )?;
         let configured = configuration_from(output.stdout());
         let rendered = target.target.to_string();
-        if let Some((existing, first)) = packages.get(&target.target.package) {
-            if existing != &configured {
-                return output.project(|_stdout| Err(Error::Tooling {
-                    detail: format!(
-                        "Cargo targets {first} and {rendered} reported different effective configurations"
-                    ),
-                }));
+        match packages.entry(target.target.package.clone()) {
+            Entry::Vacant(package) => {
+                package.insert((configured, rendered, output));
             }
-        } else {
-            packages.insert(target.target.package.clone(), (configured, rendered));
+            Entry::Occupied(package) => {
+                if package.get().0 != configured {
+                    let (_configuration, first, first_probe) = package.remove();
+                    return Err(completed_probe_pair_refusal(
+                        Error::Tooling {
+                            detail: format!(
+                                "Cargo targets {first} and {rendered} reported different effective configurations"
+                            ),
+                        },
+                        first_probe,
+                        output,
+                    ));
+                }
+            }
         }
     }
     Ok(Configurations::new(
         packages
             .into_iter()
-            .map(|(package, (configuration, _target))| (package, configuration))
+            .map(|(package, (configuration, _target, _probe))| (package, configuration))
             .collect(),
     ))
 }
@@ -5441,7 +5650,7 @@ fn probe_with_capture_environment(
 
 /// One completed successful probe whose exact lifecycle remains available to
 /// every later projection boundary.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CompletedProbe {
     /// The exact admitted request.
     request: ChildRequest,
@@ -5458,6 +5667,13 @@ impl CompletedProbe {
     /// Releases accepted output only when no later projection can refuse.
     fn into_stdout(self) -> String {
         self.child.observation.stdout().retained().to_owned()
+    }
+
+    /// Converts the accepted successful probe into completed-child evidence.
+    #[inline]
+    #[must_use]
+    fn into_completed(self) -> CompletedChild {
+        CompletedChild::new(self.request, self.child)
     }
 
     /// Projects one completed child without losing its evidence on refusal.
@@ -5531,12 +5747,28 @@ fn completed_probe_with_capture_environment(
 
 /// Pairs one post-completion refusal with the exact request and child result.
 fn completed_child_refusal(primary: Error, request: ChildRequest, child: ChildResult) -> Error {
+    completed_children_refusal(
+        primary,
+        CompletedChildren::one(CompletedChild::new(request, child)),
+    )
+}
+
+/// Pairs one joint refusal with two successful probes in exact issue order.
+fn completed_probe_pair_refusal(
+    primary: Error,
+    first: CompletedProbe,
+    second: CompletedProbe,
+) -> Error {
+    completed_children_refusal(
+        primary,
+        CompletedChildren::pair(first.into_completed(), second.into_completed()),
+    )
+}
+
+/// Closes one refusal around its exact non-empty completed-child sequence.
+fn completed_children_refusal(primary: Error, children: CompletedChildren) -> Error {
     Error::CompletedChild {
-        failure: Box::new(CompletedChildRefusal {
-            primary,
-            request,
-            child,
-        }),
+        failure: Box::new(CompletedChildRefusal { primary, children }),
     }
 }
 
@@ -5614,8 +5846,10 @@ mod tests {
             Error, PrePlanCancellationCause, PrePlanGitCancellation, PrimaryFailure, RunFailure,
             before_report, before_report_child, before_report_git, before_report_git_completed,
             before_report_git_completed_with, before_report_git_source_projection,
-            before_report_git_source_projection_with, before_report_git_source_projections_with,
-            before_report_git_with, before_report_module_projection, before_report_refusal,
+            before_report_git_source_projection_with,
+            before_report_git_source_projections_projecting,
+            before_report_git_source_projections_with, before_report_git_with,
+            before_report_module_projection, before_report_refusal,
             before_report_target_projection, git_stage,
         };
         use crate::cargo::Error as CargoError;
@@ -5655,6 +5889,10 @@ mod tests {
             /// second- and third-acquisition refusal oracles.
             static ARTIFACT_PROJECTION_CALLS: Cell<usize> = const { Cell::new(0) };
         }
+
+        /// One deterministic artifact-path projection used by Git evidence tests.
+        type ArtifactProjection =
+            fn(&AbsolutePath, &RepositoryPath) -> Result<AbsolutePath, RepositoryError>;
 
         /// A boundary that must remain unreachable after prestart cancellation.
         #[derive(Debug)]
@@ -5821,6 +6059,110 @@ mod tests {
                     .clone(),
                 3,
             )
+        }
+
+        /// Builds one observed present source with its listing and blob calls.
+        #[cfg(unix)]
+        fn observed_present(
+            path: RepositoryPath,
+            text: String,
+            blob: GitCompletedSuccess,
+        ) -> blob::AcquiredSource {
+            let listing = successful_with_arguments(vec![
+                "ls-tree".to_owned(),
+                "--".to_owned(),
+                path.to_string(),
+            ]);
+            blob::AcquiredSource::observed_present_for_test(path, text, listing, blob)
+        }
+
+        /// Builds one observed absent source from its exact listing call.
+        #[cfg(unix)]
+        fn observed_absent(
+            path: RepositoryPath,
+            listing: GitCompletedSuccess,
+        ) -> blob::AcquiredSource {
+            blob::AcquiredSource::observed_absent_for_test(path, listing)
+        }
+
+        /// Proves V8 preserves each acquisition and its exact causal calls.
+        fn assert_joint_source_calls(events: &str) {
+            let event: serde_json::Value = serde_json::from_str(events.trim())
+                .expect("the joint acquisition event must parse");
+            let acquisitions = event
+                .pointer("/failure/acquisitions")
+                .and_then(serde_json::Value::as_array)
+                .expect("the joint acquisitions must render");
+            let observed: Vec<_> = acquisitions
+                .iter()
+                .map(|acquisition| {
+                    let calls = acquisition
+                        .pointer("/calls")
+                        .and_then(serde_json::Value::as_array)
+                        .expect("every observed acquisition must retain its calls");
+                    (
+                        acquisition
+                            .pointer("/file")
+                            .and_then(serde_json::Value::as_str),
+                        acquisition
+                            .pointer("/state")
+                            .and_then(serde_json::Value::as_str),
+                        calls.len(),
+                        calls.first().and_then(|call| {
+                            call.pointer("/invocation/arguments/0")
+                                .and_then(serde_json::Value::as_str)
+                        }),
+                        calls.get(1).and_then(|call| {
+                            call.pointer("/invocation/arguments/0")
+                                .and_then(serde_json::Value::as_str)
+                        }),
+                    )
+                })
+                .collect();
+
+            assert_eq!(
+                observed,
+                [
+                    (
+                        Some("src/lib.rs"),
+                        Some("present"),
+                        2,
+                        Some("ls-tree"),
+                        Some("cat-file"),
+                    ),
+                    (
+                        Some("src/missing.rs"),
+                        Some("absent"),
+                        1,
+                        Some("ls-tree"),
+                        None,
+                    ),
+                    (
+                        Some("src/missing/mod.rs"),
+                        Some("absent"),
+                        1,
+                        Some("ls-tree"),
+                        None,
+                    ),
+                ]
+            );
+            assert_eq!(
+                acquisitions
+                    .get(2)
+                    .and_then(|acquisition| acquisition.pointer("/calls/0/invocation/index_file"))
+                    .and_then(serde_json::Value::as_str),
+                Some("/owned/source-index")
+            );
+        }
+
+        /// Borrows the final Git call from one observed source fixture.
+        #[cfg(unix)]
+        fn final_git(source: &blob::AcquiredSource) -> &GitCompletedSuccess {
+            source
+                .calls()
+                .iter()
+                .last()
+                .expect("an observed source fixture must retain a Git call")
         }
 
         /// Deterministically refuses one artifact presentation path.
@@ -6264,23 +6606,16 @@ mod tests {
                 "blob".to_owned(),
                 "9999999999999999999999999999999999999999".to_owned(),
             ]);
-            let module = blob::AcquiredSource::observed_for_test(
-                path.clone(),
-                Some("mod broken {".to_owned()),
-                module_git,
-            )
-            .refused(CargoError::ModuleGraph {
-                target: "witness/lib".to_owned(),
-                detail: "malformed root module".to_owned(),
-            });
-            let target = blob::AcquiredSource::observed_for_test(
-                path,
-                Some("fn broken( {".to_owned()),
-                target_git,
-            )
-            .refused(TargetError::UnconfiguredPackage {
-                package: "witness".to_owned(),
-            });
+            let module = observed_present(path.clone(), "mod broken {".to_owned(), module_git)
+                .refused(CargoError::ModuleGraph {
+                    target: "witness/lib".to_owned(),
+                    detail: "malformed root module".to_owned(),
+                });
+            let target = observed_present(path, "fn broken( {".to_owned(), target_git).refused(
+                TargetError::UnconfiguredPackage {
+                    package: "witness".to_owned(),
+                },
+            );
 
             let module_failure = before_report_module_projection(CargoError::SourceProjection {
                 source: Box::new(module),
@@ -6298,11 +6633,92 @@ mod tests {
                 };
                 let report = before_report(&request(), &failure, Vec::new())
                     .expect("the acquired source refusal must compose");
+                let event: serde_json::Value = serde_json::from_str(report.events.trim())
+                    .expect("the acquired source event must parse");
+                let calls = event
+                    .pointer("/failure/acquisitions/0/calls")
+                    .and_then(serde_json::Value::as_array)
+                    .expect("a present source must retain its listing and blob calls");
 
                 assert!(report.events.contains("\"kind\":\"git_refusal\""));
                 assert!(report.events.contains("\"projection\":\"source_read\""));
                 assert!(report.events.contains(blob));
+                assert_eq!(calls.len(), 2);
+                assert_eq!(
+                    calls
+                        .iter()
+                        .map(|call| {
+                            call.pointer("/invocation/arguments/0")
+                                .and_then(serde_json::Value::as_str)
+                        })
+                        .collect::<Vec<_>>(),
+                    [Some("ls-tree"), Some("cat-file")]
+                );
             }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn retains_v8_projection_failure_at_each_present_source_call() {
+            let path = RepositoryPath::parse("src/lib.rs").expect("the source path must parse");
+            let present = || {
+                observed_present(
+                    path.clone(),
+                    "mod broken {".to_owned(),
+                    successful_with_arguments(vec!["cat-file".to_owned()]),
+                )
+            };
+
+            let cases: [(blob::AcquiredSource, ArtifactProjection); 2] = [
+                (present(), refuse_artifact_path),
+                (present(), refuse_second_artifact_path),
+            ];
+            for (source, project) in cases {
+                reset_artifact_projection_calls();
+                let acquisitions = blob::AcquiredSources::one(source);
+                let RunFailure::BeforeReport(failure) =
+                    before_report_git_source_projections_projecting(
+                        &acquisitions,
+                        Error::Tooling {
+                            detail: "source projection refused".to_owned(),
+                        },
+                        PlanlessStage::Discovery,
+                        project,
+                    )
+                else {
+                    panic!("the artifact projection refusal must remain taskless")
+                };
+
+                assert!(matches!(
+                    failure.evidence,
+                    Err(EvidenceError::ArtifactPath { .. })
+                ));
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn retains_v8_projection_failure_at_an_absent_source_listing() {
+            let source = observed_absent(
+                RepositoryPath::parse("src/missing.rs").expect("the source path must parse"),
+                successful_with_arguments(vec!["ls-tree".to_owned()]),
+            );
+            let acquisitions = blob::AcquiredSources::one(source);
+            let RunFailure::BeforeReport(failure) = before_report_git_source_projections_projecting(
+                &acquisitions,
+                Error::Tooling {
+                    detail: "source projection refused".to_owned(),
+                },
+                PlanlessStage::Discovery,
+                refuse_artifact_path,
+            ) else {
+                panic!("the absent-source projection refusal must remain taskless")
+            };
+
+            assert!(matches!(
+                failure.evidence,
+                Err(EvidenceError::ArtifactPath { .. })
+            ));
         }
 
         #[cfg(unix)]
@@ -6314,27 +6730,25 @@ mod tests {
                 RepositoryPath::parse("src/missing.rs").expect("the missing path must parse");
             let rooted_path =
                 RepositoryPath::parse("src/missing/mod.rs").expect("the rooted path must parse");
-            let declaring = blob::AcquiredSource::observed_for_test(
+            let declaring = observed_present(
                 declaring_path,
-                Some("mod missing;".to_owned()),
+                "mod missing;".to_owned(),
                 successful_with_arguments(vec![
                     "cat-file".to_owned(),
                     "blob".to_owned(),
                     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
                 ]),
             );
-            let missing = blob::AcquiredSource::observed_for_test(
+            let missing = observed_absent(
                 missing_path,
-                None,
                 successful_with_arguments(vec![
                     "ls-tree".to_owned(),
                     "--".to_owned(),
                     ":(top,literal)src/missing.rs".to_owned(),
                 ]),
             );
-            let rooted = blob::AcquiredSource::observed_for_test(
+            let rooted = observed_absent(
                 rooted_path,
-                None,
                 successful_with_index(
                     Some(PathBuf::from("/owned/source-index")),
                     vec![
@@ -6360,34 +6774,7 @@ mod tests {
             };
             let report = before_report(&request(), &failure, Vec::new())
                 .expect("the joint acquisition evidence must compose");
-            let event: serde_json::Value = serde_json::from_str(report.events.trim())
-                .expect("the joint acquisition event must parse");
-            let rendered_acquisitions = event
-                .pointer("/failure/acquisitions")
-                .and_then(serde_json::Value::as_array)
-                .expect("the joint acquisitions must render");
-
-            let observed: Vec<_> = rendered_acquisitions
-                .iter()
-                .map(|acquisition| {
-                    (
-                        acquisition
-                            .pointer("/file")
-                            .and_then(serde_json::Value::as_str),
-                        acquisition
-                            .pointer("/state")
-                            .and_then(serde_json::Value::as_str),
-                    )
-                })
-                .collect();
-            assert_eq!(
-                observed,
-                [
-                    (Some("src/lib.rs"), Some("present")),
-                    (Some("src/missing.rs"), Some("absent")),
-                    (Some("src/missing/mod.rs"), Some("absent")),
-                ]
-            );
+            assert_joint_source_calls(&report.events);
             assert!(
                 report
                     .events
@@ -6399,19 +6786,70 @@ mod tests {
 
         #[cfg(unix)]
         #[test]
-        fn retains_joint_source_evidence_when_an_artifact_path_refuses() {
-            let first = blob::AcquiredSource::observed_for_test(
+        fn renders_the_frozen_v7_joint_source_shape() {
+            let first = observed_present(
                 RepositoryPath::parse("src/lib.rs").expect("the first path must parse"),
-                Some("mod missing;".to_owned()),
-                successful_with_arguments(vec!["first".to_owned()]),
+                "mod missing;".to_owned(),
+                successful_with_index(
+                    Some(PathBuf::from("/owned/v7-index")),
+                    vec!["first".to_owned()],
+                ),
             );
-            let second = blob::AcquiredSource::observed_for_test(
+            let second = observed_absent(
                 RepositoryPath::parse("src/missing.rs").expect("the second path must parse"),
-                None,
                 successful_with_arguments(vec!["second".to_owned()]),
             );
-            let first_git = first.git().expect("the first source must retain Git");
-            let second_git = second.git().expect("the second source must retain Git");
+            let third = observed_absent(
+                RepositoryPath::parse("src/missing/mod.rs").expect("the third path must parse"),
+                successful_with_arguments(vec!["third".to_owned()]),
+            );
+            let rest = [(&third, final_git(&third))];
+            let RunFailure::BeforeReport(failure) = before_report_git_source_projections_with(
+                (&first, final_git(&first)),
+                (&second, final_git(&second)),
+                &rest,
+                Error::Tooling {
+                    detail: "frozen V7 source projection".to_owned(),
+                },
+                AbsolutePath::join,
+            ) else {
+                panic!("the frozen V7 projection must remain taskless")
+            };
+            let report = before_report(&request(), &failure, Vec::new())
+                .expect("the frozen V7 source evidence must compose");
+            let event: serde_json::Value = serde_json::from_str(report.events.trim())
+                .expect("the frozen V7 source event must parse");
+
+            assert_eq!(
+                event
+                    .pointer("/failure/acquisitions")
+                    .and_then(serde_json::Value::as_array)
+                    .map(Vec::len),
+                Some(3)
+            );
+            assert_eq!(
+                event
+                    .pointer("/failure/acquisitions/0/invocation/index_file")
+                    .and_then(serde_json::Value::as_str),
+                Some("/owned/v7-index")
+            );
+            assert!(event.pointer("/failure/acquisitions/0/calls").is_none());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn retains_joint_source_evidence_when_an_artifact_path_refuses() {
+            let first = observed_present(
+                RepositoryPath::parse("src/lib.rs").expect("the first path must parse"),
+                "mod missing;".to_owned(),
+                successful_with_arguments(vec!["first".to_owned()]),
+            );
+            let second = observed_absent(
+                RepositoryPath::parse("src/missing.rs").expect("the second path must parse"),
+                successful_with_arguments(vec!["second".to_owned()]),
+            );
+            let first_git = final_git(&first);
+            let second_git = final_git(&second);
 
             let RunFailure::BeforeReport(failure) = before_report_git_source_projections_with(
                 (&first, first_git),
@@ -6435,26 +6873,19 @@ mod tests {
         #[test]
         fn retains_joint_source_evidence_when_the_second_artifact_path_refuses() {
             reset_artifact_projection_calls();
-            let first = blob::AcquiredSource::observed_for_test(
+            let first = observed_present(
                 RepositoryPath::parse("src/lib.rs").expect("the first path must parse"),
-                Some("mod missing;".to_owned()),
+                "mod missing;".to_owned(),
                 successful_with_arguments(vec!["first".to_owned()]),
             );
-            let second = blob::AcquiredSource::observed_for_test(
+            let second = observed_absent(
                 RepositoryPath::parse("src/missing.rs").expect("the second path must parse"),
-                None,
                 successful_with_arguments(vec!["second".to_owned()]),
             );
 
             let RunFailure::BeforeReport(failure) = before_report_git_source_projections_with(
-                (
-                    &first,
-                    first.git().expect("the first source must retain Git"),
-                ),
-                (
-                    &second,
-                    second.git().expect("the second source must retain Git"),
-                ),
+                (&first, final_git(&first)),
+                (&second, final_git(&second)),
                 &[],
                 Error::Tooling {
                     detail: "second projection refused".to_owned(),
@@ -6474,35 +6905,24 @@ mod tests {
         #[test]
         fn retains_joint_source_evidence_when_a_later_artifact_path_refuses() {
             reset_artifact_projection_calls();
-            let first = blob::AcquiredSource::observed_for_test(
+            let first = observed_present(
                 RepositoryPath::parse("src/lib.rs").expect("the first path must parse"),
-                Some("mod missing;".to_owned()),
+                "mod missing;".to_owned(),
                 successful_with_arguments(vec!["first".to_owned()]),
             );
-            let second = blob::AcquiredSource::observed_for_test(
+            let second = observed_absent(
                 RepositoryPath::parse("src/missing.rs").expect("the second path must parse"),
-                None,
                 successful_with_arguments(vec!["second".to_owned()]),
             );
-            let third = blob::AcquiredSource::observed_for_test(
+            let third = observed_absent(
                 RepositoryPath::parse("src/missing/mod.rs").expect("the third path must parse"),
-                None,
                 successful_with_arguments(vec!["third".to_owned()]),
             );
-            let rest = [(
-                &third,
-                third.git().expect("the third source must retain Git"),
-            )];
+            let rest = [(&third, final_git(&third))];
 
             let RunFailure::BeforeReport(failure) = before_report_git_source_projections_with(
-                (
-                    &first,
-                    first.git().expect("the first source must retain Git"),
-                ),
-                (
-                    &second,
-                    second.git().expect("the second source must retain Git"),
-                ),
+                (&first, final_git(&first)),
+                (&second, final_git(&second)),
                 &rest,
                 Error::Tooling {
                     detail: "later projection refused".to_owned(),
@@ -7166,8 +7586,13 @@ mod tests {
                     panic!("identity drift must retain the completed probe child");
                 };
                 assert!(matches!(&failure.primary, Error::Tooling { .. }));
-                assert_eq!(failure.request, expected_request);
-                assert_eq!(failure.child, successful_probe(drifted));
+                let children: Vec<_> = failure.children().collect();
+                assert_eq!(children.len(), 1);
+                let first = children
+                    .first()
+                    .expect("identity drift must retain its completed child");
+                assert_eq!(first.0, &expected_request);
+                assert_eq!(first.1, &successful_probe(drifted));
                 let expected_issued = expected_requests
                     .get(..=drift_index)
                     .expect("the drift index must name an expected request");
@@ -7201,20 +7626,20 @@ mod tests {
                     .collect::<Vec<_>>();
                 let rendered = (
                     event
-                        .pointer("/failure/request/program")
+                        .pointer("/failure/children/0/request/program")
                         .and_then(serde_json::Value::as_str),
                     event
-                        .pointer("/failure/request/arguments")
+                        .pointer("/failure/children/0/request/arguments")
                         .and_then(serde_json::Value::as_array)
                         .map(Vec::as_slice),
                     event
-                        .pointer("/failure/child/completion/kind")
+                        .pointer("/failure/children/0/child/completion/kind")
                         .and_then(serde_json::Value::as_str),
                     event
-                        .pointer("/failure/child/stdout/retained")
+                        .pointer("/failure/children/0/child/stdout/retained")
                         .and_then(serde_json::Value::as_str),
                     event
-                        .pointer("/failure/child/stdout/total_bytes")
+                        .pointer("/failure/children/0/child/stdout/total_bytes")
                         .and_then(serde_json::Value::as_u64),
                 );
                 let expected = (
@@ -7253,10 +7678,15 @@ mod tests {
                 panic!("the supported-identity refusal must retain its completed child")
             };
             assert!(matches!(&failure.primary, Error::Tooling { .. }));
-            assert_eq!(failure.request.rendered(), "cargo --version");
+            let children: Vec<_> = failure.children().collect();
+            assert_eq!(children.len(), 1);
+            let first = children
+                .first()
+                .expect("the supported-identity refusal must retain its child");
+            assert_eq!(first.0.rendered(), "cargo --version");
             assert_eq!(
-                failure.child,
-                successful_probe("cargo 1.97.0 (c980f4866 2026-06-30)\n")
+                first.1,
+                &successful_probe("cargo 1.97.0 (c980f4866 2026-06-30)\n")
             );
         }
 
@@ -10947,16 +11377,21 @@ fn main() {
         }
     }
 
+    #[expect(
+        clippy::panic,
+        reason = "let-else destructuring in strict probe-carrier fixtures refuses by panicking"
+    )]
     mod helper_boundaries {
         use super::super::{
-            Error, PrimaryFailure, Request, RunFailure, absolute_directory, before_report,
-            before_report_discovery, before_report_mode, before_report_preflight,
+            CompletedProbe, Error, PrimaryFailure, Request, RunFailure, absolute_directory,
+            before_report, before_report_discovery, before_report_mode, before_report_preflight,
             before_report_probe, build_configuration, captured_cargo_inputs,
-            cargo_configuration_inputs, cargo_workspace, cargo_workspace_absolute,
-            cargo_workspace_from_manifest, cargo_workspace_subdirectory,
-            configuration_snapshot_error, configurations, current_directory_failure,
-            exact_cargo_version, inventory, inventory_for_run, prepare_cargo_lockfile,
-            probe_with_capture, run_with_cleanup_and_root, tool_versions,
+            cargo_configuration_inputs, cargo_environment, cargo_workspace,
+            cargo_workspace_absolute, cargo_workspace_from_manifest, cargo_workspace_subdirectory,
+            completed_probe_pair_refusal, configuration_arguments, configuration_snapshot_error,
+            configurations, current_directory_failure, exact_cargo_version, inventory,
+            inventory_for_run, prepare_cargo_lockfile, probe_with_capture,
+            run_with_cleanup_and_root, tool_versions,
         };
         #[cfg(unix)]
         use crate::cargo::configuration::fixture_configuration_with_source;
@@ -11202,8 +11637,8 @@ fn main() {
             let observed = [
                 "/failure/kind",
                 "/failure/stage",
-                "/failure/request/program",
-                "/failure/child/completion/kind",
+                "/failure/children/0/request/program",
+                "/failure/children/0/child/completion/kind",
             ]
             .map(|pointer| event.pointer(pointer).and_then(serde_json::Value::as_str));
             assert_eq!(
@@ -11277,6 +11712,42 @@ fn main() {
         }
 
         #[test]
+        fn completed_probe_refusal_preserves_duplicate_request_results() {
+            let request = ChildRequest {
+                program: "cargo".to_owned(),
+                arguments: vec!["rustc".to_owned()],
+                directory: Path::new("/workspace").to_path_buf(),
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Diagnostic,
+            };
+            let child = success("unix\n");
+            let probe = CompletedProbe {
+                request: request.clone(),
+                child: child.clone(),
+            };
+            let error = completed_probe_pair_refusal(
+                Error::Tooling {
+                    detail: "duplicate probes disagreed".to_owned(),
+                },
+                probe.clone(),
+                probe,
+            );
+            let Error::CompletedChild { failure } = error else {
+                panic!("the paired probes must produce completed-child evidence")
+            };
+
+            assert_eq!(
+                failure
+                    .children()
+                    .map(|(observed_request, observed_child)| {
+                        (observed_request.clone(), observed_child.clone())
+                    })
+                    .collect::<Vec<_>>(),
+                vec![(request.clone(), child.clone()), (request, child)]
+            );
+        }
+
+        #[test]
         fn configuration_helpers_retain_invalid_reports() {
             let directory = Path::new("/workspace");
             let cancellation = Cancellation::new();
@@ -11333,27 +11804,6 @@ fn main() {
                 Err(Error::Tooling { .. })
             ));
 
-            let mut binary = super::super::fixture_source_target();
-            binary.target.kind = TargetKind::Binary;
-            binary.target.name = TargetName::parse("alpha_cli").expect("the target must parse");
-            let mismatch = configurations(
-                &Replay::new(vec![
-                    Ok(success("unix\ntarget_arch=\"aarch64\"\n")),
-                    Ok(success("unix\ndebug_assertions\ntarget_arch=\"aarch64\"\n")),
-                ]),
-                directory,
-                &owned,
-                &super::super::fixture_build_configuration(),
-                &[super::super::fixture_source_target(), binary],
-                &cancellation,
-            )
-            .expect_err("package targets with different cfg sets must refuse");
-            assert!(
-                mismatch
-                    .to_string()
-                    .contains("different effective configurations")
-            );
-
             let empty = Replay::new(Vec::new());
             let empty_configurations = configurations(
                 &empty,
@@ -11366,6 +11816,133 @@ fn main() {
             .expect("an empty target set needs no cfg probe");
             assert!(empty_configurations.get(&package).is_none());
             assert!(empty.requests.borrow().is_empty());
+        }
+
+        /// Proves V8 renders both causal compiler probes without legacy fields.
+        fn assert_v8_configuration_children(source: Error) {
+            let RunFailure::BeforeReport(observed) = before_report_probe(source) else {
+                panic!("the configuration mismatch must remain taskless")
+            };
+            let report = before_report(
+                &Request {
+                    selector: "HEAD".to_owned(),
+                    mode: Mode::Test,
+                    jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                    fail_fast: false,
+                    verbose: false,
+                },
+                &observed,
+                Vec::new(),
+            )
+            .expect("the configuration mismatch evidence must compose");
+            let event: serde_json::Value = serde_json::from_str(report.events.trim())
+                .expect("the configuration mismatch event must parse");
+            let children = event
+                .pointer("/failure/children")
+                .and_then(serde_json::Value::as_array)
+                .expect("V8 must render both causal compiler probes");
+
+            assert_eq!(children.len(), 2);
+            assert_eq!(
+                children
+                    .iter()
+                    .map(|child| {
+                        (
+                            child
+                                .pointer("/request/program")
+                                .and_then(serde_json::Value::as_str),
+                            child
+                                .pointer("/child/stdout/retained")
+                                .and_then(serde_json::Value::as_str),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                [
+                    (Some("cargo"), Some("unix\ntarget_arch=\"aarch64\"\n")),
+                    (
+                        Some("cargo"),
+                        Some("unix\ndebug_assertions\ntarget_arch=\"aarch64\"\n"),
+                    ),
+                ]
+            );
+            assert!(event.pointer("/failure/request").is_none());
+            assert!(event.pointer("/failure/child").is_none());
+        }
+
+        #[test]
+        fn configuration_mismatch_retains_exact_probes_in_target_order() {
+            let directory = Path::new("/workspace");
+            let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+            let build = super::super::fixture_build_configuration();
+            let library = super::super::fixture_source_target();
+            let mut binary = library.clone();
+            binary.target.kind = TargetKind::Binary;
+            binary.target.name = TargetName::parse("alpha_cli").expect("the target must parse");
+            let first_child = success("unix\ntarget_arch=\"aarch64\"\n");
+            let conflicting_child = success("unix\ndebug_assertions\ntarget_arch=\"aarch64\"\n");
+            let environment = cargo_environment(
+                &Path::new("/owned").join("configuration-target"),
+                &Path::new("/owned").join("Cargo.lock"),
+            );
+            let expected_requests = vec![
+                ChildRequest {
+                    program: "cargo".to_owned(),
+                    arguments: configuration_arguments(&library, &build),
+                    directory: directory.to_path_buf(),
+                    environment: environment.clone(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                },
+                ChildRequest {
+                    program: "cargo".to_owned(),
+                    arguments: configuration_arguments(&binary, &build),
+                    directory: directory.to_path_buf(),
+                    environment,
+                    stdout_capture: StdoutCapture::Diagnostic,
+                },
+            ];
+            let probes = Replay::new(vec![Ok(first_child.clone()), Ok(conflicting_child.clone())]);
+
+            let mismatch = configurations(
+                &probes,
+                directory,
+                &owned,
+                &build,
+                &[library, binary],
+                &Cancellation::new(),
+            )
+            .expect_err("package targets with different cfg sets must refuse");
+            let Error::CompletedChild { failure } = mismatch else {
+                panic!("the configuration mismatch must retain completed children")
+            };
+
+            assert_eq!(
+                failure.primary().to_string(),
+                "Cargo targets alpha:lib:alpha and alpha:bin:alpha_cli reported different effective configurations"
+            );
+            assert_eq!(
+                failure
+                    .children()
+                    .map(|(request, child)| (request.clone(), child.clone()))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (
+                        expected_requests
+                            .first()
+                            .expect("the library request must exist")
+                            .clone(),
+                        first_child,
+                    ),
+                    (
+                        expected_requests
+                            .get(1)
+                            .expect("the binary request must exist")
+                            .clone(),
+                        conflicting_child,
+                    ),
+                ]
+            );
+            assert_eq!(probes.requests.into_inner(), expected_requests);
+            assert_v8_configuration_children(Error::CompletedChild { failure });
         }
 
         #[test]
@@ -11505,13 +12082,13 @@ fn main() {
             );
             assert_eq!(
                 event
-                    .pointer("/failure/request/program")
+                    .pointer("/failure/children/0/request/program")
                     .and_then(serde_json::Value::as_str),
                 Some("cargo")
             );
             assert_eq!(
                 event
-                    .pointer("/failure/child/completion/kind")
+                    .pointer("/failure/children/0/child/completion/kind")
                     .and_then(serde_json::Value::as_str),
                 Some("succeeded")
             );
@@ -11576,13 +12153,13 @@ fn main() {
                 );
                 assert_eq!(
                     event
-                        .pointer("/failure/request/program")
+                        .pointer("/failure/children/0/request/program")
                         .and_then(serde_json::Value::as_str),
                     Some("cargo")
                 );
                 assert_eq!(
                     event
-                        .pointer("/failure/child/completion/kind")
+                        .pointer("/failure/children/0/child/completion/kind")
                         .and_then(serde_json::Value::as_str),
                     Some("succeeded")
                 );
@@ -12447,7 +13024,7 @@ fn main() {
         const JSON_TWO: u64 = 2;
 
         #[cfg(unix)]
-        const JSON_SEVEN: u64 = 7;
+        const JSON_EIGHT: u64 = 8;
 
         /// Captures every stable expected field before the public run.
         #[cfg(unix)]
@@ -12622,7 +13199,7 @@ fn main() {
                     "stdout":{"retained":"","total_bytes":0,"truncated":false}
                 },
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_SEVEN,
+                "schema_version":JSON_EIGHT,
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "state":"passed",
@@ -12682,7 +13259,7 @@ fn main() {
                 "mode":"mutation",
                 "postflight":{"state":"stable"},
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_SEVEN,
+                "schema_version":JSON_EIGHT,
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "task_count":JSON_TWO,
@@ -12718,7 +13295,7 @@ fn main() {
                 "mode":"mutation",
                 "postflight":{"state":"stable"},
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_SEVEN,
+                "schema_version":JSON_EIGHT,
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "task_count":JSON_ZERO,
@@ -13248,7 +13825,7 @@ fn main() {
                      \"git_cancellation\",\"stage\":\"git_preflight\",\"state\":{\
                      \"kind\":\"boundary_before_start\"}},\"jobs\":2,\
                      \"mode\":\"mutation\",\"phase\":\"pre_plan\",\
-                     \"retained_artifacts\":[],\"schema_version\":7,\
+                     \"retained_artifacts\":[],\"schema_version\":8,\
                      \"selector\":\"HEAD\",\"termination\":\"interrupted\",\
                      \"verbose\":false}\n"
             );

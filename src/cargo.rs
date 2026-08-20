@@ -1627,7 +1627,7 @@ mod tests {
             source,
         };
         use crate::failure::FailureClass;
-        use crate::git::blob::AcquiredSource;
+        use crate::git::blob::{AcquiredSource, AcquiredSourceCalls};
         use crate::model::function::MAX_PATH_COMPONENTS;
         use crate::model::repository::RepositoryPath;
         use core::error::Error as _;
@@ -1809,7 +1809,10 @@ mod tests {
 
             assert_eq!(acquisition.path(), &path("src/child.rs"));
             assert_eq!(acquisition.text(), Some("fn {"));
-            assert!(acquisition.git().is_none());
+            assert!(matches!(
+                acquisition.calls(),
+                AcquiredSourceCalls::Unobserved
+            ));
             assert!(matches!(projection.cause(), Error::ModuleGraph { .. }));
         }
 

@@ -42,11 +42,11 @@ subject or a passing unit test.
 | Stage | Status | Current evidence |
 | --- | --- | --- |
 | 0 | Delivered | The original spikes, exact production tool-pin parity, Cargo-driven cfg probes, ambient-target override, test-profile witness, and real adapter CLIs are in the full gate. |
-| 1 | Delivered | Validated identities, closed task states including observation-free refusal, failure classes, stable exits, additive run phases, V5 Cargo execution-input identities, V6 command context, and V7 structured failure identity are implemented and tested. |
+| 1 | Delivered | Validated identities, closed task states including observation-free refusal, failure classes, stable exits, additive run phases, V5 Cargo execution-input identities, V6 command context, V7 structured failure identity, and V8 causal pre-plan evidence are implemented and tested. |
 | 2 | Delivered | Selector resolution and diff normalization replay the Stage 0 fixtures; the selected Cargo workspace, its configuration graph, lockfile, and compiler-visible target cfg sets are captured or reproduced and checked. |
 | 3 | Delivered | Production Cargo/module indexing, cfg evaluation, hunk classification, historical mapping, deduplication, and explicit module paths are in the full gate. |
 | 4 | Delivered | Exact inventory mapping covers public and private contracts, including optional-but-enforced properties for functions without runtime inputs. |
-| 5 | Delivered | Default-mode planning, execution, scheduling, exact common tool pins, effective Cargo configuration, nextest confinement, structured run-result parsing, and V7 terminal evidence are implemented and tested. |
+| 5 | Delivered | Default-mode planning, execution, scheduling, exact common tool pins, effective Cargo configuration, nextest confinement, structured run-result parsing, and V8 terminal evidence are implemented and tested. |
 | 6 | Delivered | Coverage execution, exact common and mode-specific pins, verdicts, preserved setup and collection refusals, and additive postflight evidence are implemented and tested. |
 | 7 | Delivered | Mutation execution, exact common and mode-specific pins, verdicts, preserved collection refusals, and additive postflight evidence are implemented and tested. |
 | 8 | Verification | Self-dogfood, consumer comparisons, exact compatibility enforcement, artifact confinement, and terminal-evidence reconciliation are implemented; the clean full gate and all three exact-head modes pass, and a fresh independent audit remains before completion is reclaimed. |
@@ -492,7 +492,7 @@ Current dogfood evidence:
   class, source location, and mutation operator; the strict failure therefore
   agrees with the coverage diagnosis.
 - `README.md` publishes the exact stable and coverage toolchains, Cargo-tool
-  pins, supported report schema, schema-V7 document shapes, stable exit table,
+  pins, supported report schema, schema-V8 document shapes, stable exit table,
   mode claims, cleanup behavior, and trust boundary.
 
 Next executable sequence:
@@ -581,6 +581,13 @@ conventional candidates and recorded-claim provenance. Completed
 cargo-mutants initial, global, and target listings
 likewise retain their exact request and bounded artifact through failed exits,
 parse refusals, and selection-projection refusals.
+Schema V8 preserves every jointly causal completed pre-plan child without
+changing V1 through V7 bytes. Ordinary post-child refusals use a non-empty
+ordered `children` array, so a Cargo configuration disagreement retains both
+target probes. Every post-acquisition source-read refusal uses a non-empty
+ordered `acquisitions` array whose elements contain their exact non-empty
+`calls`: present source retains listing then blob, while proven absence retains
+only its listing. Pre-acquisition Git refusals keep their singular shape.
 
 Acceptance:
 
@@ -617,7 +624,7 @@ gate leaves a clean checkout, and the documentation matches the shipped JSONL
 and CLI compatibility surfaces.
 
 That definition remains pending until a fresh independent
-PLAN-to-implementation audit confirms the reconciled V7 delivery. The clean
+PLAN-to-implementation audit confirms the reconciled V8 delivery. The clean
 full gate and all three exact-head modes pass at the recorded 2026-08-19
 checkpoint. Consumer adoption debt remains outside this repository and does
 not weaken or expand the product claims being repaired here.

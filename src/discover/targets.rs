@@ -991,6 +991,7 @@ mod tests {
             discover,
         };
         use crate::failure::FailureClass;
+        use crate::git::blob::AcquiredSourceCalls;
         use crate::model::function::{
             CargoTarget, ExplicitInputs, PackageName, TargetKind, TargetName, Visibility,
         };
@@ -1286,7 +1287,10 @@ mod tests {
 
             assert_eq!(acquisition.path(), &path("src/model.rs"));
             assert_eq!(acquisition.text(), Some("fn {"));
-            assert!(acquisition.git().is_none());
+            assert!(matches!(
+                acquisition.calls(),
+                AcquiredSourceCalls::Unobserved
+            ));
             assert!(matches!(projection.cause(), Error::Classify { .. }));
         }
 
@@ -1312,7 +1316,10 @@ mod tests {
 
             assert_eq!(acquisition.path(), &path("src/model.rs"));
             assert_eq!(acquisition.text(), Some("fn {"));
-            assert!(acquisition.git().is_none());
+            assert!(matches!(
+                acquisition.calls(),
+                AcquiredSourceCalls::Unobserved
+            ));
             assert!(matches!(projection.cause(), Error::History { .. }));
         }
 

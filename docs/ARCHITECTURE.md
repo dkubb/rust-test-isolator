@@ -685,7 +685,7 @@ and mutation remain exclusive user-selected modes with distinct claims.
 
 ### 11.1. JSONL
 
-Every planned stdout line is a self-contained schema-V7 object with at least:
+Every planned stdout line is a self-contained schema-V8 object with at least:
 
 - `schema_version`;
 - `event`;
@@ -731,7 +731,7 @@ Execution, report-collection, postflight, and cleanup failures are additive.
 No later phase rewrites an earlier result or replaces already collected task
 outcomes. A retained cleanup state names only a revalidated invocation root;
 an unverified state carries a path-free failure. Before planning, bounded
-source proof instead emits one schema-V7 `invocation_failure` without a
+source proof instead emits one schema-V8 `invocation_failure` without a
 fabricated run ID, task, outcome, or verdict. It records the exact pre-plan
 stage. When a completed child is the source for a later parse or projection
 refusal, it retains both the exact request and bounded child result. This rule
@@ -743,11 +743,22 @@ occur before a root exists, so they emit the same taskless document with no
 fabricated cleanup path and an empty retained-artifact set. Unknown schema
 versions are rejected by consumers.
 
-A source-read projection caused by one acquisition keeps the existing
-singular `git_refusal` fields. When several acquisitions jointly cause it, the
-same refusal kind carries an ordered `acquisitions` array. Each element names
-the exact path, present-or-absent state, logical Git invocation, artifact
-request, bounded child result, and complete artifact byte count.
+A schema-V8 ordinary refusal after one or more completed metadata or probe
+children carries a non-empty ordered `children` array of exact requests and
+bounded child results. A package-level Cargo configuration disagreement keeps
+the first target probe and the conflicting target probe in issue order.
+
+Every source-read projection after a completed acquisition carries a non-empty
+ordered `acquisitions` array, including the single-acquisition case. Each
+element names the exact path and present-or-absent state and carries a
+non-empty ordered `calls` array. Present source acquisition contains its
+successful exact-path `ls-tree` call followed by its successful `cat-file`
+call; proven absence contains only its successful listing. Every call retains
+the logical Git invocation, artifact request, bounded child result, and
+complete artifact byte count. Pre-acquisition Git command, snapshot,
+resolution, and normalization refusals retain the singular `git_refusal`
+shape. V1 through V7 rendering remains byte-compatible and must not be
+interpreted as V8.
 
 Child stdout and stderr are never copied unbounded into events. The observation
 records an explicit truncation marker and a retained-artifact path when

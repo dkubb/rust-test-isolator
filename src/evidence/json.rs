@@ -117,12 +117,16 @@ pub(super) enum KnownKey {
     Cause,
     /// One bounded child presentation.
     Child,
+    /// Every completed child that jointly caused one refusal.
+    Children,
     /// One child completion presentation.
     Completion,
     /// What one failure checked.
     Checked,
     /// One invocation cleanup phase result.
     Cleanup,
+    /// Every exact Git call that contributed to one source acquisition.
+    Calls,
     /// One child working directory.
     Directory,
     /// One child environment presentation.
@@ -342,9 +346,11 @@ impl From<KnownKey> for Key {
             KnownKey::Arguments => "arguments",
             KnownKey::Cause => "cause",
             KnownKey::Child => "child",
+            KnownKey::Children => "children",
             KnownKey::Checked => "checked",
             KnownKey::Completion => "completion",
             KnownKey::Cleanup => "cleanup",
+            KnownKey::Calls => "calls",
             KnownKey::Directory => "directory",
             KnownKey::Command => "command",
             KnownKey::Environment => "environment",
