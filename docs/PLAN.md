@@ -167,6 +167,8 @@ Acceptance:
 - supported syntax has exact owned byte spans including attributes and body;
 - active, inactive, and unknown configuration states are distinguished and the
   latter two are recognized skips;
+- `cfg(test)` remains inactive for production discovery even though contract
+  binaries use the test profile;
 - non-targeting production ranges are enumerated as skips;
 - method owner identity is unambiguous or refused;
 - moves, deletes, and renames have explicit outcomes; and

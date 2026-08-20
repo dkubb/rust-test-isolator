@@ -274,6 +274,9 @@ Rust hunks containing only parser-confirmed semantically inert whitespace or
 non-documentation comments MAY be skipped after they are classified
 explicitly; they MUST NOT be mistaken for production targets. Documentation
 comments and attributes owned by a supported function still target it.
+The contract build may compile with `cfg(test)`, but production discovery MUST
+treat that atom as inactive so test-only functions, methods, and helpers remain
+non-targeting.
 
 Source locations, display strings, and mutant names MUST NOT serve as the
 canonical function identity. They are allowed only as checked projections of

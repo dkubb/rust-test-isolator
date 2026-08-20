@@ -5290,7 +5290,9 @@ fn configuration_arguments(target: &SourceTarget, build: &BuildConfiguration) ->
     arguments
 }
 
-/// Filters one Cargo-driven compiler report into the decidable universe.
+/// Filters one Cargo-driven compiler report into the decidable production
+/// universe. The test profile may report `cfg(test)` for contract binaries,
+/// but that atom must not turn test-only helpers into production targets.
 #[expect(
     clippy::expect_used,
     reason = "only filtered built-in atoms enter the configuration constructor"
@@ -5302,7 +5304,7 @@ fn configuration_from(output: &str) -> Configuration {
     for line in output.lines() {
         match line.split_once('=') {
             None => {
-                if BUILTIN_NAMES.contains(&line) {
+                if line != "test" && BUILTIN_NAMES.contains(&line) {
                     names.push(line);
                 }
             }
@@ -12775,9 +12777,9 @@ fn main() {
         use crate::model::task::{Capture, JobLimit, Observation};
         use crate::pipeline::{
             Error, PrePlanCancellationCause, PrimaryFailureKind, Report, Request,
-            cargo_configuration_inputs, finalize_owned_result, owned_root, prepare_cargo_lockfile,
-            prepared_run_inputs, run_cancellable, run_with, run_with_cancellation,
-            run_with_cleanup,
+            cargo_configuration_inputs, configuration_from, finalize_owned_result, owned_root,
+            prepare_cargo_lockfile, prepared_run_inputs, run_cancellable, run_with,
+            run_with_cancellation, run_with_cleanup,
         };
         use crate::process::{
             CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
@@ -12817,8 +12819,8 @@ fn main() {
         use crate::pipeline::{build_configuration, configurations, preflight_tool_versions};
         #[cfg(unix)]
         use crate::process::{REMOVED_VARIABLES, StdoutCapture};
-        #[cfg(unix)]
         use crate::source::config::Activity;
+        use crate::source::index::Index;
         #[cfg(unix)]
         use serde_json::{Value, json};
         #[cfg(unix)]
@@ -12864,6 +12866,26 @@ fn main() {
             ) -> Result<CancellableChildExecution, ProcessError> {
                 ProcessExecutor.execute_cancellable(&Self::request(request), cancellation)
             }
+        }
+
+        #[test]
+        fn excludes_the_test_profile_atom_from_production_discovery() {
+            let configuration = configuration_from("debug_assertions\ntest\nunix\n");
+            assert_eq!(configuration.name_activity("test"), Activity::Inactive);
+
+            let source = "struct Owner;\n\
+                #[cfg(test)]\n\
+                impl Owner {\n\
+                \x20   pub fn fixture(&self) {}\n\
+                }\n";
+            let index = Index::parse(source, &configuration)
+                .expect("the test-only fixture must remain parser-valid");
+            let function = index
+                .functions()
+                .first()
+                .copied()
+                .expect("the inactive method must remain classified");
+            assert_eq!(function.activity, Activity::Inactive);
         }
 
         /// A real process boundary that admits parser-valid duplicate fixture
@@ -16532,11 +16554,16 @@ fn main() {
 mod proptests {
     mod run {
         use crate::failure::ExitStatus;
+        use crate::pipeline::configuration_from;
         use crate::pipeline::tests::{property_run, run::property_contract_scenario_matrix};
+        use crate::source::config::Activity;
+        use crate::source::index::Index;
         use proptest::prelude::*;
 
         const MIN_JOBS: u8 = 1;
         const MAX_JOBS: u8 = 2;
+        const MIN_REPEATS: u8 = 1;
+        const MAX_REPEATS: u8 = 5;
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(4))]
@@ -16553,6 +16580,51 @@ mod proptests {
                 prop_assert_eq!(report.status, ExitStatus::Success);
                 prop_assert!(report.events.contains("\"verdict\":\"passed\""));
                 prop_assert!(report.events.contains("\"termination\":\"completed\""));
+            }
+
+            #[test]
+            fn every_reported_test_atom_remains_inactive_for_production_discovery(
+                repeats in MIN_REPEATS..MAX_REPEATS,
+                suffix in "[a-z][a-z0-9]{0,12}",
+            ) {
+                let feature = format!("feature_{suffix}");
+                let custom = format!("custom_{suffix}");
+                let output = format!(
+                    "debug_assertions\n{}unix\ntarget_os=\"linux\"\nfeature=\"{feature}\"\n\
+                     custom_key=\"{custom}\"\n",
+                    "test\n".repeat(usize::from(repeats)),
+                );
+                let configuration = configuration_from(&output);
+                prop_assert_eq!(configuration.name_activity("test"), Activity::Inactive);
+                prop_assert_eq!(
+                    configuration.pair_activity("target_os", "linux"),
+                    Activity::Active,
+                );
+                prop_assert_eq!(
+                    configuration.pair_activity("feature", &feature),
+                    Activity::Active,
+                );
+                prop_assert_eq!(
+                    configuration.pair_activity("custom_key", &custom),
+                    Activity::Unknown,
+                );
+
+                let source = format!(
+                    "struct Owner;\n#[cfg(test)]\nimpl Owner {{ pub fn fixture_{suffix}(&self) {{}} }}\n"
+                );
+                let Ok(index) = Index::parse(&source, &configuration) else {
+                    return Err(TestCaseError::fail(
+                        "the generated test-only impl must parse",
+                    ));
+                };
+                let functions = index.functions();
+                prop_assert_eq!(functions.len(), 1);
+                let Some(function) = functions.first() else {
+                    return Err(TestCaseError::fail(
+                        "the generated inactive method must remain classified",
+                    ));
+                };
+                prop_assert_eq!(function.activity, Activity::Inactive);
             }
 
         }

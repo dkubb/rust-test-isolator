@@ -274,7 +274,9 @@ The mutation adapter disables
 cargo-mutants configuration and forwards the target and lock options through
 its Cargo-argument interface. Discovery asks Cargo to drive rustc for every
 production target under those same axes and uses the compiler-visible cfg and
-feature set; targets in one package must agree. Every nextest use receives an
+feature set, except that the test profile's `cfg(test)` atom is removed before
+production discovery so test-only helpers remain non-targeting; targets in one
+package must agree. Every nextest use receives an
 invocation-owned configuration and store, so repository or user nextest
 settings cannot change the contract or create `target/nextest`. Coverage also
 disables cargo-llvm-cov's added `coverage` cfgs. Postflight rechecks the

@@ -389,7 +389,11 @@ evaluation set comes from `cargo rustc` with explicit `--locked`,
 and `-- --print cfg` arguments for every production library and binary target
 reported by metadata. That compiler-visible
 set includes the selected profile, Cargo-resolved default features, rustflags,
-and build-script cfg output. Targets in one package must report the same set
+and build-script cfg output. Production discovery removes the `test` name atom:
+the test profile may report it because contract binaries compile with
+`cfg(test)`, but it must not activate test-only functions or impl blocks as
+production targets. Other built-in names and key-value atoms remain exactly as
+reported. Targets in one package must report the same set
 because the public carrier is package-scoped; disagreement fails closed. A
 false predicate makes the
 function a recognized non-targeting skip. An unknown predicate, custom
