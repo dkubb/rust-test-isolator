@@ -100,6 +100,22 @@ pub enum Error {
     },
 }
 
+/// Which successfully acquired source sides causally contributed to one
+/// historical-mapping refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CausalError {
+    /// The refusal occurred while consuming only the historical source.
+    Historical {
+        /// The unchanged historical-mapping refusal.
+        source: Error,
+    },
+    /// The refusal occurred while comparing historical and current source.
+    CurrentAndHistorical {
+        /// The unchanged historical-mapping refusal.
+        source: Error,
+    },
+}
+
 impl Error {
     /// The broad failure class this refusal belongs to.
     #[inline]
@@ -241,13 +257,32 @@ pub fn map(
     current: Option<&FileIndex>,
     configuration: &Configuration,
 ) -> Result<Mapping, Error> {
+    map_causally(change, index, before, current, configuration).map_err(|failure| match failure {
+        CausalError::Historical { source } | CausalError::CurrentAndHistorical { source } => source,
+    })
+}
+
+/// Maps one historical side while retaining which acquired source sides caused
+/// a refusal.
+pub(crate) fn map_causally(
+    change: &FileChange,
+    index: &ModuleIndex,
+    before: Option<&str>,
+    current: Option<&FileIndex>,
+    configuration: &Configuration,
+) -> Result<Mapping, CausalError> {
     let Some(path) = historical_path(change) else {
         return Ok(Mapping {
             functions: Vec::new(),
             skipped: Vec::new(),
         });
     };
-    let Some(location) = index.locate(path)? else {
+    let Some(location) = index
+        .locate(path)
+        .map_err(|source| CausalError::Historical {
+            source: Error::from(source),
+        })?
+    else {
         return Ok(Mapping {
             functions: Vec::new(),
             skipped: Vec::new(),
@@ -259,12 +294,20 @@ pub fn map(
             skipped: Vec::new(),
         });
     }
-    let text = before.ok_or_else(|| Error::MissingSource { file: path.clone() })?;
-    let parsed = FileIndex::parse(text, path.clone(), location, configuration)?;
-    map_hunks(change, path, text, &parsed, current)
+    let text = before.ok_or_else(|| CausalError::Historical {
+        source: Error::MissingSource { file: path.clone() },
+    })?;
+    let parsed =
+        FileIndex::parse(text, path.clone(), location, configuration).map_err(|source| {
+            CausalError::Historical {
+                source: Error::from(source),
+            }
+        })?;
+    map_hunks_causally(change, path, text, &parsed, current)
 }
 
 /// Maps every historical hunk through one already parsed file index.
+#[cfg(test)]
 fn map_hunks(
     change: &FileChange,
     path: &RepositoryPath,
@@ -272,19 +315,39 @@ fn map_hunks(
     parsed: &FileIndex,
     current: Option<&FileIndex>,
 ) -> Result<Mapping, Error> {
+    map_hunks_causally(change, path, text, parsed, current).map_err(|failure| match failure {
+        CausalError::Historical { source } | CausalError::CurrentAndHistorical { source } => source,
+    })
+}
+
+/// Maps already parsed historical hunks while distinguishing failures before
+/// and after the current file is consulted.
+fn map_hunks_causally(
+    change: &FileChange,
+    path: &RepositoryPath,
+    text: &str,
+    parsed: &FileIndex,
+    current: Option<&FileIndex>,
+) -> Result<Mapping, CausalError> {
     let lines = Lines::new(text);
     let mut mapped: Vec<IndexedFunction> = Vec::new();
     let mut skipped: Vec<Skipped> = Vec::new();
     for hunk in change.hunks() {
-        let range = byte_range(&lines, hunk.before(), path)?;
-        let (functions, constructs) = touched(parsed, &range)?;
+        let range =
+            byte_range(&lines, hunk.before(), path).map_err(|source| CausalError::Historical {
+                source: Error::from(source),
+            })?;
+        let (functions, constructs) =
+            touched(parsed, &range).map_err(|source| CausalError::Historical { source })?;
         for construct in constructs {
             if !skipped.contains(&construct) {
                 skipped.push(construct);
             }
         }
         for historical in functions {
-            match related(historical, current)? {
+            match related(historical, current)
+                .map_err(|source| CausalError::CurrentAndHistorical { source })?
+            {
                 Related::Mapped(function) => {
                     if !mapped.iter().any(|chosen| chosen.id.key == function.id.key) {
                         mapped.push(*function);
@@ -794,16 +857,12 @@ mod tests {
         fn refuses_a_current_function_without_a_projection() {
             let source = Assembly::new().with(FREE_FUNCTION).text();
             let change = modified(vec![hunk(line_of(&source, "    value * 2"), 1)]);
+            let historical = current(&source);
             let current = current(&source).without_lifted_functions();
+            let file = path("src/model.rs");
 
-            let error = map(
-                &change,
-                &targets(),
-                Some(&source),
-                Some(&current),
-                &configuration(),
-            )
-            .expect_err("an inconsistent current index must refuse");
+            let error = map_hunks(&change, &file, &source, &historical, Some(&current))
+                .expect_err("an inconsistent current index must refuse");
 
             assert!(matches!(error, Error::Spans { .. }));
         }

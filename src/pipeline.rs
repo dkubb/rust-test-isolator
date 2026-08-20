@@ -12811,6 +12811,42 @@ fn main() {
             }
         }
 
+        /// A real process boundary that admits parser-valid duplicate fixture
+        /// identities through pre-discovery Cargo probes so discovery can
+        /// prove its own ambiguity evidence.
+        #[derive(Debug, Clone, Copy)]
+        struct PermissiveConfiguration;
+
+        impl Executor for PermissiveConfiguration {
+            fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                let is_configuration_probe = request.program == "cargo"
+                    && request.arguments.first().map(String::as_str) == Some("rustc")
+                    && request
+                        .arguments
+                        .windows(2)
+                        .any(|pair| pair == ["--print", "cfg"]);
+                if is_configuration_probe {
+                    return Ok(success("unix\ntarget_arch=\"aarch64\"\n"));
+                }
+                let is_inventory = request.program == "cargo"
+                    && request.arguments.first().map(String::as_str) == Some("nextest")
+                    && request.arguments.get(1).map(String::as_str) == Some("list");
+                if is_inventory {
+                    return Ok(success(r#"{"test-count":0,"rust-suites":{}}"#));
+                }
+                StableProcess.execute(request)
+            }
+
+            #[inline]
+            fn execute_cancellable(
+                &self,
+                request: &ChildRequest,
+                cancellation: &Cancellation,
+            ) -> Result<CancellableChildExecution, ProcessError> {
+                default_execute_cancellable(self, request, cancellation)
+            }
+        }
+
         /// Runs one real fixture with a stable test-runtime toolchain even
         /// when the enclosing compiler is the pinned coverage nightly.
         pub(super) fn run(request: &Request, directory: &Path) -> Result<Report, Error> {
@@ -14102,6 +14138,78 @@ fn main() {
                 ExitStatus::Success,
                 "the passing witness must exit zero: {}",
                 report.events
+            );
+        }
+
+        #[test]
+        #[expect(
+            clippy::panic,
+            reason = "the exact public error variant is part of this provenance contract"
+        )]
+        fn historical_ambiguity_retains_both_exact_source_acquisitions() {
+            let before = "pub fn run() -> u8 { 1 }\n";
+            let after = "pub fn run() -> u8 { 2 }\npub fn run() -> u8 { 2 }\n";
+            let repo = packaged(MANIFEST, before);
+            write(&repo, after);
+
+            let error = run_with(PermissiveConfiguration, &request(), repo.path())
+                .expect_err("ambiguous historical mapping must refuse before planning");
+            let Error::ReportedFailure { failure } = error else {
+                panic!("historical ambiguity returned an unexpected error variant")
+            };
+            let event: Value = serde_json::from_str(failure.report().events.trim())
+                .expect("the historical ambiguity event must parse");
+            let acquisitions = event
+                .pointer("/failure/acquisitions")
+                .and_then(Value::as_array)
+                .expect("V8 must retain current then historical acquisitions");
+
+            assert_eq!(acquisitions.len(), 2);
+            assert_eq!(
+                acquisitions
+                    .iter()
+                    .map(|acquisition| {
+                        (
+                            acquisition.pointer("/file").and_then(Value::as_str),
+                            acquisition.pointer("/state").and_then(Value::as_str),
+                            acquisition
+                                .pointer("/calls")
+                                .and_then(Value::as_array)
+                                .map(Vec::len),
+                            acquisition
+                                .pointer("/calls/0/invocation/arguments/0")
+                                .and_then(Value::as_str),
+                            acquisition
+                                .pointer("/calls/1/invocation/arguments/0")
+                                .and_then(Value::as_str),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                [
+                    (
+                        Some("src/lib.rs"),
+                        Some("present"),
+                        Some(2),
+                        Some("ls-tree"),
+                        Some("cat-file"),
+                    ),
+                    (
+                        Some("src/lib.rs"),
+                        Some("present"),
+                        Some(2),
+                        Some("ls-tree"),
+                        Some("cat-file"),
+                    ),
+                ]
+            );
+            assert_ne!(
+                acquisitions
+                    .first()
+                    .and_then(|source| source.pointer("/calls/1/invocation/arguments/2")),
+                acquisitions
+                    .get(1)
+                    .and_then(|source| source.pointer("/calls/1/invocation/arguments/2")),
+                "current and historical blob calls must name different trees"
             );
         }
 

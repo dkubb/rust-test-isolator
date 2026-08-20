@@ -66,10 +66,10 @@
 
 use crate::cargo::ModuleIndex;
 use crate::discover::classify::{self, Outcome, Skipped, classify};
-use crate::discover::history::{self, map};
+use crate::discover::history::{self, CausalError, map_causally};
 use crate::discover::spans::{self, FileIndex, IndexedFunction};
 use crate::failure::FailureClass;
-use crate::git::blob::{AcquiredSource, SourceProjectionFailure};
+use crate::git::blob::{AcquiredSource, AcquiredSources, SourceProjectionFailure};
 use crate::model::function::{
     self, ExplicitInputs, FunctionKey, PackageName, TargetFunction, TargetSet, Visibility,
 };
@@ -622,17 +622,28 @@ fn discover_with(
         let before = sources
             .acquire_before(historical_path)
             .map_err(|source| Error::SourceRead { source })?;
-        let historical = projected(
-            &before,
-            map(
-                change,
-                index,
-                before.text(),
-                parsed.as_ref(),
-                before_configuration,
-            )
-            .map_err(Error::from),
-        )?;
+        let historical = match map_causally(
+            change,
+            index,
+            before.text(),
+            parsed.as_ref(),
+            before_configuration,
+        ) {
+            Ok(mapping) => mapping,
+            Err(CausalError::Historical { source }) => {
+                return Err(source_projection(
+                    AcquiredSources::one(before),
+                    Error::from(source),
+                ));
+            }
+            Err(CausalError::CurrentAndHistorical { source }) => {
+                return Err(joint_source_projection(
+                    &after,
+                    &before,
+                    Error::from(source),
+                ));
+            }
+        };
         record_skipped(
             &mut skipped,
             historical_path,
@@ -640,10 +651,8 @@ fn discover_with(
             &historical.skipped,
         );
         for function in historical.functions {
-            projected(
-                &before,
-                recorder(&mut collected, &function, change, Side::Historical),
-            )?;
+            recorder(&mut collected, &function, change, Side::Historical)
+                .map_err(|cause| joint_source_projection(&after, &before, cause))?;
         }
     }
     let targets = TargetSet::from_keyed(
@@ -687,9 +696,26 @@ fn projected<Value>(
     acquisition: &AcquiredSource,
     result: Result<Value, Error>,
 ) -> Result<Value, Error> {
-    result.map_err(|cause| Error::SourceProjection {
-        source: Box::new(acquisition.clone().refused(cause)),
-    })
+    result.map_err(|cause| source_projection(AcquiredSources::one(acquisition.clone()), cause))
+}
+
+/// Attaches one later discovery refusal to current and historical acquisitions
+/// in issue order.
+fn joint_source_projection(
+    current: &AcquiredSource,
+    historical: &AcquiredSource,
+    cause: Error,
+) -> Error {
+    let mut acquisitions = AcquiredSources::one(current.clone());
+    acquisitions.push(historical.clone());
+    source_projection(acquisitions, cause)
+}
+
+/// Closes one discovery refusal around its exact non-empty source acquisitions.
+fn source_projection(acquisitions: AcquiredSources, cause: Error) -> Error {
+    Error::SourceProjection {
+        source: Box::new(acquisitions.refused(cause)),
+    }
 }
 
 /// Records one side's skipped constructs for canonicalization after
@@ -985,6 +1011,7 @@ mod tests {
         use super::super::{current_index, discover_with, record};
         use crate::cargo::{ModuleIndex, SourceTarget};
         use crate::discover::classify::Outcome;
+        use crate::discover::history;
         use crate::discover::spans::FileIndex;
         use crate::discover::targets::{
             Configurations, Discovery, Error, Side, SkippedConstruct, SourceReadError, Sources,
@@ -1324,6 +1351,45 @@ mod tests {
         }
 
         #[test]
+        fn retains_current_then_historical_acquisitions_for_mapping_ambiguity() {
+            let before = "pub fn run() {}\n";
+            let after = "pub fn run() {}\npub fn run() {}\n";
+            let change = modified("src/model.rs", vec![hunk(1, 1)]);
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+            let mut sources = Fixed::default();
+            sources
+                .before
+                .insert("src/model.rs".to_owned(), before.to_owned());
+            sources
+                .after
+                .insert("src/model.rs".to_owned(), after.to_owned());
+
+            let error = discover(&changes, &targets(), &sources, &configuration())
+                .expect_err("ambiguous historical mapping must refuse");
+            let projection = error
+                .into_source_projection()
+                .expect("mapping ambiguity must retain both source acquisitions");
+            let observed = projection
+                .acquisitions()
+                .iter()
+                .map(|acquisition| (acquisition.path().clone(), acquisition.text()))
+                .collect::<Vec<_>>();
+
+            assert_eq!(
+                observed,
+                [
+                    (path("src/model.rs"), Some(after)),
+                    (path("src/model.rs"), Some(before)),
+                ]
+            );
+            assert!(matches!(
+                projection.cause(),
+                Error::History { source }
+                    if matches!(source.as_ref(), history::Error::Unmapped { .. })
+            ));
+        }
+
+        #[test]
         fn keeps_every_contributing_change_as_provenance() {
             let text = Assembly::new().with(FREE_FUNCTION).text();
             let change = modified(
@@ -1651,12 +1717,20 @@ mod tests {
 
         #[test]
         fn discovery_retains_a_historical_recorder_failure() {
-            let text = Assembly::new().with(FREE_FUNCTION).text();
+            let before = Assembly::new().with(FREE_FUNCTION).text();
+            let after = Assembly::new().with(TYPE_ITEMS).with(FREE_FUNCTION).text();
             let change = modified(
                 "src/model.rs",
-                vec![hunk(line_of(&text, "    value * 2"), 1)],
+                vec![hunk(line_of(&before, "    value * 2"), 1)],
             );
             let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+            let mut sources = Fixed::default();
+            sources
+                .before
+                .insert("src/model.rs".to_owned(), before.clone());
+            sources
+                .after
+                .insert("src/model.rs".to_owned(), after.clone());
             let mut refuse_historical =
                 |collected: &mut _, function: &_, selected_change: &_, side| {
                     if side == Side::Historical {
@@ -1670,7 +1744,7 @@ mod tests {
             let error = discover_with(
                 &changes,
                 &targets(),
-                &both("src/model.rs", &text),
+                &sources,
                 &configuration(),
                 &mut refuse_historical,
             )
@@ -1678,13 +1752,19 @@ mod tests {
 
             let projection = error
                 .into_source_projection()
-                .expect("the historical recorder failure must retain its acquisition");
-            let acquisition = projection
+                .expect("the historical recorder failure must retain both acquisitions");
+            let acquisitions = projection
                 .acquisitions()
-                .as_single()
-                .expect("the historical recorder has one acquisition");
-            assert_eq!(acquisition.path(), &path("src/model.rs"));
-            assert_eq!(acquisition.text(), Some(text.as_str()));
+                .iter()
+                .map(|acquisition| (acquisition.path().clone(), acquisition.text()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                acquisitions,
+                [
+                    (path("src/model.rs"), Some(after.as_str())),
+                    (path("src/model.rs"), Some(before.as_str())),
+                ]
+            );
             assert!(matches!(
                 projection.cause(),
                 Error::UnconfiguredPackage { .. }
