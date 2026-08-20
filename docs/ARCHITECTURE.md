@@ -672,11 +672,12 @@ verdict exists.
 The ratified policy: unviable mutants are accounted, non-gating, and
 mandatorily reported (they measure the type's constructibility, not test
 strength); timed-out mutants are a distinct outcome and FAIL (the verdict is
-budget-dependent, so the adapter always passes an explicit 60-second
+budget-dependent, so the adapter always passes an explicit 120-second
 `--timeout` to make the budget deterministic). The original 10-second spike
 budget was insufficient for a valid self-dogfood baseline that ran 44 tests
-for a private function's module-wide public contract; the 60-second value is
-the smallest tested deterministic budget that preserves that valid baseline.
+for a private function's module-wide public contract. The later 60-second
+budget also became insufficient when the required serial self-dogfood baseline
+ran 42 module-wide tests; 120 seconds is the smallest accepted current budget.
 
 The mutation adapter does not imply the coverage verdict. That is why coverage
 and mutation remain exclusive user-selected modes with distinct claims.

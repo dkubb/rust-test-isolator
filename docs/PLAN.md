@@ -465,9 +465,10 @@ Current dogfood evidence:
   cargo-mutants candidates, normalizes qualified function display names for
   attribution, filters unrelated candidates while refusing same-identity span
   drift, constrains listing and execution by source file as well as exact
-  regex, and uses an explicit 60-second mutant timeout after the original
-  10-second budget rejected a valid module-wide private contract baseline. The
-  replay also exposed that a private helper cannot invent its own contract
+  regex, and uses an explicit mutant timeout after the original 10-second
+  budget rejected a valid module-wide private contract baseline. The budget is
+  now 120 seconds because a required serial 42-test baseline exceeded the
+  former 60-second limit. The replay also exposed that a private helper cannot invent its own contract
   module: its unit and property witnesses now live under the public
   `acquire_selections` contract and enter the helper's inherited module union.
 - The workspace-realization witness reuses one canonical dirty checkout across

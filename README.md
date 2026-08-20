@@ -137,7 +137,7 @@ unaccounted mutants. Timed-out mutants fail. Unviable mutants are non-gating
 but always reported. Mutation success makes no coverage claim and does not show
 that a wider test suite would observe every interaction. The public `--jobs`
 limit bounds outer mutation tasks; every cargo-mutants execution also receives
-an explicit inner `--jobs 1` limit.
+an explicit inner `--jobs 1` limit and an explicit 120-second test timeout.
 
 ## Output, Interruption, and Exit Status
 

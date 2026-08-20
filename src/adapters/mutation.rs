@@ -54,7 +54,7 @@ pub const PROGRAM: &str = "cargo";
 pub const STABLE_TOOLCHAIN: &str = "1.97.0";
 
 /// The explicit per-mutant test budget proven by the Stage 0 fixture.
-pub const MUTANT_TIMEOUT_SECONDS: u16 = 60;
+pub const MUTANT_TIMEOUT_SECONDS: u16 = 120;
 
 /// The fixed cargo-mutants concurrency inside each scheduled mutation task.
 const INNER_JOB_LIMIT: &str = "1";
@@ -8205,7 +8205,7 @@ mod tests {
                         "--test-tool".to_owned(),
                         "nextest".to_owned(),
                         "--timeout".to_owned(),
-                        "60".to_owned(),
+                        "120".to_owned(),
                         "--output".to_owned(),
                         format!("{root}/output"),
                         "--file".to_owned(),
@@ -8281,7 +8281,7 @@ mod tests {
                     "--test-tool".to_owned(),
                     "nextest".to_owned(),
                     "--timeout".to_owned(),
-                    "60".to_owned(),
+                    "120".to_owned(),
                     "--output".to_owned(),
                     format!("{root}/output"),
                     "--file".to_owned(),
@@ -10692,7 +10692,7 @@ mod proptests {
                 let observed = execution_request_at(&workspace).map(|request| {
                     let has_timeout = request.arguments.windows(2).any(|pair| {
                         pair.first().map(String::as_str) == Some("--timeout")
-                            && pair.get(1).map(String::as_str) == Some("60")
+                            && pair.get(1).map(String::as_str) == Some("120")
                     });
                     (request.directory, has_timeout)
                 });
