@@ -2153,12 +2153,18 @@ mod tests {
 
     mod run {
         use super::super::{CoverageExecution, CoverageRunner};
+        use super::coverage_execution::task_runner_scenario_matrix;
         use super::{plan, task};
         use crate::failure::FailureClass;
         use crate::model::repository::ObjectId;
         use crate::process::{Cancellation, ProcessExecutor};
         use crate::scheduler::{RunnerFailure, TaskRunner};
         use std::collections::BTreeMap;
+
+        #[test]
+        fn preserves_every_terminal_scenario() {
+            assert_eq!(task_runner_scenario_matrix(false), 7);
+        }
 
         #[test]
         fn refuses_a_task_without_an_execution_input() {
@@ -2497,7 +2503,7 @@ mod tests {
         }
     }
 
-    mod coverage_execution {
+    pub(in crate::adapters::coverage) mod coverage_execution {
         use super::super::{
             Context, CoverageExecution, CoverageFixtureExecutor, CoverageRunner, Error, TaskReport,
         };
@@ -2762,6 +2768,28 @@ mod tests {
         fn long_root() -> AbsolutePath {
             let relative = "a/".repeat(2045);
             absolute(format!("/{}", relative.trim_end_matches('/')))
+        }
+
+        /// Replays every task-runner terminal scenario in either generated
+        /// order without replacing the production-shaped fixtures.
+        pub(in crate::adapters::coverage) fn task_runner_scenario_matrix(reverse: bool) -> usize {
+            let mut scenarios: [fn(); 7] = [
+                production_runner_retains_a_successful_report,
+                production_runner_translates_a_failed_child,
+                production_runner_translates_a_post_child_refusal,
+                production_runner_retains_a_pre_child_refusal,
+                production_runner_refuses_a_task_without_execution_input,
+                production_runner_retains_cancellation,
+                production_runner_refuses_a_poisoned_report_lock,
+            ];
+            if reverse {
+                scenarios.reverse();
+            }
+            let total = scenarios.len();
+            for scenario in scenarios {
+                scenario();
+            }
+            total
         }
 
         #[test]
@@ -3622,6 +3650,22 @@ mod proptests {
             #[test]
             fn preserves_every_scenario_in_each_generated_order(reverse in any::<bool>()) {
                 prop_assert_eq!(scenario_matrix(reverse), 9);
+            }
+        }
+    }
+
+    /// The task-runner `run` contract over every terminal scenario.
+    mod run {
+        use super::super::tests::coverage_execution::task_runner_scenario_matrix;
+        use proptest::prelude::{any, prop_assert_eq, proptest};
+        use proptest::test_runner::Config;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(4))]
+
+            #[test]
+            fn preserves_every_scenario_in_each_generated_order(reverse in any::<bool>()) {
+                prop_assert_eq!(task_runner_scenario_matrix(reverse), 7);
             }
         }
     }
