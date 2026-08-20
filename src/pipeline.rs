@@ -4667,6 +4667,7 @@ fn inventory_request(
     let arguments = vec![
         "nextest".to_owned(),
         "list".to_owned(),
+        "--workspace".to_owned(),
         "--message-format".to_owned(),
         "json".to_owned(),
         "--ignore-default-filter".to_owned(),
@@ -7207,12 +7208,13 @@ mod tests {
     mod coverage_tool_versions {
         use super::super::{
             Error, PrePlanCancellation, PrePlanCancellationCause, PrimaryFailure, Request,
-            RunFailure, before_report, before_report_probe, build_configuration, configurations,
-            exact_tool_probe, exact_tool_versions, inventory, mutation_tool_versions,
+            RunFailure, before_report, before_report_probe, build_configuration,
+            completed_probe_with_capture_environment, configurations, exact_tool_probe,
+            exact_tool_versions, inventory_request, mutation_tool_versions,
             nextest_configuration_error, preflight_tool_versions, probe_with_capture,
         };
         use crate::cli::Mode;
-        use crate::model::repository::{AbsolutePath, ToolName, ToolProbe, ToolVersions};
+        use crate::model::repository::{AbsolutePath, ToolName, ToolProbe};
         use crate::model::task::{Capture, JobLimit, Observation};
         use crate::process::{
             CancellableChildExecution, Cancellation, CancellationSnapshot, ChildExecution,
@@ -7417,22 +7419,6 @@ mod tests {
                 detail,
                 "could not prepare isolated nextest configuration: injected refusal"
             );
-        }
-
-        /// The exact stable probes required by inventory acquisition.
-        fn inventory_versions() -> ToolVersions {
-            ToolVersions::from_probes(vec![
-                ToolProbe::parse(ToolName::Cargo, "cargo 1.97.0 (c980f4866 2026-06-30)")
-                    .expect("the Cargo probe must parse"),
-                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
-                    .expect("the compiler probe must parse"),
-                ToolProbe::parse(
-                    ToolName::CargoNextest,
-                    "cargo-nextest 0.9.122 (14513ce84 2026-01-14)",
-                )
-                .expect("the runner probe must parse"),
-            ])
-            .expect("the inventory tool table must build")
         }
 
         #[test]
@@ -7996,7 +7982,7 @@ mod tests {
                 ),
                 (
                     ProbeFamily::StructuredInventory,
-                    "cargo nextest list --message-format json --ignore-default-filter --config-file /owned/rust-test-isolator-nextest.toml --target-dir /owned/inventory --target x86_64-unknown-linux-gnu --cargo-profile test --locked",
+                    "cargo nextest list --workspace --message-format json --ignore-default-filter --config-file /owned/rust-test-isolator-nextest.toml --target-dir /owned/inventory --target x86_64-unknown-linux-gnu --cargo-profile test --locked",
                 ),
             ];
 
@@ -8034,15 +8020,29 @@ mod tests {
                         )
                         .map(|_configurations| ())
                     }
-                    ProbeFamily::StructuredInventory => inventory(
-                        &executor,
-                        &directory,
-                        &owned,
-                        &inventory_versions(),
-                        &super::super::fixture_build_configuration(),
-                        &cancellation,
-                    )
-                    .map(|_inventory| ()),
+                    ProbeFamily::StructuredInventory => {
+                        let ChildRequest {
+                            program,
+                            arguments,
+                            directory: request_directory,
+                            environment,
+                            stdout_capture,
+                        } = inventory_request(
+                            &directory,
+                            &owned,
+                            &super::super::fixture_build_configuration(),
+                        );
+                        completed_probe_with_capture_environment(
+                            &executor,
+                            &request_directory,
+                            &program,
+                            arguments,
+                            environment,
+                            stdout_capture,
+                            &cancellation,
+                        )
+                        .map(|_probe| ())
+                    }
                 };
 
                 let failure = pre_plan(result.expect_err("pre-requested probes must refuse"));
