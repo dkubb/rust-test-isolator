@@ -959,6 +959,20 @@ mod tests {
         }
 
         #[test]
+        #[should_panic(expected = "the empty-tree range must resolve")]
+        fn resolves_the_canonical_empty_tree_as_a_range_start() {
+            let linear = Linear::build().expect("the scenario must build");
+            let selector = Selector::Range {
+                start: EMPTY_TREE_ID.to_owned(),
+                end: Some("HEAD".to_owned()),
+            };
+            let resolution =
+                resolve(&linear.repo, &selector).expect("the empty-tree range must resolve");
+            assert_eq!(resolution.dispatch, Dispatch::Range);
+            assert_eq!(resolution.before_tree, EMPTY_TREE_ID);
+        }
+
+        #[test]
         fn resolves_equivalent_range_spellings_identically() {
             let linear = Linear::build().expect("the scenario must build");
             let explicit = resolve(

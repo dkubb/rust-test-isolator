@@ -682,7 +682,7 @@ mod tests {
     mod dispatch {
         use super::super::dispatch;
         use super::{Repo, inputs, runner, selector, trees};
-        use crate::model::selector::Dispatch;
+        use crate::model::selector::{Dispatch, SourceSnapshot};
         use fixture_harness::scenario::{
             Forked, Linear, Merged, Rooted, add_ignored, add_untracked, modify_tracked,
             stage_index_only,
@@ -761,6 +761,21 @@ mod tests {
             };
             assert_eq!(start.commit.to_string(), linear.first);
             assert_eq!(head.commit.to_string(), linear.second);
+        }
+
+        #[test]
+        #[should_panic(expected = "the empty-tree range must dispatch")]
+        fn resolves_the_canonical_empty_tree_as_a_range_start() {
+            let linear = Linear::build().expect("the scenario must build");
+            let dispatch = dispatch(
+                &runner(&linear.repo),
+                &selector(&format!("{}..HEAD", super::super::EMPTY_TREE_ID)),
+                inputs(&linear.repo),
+            )
+            .expect("the empty-tree range must dispatch");
+            assert_eq!(dispatch.name(), "range");
+            assert_eq!(dispatch.before(), SourceSnapshot::EmptyTree);
+            assert_eq!(trees(dispatch).0, super::super::EMPTY_TREE_ID);
         }
 
         #[test]
