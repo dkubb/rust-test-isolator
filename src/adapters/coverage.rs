@@ -1160,6 +1160,34 @@ mod tests {
         .expect("the coverage context must build")
     }
 
+    /// The `From` contracts for typed child and selection refusals.
+    mod from {
+        use super::super::Error;
+        use crate::contracts::selection;
+        use crate::process::Error as ProcessError;
+
+        #[test]
+        fn retains_each_typed_source() {
+            let process = ProcessError::Spawn {
+                command: "cargo llvm-cov".to_owned(),
+                detail: "injected".to_owned(),
+            };
+            let selection = selection::Error::Projection {
+                missing: vec!["alpha::tests::unit".to_owned()],
+                extra: vec!["alpha::tests::foreign".to_owned()],
+            };
+
+            assert_eq!(
+                Error::from(process.clone()),
+                Error::Child { source: process }
+            );
+            assert_eq!(
+                Error::from(selection.clone()),
+                Error::Selection { source: selection }
+            );
+        }
+    }
+
     /// The exact request expected for one class's selected test.
     fn expected_request(owned: &Context, test_name: &str) -> ChildRequest {
         ChildRequest {
@@ -3491,6 +3519,44 @@ mod tests {
     reason = "property tests fail by panicking; the harness reports the message"
 )]
 mod proptests {
+    /// The `From` contracts for generated typed refusals.
+    mod from {
+        use super::super::Error;
+        use crate::contracts::selection;
+        use crate::process::Error as ProcessError;
+        use proptest::prelude::{prop_assert_eq, proptest};
+        use proptest::string::string_regex;
+
+        proptest! {
+            #[test]
+            fn retains_every_generated_typed_source(
+                command in string_regex("[a-z][a-z0-9 -]{0,31}")
+                    .expect("the command pattern must compile"),
+                detail in string_regex("[a-z][a-z0-9 -]{0,31}")
+                    .expect("the detail pattern must compile"),
+                missing in string_regex("[a-z][a-z0-9_:]{0,31}")
+                    .expect("the missing-test pattern must compile"),
+                extra in string_regex("[a-z][a-z0-9_:]{0,31}")
+                    .expect("the extra-test pattern must compile"),
+            ) {
+                let process = ProcessError::Spawn { command, detail };
+                let selection = selection::Error::Projection {
+                    missing: vec![missing],
+                    extra: vec![extra],
+                };
+
+                prop_assert_eq!(
+                    Error::from(process.clone()),
+                    Error::Child { source: process },
+                );
+                prop_assert_eq!(
+                    Error::from(selection.clone()),
+                    Error::Selection { source: selection },
+                );
+            }
+        }
+    }
+
     /// The `run_arguments` contract.
     mod run_arguments {
         use super::super::run_arguments;
