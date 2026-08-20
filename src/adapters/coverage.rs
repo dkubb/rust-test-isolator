@@ -945,7 +945,7 @@ pub enum Run {
 /// selection cannot be projected, a child cannot run, or the run
 /// exits without writing an export.
 #[inline]
-pub fn run(
+pub fn execute_task(
     executor: &dyn Executor,
     context: &Context,
     task: &Task,
@@ -1066,7 +1066,7 @@ pub(crate) fn verified_run(
         observation,
         report,
         export: document,
-    } = run(executor, context, task, cancellation)?
+    } = execute_task(executor, context, task, cancellation)?
     else {
         return Ok(TaskResult::Withheld {
             reason: Withheld::Cancelled,
@@ -1597,8 +1597,8 @@ mod tests {
         }
     }
 
-    mod run {
-        use super::super::{Error, Run, run, run_with};
+    pub(in crate::adapters::coverage) mod execute_task {
+        use super::super::{Error, Run, execute_task, run_with};
         use super::{
             Cancelling, Failing, Fixed, context, expected_request, foreign_task, observation,
             succeeding, task,
@@ -1611,6 +1611,34 @@ mod tests {
         use core::num::NonZeroU8;
         use std::fs;
         use tempfile::tempdir;
+
+        /// Replays every execute-task scenario in either generated order.
+        pub(in crate::adapters::coverage) fn scenario_matrix(reverse: bool) -> usize {
+            let mut scenarios: [fn(); 9] = [
+                preserves_the_exact_unit_command_observation_and_export,
+                preserves_the_exact_property_command_observation_and_export,
+                refuses_success_without_the_expected_report,
+                preserves_failed_child_command_and_diagnostics,
+                withholds_a_cancelled_run_before_starting_a_child,
+                refuses_a_non_coverage_task_before_artifact_creation,
+                refuses_an_uncreatable_artifact_directory,
+                retains_a_child_execution_refusal,
+                withholds_an_admitted_child_cancelled_after_constructive_reap,
+            ];
+            if reverse {
+                scenarios.reverse();
+            }
+            let total = scenarios.len();
+            for scenario in scenarios {
+                scenario();
+            }
+            total
+        }
+
+        #[test]
+        fn replays_every_scenario_in_reverse_order() {
+            assert_eq!(scenario_matrix(true), 9);
+        }
 
         #[test]
         fn preserves_the_exact_unit_command_observation_and_export() {
@@ -1626,7 +1654,7 @@ mod tests {
                 export: export.to_owned(),
             };
 
-            let outcome = run(&executor, &owned, &task(true), &Cancellation::new())
+            let outcome = execute_task(&executor, &owned, &task(true), &Cancellation::new())
                 .expect("the coverage run must complete");
 
             assert_eq!(executor.requests.borrow().as_slice(), [expected_request]);
@@ -1651,7 +1679,7 @@ mod tests {
                 export: export.to_owned(),
             };
 
-            let outcome = run(&executor, &owned, &task(false), &Cancellation::new())
+            let outcome = execute_task(&executor, &owned, &task(false), &Cancellation::new())
                 .expect("the coverage run must complete");
 
             assert_eq!(executor.requests.borrow().as_slice(), [expected_request]);
@@ -1672,7 +1700,7 @@ mod tests {
             };
             let report = owned.report_path();
 
-            let error = run(&executor, &owned, &task(true), &Cancellation::new())
+            let error = execute_task(&executor, &owned, &task(true), &Cancellation::new())
                 .expect_err("a missing report must refuse the run");
             let detail = fs::read_to_string(&report)
                 .expect_err("the report must still be absent")
@@ -1719,7 +1747,7 @@ mod tests {
                 observation: Box::new(observation()),
             };
 
-            let error = run(&executor, &owned, &task(true), &Cancellation::new())
+            let error = execute_task(&executor, &owned, &task(true), &Cancellation::new())
                 .expect_err("a failed child must refuse the run");
 
             assert_eq!(executor.requests.borrow().as_slice(), [expected_request]);
@@ -1734,7 +1762,7 @@ mod tests {
             let cancellation = Cancellation::new();
             cancellation.request();
 
-            let outcome = run(&executor, &owned, &task(true), &cancellation)
+            let outcome = execute_task(&executor, &owned, &task(true), &cancellation)
                 .expect("a cancelled run reports itself");
 
             assert_eq!(executor.requests.borrow().len(), 0);
@@ -1755,7 +1783,7 @@ mod tests {
             let root = tempdir().expect("the temporary root must build");
             let owned = context(root.path().join("foreign"));
 
-            let error = run(&Failing, &owned, &foreign_task(), &Cancellation::new())
+            let error = execute_task(&Failing, &owned, &foreign_task(), &Cancellation::new())
                 .expect_err("a non-coverage task must refuse");
 
             assert!(matches!(error, Error::ForeignScope { .. }));
@@ -1769,7 +1797,7 @@ mod tests {
             fs::write(&blocked, "not a directory").expect("the blocking file must be written");
             let owned = context(blocked);
 
-            let error = run(&Failing, &owned, &task(true), &Cancellation::new())
+            let error = execute_task(&Failing, &owned, &task(true), &Cancellation::new())
                 .expect_err("an uncreatable artifact directory must refuse");
 
             assert!(matches!(error, Error::Directory { .. }));
@@ -1780,7 +1808,7 @@ mod tests {
             let root = tempdir().expect("the temporary root must build");
             let owned = context(root.path().join("child"));
 
-            let error = run(&Failing, &owned, &task(true), &Cancellation::new())
+            let error = execute_task(&Failing, &owned, &task(true), &Cancellation::new())
                 .expect_err("a child execution refusal must propagate");
 
             assert!(matches!(error, Error::Child { .. }));
@@ -2123,7 +2151,7 @@ mod tests {
         }
     }
 
-    mod task_runner_run {
+    mod run {
         use super::super::{CoverageExecution, CoverageRunner};
         use super::{plan, task};
         use crate::failure::FailureClass;
@@ -2159,7 +2187,7 @@ mod tests {
         clippy::panic,
         reason = "let-else destructuring in tests refuses with a panic by design"
     )]
-    mod verified_run {
+    pub(in crate::adapters::coverage) mod verified_run {
         use super::super::{Error, TaskResult, verified_run};
         use super::{Failing, context, observation, plan, succeeding};
         use crate::coverage::{Error as CoverageError, TargetSpan};
@@ -2178,6 +2206,31 @@ mod tests {
             "regions":[[1,1,1,33,1,0,0,0]]}],"totals":{}}],
             "type":"llvm.coverage.json.export","version":"3.1.0",
             "cargo_llvm_cov":{}}"#;
+
+        /// Replays every verified-run scenario from a generated starting
+        /// position while preserving the complete scenario set.
+        pub(in crate::adapters::coverage) fn scenario_matrix(reverse: bool) -> usize {
+            let mut scenarios: [fn(); 5] = [
+                retains_an_execution_refusal,
+                preserves_one_child_through_one_source_level_verdict,
+                preserves_the_observation_when_attribution_refuses,
+                retains_a_parse_refusal,
+                retains_prestart_cancellation,
+            ];
+            if reverse {
+                scenarios.reverse();
+            }
+            let total = scenarios.len();
+            for scenario in scenarios {
+                scenario();
+            }
+            total
+        }
+
+        #[test]
+        fn replays_every_scenario_in_reverse_order() {
+            assert_eq!(scenario_matrix(true), 5);
+        }
 
         #[test]
         fn retains_an_execution_refusal() {
@@ -3553,6 +3606,38 @@ mod proptests {
                     Error::from(selection.clone()),
                     Error::Selection { source: selection },
                 );
+            }
+        }
+    }
+
+    /// The `execute_task` contract over every terminal scenario.
+    mod execute_task {
+        use super::super::tests::execute_task::scenario_matrix;
+        use proptest::prelude::{any, prop_assert_eq, proptest};
+        use proptest::test_runner::Config;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(4))]
+
+            #[test]
+            fn preserves_every_scenario_in_each_generated_order(reverse in any::<bool>()) {
+                prop_assert_eq!(scenario_matrix(reverse), 9);
+            }
+        }
+    }
+
+    /// The `verified_run` contract over every terminal scenario.
+    mod verified_run {
+        use super::super::tests::verified_run::scenario_matrix;
+        use proptest::prelude::{any, prop_assert_eq, proptest};
+        use proptest::test_runner::Config;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(4))]
+
+            #[test]
+            fn preserves_every_scenario_in_each_generated_order(reverse in any::<bool>()) {
+                prop_assert_eq!(scenario_matrix(reverse), 5);
             }
         }
     }
