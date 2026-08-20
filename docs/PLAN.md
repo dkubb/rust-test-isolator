@@ -49,15 +49,17 @@ subject or a passing unit test.
 | 5 | Delivered | Default-mode planning, execution, scheduling, exact common tool pins, effective Cargo configuration, nextest confinement, structured run-result parsing, and V8 terminal evidence are implemented and tested. |
 | 6 | Delivered | Coverage execution, exact common and mode-specific pins, verdicts, preserved setup and collection refusals, and additive postflight evidence are implemented and tested. |
 | 7 | Delivered | Mutation execution, exact common and mode-specific pins, verdicts, preserved collection refusals, and additive postflight evidence are implemented and tested. |
-| 8 | Verification | Self-dogfood, consumer comparisons, exact compatibility enforcement, artifact confinement, and terminal-evidence reconciliation are implemented; the clean full gate and all three exact-head modes pass, and a fresh independent audit remains before completion is reclaimed. |
+| 8 | Delivered | Self-dogfood, consumer comparisons, exact compatibility enforcement, artifact confinement, and terminal-evidence reconciliation are implemented; the clean full gate and all three exact-head modes pass, and a fresh independent audit found no remaining acceptance gap. |
 
-Verification checkpoint: on 2026-08-19, `just ci` passed from clean `main` at
-`7de76a5`. That gate proves formatting, linting, tests, doctests, zero-uncovered
-library coverage, dependency policy, documentation checks, and cleanliness.
-Exact-head default and coverage self-dogfood then passed with `--jobs 1`; exact-
-head mutation passed all 56 planned tasks. A fresh semantic audit remains the
-final independent check because green mechanics alone do not satisfy the
-Completion Definition.
+Delivery checkpoint: on 2026-08-19, `just ci` passed from clean `main` at
+`19b3231`. The metadata-only rewrap at `275364e` retained the exact gated tree
+`512e8b7`. That gate proves formatting, linting, tests, doctests,
+zero-uncovered library coverage, dependency policy, documentation checks, and
+cleanliness. A fresh independent IDEA-to-ARCHITECTURE-to-PLAN audit at
+`275364e` found no remaining Stage 0 through 8 acceptance gap. The earlier
+`7de76a5` closure replay remains the exact-head witness for all three modes:
+default and coverage ran with `--jobs 1`, and mutation passed all 56 planned
+tasks.
 
 ## Stage 0: Resolve the Constraint Wall
 
@@ -495,15 +497,11 @@ Current dogfood evidence:
   pins, supported report schema, schema-V8 document shapes, stable exit table,
   mode claims, cleanup behavior, and trust boundary.
 
-Next executable sequence:
+Post-delivery sequence:
 
-1. Repeat an independent plan-to-implementation audit. Reclaim Delivered only
-   when that audit finds no unexplained acceptance gap and clean `just ci`
-   still passes.
-2. Repeat the three real self-dogfood modes and one consumer comparison if the
-   independent audit identifies a behavior boundary not exercised by the
-   existing witnesses.
-3. Keep `git-split` gate adoption separate. If it adopts the strict modes,
+1. Repeat the three real self-dogfood modes and one consumer comparison after
+   any future behavior change that is not exercised by the existing witnesses.
+2. Keep `git-split` gate adoption separate. If it adopts the strict modes,
    expand its unit and generated contracts until the recorded 70-task coverage
    and mutation comparisons pass; do not weaken this tool's class-independent
    claims to make adoption easier.
@@ -623,8 +621,9 @@ spike is either ratified or explicitly deferred outside those claims, the full
 gate leaves a clean checkout, and the documentation matches the shipped JSONL
 and CLI compatibility surfaces.
 
-That definition remains pending until a fresh independent
-PLAN-to-implementation audit confirms the reconciled V8 delivery. The clean
+That definition is satisfied. A fresh independent
+IDEA-to-ARCHITECTURE-to-PLAN audit at `275364e` confirmed the reconciled V8
+delivery and found no remaining Stage 0 through 8 acceptance gap. The clean
 full gate and all three exact-head modes pass at the recorded 2026-08-19
-checkpoint. Consumer adoption debt remains outside this repository and does
-not weaken or expand the product claims being repaired here.
+checkpoints. Consumer adoption debt remains outside this repository and does
+not weaken or expand the delivered product claims.
