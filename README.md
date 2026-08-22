@@ -49,6 +49,12 @@ rust-test-isolator HEAD
 # Verify the current commit against its first parent with isolated coverage.
 rust-test-isolator --coverage HEAD^1..HEAD
 
+# Verify one exact current function without inventing a Git change.
+rust-test-isolator --coverage --function evidence::render
+
+# Verify the function only when it also belongs to the selected change.
+rust-test-isolator --coverage --function evidence::render -- HEAD^1..HEAD
+
 # Verify every commit after main through the current HEAD with mutation.
 rust-test-isolator --mutate main..
 
@@ -63,11 +69,22 @@ rust-test-isolator --jobs 1 --fail-fast HEAD
 rust-test-isolator --verbose HEAD
 ```
 
-The selector is required and accepts only `HEAD`, `<start>..<end>`, or
-`<start>..`. An omitted end means `HEAD`; an explicit end must resolve to the
-current `HEAD`; and the start must be a strict ancestor commit or Git's exact
-canonical empty-tree object ID. At a root commit, use `HEAD`; `HEAD^1..HEAD`
-correctly refuses because `HEAD^1` does not exist.
+At least one positional selector or `--function FUNCTION` query is required.
+The selector accepts only `HEAD`, `<start>..<end>`, or `<start>..`. An omitted
+end means `HEAD`; an explicit end must resolve to the current `HEAD`; and the
+start must be a strict ancestor commit or Git's exact canonical empty-tree
+object ID. At a root commit, use `HEAD`; `HEAD^1..HEAD` correctly refuses
+because `HEAD^1` does not exist.
+
+`--function` is repeatable. A short query is one exact owner-qualified current
+function such as `evidence::render`; a fully qualified query is
+`<package>/<kind>:<target>/<function>`, where `kind` is `lib` or `bin`.
+Missing, inactive, unsupported, or ambiguous queries refuse before planning.
+Function-only selection targets the exact current functions. Combining queries
+with a selector computes the intersection; valid queries outside the change are
+recorded as `outside-change`, and an empty intersection succeeds explicitly
+without running a verification task. `--` only separates options from the
+optional positional selector and does not change selection semantics.
 
 `HEAD` means the current change:
 
@@ -151,15 +168,15 @@ After command-line parsing succeeds, standard output is reserved for JSONL.
 Human progress, summaries, skipped-construct diagnostics, and refusal details
 go to standard error.
 
-This release emits JSONL schema version `8`. The schema number, event names,
+This release emits JSONL schema version `9`. The schema number, event names,
 field meanings, and exit-status table are compatibility surface. Consumers
 must inspect `schema_version` and reject any version they do not implement;
 they must not guess that a newer document preserves an older meaning. Schema
-V8 has two document shapes: planned reports contain `task_observation` events
+V9 has two document shapes: planned reports contain `task_observation` events
 followed by `run_summary`, while a source-proven refusal before planning emits
 one `invocation_failure` event.
 
-Every planned V8 event retains V5's `cargo_execution_inputs`: independent
+Every planned V9 event retains V5's `cargo_execution_inputs`: independent
 non-secret fingerprints for the complete captured Cargo configuration graph,
 selected workspace lock state and bytes, and inherited child environment after
 the mandatory scrub policy. Those identities contribute to `run_id`. Raw
@@ -171,7 +188,7 @@ followed by one canonical `run_summary`. A setup refusal that has no child
 observation uses `refused`; it does not fabricate empty output. A later report-
 collection refusal preserves the exact task outcomes already collected.
 
-Every V8 planned-task failure states what was checked and found, embeds its
+Every V9 planned-task failure states what was checked and found, embeds its
 structured function identity and exact contract classes, retains the relevant
 exact tool table, and gives the next useful corrective action. If a child
 reached the process boundary, `command` retains its program and argument
@@ -189,7 +206,14 @@ only after a successful exact-path tree listing proves absence. Completed
 cargo-mutants initial, global, and target listings retain their exact bounded
 artifact through exit, parse, and selection-projection refusals.
 
-The V8 summary retains V4's execution, postflight, cleanup, and termination
+Every planned V9 event also carries one normalized `selection` object. Its
+closed kind is `change`, `functions`, or `changed-functions`; a Git selector
+retains its original spelling and normalized meaning, while every distinct
+function query retains its exact active current target and final `selected` or
+`outside-change` disposition. Query spelling does not change `run_id` after it
+resolves to the same structured target and disposition.
+
+The V9 summary retains V4's execution, postflight, cleanup, and termination
 independently. Execution or report collection can be refused while postflight
 still records stable or refused inputs; cleanup can be removed, retained, or
 unverified without erasing either earlier result. Combined failures remain
@@ -198,16 +222,18 @@ with internal status.
 
 An empty successful production selection emits only an explicit summary saying
 that no function verification ran. A source-proven refusal before a plan exists
-emits one schema-V8 `invocation_failure` instead: it has no fabricated run ID,
+emits one schema-V9 `invocation_failure` instead: it has no fabricated run ID,
 task, outcome, or verdict. It names the exact pre-plan stage; when a child
 completed before a later refusal, it also retains the exact request and bounded
 child result. Metadata, workspace, compiler, exact-tool, and inventory
 projections all preserve that completed evidence. Current-directory and
 invocation-root creation failures emit the same taskless document with an empty
-retained-artifact set because no root existed. Failures before a valid request
-model exists, such as command-line parsing, emit no partial JSONL document.
+retained-artifact set because no root existed. Its `selection` object preserves
+the raw optional selector and function-query list without claiming resolution.
+Failures before a valid request model exists, such as command-line parsing,
+emit no partial JSONL document.
 
-Schema V8 retains every completed child that causally contributed to a later
+Schema V9 retains every completed child that causally contributed to a later
 taskless refusal. An ordinary completed-child refusal carries a non-empty
 `children` array of exact request and bounded-result pairs in issue order; a
 Cargo configuration disagreement therefore keeps both the first target probe
@@ -216,8 +242,8 @@ a non-empty `acquisitions` array. Each acquisition names its path and present-
 or-absent state and contains a non-empty `calls` array: present source has the
 successful exact-path `ls-tree` call followed by `cat-file`, while proven
 absence has only the successful listing. Unobserved seams never fabricate a
-call. V1 through V7 rendering remains byte-compatible; consumers that
-implement only those versions must reject V8.
+call. V1 through V8 rendering remains byte-compatible; consumers that
+implement only those versions must reject V9.
 
 During an active CLI invocation, Ctrl-C requests cooperative interruption.
 Cancellation before admission starts no child. An admitted child is stopped at
@@ -235,7 +261,7 @@ remained stable. Stable nonzero classes are:
 | ---: | --- | --- |
 | 2 | `usage` | invalid command-line value or combination |
 | 3 | `repository` | missing repository, invalid `HEAD`, input drift, or cleanup refusal |
-| 4 | `selector` | invalid, empty, or unsupported Git meaning |
+| 4 | `selector` | invalid, empty, or unsupported selector or function-query syntax |
 | 5 | `discovery` | source read, parse, or range failure; ambiguity; or unsafe historical mapping |
 | 6 | `contract` | missing or colliding test scope |
 | 7 | `verification` | failing test, uncovered item, or disallowed mutant outcome |

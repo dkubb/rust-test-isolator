@@ -127,8 +127,8 @@ fn main() -> ExitCode {
         return ExitCode::from(USAGE_EXIT_CODE);
     };
     let request = Request {
-        selector: Some(cli.selector.clone()),
-        functions: Vec::new(),
+        selector: cli.selector.clone(),
+        functions: cli.functions.clone(),
         mode: cli.mode(),
         jobs: limit,
         fail_fast: cli.fail_fast,

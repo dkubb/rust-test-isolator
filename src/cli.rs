@@ -1,7 +1,8 @@
 //! The command-line surface of ARCHITECTURE Section 3.
 //!
-//! One positional `SELECTOR` is required; its meaning belongs to the
-//! Git adapter, so clap preserves the value without interpreting it.
+//! One positional `SELECTOR`, one or more exact `--function` queries,
+//! or both are required. Selector meaning belongs to the Git adapter,
+//! so clap preserves the value without interpreting it.
 //! `--coverage` and `--mutate` conflict; with neither present the mode
 //! is the default test mode. `--jobs` is a non-zero integer and
 //! `--fail-fast` changes scheduling, not the definition of a passing
@@ -17,7 +18,7 @@
     reason = "items follow the documented command-surface order of ARCHITECTURE Section 3"
 )]
 
-use clap::Parser;
+use clap::{ArgGroup, Parser};
 use core::num::NonZeroUsize;
 
 /// The raw command surface clap collects.
@@ -30,7 +31,16 @@ use core::num::NonZeroUsize;
     reason = "clap flags preserve the documented command surface; mode validation constrains their combinations"
 )]
 #[derive(Debug, Parser)]
-#[command(name = "rust-test-isolator", disable_help_subcommand = true)]
+#[command(
+    name = "rust-test-isolator",
+    disable_help_subcommand = true,
+    group(
+        ArgGroup::new("selection")
+            .required(true)
+            .multiple(true)
+            .args(["selector", "functions"])
+    )
+)]
 pub struct Cli {
     /// Run each applicable test class in a separate isolated coverage
     /// task and require zero uncovered target functions, lines,
@@ -56,10 +66,15 @@ pub struct Cli {
     #[arg(long)]
     pub verbose: bool,
 
-    /// The change selector: `HEAD`, `<start>..<end>`, or `<start>..`.
-    /// Selector meaning belongs to the Git adapter, not the shell.
+    /// One exact current-function projection. Repeat to select more than one
+    /// function; combine with `SELECTOR` to intersect both target sets.
+    #[arg(long = "function", value_name = "FUNCTION")]
+    pub functions: Vec<String>,
+
+    /// An optional change selector: `HEAD`, `<start>..<end>`, or
+    /// `<start>..`. Selector meaning belongs to the Git adapter, not the shell.
     #[arg(value_name = "SELECTOR")]
-    pub selector: String,
+    pub selector: Option<String>,
 }
 
 impl Cli {
@@ -165,16 +180,16 @@ mod tests {
         }
 
         #[test]
-        fn documents_constructive_v8_terminal_reports_after_planning() {
+        fn documents_constructive_v9_terminal_reports_after_planning() {
             let expected = concat!(
-                "This release emits JSONL schema version `8`. The schema number, event names,\n",
+                "This release emits JSONL schema version `9`. The schema number, event names,\n",
                 "field meanings, and exit-status table are compatibility surface. Consumers\n",
                 "must inspect `schema_version` and reject any version they do not implement;\n",
                 "they must not guess that a newer document preserves an older meaning. Schema\n",
-                "V8 has two document shapes: planned reports contain `task_observation` events\n",
+                "V9 has two document shapes: planned reports contain `task_observation` events\n",
                 "followed by `run_summary`, while a source-proven refusal before planning emits\n",
                 "one `invocation_failure` event.\n\n",
-                "Every planned V8 event retains V5's `cargo_execution_inputs`: independent\n",
+                "Every planned V9 event retains V5's `cargo_execution_inputs`: independent\n",
                 "non-secret fingerprints for the complete captured Cargo configuration graph,\n",
                 "selected workspace lock state and bytes, and inherited child environment after\n",
                 "the mandatory scrub policy. Those identities contribute to `run_id`. Raw\n",
@@ -184,7 +199,7 @@ mod tests {
                 "followed by one canonical `run_summary`. A setup refusal that has no child\n",
                 "observation uses `refused`; it does not fabricate empty output. A later report-\n",
                 "collection refusal preserves the exact task outcomes already collected.\n\n",
-                "Every V8 planned-task failure states what was checked and found, embeds its\n",
+                "Every V9 planned-task failure states what was checked and found, embeds its\n",
                 "structured function identity and exact contract classes, retains the relevant\n",
                 "exact tool table, and gives the next useful corrective action. If a child\n",
                 "reached the process boundary, `command` retains its program and argument\n",
@@ -201,7 +216,13 @@ mod tests {
                 "only after a successful exact-path tree listing proves absence. Completed\n",
                 "cargo-mutants initial, global, and target listings retain their exact bounded\n",
                 "artifact through exit, parse, and selection-projection refusals.\n\n",
-                "The V8 summary retains V4's execution, postflight, cleanup, and termination\n",
+                "Every planned V9 event also carries one normalized `selection` object. Its\n",
+                "closed kind is `change`, `functions`, or `changed-functions`; a Git selector\n",
+                "retains its original spelling and normalized meaning, while every distinct\n",
+                "function query retains its exact active current target and final `selected` or\n",
+                "`outside-change` disposition. Query spelling does not change `run_id` after it\n",
+                "resolves to the same structured target and disposition.\n\n",
+                "The V9 summary retains V4's execution, postflight, cleanup, and termination\n",
                 "independently. Execution or report collection can be refused while postflight\n",
                 "still records stable or refused inputs; cleanup can be removed, retained, or\n",
                 "unverified without erasing either earlier result. Combined failures remain\n",
@@ -209,15 +230,17 @@ mod tests {
                 "with internal status.\n\n",
                 "An empty successful production selection emits only an explicit summary saying\n",
                 "that no function verification ran. A source-proven refusal before a plan exists\n",
-                "emits one schema-V8 `invocation_failure` instead: it has no fabricated run ID,\n",
+                "emits one schema-V9 `invocation_failure` instead: it has no fabricated run ID,\n",
                 "task, outcome, or verdict. It names the exact pre-plan stage; when a child\n",
                 "completed before a later refusal, it also retains the exact request and bounded\n",
                 "child result. Metadata, workspace, compiler, exact-tool, and inventory\n",
                 "projections all preserve that completed evidence. Current-directory and\n",
                 "invocation-root creation failures emit the same taskless document with an empty\n",
-                "retained-artifact set because no root existed. Failures before a valid request\n",
-                "model exists, such as command-line parsing, emit no partial JSONL document.\n\n",
-                "Schema V8 retains every completed child that causally contributed to a later\n",
+                "retained-artifact set because no root existed. Its `selection` object preserves\n",
+                "the raw optional selector and function-query list without claiming resolution.\n",
+                "Failures before a valid request model exists, such as command-line parsing,\n",
+                "emit no partial JSONL document.\n\n",
+                "Schema V9 retains every completed child that causally contributed to a later\n",
                 "taskless refusal. An ordinary completed-child refusal carries a non-empty\n",
                 "`children` array of exact request and bounded-result pairs in issue order; a\n",
                 "Cargo configuration disagreement therefore keeps both the first target probe\n",
@@ -226,8 +249,8 @@ mod tests {
                 "or-absent state and contains a non-empty `calls` array: present source has the\n",
                 "successful exact-path `ls-tree` call followed by `cat-file`, while proven\n",
                 "absence has only the successful listing. Unobserved seams never fabricate a\n",
-                "call. V1 through V7 rendering remains byte-compatible; consumers that\n",
-                "implement only those versions must reject V8.\n",
+                "call. V1 through V8 rendering remains byte-compatible; consumers that\n",
+                "implement only those versions must reject V9.\n",
             );
 
             let actual = block_between(
@@ -255,7 +278,10 @@ mod tests {
             let actual = (
                 block_between("invent a direct private-test surface.\n\n", "### Test"),
                 block_between(
-                    "| 4 | `selector` | invalid, empty, or unsupported Git meaning |\n",
+                    concat!(
+                        "| 4 | `selector` | invalid, empty, or unsupported selector or ",
+                        "function-query syntax |\n",
+                    ),
                     "\n| 6 | `contract` |",
                 ),
             );
@@ -359,7 +385,8 @@ mod tests {
         #[test]
         fn accepts_a_bare_selector_with_default_flags() {
             let cli = parse(&["HEAD"]).expect("a bare selector must parse");
-            assert_eq!(cli.selector, "HEAD");
+            assert_eq!(cli.selector.as_deref(), Some("HEAD"));
+            assert!(cli.functions.is_empty());
             assert!(!cli.coverage);
             assert!(!cli.mutate);
             assert!(!cli.fail_fast);
@@ -370,7 +397,46 @@ mod tests {
         #[test]
         fn preserves_a_range_selector_verbatim() {
             let cli = parse(&["main..HEAD"]).expect("a range selector must parse");
-            assert_eq!(cli.selector, "main..HEAD");
+            assert_eq!(cli.selector.as_deref(), Some("main..HEAD"));
+        }
+
+        #[test]
+        fn accepts_repeatable_function_queries_without_a_selector() {
+            let cli = parse(&[
+                "--coverage",
+                "--function",
+                "evidence::render",
+                "--function",
+                "pipeline::run",
+            ])
+            .expect("function-only selection must parse");
+
+            assert_eq!(cli.selector, None);
+            assert_eq!(cli.functions, ["evidence::render", "pipeline::run"]);
+        }
+
+        #[test]
+        fn composes_function_queries_with_a_selector_on_either_side_of_a_delimiter() {
+            let before = parse(&[
+                "--coverage",
+                "--function",
+                "evidence::render",
+                "HEAD^..HEAD",
+            ])
+            .expect("combined selection must parse");
+            let after = parse(&[
+                "--coverage",
+                "--function",
+                "evidence::render",
+                "--",
+                "HEAD^..HEAD",
+            ])
+            .expect("the positional delimiter must be semantically invisible");
+
+            assert_eq!(before.selector, after.selector);
+            assert_eq!(before.functions, after.functions);
+            assert_eq!(before.selector.as_deref(), Some("HEAD^..HEAD"));
+            assert_eq!(before.functions, ["evidence::render"]);
         }
 
         #[test]
@@ -387,8 +453,8 @@ mod tests {
         }
 
         #[test]
-        fn requires_the_selector() {
-            let error = parse(&[]).expect_err("a missing selector must refuse");
+        fn requires_a_selector_or_function_query() {
+            let error = parse(&[]).expect_err("a missing target selection must refuse");
             assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
         }
 
@@ -411,21 +477,23 @@ mod tests {
             let rendered = error.to_string();
             let expected = concat!(
                 "The raw command surface clap collects\n\n",
-                "Usage: rust-test-isolator [OPTIONS] <SELECTOR>\n\n",
+                "Usage: rust-test-isolator [OPTIONS] <SELECTOR|--function <FUNCTION>>\n\n",
                 "Arguments:\n",
-                "  <SELECTOR>  The change selector: `HEAD`, `<start>..<end>`, or ",
+                "  [SELECTOR]  An optional change selector: `HEAD`, `<start>..<end>`, or ",
                 "`<start>..`. Selector meaning belongs to the Git adapter, not the shell\n\n",
                 "Options:\n",
-                "      --coverage   Run each applicable test class in a separate isolated coverage ",
+                "      --coverage             Run each applicable test class in a separate isolated coverage ",
                 "task and require zero uncovered target functions, lines, regions, and branches\n",
-                "      --mutate     Run target-scoped mutation testing in separate ",
+                "      --mutate               Run target-scoped mutation testing in separate ",
                 "applicable-class tasks\n",
-                "      --jobs <N>   Maximum concurrent verification tasks; defaults to the ",
+                "      --jobs <N>             Maximum concurrent verification tasks; defaults to the ",
                 "platform's available CPU count\n",
-                "      --fail-fast  Cancel outstanding tasks after the first failing task\n",
-                "      --verbose    render deterministic skipped-construct diagnostics to ",
+                "      --fail-fast            Cancel outstanding tasks after the first failing task\n",
+                "      --verbose              render deterministic skipped-construct diagnostics to ",
                 "standard error\n",
-                "  -h, --help       Print help\n",
+                "      --function <FUNCTION>  One exact current-function projection. Repeat to ",
+                "select more than one function; combine with `SELECTOR` to intersect both target sets\n",
+                "  -h, --help                 Print help\n",
             );
 
             assert_eq!(

@@ -850,7 +850,7 @@ Failures are classified at minimum as:
 
 - `usage`: invalid CLI combination or value;
 - `repository`: missing repository, invalid `HEAD`, or input-state drift;
-- `selector`: invalid, empty, or unsupported Git meaning;
+- `selector`: invalid, empty, or unsupported selector or function-query syntax;
 - `discovery`: source read or parse failure, impossible hunk range, or
   ambiguous function mapping;
 - `contract`: missing or colliding test scope;
