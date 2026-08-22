@@ -964,10 +964,6 @@ impl TargetSet {
     /// already established one target per structured identity.
     #[inline]
     #[must_use]
-    #[expect(
-        clippy::single_call_fn,
-        reason = "the named constructor records that discovery has already established key uniqueness"
-    )]
     pub(crate) const fn from_keyed(targets: BTreeMap<FunctionKey, TargetFunction>) -> Self {
         Self(targets)
     }
