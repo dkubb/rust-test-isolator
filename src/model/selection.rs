@@ -1,0 +1,412 @@
+//! Exact function-query identity (ARCHITECTURE Section 4.1).
+//!
+//! A query is a checked projection, never canonical function identity. Short
+//! queries retain one exact owner-qualified rendering. Qualified queries add
+//! one exact Cargo target. Resolution later replaces either projection with a
+//! [`crate::model::function::FunctionKey`] before planning can consume it.
+
+#![expect(
+    clippy::implicit_return,
+    reason = "the model uses expression tails for readability"
+)]
+#![expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "items follow the composition order from error to validated query"
+)]
+#![expect(
+    clippy::pattern_type_mismatch,
+    reason = "slice patterns bind by reference; explicit dereference keeps the accepted query text visible"
+)]
+#![expect(
+    clippy::question_mark_used,
+    reason = "fallible query parsing is intentionally expressed with `?` for readability"
+)]
+#![expect(
+    clippy::single_call_fn,
+    reason = "named grammar steps keep target and function projection refusals distinct"
+)]
+
+use crate::model::function::{
+    CargoTarget, Error as FunctionError, Identifier, ModulePath, PackageName, TargetKind,
+    TargetName, TypePath,
+};
+use core::error;
+use core::fmt;
+
+/// One failure while parsing exact function selection.
+#[expect(
+    clippy::error_impl_error,
+    reason = "the repository convention is one error enum named Error per module"
+)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the function-query refusal set is a closed boundary contract"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// A query component was empty.
+    Empty {
+        /// The component that requires content.
+        domain: &'static str,
+    },
+    /// A query component used an unsupported grammar.
+    Malformed {
+        /// The component carrying the grammar.
+        domain: &'static str,
+        /// The exact reason it refused.
+        detail: String,
+    },
+    /// A package, target, module, owner, or item identity was unusable.
+    Identity {
+        /// The identity component being parsed.
+        component: &'static str,
+        /// The exact function-model refusal.
+        source: FunctionError,
+    },
+}
+
+impl fmt::Display for Error {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty { domain } => write!(f, "{domain} must not be empty"),
+            Self::Malformed { domain, detail } => {
+                write!(f, "{domain} is malformed: {detail}")
+            }
+            Self::Identity { component, source } => {
+                write!(f, "function query {component} is unusable: {source}")
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the provided defaults for the remaining methods are correct for this error"
+)]
+impl error::Error for Error {
+    #[inline]
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Self::Identity { source, .. } => Some(source),
+            Self::Empty { .. } | Self::Malformed { .. } => None,
+        }
+    }
+}
+
+/// One exact user-authored current-function projection.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FunctionQuery {
+    /// The exact caller spelling retained for evidence.
+    original: String,
+    /// The optional exact Cargo target qualifier.
+    target: Option<CargoTarget>,
+    /// The exact owner-qualified function projection.
+    projection: String,
+}
+
+impl FunctionQuery {
+    /// Parses one short or Cargo-target-qualified function query.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query is empty or outside the exact grammar
+    /// ratified by IDEA Section 3.
+    #[inline]
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        if text.is_empty() {
+            return Err(Error::Empty {
+                domain: "function query",
+            });
+        }
+        if let Some(control) = text.chars().find(|character| character.is_control()) {
+            return Err(Error::Malformed {
+                domain: "function query",
+                detail: format!("control character {control:?} is not allowed"),
+            });
+        }
+        let parts: Vec<&str> = text.split('/').collect();
+        let (target, projection) = match parts.as_slice() {
+            [projection] => (None, *projection),
+            [package, qualifier, projection] => {
+                (Some(parse_target(package, qualifier)?), *projection)
+            }
+            _ => {
+                return Err(Error::Malformed {
+                    domain: "function query",
+                    detail: "expected FUNCTION or PACKAGE/KIND:TARGET/FUNCTION".to_owned(),
+                });
+            }
+        };
+        parse_projection(projection)?;
+        Ok(Self {
+            original: text.to_owned(),
+            target,
+            projection: projection.to_owned(),
+        })
+    }
+
+    /// The exact caller spelling.
+    #[inline]
+    #[must_use]
+    pub fn original(&self) -> &str {
+        &self.original
+    }
+
+    /// The optional exact Cargo target qualifier.
+    #[inline]
+    #[must_use]
+    pub const fn target(&self) -> Option<&CargoTarget> {
+        self.target.as_ref()
+    }
+
+    /// The exact owner-qualified function projection.
+    #[inline]
+    #[must_use]
+    pub fn projection(&self) -> &str {
+        &self.projection
+    }
+}
+
+/// Parses the exact Cargo target qualifier of one full query.
+fn parse_target(package: &str, qualifier: &str) -> Result<CargoTarget, Error> {
+    let (kind_text, target) = qualifier.split_once(':').ok_or_else(|| Error::Malformed {
+        domain: "function query target",
+        detail: "expected KIND:TARGET".to_owned(),
+    })?;
+    let kind = match kind_text {
+        "lib" => TargetKind::Library,
+        "bin" => TargetKind::Binary,
+        _ => {
+            return Err(Error::Malformed {
+                domain: "function query target kind",
+                detail: format!("{kind_text:?} is not lib or bin"),
+            });
+        }
+    };
+    Ok(CargoTarget {
+        package: PackageName::parse(package).map_err(|source| Error::Identity {
+            component: "package",
+            source,
+        })?,
+        name: TargetName::parse(target).map_err(|source| Error::Identity {
+            component: "target",
+            source,
+        })?,
+        kind,
+    })
+}
+
+/// Proves that one projection can be emitted by `FunctionKey::qualified`.
+fn parse_projection(projection: &str) -> Result<(), Error> {
+    if projection.is_empty() {
+        return Err(Error::Empty {
+            domain: "function query projection",
+        });
+    }
+    match projection.split_once('<') {
+        None => projection
+            .split("::")
+            .try_for_each(|component| identity(Identifier::parse(component), "identifier")),
+        Some((module, owner)) => parse_trait_projection(module, owner),
+    }
+}
+
+/// Proves one module-qualified `<Trait for Type>::method` projection.
+fn parse_trait_projection(module_prefix: &str, owner: &str) -> Result<(), Error> {
+    if !module_prefix.is_empty() {
+        let stripped = module_prefix
+            .strip_suffix("::")
+            .ok_or_else(|| Error::Malformed {
+                domain: "function query projection",
+                detail: "a trait owner follows a module separator".to_owned(),
+            })?;
+        identity(ModulePath::parse(stripped), "module path")?;
+    }
+    let (trait_path, implementation) =
+        owner.split_once(" for ").ok_or_else(|| Error::Malformed {
+            domain: "function query projection",
+            detail: "a trait owner contains ` for `".to_owned(),
+        })?;
+    let (type_path, function) =
+        implementation
+            .split_once(">::")
+            .ok_or_else(|| Error::Malformed {
+                domain: "function query projection",
+                detail: "a trait owner ends with `>::FUNCTION`".to_owned(),
+            })?;
+    identity(TypePath::parse(trait_path), "trait path")?;
+    identity(TypePath::parse(type_path), "type path")?;
+    identity(Identifier::parse(function), "function name")
+}
+
+/// Adapts one exact function-model identity refusal.
+fn identity<Value>(
+    result: Result<Value, FunctionError>,
+    component: &'static str,
+) -> Result<(), Error> {
+    result
+        .map(|_value| ())
+        .map_err(|source| Error::Identity { component, source })
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "tests fail by panicking; the harness reports the message"
+)]
+mod tests {
+    use super::{Error, FunctionQuery};
+    use crate::model::function::TargetKind;
+    use core::error::Error as _;
+
+    mod parse {
+        use super::{Error, FunctionQuery, TargetKind};
+        use core::error::Error as _;
+
+        #[test]
+        fn accepts_an_exact_short_projection() {
+            let query = FunctionQuery::parse("evidence::render")
+                .expect("a supported short projection must parse");
+
+            assert_eq!(query.original(), "evidence::render");
+            assert_eq!(query.projection(), "evidence::render");
+            assert!(query.target().is_none());
+        }
+
+        #[test]
+        fn accepts_an_exact_cargo_target_qualifier() {
+            let text = "rust-test-isolator/bin:rust-test-isolator/evidence::render";
+
+            let query = FunctionQuery::parse(text)
+                .expect("a supported fully qualified projection must parse");
+            let target = query.target().expect("the target qualifier must exist");
+
+            assert_eq!(query.original(), text);
+            assert_eq!(query.projection(), "evidence::render");
+            assert_eq!(target.package.text(), "rust-test-isolator");
+            assert_eq!(target.kind, TargetKind::Binary);
+            assert_eq!(target.name.text(), "rust-test-isolator");
+        }
+
+        #[test]
+        fn accepts_a_trait_owner_projection() {
+            let projection = "model::<Display for FunctionKey>::fmt";
+
+            let query = FunctionQuery::parse(projection)
+                .expect("an exact trait owner projection must parse");
+
+            assert_eq!(query.projection(), projection);
+
+            let root = FunctionQuery::parse("<Display for FunctionKey>::fmt")
+                .expect("a root trait owner projection must parse");
+            assert_eq!(root.projection(), "<Display for FunctionKey>::fmt");
+        }
+
+        #[test]
+        fn refuses_empty_and_non_exact_queries() {
+            for text in [
+                "",
+                "evidence::*",
+                "evidence/render",
+                "package/lib:target",
+                "package/lib/evidence::render",
+                "package/example:target/evidence::render",
+                "package/lib:/evidence::render",
+                "package/:target/evidence::render",
+                "package/lib:target/",
+                "evidence::render\n",
+                "model<Display for FunctionKey>::fmt",
+                "model::<Display FunctionKey>::fmt",
+                "model::<Display for FunctionKey::fmt",
+            ] {
+                assert!(
+                    FunctionQuery::parse(text).is_err(),
+                    "query {text:?} must refuse"
+                );
+            }
+        }
+
+        #[test]
+        fn retains_identity_refusals_as_sources() {
+            for text in [
+                "1package/lib:target/evidence::render",
+                "package/lib:1target/evidence::render",
+                "1model::<Display for FunctionKey>::fmt",
+                "model::<1Display for FunctionKey>::fmt",
+                "model::<Display for 1FunctionKey>::fmt",
+                "model::<Display for FunctionKey>::1fmt",
+            ] {
+                let error = FunctionQuery::parse(text)
+                    .expect_err("an invalid identity component must refuse");
+
+                assert!(matches!(error, Error::Identity { .. }));
+                assert!(error.source().is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_refusals_have_no_nested_source() {
+        let empty = FunctionQuery::parse("").expect_err("an empty query must refuse");
+        let malformed =
+            FunctionQuery::parse("evidence/render").expect_err("a malformed query must refuse");
+        let identity = FunctionQuery::parse("1package/lib:target/evidence::render")
+            .expect_err("an invalid identity must refuse");
+
+        assert!(empty.source().is_none());
+        assert!(malformed.source().is_none());
+        assert!(identity.source().is_some());
+        assert_eq!(empty.to_string(), "function query must not be empty");
+        assert!(malformed.to_string().contains("is malformed"));
+        assert!(identity.to_string().contains("is unusable"));
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "property fixtures fail by panicking; the harness reports the message"
+)]
+mod proptests {
+    use super::FunctionQuery;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn parses_generated_short_projections(
+            module in "[a-z][a-z0-9_]{0,15}",
+            function in "[a-z][a-z0-9_]{0,15}",
+        ) {
+            let text = format!("{module}::{function}");
+
+            let query = FunctionQuery::parse(&text)
+                .expect("a generated exact projection must parse");
+
+            prop_assert_eq!(query.original(), text.as_str());
+            prop_assert_eq!(query.projection(), text.as_str());
+            prop_assert!(query.target().is_none());
+        }
+
+        #[test]
+        fn parses_generated_target_qualified_projections(
+            package in "[a-z][a-z0-9_-]{0,15}",
+            target in "[a-z][a-z0-9_-]{0,15}",
+            module in "[a-z][a-z0-9_]{0,15}",
+            function in "[a-z][a-z0-9_]{0,15}",
+            library in any::<bool>(),
+        ) {
+            let kind = if library { "lib" } else { "bin" };
+            let text = format!(
+                "{package}/{kind}:{target}/{module}::{function}"
+            );
+
+            let query = FunctionQuery::parse(&text)
+                .expect("a generated qualified projection must parse");
+
+            prop_assert_eq!(query.original(), text.as_str());
+            prop_assert_eq!(query.projection(), format!("{module}::{function}"));
+            prop_assert_eq!(query.target().map(|value| value.kind.name()), Some(kind));
+        }
+    }
+}

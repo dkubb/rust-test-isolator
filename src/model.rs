@@ -30,6 +30,11 @@ pub mod digest;
 #[path = "model/selector.rs"]
 pub mod selector;
 
+/// Exact current-function query and target-selection identity
+/// (ARCHITECTURE Section 4.1).
+#[path = "model/selection.rs"]
+pub mod selection;
+
 /// Rust function identity (ARCHITECTURE Section 4.2).
 #[path = "model/function.rs"]
 pub mod function;
