@@ -30,6 +30,7 @@ use crate::model::function::{
     CargoTarget, Error as FunctionError, Identifier, ModulePath, PackageName, TargetKind,
     TargetName, TypePath,
 };
+use alloc::collections::BTreeSet;
 use core::error;
 use core::fmt;
 
@@ -91,6 +92,43 @@ impl error::Error for Error {
             Self::Identity { source, .. } => Some(source),
             Self::Empty { .. } | Self::Malformed { .. } => None,
         }
+    }
+}
+
+/// One non-empty, canonically ordered set of exact function queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionQueries {
+    /// Exact queries in canonical caller-spelling order.
+    queries: Vec<FunctionQuery>,
+}
+
+impl FunctionQueries {
+    /// Parses and canonicalizes one non-empty set of function queries.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no query was supplied or any query is unusable.
+    #[inline]
+    pub fn parse(texts: &[String]) -> Result<Self, Error> {
+        if texts.is_empty() {
+            return Err(Error::Empty {
+                domain: "function queries",
+            });
+        }
+        let queries = texts
+            .iter()
+            .map(|text| FunctionQuery::parse(text))
+            .collect::<Result<BTreeSet<_>, Error>>()?
+            .into_iter()
+            .collect();
+        Ok(Self { queries })
+    }
+
+    /// Every distinct query in canonical caller-spelling order.
+    #[inline]
+    #[must_use]
+    pub fn queries(&self) -> &[FunctionQuery] {
+        &self.queries
     }
 }
 
@@ -256,7 +294,7 @@ fn identity<Value>(
     reason = "tests fail by panicking; the harness reports the message"
 )]
 mod tests {
-    use super::{Error, FunctionQuery};
+    use super::{Error, FunctionQueries, FunctionQuery};
     use crate::model::function::TargetKind;
     use core::error::Error as _;
 
@@ -346,6 +384,47 @@ mod tests {
         }
     }
 
+    mod function_queries_parse {
+        use super::{Error, FunctionQueries};
+
+        #[test]
+        fn requires_at_least_one_query() {
+            assert_eq!(
+                FunctionQueries::parse(&[]),
+                Err(Error::Empty {
+                    domain: "function queries"
+                })
+            );
+        }
+
+        #[test]
+        fn sorts_and_deduplicates_exact_spellings() {
+            let texts = vec![
+                "zeta::run".to_owned(),
+                "alpha::run".to_owned(),
+                "zeta::run".to_owned(),
+            ];
+
+            let queries =
+                FunctionQueries::parse(&texts).expect("a non-empty exact query set must parse");
+            let observed: Vec<&str> = queries
+                .queries()
+                .iter()
+                .map(super::FunctionQuery::original)
+                .collect();
+
+            assert_eq!(observed, ["alpha::run", "zeta::run"]);
+        }
+
+        #[test]
+        fn refuses_one_invalid_member() {
+            let texts = vec!["alpha::run".to_owned(), "alpha::*".to_owned()];
+
+            let _error = FunctionQueries::parse(&texts)
+                .expect_err("one invalid query must refuse the complete set");
+        }
+    }
+
     #[test]
     fn ordinary_refusals_have_no_nested_source() {
         let empty = FunctionQuery::parse("").expect_err("an empty query must refuse");
@@ -369,7 +448,7 @@ mod tests {
     reason = "property fixtures fail by panicking; the harness reports the message"
 )]
 mod proptests {
-    use super::FunctionQuery;
+    use super::{FunctionQueries, FunctionQuery};
     use proptest::prelude::*;
 
     proptest! {
@@ -407,6 +486,24 @@ mod proptests {
             prop_assert_eq!(query.original(), text.as_str());
             prop_assert_eq!(query.projection(), format!("{module}::{function}"));
             prop_assert_eq!(query.target().map(|value| value.kind.name()), Some(kind));
+        }
+
+        #[test]
+        fn query_order_and_duplicates_do_not_change_the_selection(
+            left_name in "[a-z][a-z0-9_]{0,15}",
+            right_name in "[a-z][a-z0-9_]{0,15}",
+        ) {
+            let left = format!("module::{left_name}");
+            let right = format!("module::{right_name}");
+            let first_texts = vec![left.clone(), right.clone(), left.clone()];
+            let second_texts = vec![right, left];
+
+            let first_queries = FunctionQueries::parse(&first_texts)
+                .expect("the first generated query set must parse");
+            let second_queries = FunctionQueries::parse(&second_texts)
+                .expect("the second generated query set must parse");
+
+            prop_assert_eq!(first_queries, second_queries);
         }
     }
 }
