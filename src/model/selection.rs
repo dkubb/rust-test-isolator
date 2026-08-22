@@ -1646,6 +1646,105 @@ mod proptests {
         }
     }
 
+    mod parse_queries {
+        use super::*;
+        use alloc::collections::BTreeSet;
+
+        proptest! {
+            #[test]
+            fn canonicalizes_every_generated_order_and_duplicate(
+                left_name in "[a-z][a-z0-9_]{0,15}",
+                right_name in "[a-z][a-z0-9_]{0,15}",
+            ) {
+                let left = format!("module::{left_name}");
+                let right = format!("module::{right_name}");
+                let first_texts = vec![left.clone(), right.clone(), left.clone()];
+                let second_texts = vec![right, left];
+
+                let first_queries = FunctionQueries::parse_queries(&first_texts)
+                    .expect("the first generated query set must parse");
+                let second_queries = FunctionQueries::parse_queries(&second_texts)
+                    .expect("the second generated query set must parse");
+
+                prop_assert_eq!(first_queries, second_queries);
+            }
+
+            #[test]
+            fn refuses_every_count_above_the_ceiling(extra in MIN_OVERFLOW..=32) {
+                let count = super::super::MAX_FUNCTION_QUERIES.wrapping_add(extra);
+                let texts = vec!["module::run".to_owned(); count];
+
+                let result = FunctionQueries::parse_queries(&texts);
+
+                prop_assert_eq!(
+                    result,
+                    Err(Error::TooMany {
+                        limit: reported_query_limit(super::super::MAX_FUNCTION_QUERIES),
+                        count: reported_size(count),
+                    })
+                );
+            }
+
+            #[test]
+            fn accepts_every_generated_nonempty_set(
+                texts in collection::vec("[a-z][a-z0-9_]{0,15}", 1..=8),
+            ) {
+                let qualified = texts
+                    .iter()
+                    .map(|name| format!("module::{name}"))
+                    .collect::<Vec<_>>();
+                let expected = qualified
+                    .iter()
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>();
+
+                let result = FunctionQueries::parse_queries(&qualified);
+
+                let queries = result.expect("a generated non-empty exact set must parse");
+                let actual = queries
+                    .queries()
+                    .iter()
+                    .map(|query| query.original().to_owned())
+                    .collect::<Vec<_>>();
+                prop_assert_eq!(actual, expected);
+            }
+
+            #[test]
+            fn refuses_the_empty_set(texts in Just(Vec::<String>::new())) {
+                let result = FunctionQueries::parse_queries(&texts);
+
+                prop_assert_eq!(
+                    result,
+                    Err(Error::Empty {
+                        domain: "function queries",
+                    })
+                );
+            }
+
+            #[test]
+            fn retains_every_generated_invalid_member_refusal(
+                name in "[a-z][a-z0-9_]{0,15}",
+            ) {
+                let texts = vec!["module::valid".to_owned(), format!("module::{name}*")];
+
+                let result = FunctionQueries::parse_queries(&texts);
+
+                prop_assert_eq!(
+                    result,
+                    Err(Error::Identity {
+                        component: "identifier",
+                        source: FunctionError::Malformed {
+                            domain: "identifier",
+                            detail: "character '*' is not allowed in an identifier".to_owned(),
+                        },
+                    })
+                );
+            }
+        }
+    }
+
     proptest! {
         #[test]
         fn parses_generated_short_projections(
