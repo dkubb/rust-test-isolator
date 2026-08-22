@@ -1520,8 +1520,10 @@ impl PlanlessFailure {
 pub struct InvocationFailure {
     /// The schema version this evidence is emitted under.
     schema_version: SchemaVersion,
-    /// The caller's exact unnormalized selector input.
-    selector: String,
+    /// The caller's exact optional unnormalized selector input.
+    selector: Option<String>,
+    /// The caller's exact unnormalized function-query inputs.
+    functions: Vec<String>,
     /// The requested verification mode.
     mode: Mode,
     /// The requested outer job bound.
@@ -1540,6 +1542,13 @@ impl InvocationFailure {
     /// Constructs one exact taskless failure at the pipeline boundary.
     #[inline]
     #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "frozen schema fixtures use the selector-only constructor"
+        )
+    )]
     pub(crate) fn new(
         selector: &str,
         mode: Mode,
@@ -1549,9 +1558,39 @@ impl InvocationFailure {
         failure: PlanlessFailure,
         retained_artifacts: Vec<AbsolutePath>,
     ) -> Self {
+        Self::new_selection(
+            Some(selector),
+            &[],
+            mode,
+            jobs,
+            fail_fast,
+            verbose,
+            failure,
+            retained_artifacts,
+        )
+    }
+
+    /// Constructs one taskless failure from the complete raw target request.
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "taskless evidence binds the complete raw request and terminal refusal"
+    )]
+    pub(crate) fn new_selection(
+        selector: Option<&str>,
+        functions: &[String],
+        mode: Mode,
+        jobs: JobLimit,
+        fail_fast: bool,
+        verbose: bool,
+        failure: PlanlessFailure,
+        retained_artifacts: Vec<AbsolutePath>,
+    ) -> Self {
         Self {
             schema_version: SchemaVersion::CURRENT,
-            selector: selector.to_owned(),
+            selector: selector.map(str::to_owned),
+            functions: functions.to_vec(),
             mode,
             jobs,
             fail_fast,
@@ -1606,6 +1645,38 @@ impl InvocationFailure {
     #[inline]
     pub fn event(&self) -> Result<Event, Error> {
         let cause = self.failure.cause();
+        let selection = if self.schema_version >= SchemaVersion::V9 {
+            let kind = match (self.selector.is_some(), self.functions.is_empty()) {
+                (true, true) => "change",
+                (false, false) => "functions",
+                (true, false) => "changed-functions",
+                (false, true) => "missing",
+            };
+            let mut fields = vec![
+                (KnownKey::Kind.into(), Value::Text(kind.to_owned())),
+                (
+                    KnownKey::Queries.into(),
+                    Value::Array(
+                        self.functions
+                            .iter()
+                            .map(|query| Value::Text(query.clone()))
+                            .collect(),
+                    ),
+                ),
+            ];
+            if let Some(selector) = &self.selector {
+                fields.push((KnownKey::Selector.into(), Value::Text(selector.clone())));
+            }
+            (
+                KnownKey::Selection.into(),
+                Value::Object(Object::from_known(fields)),
+            )
+        } else {
+            (
+                KnownKey::Selector.into(),
+                Value::Text(self.selector.clone().unwrap_or_default()),
+            )
+        };
         Ok(Event(Object::from_known(vec![
             (
                 KnownKey::SchemaVersion.into(),
@@ -1616,10 +1687,7 @@ impl InvocationFailure {
                 Value::Text("invocation_failure".to_owned()),
             ),
             (KnownKey::Phase.into(), Value::Text("pre_plan".to_owned())),
-            (
-                KnownKey::Selector.into(),
-                Value::Text(self.selector.clone()),
-            ),
+            selection,
             (
                 KnownKey::Mode.into(),
                 Value::Text(self.mode.name().to_owned()),
@@ -1702,22 +1770,11 @@ pub(crate) enum RunSelection {
         selector: Selector,
     },
     /// Exact active current functions with no Git change.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the next CLI atom wires function-only selection")
-    )]
     Functions {
         /// Every distinct caller query and exact resolution.
         functions: Vec<SelectionFunction>,
     },
     /// Exact active current functions intersected with one Git change.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the next CLI atom wires changed-function selection"
-        )
-    )]
     ChangedFunctions {
         /// The exact validated selector.
         selector: Selector,
@@ -1737,10 +1794,6 @@ impl RunSelection {
     /// Builds function-only evidence from an exact completed selection.
     #[inline]
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the next CLI atom wires function-only selection")
-    )]
     pub(crate) fn functions(selection: &FunctionSelection) -> Self {
         Self::Functions {
             functions: selection_functions(selection),
@@ -1751,13 +1804,6 @@ impl RunSelection {
     /// intersection.
     #[inline]
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the next CLI atom wires changed-function selection"
-        )
-    )]
     pub(crate) fn changed_functions(selector: Selector, selection: &FunctionSelection) -> Self {
         Self::ChangedFunctions {
             selector,
@@ -1779,7 +1825,7 @@ impl RunSelection {
     /// The optional exact Git selector.
     #[inline]
     #[must_use]
-    const fn selector(&self) -> Option<&Selector> {
+    pub(crate) const fn selector(&self) -> Option<&Selector> {
         match self {
             Self::Change { selector } | Self::ChangedFunctions { selector, .. } => Some(selector),
             Self::Functions { .. } => None,
@@ -1793,6 +1839,18 @@ impl RunSelection {
         match self {
             Self::Functions { functions } | Self::ChangedFunctions { functions, .. } => functions,
             Self::Change { .. } => &[],
+        }
+    }
+
+    /// The number of distinct resolved caller queries.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn function_count(&self) -> usize {
+        match self {
+            Self::Functions { functions } | Self::ChangedFunctions { functions, .. } => {
+                functions.len()
+            }
+            Self::Change { .. } => 0,
         }
     }
 
@@ -1819,10 +1877,6 @@ impl RunSelection {
 }
 
 /// Copies one completed function selection into its evidence-owned carrier.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the next CLI atom wires function selection")
-)]
 fn selection_functions(selection: &FunctionSelection) -> Vec<SelectionFunction> {
     selection
         .entries()
@@ -5034,7 +5088,8 @@ mod tests {
                  \"total_bytes\":3,\"truncated\":false}},\"kind\":\"started_and_reaped\",\
                  \"written_bytes\":3}},\"jobs\":4,\"mode\":\"mutation\",\"phase\":\
                  \"pre_plan\",\"retained_artifacts\":[\"/tmp/a\",\"/tmp/z\"],\
-                 \"schema_version\":9,\"selector\":\"HEAD\",\"termination\":\
+                 \"schema_version\":9,\"selection\":{\"kind\":\"change\",\
+                 \"queries\":[],\"selector\":\"HEAD\"},\"termination\":\
                  \"interrupted\",\"verbose\":true}\n"
             );
             for forbidden in [
@@ -5052,6 +5107,48 @@ mod tests {
             ] {
                 assert!(!rendered.contains(forbidden));
             }
+        }
+
+        #[test]
+        fn preserves_changed_and_missing_raw_target_requests_before_planning() {
+            let failure = || {
+                PlanlessFailure::refusal(
+                    PlanlessStage::Selector,
+                    FailureClass::Selector,
+                    "selection refused",
+                )
+            };
+            let jobs = JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid");
+            let query = "pipeline::run".to_owned();
+            let changed = InvocationFailure::new_selection(
+                Some("HEAD"),
+                &[query],
+                Mode::Coverage,
+                jobs,
+                false,
+                false,
+                failure(),
+                Vec::new(),
+            )
+            .render()
+            .expect("the changed-function request must render");
+            let missing = InvocationFailure::new_selection(
+                None,
+                &[],
+                Mode::Test,
+                jobs,
+                false,
+                false,
+                failure(),
+                Vec::new(),
+            )
+            .render()
+            .expect("the missing raw request must render truthfully");
+
+            assert!(changed.contains(
+                "\"selection\":{\"kind\":\"changed-functions\",\"queries\":[\"pipeline::run\"],\"selector\":\"HEAD\"}"
+            ));
+            assert!(missing.contains("\"selection\":{\"kind\":\"missing\",\"queries\":[]}"));
         }
 
         #[test]

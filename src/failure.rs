@@ -55,7 +55,7 @@ pub enum FailureClass {
     Usage,
     /// A missing repository, an invalid `HEAD`, or input-state drift.
     Repository,
-    /// An invalid, empty, or unsupported Git meaning.
+    /// An invalid, empty, or unsupported target-selection meaning.
     Selector,
     /// An unowned hunk, unsupported syntax, or an ambiguous function.
     Discovery,

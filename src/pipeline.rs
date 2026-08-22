@@ -59,6 +59,7 @@ use crate::cargo::{Error as CargoError, ModuleIndex, SourceTarget, configuration
 use crate::cli::Mode;
 use crate::contracts::inventory::{self, TestInventory};
 use crate::contracts::map::{self, ContractMap, map_all};
+use crate::discover::current::{self, intersect_changed, select_current};
 use crate::discover::targets::{self, Configurations, Discovery, Sources as _, discover};
 #[cfg(test)]
 use crate::evidence::GitAcquisitionPresentation;
@@ -66,7 +67,7 @@ use crate::evidence::{
     self, CompletedChildPresentation, GitCallPresentation, GitInvocationPresentation,
     GitProjectionPresentation, GitSourceAcquisitionPresentation, InvocationFailure,
     PlanlessCancellationCause, PlanlessChildStage, PlanlessFailure, PlanlessGitStage,
-    PlanlessStage, Run, RunOptions, RunTermination, SourceAcquisitionPresentation,
+    PlanlessStage, Run, RunOptions, RunSelection, RunTermination, SourceAcquisitionPresentation,
 };
 use crate::failure::{ExitStatus, FailureClass, InputStability};
 use crate::git::blob::{AcquiredSource, AcquiredSourceCalls, AcquiredSources, TreeSources};
@@ -84,6 +85,7 @@ use crate::model::repository::{
     FeatureSelection, ObjectId, Profile, RepositoryPath, RepositorySnapshot, Subdirectory,
     TargetTriple, ToolName, ToolProbe, ToolVersions, Version,
 };
+use crate::model::selection::{self, FunctionQueries, TargetSelection};
 use crate::model::selector::{self, ResolvedChange, Selector};
 use crate::model::task::{
     self, Diagnostic, JobLimit, RunSummary, Task, TaskFailure, TaskId, TaskOutcome, TerminalState,
@@ -619,6 +621,11 @@ impl CompletedChildRefusal {
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
+    /// The combined selector and function-query request was invalid.
+    Selection {
+        /// The underlying selection-model refusal.
+        source: selection::Error,
+    },
     /// The selector text is outside the initial selector language.
     Selector {
         /// The underlying selector failure.
@@ -643,6 +650,11 @@ pub enum Error {
     Discovery {
         /// The underlying discovery failure.
         source: Box<targets::Error>,
+    },
+    /// Current-checkout function inventory or query resolution refused.
+    CurrentDiscovery {
+        /// The underlying current-function refusal.
+        source: Box<current::Error>,
     },
     /// The runner's inventory could not be read.
     Inventory {
@@ -791,6 +803,8 @@ pub struct PrimaryFailure(PrimaryFailureKind);
 /// The closed set of failures that can precede invocation-root cleanup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PrimaryFailureKind {
+    /// The combined target selection was invalid.
+    Selection(selection::Error),
     /// The selector text was invalid.
     Selector(selector::Error),
     /// Repository preflight refused.
@@ -801,6 +815,8 @@ enum PrimaryFailureKind {
     Workspace(metadata::Error),
     /// Changed-function discovery refused.
     Discovery(Box<targets::Error>),
+    /// Current-function discovery refused.
+    CurrentDiscovery(Box<current::Error>),
     /// Runner inventory refused.
     Inventory(inventory::Error),
     /// Contract mapping refused.
@@ -916,11 +932,12 @@ impl Error {
     #[must_use]
     pub const fn class(&self) -> FailureClass {
         match self {
-            Self::Selector { .. } => FailureClass::Selector,
+            Self::Selection { .. } | Self::Selector { .. } => FailureClass::Selector,
             Self::Preflight { source } => source.class(),
             Self::Resolve { source } => source.class(),
             Self::Workspace { source } => source.class(),
             Self::Discovery { source } => source.class(),
+            Self::CurrentDiscovery { source } => source.class(),
             Self::Inventory { source } => source.class(),
             Self::Contracts { source } => source.class(),
             Self::Plan { source } => source.class(),
@@ -971,11 +988,13 @@ impl Error {
             Self::ReportedFailure { failure } => Some(&failure.report),
             Self::ReportedRunFailure { failure } => Some(&failure.report),
             Self::CleanupAfterReportedFailure { failure } => Some(&failure.report),
-            Self::Selector { .. }
+            Self::Selection { .. }
+            | Self::Selector { .. }
             | Self::Preflight { .. }
             | Self::Resolve { .. }
             | Self::Workspace { .. }
             | Self::Discovery { .. }
+            | Self::CurrentDiscovery { .. }
             | Self::Inventory { .. }
             | Self::Contracts { .. }
             | Self::Plan { .. }
@@ -1004,11 +1023,13 @@ impl Error {
     const fn cleanup_failure(&self) -> Option<&CleanupAfterFailure> {
         match self {
             Self::CleanupAfterFailure { failure } => Some(failure),
-            Self::Selector { .. }
+            Self::Selection { .. }
+            | Self::Selector { .. }
             | Self::Preflight { .. }
             | Self::Resolve { .. }
             | Self::Workspace { .. }
             | Self::Discovery { .. }
+            | Self::CurrentDiscovery { .. }
             | Self::Inventory { .. }
             | Self::Contracts { .. }
             | Self::Plan { .. }
@@ -1041,11 +1062,13 @@ impl PrimaryFailure {
     /// Narrows one pre-cleanup pipeline error into the non-recursive carrier.
     fn from_error(error: Error) -> Result<Self, Error> {
         let kind = match error {
+            Error::Selection { source } => PrimaryFailureKind::Selection(source),
             Error::Selector { source } => PrimaryFailureKind::Selector(source),
             Error::Preflight { source } => PrimaryFailureKind::Preflight(source),
             Error::Resolve { source } => PrimaryFailureKind::Resolve(source),
             Error::Workspace { source } => PrimaryFailureKind::Workspace(source),
             Error::Discovery { source } => PrimaryFailureKind::Discovery(source),
+            Error::CurrentDiscovery { source } => PrimaryFailureKind::CurrentDiscovery(source),
             Error::Inventory { source } => PrimaryFailureKind::Inventory(source),
             Error::Contracts { source } => PrimaryFailureKind::Contracts(source),
             Error::Plan { source } => PrimaryFailureKind::Plan(source),
@@ -1084,11 +1107,14 @@ impl PrimaryFailure {
     #[must_use]
     pub const fn class(&self) -> FailureClass {
         match &self.0 {
-            PrimaryFailureKind::Selector(_) => FailureClass::Selector,
+            PrimaryFailureKind::Selection(_) | PrimaryFailureKind::Selector(_) => {
+                FailureClass::Selector
+            }
             PrimaryFailureKind::Preflight(source) => source.class(),
             PrimaryFailureKind::Resolve(source) => source.class(),
             PrimaryFailureKind::Workspace(source) => source.class(),
             PrimaryFailureKind::Discovery(source) => source.class(),
+            PrimaryFailureKind::CurrentDiscovery(source) => source.class(),
             PrimaryFailureKind::Inventory(source) => source.class(),
             PrimaryFailureKind::Contracts(source) => source.class(),
             PrimaryFailureKind::Plan(source) => source.class(),
@@ -1113,11 +1139,13 @@ impl PrimaryFailure {
     pub const fn pre_plan_cancellation(&self) -> Option<&PrePlanCancellation> {
         match &self.0 {
             PrimaryFailureKind::PrePlanCancelled(failure) => Some(failure),
-            PrimaryFailureKind::Selector(_)
+            PrimaryFailureKind::Selection(_)
+            | PrimaryFailureKind::Selector(_)
             | PrimaryFailureKind::Preflight(_)
             | PrimaryFailureKind::Resolve(_)
             | PrimaryFailureKind::Workspace(_)
             | PrimaryFailureKind::Discovery(_)
+            | PrimaryFailureKind::CurrentDiscovery(_)
             | PrimaryFailureKind::Inventory(_)
             | PrimaryFailureKind::Contracts(_)
             | PrimaryFailureKind::Plan(_)
@@ -1141,11 +1169,13 @@ impl PrimaryFailure {
     pub const fn pre_plan_git_cancellation(&self) -> Option<&PrePlanGitCancellation> {
         match &self.0 {
             PrimaryFailureKind::PrePlanGitCancelled(failure) => Some(failure),
-            PrimaryFailureKind::Selector(_)
+            PrimaryFailureKind::Selection(_)
+            | PrimaryFailureKind::Selector(_)
             | PrimaryFailureKind::Preflight(_)
             | PrimaryFailureKind::Resolve(_)
             | PrimaryFailureKind::Workspace(_)
             | PrimaryFailureKind::Discovery(_)
+            | PrimaryFailureKind::CurrentDiscovery(_)
             | PrimaryFailureKind::Inventory(_)
             | PrimaryFailureKind::Contracts(_)
             | PrimaryFailureKind::Plan(_)
@@ -1266,11 +1296,13 @@ impl fmt::Display for PrimaryFailure {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0 {
+            PrimaryFailureKind::Selection(source) => write!(f, "{source}"),
             PrimaryFailureKind::Selector(source) => write!(f, "{source}"),
             PrimaryFailureKind::Preflight(source) => write!(f, "{source}"),
             PrimaryFailureKind::Resolve(source) => write!(f, "{source}"),
             PrimaryFailureKind::Workspace(source) => write!(f, "{source}"),
             PrimaryFailureKind::Discovery(source) => write!(f, "{source}"),
+            PrimaryFailureKind::CurrentDiscovery(source) => write!(f, "{source}"),
             PrimaryFailureKind::Inventory(source) => write!(f, "{source}"),
             PrimaryFailureKind::Contracts(source) => write!(f, "{source}"),
             PrimaryFailureKind::Plan(source) => write!(f, "{source}"),
@@ -1317,11 +1349,13 @@ impl fmt::Display for Error {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Selection { source } => write!(f, "{source}"),
             Self::Selector { source } => write!(f, "{source}"),
             Self::Preflight { source } => write!(f, "{source}"),
             Self::Resolve { source } => write!(f, "{source}"),
             Self::Workspace { source } => write!(f, "{source}"),
             Self::Discovery { source } => write!(f, "{source}"),
+            Self::CurrentDiscovery { source } => write!(f, "{source}"),
             Self::Inventory { source } => write!(f, "{source}"),
             Self::Contracts { source } => write!(f, "{source}"),
             Self::Plan { source } => write!(f, "{source}"),
@@ -1426,11 +1460,13 @@ impl error::Error for Error {
             Self::CleanupAfterReportedFailure { failure } => Some(&failure.primary),
             Self::EvidenceAfterFailure { failure } => Some(&failure.primary),
             Self::CompletedChild { failure } => Some(&failure.primary),
-            Self::Selector { .. }
+            Self::Selection { .. }
+            | Self::Selector { .. }
             | Self::Preflight { .. }
             | Self::Resolve { .. }
             | Self::Workspace { .. }
             | Self::Discovery { .. }
+            | Self::CurrentDiscovery { .. }
             | Self::Inventory { .. }
             | Self::Contracts { .. }
             | Self::Plan { .. }
@@ -1785,8 +1821,10 @@ fn mutation_mode_summary(
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
-    /// The caller's selector text.
-    pub selector: String,
+    /// The caller's optional selector text.
+    pub selector: Option<String>,
+    /// The caller's repeatable exact function queries.
+    pub functions: Vec<String>,
     /// The requested verification mode.
     pub mode: Mode,
     /// The maximum number of outer tasks in flight.
@@ -1966,11 +2004,11 @@ where
     let process_git =
         ProcessRunner::with_artifact_root(directory.to_path_buf(), owned_directory.identity());
     let git = CancellableRunner::new(&process_git, cancellation);
-    let result = Selector::parse(&request.selector)
-        .map_err(selector_error)
+    let result = TargetSelection::parse(request.selector.as_deref(), &request.functions)
+        .map_err(selection_error)
         .map_err(|primary| before_report_refusal(PlanlessStage::Selector, primary))
-        .map(|selector| (initial_executor, selector))
-        .and_then(|(executor, selector)| {
+        .map(|selection| (initial_executor, selection))
+        .and_then(|(executor, selection)| {
             git_stage(
                 PlanlessGitStage::Preflight,
                 &git,
@@ -1978,9 +2016,9 @@ where
                     .map_err(preflight_error)
                     .map_err(RunFailure::from),
             )
-            .map(|root| (executor, selector, root))
+            .map(|root| (executor, selection, root))
         })
-        .and_then(|(executor, selector, root)| {
+        .and_then(|(executor, selection, root)| {
             git_stage(
                 PlanlessGitStage::Preflight,
                 &git,
@@ -1988,9 +2026,9 @@ where
                     .map_err(preflight_error)
                     .map_err(RunFailure::from),
             )
-            .map(|inputs| (executor, selector, root, inputs))
+            .map(|inputs| (executor, selection, root, inputs))
         })
-        .and_then(|(executor, selector, root, inputs)| {
+        .and_then(|(executor, selection, root, inputs)| {
             let owned_root = owned_directory.absolute().clone();
             configuration::InheritedEnvironment::capture(&REMOVED_VARIABLES)
                 .map_err(configuration_snapshot_error)
@@ -2057,7 +2095,7 @@ where
                 .map(|(workspace, cargo_inputs, versions, prepared_owned_root)| {
                     (
                         executor,
-                        selector,
+                        selection,
                         root,
                         workspace,
                         cargo_inputs,
@@ -2068,14 +2106,14 @@ where
                 })
         })
         .and_then(
-            |(executor, selector, root, workspace, cargo_inputs, inputs, versions, owned_root)| {
+            |(executor, selection, root, workspace, cargo_inputs, inputs, versions, owned_root)| {
                 let workspace_path = PathBuf::from(workspace.absolute.to_string());
                 build_configuration(&executor, &workspace_path, cancellation)
                     .map_err(before_report_probe)
                     .map(|configuration| {
                         (
                             executor,
-                            selector,
+                            selection,
                             root,
                             workspace,
                             cargo_inputs,
@@ -2090,7 +2128,7 @@ where
         .and_then(
             |(
                 executor,
-                selector,
+                selection,
                 root,
                 workspace,
                 cargo_inputs,
@@ -2113,7 +2151,7 @@ where
                     .map(|snapshot| {
                         (
                             executor,
-                            selector,
+                            selection,
                             root,
                             workspace,
                             cargo_inputs,
@@ -2128,7 +2166,7 @@ where
         .and_then(
             |(
                 executor,
-                selector,
+                selection,
                 root,
                 workspace,
                 cargo_inputs,
@@ -2137,17 +2175,10 @@ where
                 owned_root,
                 snapshot,
             )| {
-                git_stage(
-                    PlanlessGitStage::Resolve,
-                    &git,
-                    resolved_change(&git, &selector, inputs)
-                        .map_err(resolve_error)
-                        .map_err(RunFailure::from),
-                )
-                .map(|change| {
+                resolve_target_selection(&git, selection, inputs).map(|resolved_selection| {
                     (
                         executor,
-                        selector,
+                        resolved_selection,
                         root,
                         workspace,
                         cargo_inputs,
@@ -2155,7 +2186,6 @@ where
                         versions,
                         owned_root,
                         snapshot,
-                        change,
                     )
                 })
             },
@@ -2163,7 +2193,7 @@ where
         .and_then(
             |(
                 executor,
-                selector,
+                selection,
                 root,
                 workspace,
                 cargo_inputs,
@@ -2171,22 +2201,22 @@ where
                 versions,
                 owned_root,
                 snapshot,
-                change,
             )| {
                 let workspace_path = PathBuf::from(workspace.absolute.to_string());
                 git_stage(
                     PlanlessGitStage::Discovery,
                     &git,
-                    discovered_for_run(
+                    selected_discovery_for_run(
                         &git,
                         &executor,
                         &workspace_path,
                         DiscoveryContext::new(&root, &owned_root, snapshot.build_configuration()),
-                        &change,
+                        inputs.checkout(),
+                        selection,
                         cancellation,
                     ),
                 )
-                .and_then(|discovery| {
+                .and_then(|(discovery, run_selection)| {
                     mode_attempt_for_run(
                         executor,
                         &discovery,
@@ -2203,7 +2233,7 @@ where
                             &cargo_inputs.configuration,
                             &cargo_inputs.environment,
                         );
-                        (selector, discovery, attempt, stability)
+                        (run_selection, discovery, attempt, stability)
                     })
                 })
             },
@@ -2212,12 +2242,12 @@ where
         .map(|finalized| terminalize(finalized, cancellation))
         .and_then(|terminalized| {
             let Terminalized {
-                value: (selector, discovery, attempt, stability),
+                value: (selection, discovery, attempt, stability),
                 cleanup,
                 termination,
             } = terminalized;
             let report = render(
-                &selector,
+                &selection,
                 request,
                 discovery.discovery(),
                 attempt,
@@ -2251,9 +2281,9 @@ fn nextest_configuration_error(source: io::Error) -> RunFailure {
     })
 }
 
-/// Adapts one selector parse failure.
-const fn selector_error(source: selector::Error) -> Error {
-    Error::Selector { source }
+/// Adapts one combined selector/function-query parse failure.
+const fn selection_error(source: selection::Error) -> Error {
+    Error::Selection { source }
 }
 
 /// Adapts one repository snapshot refusal.
@@ -2325,11 +2355,13 @@ fn before_report_child(stage: PlanlessChildStage, failure_source: Error) -> RunF
                 },
             )
         }
-        Error::Selector { .. }
+        Error::Selection { .. }
+        | Error::Selector { .. }
         | Error::Preflight { .. }
         | Error::Resolve { .. }
         | Error::Workspace { .. }
         | Error::Discovery { .. }
+        | Error::CurrentDiscovery { .. }
         | Error::Inventory { .. }
         | Error::Contracts { .. }
         | Error::Plan { .. }
@@ -3417,8 +3449,9 @@ fn before_report(
     failure: &BeforeReportFailure,
     retained: Vec<AbsolutePath>,
 ) -> Result<Report, evidence::Error> {
-    InvocationFailure::new(
-        &request.selector,
+    InvocationFailure::new_selection(
+        request.selector.as_deref(),
+        &request.functions,
         request.mode,
         request.jobs,
         request.fail_fast,
@@ -3541,6 +3574,67 @@ fn cleanup_after_unverified_failure(
     }
 }
 
+/// One validated target selection after any Git selector has resolved.
+enum ResolvedTargetSelection {
+    /// One resolved Git change with no function filter.
+    Change {
+        /// The exact validated selector.
+        selector: Selector,
+        /// The exact normalized change.
+        change: ResolvedChange,
+    },
+    /// Exact current functions with no Git change.
+    Functions {
+        /// The non-empty validated query set.
+        functions: FunctionQueries,
+    },
+    /// Exact current functions intersected with one resolved Git change.
+    ChangedFunctions {
+        /// The exact validated selector.
+        selector: Selector,
+        /// The non-empty validated query set.
+        functions: FunctionQueries,
+        /// The exact normalized change.
+        change: ResolvedChange,
+    },
+}
+
+/// Resolves only the selection shapes that carry a Git selector.
+fn resolve_target_selection(
+    git: &CancellableRunner<'_>,
+    selection: TargetSelection,
+    inputs: RecordedInputs,
+) -> Result<ResolvedTargetSelection, RunFailure> {
+    match selection {
+        TargetSelection::Change { selector } => git_stage(
+            PlanlessGitStage::Resolve,
+            git,
+            resolved_change(git, &selector, inputs)
+                .map_err(resolve_error)
+                .map_err(RunFailure::from),
+        )
+        .map(|change| ResolvedTargetSelection::Change { selector, change }),
+        TargetSelection::Functions { functions } => {
+            Ok(ResolvedTargetSelection::Functions { functions })
+        }
+        TargetSelection::ChangedFunctions {
+            selector,
+            functions,
+        } => git_stage(
+            PlanlessGitStage::Resolve,
+            git,
+            resolved_change(git, &selector, inputs)
+                .map_err(resolve_error)
+                .map_err(RunFailure::from),
+        )
+        .map(|change| ResolvedTargetSelection::ChangedFunctions {
+            selector,
+            functions,
+            change,
+        }),
+    }
+}
+
 /// One discovery result and the exact after snapshot it read.
 #[derive(Debug)]
 struct CapturedDiscovery<'runner> {
@@ -3626,6 +3720,7 @@ fn discovered<'runner>(
 }
 
 /// Acquires discovery while retaining exact metadata and probe source stages.
+#[cfg(test)]
 #[expect(
     clippy::return_and_then,
     reason = "the result chain preserves probe and metadata source boundaries without uncovered propagation branches"
@@ -3643,7 +3738,7 @@ fn discovered_for_run<'runner>(
     })
 }
 
-/// Cargo-owned inputs shared by source-discovery paths.
+/// Cargo-owned inputs shared by current and changed source discovery.
 struct AcquiredDiscoveryInputs {
     /// Every supported production Cargo target in metadata order.
     targets: Vec<SourceTarget>,
@@ -3744,6 +3839,118 @@ fn changed_discovery_from_inputs<'runner>(
         .map_err(before_report_target_projection)
 }
 
+/// Resolves exact current queries from already captured Cargo inputs.
+fn current_functions_from_inputs<'runner>(
+    git: &'runner dyn Runner,
+    tree: ObjectId,
+    targets: &[SourceTarget],
+    configurations: &Configurations,
+    functions: &FunctionQueries,
+) -> Result<
+    (
+        current::CurrentFunctions,
+        current::ResolvedFunctions,
+        TreeSources<'runner>,
+    ),
+    RunFailure,
+> {
+    let snapshot = TreeSources::new(git, tree, tree);
+    let source_refusal = RefCell::new(None);
+    let indexed = ModuleIndex::from_current_acquired_sources(
+        targets.to_vec(),
+        &|path| source_or_record(snapshot.acquire_after(path), &source_refusal),
+        &|package| configurations.get(package),
+    );
+    if let Some(source) = source_refusal.into_inner() {
+        return Err(before_report_current_projection(
+            current::Error::SourceRead { source },
+        ));
+    }
+    let index = indexed.map_err(before_report_module_projection)?;
+    let (current, resolved) = resolve_current_inventory(
+        current::inventory(&index, &snapshot, configurations),
+        functions,
+    )?;
+    Ok((current, resolved, snapshot))
+}
+
+/// Resolves queries only after one current catalog inventories completely.
+fn resolve_current_inventory(
+    inventory: Result<current::CurrentFunctions, current::Error>,
+    functions: &FunctionQueries,
+) -> Result<(current::CurrentFunctions, current::ResolvedFunctions), RunFailure> {
+    let catalog = inventory.map_err(before_report_current_projection)?;
+    let resolved = catalog
+        .resolve(functions)
+        .map_err(before_report_current_projection)?;
+    Ok((catalog, resolved))
+}
+
+/// Acquires one final discovery and its normalized schema-V9 selection.
+fn selected_discovery_for_run<'runner>(
+    git: &'runner dyn Runner,
+    executor: &dyn Executor,
+    directory: &Path,
+    context: DiscoveryContext<'_>,
+    checkout: ObjectId,
+    resolved_selection: ResolvedTargetSelection,
+    cancellation: &Cancellation,
+) -> Result<(CapturedDiscovery<'runner>, RunSelection), RunFailure> {
+    let inputs = acquire_discovery_inputs(executor, directory, context, cancellation)?;
+    match resolved_selection {
+        ResolvedTargetSelection::Change { selector, change } => {
+            changed_discovery_from_inputs(git, &change, &inputs.targets, &inputs.configurations)
+                .map(|captured| (captured, RunSelection::change(selector)))
+        }
+        ResolvedTargetSelection::Functions { functions } => {
+            let (current, resolved, snapshot) = current_functions_from_inputs(
+                git,
+                checkout,
+                &inputs.targets,
+                &inputs.configurations,
+                &functions,
+            )?;
+            let function_selection = select_current(&current, resolved);
+            let evidence = RunSelection::functions(&function_selection);
+            Ok((
+                CapturedDiscovery {
+                    discovery: function_selection.discovery().clone(),
+                    snapshot,
+                },
+                evidence,
+            ))
+        }
+        ResolvedTargetSelection::ChangedFunctions {
+            selector,
+            functions,
+            change,
+        } => {
+            let (_current, resolved, _current_snapshot) = current_functions_from_inputs(
+                git,
+                checkout,
+                &inputs.targets,
+                &inputs.configurations,
+                &functions,
+            )?;
+            let changed = changed_discovery_from_inputs(
+                git,
+                &change,
+                &inputs.targets,
+                &inputs.configurations,
+            )?;
+            let function_selection = intersect_changed(changed.discovery(), resolved);
+            let evidence = RunSelection::changed_functions(selector, &function_selection);
+            Ok((
+                CapturedDiscovery {
+                    discovery: function_selection.discovery().clone(),
+                    snapshot: changed.snapshot,
+                },
+                evidence,
+            ))
+        }
+    }
+}
+
 /// Preserves one module-graph refusal with its path-specific Git acquisition.
 fn before_report_module_projection(source: CargoError) -> RunFailure {
     match source.into_source_projection() {
@@ -3775,9 +3982,28 @@ fn before_report_target_projection(source: targets::Error) -> RunFailure {
     }
 }
 
+/// Preserves one current-function refusal with every causal source acquisition.
+fn before_report_current_projection(source: current::Error) -> RunFailure {
+    match source.into_source_projection() {
+        Ok(projection) => {
+            let (acquisitions, cause) = projection.into_parts();
+            let primary = current_discovery_error(cause);
+            before_report_git_source_projections(&acquisitions, primary, PlanlessStage::Discovery)
+        }
+        Err(ordinary) => before_report_discovery(current_discovery_error(ordinary)),
+    }
+}
+
 /// Adapts one changed-target discovery refusal.
 fn discovery_error(source: targets::Error) -> Error {
     Error::Discovery {
+        source: Box::new(source),
+    }
+}
+
+/// Adapts one current-function inventory or query-resolution refusal.
+fn current_discovery_error(source: current::Error) -> Error {
+    Error::CurrentDiscovery {
         source: Box::new(source),
     }
 }
@@ -5032,7 +5258,7 @@ const fn status_after_termination(status: ExitStatus, termination: RunTerminatio
     reason = "known evidence keys make JSON document composition infallible"
 )]
 fn render(
-    selector: &Selector,
+    selection: &RunSelection,
     request: &Request,
     discovery: &Discovery,
     attempt: ModeAttempt,
@@ -5061,8 +5287,8 @@ fn render(
         |source| ExitStatus::Failed(source.class()),
     );
     let status = status_after_termination(base_status, termination);
-    let mut run_evidence = Run::new(
-        selector.clone(),
+    let mut run_evidence = Run::selected(
+        selection.clone(),
         RunOptions {
             jobs: request.jobs,
             fail_fast: request.fail_fast,
@@ -5087,9 +5313,19 @@ fn render(
     let events = terminal_evidence
         .render()
         .expect("known evidence keys compose an infallible JSON document");
+    let selection_human = match selection.selector() {
+        Some(selector) if selection.function_count() == 0 => {
+            format!("selector {}", selector.original())
+        }
+        Some(selector) => format!(
+            "selector {} intersected with {} function query(s)",
+            selector.original(),
+            selection.function_count()
+        ),
+        None => format!("{} function query(s)", selection.function_count()),
+    };
     let mut human = format!(
-        "{mode_human}rust-test-isolator: selector {} resolved to {count} task(s); verdict {}\n",
-        selector.original(),
+        "{mode_human}rust-test-isolator: {selection_human} resolved to {count} task(s); verdict {}\n",
         verdict.name(),
     );
     if let CleanupEvidence::Removed { path } = cleanup {
@@ -5871,6 +6107,32 @@ mod tests {
         }
     }
 
+    mod resolve_current_inventory {
+        use super::super::{Error, RunFailure, resolve_current_inventory};
+        use crate::discover::current::Error as CurrentError;
+        use crate::model::selection::FunctionQueries;
+
+        #[test]
+        fn retains_an_inventory_refusal_before_query_resolution() {
+            let queries =
+                FunctionQueries::parse(&["double".to_owned()]).expect("the exact query must parse");
+
+            let error = resolve_current_inventory(
+                Err(CurrentError::UnconfiguredPackage {
+                    package: "witness".to_owned(),
+                }),
+                &queries,
+            )
+            .expect_err("an incomplete current catalog must refuse resolution");
+
+            let RunFailure::BeforeReport(failure) = error else {
+                return;
+            };
+            assert!(matches!(failure.primary, Error::CurrentDiscovery { .. }));
+            assert!(failure.primary.to_string().contains("witness"));
+        }
+    }
+
     #[expect(
         clippy::panic,
         reason = "let-else destructuring in strict Git fixtures refuses by panicking"
@@ -5878,9 +6140,9 @@ mod tests {
     mod git_stage {
         use super::super::{
             Error, PrePlanCancellationCause, PrePlanGitCancellation, PrimaryFailure, RunFailure,
-            before_report, before_report_child, before_report_git, before_report_git_completed,
-            before_report_git_completed_with, before_report_git_source_projection,
-            before_report_git_source_projection_with,
+            before_report, before_report_child, before_report_current_projection,
+            before_report_git, before_report_git_completed, before_report_git_completed_with,
+            before_report_git_source_projection, before_report_git_source_projection_with,
             before_report_git_source_projections_projecting,
             before_report_git_source_projections_with, before_report_git_with,
             before_report_module_projection, before_report_refusal,
@@ -5888,6 +6150,7 @@ mod tests {
         };
         use crate::cargo::Error as CargoError;
         use crate::cli::Mode;
+        use crate::discover::current::Error as CurrentError;
         use crate::discover::targets::Error as TargetError;
         use crate::evidence::{
             Error as EvidenceError, InvocationFailure, PlanlessChildStage, PlanlessGitStage,
@@ -5980,7 +6243,8 @@ mod tests {
         /// One stable public request for taskless evidence composition.
         fn request() -> Request {
             Request {
-                selector: "HEAD".to_owned(),
+                selector: Some("HEAD".to_owned()),
+                functions: Vec::new(),
                 mode: Mode::Test,
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
@@ -6649,6 +6913,11 @@ mod tests {
                 "blob".to_owned(),
                 "9999999999999999999999999999999999999999".to_owned(),
             ]);
+            let current_git = successful_with_arguments(vec![
+                "cat-file".to_owned(),
+                "blob".to_owned(),
+                "7777777777777777777777777777777777777777".to_owned(),
+            ]);
             let module = observed_present(path.clone(), "mod broken {".to_owned(), module_git)
                 .refused(CargoError::ModuleGraph {
                     target: "witness/lib".to_owned(),
@@ -6659,6 +6928,14 @@ mod tests {
                     package: "witness".to_owned(),
                 },
             );
+            let current_path =
+                RepositoryPath::parse("src/current.rs").expect("the current path must parse");
+            let current = observed_present(
+                current_path.clone(),
+                "pub fn current() {}".to_owned(),
+                current_git,
+            )
+            .refused(CurrentError::MissingSource { path: current_path });
 
             let module_failure = before_report_module_projection(CargoError::SourceProjection {
                 source: Box::new(module),
@@ -6666,10 +6943,15 @@ mod tests {
             let target_failure = before_report_target_projection(TargetError::SourceProjection {
                 source: Box::new(target),
             });
+            let current_failure =
+                before_report_current_projection(CurrentError::SourceProjection {
+                    source: Box::new(current),
+                });
 
             for (projected, blob) in [
                 (module_failure, "ffffffffffffffffffffffffffffffffffffffff"),
                 (target_failure, "9999999999999999999999999999999999999999"),
+                (current_failure, "7777777777777777777777777777777777777777"),
             ] {
                 let RunFailure::BeforeReport(failure) = projected else {
                     return;
@@ -6863,7 +7145,10 @@ mod tests {
                 .evidence
                 .expect("the frozen V7 source evidence must project");
             let rendered = InvocationFailure::new(
-                &invocation_request.selector,
+                invocation_request
+                    .selector
+                    .as_deref()
+                    .expect("the frozen V7 request must retain its selector"),
                 invocation_request.mode,
                 invocation_request.jobs,
                 invocation_request.fail_fast,
@@ -7678,7 +7963,8 @@ mod tests {
                 };
                 let report = before_report(
                     &Request {
-                        selector: "HEAD".to_owned(),
+                        selector: Some("HEAD".to_owned()),
+                        functions: Vec::new(),
                         mode,
                         jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                         fail_fast: false,
@@ -8355,10 +8641,11 @@ mod tests {
         use super::super::{
             CapturedDiscovery, CleanupEvidence, CleanupRefusal, CleanupRetentionReason,
             DiscoveryContext, DispatchAttempt, Error, ModeAttempt, ModeDispatch,
-            PrePlanCancellationCause, Request, RunControl, RunFailure, before_report,
-            cargo_configuration_inputs, coverage_from_attempt, discovered, discovered_for_run,
-            dispatch_mode, mode_attempt_for_run, mode_summary, prepare_cargo_lockfile, render,
-            verified, verified_coverage, verified_for_run,
+            PrePlanCancellationCause, Request, ResolvedTargetSelection, RunControl, RunFailure,
+            before_report, cargo_configuration_inputs, coverage_from_attempt,
+            current_functions_from_inputs, discovered, discovered_for_run, dispatch_mode,
+            fixture_source_target, mode_attempt_for_run, mode_summary, prepare_cargo_lockfile,
+            render, selected_discovery_for_run, verified, verified_coverage, verified_for_run,
         };
         use super::coverage_dispatch::versions;
         use super::{CORRECT_CHANGE, LIBRARY, MANIFEST, ORIGINAL_BODY};
@@ -8367,8 +8654,10 @@ mod tests {
         use crate::cargo::metadata::Error as MetadataError;
         use crate::cli::Mode;
         use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
+        use crate::discover::current::Error as CurrentError;
+        use crate::discover::targets::Configurations;
         use crate::discover::targets::Error as TargetError;
-        use crate::evidence::RunTermination;
+        use crate::evidence::{RunSelection, RunTermination};
         use crate::failure::{ExitStatus, FailureClass, InputStability};
         use crate::git::command::{
             Completion as GitCompletion, Error as GitError, ProcessRunner, Runner,
@@ -8380,6 +8669,7 @@ mod tests {
             RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolProbe, ToolVersions,
             Version, fixture_cargo_execution_inputs,
         };
+        use crate::model::selection::FunctionQueries;
         use crate::model::selector::Selector;
         use crate::model::task::{Capture, JobLimit, Observation};
         use crate::plan;
@@ -8389,6 +8679,7 @@ mod tests {
             default_execute_cancellable,
         };
         use crate::scheduler::RunnerFailure;
+        use crate::source::config::Configuration;
         use core::num::NonZeroUsize;
         use fixture_harness::scratch::Repo;
         use std::collections::BTreeSet;
@@ -8711,6 +9002,89 @@ mod tests {
             ));
         }
 
+        /// One package-scoped compiler configuration for the fixed current
+        /// source target.
+        fn current_configurations() -> Configurations {
+            let target = fixture_source_target();
+            let configuration = Configuration::new(&["unix"], &[], &[])
+                .expect("the current configuration must build");
+            Configurations::new(vec![(target.target.package, configuration)])
+        }
+
+        #[expect(
+            clippy::panic,
+            reason = "the strict source fixture rejects any foreign refusal shape"
+        )]
+        #[test]
+        fn retains_a_current_source_reader_refusal_before_query_resolution() {
+            let repo = Repo::init().expect("the repository must initialize");
+            repo.write_file("Cargo.toml", MANIFEST)
+                .expect("the manifest must be written");
+            repo.write_file("src/lib.rs", LIBRARY)
+                .expect("the library must be written");
+            repo.commit_all("Add the witness package")
+                .expect("the commit must apply");
+            let git = ProcessRunner::new(repo.path().to_path_buf());
+            let refusing = RefusingSource(&git);
+            let tree = snapshot::checkout(&git).expect("the checkout must resolve");
+            let queries =
+                FunctionQueries::parse(&["double".to_owned()]).expect("the exact query must parse");
+
+            let error = current_functions_from_inputs(
+                &refusing,
+                tree,
+                &[fixture_source_target()],
+                &current_configurations(),
+                &queries,
+            )
+            .expect_err("the source-reader refusal must stop current discovery");
+
+            let RunFailure::BeforeReport(failure) = error else {
+                panic!("the current source-reader refusal must remain taskless")
+            };
+            assert!(matches!(
+                failure.primary,
+                Error::CurrentDiscovery { source }
+                    if matches!(*source, CurrentError::SourceRead { .. })
+            ));
+        }
+
+        #[expect(
+            clippy::panic,
+            reason = "the strict module fixture rejects any foreign refusal shape"
+        )]
+        #[test]
+        fn retains_a_current_module_refusal_before_query_resolution() {
+            let repo = Repo::init().expect("the repository must initialize");
+            repo.write_file("Cargo.toml", MANIFEST)
+                .expect("the manifest must be written");
+            repo.write_file(
+                "src/lib.rs",
+                "#[path = \"missing.rs\"]\nmod missing;\npub fn double(value: i32) -> i32 { value * 2 }\n",
+            )
+            .expect("the library must be written");
+            repo.commit_all("Add the incomplete witness package")
+                .expect("the commit must apply");
+            let git = ProcessRunner::new(repo.path().to_path_buf());
+            let tree = snapshot::checkout(&git).expect("the checkout must resolve");
+            let queries =
+                FunctionQueries::parse(&["double".to_owned()]).expect("the exact query must parse");
+
+            let error = current_functions_from_inputs(
+                &git,
+                tree,
+                &[fixture_source_target()],
+                &current_configurations(),
+                &queries,
+            )
+            .expect_err("the missing module must stop current discovery");
+
+            let RunFailure::BeforeReport(failure) = error else {
+                panic!("the current module refusal must remain taskless")
+            };
+            assert!(matches!(failure.primary, Error::Workspace { .. }));
+        }
+
         #[test]
         fn retains_a_metadata_process_refusal_before_discovery() {
             let repo = Repo::init().expect("the repository must initialize");
@@ -8773,12 +9147,13 @@ mod tests {
             let inputs = snapshot::read(&git).expect("the repository inputs must read");
             let change = resolved_change(&git, &selector, inputs).expect("the change must resolve");
 
-            let error = discovered_for_run(
+            let error = selected_discovery_for_run(
                 &git,
                 &RefusingMetadata,
                 repo.path(),
                 DiscoveryContext::new(&root, &owned, &super::super::fixture_build_configuration()),
-                &change,
+                inputs.checkout(),
+                ResolvedTargetSelection::Change { selector, change },
                 &Cancellation::new(),
             )
             .expect_err("an unstarted metadata child must stop discovery");
@@ -8841,7 +9216,8 @@ mod tests {
         /// Coverage planning options independent of probing or output.
         fn request(mode: Mode) -> Request {
             Request {
-                selector: "HEAD".to_owned(),
+                selector: Some("HEAD".to_owned()),
+                functions: Vec::new(),
                 mode,
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
@@ -9167,7 +9543,7 @@ mod tests {
                 };
 
                 let execution_only = render(
-                    &selector,
+                    &RunSelection::change(selector.clone()),
                     &request(Mode::Coverage),
                     captured.discovery(),
                     refused(),
@@ -9203,7 +9579,7 @@ mod tests {
                     reason: CleanupRetentionReason::Missing,
                 };
                 let combined = render(
-                    &selector,
+                    &RunSelection::change(selector),
                     &request(Mode::Coverage),
                     captured.discovery(),
                     refused(),
@@ -9678,7 +10054,8 @@ fn main() {
 
         fn request() -> Request {
             Request {
-                selector: "HEAD".to_owned(),
+                selector: Some("HEAD".to_owned()),
+                functions: Vec::new(),
                 mode: Mode::Mutation,
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
@@ -10595,7 +10972,8 @@ fn main() {
                 let directory = PathBuf::from(root.to_string());
                 let owned = directory.join("owned");
                 let request = Request {
-                    selector: "HEAD".to_owned(),
+                    selector: Some("HEAD".to_owned()),
+                    functions: Vec::new(),
                     mode: Mode::Test,
                     jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                     fail_fast: false,
@@ -10892,7 +11270,8 @@ fn main() {
                 let directory = PathBuf::from(root.to_string());
                 let owned = directory.join("owned");
                 let request = Request {
-                    selector: "HEAD".to_owned(),
+                    selector: Some("HEAD".to_owned()),
+                    functions: Vec::new(),
                     mode: Mode::Test,
                     jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job is valid"),
                     fail_fast: false,
@@ -11342,6 +11721,38 @@ fn main() {
         \x20   }\n\
         }\n";
 
+    /// A private target whose public contract has an inactive same-key twin
+    /// with a different property-test requirement.
+    const CFG_TWIN_PRIVATE_LIBRARY: &str = "//! Cfg-exclusive private-contract witness.\n\
+        \n\
+        /// Describes the active configuration.\n\
+        #[cfg(feature = \"extra\")]\n\
+        #[must_use]\n\
+        pub fn describe() -> &'static str {\n\
+        \x20   secret()\n\
+        }\n\
+        \n\
+        /// Describes one value only when the default feature is absent.\n\
+        #[cfg(not(feature = \"extra\"))]\n\
+        #[must_use]\n\
+        pub fn describe(value: u64) -> &'static str {\n\
+        \x20   if value == 0 { \"zero\" } else { \"nonzero\" }\n\
+        }\n\
+        \n\
+        fn secret() -> &'static str {\n\
+        \x20   \"active\"\n\
+        }\n\
+        \n\
+        #[cfg(test)]\n\
+        mod tests {\n\
+        \x20   mod describe {\n\
+        \x20       #[test]\n\
+        \x20       fn reports_the_active_configuration() {\n\
+        \x20           assert_eq!(crate::describe(), \"active\");\n\
+        \x20       }\n\
+        \x20   }\n\
+        }\n";
+
     /// The private library's committed body line.
     const PRIVATE_BODY: &str = "\x20   value > 100";
 
@@ -11710,7 +12121,8 @@ fn main() {
                 return;
             };
             let request = Request {
-                selector: "HEAD".to_owned(),
+                selector: Some("HEAD".to_owned()),
+                functions: Vec::new(),
                 mode: Mode::Test,
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
@@ -11743,7 +12155,8 @@ fn main() {
         #[test]
         fn rootless_preflight_refusals_emit_one_taskless_document_without_cleanup() {
             let request = Request {
-                selector: "HEAD".to_owned(),
+                selector: Some("HEAD".to_owned()),
+                functions: Vec::new(),
                 mode: Mode::Test,
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
@@ -11913,7 +12326,8 @@ fn main() {
             };
             let report = before_report(
                 &Request {
-                    selector: "HEAD".to_owned(),
+                    selector: Some("HEAD".to_owned()),
+                    functions: Vec::new(),
                     mode: Mode::Test,
                     jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                     fail_fast: false,
@@ -12149,7 +12563,8 @@ fn main() {
             };
             let report = before_report(
                 &Request {
-                    selector: "HEAD".to_owned(),
+                    selector: Some("HEAD".to_owned()),
+                    functions: Vec::new(),
                     mode: Mode::Test,
                     jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                     fail_fast: false,
@@ -12214,7 +12629,8 @@ fn main() {
                 };
                 let report = before_report(
                     &Request {
-                        selector: "HEAD".to_owned(),
+                        selector: Some("HEAD".to_owned()),
+                        functions: Vec::new(),
                         mode: Mode::Test,
                         jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                         fail_fast: false,
@@ -12361,7 +12777,8 @@ fn main() {
                 };
                 let report = before_report(
                     &Request {
-                        selector: "HEAD".to_owned(),
+                        selector: Some("HEAD".to_owned()),
+                        functions: Vec::new(),
                         mode: Mode::Test,
                         jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                         fail_fast: false,
@@ -12396,7 +12813,8 @@ fn main() {
                 };
                 let report = before_report(
                     &Request {
-                        selector: "HEAD".to_owned(),
+                        selector: Some("HEAD".to_owned()),
+                        functions: Vec::new(),
                         mode: Mode::Test,
                         jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                         fail_fast: false,
@@ -12794,11 +13212,11 @@ fn main() {
             reason = "serde_json's test-only json macro internally unwraps infallible literals"
         )]
         use super::{
-            BROKEN_CHANGE, CDYLIB_MANIFEST, COLLIDING_BODY, COLLIDING_CHANGE, COLLIDING_LIBRARY,
-            CORRECT_CHANGE, FEATURE_LIBRARY, FEATURE_MANIFEST, LIBRARY, MANIFEST, ORIGINAL_BODY,
-            PRIVATE_BODY, PRIVATE_CHANGE, PRIVATE_LIBRARY, REQUIRED_FEATURE_MANIFEST,
-            ROOT_LIBRARY_MANIFEST, STRUCT_CHANGE, STRUCT_LIBRARY, UNCOVERED_CHANGE,
-            ZERO_INPUT_BODY, ZERO_INPUT_CHANGE, ZERO_INPUT_LIBRARY,
+            BROKEN_CHANGE, CDYLIB_MANIFEST, CFG_TWIN_PRIVATE_LIBRARY, COLLIDING_BODY,
+            COLLIDING_CHANGE, COLLIDING_LIBRARY, CORRECT_CHANGE, FEATURE_LIBRARY, FEATURE_MANIFEST,
+            LIBRARY, MANIFEST, ORIGINAL_BODY, PRIVATE_BODY, PRIVATE_CHANGE, PRIVATE_LIBRARY,
+            REQUIRED_FEATURE_MANIFEST, ROOT_LIBRARY_MANIFEST, STRUCT_CHANGE, STRUCT_LIBRARY,
+            UNCOVERED_CHANGE, ZERO_INPUT_BODY, ZERO_INPUT_CHANGE, ZERO_INPUT_LIBRARY,
         };
         use crate::cli::Mode;
         use crate::failure::{ExitStatus, FailureClass};
@@ -13899,11 +14317,13 @@ fn main() {
                     detail,
                     report,
                 } => Some((path, detail, report)),
-                Error::Selector { .. }
+                Error::Selection { .. }
+                | Error::Selector { .. }
                 | Error::Preflight { .. }
                 | Error::Resolve { .. }
                 | Error::Workspace { .. }
                 | Error::Discovery { .. }
+                | Error::CurrentDiscovery { .. }
                 | Error::Inventory { .. }
                 | Error::Contracts { .. }
                 | Error::Plan { .. }
@@ -13997,7 +14417,8 @@ fn main() {
                      \"kind\":\"boundary_before_start\"}},\"jobs\":2,\
                      \"mode\":\"mutation\",\"phase\":\"pre_plan\",\
                      \"retained_artifacts\":[],\"schema_version\":9,\
-                     \"selector\":\"HEAD\",\"termination\":\"interrupted\",\
+                     \"selection\":{\"kind\":\"change\",\"queries\":[],\
+                     \"selector\":\"HEAD\"},\"termination\":\"interrupted\",\
                      \"verbose\":false}\n"
             );
             assert_eq!(
@@ -14233,7 +14654,8 @@ fn main() {
         /// The default-mode request every witness runs under.
         pub(super) fn request() -> Request {
             Request {
-                selector: "HEAD".to_owned(),
+                selector: Some("HEAD".to_owned()),
+                functions: Vec::new(),
                 mode: Mode::Test,
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job is valid"),
                 fail_fast: false,
@@ -14274,6 +14696,138 @@ fn main() {
                 "the passing witness must exit zero: {}",
                 report.events
             );
+        }
+
+        #[test]
+        fn verifies_one_exact_unchanged_current_function_without_a_git_selector() {
+            let repo = witness();
+            let mut function_request = request();
+            function_request.selector = None;
+            function_request.functions = vec!["double".to_owned()];
+
+            let report = run(&function_request, repo.path())
+                .expect("the function-only invocation must complete");
+
+            assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+            assert!(report.events.contains("\"kind\":\"functions\""));
+            assert!(report.events.contains("\"original\":\"double\""));
+            assert!(report.events.contains("\"disposition\":\"selected\""));
+            assert!(report.events.contains("\"task_count\":1"));
+            assert!(
+                report
+                    .summary
+                    .contains("1 function query(s) resolved to 1 task(s)")
+            );
+        }
+
+        #[test]
+        fn maps_a_private_query_through_only_the_active_cfg_twin_contract() {
+            let repo = packaged(FEATURE_MANIFEST, CFG_TWIN_PRIVATE_LIBRARY);
+            let mut function_request = request();
+            function_request.selector = None;
+            function_request.functions = vec!["secret".to_owned()];
+
+            let report = run(&function_request, repo.path())
+                .expect("the active public contract must verify the private query");
+            let task: Value = serde_json::from_str(
+                report
+                    .events
+                    .lines()
+                    .next()
+                    .expect("the selected private function must emit one task event"),
+            )
+            .expect("the selected private function task event must parse");
+            let contracts: Value = serde_json::from_str(
+                r#"[{"class":"unit","prefix":"tests::describe","test_count":1}]"#,
+            )
+            .expect("the exact unit-only contracts fixture must parse");
+
+            assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+            assert!(report.events.contains("\"original\":\"secret\""));
+            assert!(report.events.contains("\"task_count\":1"));
+            assert_eq!(task.pointer("/contracts"), Some(&contracts));
+        }
+
+        #[test]
+        fn intersects_one_exact_function_with_the_selected_change() {
+            let repo = witness();
+            write(&repo, &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE));
+            let mut function_request = request();
+            function_request.functions = vec!["double".to_owned()];
+
+            let report = run(&function_request, repo.path())
+                .expect("the changed-function invocation must complete");
+
+            assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+            assert!(report.events.contains("\"kind\":\"changed-functions\""));
+            assert!(report.events.contains("\"original\":\"double\""));
+            assert!(report.events.contains("\"disposition\":\"selected\""));
+            assert!(report.events.contains("\"task_count\":1"));
+            assert!(report.summary.contains(
+                "selector HEAD intersected with 1 function query(s) resolved to 1 task(s)"
+            ));
+        }
+
+        #[test]
+        fn reports_a_valid_function_outside_the_change_as_an_explicit_empty_selection() {
+            let repo = packaged(MANIFEST, PRIVATE_LIBRARY);
+            write(
+                &repo,
+                &PRIVATE_LIBRARY.replace(PRIVATE_BODY, PRIVATE_CHANGE),
+            );
+            let mut function_request = request();
+            function_request.functions = vec!["describe".to_owned()];
+
+            let report = run(&function_request, repo.path())
+                .expect("an outside-change query must complete explicitly");
+
+            assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+            assert!(report.events.contains("\"kind\":\"changed-functions\""));
+            assert!(report.events.contains("\"original\":\"describe\""));
+            assert!(report.events.contains("\"disposition\":\"outside-change\""));
+            assert!(report.events.contains("\"task_count\":0"));
+            assert!(report.events.contains("\"verdict\":\"empty_selection\""));
+            assert!(report.summary.contains(
+                "selector HEAD intersected with 1 function query(s) resolved to 0 task(s); \
+                 verdict empty_selection"
+            ));
+        }
+
+        #[test]
+        fn refuses_a_missing_current_function_before_planning_with_the_raw_request() {
+            let repo = witness();
+            let mut function_request = request();
+            function_request.selector = None;
+            function_request.functions = vec!["missing".to_owned()];
+
+            let error = run(&function_request, repo.path())
+                .expect_err("a missing exact current function must refuse");
+            let mut combined_request = request();
+            combined_request.functions = vec!["missing".to_owned()];
+            let combined = run(&combined_request, repo.path())
+                .expect_err("a combined missing current function must refuse");
+
+            assert!(matches!(&combined, Error::ReportedFailure { .. }));
+            assert_eq!(combined.class(), FailureClass::Discovery);
+            assert!(matches!(&error, Error::ReportedFailure { .. }));
+            let Error::ReportedFailure { failure } = &error else {
+                return;
+            };
+
+            assert!(matches!(
+                &failure.primary().0,
+                PrimaryFailureKind::CurrentDiscovery(_)
+            ));
+            assert!(failure.primary().to_string().contains("missing"));
+            assert_eq!(error.class(), FailureClass::Discovery);
+            assert!(failure.report().events.contains("\"stage\":\"discovery\""));
+            assert!(
+                failure
+                    .report()
+                    .events
+                    .contains("\"selection\":{\"kind\":\"functions\",\"queries\":[\"missing\"]}")
+            );
+            assert!(!failure.report().events.contains("\"run_id\":"));
         }
 
         #[test]
@@ -14345,6 +14899,27 @@ fn main() {
                     .get(1)
                     .and_then(|source| source.pointer("/calls/1/invocation/arguments/2")),
                 "current and historical blob calls must name different trees"
+            );
+        }
+
+        #[test]
+        fn preserves_a_changed_source_refusal_after_current_queries_resolve() {
+            let repo = packaged(MANIFEST, "pub fn run( {\n");
+            write(&repo, "pub fn run() {}\n");
+            let mut combined = request();
+            combined.functions = vec!["run".to_owned()];
+
+            let error = run(&combined, repo.path())
+                .expect_err("the malformed historical source must refuse discovery");
+
+            assert!(matches!(&error, Error::ReportedFailure { .. }));
+            assert_eq!(error.class(), FailureClass::Discovery);
+            assert!(
+                error
+                    .terminal_report()
+                    .expect("the discovery refusal must retain taskless evidence")
+                    .events
+                    .contains("\"stage\":\"git_discovery\"")
             );
         }
 
@@ -14456,9 +15031,10 @@ fn main() {
         fn retains_selector_preflight_and_resolution_failures() {
             let repo = witness();
             let mut invalid = request();
-            invalid.selector = String::new();
+            invalid.selector = Some(String::new());
             let selector = run(&invalid, repo.path()).expect_err("an empty selector must refuse");
             assert!(matches!(&selector, Error::ReportedFailure { .. }));
+            assert!(selector.to_string().contains("Git selector is unusable"));
             assert!(
                 selector
                     .terminal_report()
@@ -14480,7 +15056,7 @@ fn main() {
             );
 
             let mut absent = request();
-            absent.selector = "refs/heads/absent..".to_owned();
+            absent.selector = Some("refs/heads/absent..".to_owned());
             let resolution =
                 run(&absent, repo.path()).expect_err("an absent revision must refuse resolution");
             assert!(matches!(&resolution, Error::ReportedFailure { .. }));
@@ -15417,7 +15993,8 @@ fn main() {
         /// The raw caller inputs retained by one taskless report.
         fn request() -> Request {
             Request {
-                selector: "HEAD".to_owned(),
+                selector: Some("HEAD".to_owned()),
+                functions: Vec::new(),
                 mode: Mode::Mutation,
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
@@ -16599,6 +17176,28 @@ fn main() {
         request.verbose = verbose;
         run::run(&request, repo.path()).expect("the generated pipeline run must complete")
     }
+
+    /// Runs both composable function-selection shapes through the public API.
+    pub(super) fn property_function_runs(repeats: u8) -> [super::Report; 2] {
+        let queries = vec!["double".to_owned(); usize::from(repeats)];
+        let direct_repo = run::witness();
+        let mut direct_request = run::request();
+        direct_request.selector = None;
+        direct_request.functions = queries.clone();
+        let direct = run::run(&direct_request, direct_repo.path())
+            .expect("the generated function-only run must complete");
+
+        let combined_repo = run::witness();
+        run::write(
+            &combined_repo,
+            &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE),
+        );
+        let mut combined_request = run::request();
+        combined_request.functions = queries;
+        let combined = run::run(&combined_request, combined_repo.path())
+            .expect("the generated changed-function run must complete");
+        [direct, combined]
+    }
 }
 
 #[cfg(test)]
@@ -16610,7 +17209,9 @@ mod proptests {
     mod run {
         use crate::failure::ExitStatus;
         use crate::pipeline::configuration_from;
-        use crate::pipeline::tests::{property_run, run::property_contract_scenario_matrix};
+        use crate::pipeline::tests::{
+            property_function_runs, property_run, run::property_contract_scenario_matrix,
+        };
         use crate::source::config::Activity;
         use crate::source::index::Index;
         use proptest::prelude::*;
@@ -16680,6 +17281,20 @@ mod proptests {
                     ));
                 };
                 prop_assert_eq!(function.activity, Activity::Inactive);
+            }
+
+            #[test]
+            fn verifies_both_function_selection_shapes_and_normalizes_duplicates(
+                repeats in MIN_REPEATS..MAX_REPEATS,
+            ) {
+                let [direct, combined] = property_function_runs(repeats);
+
+                prop_assert_eq!(direct.status, ExitStatus::Success);
+                prop_assert_eq!(combined.status, ExitStatus::Success);
+                prop_assert!(direct.events.contains("\"kind\":\"functions\""));
+                prop_assert!(combined.events.contains("\"kind\":\"changed-functions\""));
+                prop_assert_eq!(direct.events.matches("\"original\":\"double\"").count(), 2);
+                prop_assert_eq!(combined.events.matches("\"original\":\"double\"").count(), 2);
             }
 
         }

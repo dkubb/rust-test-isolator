@@ -127,7 +127,8 @@ fn main() -> ExitCode {
         return ExitCode::from(USAGE_EXIT_CODE);
     };
     let request = Request {
-        selector: cli.selector.clone(),
+        selector: Some(cli.selector.clone()),
+        functions: Vec::new(),
         mode: cli.mode(),
         jobs: limit,
         fail_fast: cli.fail_fast,
@@ -187,7 +188,8 @@ mod tests {
     #[test]
     fn emits_taskless_json_when_the_current_directory_cannot_be_read() {
         let request = Request {
-            selector: "HEAD".to_owned(),
+            selector: Some("HEAD".to_owned()),
+            functions: Vec::new(),
             mode: Mode::Test,
             jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
             fail_fast: false,
