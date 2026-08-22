@@ -13289,12 +13289,13 @@ fn main() {
             Error, PrePlanCancellationCause, PrimaryFailureKind, Report, Request,
             cargo_configuration_inputs, configuration_from, finalize_owned_result, owned_root,
             prepare_cargo_lockfile, prepared_run_inputs, run_cancellable, run_with,
-            run_with_cancellation, run_with_cleanup,
+            run_with_cancellation, run_with_cleanup, run_with_cleanup_and_root,
         };
         use crate::process::{
             CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
             Error as ProcessError, Executor, ProcessExecutor, default_execute_cancellable,
         };
+        use core::cell::Cell;
         use core::num::NonZeroUsize;
         use core::slice;
         use fixture_harness::scratch::Repo;
@@ -14969,6 +14970,34 @@ fn main() {
                 } if *limit == expected_limit && *length == expected_length
             ));
             assert!(error.terminal_report().is_none());
+        }
+
+        #[test]
+        fn reports_an_owned_root_refusal_without_running_cleanup() {
+            let request = request();
+            let cleanup_called = Cell::new(false);
+
+            let error = run_with_cleanup_and_root(
+                ProcessExecutor,
+                &request,
+                Path::new("/workspace"),
+                &Cancellation::new(),
+                Box::new(|_root| {
+                    cleanup_called.set(true);
+                    Ok(())
+                }),
+                Err(Error::OwnedRoot {
+                    detail: "permission denied".to_owned(),
+                }),
+            )
+            .expect_err("a root refusal must report before cleanup");
+
+            assert_eq!(
+                error.to_string(),
+                "the invocation-owned output root could not be created: permission denied"
+            );
+            assert!(!cleanup_called.get());
+            assert!(error.terminal_report().is_some());
         }
 
         #[test]
@@ -17438,9 +17467,11 @@ mod proptests {
         use crate::pipeline::tests::{
             property_function_runs, property_run, run::property_contract_scenario_matrix,
         };
-        use crate::pipeline::{Error, Request, configuration_from, run};
+        use crate::pipeline::{Error, Request, configuration_from, run, run_with_cleanup_and_root};
+        use crate::process::{Cancellation, ProcessExecutor};
         use crate::source::config::Activity;
         use crate::source::index::Index;
+        use core::cell::Cell;
         use core::num::NonZeroUsize;
         use proptest::prelude::*;
         use std::path::Path;
@@ -17561,6 +17592,43 @@ mod proptests {
                         }
                     }) if limit == expected_limit && observed == expected_length
                 ), "an oversized request must refuse before root creation");
+            }
+
+            #[test]
+            fn reports_every_generated_owned_root_refusal_without_cleanup(
+                detail in "[a-z][a-z ]{0,31}",
+            ) {
+                let request = request(Vec::new());
+                let cleanup_called = Cell::new(false);
+
+                let result = run_with_cleanup_and_root(
+                    ProcessExecutor,
+                    &request,
+                    Path::new("/workspace"),
+                    &Cancellation::new(),
+                    Box::new(|_root| {
+                        cleanup_called.set(true);
+                        Ok(())
+                    }),
+                    Err(Error::OwnedRoot {
+                        detail: detail.clone(),
+                    }),
+                );
+                let error = result.err();
+
+                prop_assert_eq!(
+                    error.as_ref().map(ToString::to_string),
+                    Some(format!(
+                        "the invocation-owned output root could not be created: {detail}"
+                    ))
+                );
+                prop_assert!(!cleanup_called.get());
+                prop_assert!(
+                    error
+                        .as_ref()
+                        .and_then(Error::terminal_report)
+                        .is_some()
+                );
             }
 
         }
