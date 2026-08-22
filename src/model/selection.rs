@@ -39,6 +39,48 @@ use alloc::collections::BTreeSet;
 use core::error;
 use core::fmt;
 
+/// The greatest accepted number of raw function queries in one invocation.
+///
+/// Estimated as a generous interactive and generated-selection batch while
+/// keeping pre-plan evidence and resolution work explicitly finite.
+pub const MAX_FUNCTION_QUERIES: usize = 256;
+
+/// The greatest accepted length of one function query, in bytes. Estimated
+/// from the repository path ceiling and the expected package/target prefix.
+pub const MAX_FUNCTION_QUERY_BYTES: usize = 4096;
+
+/// The greatest accepted sum of raw function-query bytes in one invocation.
+/// This independently bounds repeated short queries below count times the
+/// per-query ceiling.
+pub const MAX_FUNCTION_QUERY_TOTAL_BYTES: usize = 0x0001_0000;
+
+/// Projects one in-memory size into the explicit-width refusal boundary.
+#[expect(
+    clippy::expect_used,
+    reason = "every supported Rust pointer width fits losslessly in u64"
+)]
+fn reported_size(value: usize) -> u64 {
+    u64::try_from(value).expect("every supported Rust pointer width must fit in u64")
+}
+
+/// Projects one byte ceiling into its narrow public refusal carrier.
+#[expect(
+    clippy::expect_used,
+    reason = "the configured byte ceilings are proven to fit in u32"
+)]
+fn reported_byte_limit(value: usize) -> u32 {
+    u32::try_from(value).expect("the configured byte ceiling must fit in u32")
+}
+
+/// Projects one query-count ceiling into its narrow public refusal carrier.
+#[expect(
+    clippy::expect_used,
+    reason = "the configured query-count ceiling is proven to fit in u16"
+)]
+fn reported_query_limit(value: usize) -> u16 {
+    u16::try_from(value).expect("the configured query-count ceiling must fit in u16")
+}
+
 /// One failure while parsing exact function selection.
 #[expect(
     clippy::error_impl_error,
@@ -56,6 +98,22 @@ pub enum Error {
     Empty {
         /// The component that requires content.
         domain: &'static str,
+    },
+    /// A query or query set exceeded its byte ceiling.
+    TooLong {
+        /// The domain that carries the bound.
+        domain: &'static str,
+        /// The bound in bytes.
+        limit: u32,
+        /// The rejected length in bytes.
+        length: u64,
+    },
+    /// A query set exceeded its item-count ceiling.
+    TooMany {
+        /// The greatest accepted query count.
+        limit: u16,
+        /// The rejected query count.
+        count: u64,
     },
     /// A query component used an unsupported grammar.
     Malformed {
@@ -89,6 +147,14 @@ impl fmt::Display for Error {
                 )
             }
             Self::Empty { domain } => write!(f, "{domain} must not be empty"),
+            Self::TooLong {
+                domain,
+                limit,
+                length,
+            } => write!(f, "{domain} is {length} bytes; the limit is {limit}"),
+            Self::TooMany { limit, count } => {
+                write!(f, "function query count {count} exceeds the limit {limit}")
+            }
             Self::Malformed { domain, detail } => {
                 write!(f, "{domain} is malformed: {detail}")
             }
@@ -110,9 +176,52 @@ impl error::Error for Error {
         match self {
             Self::Identity { source, .. } => Some(source),
             Self::Selector { source } => Some(source),
-            Self::MissingSelection | Self::Empty { .. } | Self::Malformed { .. } => None,
+            Self::MissingSelection
+            | Self::Empty { .. }
+            | Self::TooLong { .. }
+            | Self::TooMany { .. }
+            | Self::Malformed { .. } => None,
         }
     }
+}
+
+/// Validates only the raw query-list count and byte ceilings.
+///
+/// This check reads string lengths but does not split, scan, parse, clone, or
+/// canonicalize query contents. Public ingress paths can therefore fail
+/// closed before copying raw requests into taskless evidence.
+///
+/// # Errors
+///
+/// Returns an error when the list exceeds the query-count ceiling, any query
+/// exceeds the per-query byte ceiling, or the list exceeds the total-byte
+/// ceiling.
+#[inline]
+pub fn validate_query_bounds(texts: &[String]) -> Result<(), Error> {
+    if texts.len() > MAX_FUNCTION_QUERIES {
+        return Err(Error::TooMany {
+            limit: reported_query_limit(MAX_FUNCTION_QUERIES),
+            count: reported_size(texts.len()),
+        });
+    }
+    let total_bytes: usize = texts.iter().try_fold(0, |total: usize, text| {
+        if text.len() > MAX_FUNCTION_QUERY_BYTES {
+            return Err(Error::TooLong {
+                domain: "function query",
+                limit: reported_byte_limit(MAX_FUNCTION_QUERY_BYTES),
+                length: reported_size(text.len()),
+            });
+        }
+        Ok(total.wrapping_add(text.len()))
+    })?;
+    if total_bytes > MAX_FUNCTION_QUERY_TOTAL_BYTES {
+        return Err(Error::TooLong {
+            domain: "function queries",
+            limit: reported_byte_limit(MAX_FUNCTION_QUERY_TOTAL_BYTES),
+            length: reported_size(total_bytes),
+        });
+    }
+    Ok(())
 }
 
 /// One non-empty, canonically ordered set of exact function queries.
@@ -135,6 +244,7 @@ impl FunctionQueries {
                 domain: "function queries",
             });
         }
+        validate_query_bounds(texts)?;
         let queries = texts
             .iter()
             .map(|text| FunctionQuery::parse(text))
@@ -259,6 +369,13 @@ impl FunctionQuery {
     /// ratified by IDEA Section 3.
     #[inline]
     pub fn parse(text: &str) -> Result<Self, Error> {
+        if text.len() > MAX_FUNCTION_QUERY_BYTES {
+            return Err(Error::TooLong {
+                domain: "function query",
+                limit: reported_byte_limit(MAX_FUNCTION_QUERY_BYTES),
+                length: reported_size(text.len()),
+            });
+        }
         if text.is_empty() {
             return Err(Error::Empty {
                 domain: "function query",
@@ -401,12 +518,141 @@ fn identity<Value>(
     reason = "tests fail by panicking; the harness reports the message"
 )]
 mod tests {
-    use super::{Error, FunctionQueries, FunctionQuery, TargetSelection};
-    use crate::model::function::TargetKind;
+    use super::{
+        Error, FunctionQueries, FunctionQuery, MAX_FUNCTION_QUERIES, MAX_FUNCTION_QUERY_BYTES,
+        MAX_FUNCTION_QUERY_TOTAL_BYTES, TargetSelection, reported_byte_limit, reported_query_limit,
+        reported_size, validate_query_bounds,
+    };
+    use crate::model::function::{Identifier, TargetKind};
+    use crate::model::selector::Selector;
     use core::error::Error as _;
 
+    fn every_error() -> Vec<Error> {
+        let identity = Identifier::parse("1invalid").expect_err("the identity fixture must refuse");
+        let selector =
+            Selector::parse("main...HEAD").expect_err("the selector fixture must refuse");
+        vec![
+            Error::MissingSelection,
+            Error::Empty {
+                domain: "function query",
+            },
+            Error::TooLong {
+                domain: "function query",
+                limit: 4,
+                length: 5,
+            },
+            Error::TooMany { limit: 2, count: 3 },
+            Error::Malformed {
+                domain: "function query",
+                detail: "unsupported form".to_owned(),
+            },
+            Error::Identity {
+                component: "identifier",
+                source: identity,
+            },
+            Error::Selector { source: selector },
+        ]
+    }
+
+    mod reported_byte_limit {
+        use super::reported_byte_limit;
+
+        #[test]
+        fn projects_the_configured_byte_ceilings_exactly() {
+            let observed = [reported_byte_limit(4_096), reported_byte_limit(0x0001_0000)];
+
+            assert_eq!(observed, [4_096, 0x0001_0000]);
+        }
+    }
+
+    mod reported_query_limit {
+        use super::reported_query_limit;
+
+        #[test]
+        fn projects_the_configured_query_ceiling_exactly() {
+            let observed = reported_query_limit(256);
+
+            assert_eq!(observed, 256);
+        }
+    }
+
+    mod reported_size {
+        use super::reported_size;
+
+        #[test]
+        fn projects_representative_in_memory_sizes_exactly() {
+            let observed = [reported_size(0), reported_size(0x0001_0000)];
+
+            assert_eq!(observed, [0, 0x0001_0000]);
+        }
+    }
+
+    mod fmt {
+        use super::every_error;
+
+        #[test]
+        fn renders_every_closed_refusal_exactly() {
+            let errors = every_error();
+
+            let rendered = errors.iter().map(ToString::to_string).collect::<Vec<_>>();
+
+            assert_eq!(
+                rendered,
+                [
+                    "a Git selector or at least one function query is required",
+                    "function query must not be empty",
+                    "function query is 5 bytes; the limit is 4",
+                    "function query count 3 exceeds the limit 2",
+                    "function query is malformed: unsupported form",
+                    "function query identifier is unusable: identifier is malformed: \
+                     an identifier does not start with a digit",
+                    "Git selector is unusable: selector \"main...HEAD\" is unsupported: \
+                     three-dot ranges are outside the initial selector language",
+                ]
+            );
+        }
+    }
+
+    mod source {
+        use super::every_error;
+        use core::error::Error as _;
+
+        #[test]
+        fn exposes_only_the_two_nested_refusals() {
+            let errors = every_error();
+
+            let sources = errors
+                .iter()
+                .map(|error| error.source().map(ToString::to_string))
+                .collect::<Vec<_>>();
+
+            assert_eq!(
+                sources,
+                [
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(
+                        "identifier is malformed: an identifier does not start with a digit"
+                            .to_owned()
+                    ),
+                    Some(
+                        "selector \"main...HEAD\" is unsupported: three-dot ranges are outside \
+                         the initial selector language"
+                            .to_owned()
+                    ),
+                ]
+            );
+        }
+    }
+
     mod parse {
-        use super::{Error, FunctionQuery, TargetKind};
+        use super::{
+            Error, FunctionQuery, MAX_FUNCTION_QUERY_BYTES, TargetKind, reported_byte_limit,
+            reported_size,
+        };
         use core::error::Error as _;
 
         #[test]
@@ -489,10 +735,122 @@ mod tests {
                 assert!(error.source().is_some());
             }
         }
+
+        #[test]
+        fn accepts_the_byte_ceiling_and_refuses_the_next_byte() {
+            let mut components = vec!["a".repeat(255); 15];
+            components.push("a".repeat(241));
+            let longest = components.join("::");
+            let oversized = format!("{longest}a");
+
+            let accepted = FunctionQuery::parse(&longest);
+            let refused = FunctionQuery::parse(&oversized);
+
+            assert_eq!(accepted.err(), None, "the query byte ceiling must parse");
+            assert_eq!(
+                refused,
+                Err(Error::TooLong {
+                    domain: "function query",
+                    limit: reported_byte_limit(MAX_FUNCTION_QUERY_BYTES),
+                    length: reported_size(MAX_FUNCTION_QUERY_BYTES + 1),
+                }),
+                "the first byte above the query ceiling must refuse"
+            );
+        }
+
+        #[test]
+        fn ordinary_refusals_have_exact_source_shapes() {
+            let empty = FunctionQuery::parse("").expect_err("an empty query must refuse");
+            let malformed =
+                FunctionQuery::parse("evidence/render").expect_err("a malformed query must refuse");
+            let identity = FunctionQuery::parse("1package/lib:target/evidence::render")
+                .expect_err("an invalid identity must refuse");
+
+            assert!(empty.source().is_none());
+            assert!(malformed.source().is_none());
+            assert!(identity.source().is_some());
+            assert_eq!(empty.to_string(), "function query must not be empty");
+            assert!(malformed.to_string().contains("is malformed"));
+            assert!(identity.to_string().contains("is unusable"));
+        }
+    }
+
+    mod validate_query_bounds {
+        use super::{
+            Error, MAX_FUNCTION_QUERIES, MAX_FUNCTION_QUERY_BYTES, MAX_FUNCTION_QUERY_TOTAL_BYTES,
+            reported_byte_limit, reported_query_limit, reported_size, validate_query_bounds,
+        };
+
+        #[test]
+        fn accepts_empty_and_exactly_bounded_raw_lists() {
+            let empty = Vec::new();
+            let longest = vec!["a".repeat(MAX_FUNCTION_QUERY_BYTES)];
+            let query = "a".repeat(256);
+            let bounded = vec![query; MAX_FUNCTION_QUERIES];
+
+            let empty_result = validate_query_bounds(&empty);
+            let longest_result = validate_query_bounds(&longest);
+            let bounded_result = validate_query_bounds(&bounded);
+
+            assert_eq!(empty_result, Ok(()), "an absent query list must be bounded");
+            assert_eq!(
+                longest_result,
+                Ok(()),
+                "the exact per-query byte ceiling must be bounded"
+            );
+            assert_eq!(
+                bounded_result,
+                Ok(()),
+                "the exact count and total-byte ceilings must be bounded"
+            );
+        }
+
+        #[test]
+        fn refuses_each_first_exceeded_ceiling() {
+            let too_many = vec![String::new(); MAX_FUNCTION_QUERIES + 1];
+            let too_long = vec!["a".repeat(MAX_FUNCTION_QUERY_BYTES + 1)];
+            let query = "a".repeat(257);
+            let too_large = vec![query; MAX_FUNCTION_QUERIES];
+            let total_length = too_large.iter().map(String::len).sum();
+
+            let count_result = validate_query_bounds(&too_many);
+            let query_result = validate_query_bounds(&too_long);
+            let total_result = validate_query_bounds(&too_large);
+
+            assert_eq!(
+                count_result,
+                Err(Error::TooMany {
+                    limit: reported_query_limit(MAX_FUNCTION_QUERIES),
+                    count: reported_size(MAX_FUNCTION_QUERIES + 1),
+                }),
+                "the first count above the ceiling must refuse"
+            );
+            assert_eq!(
+                query_result,
+                Err(Error::TooLong {
+                    domain: "function query",
+                    limit: reported_byte_limit(MAX_FUNCTION_QUERY_BYTES),
+                    length: reported_size(MAX_FUNCTION_QUERY_BYTES + 1),
+                }),
+                "the first per-query byte above the ceiling must refuse"
+            );
+            assert_eq!(
+                total_result,
+                Err(Error::TooLong {
+                    domain: "function queries",
+                    limit: reported_byte_limit(MAX_FUNCTION_QUERY_TOTAL_BYTES),
+                    length: reported_size(total_length),
+                }),
+                "the first aggregate byte above the ceiling must refuse"
+            );
+        }
     }
 
     mod function_queries_parse {
-        use super::{Error, FunctionQueries};
+        use super::{
+            Error, FunctionQueries, MAX_FUNCTION_QUERIES, MAX_FUNCTION_QUERY_TOTAL_BYTES,
+            reported_byte_limit, reported_query_limit, reported_size,
+        };
 
         #[test]
         fn requires_at_least_one_query() {
@@ -529,6 +887,49 @@ mod tests {
 
             let _error = FunctionQueries::parse(&texts)
                 .expect_err("one invalid query must refuse the complete set");
+        }
+
+        #[test]
+        fn accepts_the_count_ceiling_and_refuses_one_more_query() {
+            let accepted = vec!["module::run".to_owned(); MAX_FUNCTION_QUERIES];
+            let refused = vec!["module::run".to_owned(); MAX_FUNCTION_QUERIES + 1];
+
+            let accepted_result = FunctionQueries::parse(&accepted);
+            let refused_result = FunctionQueries::parse(&refused);
+
+            assert_eq!(
+                accepted_result.err(),
+                None,
+                "the query-count ceiling must parse"
+            );
+            assert_eq!(
+                refused_result,
+                Err(Error::TooMany {
+                    limit: reported_query_limit(MAX_FUNCTION_QUERIES),
+                    count: reported_size(MAX_FUNCTION_QUERIES + 1),
+                }),
+                "the first query above the count ceiling must refuse"
+            );
+        }
+
+        #[test]
+        fn refuses_a_valid_query_list_above_the_total_byte_ceiling() {
+            let component = "a".repeat(255);
+            let query = format!("module::{component}");
+            let texts = vec![query; MAX_FUNCTION_QUERIES];
+            let length = texts.iter().map(String::len).sum();
+
+            let result = FunctionQueries::parse(&texts);
+
+            assert_eq!(
+                result,
+                Err(Error::TooLong {
+                    domain: "function queries",
+                    limit: reported_byte_limit(MAX_FUNCTION_QUERY_TOTAL_BYTES),
+                    length: reported_size(length),
+                }),
+                "a valid query list above the total-byte ceiling must refuse"
+            );
         }
     }
 
