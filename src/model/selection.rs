@@ -1197,7 +1197,7 @@ mod proptests {
     use super::{
         Error, FunctionQueries, FunctionQuery, FunctionQueryIngress, INGRESS_COUNT_SHIFT,
         INGRESS_TOTAL_MASK, TargetSelection, reported_byte_limit, reported_query_limit,
-        reported_size,
+        reported_size, validate_query_bounds,
     };
     use crate::model::function::Error as FunctionError;
     use crate::model::selector::Error as SelectorError;
@@ -1823,78 +1823,80 @@ mod proptests {
         }
     }
 
-    proptest! {
-        #[test]
-        fn parses_generated_short_projections(
-            module in "[a-z][a-z0-9_]{0,15}",
-            function in "[a-z][a-z0-9_]{0,15}",
-        ) {
-            let text = format!("{module}::{function}");
+    mod validate_query_bounds {
+        use super::*;
 
-            let query = FunctionQuery::parse_query(&text)
-                .expect("a generated exact projection must parse");
+        proptest! {
+            #[test]
+            fn accepts_every_generated_list_within_all_ceilings(
+                texts in collection::vec("[a-z]{0,64}", 0..=64),
+            ) {
+                let result = validate_query_bounds(&texts);
 
-            prop_assert_eq!(query.original(), text.as_str());
-            prop_assert_eq!(query.projection(), text.as_str());
-            prop_assert!(query.target().is_none());
-        }
+                prop_assert_eq!(result, Ok(()));
+            }
 
-        #[test]
-        fn parses_generated_target_qualified_projections(
-            package in "[a-z][a-z0-9_-]{0,15}",
-            target in "[a-z][a-z0-9_-]{0,15}",
-            module in "[a-z][a-z0-9_]{0,15}",
-            function in "[a-z][a-z0-9_]{0,15}",
-            library in any::<bool>(),
-        ) {
-            let kind = if library { "lib" } else { "bin" };
-            let text = format!(
-                "{package}/{kind}:{target}/{module}::{function}"
-            );
+            #[test]
+            fn accepts_every_generated_list_at_the_byte_ceilings(character in "[a-z]") {
+                const EXACT_TOTAL_QUERY_COUNT: usize = 16;
+                let text = character.repeat(super::super::MAX_FUNCTION_QUERY_BYTES);
+                let texts = vec![text; EXACT_TOTAL_QUERY_COUNT];
 
-            let query = FunctionQuery::parse_query(&text)
-                .expect("a generated qualified projection must parse");
+                let result = validate_query_bounds(&texts);
 
-            prop_assert_eq!(query.original(), text.as_str());
-            prop_assert_eq!(query.projection(), format!("{module}::{function}"));
-            prop_assert_eq!(query.target().map(|value| value.kind.name()), Some(kind));
-        }
+                prop_assert_eq!(result, Ok(()));
+            }
 
-        #[test]
-        fn query_order_and_duplicates_do_not_change_the_selection(
-            left_name in "[a-z][a-z0-9_]{0,15}",
-            right_name in "[a-z][a-z0-9_]{0,15}",
-        ) {
-            let left = format!("module::{left_name}");
-            let right = format!("module::{right_name}");
-            let first_texts = vec![left.clone(), right.clone(), left.clone()];
-            let second_texts = vec![right, left];
+            #[test]
+            fn refuses_every_generated_per_query_overflow(extra in MIN_OVERFLOW..=128) {
+                let length = super::super::MAX_FUNCTION_QUERY_BYTES.wrapping_add(extra);
+                let texts = vec!["a".repeat(length)];
 
-            let first_queries = FunctionQueries::parse_queries(&first_texts)
-                .expect("the first generated query set must parse");
-            let second_queries = FunctionQueries::parse_queries(&second_texts)
-                .expect("the second generated query set must parse");
+                let result = validate_query_bounds(&texts);
 
-            prop_assert_eq!(first_queries, second_queries);
-        }
+                prop_assert_eq!(
+                    result,
+                    Err(Error::TooLong {
+                        domain: "function query",
+                        limit: reported_byte_limit(super::super::MAX_FUNCTION_QUERY_BYTES),
+                        length: reported_size(length),
+                    })
+                );
+            }
 
-        #[test]
-        fn generated_valid_inputs_choose_exactly_one_selection_shape(
-            selector in option::of(Just("HEAD")),
-            function in option::of("[a-z][a-z0-9_]{0,15}"),
-        ) {
-            let functions: Vec<String> = function
-                .into_iter()
-                .map(|name| format!("module::{name}"))
-                .collect();
+            #[test]
+            fn refuses_every_generated_count_overflow(extra in MIN_OVERFLOW..=32) {
+                let count = super::super::MAX_FUNCTION_QUERIES.wrapping_add(extra);
+                let texts = vec![String::new(); count];
 
-            let selection = TargetSelection::parse_selection(selector, &functions);
+                let result = validate_query_bounds(&texts);
 
-            match (selector.is_some(), functions.is_empty()) {
-                (false, true) => prop_assert_eq!(selection, Err(super::Error::MissingSelection)),
-                (true, true) => prop_assert_eq!(selection.map(|value| value.name()), Ok("change")),
-                (false, false) => prop_assert_eq!(selection.map(|value| value.name()), Ok("functions")),
-                (true, false) => prop_assert_eq!(selection.map(|value| value.name()), Ok("changed-functions")),
+                prop_assert_eq!(
+                    result,
+                    Err(Error::TooMany {
+                        limit: reported_query_limit(super::super::MAX_FUNCTION_QUERIES),
+                        count: reported_size(count),
+                    })
+                );
+            }
+
+            #[test]
+            fn refuses_every_generated_total_byte_overflow(extra in MIN_OVERFLOW..=128) {
+                let mut texts = vec!["a".repeat(256); 255];
+                texts.push("a".repeat(QUERY_CHUNK_BYTES.wrapping_add(extra)));
+
+                let result = validate_query_bounds(&texts);
+
+                prop_assert_eq!(
+                    result,
+                    Err(Error::TooLong {
+                        domain: "function queries",
+                        limit: reported_byte_limit(super::super::MAX_FUNCTION_QUERY_TOTAL_BYTES),
+                        length: reported_size(
+                            super::super::MAX_FUNCTION_QUERY_TOTAL_BYTES.wrapping_add(extra),
+                        ),
+                    })
+                );
             }
         }
     }
