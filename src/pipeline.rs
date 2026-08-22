@@ -2008,7 +2008,7 @@ where
     let process_git =
         ProcessRunner::with_artifact_root(directory.to_path_buf(), owned_directory.identity());
     let git = CancellableRunner::new(&process_git, cancellation);
-    let result = TargetSelection::parse(request.selector.as_deref(), &request.functions)
+    let result = TargetSelection::parse_selection(request.selector.as_deref(), &request.functions)
         .map_err(selection_error)
         .map_err(|primary| before_report_refusal(PlanlessStage::Selector, primary))
         .map(|selection| (initial_executor, selection))
@@ -6174,8 +6174,8 @@ mod tests {
 
         #[test]
         fn retains_an_inventory_refusal_before_query_resolution() {
-            let queries =
-                FunctionQueries::parse(&["double".to_owned()]).expect("the exact query must parse");
+            let queries = FunctionQueries::parse_queries(&["double".to_owned()])
+                .expect("the exact query must parse");
 
             let error = resolve_current_inventory(
                 Err(CurrentError::UnconfiguredPackage {
@@ -9087,8 +9087,8 @@ mod tests {
             let git = ProcessRunner::new(repo.path().to_path_buf());
             let refusing = RefusingSource(&git);
             let tree = snapshot::checkout(&git).expect("the checkout must resolve");
-            let queries =
-                FunctionQueries::parse(&["double".to_owned()]).expect("the exact query must parse");
+            let queries = FunctionQueries::parse_queries(&["double".to_owned()])
+                .expect("the exact query must parse");
 
             let error = current_functions_from_inputs(
                 &refusing,
@@ -9127,8 +9127,8 @@ mod tests {
                 .expect("the commit must apply");
             let git = ProcessRunner::new(repo.path().to_path_buf());
             let tree = snapshot::checkout(&git).expect("the checkout must resolve");
-            let queries =
-                FunctionQueries::parse(&["double".to_owned()]).expect("the exact query must parse");
+            let queries = FunctionQueries::parse_queries(&["double".to_owned()])
+                .expect("the exact query must parse");
 
             let error = current_functions_from_inputs(
                 &git,

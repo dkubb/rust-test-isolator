@@ -795,7 +795,7 @@ mod tests {
 
     /// Parses one non-empty exact query set.
     pub(super) fn queries(texts: &[&str]) -> FunctionQueries {
-        FunctionQueries::parse(
+        FunctionQueries::parse_queries(
             &texts
                 .iter()
                 .map(|text| (*text).to_owned())

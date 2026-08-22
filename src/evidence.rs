@@ -4151,7 +4151,7 @@ mod tests {
                 .zip(targets)
                 .map(|((query, _name, disposition), target)| {
                     (
-                        FunctionQuery::parse(query).expect("the fixture query must parse"),
+                        FunctionQuery::parse_query(query).expect("the fixture query must parse"),
                         target,
                         *disposition,
                     )
@@ -4522,7 +4522,7 @@ mod tests {
                         Vec::new(),
                     ),
                     vec![(
-                        FunctionQuery::parse(query).expect("the method query must parse"),
+                        FunctionQuery::parse_query(query).expect("the method query must parse"),
                         target,
                         FunctionDisposition::Selected,
                     )],
@@ -7646,7 +7646,7 @@ mod proptests {
                     Vec::new(),
                 ),
                 vec![(
-                    FunctionQuery::parse(query).expect("the generated query must parse"),
+                    FunctionQuery::parse_query(query).expect("the generated query must parse"),
                     target,
                     disposition,
                 )],

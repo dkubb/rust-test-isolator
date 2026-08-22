@@ -310,7 +310,7 @@ impl FunctionQueries {
     ///
     /// Returns an error when no query was supplied or any query is unusable.
     #[inline]
-    pub fn parse(texts: &[String]) -> Result<Self, Error> {
+    pub fn parse_queries(texts: &[String]) -> Result<Self, Error> {
         if texts.is_empty() {
             return Err(Error::Empty {
                 domain: "function queries",
@@ -319,7 +319,7 @@ impl FunctionQueries {
         validate_query_bounds(texts)?;
         let queries = texts
             .iter()
-            .map(|text| FunctionQuery::parse(text))
+            .map(|text| FunctionQuery::parse_query(text))
             .collect::<Result<BTreeSet<_>, Error>>()?
             .into_iter()
             .collect();
@@ -368,11 +368,14 @@ impl TargetSelection {
     /// Returns an error when both inputs are absent or either supplied input
     /// is unusable.
     #[inline]
-    pub fn parse(selector: Option<&str>, function_texts: &[String]) -> Result<Self, Error> {
+    pub fn parse_selection(
+        selector: Option<&str>,
+        function_texts: &[String],
+    ) -> Result<Self, Error> {
         let query_set = if function_texts.is_empty() {
             None
         } else {
-            Some(FunctionQueries::parse(function_texts)?)
+            Some(FunctionQueries::parse_queries(function_texts)?)
         };
         match (selector, query_set) {
             (None, None) => Err(Error::MissingSelection),
@@ -440,7 +443,7 @@ impl FunctionQuery {
     /// Returns an error when the query is empty or outside the exact grammar
     /// ratified by IDEA Section 3.
     #[inline]
-    pub fn parse(text: &str) -> Result<Self, Error> {
+    pub fn parse_query(text: &str) -> Result<Self, Error> {
         if text.len() > MAX_FUNCTION_QUERY_BYTES {
             return Err(Error::TooLong {
                 domain: "function query",
@@ -838,7 +841,7 @@ mod tests {
         }
     }
 
-    mod parse {
+    mod parse_query {
         use super::{
             Error, FunctionQuery, MAX_FUNCTION_QUERY_BYTES, TargetKind, reported_byte_limit,
             reported_size,
@@ -847,7 +850,7 @@ mod tests {
 
         #[test]
         fn accepts_an_exact_short_projection() {
-            let query = FunctionQuery::parse("evidence::render")
+            let query = FunctionQuery::parse_query("evidence::render")
                 .expect("a supported short projection must parse");
 
             assert_eq!(query.original(), "evidence::render");
@@ -859,7 +862,7 @@ mod tests {
         fn accepts_an_exact_cargo_target_qualifier() {
             let text = "rust-test-isolator/bin:rust-test-isolator/evidence::render";
 
-            let query = FunctionQuery::parse(text)
+            let query = FunctionQuery::parse_query(text)
                 .expect("a supported fully qualified projection must parse");
             let target = query.target().expect("the target qualifier must exist");
 
@@ -874,12 +877,12 @@ mod tests {
         fn accepts_a_trait_owner_projection() {
             let projection = "model::<Display for FunctionKey>::fmt";
 
-            let query = FunctionQuery::parse(projection)
+            let query = FunctionQuery::parse_query(projection)
                 .expect("an exact trait owner projection must parse");
 
             assert_eq!(query.projection(), projection);
 
-            let root = FunctionQuery::parse("<Display for FunctionKey>::fmt")
+            let root = FunctionQuery::parse_query("<Display for FunctionKey>::fmt")
                 .expect("a root trait owner projection must parse");
             assert_eq!(root.projection(), "<Display for FunctionKey>::fmt");
         }
@@ -902,7 +905,7 @@ mod tests {
                 "model::<Display for FunctionKey::fmt",
             ] {
                 assert!(
-                    FunctionQuery::parse(text).is_err(),
+                    FunctionQuery::parse_query(text).is_err(),
                     "query {text:?} must refuse"
                 );
             }
@@ -918,7 +921,7 @@ mod tests {
                 "model::<Display for 1FunctionKey>::fmt",
                 "model::<Display for FunctionKey>::1fmt",
             ] {
-                let error = FunctionQuery::parse(text)
+                let error = FunctionQuery::parse_query(text)
                     .expect_err("an invalid identity component must refuse");
 
                 assert!(matches!(error, Error::Identity { .. }));
@@ -933,8 +936,8 @@ mod tests {
             let longest = components.join("::");
             let oversized = format!("{longest}a");
 
-            let accepted = FunctionQuery::parse(&longest);
-            let refused = FunctionQuery::parse(&oversized);
+            let accepted = FunctionQuery::parse_query(&longest);
+            let refused = FunctionQuery::parse_query(&oversized);
 
             assert_eq!(accepted.err(), None, "the query byte ceiling must parse");
             assert_eq!(
@@ -950,10 +953,10 @@ mod tests {
 
         #[test]
         fn ordinary_refusals_have_exact_source_shapes() {
-            let empty = FunctionQuery::parse("").expect_err("an empty query must refuse");
-            let malformed =
-                FunctionQuery::parse("evidence/render").expect_err("a malformed query must refuse");
-            let identity = FunctionQuery::parse("1package/lib:target/evidence::render")
+            let empty = FunctionQuery::parse_query("").expect_err("an empty query must refuse");
+            let malformed = FunctionQuery::parse_query("evidence/render")
+                .expect_err("a malformed query must refuse");
+            let identity = FunctionQuery::parse_query("1package/lib:target/evidence::render")
                 .expect_err("an invalid identity must refuse");
 
             assert!(empty.source().is_none());
@@ -1036,7 +1039,7 @@ mod tests {
         }
     }
 
-    mod function_queries_parse {
+    mod parse_queries {
         use super::{
             Error, FunctionQueries, MAX_FUNCTION_QUERIES, MAX_FUNCTION_QUERY_TOTAL_BYTES,
             reported_byte_limit, reported_query_limit, reported_size,
@@ -1045,7 +1048,7 @@ mod tests {
         #[test]
         fn requires_at_least_one_query() {
             assert_eq!(
-                FunctionQueries::parse(&[]),
+                FunctionQueries::parse_queries(&[]),
                 Err(Error::Empty {
                     domain: "function queries"
                 })
@@ -1060,8 +1063,8 @@ mod tests {
                 "zeta::run".to_owned(),
             ];
 
-            let queries =
-                FunctionQueries::parse(&texts).expect("a non-empty exact query set must parse");
+            let queries = FunctionQueries::parse_queries(&texts)
+                .expect("a non-empty exact query set must parse");
             let observed: Vec<&str> = queries
                 .queries()
                 .iter()
@@ -1075,7 +1078,7 @@ mod tests {
         fn refuses_one_invalid_member() {
             let texts = vec!["alpha::run".to_owned(), "alpha::*".to_owned()];
 
-            let _error = FunctionQueries::parse(&texts)
+            let _error = FunctionQueries::parse_queries(&texts)
                 .expect_err("one invalid query must refuse the complete set");
         }
 
@@ -1084,8 +1087,8 @@ mod tests {
             let accepted = vec!["module::run".to_owned(); MAX_FUNCTION_QUERIES];
             let refused = vec!["module::run".to_owned(); MAX_FUNCTION_QUERIES + 1];
 
-            let accepted_result = FunctionQueries::parse(&accepted);
-            let refused_result = FunctionQueries::parse(&refused);
+            let accepted_result = FunctionQueries::parse_queries(&accepted);
+            let refused_result = FunctionQueries::parse_queries(&refused);
 
             assert_eq!(
                 accepted_result.err(),
@@ -1109,7 +1112,7 @@ mod tests {
             let texts = vec![query; MAX_FUNCTION_QUERIES];
             let length = texts.iter().map(String::len).sum();
 
-            let result = FunctionQueries::parse(&texts);
+            let result = FunctionQueries::parse_queries(&texts);
 
             assert_eq!(
                 result,
@@ -1123,18 +1126,18 @@ mod tests {
         }
     }
 
-    mod target_selection_parse {
+    mod parse_selection {
         use super::{Error, TargetSelection};
         use core::error::Error as _;
 
         #[test]
         fn constructs_each_closed_selection_shape() {
             let function = vec!["evidence::render".to_owned()];
-            let change =
-                TargetSelection::parse(Some("HEAD"), &[]).expect("a change selection must parse");
-            let functions =
-                TargetSelection::parse(None, &function).expect("a function selection must parse");
-            let intersection = TargetSelection::parse(Some("HEAD"), &function)
+            let change = TargetSelection::parse_selection(Some("HEAD"), &[])
+                .expect("a change selection must parse");
+            let functions = TargetSelection::parse_selection(None, &function)
+                .expect("a function selection must parse");
+            let intersection = TargetSelection::parse_selection(Some("HEAD"), &function)
                 .expect("an intersected selection must parse");
 
             assert_eq!(change.name(), "change");
@@ -1153,7 +1156,7 @@ mod tests {
 
         #[test]
         fn refuses_an_absent_selection() {
-            let error = TargetSelection::parse(None, &[])
+            let error = TargetSelection::parse_selection(None, &[])
                 .expect_err("an absent target selection must refuse");
 
             assert_eq!(error, Error::MissingSelection);
@@ -1165,7 +1168,7 @@ mod tests {
         fn retains_a_selector_refusal() {
             let function = vec!["evidence::render".to_owned()];
             for functions in [&[][..], function.as_slice()] {
-                let error = TargetSelection::parse(Some("main...HEAD"), functions)
+                let error = TargetSelection::parse_selection(Some("main...HEAD"), functions)
                     .expect_err("an unsupported selector must refuse");
 
                 assert!(matches!(error, Error::Selector { .. }));
@@ -1178,7 +1181,7 @@ mod tests {
         fn refuses_an_invalid_function_before_composition() {
             let functions = vec!["evidence::*".to_owned()];
 
-            let error = TargetSelection::parse(Some("HEAD"), &functions)
+            let error = TargetSelection::parse_selection(Some("HEAD"), &functions)
                 .expect_err("an invalid function query must refuse");
 
             assert!(matches!(error, Error::Identity { .. }));
@@ -1187,10 +1190,10 @@ mod tests {
 
     #[test]
     fn ordinary_refusals_have_no_nested_source() {
-        let empty = FunctionQuery::parse("").expect_err("an empty query must refuse");
-        let malformed =
-            FunctionQuery::parse("evidence/render").expect_err("a malformed query must refuse");
-        let identity = FunctionQuery::parse("1package/lib:target/evidence::render")
+        let empty = FunctionQuery::parse_query("").expect_err("an empty query must refuse");
+        let malformed = FunctionQuery::parse_query("evidence/render")
+            .expect_err("a malformed query must refuse");
+        let identity = FunctionQuery::parse_query("1package/lib:target/evidence::render")
             .expect_err("an invalid identity must refuse");
 
         assert!(empty.source().is_none());
@@ -1219,7 +1222,7 @@ mod proptests {
         ) {
             let text = format!("{module}::{function}");
 
-            let query = FunctionQuery::parse(&text)
+            let query = FunctionQuery::parse_query(&text)
                 .expect("a generated exact projection must parse");
 
             prop_assert_eq!(query.original(), text.as_str());
@@ -1240,7 +1243,7 @@ mod proptests {
                 "{package}/{kind}:{target}/{module}::{function}"
             );
 
-            let query = FunctionQuery::parse(&text)
+            let query = FunctionQuery::parse_query(&text)
                 .expect("a generated qualified projection must parse");
 
             prop_assert_eq!(query.original(), text.as_str());
@@ -1258,9 +1261,9 @@ mod proptests {
             let first_texts = vec![left.clone(), right.clone(), left.clone()];
             let second_texts = vec![right, left];
 
-            let first_queries = FunctionQueries::parse(&first_texts)
+            let first_queries = FunctionQueries::parse_queries(&first_texts)
                 .expect("the first generated query set must parse");
-            let second_queries = FunctionQueries::parse(&second_texts)
+            let second_queries = FunctionQueries::parse_queries(&second_texts)
                 .expect("the second generated query set must parse");
 
             prop_assert_eq!(first_queries, second_queries);
@@ -1276,7 +1279,7 @@ mod proptests {
                 .map(|name| format!("module::{name}"))
                 .collect();
 
-            let selection = TargetSelection::parse(selector, &functions);
+            let selection = TargetSelection::parse_selection(selector, &functions);
 
             match (selector.is_some(), functions.is_empty()) {
                 (false, true) => prop_assert_eq!(selection, Err(super::Error::MissingSelection)),
