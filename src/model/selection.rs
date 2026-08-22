@@ -38,6 +38,7 @@ use crate::model::selector::{Error as SelectorError, Selector};
 use alloc::collections::BTreeSet;
 use core::error;
 use core::fmt;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// The greatest accepted number of raw function queries in one invocation.
 ///
@@ -53,6 +54,13 @@ pub const MAX_FUNCTION_QUERY_BYTES: usize = 4096;
 /// This independently bounds repeated short queries below count times the
 /// per-query ceiling.
 pub const MAX_FUNCTION_QUERY_TOTAL_BYTES: usize = 0x0001_0000;
+
+/// Packed ingress-state shift. Twenty low bits hold the total-byte budget;
+/// the remaining native-word bits hold the accepted count.
+const INGRESS_COUNT_SHIFT: u32 = 20;
+
+/// Packed ingress-state mask for the total-byte budget.
+const INGRESS_TOTAL_MASK: usize = 0x000f_ffff;
 
 /// Projects one in-memory size into the explicit-width refusal boundary.
 #[expect(
@@ -182,6 +190,70 @@ impl error::Error for Error {
             | Self::TooMany { .. }
             | Self::Malformed { .. } => None,
         }
+    }
+}
+
+/// One streaming raw-query budget for a command-line or embedding ingress.
+#[derive(Debug, Default)]
+pub struct FunctionQueryIngress {
+    /// Accepted count and total bytes updated in one atomic transaction.
+    state: AtomicUsize,
+}
+
+impl FunctionQueryIngress {
+    /// Creates one empty ingress budget.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            state: AtomicUsize::new(0),
+        }
+    }
+
+    /// Accepts one raw query only while every ingress ceiling remains valid.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when this query exceeds the per-query byte ceiling,
+    /// query-count ceiling, or aggregate byte ceiling.
+    #[inline]
+    pub fn accept(&self, text: String) -> Result<String, Error> {
+        if text.len() > MAX_FUNCTION_QUERY_BYTES {
+            return Err(Error::TooLong {
+                domain: "function query",
+                limit: reported_byte_limit(MAX_FUNCTION_QUERY_BYTES),
+                length: reported_size(text.len()),
+            });
+        }
+        let update = self
+            .state
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                let count = current >> INGRESS_COUNT_SHIFT;
+                let total_bytes = current & INGRESS_TOTAL_MASK;
+                let next_count = count.wrapping_add(1);
+                let next_total_bytes = total_bytes.wrapping_add(text.len());
+                (next_count <= MAX_FUNCTION_QUERIES
+                    && next_total_bytes <= MAX_FUNCTION_QUERY_TOTAL_BYTES)
+                    .then_some((next_count << INGRESS_COUNT_SHIFT).wrapping_add(next_total_bytes))
+            });
+        if let Err(current) = update {
+            let count = current >> INGRESS_COUNT_SHIFT;
+            let total_bytes = current & INGRESS_TOTAL_MASK;
+            let next_count = count.wrapping_add(1);
+            let next_total_bytes = total_bytes.wrapping_add(text.len());
+            if next_count <= MAX_FUNCTION_QUERIES {
+                return Err(Error::TooLong {
+                    domain: "function queries",
+                    limit: reported_byte_limit(MAX_FUNCTION_QUERY_TOTAL_BYTES),
+                    length: reported_size(next_total_bytes),
+                });
+            }
+            return Err(Error::TooMany {
+                limit: reported_query_limit(MAX_FUNCTION_QUERIES),
+                count: reported_size(next_count),
+            });
+        }
+        Ok(text)
     }
 }
 
@@ -519,13 +591,15 @@ fn identity<Value>(
 )]
 mod tests {
     use super::{
-        Error, FunctionQueries, FunctionQuery, MAX_FUNCTION_QUERIES, MAX_FUNCTION_QUERY_BYTES,
+        Error, FunctionQueries, FunctionQuery, FunctionQueryIngress, INGRESS_COUNT_SHIFT,
+        INGRESS_TOTAL_MASK, MAX_FUNCTION_QUERIES, MAX_FUNCTION_QUERY_BYTES,
         MAX_FUNCTION_QUERY_TOTAL_BYTES, TargetSelection, reported_byte_limit, reported_query_limit,
         reported_size, validate_query_bounds,
     };
     use crate::model::function::{Identifier, TargetKind};
     use crate::model::selector::Selector;
     use core::error::Error as _;
+    use core::sync::atomic::Ordering;
 
     fn every_error() -> Vec<Error> {
         let identity = Identifier::parse("1invalid").expect_err("the identity fixture must refuse");
@@ -552,6 +626,24 @@ mod tests {
             },
             Error::Selector { source: selector },
         ]
+    }
+
+    fn ingress_state(ingress: &FunctionQueryIngress) -> (usize, usize) {
+        let state = ingress.state.load(Ordering::Relaxed);
+        (state >> INGRESS_COUNT_SHIFT, state & INGRESS_TOTAL_MASK)
+    }
+
+    mod new {
+        use super::{FunctionQueryIngress, ingress_state};
+
+        #[test]
+        fn creates_an_empty_ingress_budget() {
+            let ingress = FunctionQueryIngress::new();
+
+            let state = ingress_state(&ingress);
+
+            assert_eq!(state, (0, 0));
+        }
     }
 
     mod reported_byte_limit {
@@ -584,6 +676,104 @@ mod tests {
             let observed = [reported_size(0), reported_size(0x0001_0000)];
 
             assert_eq!(observed, [0, 0x0001_0000]);
+        }
+    }
+
+    mod accept {
+        use super::{
+            Error, FunctionQueryIngress, MAX_FUNCTION_QUERIES, MAX_FUNCTION_QUERY_BYTES,
+            MAX_FUNCTION_QUERY_TOTAL_BYTES, ingress_state, reported_byte_limit,
+            reported_query_limit, reported_size,
+        };
+
+        #[test]
+        fn accepts_one_query_and_records_its_budget() {
+            let ingress = FunctionQueryIngress::new();
+
+            let result = ingress.accept("module::run".to_owned());
+            let state = ingress_state(&ingress);
+
+            assert_eq!(result, Ok("module::run".to_owned()));
+            assert_eq!(state, (1, "module::run".len()));
+        }
+
+        #[test]
+        fn accepts_one_query_at_the_per_query_byte_ceiling() {
+            let ingress = FunctionQueryIngress::new();
+            let text = "a".repeat(MAX_FUNCTION_QUERY_BYTES);
+
+            let result = ingress.accept(text.clone());
+            let state = ingress_state(&ingress);
+
+            assert_eq!(result, Ok(text));
+            assert_eq!(state, (1, MAX_FUNCTION_QUERY_BYTES));
+        }
+
+        #[test]
+        fn refuses_a_query_above_the_per_query_ceiling_without_mutation() {
+            let ingress = FunctionQueryIngress::new();
+            let length = MAX_FUNCTION_QUERY_BYTES.wrapping_add(1);
+
+            let result = ingress.accept("a".repeat(length));
+            let state = ingress_state(&ingress);
+
+            assert_eq!(
+                result,
+                Err(Error::TooLong {
+                    domain: "function query",
+                    limit: reported_byte_limit(MAX_FUNCTION_QUERY_BYTES),
+                    length: reported_size(length),
+                })
+            );
+            assert_eq!(state, (0, 0));
+        }
+
+        #[test]
+        fn refuses_the_first_query_above_the_count_ceiling() {
+            let ingress = FunctionQueryIngress::new();
+            let texts = vec!["a".to_owned(); MAX_FUNCTION_QUERIES.wrapping_add(1)];
+            let mut expected = vec![Ok("a".to_owned()); MAX_FUNCTION_QUERIES];
+            expected.push(Err(Error::TooMany {
+                limit: reported_query_limit(MAX_FUNCTION_QUERIES),
+                count: reported_size(MAX_FUNCTION_QUERIES.wrapping_add(1)),
+            }));
+
+            let results = texts
+                .into_iter()
+                .map(|text| ingress.accept(text))
+                .collect::<Vec<_>>();
+            let state = ingress_state(&ingress);
+
+            assert_eq!(results, expected);
+            assert_eq!(state, (MAX_FUNCTION_QUERIES, MAX_FUNCTION_QUERIES));
+        }
+
+        #[test]
+        fn refuses_the_first_byte_above_the_total_ceiling() {
+            let ingress = FunctionQueryIngress::new();
+            let mut texts = vec!["a".repeat(256); 255];
+            texts.push("a".repeat(257));
+            let mut expected = vec![Ok("a".repeat(256)); 255];
+            expected.push(Err(Error::TooLong {
+                domain: "function queries",
+                limit: reported_byte_limit(MAX_FUNCTION_QUERY_TOTAL_BYTES),
+                length: reported_size(MAX_FUNCTION_QUERY_TOTAL_BYTES.wrapping_add(1)),
+            }));
+
+            let results = texts
+                .into_iter()
+                .map(|text| ingress.accept(text))
+                .collect::<Vec<_>>();
+            let state = ingress_state(&ingress);
+
+            assert_eq!(results, expected);
+            assert_eq!(
+                state,
+                (
+                    MAX_FUNCTION_QUERIES.wrapping_sub(1),
+                    MAX_FUNCTION_QUERY_TOTAL_BYTES.wrapping_sub(256),
+                )
+            );
         }
     }
 

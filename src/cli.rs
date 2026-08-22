@@ -18,6 +18,9 @@
     reason = "items follow the documented command-surface order of ARCHITECTURE Section 3"
 )]
 
+use crate::model::selection::FunctionQueryIngress;
+use alloc::sync::Arc;
+use clap::builder::{StringValueParser, TypedValueParser as _};
 use clap::{ArgGroup, Parser};
 use core::num::NonZeroUsize;
 
@@ -68,7 +71,14 @@ pub struct Cli {
 
     /// One exact current-function projection. Repeat to select more than one
     /// function; combine with `SELECTOR` to intersect both target sets.
-    #[arg(long = "function", value_name = "FUNCTION")]
+    #[arg(
+        long = "function",
+        value_name = "FUNCTION",
+        value_parser = {
+            let ingress = Arc::new(FunctionQueryIngress::new());
+            StringValueParser::new().try_map(move |text: String| ingress.accept(text))
+        }
+    )]
     pub functions: Vec<String>,
 
     /// An optional change selector: `HEAD`, `<start>..<end>`, or
@@ -378,9 +388,21 @@ mod tests {
     }
 
     mod try_parse_from {
+        use super::super::Cli;
         use super::parse;
+        use crate::model::selection::{MAX_FUNCTION_QUERIES, MAX_FUNCTION_QUERY_BYTES};
+        use clap::Parser as _;
         use clap::error::ErrorKind;
         use core::num::NonZeroUsize;
+
+        fn function_arguments(values: &[String]) -> Vec<String> {
+            let mut arguments = vec!["rust-test-isolator".to_owned()];
+            for value in values {
+                arguments.push("--function".to_owned());
+                arguments.push(value.clone());
+            }
+            arguments
+        }
 
         #[test]
         fn accepts_a_bare_selector_with_default_flags() {
@@ -413,6 +435,52 @@ mod tests {
 
             assert_eq!(cli.selector, None);
             assert_eq!(cli.functions, ["evidence::render", "pipeline::run"]);
+        }
+
+        #[test]
+        fn accepts_the_exact_raw_query_count_and_total_byte_ceilings() {
+            let query = "a".repeat(256);
+            let values = vec![query; MAX_FUNCTION_QUERIES];
+            let arguments = function_arguments(&values);
+
+            let cli = Cli::try_parse_from(arguments)
+                .expect("the exact raw query count and total-byte ceilings must parse");
+
+            assert_eq!(cli.functions, values);
+        }
+
+        #[test]
+        fn refuses_the_first_query_above_the_per_query_byte_ceiling() {
+            let values = vec!["a".repeat(MAX_FUNCTION_QUERY_BYTES + 1)];
+            let arguments = function_arguments(&values);
+
+            let error = Cli::try_parse_from(arguments)
+                .expect_err("the first query above the byte ceiling must refuse");
+
+            assert_eq!(error.kind(), ErrorKind::ValueValidation);
+        }
+
+        #[test]
+        fn refuses_the_first_query_above_the_count_ceiling() {
+            let values = vec!["a".to_owned(); MAX_FUNCTION_QUERIES + 1];
+            let arguments = function_arguments(&values);
+
+            let error = Cli::try_parse_from(arguments)
+                .expect_err("the first query above the count ceiling must refuse");
+
+            assert_eq!(error.kind(), ErrorKind::ValueValidation);
+        }
+
+        #[test]
+        fn refuses_the_first_byte_above_the_total_query_ceiling() {
+            let mut values = vec!["a".repeat(256); 255];
+            values.push("a".repeat(257));
+            let arguments = function_arguments(&values);
+
+            let error = Cli::try_parse_from(arguments)
+                .expect_err("the first aggregate byte above the ceiling must refuse");
+
+            assert_eq!(error.kind(), ErrorKind::ValueValidation);
         }
 
         #[test]
