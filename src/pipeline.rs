@@ -1922,6 +1922,9 @@ pub fn run_cancellable(
 #[inline]
 #[must_use]
 pub fn current_directory_failure(request: &Request, kind: io::ErrorKind) -> Error {
+    if let Err(source) = selection::validate_query_bounds(&request.functions) {
+        return selection_error(source);
+    }
     report_without_owned_root(
         request,
         Error::CurrentDirectory {
@@ -1969,6 +1972,7 @@ fn run_with_cleanup<E>(
 where
     E: Executor + Sync,
 {
+    selection::validate_query_bounds(&request.functions).map_err(selection_error)?;
     let root = owned_root();
     run_with_cleanup_and_root(
         initial_executor,
@@ -6057,6 +6061,62 @@ fn completed_children_refusal(primary: Error, children: CompletedChildren) -> Er
     reason = "unit tests live inline with the code under test"
 )]
 mod tests {
+    mod current_directory_failure {
+        use super::super::{Error, Request, current_directory_failure};
+        use crate::cli::Mode;
+        use crate::model::selection::{Error as SelectionError, MAX_FUNCTION_QUERY_BYTES};
+        use crate::model::task::JobLimit;
+        use core::num::NonZeroUsize;
+        use std::io;
+
+        fn request(functions: Vec<String>) -> Request {
+            Request {
+                selector: None,
+                functions,
+                mode: Mode::Test,
+                jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                fail_fast: false,
+                verbose: false,
+            }
+        }
+
+        #[test]
+        fn retains_a_bounded_rootless_refusal_as_terminal_evidence() {
+            let request = request(vec!["evidence::render".to_owned()]);
+
+            let error = current_directory_failure(&request, io::ErrorKind::NotFound);
+
+            assert_eq!(
+                error.to_string(),
+                "the current directory could not be read: entity not found"
+            );
+            assert!(error.terminal_report().is_some());
+        }
+
+        #[test]
+        fn refuses_unbounded_queries_without_copying_evidence() {
+            let request = request(vec!["a".repeat(MAX_FUNCTION_QUERY_BYTES + 1)]);
+            let expected_limit = u32::try_from(MAX_FUNCTION_QUERY_BYTES)
+                .expect("the configured query-byte limit must fit in u32");
+            let expected_length = u64::try_from(MAX_FUNCTION_QUERY_BYTES + 1)
+                .expect("the first overflowing query length must fit in u64");
+
+            let error = current_directory_failure(&request, io::ErrorKind::NotFound);
+
+            assert!(matches!(
+                &error,
+                Error::Selection {
+                    source: SelectionError::TooLong {
+                        domain: "function query",
+                        limit,
+                        length,
+                    }
+                } if *limit == expected_limit && *length == expected_length
+            ));
+            assert!(error.terminal_report().is_none());
+        }
+    }
+
     mod source_or_record {
         use super::super::source_or_record;
         use crate::discover::targets::SourceReadError;
@@ -13223,6 +13283,7 @@ fn main() {
         use crate::model::repository::{
             AbsolutePath, TargetTriple, ToolName, ToolVersions, Version,
         };
+        use crate::model::selection::{Error as SelectionError, MAX_FUNCTION_QUERY_BYTES};
         use crate::model::task::{Capture, JobLimit, Observation};
         use crate::pipeline::{
             Error, PrePlanCancellationCause, PrimaryFailureKind, Report, Request,
@@ -14828,6 +14889,33 @@ fn main() {
                     .contains("\"selection\":{\"kind\":\"functions\",\"queries\":[\"missing\"]}")
             );
             assert!(!failure.report().events.contains("\"run_id\":"));
+        }
+
+        #[test]
+        fn refuses_an_unbounded_embedding_request_before_evidence_or_root_creation() {
+            let repo = witness();
+            let mut function_request = request();
+            function_request.selector = None;
+            function_request.functions = vec!["a".repeat(MAX_FUNCTION_QUERY_BYTES + 1)];
+            let expected_limit = u32::try_from(MAX_FUNCTION_QUERY_BYTES)
+                .expect("the configured query-byte limit must fit in u32");
+            let expected_length = u64::try_from(MAX_FUNCTION_QUERY_BYTES + 1)
+                .expect("the first overflowing query length must fit in u64");
+
+            let error = run(&function_request, repo.path())
+                .expect_err("an unbounded embedding request must refuse at ingress");
+
+            assert!(matches!(
+                &error,
+                Error::Selection {
+                    source: SelectionError::TooLong {
+                        domain: "function query",
+                        limit,
+                        length,
+                    }
+                } if *limit == expected_limit && *length == expected_length
+            ));
+            assert!(error.terminal_report().is_none());
         }
 
         #[test]
@@ -17206,20 +17294,120 @@ fn main() {
     reason = "property contracts stay inline with the production function they verify"
 )]
 mod proptests {
+    #[expect(
+        clippy::expect_used,
+        reason = "the property fixture materializes a statically valid one-job limit"
+    )]
+    mod current_directory_failure {
+        use crate::cli::Mode;
+        use crate::model::selection::{Error as SelectionError, MAX_FUNCTION_QUERY_BYTES};
+        use crate::model::task::JobLimit;
+        use crate::pipeline::{Error, Request, current_directory_failure};
+        use core::num::NonZeroUsize;
+        use proptest::prelude::*;
+        use std::io;
+
+        const MIN_EXTRA: usize = 1;
+
+        fn request(functions: Vec<String>) -> Request {
+            Request {
+                selector: None,
+                functions,
+                mode: Mode::Test,
+                jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                fail_fast: false,
+                verbose: false,
+            }
+        }
+
+        fn error_kind(case: u8) -> (io::ErrorKind, &'static str) {
+            match case {
+                0 => (io::ErrorKind::NotFound, "entity not found"),
+                1 => (io::ErrorKind::PermissionDenied, "permission denied"),
+                2 => (io::ErrorKind::AlreadyExists, "entity already exists"),
+                _ => (io::ErrorKind::InvalidInput, "invalid input parameter"),
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn retains_every_generated_bounded_request(
+                case in u8::MIN..4,
+                function in "[a-z][a-z0-9_]{0,15}",
+            ) {
+                let request = request(vec![format!("module::{function}")]);
+                let (kind, detail) = error_kind(case);
+
+                let error = current_directory_failure(&request, kind);
+
+                prop_assert_eq!(
+                    error.to_string(),
+                    format!("the current directory could not be read: {detail}")
+                );
+                prop_assert!(error.terminal_report().is_some());
+            }
+
+            #[test]
+            fn refuses_every_generated_query_overflow_without_evidence(extra in MIN_EXTRA..=128) {
+                let length = MAX_FUNCTION_QUERY_BYTES.wrapping_add(extra);
+                let request = request(vec!["a".repeat(length)]);
+                let expected_limit = u32::try_from(MAX_FUNCTION_QUERY_BYTES)
+                    .expect("the configured query-byte limit must fit in u32");
+                let expected_length = u64::try_from(length)
+                    .expect("the generated overflowing query length must fit in u64");
+
+                let error = current_directory_failure(&request, io::ErrorKind::NotFound);
+
+                prop_assert!(matches!(
+                    &error,
+                    Error::Selection {
+                        source: SelectionError::TooLong {
+                            domain: "function query",
+                            limit,
+                            length: observed,
+                        }
+                    } if *limit == expected_limit && *observed == expected_length
+                ), "an oversized request must retain the exact selection refusal");
+                prop_assert!(error.terminal_report().is_none());
+            }
+        }
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "the property fixture materializes a statically valid one-job limit"
+    )]
     mod run {
+        use crate::cli::Mode;
         use crate::failure::ExitStatus;
-        use crate::pipeline::configuration_from;
+        use crate::model::selection::{Error as SelectionError, MAX_FUNCTION_QUERY_BYTES};
+        use crate::model::task::JobLimit;
         use crate::pipeline::tests::{
             property_function_runs, property_run, run::property_contract_scenario_matrix,
         };
+        use crate::pipeline::{Error, Request, configuration_from, run};
         use crate::source::config::Activity;
         use crate::source::index::Index;
+        use core::num::NonZeroUsize;
         use proptest::prelude::*;
+        use std::path::Path;
 
         const MIN_JOBS: u8 = 1;
+        const MIN_OVERFLOW: usize = 1;
         const MAX_JOBS: u8 = 2;
         const MIN_REPEATS: u8 = 1;
         const MAX_REPEATS: u8 = 5;
+
+        fn request(functions: Vec<String>) -> Request {
+            Request {
+                selector: Some("HEAD".to_owned()),
+                functions,
+                mode: Mode::Test,
+                jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                fail_fast: false,
+                verbose: false,
+            }
+        }
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(4))]
@@ -17295,6 +17483,31 @@ mod proptests {
                 prop_assert!(combined.events.contains("\"kind\":\"changed-functions\""));
                 prop_assert_eq!(direct.events.matches("\"original\":\"double\"").count(), 2);
                 prop_assert_eq!(combined.events.matches("\"original\":\"double\"").count(), 2);
+            }
+
+            #[test]
+            fn refuses_every_generated_unbounded_request_before_root_creation(
+                extra in MIN_OVERFLOW..=128,
+            ) {
+                let length = MAX_FUNCTION_QUERY_BYTES.wrapping_add(extra);
+                let request = request(vec!["a".repeat(length)]);
+                let expected_limit = u32::try_from(MAX_FUNCTION_QUERY_BYTES)
+                    .expect("the configured query-byte limit must fit in u32");
+                let expected_length = u64::try_from(length)
+                    .expect("the generated overflowing query length must fit in u64");
+
+                let result = run(&request, Path::new("/unused"));
+
+                prop_assert!(matches!(
+                    result,
+                    Err(Error::Selection {
+                        source: SelectionError::TooLong {
+                            domain: "function query",
+                            limit,
+                            length: observed,
+                        }
+                    }) if limit == expected_limit && observed == expected_length
+                ), "an oversized request must refuse before root creation");
             }
 
         }
