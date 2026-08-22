@@ -3638,6 +3638,26 @@ fn discovered_for_run<'runner>(
     change: &ResolvedChange,
     cancellation: &Cancellation,
 ) -> Result<CapturedDiscovery<'runner>, RunFailure> {
+    acquire_discovery_inputs(executor, directory, context, cancellation).and_then(|inputs| {
+        changed_discovery_from_inputs(git, change, &inputs.targets, &inputs.configurations)
+    })
+}
+
+/// Cargo-owned inputs shared by source-discovery paths.
+struct AcquiredDiscoveryInputs {
+    /// Every supported production Cargo target in metadata order.
+    targets: Vec<SourceTarget>,
+    /// Exact package compiler configurations under the run axes.
+    configurations: Configurations,
+}
+
+/// Acquires metadata and compiler configuration exactly once per invocation.
+fn acquire_discovery_inputs(
+    executor: &dyn Executor,
+    directory: &Path,
+    context: DiscoveryContext<'_>,
+    cancellation: &Cancellation,
+) -> Result<AcquiredDiscoveryInputs, RunFailure> {
     let metadata = metadata::acquire_cancellable(
         executor,
         directory,
@@ -3676,41 +3696,52 @@ fn discovered_for_run<'runner>(
             ));
         }
     };
-    let dispatch = change.dispatch();
-    let before = snapshot_tree(dispatch.before_snapshot());
-    let after = after_tree(dispatch.after_snapshot());
-    let snapshot = TreeSources::new(git, before, after);
-    let source_targets: Vec<SourceTarget> = workspace_context.index.targets().cloned().collect();
+    let targets: Vec<SourceTarget> = workspace_context.index.targets().cloned().collect();
     configurations(
         executor,
         directory,
         context.owned,
         context.build,
-        &source_targets,
+        &targets,
         cancellation,
     )
     .map_err(before_report_probe)
-    .and_then(|configurations| {
-        let source_refusal = RefCell::new(None);
-        let indexed = ModuleIndex::from_acquired_sources(
-            source_targets,
-            &|path| source_or_record(snapshot.acquire_before(path), &source_refusal),
-            &|path| source_or_record(snapshot.acquire_after(path), &source_refusal),
-            &|package| configurations.get(package),
-        );
-        if let Some(source) = source_refusal.into_inner() {
-            return Err(before_report_discovery(discovery_error(
-                targets::Error::SourceRead { source },
-            )));
-        }
-        let index = indexed.map_err(before_report_module_projection)?;
-        discover(change.changes(), &index, &snapshot, &configurations)
-            .map(|discovery| CapturedDiscovery {
-                discovery,
-                snapshot,
-            })
-            .map_err(before_report_target_projection)
+    .map(|configurations| AcquiredDiscoveryInputs {
+        targets,
+        configurations,
     })
+}
+
+/// Discovers one resolved Git change from already captured Cargo inputs.
+fn changed_discovery_from_inputs<'runner>(
+    git: &'runner dyn Runner,
+    change: &ResolvedChange,
+    targets: &[SourceTarget],
+    configurations: &Configurations,
+) -> Result<CapturedDiscovery<'runner>, RunFailure> {
+    let dispatch = change.dispatch();
+    let before = snapshot_tree(dispatch.before_snapshot());
+    let after = after_tree(dispatch.after_snapshot());
+    let snapshot = TreeSources::new(git, before, after);
+    let source_refusal = RefCell::new(None);
+    let indexed = ModuleIndex::from_acquired_sources(
+        targets.to_vec(),
+        &|path| source_or_record(snapshot.acquire_before(path), &source_refusal),
+        &|path| source_or_record(snapshot.acquire_after(path), &source_refusal),
+        &|package| configurations.get(package),
+    );
+    if let Some(source) = source_refusal.into_inner() {
+        return Err(before_report_discovery(discovery_error(
+            targets::Error::SourceRead { source },
+        )));
+    }
+    let index = indexed.map_err(before_report_module_projection)?;
+    discover(change.changes(), &index, &snapshot, configurations)
+        .map(|discovery| CapturedDiscovery {
+            discovery,
+            snapshot,
+        })
+        .map_err(before_report_target_projection)
 }
 
 /// Preserves one module-graph refusal with its path-specific Git acquisition.
