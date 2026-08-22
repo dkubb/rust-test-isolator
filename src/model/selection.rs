@@ -1745,6 +1745,84 @@ mod proptests {
         }
     }
 
+    mod parse_selection {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn chooses_the_generated_nonempty_selection_shape(
+                selector in option::of(Just("HEAD")),
+                function in option::of("[a-z][a-z0-9_]{0,15}"),
+            ) {
+                let functions: Vec<String> = function
+                    .into_iter()
+                    .map(|name| format!("module::{name}"))
+                    .collect();
+
+                let selection = TargetSelection::parse_selection(selector, &functions);
+
+                match (selector.is_some(), functions.is_empty()) {
+                    (false, true) => {
+                        prop_assert_eq!(selection, Err(Error::MissingSelection));
+                    }
+                    (true, true) => {
+                        prop_assert_eq!(selection.map(|value| value.name()), Ok("change"));
+                    }
+                    (false, false) => {
+                        prop_assert_eq!(selection.map(|value| value.name()), Ok("functions"));
+                    }
+                    (true, false) => {
+                        prop_assert_eq!(
+                            selection.map(|value| value.name()),
+                            Ok("changed-functions")
+                        );
+                    }
+                }
+            }
+
+            #[test]
+            fn refuses_every_generated_unsupported_selector(
+                start in "[a-z][a-z0-9_]{0,15}",
+                with_function in any::<bool>(),
+            ) {
+                let selector = format!("{start}...HEAD");
+                let functions = if with_function {
+                    vec!["module::run".to_owned()]
+                } else {
+                    Vec::new()
+                };
+
+                let result = TargetSelection::parse_selection(Some(&selector), &functions);
+
+                prop_assert!(
+                    matches!(result, Err(Error::Selector { .. })),
+                    "an unsupported selector must retain a selector refusal"
+                );
+            }
+
+            #[test]
+            fn retains_every_generated_function_refusal_before_composition(
+                selector in option::of(Just("HEAD")),
+                name in "[a-z][a-z0-9_]{0,15}",
+            ) {
+                let functions = vec![format!("module::{name}*")];
+
+                let result = TargetSelection::parse_selection(selector, &functions);
+
+                prop_assert_eq!(
+                    result,
+                    Err(Error::Identity {
+                        component: "identifier",
+                        source: FunctionError::Malformed {
+                            domain: "identifier",
+                            detail: "character '*' is not allowed in an identifier".to_owned(),
+                        },
+                    })
+                );
+            }
+        }
+    }
+
     proptest! {
         #[test]
         fn parses_generated_short_projections(
