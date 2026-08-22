@@ -13331,8 +13331,9 @@ fn main() {
         use crate::process::{REMOVED_VARIABLES, StdoutCapture};
         use crate::source::config::Activity;
         use crate::source::index::Index;
+        use serde_json::Value;
         #[cfg(unix)]
-        use serde_json::{Value, json};
+        use serde_json::json;
         #[cfg(unix)]
         use std::collections::BTreeSet;
         use std::env;
@@ -14826,6 +14827,58 @@ fn main() {
             assert!(report.events.contains("\"task_count\":1"));
             assert!(report.summary.contains(
                 "selector HEAD intersected with 1 function query(s) resolved to 1 task(s)"
+            ));
+        }
+
+        #[test]
+        fn retains_selected_and_outside_queries_in_a_partial_intersection() {
+            let repo = packaged(MANIFEST, PRIVATE_LIBRARY);
+            write(
+                &repo,
+                &PRIVATE_LIBRARY.replace(PRIVATE_BODY, PRIVATE_CHANGE),
+            );
+            let mut function_request = request();
+            function_request.functions = vec!["is_large".to_owned(), "describe".to_owned()];
+
+            let report = run(&function_request, repo.path())
+                .expect("the partial changed-function invocation must complete");
+            let summary: Value = serde_json::from_str(
+                report
+                    .events
+                    .lines()
+                    .last()
+                    .expect("the run summary must be present"),
+            )
+            .expect("the run summary must parse");
+            let dispositions = summary
+                .pointer("/selection/queries")
+                .and_then(Value::as_array)
+                .expect("the normalized query evidence must be present")
+                .iter()
+                .map(|query| {
+                    (
+                        query.pointer("/original").and_then(Value::as_str),
+                        query.pointer("/disposition").and_then(Value::as_str),
+                    )
+                })
+                .collect::<Vec<_>>();
+
+            assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+            assert_eq!(
+                dispositions,
+                [
+                    (Some("describe"), Some("outside-change")),
+                    (Some("is_large"), Some("selected")),
+                ]
+            );
+            assert_eq!(
+                summary.pointer("/task_count").and_then(Value::as_u64),
+                Some(1),
+                "{}",
+                report.events
+            );
+            assert!(report.summary.contains(
+                "selector HEAD intersected with 2 function query(s) resolved to 1 task(s)"
             ));
         }
 
