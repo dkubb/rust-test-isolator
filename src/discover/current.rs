@@ -697,11 +697,13 @@ fn source_refusal(acquisition: &AcquiredSource, cause: Error) -> Error {
 mod tests {
     use super::{CurrentFunctions, Error, inventory};
     use crate::cargo::{Error as CargoError, ModuleIndex, SourceTarget};
+    use crate::discover::spans::Error as SpansError;
     use crate::discover::targets::{Configurations, SourceReadError, Sources};
     use crate::failure::FailureClass;
-    use crate::git::blob::AcquiredSourceCalls;
+    use crate::git::blob::{AcquiredSource, AcquiredSourceCalls};
     use crate::model::function::{
-        CargoTarget, ExplicitInputs, PackageName, TargetKind, TargetName,
+        CargoTarget, CfgActivity, ExplicitInputs, PackageName, PredicateEvidence, TargetKind,
+        TargetName,
     };
     use crate::model::repository::RepositoryPath;
     use crate::model::selection::FunctionQueries;
@@ -802,6 +804,288 @@ mod tests {
                 .collect::<Vec<_>>(),
         )
         .expect("the queries must parse")
+    }
+
+    /// One ordinary source-boundary refusal.
+    fn source_read_refusal(detail: &str) -> Error {
+        Error::SourceRead {
+            source: SourceReadError::new(detail.to_owned()),
+        }
+    }
+
+    /// One later refusal attached to a successful current-source acquisition.
+    fn source_projection_refusal(cause: Error) -> Error {
+        let acquisition =
+            AcquiredSource::unobserved(path("src/lib.rs"), Some("pub fn value() {}".to_owned()));
+        Error::SourceProjection {
+            source: Box::new(acquisition.refused(cause)),
+        }
+    }
+
+    /// One ordinary Cargo-location refusal.
+    fn location_refusal() -> Error {
+        Error::Location {
+            source: Box::new(CargoError::AmbiguousPath {
+                path: path("src/lib.rs"),
+                candidates: vec!["alpha:lib:first".to_owned()],
+            }),
+        }
+    }
+
+    /// One ordinary supported-span refusal.
+    fn spans_refusal() -> Error {
+        Error::Spans {
+            source: SpansError::Span {
+                file: path("src/lib.rs"),
+                span: 1..2,
+            },
+        }
+    }
+
+    /// Every current-discovery leaf refusal with no nested error source.
+    fn leaf_refusals() -> Vec<Error> {
+        let inactive = PredicateEvidence::new("feature = \"extra\"")
+            .expect("the predicate evidence must build");
+        vec![
+            Error::MissingSource {
+                path: path("src/missing.rs"),
+            },
+            Error::UnconfiguredPackage {
+                package: "alpha".to_owned(),
+            },
+            Error::MissingQuery {
+                query: "missing".to_owned(),
+            },
+            Error::TargetMismatchQuery {
+                query: "alpha/bin:missing/run".to_owned(),
+                candidates: vec!["alpha/lib:alpha/run".to_owned()],
+            },
+            Error::AmbiguousQuery {
+                query: "run".to_owned(),
+                candidates: vec![
+                    "alpha/lib:alpha/run".to_owned(),
+                    "alpha/bin:tool/run".to_owned(),
+                ],
+            },
+            Error::UnavailableQuery {
+                query: "disabled".to_owned(),
+                function: "alpha/lib:alpha/disabled".to_owned(),
+                activity: CfgActivity::Inactive {
+                    predicate: inactive,
+                },
+            },
+        ]
+    }
+
+    mod class {
+        use super::*;
+
+        #[test]
+        fn classifies_each_refusal_source() {
+            let mut errors = vec![
+                source_read_refusal("read refused"),
+                source_projection_refusal(Error::MissingSource {
+                    path: path("src/lib.rs"),
+                }),
+                location_refusal(),
+                spans_refusal(),
+            ];
+            errors.extend(leaf_refusals());
+
+            let classes = errors.iter().map(Error::class).collect::<Vec<_>>();
+
+            assert_eq!(
+                classes,
+                [
+                    FailureClass::Tooling,
+                    FailureClass::Discovery,
+                    FailureClass::Discovery,
+                    FailureClass::Discovery,
+                    FailureClass::Discovery,
+                    FailureClass::Discovery,
+                    FailureClass::Discovery,
+                    FailureClass::Discovery,
+                    FailureClass::Discovery,
+                    FailureClass::Discovery,
+                ]
+            );
+        }
+    }
+
+    mod fmt {
+        use super::*;
+
+        #[test]
+        fn renders_each_refusal_shape_exactly() {
+            let inactive = PredicateEvidence::new("feature = \"extra\"")
+                .expect("the predicate evidence must build");
+            let errors = [
+                source_read_refusal("read refused"),
+                source_projection_refusal(Error::MissingSource {
+                    path: path("src/projected.rs"),
+                }),
+                location_refusal(),
+                spans_refusal(),
+                Error::MissingSource {
+                    path: path("src/missing.rs"),
+                },
+                Error::UnconfiguredPackage {
+                    package: "alpha".to_owned(),
+                },
+                Error::MissingQuery {
+                    query: "missing".to_owned(),
+                },
+                Error::TargetMismatchQuery {
+                    query: "alpha/bin:missing/run".to_owned(),
+                    candidates: vec!["alpha/lib:alpha/run".to_owned()],
+                },
+                Error::AmbiguousQuery {
+                    query: "run".to_owned(),
+                    candidates: vec![
+                        "alpha/lib:alpha/run".to_owned(),
+                        "alpha/bin:tool/run".to_owned(),
+                    ],
+                },
+                Error::UnavailableQuery {
+                    query: "disabled".to_owned(),
+                    function: "alpha/lib:alpha/disabled".to_owned(),
+                    activity: CfgActivity::Inactive {
+                        predicate: inactive,
+                    },
+                },
+            ];
+
+            let rendered = errors.iter().map(ToString::to_string).collect::<Vec<_>>();
+
+            assert_eq!(
+                rendered,
+                [
+                    "read refused",
+                    "claimed current source src/projected.rs is absent",
+                    "path src/lib.rs is claimed by several targets: alpha:lib:first",
+                    "src/lib.rs reports the unusable owned span 1..2",
+                    "claimed current source src/missing.rs is absent",
+                    "package alpha has no recorded build configuration",
+                    "function query \"missing\" has no supported current match",
+                    "function query \"alpha/bin:missing/run\" names no function in that Cargo \
+                     target; canonical candidates: alpha/lib:alpha/run",
+                    "function query \"run\" is ambiguous: alpha/lib:alpha/run, \
+                     alpha/bin:tool/run",
+                    "function query \"disabled\" names alpha/lib:alpha/disabled, which is \
+                     inactive",
+                ]
+            );
+        }
+    }
+
+    mod source {
+        use super::*;
+
+        #[test]
+        fn returns_each_nested_cause_and_no_cause_for_leaf_refusals() {
+            let mut errors = vec![
+                source_read_refusal("read refused"),
+                source_projection_refusal(Error::MissingSource {
+                    path: path("src/projected.rs"),
+                }),
+                location_refusal(),
+                spans_refusal(),
+            ];
+            errors.extend(leaf_refusals());
+
+            let sources = errors
+                .iter()
+                .map(|error| error.source().map(ToString::to_string))
+                .collect::<Vec<_>>();
+
+            assert_eq!(
+                sources,
+                [
+                    Some("read refused".to_owned()),
+                    Some("claimed current source src/projected.rs is absent".to_owned()),
+                    Some(
+                        "path src/lib.rs is claimed by several targets: alpha:lib:first".to_owned()
+                    ),
+                    Some("src/lib.rs reports the unusable owned span 1..2".to_owned()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ]
+            );
+        }
+    }
+
+    mod into_source_projection {
+        use super::*;
+
+        #[test]
+        fn separates_a_direct_current_projection() {
+            let acquisition = AcquiredSource::unobserved(
+                path("src/lib.rs"),
+                Some("pub fn value() {}".to_owned()),
+            );
+            let projection = acquisition.refused(Error::MissingSource {
+                path: path("src/missing.rs"),
+            });
+            let error = Error::SourceProjection {
+                source: Box::new(projection.clone()),
+            };
+
+            let result = error.into_source_projection();
+
+            assert_eq!(result, Ok(projection));
+        }
+
+        #[test]
+        fn lifts_a_nested_cargo_projection() {
+            let acquisition = AcquiredSource::unobserved(
+                path("src/lib.rs"),
+                Some("pub fn value() {}".to_owned()),
+            );
+            let cause = CargoError::ModuleGraph {
+                target: "alpha:lib:alpha".to_owned(),
+                detail: "module refused".to_owned(),
+            };
+            let error = Error::Location {
+                source: Box::new(CargoError::SourceProjection {
+                    source: Box::new(acquisition.clone().refused(cause.clone())),
+                }),
+            };
+            let expected = acquisition.refused(Error::Location {
+                source: Box::new(cause),
+            });
+
+            let result = error.into_source_projection();
+
+            assert_eq!(result, Ok(expected));
+        }
+
+        #[test]
+        fn preserves_an_ordinary_location_refusal() {
+            let error = location_refusal();
+
+            let result = error.clone().into_source_projection();
+
+            assert_eq!(result, Err(error));
+        }
+
+        #[test]
+        fn preserves_every_ordinary_non_location_refusal() {
+            let mut errors = vec![source_read_refusal("read refused"), spans_refusal()];
+            errors.extend(leaf_refusals());
+
+            let results = errors
+                .iter()
+                .cloned()
+                .map(Error::into_source_projection)
+                .collect::<Vec<_>>();
+            let expected = errors.into_iter().map(Err).collect::<Vec<_>>();
+
+            assert_eq!(results, expected);
+        }
     }
 
     mod module_functions {
