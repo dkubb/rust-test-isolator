@@ -264,8 +264,12 @@ refused with the selector and reason.
 
 Every function query MUST be parsed as bounded structured input and resolved
 against the supported functions in the captured current checkout before a Git
-target set filters it. A short query that matches several Cargo targets, or a
-fully qualified query that does not match its exact package and target, MUST
+target set filters it. One invocation MUST accept at most 256 function queries,
+at most 4,096 UTF-8 bytes per query, and at most 65,536 UTF-8 bytes across all
+queries. Those limits MUST be enforced before splitting, scanning, retaining,
+or copying an invalid query set. A short query that matches several Cargo
+targets, or a fully qualified query that does not match its exact package and
+target, MUST
 refuse with every canonical candidate needed to correct the query. Query
 ordering, duplicate spelling, and the optional command-line `--` delimiter
 MUST NOT change the normalized selection. Distinct queries that resolve to one
@@ -491,6 +495,12 @@ location; mutation failures MUST identify every surviving or unaccounted
 mutant. A failure before planning has no function or test class and MUST retain
 its exact phase, cause, and any observed request without inventing planned-task
 context.
+Its current-schema selection evidence MUST preserve the bounded raw request
+without claiming resolution. The three non-empty raw shapes use `change`,
+`functions`, or `changed-functions`; an embedding caller that constructs a
+request with neither operand uses the taskless-only `missing` kind. The CLI
+MUST reject that missing shape before it constructs a request and therefore
+emits no partial JSONL for it.
 If that request completed before parsing or projection refused, the failure
 MUST also retain the bounded terminal child result rather than imply that the
 command was not observed. When one refusal jointly depends on several

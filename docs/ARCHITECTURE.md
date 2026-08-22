@@ -9,14 +9,15 @@ evidence before the affected mode is considered complete.
 
 Abstract
 
-Rust Test Isolator is a deterministic Rust CLI. It converts one change selector
-anchored at the current Git `HEAD` into changed Rust functions, maps each
+Rust Test Isolator is a deterministic Rust CLI. It selects exact current Rust
+functions directly, from one change selector anchored at the current Git
+`HEAD`, or from the intersection of both operands. It maps each selected
 function to exact unit and property-test contracts, plans isolated tasks,
 delegates execution to existing Rust tools, parses their structured output,
-and emits JSONL evidence. The `HEAD` shorthand selects pending checkout changes
-when present and otherwise selects the current commit. It owns the mappings and
-verdicts; Git, cargo-nextest, cargo-llvm-cov, LLVM, and cargo-mutants remain
-replaceable boundary adapters.
+and emits JSONL evidence. The `HEAD` shorthand selects pending checkout
+changes when present and otherwise selects the current commit. It owns the
+mappings and verdicts; Git, cargo-nextest, cargo-llvm-cov, LLVM, and
+cargo-mutants remain replaceable boundary adapters.
 
 Table of Contents
 
@@ -92,8 +93,12 @@ or Git's exact canonical empty-tree object ID.
 `--function FUNCTION` is repeatable. A short value is one exact
 owner-qualified `FunctionKey::qualified` projection. A fully qualified value
 has the form `<package>/<kind>:<target>/<function>`, where kind is `lib` or
-`bin`. Every query resolves against the captured current checkout before any
-change filtering. A selector alone keeps the existing change behavior;
+`bin`. Ingress permits at most 256 queries, at most 4,096 UTF-8 bytes per query,
+and at most 65,536 UTF-8 bytes across the query set. The CLI enforces those
+limits incrementally, and the embedding boundary repeats the content-agnostic
+check before root creation or evidence retention. Every query resolves against
+the captured current checkout before any change filtering. A selector alone
+keeps the existing change behavior;
 functions alone directly select those current functions; and the combination
 intersects the Git targets with the resolved function identities. At least one
 selector or function is required. The conventional `--` delimiter before the
@@ -775,15 +780,20 @@ command state `attempted`; a refusal before the process boundary records
 correlates evidence; it is not a unique temporary-directory name and identical
 invocations intentionally share it.
 
-Schema V9 adds one closed `selection` object. It records change, functions, or
-changed-functions kind; the original and normalized Git selector when one is
-present; every original function query; every resolved canonical function
-identity; and each query's selected or outside-change disposition. Query order,
-duplicate equivalent spellings, and the command-line `--` delimiter do not
-enter `run_id`. The normalized resolved query set does enter it, including
-valid outside-change identities, so distinct empty filtered requests remain
-distinguishable. V1 through V8 rendering remains byte-compatible and is
-available only for legacy selector-backed compatibility fixtures.
+Schema V9 adds one closed `selection` object. A planned selection records
+change, functions, or changed-functions kind; the original and normalized Git
+selector when one is present; every original function query; every resolved
+canonical function identity; and each query's selected or outside-change
+disposition. Query order, duplicate equivalent spellings, and the command-line
+`--` delimiter do not enter `run_id`. The normalized resolved query set does
+enter it, including valid outside-change identities, so distinct empty
+filtered requests remain distinguishable. A taskless `invocation_failure`
+instead preserves the bounded raw selector and query list without claiming
+resolution. Its three non-empty shapes use the same kind names; the
+taskless-only `missing` kind records an invalid embedding request with neither
+operand. The CLI rejects that shape before constructing a request and emits no
+JSONL for it. V1 through V8 rendering remains byte-compatible and is available
+only for legacy selector-backed compatibility fixtures.
 An adapter cannot discard that observation during a later projection:
 nextest listing retains it through inventory parsing and selection round-trip,
 and mutation execution retains it through outcome parsing and accounting.
@@ -804,7 +814,7 @@ Execution, report-collection, postflight, and cleanup failures are additive.
 No later phase rewrites an earlier result or replaces already collected task
 outcomes. A retained cleanup state names only a revalidated invocation root;
 an unverified state carries a path-free failure. Before planning, bounded
-source proof instead emits one schema-V8 `invocation_failure` without a
+source proof instead emits one schema-V9 `invocation_failure` without a
 fabricated run ID, task, outcome, or verdict. It records the exact pre-plan
 stage. When a completed child is the source for a later parse or projection
 refusal, it retains both the exact request and bounded child result. This rule
@@ -816,10 +826,11 @@ occur before a root exists, so they emit the same taskless document with no
 fabricated cleanup path and an empty retained-artifact set. Unknown schema
 versions are rejected by consumers.
 
-A schema-V8 ordinary refusal after one or more completed metadata or probe
-children carries a non-empty ordered `children` array of exact requests and
-bounded child results. A package-level Cargo configuration disagreement keeps
-the first target probe and the conflicting target probe in issue order.
+Schema V9 retains V8's causal taskless evidence. An ordinary refusal after one
+or more completed metadata or probe children carries a non-empty ordered
+`children` array of exact requests and bounded child results. A package-level
+Cargo configuration disagreement keeps the first target probe and the
+conflicting target probe in issue order.
 
 Every source-read projection after a completed acquisition carries a non-empty
 ordered `acquisitions` array, including the single-acquisition case. Each

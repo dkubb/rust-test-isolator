@@ -79,6 +79,8 @@ because `HEAD^1` does not exist.
 `--function` is repeatable. A short query is one exact owner-qualified current
 function such as `evidence::render`; a fully qualified query is
 `<package>/<kind>:<target>/<function>`, where `kind` is `lib` or `bin`.
+The command accepts at most 256 function queries, at most 4,096 UTF-8 bytes per
+query, and at most 65,536 UTF-8 bytes across all queries.
 Missing, inactive, unsupported, or ambiguous queries refuse before planning.
 Function-only selection targets the exact current functions. Combining queries
 with a selector computes the intersection; valid queries outside the change are
@@ -229,9 +231,11 @@ child result. Metadata, workspace, compiler, exact-tool, and inventory
 projections all preserve that completed evidence. Current-directory and
 invocation-root creation failures emit the same taskless document with an empty
 retained-artifact set because no root existed. Its `selection` object preserves
-the raw optional selector and function-query list without claiming resolution.
-Failures before a valid request model exists, such as command-line parsing,
-emit no partial JSONL document.
+the bounded raw optional selector and function-query list without claiming
+resolution. Its three non-empty shapes use `change`, `functions`, or
+`changed-functions`; the taskless-only `missing` kind records an invalid
+embedding request with neither operand. Command-line parsing rejects that
+shape before constructing a request and emits no partial JSONL document.
 
 Schema V9 retains every completed child that causally contributed to a later
 taskless refusal. An ordinary completed-child refusal carries a non-empty
