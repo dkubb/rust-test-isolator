@@ -33,7 +33,7 @@
 
 use crate::cargo::{Error as CargoError, ModuleIndex};
 use crate::discover::spans::{self, FileIndex, IndexedFunction};
-use crate::discover::targets::{Configurations, SourceReadError, Sources};
+use crate::discover::targets::{Configurations, Discovery, SourceReadError, Sources};
 use crate::failure::FailureClass;
 use crate::git::blob::{AcquiredSource, AcquiredSources, SourceProjectionFailure};
 use crate::model::function::{
@@ -250,19 +250,42 @@ pub struct CurrentFunctions {
 }
 
 impl CurrentFunctions {
-    /// Every current function required by later contract mapping.
+    /// Every proven-active current function required by later contract mapping.
     #[inline]
     #[must_use]
     pub fn module_functions(&self) -> Vec<(FunctionKey, Visibility, ExplicitInputs)> {
         self.functions
             .values()
             .flatten()
+            .filter(|function| matches!(function.activity, CfgActivity::Active))
             .map(|function| {
                 (
                     function.id.key.clone(),
                     function.visibility,
                     function.explicit_inputs,
                 )
+            })
+            .collect()
+    }
+
+    /// Every proven-active current function in a selected target's source module.
+    fn selected_module_functions(
+        &self,
+        targets: &TargetSet,
+    ) -> Vec<(FunctionKey, Visibility, ExplicitInputs)> {
+        let modules = targets
+            .targets()
+            .map(|target| {
+                (
+                    target.key().target.clone(),
+                    target.key().module_path.clone(),
+                )
+            })
+            .collect::<BTreeSet<_>>();
+        self.module_functions()
+            .into_iter()
+            .filter(|(key, _visibility, _inputs)| {
+                modules.contains(&(key.target.clone(), key.module_path.clone()))
             })
             .collect()
     }
@@ -383,6 +406,145 @@ impl ResolvedFunctions {
     #[must_use]
     pub fn mappings(&self) -> &[ResolvedFunction] {
         &self.mappings
+    }
+}
+
+/// The result of composing one resolved query with an optional Git change.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a valid resolved query is either selected or outside the requested change"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionDisposition {
+    /// The exact current function belongs to the final target set.
+    Selected,
+    /// The exact current function lies outside the requested Git change.
+    OutsideChange,
+}
+
+impl FunctionDisposition {
+    /// The stable disposition name used in selection evidence.
+    #[inline]
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Selected => "selected",
+            Self::OutsideChange => "outside-change",
+        }
+    }
+}
+
+/// One resolved query together with its final selection disposition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionSelectionEntry {
+    /// The exact current-function resolution.
+    resolved: ResolvedFunction,
+    /// Whether optional change intersection retained it.
+    disposition: FunctionDisposition,
+}
+
+impl FunctionSelectionEntry {
+    /// The validated caller projection.
+    #[inline]
+    #[must_use]
+    pub const fn query(&self) -> &FunctionQuery {
+        self.resolved.query()
+    }
+
+    /// The exact active current function it names.
+    #[inline]
+    #[must_use]
+    pub const fn target(&self) -> &TargetFunction {
+        self.resolved.target()
+    }
+
+    /// Whether optional change intersection retained the function.
+    #[inline]
+    #[must_use]
+    pub const fn disposition(&self) -> FunctionDisposition {
+        self.disposition
+    }
+}
+
+/// Final function targets plus every caller query's explicit disposition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionSelection {
+    /// The discovery surface later planning consumes.
+    discovery: Discovery,
+    /// Every distinct query and its final disposition in query order.
+    entries: Vec<FunctionSelectionEntry>,
+}
+
+impl FunctionSelection {
+    /// The exact discovery surface later planning consumes.
+    #[inline]
+    #[must_use]
+    pub const fn discovery(&self) -> &Discovery {
+        &self.discovery
+    }
+
+    /// Every distinct caller query and its final disposition.
+    #[inline]
+    #[must_use]
+    pub fn entries(&self) -> &[FunctionSelectionEntry] {
+        &self.entries
+    }
+}
+
+/// Builds function-only discovery from exact active current resolutions.
+#[inline]
+#[must_use]
+pub fn select_current(
+    current: &CurrentFunctions,
+    resolved: ResolvedFunctions,
+) -> FunctionSelection {
+    let discovery = Discovery::from_current(
+        resolved.targets.clone(),
+        current.selected_module_functions(&resolved.targets),
+    );
+    FunctionSelection {
+        discovery,
+        entries: resolved
+            .mappings
+            .into_iter()
+            .map(|mapping| FunctionSelectionEntry {
+                resolved: mapping,
+                disposition: FunctionDisposition::Selected,
+            })
+            .collect(),
+    }
+}
+
+/// Intersects exact active current resolutions with Git-changed targets.
+#[inline]
+#[must_use]
+pub fn intersect_changed(changed: &Discovery, resolved: ResolvedFunctions) -> FunctionSelection {
+    let selected = TargetSet::from_keyed(
+        resolved
+            .targets
+            .targets()
+            .filter(|target| changed.targets().contains(target.key()))
+            .map(|target| (target.key().clone(), target.clone()))
+            .collect(),
+    );
+    let discovery = changed.retain_targets(&selected);
+    FunctionSelection {
+        discovery,
+        entries: resolved
+            .mappings
+            .into_iter()
+            .map(|mapping| {
+                let disposition = if selected.contains(mapping.target().key()) {
+                    FunctionDisposition::Selected
+                } else {
+                    FunctionDisposition::OutsideChange
+                };
+                FunctionSelectionEntry {
+                    resolved: mapping,
+                    disposition,
+                }
+            })
+            .collect(),
     }
 }
 
@@ -622,13 +784,16 @@ mod tests {
         .expect("the queries must parse")
     }
 
-    mod inventory_contract {
+    mod module_functions {
         use super::*;
 
         #[test]
-        fn inventories_active_and_inactive_supported_functions() {
-            let current =
-                library("pub fn active() {}\n#[cfg(feature = \"extra\")] pub fn inactive() {}\n");
+        fn projects_only_proven_active_cfg_exclusive_definitions() {
+            let current = library(
+                "#[cfg(feature = \"extra\")] pub fn value(input: u8) { let _ = input; }\n\
+                 #[cfg(not(feature = \"extra\"))] pub fn value() {}\n\
+                 #[cfg(custom)] pub fn unknown() {}\n",
+            );
             let functions = current
                 .module_functions()
                 .into_iter()
@@ -637,12 +802,13 @@ mod tests {
 
             assert_eq!(
                 functions,
-                [
-                    ("active".to_owned(), "public", ExplicitInputs::None),
-                    ("inactive".to_owned(), "public", ExplicitInputs::None),
-                ]
+                [("value".to_owned(), "public", ExplicitInputs::None)]
             );
         }
+    }
+
+    mod inventory_contract {
+        use super::*;
 
         #[test]
         fn retains_a_malformed_current_source_acquisition() {
@@ -1094,6 +1260,123 @@ mod tests {
             assert_eq!(resolved.mappings().len(), 2);
         }
     }
+
+    mod select_current {
+        use super::*;
+        use crate::discover::current::select_current;
+
+        #[test]
+        fn function_only_selection_keeps_every_resolved_target() {
+            let current = library("pub fn alpha() {}\npub fn beta() {}\n");
+            let resolved = current
+                .resolve(&queries(&["alpha", "beta"]))
+                .expect("both exact functions must resolve");
+
+            let selection = select_current(&current, resolved);
+            let dispositions = selection
+                .entries()
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.query().original(),
+                        entry.target().key().qualified(),
+                        entry.disposition().name(),
+                    )
+                })
+                .collect::<Vec<_>>();
+
+            assert_eq!(selection.discovery().targets().len(), 2);
+            assert!(selection.discovery().changes().is_empty());
+            assert_eq!(selection.discovery().module_functions().len(), 2);
+            assert_eq!(
+                dispositions,
+                [
+                    ("alpha", "alpha".to_owned(), "selected"),
+                    ("beta", "beta".to_owned(), "selected"),
+                ]
+            );
+        }
+    }
+
+    mod intersect_changed {
+        use super::*;
+        use crate::discover::current::{FunctionDisposition, intersect_changed};
+        use crate::discover::targets::Discovery;
+
+        #[test]
+        fn change_intersection_marks_queries_outside_the_range() {
+            let current = library("pub fn alpha() {}\npub fn beta() {}\n");
+            let changed_target = current
+                .resolve(&queries(&["alpha"]))
+                .expect("the changed function must resolve");
+            let changed = Discovery::from_current(
+                changed_target.targets().clone(),
+                current.module_functions(),
+            );
+            let requested = current
+                .resolve(&queries(&["alpha", "beta"]))
+                .expect("both exact functions must resolve before intersection");
+
+            let selection = intersect_changed(&changed, requested);
+            let dispositions = selection
+                .entries()
+                .iter()
+                .map(|entry| (entry.query().original(), entry.disposition()))
+                .collect::<Vec<_>>();
+            let selected = selection
+                .discovery()
+                .targets()
+                .targets()
+                .map(|target| target.key().qualified())
+                .collect::<Vec<_>>();
+
+            assert_eq!(selected, ["alpha"]);
+            assert_eq!(
+                dispositions,
+                [
+                    ("alpha", FunctionDisposition::Selected),
+                    ("beta", FunctionDisposition::OutsideChange),
+                ]
+            );
+            assert_eq!(selection.discovery().module_functions().len(), 2);
+        }
+
+        #[test]
+        fn disjoint_change_intersection_is_an_explicit_empty_selection() {
+            let current = library("pub fn alpha() {}\npub fn beta() {}\n");
+            let changed_target = current
+                .resolve(&queries(&["alpha"]))
+                .expect("the changed function must resolve");
+            let changed = Discovery::from_current(
+                changed_target.targets().clone(),
+                current.module_functions(),
+            );
+            let requested = current
+                .resolve(&queries(&["beta"]))
+                .expect("the outside function must resolve before intersection");
+
+            let selection = intersect_changed(&changed, requested);
+
+            assert!(selection.discovery().is_empty());
+            assert_eq!(
+                selection
+                    .entries()
+                    .first()
+                    .expect("one query must be recorded")
+                    .disposition(),
+                FunctionDisposition::OutsideChange
+            );
+            assert_eq!(
+                selection
+                    .entries()
+                    .first()
+                    .expect("one query must be recorded")
+                    .disposition()
+                    .name(),
+                "outside-change"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1110,10 +1393,61 @@ mod proptests {
     use crate::source::config::Configuration;
     use proptest::prelude::*;
 
+    mod module_functions {
+        use super::{fixture, inventory, source};
+        use crate::model::function::{ExplicitInputs, TargetKind};
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn projects_each_generated_cfg_twin_only_when_proven_active(
+                name in "function_[a-z][a-z0-9_]{0,15}",
+                active_has_inputs in any::<bool>(),
+            ) {
+                let no_inputs = "() {}";
+                let inputs = "(input: u8) { let _ = input; }";
+                let (active, inactive) = if active_has_inputs {
+                    (inputs, no_inputs)
+                } else {
+                    (no_inputs, inputs)
+                };
+                let source_text = format!(
+                    "#[cfg(feature = \"extra\")] pub fn {name}{inactive}\n\
+                     #[cfg(not(feature = \"extra\"))] pub fn {name}{active}\n"
+                );
+                let (index, sources, configurations) = fixture(
+                    vec![source("alpha", "alpha", TargetKind::Library, "src/lib.rs")],
+                    &[("src/lib.rs", &source_text)],
+                );
+                let current = inventory(&index, &sources, &configurations)
+                    .expect("the generated cfg twins must inventory");
+
+                let functions = current
+                    .module_functions()
+                    .into_iter()
+                    .map(|(key, visibility, explicit_inputs)| {
+                        (key.qualified(), visibility.name(), explicit_inputs)
+                    })
+                    .collect::<Vec<_>>();
+                let expected_inputs = if active_has_inputs {
+                    ExplicitInputs::Present
+                } else {
+                    ExplicitInputs::None
+                };
+
+                prop_assert_eq!(
+                    functions,
+                    [(name, "public", expected_inputs)],
+                    "only the proven-active cfg twin must define the contract",
+                );
+            }
+        }
+    }
+
     proptest! {
         #[test]
         fn every_generated_unique_exact_query_resolves(
-            name in "[a-z][a-z0-9_]{0,15}",
+            name in "function_[a-z][a-z0-9_]{0,15}",
         ) {
             let source_text = format!("pub fn {name}() {{}}\n");
             let (index, sources, configurations) = fixture(
@@ -1139,8 +1473,8 @@ mod proptests {
 
         #[test]
         fn every_generated_missing_query_refuses(
-            present in "[a-m][a-z0-9_]{0,15}",
-            missing in "[n-z][a-z0-9_]{0,15}",
+            present in "present_[a-z][a-z0-9_]{0,15}",
+            missing in "missing_[a-z][a-z0-9_]{0,15}",
         ) {
             let source_text = format!("pub fn {present}() {{}}\n");
             let (index, sources, configurations) = fixture(
@@ -1180,6 +1514,109 @@ mod proptests {
             let result = current.resolve(&queries(&["gated"]));
 
             prop_assert_eq!(result.is_ok(), enabled);
+        }
+
+    }
+
+    mod select_current {
+        use super::{fixture, inventory, queries, source};
+        use crate::discover::current::{FunctionDisposition, select_current};
+        use crate::model::function::TargetKind;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn generated_function_only_selection_keeps_the_exact_target(
+                name in "function_[a-z][a-z0-9_]{0,15}",
+            ) {
+                let source_text = format!("pub fn {name}() {{}}\n");
+                let (index, sources, configurations) = fixture(
+                    vec![source("alpha", "alpha", TargetKind::Library, "src/lib.rs")],
+                    &[("src/lib.rs", &source_text)],
+                );
+                let current = inventory(&index, &sources, &configurations)
+                    .expect("the generated current function must inventory");
+
+                let selected = select_current(
+                    &current,
+                    current
+                        .resolve(&queries(&[&name]))
+                        .expect("the direct query must resolve"),
+                );
+
+                prop_assert_eq!(selected.discovery().targets().len(), 1);
+                prop_assert!(selected.discovery().changes().is_empty());
+                prop_assert_eq!(selected.entries().len(), 1);
+                prop_assert_eq!(
+                    selected
+                        .entries()
+                        .first()
+                        .expect("one direct query must be retained")
+                        .disposition(),
+                    FunctionDisposition::Selected,
+                );
+            }
+        }
+    }
+
+    mod intersect_changed {
+        use super::{fixture, inventory, queries, source};
+        use crate::discover::current::{FunctionDisposition, intersect_changed, select_current};
+        use crate::discover::targets::Discovery;
+        use crate::model::function::{TargetKind, TargetSet};
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn generated_change_membership_controls_only_the_disposition(
+                name in "function_[a-z][a-z0-9_]{0,15}",
+                changed in any::<bool>(),
+            ) {
+                let source_text = format!("pub fn {name}() {{}}\n");
+                let (index, sources, configurations) = fixture(
+                    vec![source("alpha", "alpha", TargetKind::Library, "src/lib.rs")],
+                    &[("src/lib.rs", &source_text)],
+                );
+                let current = inventory(&index, &sources, &configurations)
+                    .expect("the generated current function must inventory");
+                let direct = select_current(
+                    &current,
+                    current
+                        .resolve(&queries(&[&name]))
+                        .expect("the direct query must resolve"),
+                );
+                let changed_targets = if changed {
+                    direct.discovery().targets().clone()
+                } else {
+                    TargetSet::new(Vec::new()).expect("the empty target set must build")
+                };
+                let changed_discovery = Discovery::from_current(
+                    changed_targets,
+                    current.module_functions(),
+                );
+
+                let selected = intersect_changed(
+                    &changed_discovery,
+                    current
+                        .resolve(&queries(&[&name]))
+                        .expect("the intersected query must resolve"),
+                );
+
+                prop_assert_eq!(direct.discovery().targets().len(), 1);
+                prop_assert_eq!(selected.discovery().targets().len(), usize::from(changed));
+                prop_assert_eq!(
+                    selected
+                        .entries()
+                        .first()
+                        .expect("one query must be retained")
+                        .disposition(),
+                    if changed {
+                        FunctionDisposition::Selected
+                    } else {
+                        FunctionDisposition::OutsideChange
+                    },
+                );
+            }
         }
     }
 }

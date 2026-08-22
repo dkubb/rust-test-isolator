@@ -483,6 +483,47 @@ pub struct Discovery {
 }
 
 impl Discovery {
+    /// Builds a function-only discovery from exact current targets and the
+    /// complete current contract-mapping surface.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_current(
+        targets: TargetSet,
+        functions: Vec<(FunctionKey, Visibility, ExplicitInputs)>,
+    ) -> Self {
+        Self {
+            targets,
+            changes: Vec::new(),
+            functions,
+            skipped: Vec::new(),
+        }
+    }
+
+    /// Retains only targets selected by a second exact target set while
+    /// preserving the changed-module contract and skip context.
+    #[inline]
+    #[must_use]
+    pub(crate) fn retain_targets(&self, selected: &TargetSet) -> Self {
+        let targets = TargetSet::from_keyed(
+            self.targets
+                .targets()
+                .filter(|target| selected.contains(target.key()))
+                .map(|target| (target.key().clone(), target.clone()))
+                .collect(),
+        );
+        Self {
+            targets,
+            changes: self
+                .changes
+                .iter()
+                .filter(|change| selected.contains(change.target().key()))
+                .cloned()
+                .collect(),
+            functions: self.functions.clone(),
+            skipped: self.skipped.clone(),
+        }
+    }
+
     /// The deduplicated targets in canonical identity order.
     #[inline]
     #[must_use]
@@ -1020,7 +1061,7 @@ mod tests {
         use crate::failure::FailureClass;
         use crate::git::blob::AcquiredSourceCalls;
         use crate::model::function::{
-            CargoTarget, ExplicitInputs, PackageName, TargetKind, TargetName, Visibility,
+            CargoTarget, ExplicitInputs, PackageName, TargetKind, TargetName, TargetSet, Visibility,
         };
         use crate::model::repository::RepositoryPath;
         use crate::model::selector::{
@@ -1265,6 +1306,44 @@ mod tests {
             .expect("the change set must discover");
 
             assert_eq!(qualified(&discovery), vec!["model::double".to_owned()]);
+        }
+
+        #[test]
+        fn retaining_targets_keeps_only_matching_change_provenance() {
+            let text = "pub fn alpha() {}\npub fn beta() {}\n";
+            let change = modified("src/model.rs", vec![hunk(1, 2)]);
+            let changes = ChangeSet::new(vec![change]).expect("the change set must build");
+            let discovery = discover(
+                &changes,
+                &targets(),
+                &both("src/model.rs", text),
+                &configuration(),
+            )
+            .expect("both changed functions must discover");
+            let alpha = discovery
+                .targets()
+                .targets()
+                .find(|target| target.key().qualified() == "model::alpha")
+                .expect("the alpha target must exist")
+                .clone();
+            let selected = TargetSet::new(vec![alpha]).expect("one target must build");
+
+            let retained = discovery.retain_targets(&selected);
+
+            assert_eq!(qualified(&retained), ["model::alpha"]);
+            assert_eq!(retained.changes().len(), 1);
+            assert_eq!(
+                retained
+                    .changes()
+                    .first()
+                    .expect("one change remains")
+                    .target()
+                    .key()
+                    .qualified(),
+                "model::alpha"
+            );
+            assert_eq!(retained.module_functions().len(), 2);
+            assert_eq!(retained.skipped(), discovery.skipped());
         }
 
         #[test]

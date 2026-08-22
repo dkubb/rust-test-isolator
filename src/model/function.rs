@@ -999,6 +999,13 @@ impl TargetSet {
         self.0.values()
     }
 
+    /// Whether this set contains one canonical structured identity.
+    #[inline]
+    #[must_use]
+    pub(crate) fn contains(&self, key: &FunctionKey) -> bool {
+        self.0.contains_key(key)
+    }
+
     /// The number of distinct targets.
     #[inline]
     #[must_use]
