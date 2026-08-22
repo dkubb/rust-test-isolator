@@ -60,8 +60,9 @@ result, but the command's plan and verdict are mechanical.
 | --- | --- |
 | Current checkout execution | `RepositorySnapshot` captures caller-owned inputs without requiring cleanliness |
 | One effective Cargo configuration | validated `BuildConfiguration` shared by every phase |
-| One selector anchored at `HEAD` | `GitAdapter` produces one normalized `ChangeSet` |
-| Changed functions | syntax trees plus source-range intersection |
+| Optional selector anchored at `HEAD` | `GitAdapter` produces one normalized `ChangeSet` |
+| Exact function queries | validated projections resolve to canonical `FunctionKey` values |
+| Selected functions | changed functions intersect the optional query set |
 | Non-targeting Rust changes | canonical skipped-construct records retained by discovery |
 | Stable identity | structured `FunctionId`, never an external display name |
 | Exact contract tests | nextest inventory plus convention validator |
@@ -78,15 +79,25 @@ The proposed initial command is:
 
 ```text
 rust-test-isolator [--coverage | --mutate] [--jobs N] [--fail-fast]
-                   [--verbose] SELECTOR
+                   [--verbose] [--function FUNCTION]... [--] [SELECTOR]
 ```
 
-`SELECTOR` is one positional value and is required. Its initial forms are
-`HEAD`, `<start>..<end>`, and `<start>..`. Clap preserves the value, but
-selector meaning belongs to the Git adapter rather than to a shell. A range's
-omitted end normalizes to `HEAD`; a supplied end may use any expression that
-resolves to the current `HEAD` commit. A range start is either a strict
-ancestor commit or Git's exact canonical empty-tree object ID.
+`SELECTOR` is at most one positional value. Its forms are `HEAD`,
+`<start>..<end>`, and `<start>..`. Clap preserves the value, but selector
+meaning belongs to the Git adapter rather than to a shell. A range's omitted
+end normalizes to `HEAD`; a supplied end may use any expression that resolves
+to the current `HEAD` commit. A range start is either a strict ancestor commit
+or Git's exact canonical empty-tree object ID.
+
+`--function FUNCTION` is repeatable. A short value is one exact
+owner-qualified `FunctionKey::qualified` projection. A fully qualified value
+has the form `<package>/<kind>:<target>/<function>`, where kind is `lib` or
+`bin`. Every query resolves against the captured current checkout before any
+change filtering. A selector alone keeps the existing change behavior;
+functions alone directly select those current functions; and the combination
+intersects the Git targets with the resolved function identities. At least one
+selector or function is required. The conventional `--` delimiter before the
+selector is accepted but has no semantic effect.
 
 `--coverage` and `--mutate` conflict. With neither present, the mode is
 `test`. `--jobs` is a non-zero integer and defaults to the platform's available
@@ -125,6 +136,12 @@ API.
   lock, and inherited child environment, excluded invocation-owned output
   roots, and supported external-tool versions.
 - `Selector`: original bytes plus `CurrentChange` or `BaseToHead` kind.
+- `FunctionQuery`: bounded original projection plus an optional exact Cargo
+  target qualifier.
+- `FunctionQueries`: a non-empty canonically ordered query set.
+- `TargetSelection`: exactly one of change, functions, or changed functions.
+- `ResolvedFunction`: original query, canonical `FunctionKey`, and selected or
+  outside-change disposition.
 - `SourceSnapshot`: empty tree, commit tree, or captured current checkout.
 - `ResolvedChange`: selector, before snapshot, selected after snapshot, and
   normalized diff.
@@ -179,20 +196,23 @@ alone sufficient identity. Owner identity distinguishes same-named methods.
 One invocation moves through these phases:
 
 ```text
-preflight -> resolve -> discover -> inventory -> map -> plan
+preflight -> resolve -> discover -> filter -> inventory -> map -> plan
           -> execute -> parse -> judge -> render -> postflight
 ```
 
 Preflight records the repository, current checkout inputs, effective Cargo
-configuration, and toolchain. Resolve converts the selector to one normalized
-change set. Discover attributes production hunks to current functions under
-that same configuration and retains recognized non-targeting constructs as
-skipped evidence. Inventory obtains exact runnable tests. Map constructs the
-required unit set and any applicable property set. Plan expands each function into
-mode-specific tasks. Execute runs bounded child processes. Parse translates
-tool output into domain observations. Judge applies absolute pass criteria.
-Render emits JSONL and, only when requested, skipped diagnostics. Postflight
-proves that `HEAD` and recorded inputs still match preflight.
+configuration, and toolchain. Resolve converts an optional selector to one
+normalized change set and parses the non-empty function-query carrier.
+Discover attributes production hunks to current functions, or indexes the
+current checkout for direct queries, under that same configuration. Filter
+resolves every query to one canonical identity and intersects it with the Git
+targets when both forms are present. Inventory obtains exact runnable tests.
+Map constructs the required unit set and any applicable property set. Plan
+expands each function into mode-specific tasks. Execute runs bounded child
+processes. Parse translates tool output into domain observations. Judge applies
+absolute pass criteria. Render emits JSONL and, only when requested, skipped
+diagnostics. Postflight proves that `HEAD` and recorded inputs still match
+preflight.
 
 Cargo preparation is a closed preflight substage. Before its first Cargo probe,
 it captures the complete inherited environment after the child scrub policy
@@ -334,7 +354,30 @@ canonical empty tree, non-`HEAD` ends, explicit nonexistent parents such as
 selectors, three-dot ranges, exclusions, and other revision set syntax are
 unsupported initially.
 
-### 6.3. Diff Normalization
+### 6.3. Function Query Composition
+
+Function-query parsing is independent of Git revision parsing. A short query
+retains one bounded exact owner-qualified projection. A fully qualified query
+parses its package, `lib` or `bin` target kind, target name, and exact function
+projection into validated fields. Slashes delimit those fields and therefore
+cannot occur inside a function projection. Globs, regular expressions,
+substrings, and source positions are not accepted query forms.
+
+Resolution indexes supported functions in the captured current checkout. A
+short query matches the exact `FunctionKey::qualified` projection and must be
+unique across the workspace. A qualified query additionally requires exact
+Cargo-target equality. Missing, inactive, unsupported, and ambiguous queries
+are typed pre-plan refusals. Multiple spellings that resolve to one key
+deduplicate by that key.
+
+The closed target-selection carrier has three variants: change, functions,
+and changed functions. The last computes the canonical set intersection after
+both operands resolve. Every query is retained with a selected or
+outside-change disposition. An empty intersection is an explicit
+`empty_selection`, not a query failure, while a malformed or unresolved query
+can never become a successful empty result.
+
+### 6.4. Diff Normalization
 
 The adapter requests or constructs machine-parseable name-status, rename, and
 zero-context hunk data for the selected snapshots. It retains original selector
@@ -445,6 +488,13 @@ guessing its dependency impact. Discovery does not ask rust-analyzer to expand
 dependencies and does not widen a skipped construct to the whole crate. A
 source read or parse failure, an impossible hunk-to-source range, or ambiguous
 function identity remains a typed discovery failure.
+
+Direct function selection traverses the same Cargo module index, effective cfg
+configuration, source parser, and identity projection as changed-function
+discovery. It reads the captured current-checkout tree and constructs no
+historical `FunctionChange` evidence. Range composition retains the ordinary
+changed-function provenance first, then filters its canonical target set; it
+never widens a range to another current function.
 
 ### 7.4. Historical-to-Current Mapping
 
@@ -698,18 +748,18 @@ and mutation remain exclusive user-selected modes with distinct claims.
 
 ### 11.1. JSONL
 
-Every planned stdout line is a self-contained schema-V8 object with at least:
+Every planned stdout line is a self-contained schema-V9 object with at least:
 
 - `schema_version`;
 - `event`;
 - `run_id`, defined as a deterministic digest of the repository snapshot,
   effective build configuration, captured Cargo configuration, source-lock,
-  and inherited-environment identities, selector, mode, CLI options, and
-  supported tool versions;
+  and inherited-environment identities, normalized target selection, mode,
+  CLI options, and supported tool versions;
 - `cargo_execution_inputs`, containing non-secret configuration-graph,
   source-lock, and inherited-environment fingerprints;
 - stable task or run identity;
-- repository `HEAD` and selector evidence;
+- repository `HEAD` and target-selection evidence;
 - tool names and versions relevant to the event; and
 - typed result or failure data.
 
@@ -724,6 +774,16 @@ command state `attempted`; a refusal before the process boundary records
 `not-observed` rather than a fabricated command. The deterministic `run_id`
 correlates evidence; it is not a unique temporary-directory name and identical
 invocations intentionally share it.
+
+Schema V9 adds one closed `selection` object. It records change, functions, or
+changed-functions kind; the original and normalized Git selector when one is
+present; every original function query; every resolved canonical function
+identity; and each query's selected or outside-change disposition. Query order,
+duplicate equivalent spellings, and the command-line `--` delimiter do not
+enter `run_id`. The normalized resolved query set does enter it, including
+valid outside-change identities, so distinct empty filtered requests remain
+distinguishable. V1 through V8 rendering remains byte-compatible and is
+available only for legacy selector-backed compatibility fixtures.
 An adapter cannot discard that observation during a later projection:
 nextest listing retains it through inventory parsing and selection round-trip,
 and mutation execution retains it through outcome parsing and accounting.

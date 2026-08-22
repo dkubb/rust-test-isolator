@@ -10,19 +10,22 @@ choices preserve this document's requirements.
 
 Abstract
 
-This document defines a deterministic Rust command-line tool that selects the
-current change anchored at Git `HEAD`, identifies the Rust functions it
-affects, maps those functions to conventionally named unit and applicable property-test
-contract modules, and runs the smallest useful verification task for each
-function. The shorthand `HEAD` selects pending checkout changes when they
-exist and otherwise selects the current commit. An explicit range selects a
-strict ancestor or Git's canonical empty tree through `HEAD`. Verification
-always executes the current checkout, including caller-owned pending changes. The default mode runs the
-scoped tests. Coverage mode runs each applicable test class separately so neither
-class can supply incidental coverage for the other. Mutation mode runs
-function-scoped mutation testing. Every ambiguous mapping, missing required
-test class, uncovered target item, surviving target mutant, or external-tool
-failure is reported explicitly and causes a non-zero exit.
+This document defines a deterministic Rust command-line tool that selects a
+current change anchored at Git `HEAD`, explicit current functions, or their
+intersection; maps the resulting functions to conventionally named unit and
+applicable property-test contract modules; and runs the smallest useful
+verification task for each function. The shorthand `HEAD` selects pending
+checkout changes when they exist and otherwise selects the current commit. An
+explicit range selects a strict ancestor or Git's canonical empty tree through
+`HEAD`. A repeatable function query selects an exact current function and,
+when combined with a Git selector, filters the change to that function.
+Verification always executes the current checkout, including caller-owned
+pending changes. The default mode runs the scoped tests. Coverage mode runs
+each applicable test class separately so neither class can supply incidental
+coverage for the other. Mutation mode runs function-scoped mutation testing.
+Every ambiguous mapping, missing required test class, uncovered target item,
+surviving target mutant, or external-tool failure is reported explicitly and
+causes a non-zero exit.
 
 The tool is intended to accelerate a trailblazer and verification workflow. It
 does not use an LLM at runtime: source discovery, test selection, execution,
@@ -51,11 +54,12 @@ required test class exists, or that the changed function was covered without
 help from unrelated tests.
 
 Rust Test Isolator makes the narrow check explicit and reproducible. A Git
-selector identifies the change under examination. Rust syntax identifies the
-affected functions in the current checkout. The repository's adopted
-test-module convention supplies the mapping from each function contract to its
-unit and property tests. The selected verification mode then determines which
-isolated tasks must pass.
+selector identifies the change under examination, exact function queries name
+current functions, and the two forms compose by intersection. Rust syntax
+identifies the affected functions in the current checkout. The repository's
+adopted test-module convention supplies the mapping from each function
+contract to its unit and property tests. The selected verification mode then
+determines which isolated tasks must pass.
 
 The tool complements rather than replaces the full project gate. The fast lane
 can use default mode while a following verification lane uses coverage or
@@ -101,6 +105,26 @@ commit also MUST fail; only `HEAD` at a root and the exact canonical empty-tree
 range start receive empty-tree behavior. Standalone historical revisions,
 multiple selectors, unions, three-dot ranges, and other revision-set syntax
 are outside the initial selector language.
+
+The Git selector is optional when at least one `--function FUNCTION` query is
+present. The function option is repeatable. A query is either an exact
+owner-qualified function projection such as `evidence::render`, or the same
+projection qualified by package and Cargo target, such as
+`rust-test-isolator/bin:rust-test-isolator/evidence::render`. A short query
+MUST resolve to exactly one supported current function across the selected
+workspace. A fully qualified query MUST resolve to exactly one function in
+that Cargo target. Missing, inactive, unsupported, or ambiguous queries MUST
+fail before planning; they MUST NOT become an empty successful selection.
+
+With no Git selector, the resolved queries are the target set. With a Git
+selector, the target set is the intersection of the changed current functions
+and the resolved query identities. A valid resolved query outside the change
+is a recorded non-match, not an error. When the intersection is empty, the
+tool emits the explicit `empty_selection` outcome and MAY exit zero; it MUST
+state that no function verification ran. The optional `--` delimiter before a
+positional Git selector changes only command-line tokenization and MUST NOT
+change normalized selection, evidence, or run identity. At least one Git
+selector or function query is REQUIRED.
 
 Explicit ranges select the committed endpoint tree diff from their start to
 `HEAD`. Pending checkout changes do not widen that target set, but they remain
@@ -153,7 +177,8 @@ The product model contains these concepts:
 
 - repository and current checkout snapshot;
 - effective Cargo build configuration;
-- selector and resolved change;
+- target selection, including an optional selector and exact function queries;
+- resolved change when a Git selector is present;
 - changed source hunk;
 - current source file;
 - function identity and function span;
@@ -171,7 +196,10 @@ The product model contains these concepts:
 A selector names one change anchored at the current `HEAD`. A resolved change
 contains the selected before and after states and their changed paths and
 hunks. The `HEAD` shorthand may use the current checkout as its after state;
-an explicit range always uses the `HEAD` commit as its after state.
+an explicit range always uses the `HEAD` commit as its after state. A function
+query is only a checked lookup projection: successful resolution produces a
+canonical function identity before intersection, planning, task identity, or
+evidence can consume it.
 
 A function identity names one function in the current checkout using its Cargo
 package, target, source module path, owner where applicable, function name,
@@ -234,6 +262,15 @@ start, invalid expression, non-commit object other than that exact empty tree,
 non-ancestor start, identity-empty range, or unsupported selector form MUST be
 refused with the selector and reason.
 
+Every function query MUST be parsed as bounded structured input and resolved
+against the supported functions in the captured current checkout before a Git
+target set filters it. A short query that matches several Cargo targets, or a
+fully qualified query that does not match its exact package and target, MUST
+refuse with every canonical candidate needed to correct the query. Query
+ordering, duplicate spelling, and the optional command-line `--` delimiter
+MUST NOT change the normalized selection. Distinct queries that resolve to one
+canonical function identity MUST select that function once.
+
 For `HEAD`, the tool MUST choose exactly one of the pending-checkout,
 first-parent, or root rules from Section 3. A merge commit uses its first parent
 as the branch state immediately before the merge. A fast-forward has no merge
@@ -251,6 +288,15 @@ The tool MUST parse Rust source on both sides of each selected diff and MUST
 classify every changed production Rust hunk before any verification command
 runs. Changed ranges owned by supported current functions become targets;
 recognized valid Rust constructs that cannot target one are skipped.
+
+When function queries are present without a Git selector, discovery MUST
+index the captured current checkout and expose the exact supported current
+functions required for query resolution without inventing historical change
+provenance. When both forms are present, discovery MUST first resolve the
+queries to canonical identities and then intersect those identities with the
+ordinary Git-selected targets. Contract mapping and planning MUST receive only
+the intersection, while evidence retains every resolved query and whether it
+was selected or lay outside the change.
 
 The discovery algorithm MUST include a function's signature, attributes, and
 body in its owned source span. A hunk that intersects several functions MUST
@@ -329,10 +375,12 @@ Pass MUST be derived from a pinned machine-readable runner result that accounts
 for every intended test and suite; the process exit alone is not a verdict.
 
 When no supported current function is targeted, including when every selected
-Rust change is a recognized non-targeting construct, the tool MUST emit an
-explicit `empty_selection` aggregate summary and MAY exit zero if the recorded
+Rust change is a recognized non-targeting construct or every valid requested
+function lies outside the selected Git change, the tool MUST emit an explicit
+`empty_selection` aggregate summary and MAY exit zero if the recorded
 repository state is unchanged. That outcome MUST state that no function
-verification was performed.
+verification was performed and distinguish an empty change target set from an
+empty function-filter intersection.
 
 ### 5.5. Coverage Verification
 
@@ -459,11 +507,12 @@ as ordinary completion merely because every observed task passed.
 
 ### 5.9. Determinism and Testability
 
-Given the same current checkout snapshot, `HEAD`, selector, effective Cargo
-build configuration, tool versions, CLI options, and child observations, the
-discovery plan, task ordering, JSON fields, and aggregate verdict MUST be
-deterministic. Parallel completion order MAY vary; every event MUST carry a
-stable task identity, and the final summary MUST use a canonical order.
+Given the same current checkout snapshot, `HEAD`, normalized target selection,
+effective Cargo build configuration, tool versions, CLI options, and child
+observations, the discovery plan, task ordering, JSON fields, and aggregate
+verdict MUST be deterministic. Parallel completion order MAY vary; every event
+MUST carry a stable task identity, and the final summary MUST use a canonical
+order.
 
 Core discovery, mapping, planning, and verdict logic MUST be pure. Git,
 filesystem, process, clock, CPU-count, and external-tool interactions MUST be
@@ -484,6 +533,8 @@ The initial product does not:
 - infer semantic contracts from arbitrary test names;
 - support languages other than Rust;
 - expand a change through a rust-analyzer or type/call dependency graph;
+- interpret function queries as globs, regular expressions, source positions,
+  or substrings;
 - fall back to whole-crate verification when precise function targeting
   selects nothing;
 - implement a Rust compiler, LLVM coverage engine, custom instrumentation, or

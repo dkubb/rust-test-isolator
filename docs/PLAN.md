@@ -50,6 +50,7 @@ subject or a passing unit test.
 | 6 | Delivered | Coverage execution, exact common and mode-specific pins, verdicts, preserved setup and collection refusals, and additive postflight evidence are implemented and tested. |
 | 7 | Delivered | Mutation execution, exact common and mode-specific pins, verdicts, preserved collection refusals, and additive postflight evidence are implemented and tested. |
 | 8 | Delivered | Self-dogfood, consumer comparisons, exact compatibility enforcement, artifact confinement, and terminal-evidence reconciliation are implemented; the clean full gate and all three exact-head modes pass, and a fresh independent audit found no remaining acceptance gap. |
+| 9 | Planned | Composable exact function queries, current-checkout direct selection, range intersection, schema-V9 evidence, and focused dogfood remain to be implemented. |
 
 Delivery checkpoint: on 2026-08-19, `just ci` passed from clean `main` at
 `19b3231`. The metadata-only rewrap at `275364e` retained the exact gated tree
@@ -621,6 +622,40 @@ Acceptance:
 - installation pins or checks every correctness-relevant tool version; and
 - documentation states precisely what each mode proves and does not prove.
 
+## Stage 9: Compose Exact Function Selection
+
+Goal: let a caller directly verify exact current functions and optionally
+intersect them with one ordinary Git selector without widening either operand.
+
+Planned commits:
+
+1. `docs: specify composable function selection`
+2. `feat: add validated function queries`
+3. `feat: inventory current production functions`
+4. `feat: compose change and function selection`
+5. `feat: record function-filter evidence`
+6. `feat: expose composable function selectors`
+7. `test: dogfood function-filtered changes`
+
+Acceptance:
+
+- `--function` is repeatable and at least one function or positional selector
+  is required;
+- selector-only commands preserve their existing plans, evidence semantics,
+  and exit status;
+- function-only commands resolve exact supported functions from the captured
+  current checkout;
+- combined commands compute changed targets intersected with resolved
+  canonical function identities;
+- missing, inactive, unsupported, and ambiguous queries refuse, while a valid
+  query outside the Git change produces an explicit zero-task
+  `empty_selection`;
+- the optional `--` delimiter is semantically invisible;
+- schema V9 records normalized selection and per-query disposition while V1
+  through V8 compatibility fixtures remain byte-identical; and
+- direct, partial-intersection, and empty-intersection witnesses pass focused
+  default, coverage, and mutation checks before the clean full gate.
+
 ## Deferred Work
 
 The following require a new idea-level decision before implementation:
@@ -649,3 +684,8 @@ delivery and found no remaining Stage 0 through 8 acceptance gap. The clean
 full gate and all three exact-head modes pass at the recorded 2026-08-19
 checkpoints. Consumer adoption debt remains outside this repository and does
 not weaken or expand the delivered product claims.
+
+Stage 9 is a post-delivery extension and is not part of that historical
+completion claim. It becomes delivered only after its schema-V9 compatibility
+witnesses, three selection forms, focused self-dogfood, clean full gate, and a
+fresh IDEA-to-ARCHITECTURE-to-PLAN audit all pass at one exact checkpoint.
