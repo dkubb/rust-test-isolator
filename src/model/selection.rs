@@ -1195,14 +1195,22 @@ mod tests {
 )]
 mod proptests {
     use super::{
-        Error, FunctionQueries, FunctionQuery, TargetSelection, reported_byte_limit,
-        reported_query_limit, reported_size,
+        Error, FunctionQueries, FunctionQuery, FunctionQueryIngress, INGRESS_COUNT_SHIFT,
+        INGRESS_TOTAL_MASK, TargetSelection, reported_byte_limit, reported_query_limit,
+        reported_size,
     };
     use crate::model::function::Error as FunctionError;
     use crate::model::selector::Error as SelectorError;
-    use proptest::{option, prelude::*};
+    use core::sync::atomic::Ordering;
+    use proptest::{collection, option, prelude::*};
 
     const MIN_OVERFLOW: usize = 1;
+    const QUERY_CHUNK_BYTES: usize = 256;
+    fn ingress_state(ingress: &FunctionQueryIngress) -> (usize, usize) {
+        let state = ingress.state.load(Ordering::Relaxed);
+        (state >> INGRESS_COUNT_SHIFT, state & INGRESS_TOTAL_MASK)
+    }
+
     mod reported_byte_limit {
         use super::reported_byte_limit;
         use proptest::prelude::*;
@@ -1351,6 +1359,127 @@ mod proptests {
                 let actual = error.source().map(ToString::to_string);
 
                 prop_assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    mod accept {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn accepts_every_generated_bounded_stream_transactionally(
+                texts in collection::vec("[a-z]{0,64}", 0..=64),
+            ) {
+                let ingress = FunctionQueryIngress::new();
+                let expected_total = texts
+                    .iter()
+                    .fold(usize::MIN, |total, text| total.wrapping_add(text.len()));
+                let expected = texts.iter().cloned().map(Ok).collect::<Vec<_>>();
+                let expected_count = expected.len();
+
+                let results = texts
+                    .into_iter()
+                    .map(|text| ingress.accept(text))
+                    .collect::<Vec<_>>();
+                let state = ingress_state(&ingress);
+
+                prop_assert_eq!(results, expected);
+                prop_assert_eq!(state, (expected_count, expected_total));
+            }
+
+            #[test]
+            fn accepts_every_generated_query_at_the_per_query_ceiling(
+                character in "[a-z]",
+            ) {
+                let ingress = FunctionQueryIngress::new();
+                let text = character.repeat(super::super::MAX_FUNCTION_QUERY_BYTES);
+
+                let result = ingress.accept(text.clone());
+                let state = ingress_state(&ingress);
+
+                prop_assert_eq!(result, Ok(text));
+                prop_assert_eq!(state, (1, super::super::MAX_FUNCTION_QUERY_BYTES));
+            }
+
+            #[test]
+            fn refuses_every_generated_per_query_overflow_without_mutation(
+                extra in MIN_OVERFLOW..=128,
+            ) {
+                let ingress = FunctionQueryIngress::new();
+                let length = super::super::MAX_FUNCTION_QUERY_BYTES.wrapping_add(extra);
+
+                let result = ingress.accept("a".repeat(length));
+                let state = ingress_state(&ingress);
+
+                prop_assert_eq!(
+                    result,
+                    Err(Error::TooLong {
+                        domain: "function query",
+                        limit: reported_byte_limit(super::super::MAX_FUNCTION_QUERY_BYTES),
+                        length: reported_size(length),
+                    })
+                );
+                prop_assert_eq!(state, (0, 0));
+            }
+
+            #[test]
+            fn refuses_every_generated_count_overflow_without_mutating_the_ceiling(
+                extra in MIN_OVERFLOW..=32,
+            ) {
+                let ingress = FunctionQueryIngress::new();
+                let ceiling = super::super::MAX_FUNCTION_QUERIES;
+                let count = ceiling.wrapping_add(extra);
+                let texts = vec!["a".to_owned(); count];
+                let mut expected = vec![Ok("a".to_owned()); ceiling];
+                expected.extend(vec![
+                    Err(Error::TooMany {
+                        limit: reported_query_limit(ceiling),
+                        count: reported_size(ceiling.wrapping_add(1)),
+                    });
+                    extra
+                ]);
+
+                let results = texts
+                    .into_iter()
+                    .map(|text| ingress.accept(text))
+                    .collect::<Vec<_>>();
+                let state = ingress_state(&ingress);
+
+                prop_assert_eq!(results, expected);
+                prop_assert_eq!(state, (ceiling, ceiling));
+            }
+
+            #[test]
+            fn refuses_every_generated_total_overflow_transactionally(
+                extra in MIN_OVERFLOW..=128,
+            ) {
+                let ingress = FunctionQueryIngress::new();
+                let mut texts = vec!["a".repeat(256); 255];
+                texts.push("a".repeat(QUERY_CHUNK_BYTES.wrapping_add(extra)));
+                let mut expected = vec![Ok("a".repeat(256)); 255];
+                expected.push(Err(Error::TooLong {
+                    domain: "function queries",
+                    limit: reported_byte_limit(super::super::MAX_FUNCTION_QUERY_TOTAL_BYTES),
+                    length: reported_size(
+                        super::super::MAX_FUNCTION_QUERY_TOTAL_BYTES.wrapping_add(extra),
+                    ),
+                }));
+
+                let results = texts
+                    .into_iter()
+                    .map(|text| ingress.accept(text))
+                    .collect::<Vec<_>>();
+                let state = ingress_state(&ingress);
+
+                prop_assert_eq!(results, expected);
+                prop_assert_eq!(
+                    state,
+                    (
+                        super::super::MAX_FUNCTION_QUERIES.wrapping_sub(1),
+                        super::super::MAX_FUNCTION_QUERY_TOTAL_BYTES.wrapping_sub(256),
+                    )
+                );
             }
         }
     }
