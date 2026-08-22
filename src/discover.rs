@@ -21,6 +21,11 @@ pub mod activity;
 #[path = "discover/classify.rs"]
 pub mod classify;
 
+/// Current-checkout function inventory and exact query resolution
+/// (ARCHITECTURE Section 7.6).
+#[path = "discover/current.rs"]
+pub mod current;
+
 /// Historical-to-current function mapping (ARCHITECTURE
 /// Section 7.4).
 #[path = "discover/history.rs"]

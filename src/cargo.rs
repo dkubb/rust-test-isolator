@@ -503,6 +503,46 @@ impl ModuleIndex {
         )
     }
 
+    /// Resolves exact source ownership from each target's current Rust module
+    /// graph without inventing a historical side.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for duplicate targets or any unusable current module
+    /// graph.
+    #[inline]
+    pub fn from_current_sources<'configuration>(
+        targets: Vec<SourceTarget>,
+        current: &dyn Fn(&RepositoryPath) -> Option<String>,
+        configuration: &dyn Fn(&PackageName) -> Option<&'configuration Configuration>,
+    ) -> Result<Self, Error> {
+        Self::from_current_acquired_sources(
+            targets,
+            &|path| Some(AcquiredSource::unobserved(path.clone(), current(path))),
+            configuration,
+        )
+    }
+
+    /// Resolves current source ownership while retaining each successful
+    /// path-specific acquisition through later module-graph projection.
+    ///
+    /// `None` from the reader means the source boundary itself refused and its
+    /// owner retained that refusal separately. An acquired absent value is
+    /// distinct and proves that the current snapshot has no source at the path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for duplicate targets or any unusable current module
+    /// graph.
+    #[inline]
+    pub fn from_current_acquired_sources<'configuration>(
+        targets: Vec<SourceTarget>,
+        current: &dyn Fn(&RepositoryPath) -> Option<AcquiredSource>,
+        configuration: &dyn Fn(&PackageName) -> Option<&'configuration Configuration>,
+    ) -> Result<Self, Error> {
+        Self::from_acquired_sides(targets, None, current, configuration)
+    }
+
     /// Resolves exact source ownership while retaining each successful
     /// path-specific acquisition through later module-graph projection.
     ///
@@ -520,6 +560,16 @@ impl ModuleIndex {
         after: &dyn Fn(&RepositoryPath) -> Option<AcquiredSource>,
         configuration: &dyn Fn(&PackageName) -> Option<&'configuration Configuration>,
     ) -> Result<Self, Error> {
+        Self::from_acquired_sides(targets, Some(before), after, configuration)
+    }
+
+    /// Resolves one optional historical graph and one required current graph.
+    fn from_acquired_sides<'configuration>(
+        targets: Vec<SourceTarget>,
+        before: Option<&SourceReader<'_>>,
+        current: &SourceReader<'_>,
+        configuration: &dyn Fn(&PackageName) -> Option<&'configuration Configuration>,
+    ) -> Result<Self, Error> {
         let mut index = Self::new(targets)?;
         let mut claims = index.claims.clone();
         let mut provenance = index.provenance.clone();
@@ -533,26 +583,27 @@ impl ModuleIndex {
                         source.target.package
                     ),
                 })?;
-            if let Some(acquisition) = before(&source.root)
+            if let Some(reader) = before
+                && let Some(acquisition) = reader(&source.root)
                 && acquisition.text().is_some()
             {
                 resolve_graph(
                     source,
                     &acquisition,
-                    before,
+                    reader,
                     configured,
                     &mut claims,
                     &mut provenance,
                 )?;
             }
-            let acquisition = after(&source.root).ok_or_else(|| Error::ModuleGraph {
+            let acquisition = current(&source.root).ok_or_else(|| Error::ModuleGraph {
                 target: target.clone(),
                 detail: format!("current root {} has no UTF-8 source", source.root),
             })?;
             resolve_graph(
                 source,
                 &acquisition,
-                after,
+                current,
                 configured,
                 &mut claims,
                 &mut provenance,
@@ -561,6 +612,21 @@ impl ModuleIndex {
         index.claims = claims;
         index.provenance = provenance;
         Ok(index)
+    }
+
+    /// Every exact source path and its unique location in canonical path
+    /// order.
+    ///
+    /// # Errors
+    ///
+    /// An item is an error when several targets claim that source path.
+    #[inline]
+    pub(crate) fn source_locations(
+        &self,
+    ) -> impl Iterator<Item = Result<(&RepositoryPath, Location), Error>> {
+        self.claims.iter().map(|(path, found)| {
+            unique_location(path, found, self.provenance.get(path)).map(|location| (path, location))
+        })
     }
 
     /// Every recorded target in canonical identity order.
@@ -584,23 +650,32 @@ impl ModuleIndex {
         let Some(found) = self.claims.get(path) else {
             return Ok(None);
         };
-        let [location] = found.as_slice() else {
-            let cause = Error::AmbiguousPath {
-                path: path.clone(),
-                candidates: found
-                    .iter()
-                    .map(|location| location.target.to_string())
-                    .collect(),
-            };
-            return Err(match self.provenance.get(path) {
-                Some(acquisitions) => Error::SourceProjection {
-                    source: Box::new(acquisitions.clone().refused(cause)),
-                },
-                None => cause,
-            });
-        };
-        Ok(Some(location.clone()))
+        unique_location(path, found, self.provenance.get(path)).map(Some)
     }
+}
+
+/// Resolves one non-empty source claim to exactly one location.
+fn unique_location(
+    path: &RepositoryPath,
+    found: &[Location],
+    provenance: Option<&AcquiredSources>,
+) -> Result<Location, Error> {
+    let [location] = found else {
+        let cause = Error::AmbiguousPath {
+            path: path.clone(),
+            candidates: found
+                .iter()
+                .map(|location| location.target.to_string())
+                .collect(),
+        };
+        return Err(match provenance {
+            Some(acquisitions) => Error::SourceProjection {
+                source: Box::new(acquisitions.clone().refused(cause)),
+            },
+            None => cause,
+        });
+    };
+    Ok(location.clone())
 }
 
 /// One source reader that distinguishes boundary refusal from a successful
@@ -1632,6 +1707,74 @@ mod tests {
         use crate::model::repository::RepositoryPath;
         use core::error::Error as _;
         use std::collections::BTreeMap;
+
+        #[test]
+        fn resolves_the_current_graph_without_a_historical_reader() {
+            let sources = BTreeMap::from([
+                ("src/lib.rs".to_owned(), "mod model;".to_owned()),
+                ("src/model.rs".to_owned(), "pub fn current() {}".to_owned()),
+            ]);
+            let configuration =
+                Configuration::new(&["unix"], &[], &[]).expect("the configuration must build");
+            let read = |file: &RepositoryPath| sources.get(&file.to_string()).cloned();
+            let configured = |_package: &PackageName| Some(&configuration);
+
+            let index = ModuleIndex::from_current_sources(
+                vec![source("alpha", TargetKind::Library, "src/lib.rs")],
+                &read,
+                &configured,
+            )
+            .expect("the current graph must resolve");
+            let paths = index
+                .source_locations()
+                .map(|location| {
+                    location
+                        .map(|(source_path, _location)| source_path.to_string())
+                        .expect("every current source must locate")
+                })
+                .collect::<Vec<_>>();
+
+            assert_eq!(paths, ["src/lib.rs", "src/model.rs"]);
+        }
+
+        #[test]
+        fn current_graph_ambiguity_retains_one_current_acquisition() {
+            let configuration =
+                Configuration::new(&["unix"], &[], &[]).expect("the configuration must build");
+            let read = |source_path: &RepositoryPath| {
+                Some(AcquiredSource::unobserved(
+                    source_path.clone(),
+                    Some("pub fn current() {}".to_owned()),
+                ))
+            };
+            let configured = |_package: &PackageName| Some(&configuration);
+            let index = ModuleIndex::from_current_acquired_sources(
+                vec![
+                    source("first", TargetKind::Library, "src/lib.rs"),
+                    source("second", TargetKind::Library, "src/lib.rs"),
+                ],
+                &read,
+                &configured,
+            )
+            .expect("distinct targets may jointly claim one current source");
+
+            let error = index
+                .locate(&path("src/lib.rs"))
+                .expect_err("the current source must remain ambiguous");
+            let projection = error
+                .into_source_projection()
+                .expect("the ambiguity must retain the current acquisition");
+
+            assert_eq!(projection.acquisitions().iter().count(), 1);
+            assert_eq!(
+                projection
+                    .acquisitions()
+                    .as_single()
+                    .expect("one acquisition must remain")
+                    .text(),
+                Some("pub fn current() {}")
+            );
+        }
 
         #[test]
         fn retains_each_root_context_refusal() {
@@ -2746,6 +2889,35 @@ mod proptests {
         use super::*;
 
         proptest! {
+            #[test]
+            fn current_only_and_absent_historical_graphs_are_identical(
+                value in u8::MIN..=31,
+                module in "module_[a-z0-9_]{0,15}",
+            ) {
+                let target = source(value);
+                let path = RepositoryPath::parse(
+                    &format!("src/bin/tool{value}/{module}.rs"),
+                )
+                .expect("the module path must parse");
+                let declaration = format!("mod {module};");
+                let files = BTreeMap::from([
+                    (target.root.clone(), declaration.clone()),
+                    (path, "pub fn value() {}".to_owned()),
+                ]);
+                let configuration = configuration();
+                let read = |source_path: &RepositoryPath| files.get(source_path).cloned();
+                let configured = |_package: &PackageName| Some(&configuration);
+
+                let current = ModuleIndex::from_current_sources(
+                    vec![target.clone()],
+                    &read,
+                    &configured,
+                );
+                let two_sided = source_graph(target, declaration, files);
+
+                prop_assert_eq!(current, two_sided);
+            }
+
             #[test]
             fn resolves_every_generated_file_module(
                 value in u8::MIN..=31,
