@@ -1692,10 +1692,380 @@ mod tests {
 mod proptests {
     use super::tests::{configuration, fixture, queries, source};
     use super::{Error, inventory};
+    use crate::cargo::Error as CargoError;
+    use crate::discover::spans::Error as SpansError;
     use crate::discover::targets::Configurations;
-    use crate::model::function::{PackageName, TargetKind};
+    use crate::discover::targets::SourceReadError;
+    use crate::failure::FailureClass;
+    use crate::git::blob::{AcquiredSource, SourceProjectionFailure};
+    use crate::model::function::{CfgActivity, PackageName, PredicateEvidence, TargetKind};
+    use crate::model::repository::RepositoryPath;
     use crate::source::config::Configuration;
     use proptest::prelude::*;
+
+    /// One independently generated shape from the closed current-error set.
+    #[derive(Debug, Clone)]
+    enum ErrorShape {
+        SourceRead { detail: String },
+        SourceProjection { stem: String },
+        Location { stem: String, projected: bool },
+        Spans { stem: String, start: u16, end: u16 },
+        MissingSource { stem: String },
+        UnconfiguredPackage { name: String },
+        MissingQuery { name: String },
+        TargetMismatchQuery { name: String },
+        AmbiguousQuery { name: String },
+        UnavailableQuery { name: String, unsupported: bool },
+    }
+
+    impl ErrorShape {
+        /// Materializes the generated raw shape without consulting any error
+        /// method under test.
+        fn error(&self) -> Error {
+            match self {
+                Self::SourceRead { detail } => Error::SourceRead {
+                    source: SourceReadError::new(detail.clone()),
+                },
+                Self::SourceProjection { stem } => Error::SourceProjection {
+                    source: Box::new(acquisition(stem).refused(Error::MissingSource {
+                        path: missing_path(stem),
+                    })),
+                },
+                Self::Location {
+                    stem,
+                    projected: true,
+                } => Error::Location {
+                    source: Box::new(CargoError::SourceProjection {
+                        source: Box::new(acquisition(stem).refused(cargo_cause(stem))),
+                    }),
+                },
+                Self::Location {
+                    stem,
+                    projected: false,
+                } => Error::Location {
+                    source: Box::new(CargoError::AmbiguousPath {
+                        path: source_path(stem),
+                        candidates: vec![format!("alpha:lib:{stem}")],
+                    }),
+                },
+                Self::Spans { stem, start, end } => Error::Spans {
+                    source: SpansError::Span {
+                        file: source_path(stem),
+                        span: usize::from(*start)..usize::from(*end),
+                    },
+                },
+                Self::MissingSource { stem } => Error::MissingSource {
+                    path: source_path(stem),
+                },
+                Self::UnconfiguredPackage { name } => Error::UnconfiguredPackage {
+                    package: name.clone(),
+                },
+                Self::MissingQuery { name } => Error::MissingQuery {
+                    query: name.clone(),
+                },
+                Self::TargetMismatchQuery { name } => Error::TargetMismatchQuery {
+                    query: format!("alpha/bin:missing/{name}"),
+                    candidates: vec![format!("alpha/lib:alpha/{name}")],
+                },
+                Self::AmbiguousQuery { name } => Error::AmbiguousQuery {
+                    query: name.clone(),
+                    candidates: vec![
+                        format!("alpha/lib:alpha/{name}"),
+                        format!("alpha/bin:tool/{name}"),
+                    ],
+                },
+                Self::UnavailableQuery { name, unsupported } => Error::UnavailableQuery {
+                    query: name.clone(),
+                    function: format!("alpha/lib:alpha/{name}"),
+                    activity: unavailable_activity(name, *unsupported),
+                },
+            }
+        }
+
+        /// The class required by the independently generated shape.
+        const fn expected_class(&self) -> FailureClass {
+            match self {
+                Self::SourceRead { .. } => FailureClass::Tooling,
+                Self::SourceProjection { .. }
+                | Self::Location { .. }
+                | Self::Spans { .. }
+                | Self::MissingSource { .. }
+                | Self::UnconfiguredPackage { .. }
+                | Self::MissingQuery { .. }
+                | Self::TargetMismatchQuery { .. }
+                | Self::AmbiguousQuery { .. }
+                | Self::UnavailableQuery { .. } => FailureClass::Discovery,
+            }
+        }
+
+        /// The exact display required by the independently generated shape.
+        fn expected_display(&self) -> String {
+            match self {
+                Self::SourceRead { detail } => detail.clone(),
+                Self::SourceProjection { stem } => {
+                    format!("claimed current source {} is absent", missing_path(stem))
+                }
+                Self::Location {
+                    stem,
+                    projected: true,
+                } => format!(
+                    "target alpha:lib:{stem} has an unusable module graph: {stem} module refused"
+                ),
+                Self::Location {
+                    stem,
+                    projected: false,
+                } => format!(
+                    "path {} is claimed by several targets: alpha:lib:{stem}",
+                    source_path(stem)
+                ),
+                Self::Spans { stem, start, end } => format!(
+                    "{} reports the unusable owned span {start}..{end}",
+                    source_path(stem)
+                ),
+                Self::MissingSource { stem } => {
+                    format!("claimed current source {} is absent", source_path(stem))
+                }
+                Self::UnconfiguredPackage { name } => {
+                    format!("package {name} has no recorded build configuration")
+                }
+                Self::MissingQuery { name } => {
+                    format!("function query \"{name}\" has no supported current match")
+                }
+                Self::TargetMismatchQuery { name } => format!(
+                    "function query \"alpha/bin:missing/{name}\" names no function in that Cargo \
+                     target; canonical candidates: alpha/lib:alpha/{name}"
+                ),
+                Self::AmbiguousQuery { name } => format!(
+                    "function query \"{name}\" is ambiguous: alpha/lib:alpha/{name}, \
+                     alpha/bin:tool/{name}"
+                ),
+                Self::UnavailableQuery { name, unsupported } => format!(
+                    "function query \"{name}\" names alpha/lib:alpha/{name}, which is {}",
+                    if *unsupported {
+                        "of undecidable activity"
+                    } else {
+                        "inactive"
+                    }
+                ),
+            }
+        }
+
+        /// The rendered nested source, when the generated shape owns one.
+        fn expected_source(&self) -> Option<String> {
+            match self {
+                Self::SourceRead { detail } => Some(detail.clone()),
+                Self::SourceProjection { .. } | Self::Location { .. } | Self::Spans { .. } => {
+                    Some(self.expected_display())
+                }
+                Self::MissingSource { .. }
+                | Self::UnconfiguredPackage { .. }
+                | Self::MissingQuery { .. }
+                | Self::TargetMismatchQuery { .. }
+                | Self::AmbiguousQuery { .. }
+                | Self::UnavailableQuery { .. } => None,
+            }
+        }
+
+        /// The projection result required by the independently generated shape.
+        fn expected_projection(&self) -> Result<SourceProjectionFailure<Error>, Error> {
+            match self {
+                Self::SourceProjection { stem } => {
+                    Ok(acquisition(stem).refused(Error::MissingSource {
+                        path: missing_path(stem),
+                    }))
+                }
+                Self::Location {
+                    stem,
+                    projected: true,
+                } => Ok(acquisition(stem).refused(Error::Location {
+                    source: Box::new(cargo_cause(stem)),
+                })),
+                Self::SourceRead { .. }
+                | Self::Location {
+                    projected: false, ..
+                }
+                | Self::Spans { .. }
+                | Self::MissingSource { .. }
+                | Self::UnconfiguredPackage { .. }
+                | Self::MissingQuery { .. }
+                | Self::TargetMismatchQuery { .. }
+                | Self::AmbiguousQuery { .. }
+                | Self::UnavailableQuery { .. } => Err(self.error()),
+            }
+        }
+    }
+
+    const MIN_SPAN_LENGTH: u8 = 1;
+
+    /// One bounded identifier used only as raw generated fixture input.
+    fn atom() -> impl Strategy<Value = String> {
+        "[a-z]{1,8}"
+    }
+
+    /// Generates every closed current-error variant for each bounded raw
+    /// input, including both nested-location and unavailable-activity shapes.
+    fn error_shapes() -> impl Strategy<Value = Vec<ErrorShape>> {
+        (atom(), any::<u8>(), MIN_SPAN_LENGTH..=u8::MAX).prop_map(|(name, raw_start, length)| {
+            let span_start = u16::from(raw_start);
+            let span_end = span_start
+                .checked_add(u16::from(length))
+                .expect("the generated span end must fit");
+            vec![
+                ErrorShape::SourceRead {
+                    detail: name.clone(),
+                },
+                ErrorShape::SourceProjection { stem: name.clone() },
+                ErrorShape::Location {
+                    stem: name.clone(),
+                    projected: false,
+                },
+                ErrorShape::Location {
+                    stem: name.clone(),
+                    projected: true,
+                },
+                ErrorShape::Spans {
+                    stem: name.clone(),
+                    start: span_start,
+                    end: span_end,
+                },
+                ErrorShape::MissingSource { stem: name.clone() },
+                ErrorShape::UnconfiguredPackage { name: name.clone() },
+                ErrorShape::MissingQuery { name: name.clone() },
+                ErrorShape::TargetMismatchQuery { name: name.clone() },
+                ErrorShape::AmbiguousQuery { name: name.clone() },
+                ErrorShape::UnavailableQuery {
+                    name: name.clone(),
+                    unsupported: false,
+                },
+                ErrorShape::UnavailableQuery {
+                    name,
+                    unsupported: true,
+                },
+            ]
+        })
+    }
+
+    /// One canonical generated source path.
+    fn source_path(stem: &str) -> RepositoryPath {
+        RepositoryPath::parse(&format!("src/{stem}.rs")).expect("the source path must parse")
+    }
+
+    /// One distinct missing source path used as a projection cause.
+    fn missing_path(stem: &str) -> RepositoryPath {
+        RepositoryPath::parse(&format!("src/missing_{stem}.rs"))
+            .expect("the missing path must parse")
+    }
+
+    /// One generated successful source acquisition.
+    fn acquisition(stem: &str) -> AcquiredSource {
+        AcquiredSource::unobserved(source_path(stem), Some(format!("pub fn {stem}() {{}}")))
+    }
+
+    /// One generated nested Cargo module-graph cause.
+    fn cargo_cause(stem: &str) -> CargoError {
+        CargoError::ModuleGraph {
+            target: format!("alpha:lib:{stem}"),
+            detail: format!("{stem} module refused"),
+        }
+    }
+
+    /// One generated inactive or unsupported activity refusal.
+    fn unavailable_activity(name: &str, unsupported: bool) -> CfgActivity {
+        let predicate = PredicateEvidence::new(&format!("feature = \"{name}\""))
+            .expect("the predicate evidence must build");
+        if unsupported {
+            CfgActivity::Unsupported { predicate }
+        } else {
+            CfgActivity::Inactive { predicate }
+        }
+    }
+
+    mod class {
+        use super::{Error, ErrorShape, error_shapes};
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn matches_every_generated_refusal_shape(shapes in error_shapes()) {
+                let errors = shapes.iter().map(ErrorShape::error).collect::<Vec<_>>();
+                let expected = shapes
+                    .iter()
+                    .map(ErrorShape::expected_class)
+                    .collect::<Vec<_>>();
+
+                let classes = errors.iter().map(Error::class).collect::<Vec<_>>();
+
+                prop_assert_eq!(classes, expected);
+            }
+        }
+    }
+
+    mod fmt {
+        use super::{ErrorShape, error_shapes};
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn renders_every_generated_refusal_exactly(shapes in error_shapes()) {
+                let errors = shapes.iter().map(ErrorShape::error).collect::<Vec<_>>();
+                let expected = shapes
+                    .iter()
+                    .map(ErrorShape::expected_display)
+                    .collect::<Vec<_>>();
+
+                let rendered = errors.iter().map(ToString::to_string).collect::<Vec<_>>();
+
+                prop_assert_eq!(rendered, expected);
+            }
+        }
+    }
+
+    mod source {
+        use super::{ErrorShape, error_shapes};
+        use core::error::Error as _;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn exposes_only_generated_nested_causes(shapes in error_shapes()) {
+                let errors = shapes.iter().map(ErrorShape::error).collect::<Vec<_>>();
+                let expected = shapes
+                    .iter()
+                    .map(ErrorShape::expected_source)
+                    .collect::<Vec<_>>();
+
+                let sources = errors
+                    .iter()
+                    .map(|error| error.source().map(ToString::to_string))
+                    .collect::<Vec<_>>();
+
+                prop_assert_eq!(sources, expected);
+            }
+        }
+    }
+
+    mod into_source_projection {
+        use super::{Error, ErrorShape, error_shapes};
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn separates_only_generated_source_projections(shapes in error_shapes()) {
+                let expected = shapes
+                    .iter()
+                    .map(ErrorShape::expected_projection)
+                    .collect::<Vec<_>>();
+
+                let results = shapes
+                    .iter()
+                    .map(ErrorShape::error)
+                    .map(Error::into_source_projection)
+                    .collect::<Vec<_>>();
+
+                prop_assert_eq!(results, expected);
+            }
+        }
+    }
 
     mod module_functions {
         use super::{fixture, inventory, source};
