@@ -13140,7 +13140,7 @@ fn main() {
         const JSON_TWO: u64 = 2;
 
         #[cfg(unix)]
-        const JSON_EIGHT: u64 = 8;
+        const JSON_NINE: u64 = 9;
 
         /// Captures every stable expected field before the public run.
         #[cfg(unix)]
@@ -13315,7 +13315,15 @@ fn main() {
                     "stdout":{"retained":"","total_bytes":0,"truncated":false}
                 },
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_EIGHT,
+                "schema_version":JSON_NINE,
+                "selection":{
+                    "kind":"change",
+                    "queries":[],
+                    "selector":{
+                        "normalized":{"kind":"current-change"},
+                        "original":"HEAD"
+                    }
+                },
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "state":"passed",
@@ -13375,7 +13383,15 @@ fn main() {
                 "mode":"mutation",
                 "postflight":{"state":"stable"},
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_EIGHT,
+                "schema_version":JSON_NINE,
+                "selection":{
+                    "kind":"change",
+                    "queries":[],
+                    "selector":{
+                        "normalized":{"kind":"current-change"},
+                        "original":"HEAD"
+                    }
+                },
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "task_count":JSON_TWO,
@@ -13411,7 +13427,15 @@ fn main() {
                 "mode":"mutation",
                 "postflight":{"state":"stable"},
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_EIGHT,
+                "schema_version":JSON_NINE,
+                "selection":{
+                    "kind":"change",
+                    "queries":[],
+                    "selector":{
+                        "normalized":{"kind":"current-change"},
+                        "original":"HEAD"
+                    }
+                },
                 "selector":"HEAD",
                 "selector_kind":"current-change",
                 "task_count":JSON_ZERO,
@@ -13941,7 +13965,7 @@ fn main() {
                      \"git_cancellation\",\"stage\":\"git_preflight\",\"state\":{\
                      \"kind\":\"boundary_before_start\"}},\"jobs\":2,\
                      \"mode\":\"mutation\",\"phase\":\"pre_plan\",\
-                     \"retained_artifacts\":[],\"schema_version\":8,\
+                     \"retained_artifacts\":[],\"schema_version\":9,\
                      \"selector\":\"HEAD\",\"termination\":\"interrupted\",\
                      \"verbose\":false}\n"
             );

@@ -213,6 +213,8 @@ pub(super) enum KnownKey {
     Failure,
     /// One broad task failure class.
     FailureClass,
+    /// One function-query selection disposition.
+    Disposition,
     /// One function name.
     Function,
     /// What one failure found.
@@ -241,6 +243,8 @@ pub(super) enum KnownKey {
     Mode,
     /// One module path.
     ModulePath,
+    /// One normalized selector projection.
+    Normalized,
     /// One exact mutated source span.
     MutationSpan,
     /// One mutation verdict's non-gating evidence.
@@ -255,6 +259,8 @@ pub(super) enum KnownKey {
     Package,
     /// One function's canonical owner.
     Owner,
+    /// One caller-authored selection spelling.
+    Original,
     /// One contract prefix.
     Prefix,
     /// One retained stream prefix.
@@ -277,6 +283,10 @@ pub(super) enum KnownKey {
     Selector,
     /// The normalized selector kind.
     SelectorKind,
+    /// The closed invocation target selection.
+    Selection,
+    /// Every exact function query and its resolution.
+    Queries,
     /// One source span end.
     SpanEnd,
     /// One source span start.
@@ -394,6 +404,7 @@ impl From<KnownKey> for Key {
             KnownKey::File => "file",
             KnownKey::Failure => "failure",
             KnownKey::FailureClass => "failure_class",
+            KnownKey::Disposition => "disposition",
             KnownKey::Function => "function",
             KnownKey::Found => "found",
             KnownKey::FunctionKind => "function_kind",
@@ -408,6 +419,7 @@ impl From<KnownKey> for Key {
             KnownKey::Location => "location",
             KnownKey::Mode => "mode",
             KnownKey::ModulePath => "module_path",
+            KnownKey::Normalized => "normalized",
             KnownKey::MutationSpan => "mutation_span",
             KnownKey::MutationEvidence => "mutation_evidence",
             KnownKey::Name => "name",
@@ -415,6 +427,7 @@ impl From<KnownKey> for Key {
             KnownKey::Items => "items",
             KnownKey::Package => "package",
             KnownKey::Owner => "owner",
+            KnownKey::Original => "original",
             KnownKey::Prefix => "prefix",
             KnownKey::Retained => "retained",
             KnownKey::Remedy => "remedy",
@@ -426,6 +439,8 @@ impl From<KnownKey> for Key {
             KnownKey::SchemaVersion => "schema_version",
             KnownKey::Selector => "selector",
             KnownKey::SelectorKind => "selector_kind",
+            KnownKey::Selection => "selection",
+            KnownKey::Queries => "queries",
             KnownKey::Side => "side",
             KnownKey::SpanEnd => "span_end",
             KnownKey::SpanStart => "span_start",

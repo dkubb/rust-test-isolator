@@ -414,7 +414,7 @@ impl ResolvedFunctions {
     clippy::exhaustive_enums,
     reason = "a valid resolved query is either selected or outside the requested change"
 )]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FunctionDisposition {
     /// The exact current function belongs to the final target set.
     Selected,
@@ -476,6 +476,26 @@ pub struct FunctionSelection {
 }
 
 impl FunctionSelection {
+    /// Constructs exact selection evidence input in owner-boundary tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn for_test(
+        discovery: Discovery,
+        entries: Vec<(FunctionQuery, TargetFunction, FunctionDisposition)>,
+    ) -> Self {
+        Self {
+            discovery,
+            entries: entries
+                .into_iter()
+                .map(|(query, target, disposition)| FunctionSelectionEntry {
+                    resolved: ResolvedFunction { query, target },
+                    disposition,
+                })
+                .collect(),
+        }
+    }
+
     /// The exact discovery surface later planning consumes.
     #[inline]
     #[must_use]

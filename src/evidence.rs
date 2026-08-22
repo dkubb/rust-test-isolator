@@ -50,10 +50,11 @@
 pub mod json;
 
 use crate::cli::Mode;
+use crate::discover::current::{FunctionDisposition, FunctionSelection};
 use crate::evidence::json::{Key, KnownKey, Object, Value};
 use crate::failure::FailureClass;
 use crate::model::digest::{Digest, Encoder};
-use crate::model::function::{Owner, TargetFunction};
+use crate::model::function::{FunctionKey, Owner, TargetFunction};
 use crate::model::mutation::MutationCandidate;
 use crate::model::repository::{AbsolutePath, Error as RepositoryError, RepositorySnapshot};
 use crate::model::selector::{Selector, SelectorKind};
@@ -191,11 +192,13 @@ pub enum SchemaVersion {
     /// Retains every completed pre-plan child and source-acquisition call that
     /// jointly caused a refusal.
     V8,
+    /// Adds normalized composable target selection and per-query disposition.
+    V9,
 }
 
 impl SchemaVersion {
     /// The version this build emits.
-    pub const CURRENT: Self = Self::V8;
+    pub const CURRENT: Self = Self::V9;
 
     /// The version number carried on the wire.
     #[inline]
@@ -210,6 +213,7 @@ impl SchemaVersion {
             Self::V6 => 6,
             Self::V7 => 7,
             Self::V8 => 8,
+            Self::V9 => 9,
         }
     }
 
@@ -232,6 +236,7 @@ impl SchemaVersion {
             "6" => Ok(Self::V6),
             "7" => Ok(Self::V7),
             "8" => Ok(Self::V8),
+            "9" => Ok(Self::V9),
             unsupported => Err(Error::UnsupportedSchemaVersion {
                 version: unsupported.to_owned(),
             }),
@@ -1677,6 +1682,194 @@ pub struct RunOptions {
     pub fail_fast: bool,
 }
 
+/// One exact resolved function query carried by schema-V9 selection evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SelectionFunction {
+    /// The caller's exact validated query spelling.
+    query: String,
+    /// The canonical active current function it resolved to.
+    target: TargetFunction,
+    /// Whether optional Git intersection retained it.
+    disposition: FunctionDisposition,
+}
+
+/// One normalized invocation target selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RunSelection {
+    /// One normalized Git change with no function filter.
+    Change {
+        /// The exact validated selector.
+        selector: Selector,
+    },
+    /// Exact active current functions with no Git change.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the next CLI atom wires function-only selection")
+    )]
+    Functions {
+        /// Every distinct caller query and exact resolution.
+        functions: Vec<SelectionFunction>,
+    },
+    /// Exact active current functions intersected with one Git change.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the next CLI atom wires changed-function selection"
+        )
+    )]
+    ChangedFunctions {
+        /// The exact validated selector.
+        selector: Selector,
+        /// Every distinct caller query and final disposition.
+        functions: Vec<SelectionFunction>,
+    },
+}
+
+impl RunSelection {
+    /// Builds selector-only evidence.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn change(selector: Selector) -> Self {
+        Self::Change { selector }
+    }
+
+    /// Builds function-only evidence from an exact completed selection.
+    #[inline]
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the next CLI atom wires function-only selection")
+    )]
+    pub(crate) fn functions(selection: &FunctionSelection) -> Self {
+        Self::Functions {
+            functions: selection_functions(selection),
+        }
+    }
+
+    /// Builds changed-function evidence from one exact completed
+    /// intersection.
+    #[inline]
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the next CLI atom wires changed-function selection"
+        )
+    )]
+    pub(crate) fn changed_functions(selector: Selector, selection: &FunctionSelection) -> Self {
+        Self::ChangedFunctions {
+            selector,
+            functions: selection_functions(selection),
+        }
+    }
+
+    /// The stable closed selection-kind name.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn name(&self) -> &'static str {
+        match self {
+            Self::Change { .. } => "change",
+            Self::Functions { .. } => "functions",
+            Self::ChangedFunctions { .. } => "changed-functions",
+        }
+    }
+
+    /// The optional exact Git selector.
+    #[inline]
+    #[must_use]
+    const fn selector(&self) -> Option<&Selector> {
+        match self {
+            Self::Change { selector } | Self::ChangedFunctions { selector, .. } => Some(selector),
+            Self::Functions { .. } => None,
+        }
+    }
+
+    /// Every exact resolved function query.
+    #[inline]
+    #[must_use]
+    fn functions_slice(&self) -> &[SelectionFunction] {
+        match self {
+            Self::Functions { functions } | Self::ChangedFunctions { functions, .. } => functions,
+            Self::Change { .. } => &[],
+        }
+    }
+
+    /// Adds only normalized selection identity to one run-id encoder.
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.field(self.name());
+        match self.selector() {
+            Some(selector) => encode_selector(encoder, selector.kind()),
+            None => {
+                encoder.field("");
+            }
+        }
+        let normalized = self
+            .functions_slice()
+            .iter()
+            .map(|function| (function.target.key().clone(), function.disposition))
+            .collect::<BTreeSet<_>>();
+        for (key, disposition) in normalized {
+            encode_function_key(encoder, &key);
+            encoder.field(disposition.name());
+        }
+        encoder.field("");
+    }
+}
+
+/// Copies one completed function selection into its evidence-owned carrier.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the next CLI atom wires function selection")
+)]
+fn selection_functions(selection: &FunctionSelection) -> Vec<SelectionFunction> {
+    selection
+        .entries()
+        .iter()
+        .map(|entry| SelectionFunction {
+            query: entry.query().original().to_owned(),
+            target: entry.target().clone(),
+            disposition: entry.disposition(),
+        })
+        .collect()
+}
+
+/// Adds one normalized selector identity to a run-id encoder.
+fn encode_selector(encoder: &mut Encoder, selector: &SelectorKind) {
+    encoder.field(selector.name());
+    match selector {
+        SelectorKind::CurrentChange => encoder.field(""),
+        SelectorKind::BaseToHead { start } => encoder.field(start.text()),
+    };
+}
+
+/// Adds every canonical function-key coordinate to a run-id encoder.
+fn encode_function_key(encoder: &mut Encoder, key: &FunctionKey) {
+    encoder.field(key.target.package.text());
+    encoder.field(key.target.kind.name());
+    encoder.field(key.target.name.text());
+    encoder.field(&key.module_path.to_string());
+    match &key.owner {
+        Owner::Free => {
+            encoder.field("free");
+        }
+        Owner::Inherent { type_path } => {
+            encoder.field("inherent");
+            encoder.field(&type_path.to_string());
+        }
+        Owner::Trait {
+            trait_path,
+            type_path,
+        } => {
+            encoder.field("trait");
+            encoder.field(&trait_path.to_string());
+            encoder.field(&type_path.to_string());
+        }
+    }
+    encoder.field(key.name.text());
+}
+
 /// One invocation's deterministic identity (ARCHITECTURE
 /// Section 11.1).
 ///
@@ -1709,6 +1902,33 @@ impl RunId {
         options: RunOptions,
         schema_version: SchemaVersion,
     ) -> Self {
+        let mut encoder = Self::input_encoder(snapshot, schema_version);
+        if schema_version >= SchemaVersion::V9 {
+            encoder.field("change");
+        }
+        encode_selector(&mut encoder, selector);
+        if schema_version >= SchemaVersion::V9 {
+            encoder.field("");
+        }
+        Self::finish(encoder, mode, options)
+    }
+
+    /// The identity of one normalized schema-V9 target selection.
+    #[inline]
+    #[must_use]
+    fn of_selection(
+        snapshot: &RepositorySnapshot,
+        selection: &RunSelection,
+        mode: Mode,
+        options: RunOptions,
+    ) -> Self {
+        let mut encoder = Self::input_encoder(snapshot, SchemaVersion::CURRENT);
+        selection.encode(&mut encoder);
+        Self::finish(encoder, mode, options)
+    }
+
+    /// Encodes every recorded input that precedes target selection.
+    fn input_encoder(snapshot: &RepositorySnapshot, schema_version: SchemaVersion) -> Encoder {
         let mut encoder = Encoder::new();
         encoder.field(RUN_ID_DOMAIN);
         encoder.field(&snapshot.root().to_string());
@@ -1749,11 +1969,11 @@ impl RunId {
             }
         }
         encoder.field("");
-        encoder.field(selector.name());
-        match selector {
-            SelectorKind::CurrentChange => encoder.field(""),
-            SelectorKind::BaseToHead { start } => encoder.field(start.text()),
-        };
+        encoder
+    }
+
+    /// Appends non-selection invocation options and closes the digest.
+    fn finish(mut encoder: Encoder, mode: Mode, options: RunOptions) -> Self {
         encoder.field(mode.name());
         encoder.field(&options.jobs.get().to_string());
         encoder.field(if options.fail_fast { "true" } else { "false" });
@@ -1810,8 +2030,8 @@ pub struct Run {
     schema_version: SchemaVersion,
     /// The invocation's deterministic identity.
     run_id: RunId,
-    /// The selector this invocation resolved.
-    selector: Selector,
+    /// The normalized target selection this invocation resolved.
+    selection: RunSelection,
     /// The command-line options that shaped the plan.
     options: RunOptions,
     /// The canonical record of the invocation.
@@ -1828,11 +2048,22 @@ impl Run {
     #[inline]
     #[must_use]
     pub fn new(selector: Selector, options: RunOptions, summary: RunSummary) -> Self {
-        let run_id = RunId::of(summary.snapshot(), selector.kind(), summary.mode(), options);
+        Self::selected(RunSelection::change(selector), options, summary)
+    }
+
+    /// Composes one invocation from an exact normalized schema-V9 selection.
+    #[inline]
+    #[must_use]
+    pub(crate) fn selected(
+        selection: RunSelection,
+        options: RunOptions,
+        summary: RunSummary,
+    ) -> Self {
+        let run_id = RunId::of_selection(summary.snapshot(), &selection, summary.mode(), options);
         Self {
             schema_version: SchemaVersion::CURRENT,
             run_id,
-            selector,
+            selection,
             options,
             summary,
             finalization: RunFinalization::completed(),
@@ -1901,11 +2132,19 @@ impl Run {
     #[cfg(test)]
     #[inline]
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "legacy compatibility fixtures are selector-backed by construction"
+    )]
     fn with_schema_version_for_test(mut self, schema_version: SchemaVersion) -> Self {
         self.schema_version = schema_version;
+        let selector = self
+            .selection
+            .selector()
+            .expect("legacy schema compatibility fixtures require a Git selector");
         self.run_id = RunId::of_schema(
             self.summary.snapshot(),
-            self.selector.kind(),
+            selector.kind(),
             self.summary.mode(),
             self.options,
             schema_version,
@@ -2008,15 +2247,22 @@ impl Run {
                 cargo_execution_inputs(snapshot),
             ));
         }
+        if let Some(selector) = self.selection.selector() {
+            entries.extend([
+                (
+                    KnownKey::Selector.into(),
+                    Value::Text(selector.original().to_owned()),
+                ),
+                (
+                    KnownKey::SelectorKind.into(),
+                    Value::Text(selector.kind().name().to_owned()),
+                ),
+            ]);
+        }
+        if self.schema_version >= SchemaVersion::V9 {
+            entries.push((KnownKey::Selection.into(), selection_value(&self.selection)));
+        }
         entries.extend([
-            (
-                KnownKey::Selector.into(),
-                Value::Text(self.selector.original().to_owned()),
-            ),
-            (
-                KnownKey::SelectorKind.into(),
-                Value::Text(self.selector.kind().name().to_owned()),
-            ),
             (
                 KnownKey::Mode.into(),
                 Value::Text(self.summary.mode().name().to_owned()),
@@ -2135,7 +2381,8 @@ impl Run {
             | SchemaVersion::V5
             | SchemaVersion::V6
             | SchemaVersion::V7
-            | SchemaVersion::V8 => {
+            | SchemaVersion::V8
+            | SchemaVersion::V9 => {
                 entries.push((
                     KnownKey::Execution.into(),
                     run_execution(&self.finalization.execution),
@@ -2893,6 +3140,64 @@ fn target_detail(schema_version: SchemaVersion, target: &TargetFunction) -> Valu
     Value::Object(Object::from_known(entries))
 }
 
+/// The closed schema-V9 target-selection object.
+fn selection_value(selection: &RunSelection) -> Value {
+    let mut entries = vec![
+        (
+            KnownKey::Kind.into(),
+            Value::Text(selection.name().to_owned()),
+        ),
+        (
+            KnownKey::Queries.into(),
+            Value::Array(
+                selection
+                    .functions_slice()
+                    .iter()
+                    .map(|function| {
+                        Value::Object(Object::from_known(vec![
+                            (
+                                KnownKey::Original.into(),
+                                Value::Text(function.query.clone()),
+                            ),
+                            (
+                                KnownKey::Target.into(),
+                                target_detail(SchemaVersion::V9, &function.target),
+                            ),
+                            (
+                                KnownKey::Disposition.into(),
+                                Value::Text(function.disposition.name().to_owned()),
+                            ),
+                        ]))
+                    })
+                    .collect(),
+            ),
+        ),
+    ];
+    if let Some(selector) = selection.selector() {
+        let mut normalized = vec![(
+            KnownKey::Kind.into(),
+            Value::Text(selector.kind().name().to_owned()),
+        )];
+        if let SelectorKind::BaseToHead { start } = selector.kind() {
+            normalized.push((KnownKey::Start.into(), Value::Text(start.text().to_owned())));
+        }
+        entries.push((
+            KnownKey::Selector.into(),
+            Value::Object(Object::from_known(vec![
+                (
+                    KnownKey::Original.into(),
+                    Value::Text(selector.original().to_owned()),
+                ),
+                (
+                    KnownKey::Normalized.into(),
+                    Value::Object(Object::from_known(normalized)),
+                ),
+            ])),
+        ));
+    }
+    Value::Object(Object::from_known(entries))
+}
+
 /// One function owner's closed structured evidence.
 fn owner(owner: &Owner) -> Value {
     let fields = match owner {
@@ -3530,6 +3835,8 @@ fn source_position(position: SourcePosition) -> Value {
 )]
 mod tests {
     use crate::cli::Mode;
+    use crate::discover::current::{FunctionDisposition, FunctionSelection};
+    use crate::discover::targets::Discovery;
     use crate::evidence::{Run, RunOptions};
     use crate::model::contract::{
         BinaryKind, ClassTag, ContractPrefix, ContractSet, Property, RunnerBinaryId, TestBinaryId,
@@ -3537,14 +3844,15 @@ mod tests {
     };
     use crate::model::function::{
         CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier, ModulePath,
-        Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName, TypePath,
-        Visibility,
+        Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName, TargetSet,
+        TypePath, Visibility,
     };
     use crate::model::repository::{
         AbsolutePath, BuildConfiguration, CargoExecutionInputs, FeatureSelection, ObjectId,
         Profile, RepositoryPath, RepositorySnapshot, Subdirectory, TargetTriple, ToolName,
         ToolProbe, ToolVersions, Version, fixture_cargo_execution_inputs,
     };
+    use crate::model::selection::FunctionQuery;
     use crate::model::selector::Selector;
     use crate::model::task::{
         Capture, JobLimit, Observation, RunSummary, Task, TaskOutcome, TaskScope, TerminalState,
@@ -3772,6 +4080,32 @@ mod tests {
         )
     }
 
+    /// One completed function selection with exact test-owned query entries.
+    fn function_selection(entries: &[(&str, &str, FunctionDisposition)]) -> FunctionSelection {
+        let targets = entries
+            .iter()
+            .map(|(_query, name, _disposition)| target(name))
+            .collect::<Vec<_>>();
+        let discovery = Discovery::from_current(
+            TargetSet::new(targets.clone()).expect("the fixture targets must build"),
+            Vec::new(),
+        );
+        FunctionSelection::for_test(
+            discovery,
+            entries
+                .iter()
+                .zip(targets)
+                .map(|((query, _name, disposition), target)| {
+                    (
+                        FunctionQuery::parse(query).expect("the fixture query must parse"),
+                        target,
+                        *disposition,
+                    )
+                })
+                .collect(),
+        )
+    }
+
     /// The `Error` rendering and source contracts.
     mod error_contract {
         use super::super::{coverage_claim_with, evidence_integer};
@@ -3811,10 +4145,10 @@ mod tests {
 
         #[test]
         fn an_unsupported_version_has_no_source() {
-            let error = SchemaVersion::parse("9").expect_err("version nine is unsupported");
+            let error = SchemaVersion::parse("10").expect_err("version ten is unsupported");
             assert_eq!(
                 error.to_string(),
-                "evidence schema version \"9\" is not supported by this build"
+                "evidence schema version \"10\" is not supported by this build"
             );
             assert!(error.source().is_none());
         }
@@ -3896,6 +4230,11 @@ mod tests {
         }
 
         #[test]
+        fn accepts_the_composable_selection_version() {
+            assert_eq!(SchemaVersion::parse("9"), Ok(SchemaVersion::V9));
+        }
+
+        #[test]
         fn the_current_version_round_trips_through_its_rendering() {
             let rendered = SchemaVersion::CURRENT.to_string();
             assert_eq!(SchemaVersion::parse(&rendered), Ok(SchemaVersion::CURRENT));
@@ -3904,9 +4243,9 @@ mod tests {
         #[test]
         fn fails_closed_on_a_newer_version() {
             assert_eq!(
-                SchemaVersion::parse("9"),
+                SchemaVersion::parse("10"),
                 Err(Error::UnsupportedSchemaVersion {
-                    version: "9".to_owned()
+                    version: "10".to_owned()
                 })
             );
         }
@@ -3957,11 +4296,191 @@ mod tests {
                 SchemaVersion::V6,
                 SchemaVersion::V7,
                 SchemaVersion::V8,
+                SchemaVersion::V9,
             ];
 
             let numbers = versions.map(SchemaVersion::number);
 
-            assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        }
+    }
+
+    /// The schema-V9 normalized target-selection contract.
+    mod selection_evidence {
+        use super::super::coverage_claim;
+        use super::{
+            FunctionDisposition, Mode, Run, RunOptions, function_selection, inherent_owner,
+            options, snapshot, task_with_owner, trait_owner,
+        };
+        use crate::discover::current::FunctionSelection;
+        use crate::discover::targets::Discovery;
+        use crate::evidence::json::{Key, KnownKey, Value};
+        use crate::evidence::{RunId, RunSelection, SchemaVersion};
+        use crate::model::function::{TargetFunction, TargetSet};
+        use crate::model::selection::FunctionQuery;
+        use crate::model::selector::Selector;
+        use crate::model::task::RunSummary;
+
+        /// One empty run carrying an exact completed selection.
+        fn run(selection: RunSelection) -> Run {
+            Run::selected(
+                selection,
+                options(),
+                RunSummary::new(snapshot('a'), Mode::Test, Vec::new())
+                    .expect("the empty summary must build"),
+            )
+        }
+
+        /// Renders only the closed selection object from one summary event.
+        fn rendered(selection: RunSelection) -> String {
+            run(selection)
+                .summary_event(&mut coverage_claim)
+                .expect("the selection summary must compose")
+                .object()
+                .get(&Key::from(KnownKey::Selection))
+                .map(Value::render)
+                .expect("schema V9 must carry selection")
+        }
+
+        #[test]
+        fn renders_one_function_only_resolution() {
+            let selected =
+                function_selection(&[("model::alpha", "alpha", FunctionDisposition::Selected)]);
+
+            let observed = rendered(RunSelection::functions(&selected));
+
+            assert_eq!(
+                observed,
+                "{\"kind\":\"functions\",\"queries\":[{\"disposition\":\"selected\",\
+                 \"original\":\"model::alpha\",\"target\":{\"cargo_target\":\
+                 \"rust-test-isolator\",\"file\":\"src/lib.rs\",\"function_kind\":\
+                 \"free-function\",\"module_path\":\"model\",\"name\":\"alpha\",\
+                 \"owner\":{\"kind\":\"free\"},\"package\":\"rust-test-isolator\",\
+                 \"span_end\":32,\"span_start\":0,\"target_kind\":\"lib\",\
+                 \"visibility\":\"public\"}}]}"
+            );
+        }
+
+        #[test]
+        fn renders_changed_functions_with_normalized_selector_and_dispositions() {
+            let selected = function_selection(&[
+                ("model::alpha", "alpha", FunctionDisposition::Selected),
+                ("model::beta", "beta", FunctionDisposition::OutsideChange),
+            ]);
+            let selector = Selector::parse("main..").expect("the selector must parse");
+
+            let observed = rendered(RunSelection::changed_functions(selector, &selected));
+
+            assert!(observed.contains("\"kind\":\"changed-functions\""));
+            assert!(observed.contains("\"disposition\":\"selected\""));
+            assert!(observed.contains("\"disposition\":\"outside-change\""));
+            assert!(observed.contains(
+                "\"selector\":{\"normalized\":{\"kind\":\"base-to-head\",\
+                 \"start\":\"main\"},\"original\":\"main..\"}"
+            ));
+        }
+
+        #[test]
+        fn every_current_event_carries_the_same_selection_object() {
+            let selected =
+                function_selection(&[("model::alpha", "alpha", FunctionDisposition::Selected)]);
+            let run = run(RunSelection::functions(&selected));
+
+            let selections = run
+                .events()
+                .expect("the events must compose")
+                .into_iter()
+                .map(|event| {
+                    event
+                        .object()
+                        .get(&Key::from(KnownKey::Selection))
+                        .map(Value::render)
+                        .expect("every V9 event must carry selection")
+                })
+                .collect::<Vec<_>>();
+
+            assert_eq!(selections, [rendered(RunSelection::functions(&selected))]);
+            assert_eq!(run.schema_version(), SchemaVersion::V9);
+        }
+
+        #[test]
+        fn original_query_spelling_does_not_change_run_identity() {
+            let short =
+                function_selection(&[("model::alpha", "alpha", FunctionDisposition::Selected)]);
+            let full = function_selection(&[(
+                "rust-test-isolator/lib:rust-test-isolator/model::alpha",
+                "alpha",
+                FunctionDisposition::Selected,
+            )]);
+
+            let short_id = run(RunSelection::functions(&short)).run_id();
+            let full_id = run(RunSelection::functions(&full)).run_id();
+
+            assert_eq!(short_id, full_id);
+        }
+
+        #[test]
+        fn disposition_and_resolved_identity_change_run_identity() {
+            let selected =
+                function_selection(&[("model::alpha", "alpha", FunctionDisposition::Selected)]);
+            let outside = function_selection(&[(
+                "model::alpha",
+                "alpha",
+                FunctionDisposition::OutsideChange,
+            )]);
+            let other =
+                function_selection(&[("model::beta", "beta", FunctionDisposition::OutsideChange)]);
+
+            assert_ne!(
+                run(RunSelection::functions(&selected)).run_id(),
+                run(RunSelection::functions(&outside)).run_id()
+            );
+            assert_ne!(
+                run(RunSelection::functions(&outside)).run_id(),
+                run(RunSelection::functions(&other)).run_id()
+            );
+        }
+
+        #[test]
+        fn selector_only_run_id_matches_the_public_change_identity() {
+            let selector = Selector::parse("HEAD").expect("the selector must parse");
+            let expected = RunId::of(
+                &snapshot('a'),
+                selector.kind(),
+                Mode::Test,
+                RunOptions {
+                    jobs: options().jobs,
+                    fail_fast: options().fail_fast,
+                },
+            );
+
+            assert_eq!(run(RunSelection::change(selector)).run_id(), expected);
+        }
+
+        #[test]
+        fn method_owner_coordinates_enter_the_run_identity() {
+            let inherent = task_with_owner("run", inherent_owner()).target().clone();
+            let trait_method = task_with_owner("run", trait_owner()).target().clone();
+            let selection = |query: &str, target: TargetFunction| {
+                FunctionSelection::for_test(
+                    Discovery::from_current(
+                        TargetSet::new(vec![target.clone()]).expect("one method target must build"),
+                        Vec::new(),
+                    ),
+                    vec![(
+                        FunctionQuery::parse(query).expect("the method query must parse"),
+                        target,
+                        FunctionDisposition::Selected,
+                    )],
+                )
+            };
+            let inherent_selection = selection("model::Worker::run", inherent);
+            let trait_selection = selection("model::<Execute for Worker>::run", trait_method);
+
+            let inherent_id = run(RunSelection::functions(&inherent_selection)).run_id();
+            let trait_id = run(RunSelection::functions(&trait_selection)).run_id();
+
+            assert_ne!(inherent_id, trait_id);
         }
     }
 
@@ -4515,7 +5034,7 @@ mod tests {
                  \"total_bytes\":3,\"truncated\":false}},\"kind\":\"started_and_reaped\",\
                  \"written_bytes\":3}},\"jobs\":4,\"mode\":\"mutation\",\"phase\":\
                  \"pre_plan\",\"retained_artifacts\":[\"/tmp/a\",\"/tmp/z\"],\
-                 \"schema_version\":8,\"selector\":\"HEAD\",\"termination\":\
+                 \"schema_version\":9,\"selector\":\"HEAD\",\"termination\":\
                  \"interrupted\",\"verbose\":true}\n"
             );
             for forbidden in [
@@ -7000,6 +7519,146 @@ mod proptests {
 
     #[expect(
         clippy::expect_used,
+        reason = "generated selection fixtures construct only valid exact identities"
+    )]
+    mod selection {
+        use super::super::tests::{options, snapshot, target, task_with_owner};
+        use crate::cli::Mode;
+        use crate::discover::current::{FunctionDisposition, FunctionSelection};
+        use crate::discover::targets::Discovery;
+        use crate::evidence::{Run, RunSelection};
+        use crate::model::function::{Owner, TargetFunction, TargetSet, TypePath};
+        use crate::model::selection::FunctionQuery;
+        use crate::model::selector::Selector;
+        use crate::model::task::RunSummary;
+        use proptest::prelude::*;
+
+        const OWNER_FREE: u8 = 0;
+        const OWNER_INHERENT: u8 = 1;
+        const OWNER_VARIANTS: u8 = 3;
+
+        /// One exact selection over one target and caller query.
+        fn selection(
+            query: &str,
+            target: TargetFunction,
+            disposition: FunctionDisposition,
+        ) -> FunctionSelection {
+            FunctionSelection::for_test(
+                Discovery::from_current(
+                    TargetSet::new(vec![target.clone()]).expect("one generated target must build"),
+                    Vec::new(),
+                ),
+                vec![(
+                    FunctionQuery::parse(query).expect("the generated query must parse"),
+                    target,
+                    disposition,
+                )],
+            )
+        }
+
+        /// One empty run over an exact normalized selection.
+        fn run(selection: RunSelection) -> Run {
+            Run::selected(
+                selection,
+                options(),
+                RunSummary::new(snapshot('a'), Mode::Test, Vec::new())
+                    .expect("the generated summary must build"),
+            )
+        }
+
+        proptest! {
+            #[test]
+            fn renders_and_hashes_every_generated_selection_shape(
+                name in "[a-z][a-z0-9_]{0,15}",
+                owner_kind in OWNER_FREE..OWNER_VARIANTS,
+                outside in any::<bool>(),
+                changed in any::<bool>(),
+            ) {
+                let target = match owner_kind {
+                    OWNER_FREE => target(&name),
+                    OWNER_INHERENT => task_with_owner(
+                        &name,
+                        Owner::Inherent {
+                            type_path: TypePath::parse("Worker")
+                                .expect("the generated type path must parse"),
+                        },
+                    )
+                    .target()
+                    .clone(),
+                    _ => task_with_owner(
+                        &name,
+                        Owner::Trait {
+                            trait_path: TypePath::parse("Execute")
+                                .expect("the generated trait path must parse"),
+                            type_path: TypePath::parse("Worker")
+                                .expect("the generated type path must parse"),
+                        },
+                    )
+                    .target()
+                    .clone(),
+                };
+                let short = target.key().qualified();
+                let full = format!(
+                    "{}/{}:{}/{}",
+                    target.key().target.package,
+                    target.key().target.kind.name(),
+                    target.key().target.name,
+                    short,
+                );
+                let disposition = if outside {
+                    FunctionDisposition::OutsideChange
+                } else {
+                    FunctionDisposition::Selected
+                };
+                let short_selection = selection(&short, target.clone(), disposition);
+                let full_selection = selection(&full, target, disposition);
+                let build = |selected: &FunctionSelection| {
+                    if changed {
+                        RunSelection::changed_functions(
+                            Selector::parse("main..").expect("the selector must parse"),
+                            selected,
+                        )
+                    } else {
+                        RunSelection::functions(selected)
+                    }
+                };
+
+                let short_run = run(build(&short_selection));
+                let full_run = run(build(&full_selection));
+                let document: serde_json::Value = serde_json::from_str(
+                    short_run
+                        .render()
+                        .expect("the generated selection must render")
+                        .lines()
+                        .last()
+                        .expect("the summary line must exist"),
+                )
+                .expect("the generated summary must parse");
+
+                prop_assert_eq!(short_run.run_id(), full_run.run_id());
+                prop_assert_eq!(
+                    document.pointer("/selection/kind").and_then(serde_json::Value::as_str),
+                    Some(if changed { "changed-functions" } else { "functions" }),
+                );
+                prop_assert_eq!(
+                    document
+                        .pointer("/selection/queries/0/disposition")
+                        .and_then(serde_json::Value::as_str),
+                    Some(disposition.name()),
+                );
+                prop_assert_eq!(
+                    document
+                        .pointer("/selection/queries/0/target/name")
+                        .and_then(serde_json::Value::as_str),
+                    Some(name.as_str()),
+                );
+                prop_assert_eq!(document.pointer("/selection/selector").is_some(), changed);
+            }
+        }
+    }
+
+    #[expect(
+        clippy::expect_used,
         reason = "the generated schema witness must construct only valid fixture states"
     )]
     mod events {
@@ -7167,6 +7826,7 @@ mod proptests {
                     SchemaVersion::V6,
                     SchemaVersion::V7,
                     SchemaVersion::V8,
+                    SchemaVersion::V9,
                 ];
                 for version in versions {
                     let outcomes = vec![
@@ -7221,9 +7881,15 @@ mod proptests {
                         .expect("the refused task must carry failure evidence");
                     let extended = matches!(
                         version,
-                        SchemaVersion::V6 | SchemaVersion::V7 | SchemaVersion::V8
+                        SchemaVersion::V6
+                            | SchemaVersion::V7
+                            | SchemaVersion::V8
+                            | SchemaVersion::V9
                     );
-                    let structured = matches!(version, SchemaVersion::V7 | SchemaVersion::V8);
+                    let structured = matches!(
+                        version,
+                        SchemaVersion::V7 | SchemaVersion::V8 | SchemaVersion::V9
+                    );
 
                     for failure in [failed, refused] {
                         prop_assert_eq!(failure.get("checked").is_some(), extended);
@@ -7293,6 +7959,7 @@ mod proptests {
         const VERSION_6: u64 = 6;
         const VERSION_7: u64 = 7;
         const VERSION_8: u64 = 8;
+        const VERSION_9: u64 = 9;
 
         proptest! {
             #[test]
@@ -7306,6 +7973,7 @@ mod proptests {
                     Just((SchemaVersion::V6, VERSION_6)),
                     Just((SchemaVersion::V7, VERSION_7)),
                     Just((SchemaVersion::V8, VERSION_8)),
+                    Just((SchemaVersion::V9, VERSION_9)),
                 ],
             ) {
                 prop_assert_eq!(version.number(), number);
@@ -7329,6 +7997,7 @@ mod proptests {
                     Just(("6", SchemaVersion::V6)),
                     Just(("7", SchemaVersion::V7)),
                     Just(("8", SchemaVersion::V8)),
+                    Just(("9", SchemaVersion::V9)),
                 ],
             ) {
                 prop_assert_eq!(SchemaVersion::parse(wire), Ok(expected));
@@ -7338,7 +8007,7 @@ mod proptests {
             fn rejects_every_generated_unsupported_wire_number(wire in "[0-9a-z.]{0,8}") {
                 prop_assume!(!matches!(
                     wire.as_str(),
-                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8"
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
                 ));
                 let expected = Error::UnsupportedSchemaVersion {
                     version: wire.clone(),
