@@ -50,7 +50,7 @@ subject or a passing unit test.
 | 6 | Delivered | Coverage execution, exact common and mode-specific pins, verdicts, preserved setup and collection refusals, and additive postflight evidence are implemented and tested. |
 | 7 | Delivered | Mutation execution, exact common and mode-specific pins, verdicts, preserved collection refusals, and additive postflight evidence are implemented and tested. |
 | 8 | Delivered | Self-dogfood, consumer comparisons, exact compatibility enforcement, artifact confinement, and terminal-evidence reconciliation are implemented; the clean full gate and all three exact-head modes pass, and a fresh independent audit found no remaining acceptance gap. |
-| 9 | Planned | Composable exact function queries, current-checkout direct selection, range intersection, schema-V9 evidence, and focused dogfood remain to be implemented. |
+| 9 | Delivered | Bounded exact function queries, current-checkout direct selection, range intersection, schema-V9 evidence, and focused default, coverage, and mutation dogfood are implemented and tested. |
 
 Delivery checkpoint: on 2026-08-19, `just ci` passed from clean `main` at
 `19b3231`. The metadata-only rewrap at `275364e` retained the exact gated tree
@@ -61,6 +61,16 @@ cleanliness. A fresh independent IDEA-to-ARCHITECTURE-to-PLAN audit at
 `7de76a5` closure replay remains the exact-head witness for all three modes:
 default and coverage ran with `--jobs 1`, and mutation passed all 56 planned
 tasks.
+
+Stage 9 delivery checkpoint: on 2026-08-22, every commit in the reconstructed
+Stage 9 range passed `just ci`, and the reconstruction retained the exact
+pre-rewrite tree `78bcabdf14d9e623418b32a456c57a68ba4620c6`. At the completed
+implementation checkpoint, the direct, partial-intersection, and empty-
+intersection selections each passed focused default, coverage, and mutation
+dogfood with `--jobs 2`; cargo-mutants remained explicitly capped at one inner
+job. A clean full gate and fresh independent IDEA-to-ARCHITECTURE-to-PLAN
+audits at the final documentation checkpoint found no remaining Stage 9
+acceptance gap.
 
 ## Stage 0: Resolve the Constraint Wall
 
@@ -627,15 +637,35 @@ Acceptance:
 Goal: let a caller directly verify exact current functions and optionally
 intersect them with one ordinary Git selector without widening either operand.
 
-Planned commits:
+Delivered commits:
 
 1. `docs: specify composable function selection`
 2. `feat: add validated function queries`
-3. `feat: inventory current production functions`
-4. `feat: compose change and function selection`
-5. `feat: record function-filter evidence`
-6. `feat: expose composable function selectors`
-7. `test: dogfood function-filtered changes`
+3. `feat: add canonical function query sets`
+4. `feat: add composable target selections`
+5. `feat: inventory current functions`
+6. `feat: resolve current function queries`
+7. `feat: compose function selection`
+8. `feat: record function selection evidence`
+9. `refactor: share Cargo discovery inputs`
+10. `feat: add pipeline function selection`
+11. `feat: expose function selectors`
+12. `fix: bound parsed function queries`
+13. `feat: add streaming function query ingress`
+14. `fix: reject unbounded embedded requests`
+15. `test: exercise partial function intersections`
+16. `test: exercise invocation root refusals`
+17. `docs: document bounded function selection`
+18. `refactor: disambiguate selection parser contracts`
+19. `test: exercise selection refusal contracts`
+20. `test: exercise streaming query ingress`
+21. `test: exercise function query parsing`
+22. `test: exercise canonical function query sets`
+23. `test: exercise target selection algebra`
+24. `test: exercise bounded function query lists`
+25. `test: characterize current discovery refusals`
+26. `test: exercise current discovery refusal state space`
+27. `test: exercise current resolver state space`
 
 Acceptance:
 
@@ -686,6 +716,7 @@ checkpoints. Consumer adoption debt remains outside this repository and does
 not weaken or expand the delivered product claims.
 
 Stage 9 is a post-delivery extension and is not part of that historical
-completion claim. It becomes delivered only after its schema-V9 compatibility
-witnesses, three selection forms, focused self-dogfood, clean full gate, and a
-fresh IDEA-to-ARCHITECTURE-to-PLAN audit all pass at one exact checkpoint.
+completion claim. It is now delivered: its schema-V9 compatibility witnesses,
+three selection forms, focused self-dogfood, clean full gate, and fresh
+IDEA-to-ARCHITECTURE-to-PLAN audits pass at the recorded 2026-08-22 delivery
+checkpoint.
