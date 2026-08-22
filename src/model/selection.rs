@@ -601,7 +601,6 @@ mod tests {
     };
     use crate::model::function::{Identifier, TargetKind};
     use crate::model::selector::Selector;
-    use core::error::Error as _;
     use core::sync::atomic::Ordering;
 
     fn every_error() -> Vec<Error> {
@@ -1187,22 +1186,6 @@ mod tests {
             assert!(matches!(error, Error::Identity { .. }));
         }
     }
-
-    #[test]
-    fn ordinary_refusals_have_no_nested_source() {
-        let empty = FunctionQuery::parse_query("").expect_err("an empty query must refuse");
-        let malformed = FunctionQuery::parse_query("evidence/render")
-            .expect_err("a malformed query must refuse");
-        let identity = FunctionQuery::parse_query("1package/lib:target/evidence::render")
-            .expect_err("an invalid identity must refuse");
-
-        assert!(empty.source().is_none());
-        assert!(malformed.source().is_none());
-        assert!(identity.source().is_some());
-        assert_eq!(empty.to_string(), "function query must not be empty");
-        assert!(malformed.to_string().contains("is malformed"));
-        assert!(identity.to_string().contains("is unusable"));
-    }
 }
 
 #[cfg(test)]
@@ -1211,8 +1194,166 @@ mod tests {
     reason = "property fixtures fail by panicking; the harness reports the message"
 )]
 mod proptests {
-    use super::{FunctionQueries, FunctionQuery, TargetSelection};
+    use super::{
+        Error, FunctionQueries, FunctionQuery, TargetSelection, reported_byte_limit,
+        reported_query_limit, reported_size,
+    };
+    use crate::model::function::Error as FunctionError;
+    use crate::model::selector::Error as SelectorError;
     use proptest::{option, prelude::*};
+
+    const MIN_OVERFLOW: usize = 1;
+    mod reported_byte_limit {
+        use super::reported_byte_limit;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn projects_every_generated_u16_byte_limit_exactly(value in any::<u16>()) {
+                let observed = reported_byte_limit(usize::from(value));
+
+                prop_assert_eq!(observed, u32::from(value));
+            }
+        }
+    }
+
+    mod reported_query_limit {
+        use super::reported_query_limit;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn projects_every_generated_u16_query_limit_exactly(value in any::<u16>()) {
+                let observed = reported_query_limit(usize::from(value));
+
+                prop_assert_eq!(observed, value);
+            }
+        }
+    }
+
+    mod reported_size {
+        use super::reported_size;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn projects_every_generated_u32_size_exactly(value in any::<u32>()) {
+                let native = usize::try_from(value)
+                    .expect("the pinned 64-bit target must represent every generated u32");
+
+                let observed = reported_size(native);
+
+                prop_assert_eq!(observed, u64::from(value));
+            }
+        }
+    }
+
+    fn error_case() -> impl Strategy<Value = (Error, String, Option<String>)> {
+        prop_oneof![
+            Just((
+                Error::MissingSelection,
+                "a Git selector or at least one function query is required".to_owned(),
+                None,
+            )),
+            prop_oneof![Just("function query"), Just("function queries")].prop_map(|domain| {
+                (
+                    Error::Empty { domain },
+                    format!("{domain} must not be empty"),
+                    None,
+                )
+            }),
+            (MIN_OVERFLOW..=1024, MIN_OVERFLOW..=1024).prop_map(|(limit, extra)| {
+                let length = limit.wrapping_add(extra);
+                (
+                    Error::TooLong {
+                        domain: "function query",
+                        limit: reported_byte_limit(limit),
+                        length: reported_size(length),
+                    },
+                    format!("function query is {length} bytes; the limit is {limit}"),
+                    None,
+                )
+            }),
+            (MIN_OVERFLOW..=128, MIN_OVERFLOW..=128).prop_map(|(limit, extra)| {
+                let count = limit.wrapping_add(extra);
+                (
+                    Error::TooMany {
+                        limit: reported_query_limit(limit),
+                        count: reported_size(count),
+                    },
+                    format!("function query count {count} exceeds the limit {limit}"),
+                    None,
+                )
+            }),
+            "[a-z][a-z ]{0,31}".prop_map(|detail| {
+                (
+                    Error::Malformed {
+                        domain: "function query",
+                        detail: detail.clone(),
+                    },
+                    format!("function query is malformed: {detail}"),
+                    None,
+                )
+            }),
+            "[a-z][a-z ]{0,31}".prop_map(|detail| {
+                let source = format!("identifier is malformed: {detail}");
+                (
+                    Error::Identity {
+                        component: "identifier",
+                        source: FunctionError::Malformed {
+                            domain: "identifier",
+                            detail,
+                        },
+                    },
+                    format!("function query identifier is unusable: {source}"),
+                    Some(source),
+                )
+            }),
+            "[a-z][a-z0-9_]{0,15}".prop_map(|start| {
+                let selector = format!("{start}...HEAD");
+                let reason = "three-dot ranges are outside the initial selector language";
+                let source = format!("selector {selector:?} is unsupported: {reason}");
+                (
+                    Error::Selector {
+                        source: SelectorError::UnsupportedForm { selector, reason },
+                    },
+                    format!("Git selector is unusable: {source}"),
+                    Some(source),
+                )
+            }),
+        ]
+    }
+
+    mod fmt {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn renders_every_generated_closed_shape_exactly(
+                (error, expected, _source) in error_case(),
+            ) {
+                let actual = error.to_string();
+
+                prop_assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    mod source {
+        use super::*;
+        use core::error::Error as _;
+
+        proptest! {
+            #[test]
+            fn exposes_the_exact_generated_nested_source(
+                (error, _rendered, expected) in error_case(),
+            ) {
+                let actual = error.source().map(ToString::to_string);
+
+                prop_assert_eq!(actual, expected);
+            }
+        }
+    }
 
     proptest! {
         #[test]
