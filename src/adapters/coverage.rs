@@ -1131,7 +1131,7 @@ mod tests {
         Error as ProcessError, Executor, StdoutCapture, default_execute_cancellable,
     };
     use core::cell::RefCell;
-    use core::fmt;
+    use core::fmt as core_fmt;
     use core::num::NonZeroUsize;
     use core::slice::from_ref;
     use std::fs;
@@ -1381,8 +1381,8 @@ mod tests {
         requests: RefCell<Vec<ChildRequest>>,
     }
 
-    impl fmt::Debug for Fixed {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    impl core_fmt::Debug for Fixed {
+        fn fmt(&self, f: &mut core_fmt::Formatter<'_>) -> core_fmt::Result {
             f.write_str("Fixed")
         }
     }
@@ -1438,8 +1438,8 @@ mod tests {
         requests: RefCell<Vec<ChildRequest>>,
     }
 
-    impl fmt::Debug for Cancelling {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    impl core_fmt::Debug for Cancelling {
+        fn fmt(&self, f: &mut core_fmt::Formatter<'_>) -> core_fmt::Result {
             f.write_str("Cancelling")
         }
     }
@@ -2061,14 +2061,132 @@ mod tests {
         }
     }
 
-    mod display {
+    pub(in crate::adapters::coverage) mod fmt {
         use super::super::Error;
         use super::observation;
+        use crate::contracts::selection;
         use crate::coverage::Error as CoverageError;
+        use crate::git::blob;
         use crate::model::repository::RepositoryPath;
         use crate::model::task::FailedExit;
+        use crate::process::Error as ProcessError;
         use core::num::NonZeroU8;
         use std::path::PathBuf;
+
+        /// Exercises every formatting branch in the requested order.
+        #[expect(
+            clippy::too_many_lines,
+            reason = "one exhaustive matrix keeps all error variants in a reviewable contract"
+        )]
+        pub(in crate::adapters::coverage) fn scenario_matrix(reverse: bool) -> usize {
+            let process = ProcessError::Spawn {
+                command: "cargo llvm-cov".to_owned(),
+                detail: "unavailable".to_owned(),
+            };
+            let process_rendered = process.to_string();
+            let selection = selection::Error::EmptySelection;
+            let selection_rendered = selection.to_string();
+            let path = RepositoryPath::parse("src/lib.rs").expect("the path must parse");
+            let source_read = blob::Error::ListingEvidenceWithoutBlob { path: path.clone() };
+            let source_read_rendered = source_read.to_string();
+            let coverage = CoverageError::ExecutionCountOverflow;
+            let coverage_rendered = coverage.to_string();
+            let target_span = CoverageError::Span {
+                file: "/workspace/src/lib.rs".to_owned(),
+                start: 0,
+                end: 2,
+            };
+            let target_span_rendered = target_span.to_string();
+            let mut scenarios = vec![
+                (Error::Child { source: process }, process_rendered),
+                (Error::Selection { source: selection }, selection_rendered),
+                (
+                    Error::InvalidTopology {
+                        detail: "the roots overlap",
+                    },
+                    "the coverage context has invalid topology: the roots overlap".to_owned(),
+                ),
+                (
+                    Error::CapturedSource { path },
+                    "the captured after tree has no UTF-8 source for coverage target src/lib.rs"
+                        .to_owned(),
+                ),
+                (
+                    Error::CapturedSourceRead {
+                        source: source_read,
+                    },
+                    source_read_rendered,
+                ),
+                (
+                    Error::InputPath {
+                        path: "/workspace/..".to_owned(),
+                        detail: "noncanonical".to_owned(),
+                    },
+                    "coverage input path /workspace/.. is unusable: noncanonical".to_owned(),
+                ),
+                (
+                    Error::TargetSpan {
+                        source: target_span,
+                    },
+                    target_span_rendered,
+                ),
+                (
+                    Error::Directory {
+                        directory: PathBuf::from("/owned/target"),
+                        detail: "unavailable".to_owned(),
+                    },
+                    "the coverage directory /owned/target could not be created: unavailable"
+                        .to_owned(),
+                ),
+                (
+                    Error::RunFailed {
+                        command: "cargo llvm-cov".to_owned(),
+                        exit: FailedExit::Code {
+                            code: NonZeroU8::MIN,
+                        },
+                        observation: Box::new(observation()),
+                    },
+                    "cargo llvm-cov exited with exit code 1 without producing a coverage export: \
+                     coverage stderr\n"
+                        .to_owned(),
+                ),
+                (
+                    Error::Coverage {
+                        source: coverage,
+                        observation: Box::new(observation()),
+                    },
+                    coverage_rendered,
+                ),
+                (
+                    Error::Report {
+                        command: "cargo llvm-cov".to_owned(),
+                        report: PathBuf::from("/owned/report/coverage.json"),
+                        detail: "missing report".to_owned(),
+                        observation: Box::new(observation()),
+                    },
+                    "cargo llvm-cov reported success but its export \
+                     /owned/report/coverage.json could not be read: missing report"
+                        .to_owned(),
+                ),
+                (
+                    Error::ForeignScope { mode: "test" },
+                    "the coverage adapter cannot run a test task".to_owned(),
+                ),
+            ];
+            if reverse {
+                scenarios.reverse();
+            }
+            let count = scenarios.len();
+            for (error, expected) in scenarios {
+                assert_eq!(error.to_string(), expected);
+            }
+            count
+        }
+
+        #[test]
+        fn renders_every_refusal() {
+            assert_eq!(scenario_matrix(false), 12);
+        }
 
         #[test]
         fn renders_a_failed_child_with_its_exact_exit_and_diagnostic() {
@@ -4077,6 +4195,22 @@ mod proptests {
     /// The error `source` contract over every source-presence branch.
     mod source {
         use super::super::tests::source::scenario_matrix;
+        use proptest::prelude::{any, prop_assert_eq, proptest};
+        use proptest::test_runner::Config;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(4))]
+
+            #[test]
+            fn preserves_every_scenario_in_each_generated_order(reverse in any::<bool>()) {
+                prop_assert_eq!(scenario_matrix(reverse), 12);
+            }
+        }
+    }
+
+    /// The error `fmt` contract over every formatting branch.
+    mod fmt {
+        use super::super::tests::fmt::scenario_matrix;
         use proptest::prelude::{any, prop_assert_eq, proptest};
         use proptest::test_runner::Config;
 
