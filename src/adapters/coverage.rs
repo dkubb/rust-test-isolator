@@ -2005,13 +2005,68 @@ mod tests {
         }
     }
 
-    mod into_child_result {
+    pub(in crate::adapters::coverage) mod into_child_result {
         use super::super::Error;
         use super::observation;
+        use crate::coverage::Error as CoverageError;
         use crate::model::task::FailedExit;
         use crate::process::{ChildResult, Completion};
         use core::num::NonZeroU8;
         use std::path::PathBuf;
+
+        /// Exercises every completion-transfer branch in the requested order.
+        pub(in crate::adapters::coverage) fn scenario_matrix(reverse: bool) -> usize {
+            let exit = FailedExit::Code {
+                code: NonZeroU8::MIN,
+            };
+            let succeeded = Some(ChildResult {
+                completion: Completion::Succeeded,
+                observation: observation(),
+            });
+            let mut scenarios = vec![
+                (
+                    Error::Coverage {
+                        source: CoverageError::ExecutionCountOverflow,
+                        observation: Box::new(observation()),
+                    },
+                    succeeded.clone(),
+                ),
+                (
+                    Error::Report {
+                        command: "cargo llvm-cov".to_owned(),
+                        report: PathBuf::from("/owned/report/coverage.json"),
+                        detail: "missing report".to_owned(),
+                        observation: Box::new(observation()),
+                    },
+                    succeeded,
+                ),
+                (
+                    Error::RunFailed {
+                        command: "cargo llvm-cov".to_owned(),
+                        exit,
+                        observation: Box::new(observation()),
+                    },
+                    Some(ChildResult {
+                        completion: Completion::Failed { exit },
+                        observation: observation(),
+                    }),
+                ),
+                (Error::ForeignScope { mode: "test" }, None),
+            ];
+            if reverse {
+                scenarios.reverse();
+            }
+            let count = scenarios.len();
+            for (error, expected) in scenarios {
+                assert_eq!(error.into_child_result(), expected);
+            }
+            count
+        }
+
+        #[test]
+        fn preserves_every_completion_scenario() {
+            assert_eq!(scenario_matrix(false), 4);
+        }
 
         #[test]
         fn preserves_a_failed_completion_and_observation() {
@@ -4480,6 +4535,22 @@ mod proptests {
             #[test]
             fn preserves_every_scenario_in_generated_order(reverse in any::<bool>()) {
                 prop_assert_eq!(scenario_matrix(reverse), 12);
+            }
+        }
+    }
+
+    /// The `into_child_result` contract over every transfer branch.
+    mod into_child_result {
+        use super::super::tests::into_child_result::scenario_matrix;
+        use proptest::prelude::{any, prop_assert_eq, proptest};
+        use proptest::test_runner::Config;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(4))]
+
+            #[test]
+            fn preserves_every_scenario_in_generated_order(reverse in any::<bool>()) {
+                prop_assert_eq!(scenario_matrix(reverse), 4);
             }
         }
     }
