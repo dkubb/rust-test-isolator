@@ -13,7 +13,7 @@ clippy-all = ["clippy", "--workspace", "--all-features", "--all-targets", "--tes
 # The enforced dimensions are uncovered functions, lines, and regions,
 # each with a zero threshold: there is no coverage burndown in this
 # crate. Branch coverage is not enforced because it needs a nightly
-# toolchain and rust-toolchain.toml pins stable 1.97.0;
+# toolchain and rust-toolchain.toml pins stable 1.97.1;
 # --fail-uncovered-branches arrives with the nightly coverage work.
 # The uncovered-count thresholds are enforced by the `coverage` recipe
 # in the justfile instead of by --fail-uncovered-* flags here: inline

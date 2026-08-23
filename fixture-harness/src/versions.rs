@@ -62,7 +62,7 @@ pub struct Pin {
 pub const SUPPORTED: [Pin; 6] = [
     Pin {
         tool: "cargo",
-        version: "1.97.0",
+        version: "1.97.1",
         build: Some("(c980f4866 2026-06-30)"),
         toolchain: STABLE_TOOLCHAIN,
         program: "cargo",
@@ -94,8 +94,8 @@ pub const SUPPORTED: [Pin; 6] = [
     },
     Pin {
         tool: "rustc",
-        version: "1.97.0",
-        build: Some("(2d8144b78 2026-07-07)"),
+        version: "1.97.1",
+        build: Some("(8bab26f4f 2026-07-14)"),
         toolchain: STABLE_TOOLCHAIN,
         program: "rustc",
         arguments: &["--version"],
@@ -386,7 +386,7 @@ mod tests {
                 SUPPORTED.first().expect("the table is non-empty"),
                 CAPTURES.first().expect("the captures are non-empty"),
             );
-            let drifted = capture.replace("1.97.0", "1.98.0");
+            let drifted = capture.replace("1.97.1", "1.97.0");
             assert!(pin.verify(&drifted).is_err());
         }
 

@@ -74,10 +74,10 @@ pub const TASK_ROOT_DOMAIN: &str = "rust-test-isolator/task-root";
 pub(crate) const SUPPORTED_COVERAGE_DRIVER: &str = "cargo-llvm-cov 0.8.7";
 
 /// The exact stable compiler report proven by Stage 0.
-pub(crate) const SUPPORTED_COMPILER: &str = "rustc 1.97.0 (2d8144b78 2026-07-07)";
+pub(crate) const SUPPORTED_COMPILER: &str = "rustc 1.97.1 (8bab26f4f 2026-07-14)";
 
 /// The exact Cargo report whose resolver and configuration interfaces are used.
-pub(crate) const SUPPORTED_CARGO: &str = "cargo 1.97.0 (c980f4866 2026-06-30)";
+pub(crate) const SUPPORTED_CARGO: &str = "cargo 1.97.1 (c980f4866 2026-06-30)";
 
 /// The exact Cargo selected by the branch-coverage toolchain.
 pub(crate) const SUPPORTED_BRANCH_CARGO: &str = "cargo 1.98.0-nightly (fbb61be30 2026-05-26)";
@@ -783,7 +783,7 @@ mod tests {
     }
 
     /// A public target carrying the given key.
-    fn target(package: &str, name: &str) -> TargetFunction {
+    pub(super) fn target(package: &str, name: &str) -> TargetFunction {
         let id = FunctionId {
             key: key(package, name),
             file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
@@ -799,7 +799,7 @@ mod tests {
     }
 
     /// The contracts of the given targets.
-    fn contracts(targets: &[TargetFunction]) -> ContractMap {
+    pub(super) fn contracts(targets: &[TargetFunction]) -> ContractMap {
         let module: Vec<(FunctionKey, Visibility, ExplicitInputs)> = targets
             .iter()
             .map(|found| {
@@ -868,11 +868,11 @@ mod tests {
     }
 
     /// The pinned tool table.
-    fn versions() -> ToolVersions {
+    pub(super) fn versions() -> ToolVersions {
         ToolVersions::from_probes(vec![
-            ToolProbe::parse(ToolName::Cargo, "cargo 1.97.0 (c980f4866 2026-06-30)")
+            ToolProbe::parse(ToolName::Cargo, "cargo 1.97.1 (c980f4866 2026-06-30)")
                 .expect("the Cargo probe must parse"),
-            ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+            ToolProbe::parse(ToolName::Rustc, "rustc 1.97.1 (8bab26f4f 2026-07-14)")
                 .expect("the compiler probe must parse"),
             ToolProbe::parse(
                 ToolName::CargoNextest,
@@ -884,7 +884,7 @@ mod tests {
     }
 
     /// The default job limit.
-    fn jobs() -> JobLimit {
+    pub(super) fn jobs() -> JobLimit {
         JobLimit::new(NonZeroUsize::new(4).expect("four is non-zero")).expect("the limit is valid")
     }
 
@@ -896,6 +896,20 @@ mod tests {
         use crate::failure::FailureClass;
         use crate::model::repository::{ToolName, ToolProbe, ToolVersions};
         use crate::model::task::{self, Task, TaskScope};
+
+        #[test]
+        fn accepts_the_required_stable_patch_release() {
+            let targets = vec![target("beta", "describe")];
+            let mapped = contracts(&targets);
+
+            let plan = plan_default(&targets, &mapped, &versions(), jobs(), false);
+
+            assert_eq!(
+                plan.err(),
+                None,
+                "the required stable patch release should plan"
+            );
+        }
 
         #[test]
         fn creates_exactly_one_task_per_target() {
@@ -1057,9 +1071,9 @@ mod tests {
             let targets = vec![target("beta", "describe")];
             let mapped = contracts(&targets);
             let compiler_only = ToolVersions::from_probes(vec![
-                ToolProbe::parse(ToolName::Cargo, "cargo 1.97.0 (c980f4866 2026-06-30)")
+                ToolProbe::parse(ToolName::Cargo, "cargo 1.97.1 (c980f4866 2026-06-30)")
                     .expect("the Cargo probe must parse"),
-                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.1 (8bab26f4f 2026-07-14)")
                     .expect("the compiler probe must parse"),
             ])
             .expect("the table must build");
@@ -1080,9 +1094,9 @@ mod tests {
             let targets = vec![target("beta", "describe")];
             let mapped = contracts(&targets);
             let older = ToolVersions::from_probes(vec![
-                ToolProbe::parse(ToolName::Cargo, "cargo 1.97.0 (c980f4866 2026-06-30)")
+                ToolProbe::parse(ToolName::Cargo, "cargo 1.97.1 (c980f4866 2026-06-30)")
                     .expect("the Cargo probe must parse"),
-                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.1 (8bab26f4f 2026-07-14)")
                     .expect("the compiler probe must parse"),
                 ToolProbe::parse(ToolName::CargoNextest, "cargo-nextest 0.9.121")
                     .expect("the runner probe must parse"),
@@ -1100,9 +1114,9 @@ mod tests {
             let targets = vec![target("beta", "describe")];
             let mapped = contracts(&targets);
             let drifted = ToolVersions::from_probes(vec![
-                ToolProbe::parse(ToolName::Cargo, "cargo 1.97.0 (c980f4866 2026-06-30)")
+                ToolProbe::parse(ToolName::Cargo, "cargo 1.97.1 (c980f4866 2026-06-30)")
                     .expect("the Cargo probe must parse"),
-                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.1 (8bab26f4f 2026-07-14)")
                     .expect("the compiler probe must parse"),
                 ToolProbe::parse(
                     ToolName::CargoNextest,
@@ -1123,9 +1137,9 @@ mod tests {
             let targets = vec![target("beta", "describe")];
             let mapped = contracts(&targets);
             let drifted = ToolVersions::from_probes(vec![
-                ToolProbe::parse(ToolName::Cargo, "cargo 1.97.0 (c980f4866 2026-06-30)")
+                ToolProbe::parse(ToolName::Cargo, "cargo 1.97.1 (c980f4866 2026-06-30)")
                     .expect("the Cargo probe must parse"),
-                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (aaaaaaaaa 2026-07-01)")
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.1 (aaaaaaaaa 2026-07-14)")
                     .expect("the compiler probe must parse"),
                 ToolProbe::parse(
                     ToolName::CargoNextest,
@@ -1146,7 +1160,7 @@ mod tests {
             let targets = vec![target("beta", "describe")];
             let mapped = contracts(&targets);
             let without_cargo = ToolVersions::from_probes(vec![
-                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.1 (8bab26f4f 2026-07-14)")
                     .expect("the compiler probe must parse"),
                 ToolProbe::parse(
                     ToolName::CargoNextest,
@@ -1168,9 +1182,9 @@ mod tests {
             let targets = vec![target("beta", "describe")];
             let mapped = contracts(&targets);
             let drifted = ToolVersions::from_probes(vec![
-                ToolProbe::parse(ToolName::Cargo, "cargo 1.97.0 (aaaaaaaaa 2026-06-01)")
+                ToolProbe::parse(ToolName::Cargo, "cargo 1.97.1 (aaaaaaaaa 2026-06-30)")
                     .expect("the Cargo probe must parse"),
-                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.1 (8bab26f4f 2026-07-14)")
                     .expect("the compiler probe must parse"),
                 ToolProbe::parse(
                     ToolName::CargoNextest,
@@ -1226,9 +1240,9 @@ mod tests {
             compiler: &str,
         ) -> ToolVersions {
             ToolVersions::from_probes(vec![
-                probe(ToolName::Cargo, "cargo 1.97.0 (c980f4866 2026-06-30)"),
+                probe(ToolName::Cargo, "cargo 1.97.1 (c980f4866 2026-06-30)"),
                 probe(ToolName::CargoBranchCoverage, branch_cargo),
-                probe(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)"),
+                probe(ToolName::Rustc, "rustc 1.97.1 (8bab26f4f 2026-07-14)"),
                 probe(
                     ToolName::CargoNextest,
                     "cargo-nextest 0.9.122 (14513ce84 2026-01-14)",
@@ -1320,9 +1334,9 @@ mod tests {
             let targets = vec![target("beta", "describe")];
             let mapped = contracts(&targets);
             let compiler_only = ToolVersions::from_probes(vec![
-                ToolProbe::parse(ToolName::Cargo, "cargo 1.97.0 (c980f4866 2026-06-30)")
+                ToolProbe::parse(ToolName::Cargo, "cargo 1.97.1 (c980f4866 2026-06-30)")
                     .expect("the Cargo probe must parse"),
-                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.1 (8bab26f4f 2026-07-14)")
                     .expect("the compiler probe must parse"),
             ])
             .expect("the table must build");
@@ -1527,7 +1541,7 @@ mod tests {
                 ),
                 (
                     ToolName::Rustc,
-                    Version::parse("1.97.0").expect("the version must parse"),
+                    Version::parse("1.97.1").expect("the version must parse"),
                 ),
                 (
                     ToolName::CargoNextest,
@@ -1652,6 +1666,57 @@ mod tests {
             let second = task_root_name(task.id());
 
             assert_eq!(first, second);
+        }
+    }
+}
+
+#[cfg(test)]
+/// Property tests for planning, grouped by contract function.
+#[expect(
+    clippy::expect_used,
+    reason = "property tests fail by panicking; the harness reports the message"
+)]
+#[expect(
+    clippy::inline_modules,
+    reason = "property tests live inline with the code under test"
+)]
+mod proptests {
+    /// The `plan_default` contract.
+    mod plan_default {
+        use crate::model::task::JobLimit;
+        use crate::plan::{plan_default, tests};
+        use core::num::NonZeroUsize;
+        use proptest::bool::ANY as ANY_BOOL;
+        use proptest::prelude::{prop_assert_eq, proptest};
+
+        /// The greatest execution-policy job limit generated here.
+        const MAX_JOBS: usize = 16;
+
+        proptest! {
+            #[test]
+            fn accepts_the_required_stable_patch_for_every_execution_policy(
+                generated_jobs in 1..=MAX_JOBS,
+                fail_fast in ANY_BOOL,
+            ) {
+                let targets = vec![tests::target("beta", "describe")];
+                let mapped = tests::contracts(&targets);
+                let job_limit = JobLimit::new(
+                    NonZeroUsize::new(generated_jobs)
+                        .expect("the generated job limit is non-zero"),
+                )
+                .expect("the generated job limit is valid");
+
+                let plan = plan_default(
+                    &targets,
+                    &mapped,
+                    &tests::versions(),
+                    job_limit,
+                    fail_fast,
+                )
+                .expect("the required stable patch release should plan");
+
+                prop_assert_eq!((plan.jobs(), plan.fail_fast()), (job_limit, fail_fast));
+            }
         }
     }
 }

@@ -51,7 +51,7 @@ use std::sync::{Arc, Mutex};
 pub const PROGRAM: &str = "cargo";
 
 /// The stable toolchain whose exact rustc report planning accepted.
-pub const STABLE_TOOLCHAIN: &str = "1.97.0";
+pub const STABLE_TOOLCHAIN: &str = "1.97.1";
 
 /// The explicit per-mutant test budget proven by the Stage 0 fixture.
 pub const MUTANT_TIMEOUT_SECONDS: u16 = 120;
@@ -5792,9 +5792,9 @@ mod tests {
 
     fn mutation_versions() -> ToolVersions {
         ToolVersions::from_probes(vec![
-            ToolProbe::parse(ToolName::Cargo, "cargo 1.97.0 (c980f4866 2026-06-30)")
+            ToolProbe::parse(ToolName::Cargo, "cargo 1.97.1 (c980f4866 2026-06-30)")
                 .expect("the Cargo probe must parse"),
-            ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)")
+            ToolProbe::parse(ToolName::Rustc, "rustc 1.97.1 (8bab26f4f 2026-07-14)")
                 .expect("the compiler probe must parse"),
             ToolProbe::parse(
                 ToolName::CargoNextest,
@@ -8230,7 +8230,7 @@ mod tests {
                             "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
                             format!("{owned_path}/Cargo.lock"),
                         ),
-                        ("RUSTUP_TOOLCHAIN".to_owned(), "1.97.0".to_owned()),
+                        ("RUSTUP_TOOLCHAIN".to_owned(), "1.97.1".to_owned()),
                     ],
                     stdout_capture: StdoutCapture::Diagnostic,
                 }
@@ -10262,7 +10262,7 @@ fn main() {
         fn refuses_a_tool_table_without_the_runner() {
             let requested = vec![target("double_until")];
             let tools = probes(&[
-                (ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)"),
+                (ToolName::Rustc, "rustc 1.97.1 (8bab26f4f 2026-07-14)"),
                 (ToolName::CargoMutants, "cargo-mutants 27.1.0"),
             ]);
 
@@ -10283,7 +10283,7 @@ fn main() {
         fn refuses_a_tool_table_without_the_mutation_probe() {
             let requested = vec![target("double_until")];
             let tools = probes(&[
-                (ToolName::Rustc, "rustc 1.97.0 (2d8144b78 2026-07-07)"),
+                (ToolName::Rustc, "rustc 1.97.1 (8bab26f4f 2026-07-14)"),
                 (
                     ToolName::CargoNextest,
                     "cargo-nextest 0.9.122 (14513ce84 2026-01-14)",
