@@ -204,7 +204,9 @@ Use small fixture workspaces and checked-in bounded outputs. Prove:
   LLVM JSON files/functions/lines/regions/branches, and zero-count branches;
 - the nightly and versions needed for branch coverage; and
 - cargo-mutants list JSON attribution, exact candidate projection, forwarded
-  test filters, result artifacts, and caught/surviving/unviable/timeout states.
+  test filters, result artifacts, caught/surviving/unviable/timeout states, and
+  workspace discovery plus owning-package relist/execution for a member hidden
+  by the root default-member set.
 
 Every real-tool fixture redirects Cargo targets and reports to
 invocation-owned directories outside the repository.
@@ -554,7 +556,9 @@ obtain the
 compiler-visible cfg and resolved feature set under the same explicit host
 target, test profile, and owned lock used by inventory and every verification
 adapter. Package targets must agree. Mutation refuses cargo-mutants
-configuration; nextest receives an owned configuration/store in every mode;
+configuration, lists workspace candidates with `--workspace`, and relists and
+executes target candidates with the owning `--package`; nextest receives an
+owned configuration/store in every mode;
 inventory and default task relist/run pass `--workspace` to cargo-nextest; and
 coverage suppresses instrumentation cfgs that would change source activity and
 passes `--workspace` to cargo-llvm-cov so member-package contracts are built.

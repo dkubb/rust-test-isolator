@@ -10605,7 +10605,7 @@ fn main() {
                     );
                     assert_eq!(
                         cancellation_failure.request().child().rendered(),
-                        "cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --list --json"
+                        "cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --workspace --list --json"
                     );
                     assert!(cancellation_failure.child().is_none());
                     assert!(cancellation_failure.partial().is_none());

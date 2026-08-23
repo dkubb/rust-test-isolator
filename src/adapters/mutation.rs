@@ -2410,6 +2410,7 @@ fn prove_selection_with_cancellation(
         .map(|(_target, candidate)| candidate.attribution().1)
         .collect::<BTreeSet<_>>();
     let mut arguments = cargo_mutants_arguments(configuration);
+    arguments.push("--workspace".to_owned());
     arguments.extend(["--list".to_owned(), "--json".to_owned()]);
     for file in files {
         arguments.push("--file".to_owned());
@@ -2543,6 +2544,8 @@ fn prove_targets_with_cancellation(
         let regex = render_exact_regex(&name_refs);
         let mut arguments = cargo_mutants_arguments(configuration);
         arguments.extend([
+            "--package".to_owned(),
+            target.key().target.package.text().to_owned(),
             "--list".to_owned(),
             "--json".to_owned(),
             "--file".to_owned(),
@@ -2624,6 +2627,7 @@ fn list_with_cancellation(
     cancellation: &Cancellation,
 ) -> Result<Listing, Error> {
     let mut arguments = cargo_mutants_arguments(configuration);
+    arguments.push("--workspace".to_owned());
     arguments.extend(["--list".to_owned(), "--json".to_owned()]);
     acquire_cancellable(
         executor,
@@ -3656,7 +3660,7 @@ mod tests {
 
             assert_eq!(
                 rendered,
-                "cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --list --json exited with exit code 2"
+                "cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --workspace --list --json exited with exit code 2"
             );
         }
 
@@ -4029,14 +4033,14 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct RefusingFake {
+    pub(super) struct RefusingFake {
         _owned: TempDir,
         executor: ProcessArtifactExecutor,
         source: Error,
     }
 
     impl RefusingFake {
-        fn new(source: Error) -> Self {
+        pub(super) fn new(source: Error) -> Self {
             let (owned, executor) = artifact_executor(super::LISTING_AGGREGATE_LIMIT_BYTES);
             Self {
                 _owned: owned,
@@ -4440,6 +4444,7 @@ mod tests {
                     "test".to_owned(),
                     "--cargo-arg=--target=x86_64-unknown-linux-gnu".to_owned(),
                     "--cargo-arg=--locked".to_owned(),
+                    "--workspace".to_owned(),
                     "--list".to_owned(),
                     "--json".to_owned(),
                 ],
@@ -4455,7 +4460,7 @@ mod tests {
             let executed = requests.first().expect("one listing must execute");
             assert_eq!(
                 listing.request().child().rendered(),
-                "cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --list --json"
+                "cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --workspace --list --json"
             );
             assert_eq!(requests.len(), 1);
             assert_eq!(executed.child(), &expected);
@@ -4488,6 +4493,7 @@ mod tests {
                     "test".to_owned(),
                     "--cargo-arg=--target=x86_64-unknown-linux-gnu".to_owned(),
                     "--cargo-arg=--locked".to_owned(),
+                    "--workspace".to_owned(),
                     "--list".to_owned(),
                     "--json".to_owned(),
                 ],
@@ -5071,7 +5077,7 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "mutation listing cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --list --json stopped by {expected}"
+                "mutation listing cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --workspace --list --json stopped by {expected}"
             )
         );
         let MutationError::Cancelled { failure } = error else {
@@ -5151,10 +5157,14 @@ mod tests {
     }
 
     fn empty_attributed() -> AttributedListing {
+        empty_attributed_on(Path::new("/workspace"))
+    }
+
+    /// Builds one empty attributed fixture at the requested workspace.
+    pub(super) fn empty_attributed_on(directory: &Path) -> AttributedListing {
         let git = Captured;
         let snapshot = TreeSources::new(&git, tree(), tree());
-        let listing =
-            list(&Fake::new("[]"), Path::new("/workspace")).expect("the empty listing must build");
+        let listing = list(&Fake::new("[]"), directory).expect("the empty listing must build");
         attribute(listing, &[], &snapshot).expect("the empty attribution must build")
     }
 
@@ -6074,7 +6084,7 @@ mod tests {
             assert_eq!(
                 selection.proof().request().child().rendered(),
                 format!(
-                    "cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --list --json --file alpha/src/lib.rs --re {}",
+                    "cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --workspace --list --json --file alpha/src/lib.rs --re {}",
                     selection.regex()
                 )
             );
@@ -6093,6 +6103,21 @@ mod tests {
         #[test]
         fn refuses_a_second_listing_with_different_candidates() {
             let executor = Fake::new(JSON);
+
+            let result = prove_selection(&executor, Path::new("/workspace"), attributed());
+
+            assert!(matches!(
+                result,
+                Err(MutationError::CompletedListing { failure })
+                    if failure.kind() == super::super::ListingKind::Global
+                        && matches!(failure.source(), MutationError::Projection { .. })
+            ));
+        }
+
+        #[test]
+        fn refuses_duplicate_candidates_from_the_second_listing() {
+            let duplicate = super::duplicate_listing(ATTRIBUTION_JSON);
+            let executor = Fake::new(&duplicate);
 
             let result = prove_selection(&executor, Path::new("/workspace"), attributed());
 
@@ -6228,7 +6253,7 @@ mod tests {
             assert_eq!(
                 proof.request().child().rendered(),
                 format!(
-                    "cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --list --json --file alpha/src/lib.rs --re {}",
+                    "cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --package alpha --list --json --file alpha/src/lib.rs --re {}",
                     selected.regex().expect("the target regex must exist")
                 )
             );
@@ -6308,6 +6333,27 @@ mod tests {
                                     == ["alpha/src/lib.rs:2:5: replace double_until -> u64 with 0"]
                                     && target.qualified() == "double_until"
                         )
+            ));
+        }
+
+        #[test]
+        fn refuses_duplicate_candidates_from_a_target_listing() {
+            let duplicate = super::duplicate_listing(ATTRIBUTION_JSON);
+            let executor = Fake::new(&duplicate);
+            let requested = target("double_until");
+
+            let result = prove_targets(
+                &executor,
+                Path::new("/workspace"),
+                selection(),
+                &[requested],
+            );
+
+            assert!(matches!(
+                result,
+                Err(MutationError::CompletedListing { failure })
+                    if failure.kind() == super::super::ListingKind::Target { index: 0 }
+                        && matches!(failure.source(), MutationError::TargetProjection { .. })
             ));
         }
 
@@ -10553,8 +10599,10 @@ mod proptests {
     mod prove_selection {
         use crate::adapters::mutation::prove_selection_with;
         use crate::adapters::mutation::tests::{
-            ATTRIBUTION_JSON, Fake, JSON, attributed_on, configuration, duplicate_listing,
+            ATTRIBUTION_JSON, Fake, JSON, RefusingFake, attributed_on, configuration,
+            duplicate_listing, empty_attributed_on,
         };
+        use crate::process::Error as ProcessError;
         use proptest::prelude::*;
         use std::path::PathBuf;
 
@@ -10586,16 +10634,50 @@ mod proptests {
                     );
                     prop_assert_eq!(observed.is_ok(), accepted);
                 }
+
+                let empty = prove_selection_with(
+                    &Fake::new(ATTRIBUTION_JSON),
+                    &directory,
+                    empty_attributed_on(&directory),
+                    &configuration(),
+                );
+                prop_assert!(empty.is_err());
+
+                let mut duplicated = attributed_on(&directory);
+                duplicated
+                    .listing
+                    .candidates
+                    .extend(duplicated.listing.candidates.clone());
+                duplicated.targets.extend(duplicated.targets.clone());
+                let duplicate_names = prove_selection_with(
+                    &Fake::new(ATTRIBUTION_JSON),
+                    &directory,
+                    duplicated,
+                    &configuration(),
+                );
+                prop_assert!(duplicate_names.is_err());
+
+                let process = prove_selection_with(
+                    &RefusingFake::new(ProcessError::Spawn {
+                        command: "cargo mutants --list".to_owned(),
+                        detail: segment,
+                    }),
+                    &directory,
+                    attributed_on(&directory),
+                    &configuration(),
+                );
+                prop_assert!(process.is_err());
             }
         }
     }
 
     mod prove_targets {
         use crate::adapters::mutation::tests::{
-            ATTRIBUTION_JSON, Fake, JSON, completed_global_source, configuration,
+            ATTRIBUTION_JSON, Fake, JSON, RefusingFake, completed_global_source, configuration,
             duplicate_listing, selection_on, target,
         };
         use crate::adapters::mutation::{Error as MutationError, prove_targets_with};
+        use crate::process::Error as ProcessError;
         use proptest::prelude::*;
         use std::path::PathBuf;
         use std::sync::Arc;
@@ -10613,10 +10695,22 @@ mod proptests {
             ) {
                 let directory = workspace(&segment);
                 let duplicate = duplicate_listing(ATTRIBUTION_JSON);
-                for relationship in ["exact", "duplicate", "unrequested", "duplicate-proof", "foreign-proof"] {
+                for relationship in [
+                    "exact",
+                    "empty",
+                    "duplicate",
+                    "unrequested",
+                    "duplicate-proof",
+                    "foreign-proof",
+                ] {
                     let selected = target("double_until");
                     let (output, targets, expected) = match relationship {
                         "exact" => (ATTRIBUTION_JSON, vec![selected], "accepted"),
+                        "empty" => (
+                            ATTRIBUTION_JSON,
+                            vec![selected, target("untouched")],
+                            "accepted",
+                        ),
                         "duplicate" => (
                             ATTRIBUTION_JSON,
                             vec![selected.clone(), selected],
@@ -10673,6 +10767,20 @@ mod proptests {
 
                     prop_assert!(classified);
                 }
+
+
+                let process = prove_targets_with(
+                    &RefusingFake::new(ProcessError::Spawn {
+                        command: "cargo mutants --list".to_owned(),
+                        detail: segment,
+                    }),
+                    &directory,
+                    selection_on(&directory),
+                    &[target("double_until")],
+                    &configuration(),
+                );
+                let refused = matches!(process, Err(MutationError::Process { .. }));
+                prop_assert!(refused);
             }
         }
     }

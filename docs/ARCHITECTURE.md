@@ -710,6 +710,10 @@ package, file, function span, mutation span, and full candidate name as the
 attribution authority. Unrelated listed functions are filtered, but a
 candidate claiming a requested identity with a different function span fails
 closed. Only mapped candidates enter the task.
+The initial and global proof listings pass `--workspace`, so a root package's
+default-member set cannot hide candidates owned by a member package. Each
+target proof listing and execution instead passes the exact owning `--package`;
+this narrows the tool without changing Cargo's default feature selection.
 
 Execution selection renders an anchored alternation (`^(?:...|...)$`) from the
 validated candidate names, escaping ONLY the regex metacharacter set — blanket
@@ -717,10 +721,12 @@ escaping breaks selection because the engine reads sequences such as `\<` as
 word-boundary assertions. The mandatory second list operation then proves the
 projection selects exactly the intended set; this round-trip is what caught
 the escaping hazard and it stays a hard requirement.
-The initial listing, global proof listing, target proof listing, and execution
-also carry the exact source file constraint. Regex and file constraints are
-therefore conjunctive at every cargo-mutants boundary; a tool-side regex match
-outside the requested file cannot enter either proof or execution.
+The initial listing is deliberately workspace-wide and carries neither a file
+nor a regex constraint. Global proof listings constrain the exact source files
+and candidate regex across the workspace. Target proof listings and executions
+constrain the exact owning package, source file, and candidate regex; a
+tool-side regex match outside the requested file cannot enter either proof or
+execution.
 For a public function, the task's matching unit or present property contract set is the
 test filter. For a private function, all public contracts of the task's test
 class in the containing module are the filter.
@@ -1050,7 +1056,10 @@ The following are blockers, ordered before broad implementation:
 9. **Mutation selection.** RATIFIED by the Stage 0.5 spike (Section 10.3):
    structured span-in-function attribution, meta-set-only escaping proven by
    the mandatory second listing, nextest filterset forwarding, and total
-   outcome accounting from `outcomes.json`.
+   outcome accounting from `outcomes.json`. The root-package fixture proves
+   workspace-wide discovery plus owning-package relisting and execution reach
+   a non-default member. Exact command witnesses prove those boundaries add no
+   feature-selection flags.
 10. **Mutation policy.** RATIFIED by the Stage 0.5 spike (Section 10.3):
     unviable is accounted, non-gating, mandatorily reported; timeout is a
     distinct gating failure under an explicit deterministic `--timeout`.

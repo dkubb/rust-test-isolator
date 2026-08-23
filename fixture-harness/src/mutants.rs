@@ -13,6 +13,9 @@
 //!   `--list --json --re` whose result must equal the intended
 //!   candidate set, and blanket escaping is proven to break selection
 //!   because the engine reads `\<` and `\>` as word boundaries;
+//! - a root package's default-member set hides its member mutants unless
+//!   workspace-wide listings pass `--workspace`; exact per-target relisting
+//!   and execution reach that same member through `--package`;
 //! - additional arguments after `--` forward to the test tool
 //!   (`--test-tool nextest` forwards a nextest filterset), and the same
 //!   mutant flips between `MissedMutant` and `CaughtMutant` purely on
@@ -431,6 +434,9 @@ mod tests {
     /// unit contract classes forwarded and a ten-second timeout budget.
     const OUTCOMES: &str = include_str!("../fixtures/mutants/outcomes.json");
 
+    /// The sole mutant in the root-package workspace's hidden member.
+    const MEMBER_MUTANT: &str = "member/src/lib.rs:5:5: replace witness -> u8 with 0";
+
     /// Runs one scrubbed `cargo mutants --list --json` in the workspace
     /// copy with the given extra arguments.
     fn list(fixture: &Workspace, extra: &[&str]) -> Vec<Mutant> {
@@ -453,6 +459,7 @@ mod tests {
     fn run_mutants(
         fixture: &Workspace,
         output_dir: &Path,
+        package: &str,
         selection: &[&str],
         forwarded_filterset: &str,
     ) -> (i32, Outcomes) {
@@ -460,8 +467,9 @@ mod tests {
         command
             .args([
                 "mutants",
+                "--no-config",
                 "--package",
-                "alpha",
+                package,
                 "--test-tool",
                 "nextest",
                 "--timeout",
@@ -496,7 +504,7 @@ mod tests {
     }
 
     mod parse_list {
-        use super::{LIST, Workspace, list, parse_list};
+        use super::{LIST, MEMBER_MUTANT, Workspace, exact_selection_regex, list, parse_list};
 
         #[test]
         fn parses_the_captured_listing_with_structured_attribution() {
@@ -548,6 +556,68 @@ mod tests {
                 .find(|mutant| mutant.function.function_name == "issue_token")
                 .expect("the non-Default token function must plan a mutant");
             assert_eq!(unviable_candidate.replacement, "Default::default()");
+        }
+
+        #[test]
+        fn root_default_members_hide_the_member() {
+            let fixture = Workspace::materialize_member_workspace()
+                .expect("the member workspace must materialize");
+
+            let mutants = list(&fixture, &["--no-config"]);
+
+            assert_eq!(mutants, Vec::new());
+        }
+
+        #[test]
+        fn workspace_listing_reaches_the_member() {
+            let fixture = Workspace::materialize_member_workspace()
+                .expect("the member workspace must materialize");
+
+            let mutants = list(&fixture, &["--no-config", "--workspace"]);
+            let identities = mutants
+                .iter()
+                .map(|mutant| {
+                    (
+                        mutant.package.as_str(),
+                        mutant.file.as_str(),
+                        mutant.function.function_name.as_str(),
+                        mutant.name.as_str(),
+                        mutant.replacement.as_str(),
+                    )
+                })
+                .collect::<Vec<_>>();
+
+            assert_eq!(
+                identities,
+                [("member", "member/src/lib.rs", "witness", MEMBER_MUTANT, "0")]
+            );
+        }
+
+        #[test]
+        fn package_relisting_reaches_the_member() {
+            let fixture = Workspace::materialize_member_workspace()
+                .expect("the member workspace must materialize");
+            let regex =
+                exact_selection_regex(&[MEMBER_MUTANT]).expect("the member selection must render");
+
+            let mutants = list(
+                &fixture,
+                &[
+                    "--no-config",
+                    "--package",
+                    "member",
+                    "--file",
+                    "member/src/lib.rs",
+                    "--re",
+                    &regex,
+                ],
+            );
+            let names = mutants
+                .iter()
+                .map(|mutant| mutant.name.as_str())
+                .collect::<Vec<_>>();
+
+            assert_eq!(names, [MEMBER_MUTANT]);
         }
     }
 
@@ -719,6 +789,7 @@ mod tests {
             let (code, outcomes) = run_mutants(
                 &fixture,
                 output_dir.path(),
+                "alpha",
                 &[],
                 "package(=alpha) & test(/^tests::/)",
             );
@@ -758,6 +829,7 @@ mod tests {
             let (excluded_code, excluded) = run_mutants(
                 &fixture,
                 excluded_dir.path(),
+                "alpha",
                 &["--re", &regex],
                 "package(=alpha) & test(=tests::issue_token::preserves_value)",
             );
@@ -775,6 +847,7 @@ mod tests {
             let (included_code, included) = run_mutants(
                 &fixture,
                 included_dir.path(),
+                "alpha",
                 &["--re", &regex],
                 "package(=alpha) & test(=tests::describe::one_is_small)",
             );
@@ -786,6 +859,31 @@ mod tests {
                 mutant_verdicts(&included),
                 vec![(target.name.clone(), Summary::CaughtMutant)],
                 "with its killing test forwarded the same mutant must be caught"
+            );
+        }
+
+        #[test]
+        fn package_execution_reaches_the_member() {
+            let fixture = Workspace::materialize_member_workspace()
+                .expect("the member workspace must materialize");
+            let output_dir = owned_dir("mutants-member-output")
+                .expect("the member output directory must create");
+            let regex = super::exact_selection_regex(&[super::MEMBER_MUTANT])
+                .expect("the member selection must render");
+
+            let (code, outcomes) = run_mutants(
+                &fixture,
+                output_dir.path(),
+                "member",
+                &["--file", "member/src/lib.rs", "--re", &regex],
+                "package(=member) & test(=tests::witness::returns_one)",
+            );
+            let verdicts = mutant_verdicts(&outcomes);
+
+            assert_eq!(code, CAUGHT_EXIT_CODE);
+            assert_eq!(
+                verdicts,
+                [(super::MEMBER_MUTANT.to_owned(), Summary::CaughtMutant)]
             );
         }
     }

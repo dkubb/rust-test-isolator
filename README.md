@@ -303,7 +303,9 @@ nextest as `--cargo-profile test`; it does not use nextest's distinct
 cargo-llvm-cov so contracts in every selected workspace member are runnable.
 The mutation adapter disables
 cargo-mutants configuration and forwards the target and lock options through
-its Cargo-argument interface. Discovery asks Cargo to drive rustc for every
+its Cargo-argument interface. Initial and global mutation listings pass
+`--workspace`; target relistings and executions pass the exact owning
+`--package`. Discovery asks Cargo to drive rustc for every
 production target under those same axes and uses the compiler-visible cfg and
 feature set, except that the test profile's `cfg(test)` atom is removed before
 production discovery so test-only helpers remain non-targeting; targets in one
