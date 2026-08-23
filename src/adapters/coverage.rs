@@ -1217,6 +1217,22 @@ mod tests {
         }
     }
 
+    /// The `target_directory` contract.
+    mod target_directory {
+        use super::context;
+        use std::path::PathBuf;
+
+        #[test]
+        fn returns_the_task_owned_cargo_target_directory() {
+            let context = context("/owned/task");
+
+            let directory = context.target_directory();
+            let expected = PathBuf::from("/owned/task/target");
+
+            assert_eq!(directory, expected);
+        }
+    }
+
     /// The `From` contracts for typed child and selection refusals.
     mod from {
         use super::super::Error;
@@ -3802,6 +3818,30 @@ mod proptests {
                 let expected = PathBuf::from(format!("{task_root}/report/coverage.json"));
 
                 prop_assert_eq!(path, expected);
+            }
+        }
+    }
+
+    /// The `target_directory` contract over generated task roots.
+    mod target_directory {
+        use super::super::tests::context;
+        use proptest::prelude::{prop_assert_eq, proptest};
+        use proptest::string::string_regex;
+        use std::path::PathBuf;
+
+        proptest! {
+            #[test]
+            fn preserves_every_generated_task_root(
+                task in string_regex("[a-z][a-z0-9]{0,15}")
+                    .expect("the task-root pattern must compile"),
+            ) {
+                let task_root = format!("/owned/{task}");
+                let context = context(&task_root);
+
+                let directory = context.target_directory();
+                let expected = PathBuf::from(format!("{task_root}/target"));
+
+                prop_assert_eq!(directory, expected);
             }
         }
     }
