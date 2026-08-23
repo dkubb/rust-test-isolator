@@ -2868,6 +2868,42 @@ mod tests {
         }
     }
 
+    pub(in crate::adapters::coverage) mod input {
+        use super::{coverage_execution, foreign_task};
+        use crate::model::repository::ObjectId;
+        use crate::model::task::TaskId;
+
+        /// Exercises the present and absent lookup cases in the requested order.
+        pub(in crate::adapters::coverage) fn scenario_matrix(reverse: bool) -> usize {
+            let after_tree = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .expect("the after tree must parse");
+            let execution = coverage_execution(after_tree);
+            let present = execution
+                .plan()
+                .plan()
+                .tasks()
+                .first()
+                .expect("the plan must contain a task")
+                .id()
+                .clone();
+            let absent = foreign_task().id().clone();
+            let mut scenarios: [(TaskId, bool); 2] = [(present, true), (absent, false)];
+            if reverse {
+                scenarios.reverse();
+            }
+            let count = scenarios.len();
+            for (id, expected) in scenarios {
+                assert_eq!(execution.input(&id).is_some(), expected);
+            }
+            count
+        }
+
+        #[test]
+        fn returns_only_the_planned_input() {
+            assert_eq!(scenario_matrix(false), 2);
+        }
+    }
+
     pub(in crate::adapters::coverage) mod coverage_execution {
         use super::super::{
             Context, CoverageExecution, CoverageFixtureExecutor, CoverageRunner, Error, TaskReport,
@@ -4220,6 +4256,22 @@ mod proptests {
             #[test]
             fn preserves_every_scenario_in_each_generated_order(reverse in any::<bool>()) {
                 prop_assert_eq!(scenario_matrix(reverse), 12);
+            }
+        }
+    }
+
+    /// The execution `input` contract over present and absent task IDs.
+    mod input {
+        use super::super::tests::input::scenario_matrix;
+        use proptest::prelude::{any, prop_assert_eq, proptest};
+        use proptest::test_runner::Config;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(4))]
+
+            #[test]
+            fn preserves_each_lookup_in_generated_order(reverse in any::<bool>()) {
+                prop_assert_eq!(scenario_matrix(reverse), 2);
             }
         }
     }
