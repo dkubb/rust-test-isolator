@@ -485,6 +485,15 @@ Current dogfood evidence:
   1,383 targets: 600 missing unit contracts, 349 missing property contracts,
   the same 431 prefix collisions, and the same three empty private scopes.
   No production symbol was renamed or moved.
+- The same 2026-08-23 loop then closed eight more targets:
+  `Error::source`, `Display::fmt`, `CoverageExecution::input`,
+  `CoverageRunner::reports`, `Error::class`, `Error::into_child_result`,
+  `TaskReport::command`, and `TaskReport::path`. Each test-only atom passed
+  focused coverage, focused mutation, and clean `just ci`. The repeated sweep
+  at `7c718a6` reports 1,375 targets: 596 missing unit contracts, 345 missing
+  property contracts, the same 431 prefix collisions, and the same three empty
+  private scopes. The `fmt` atom renamed only its test contract module to the
+  specified prefix; no production symbol was renamed or moved.
 - The 2026-08-19 closure replay at `7de76a5` passes clean `just ci` and all
   three exact-head modes. Default and coverage ran serially with `--jobs 1`;
   mutation passed all 56 planned tasks after its focused evidence-schema replay
