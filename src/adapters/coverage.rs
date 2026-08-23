@@ -2273,10 +2273,120 @@ mod tests {
         }
     }
 
-    mod class {
+    pub(in crate::adapters::coverage) mod class {
         use super::super::Error;
+        use super::observation;
+        use crate::contracts::selection;
         use crate::coverage::Error as CoverageError;
         use crate::failure::FailureClass;
+        use crate::git::blob;
+        use crate::model::repository::RepositoryPath;
+        use crate::model::task::FailedExit;
+        use crate::process::Error as ProcessError;
+        use core::num::NonZeroU8;
+        use std::path::PathBuf;
+
+        /// Exercises every classification branch in the requested order.
+        pub(in crate::adapters::coverage) fn scenario_matrix(reverse: bool) -> usize {
+            let path = RepositoryPath::parse("src/lib.rs").expect("the path must parse");
+            let mut scenarios = vec![
+                (
+                    Error::Child {
+                        source: ProcessError::Spawn {
+                            command: "cargo llvm-cov".to_owned(),
+                            detail: "unavailable".to_owned(),
+                        },
+                    },
+                    FailureClass::Tooling,
+                ),
+                (
+                    Error::Selection {
+                        source: selection::Error::EmptySelection,
+                    },
+                    FailureClass::Contract,
+                ),
+                (
+                    Error::InvalidTopology {
+                        detail: "the roots overlap",
+                    },
+                    FailureClass::Internal,
+                ),
+                (
+                    Error::CapturedSource { path: path.clone() },
+                    FailureClass::Repository,
+                ),
+                (
+                    Error::CapturedSourceRead {
+                        source: blob::Error::ListingEvidenceWithoutBlob { path },
+                    },
+                    FailureClass::Internal,
+                ),
+                (
+                    Error::InputPath {
+                        path: "/workspace/..".to_owned(),
+                        detail: "noncanonical".to_owned(),
+                    },
+                    FailureClass::Internal,
+                ),
+                (
+                    Error::TargetSpan {
+                        source: CoverageError::Span {
+                            file: "/workspace/src/lib.rs".to_owned(),
+                            start: 0,
+                            end: 2,
+                        },
+                    },
+                    FailureClass::Repository,
+                ),
+                (
+                    Error::Directory {
+                        directory: PathBuf::from("/owned/target"),
+                        detail: "unavailable".to_owned(),
+                    },
+                    FailureClass::Tooling,
+                ),
+                (
+                    Error::RunFailed {
+                        command: "cargo llvm-cov".to_owned(),
+                        exit: FailedExit::Code {
+                            code: NonZeroU8::MIN,
+                        },
+                        observation: Box::new(observation()),
+                    },
+                    FailureClass::Tooling,
+                ),
+                (
+                    Error::Coverage {
+                        source: CoverageError::ExecutionCountOverflow,
+                        observation: Box::new(observation()),
+                    },
+                    FailureClass::Tooling,
+                ),
+                (
+                    Error::Report {
+                        command: "cargo llvm-cov".to_owned(),
+                        report: PathBuf::from("/owned/report/coverage.json"),
+                        detail: "missing report".to_owned(),
+                        observation: Box::new(observation()),
+                    },
+                    FailureClass::Tooling,
+                ),
+                (Error::ForeignScope { mode: "test" }, FailureClass::Internal),
+            ];
+            if reverse {
+                scenarios.reverse();
+            }
+            let count = scenarios.len();
+            for (error, expected) in scenarios {
+                assert_eq!(error.class(), expected);
+            }
+            count
+        }
+
+        #[test]
+        fn classifies_every_refusal() {
+            assert_eq!(scenario_matrix(false), 12);
+        }
 
         #[test]
         fn classifies_a_target_span_as_repository() {
@@ -4354,6 +4464,22 @@ mod proptests {
             #[test]
             fn preserves_every_scenario_in_generated_order(reverse in any::<bool>()) {
                 prop_assert_eq!(scenario_matrix(reverse), 2);
+            }
+        }
+    }
+
+    /// The error `class` contract over every refusal variant.
+    mod class {
+        use super::super::tests::class::scenario_matrix;
+        use proptest::prelude::{any, prop_assert_eq, proptest};
+        use proptest::test_runner::Config;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(4))]
+
+            #[test]
+            fn preserves_every_scenario_in_generated_order(reverse in any::<bool>()) {
+                prop_assert_eq!(scenario_matrix(reverse), 12);
             }
         }
     }
