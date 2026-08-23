@@ -3659,6 +3659,73 @@ mod proptests {
         }
     }
 
+    /// The `is_disjoint_from` contract over generated root relationships.
+    mod is_disjoint_from {
+        use super::super::tests::context;
+        use proptest::prelude::{prop_assert, proptest};
+        use proptest::string::string_regex;
+
+        proptest! {
+            #[test]
+            fn accepts_every_pair_of_distinct_sibling_roots(
+                first_name in string_regex("[a-z]{1,8}")
+                    .expect("the first root pattern must compile"),
+                second_name in string_regex("[0-9]{1,8}")
+                    .expect("the second root pattern must compile"),
+            ) {
+                let first = context(format!("/owned/{first_name}"));
+                let second = context(format!("/owned/{second_name}"));
+
+                let disjoint = first.is_disjoint_from(&second);
+
+                prop_assert!(disjoint);
+            }
+
+            #[test]
+            fn rejects_every_identical_root(
+                root in string_regex("[a-z][a-z0-9]{0,15}")
+                    .expect("the root pattern must compile"),
+            ) {
+                let first = context(format!("/owned/{root}"));
+                let second = context(format!("/owned/{root}"));
+
+                let disjoint = first.is_disjoint_from(&second);
+
+                prop_assert!(!disjoint);
+            }
+
+            #[test]
+            fn rejects_every_left_parent_root(
+                parent in string_regex("[a-z][a-z0-9]{0,7}")
+                    .expect("the parent pattern must compile"),
+                child in string_regex("[a-z][a-z0-9]{0,7}")
+                    .expect("the child pattern must compile"),
+            ) {
+                let left = context(format!("/owned/{parent}"));
+                let right = context(format!("/owned/{parent}/{child}"));
+
+                let disjoint = left.is_disjoint_from(&right);
+
+                prop_assert!(!disjoint);
+            }
+
+            #[test]
+            fn rejects_every_right_parent_root(
+                parent in string_regex("[a-z][a-z0-9]{0,7}")
+                    .expect("the parent pattern must compile"),
+                child in string_regex("[a-z][a-z0-9]{0,7}")
+                    .expect("the child pattern must compile"),
+            ) {
+                let left = context(format!("/owned/{parent}/{child}"));
+                let right = context(format!("/owned/{parent}"));
+
+                let disjoint = left.is_disjoint_from(&right);
+
+                prop_assert!(!disjoint);
+            }
+        }
+    }
+
     /// The `From` contracts for generated typed refusals.
     mod from {
         use super::super::Error;
