@@ -1150,7 +1150,7 @@ mod tests {
     }
 
     /// A context rooted at the given owned directory.
-    fn context(owned: impl Into<PathBuf>) -> Context {
+    pub(in crate::adapters::coverage) fn context(owned: impl Into<PathBuf>) -> Context {
         Context::new(
             &absolute("/workspace"),
             &absolute(owned.into()),
@@ -1158,6 +1158,31 @@ mod tests {
             &configuration(),
         )
         .expect("the coverage context must build")
+    }
+
+    /// The `environment` contract.
+    mod environment {
+        use super::{BRANCH_TOOLCHAIN, TOOLCHAIN_VARIABLE, context};
+
+        #[test]
+        fn returns_task_owned_cargo_paths_and_the_pinned_toolchain() {
+            let context = context("/owned/task");
+
+            let environment = context.environment();
+            let expected = vec![
+                (
+                    "CARGO_TARGET_DIR".to_owned(),
+                    "/owned/task/target".to_owned(),
+                ),
+                (
+                    "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
+                    "/owned/Cargo.lock".to_owned(),
+                ),
+                (TOOLCHAIN_VARIABLE.to_owned(), BRANCH_TOOLCHAIN.to_owned()),
+            ];
+
+            assert_eq!(environment, expected);
+        }
     }
 
     /// The `From` contracts for typed child and selection refusals.
@@ -3600,6 +3625,40 @@ mod tests {
     reason = "property tests fail by panicking; the harness reports the message"
 )]
 mod proptests {
+    /// The `environment` contract over generated task roots.
+    mod environment {
+        use super::super::tests::context;
+        use super::super::{BRANCH_TOOLCHAIN, TOOLCHAIN_VARIABLE};
+        use proptest::prelude::{prop_assert_eq, proptest};
+        use proptest::string::string_regex;
+
+        proptest! {
+            #[test]
+            fn preserves_every_generated_task_root(
+                task in string_regex("[a-z][a-z0-9]{0,15}")
+                    .expect("the task-root pattern must compile"),
+            ) {
+                let task_root = format!("/owned/{task}");
+                let context = context(&task_root);
+
+                let environment = context.environment();
+                let expected = vec![
+                    (
+                        "CARGO_TARGET_DIR".to_owned(),
+                        format!("{task_root}/target"),
+                    ),
+                    (
+                        "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
+                        "/owned/Cargo.lock".to_owned(),
+                    ),
+                    (TOOLCHAIN_VARIABLE.to_owned(), BRANCH_TOOLCHAIN.to_owned()),
+                ];
+
+                prop_assert_eq!(environment, expected);
+            }
+        }
+    }
+
     /// The `From` contracts for generated typed refusals.
     mod from {
         use super::super::Error;
