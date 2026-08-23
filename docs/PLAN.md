@@ -472,6 +472,19 @@ Current dogfood evidence:
   property contracts. The next exact failure is
   `adapters::coverage::<error::Error for Error>::source` without a property
   contract.
+- On 2026-08-23, a fresh canonical empty-tree coverage sweep at `8016cdc`
+  reported 1,390 targets before planning: 606 missing unit contracts, 350
+  missing property contracts, 431 colliding name-only contract prefixes, and
+  three private functions whose modules expose no public contract. Seven
+  test-only function atoms added exact unit and property contracts for
+  `Context::environment`, `Context::is_disjoint_from`,
+  `Context::report_directory`, `Context::report_path`,
+  `Context::target_directory`, `CoverageExecution::after_tree`, and
+  `CoverageExecution::plan`. Each atom passed focused coverage, focused
+  mutation, and clean `just ci`; the repeated sweep at `b4565f1` now reports
+  1,383 targets: 600 missing unit contracts, 349 missing property contracts,
+  the same 431 prefix collisions, and the same three empty private scopes.
+  No production symbol was renamed or moved.
 - The 2026-08-19 closure replay at `7de76a5` passes clean `just ci` and all
   three exact-head modes. Default and coverage ran serially with `--jobs 1`;
   mutation passed all 56 planned tasks after its focused evidence-schema replay
@@ -536,11 +549,20 @@ Post-delivery sequence:
    expand its unit and generated contracts until the recorded 70-task coverage
    and mutation comparisons pass; do not weaken this tool's class-independent
    claims to make adoption easier.
-3. Continue the canonical empty-tree coverage sweep from the first reported
-   contract failure. For each repair, run focused coverage and mutation with a
-   production-owned selector hunk when the final change is test-only, then run
-   clean `just ci`. After pre-plan mapping is complete, repair source-coverage
-   failures in the same order before beginning the empty-tree mutation sweep.
+3. Continue adding missing non-colliding unit and property contracts one
+   function at a time. For each test-only atom, run focused coverage, focused
+   mutation, and clean `just ci`, then repeat the canonical empty-tree sweep to
+   measure the remaining pre-plan backlog.
+4. After the missing non-colliding contracts are mapped, use exact function
+   queries to drive every mapped unit and property class to 100% isolated
+   coverage without waiting for the colliding targets to plan globally.
+5. Before renaming or moving any production symbol, audit the remaining
+   name-only collisions as a specification boundary. Ratify an owner-qualified
+   contract grammar when idiomatic trait or same-named methods prove the
+   current convention insufficient; rename only when the production name is
+   independently wrong.
+6. Once the full empty-tree coverage sweep passes, begin the empty-tree
+   mutation sweep in the same deterministic order.
 
 The 2026-08-19 workspace, lockfile, and ambient-input repairs completed the former
 configuration-input and artifact item. The pinned Cargo build selects one root
