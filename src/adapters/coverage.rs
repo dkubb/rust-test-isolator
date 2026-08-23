@@ -1166,7 +1166,14 @@ mod tests {
     pub(in crate::adapters::coverage) fn coverage_execution(
         after_tree: ObjectId,
     ) -> CoverageExecution {
-        let plan = plan();
+        coverage_execution_with_plan(after_tree, plan())
+    }
+
+    /// A valid execution sealed over the requested captured tree and plan.
+    pub(in crate::adapters::coverage) fn coverage_execution_with_plan(
+        after_tree: ObjectId,
+        plan: CoveragePlan,
+    ) -> CoverageExecution {
         let entries = plan
             .plan()
             .tasks()
@@ -1200,6 +1207,24 @@ mod tests {
             let after_tree = execution.after_tree();
 
             assert_eq!(after_tree, expected);
+        }
+    }
+
+    /// The `plan` contract.
+    mod plan {
+        use super::{coverage_execution_with_plan, plan};
+        use crate::model::repository::ObjectId;
+
+        #[test]
+        fn returns_the_exact_sealed_plan() {
+            let after_tree = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .expect("the object ID must parse");
+            let execution = coverage_execution_with_plan(after_tree, plan());
+            let expected = plan();
+
+            let plan = execution.plan();
+
+            assert_eq!(plan, &expected);
         }
     }
 
@@ -1623,7 +1648,7 @@ mod tests {
     }
 
     /// One exact coverage plan with the requested outer concurrency.
-    fn plan_with_jobs(concurrency: NonZeroUsize) -> CoveragePlan {
+    pub(in crate::adapters::coverage) fn plan_with_jobs(concurrency: NonZeroUsize) -> CoveragePlan {
         use crate::contracts::inventory::{SUPPORTED_RUNNER, parse};
         use crate::contracts::map::map_all;
 
@@ -3736,6 +3761,36 @@ mod proptests {
                 let after_tree = execution.after_tree();
 
                 prop_assert_eq!(after_tree, expected);
+            }
+        }
+    }
+
+    /// The `plan` contract over generated concurrency limits.
+    mod plan {
+        use super::super::tests::{coverage_execution_with_plan, plan_with_jobs};
+        use crate::model::repository::ObjectId;
+        use core::num::NonZeroUsize;
+        use proptest::prelude::{any, prop_assert_eq, proptest};
+
+        proptest! {
+            #[test]
+            fn preserves_each_generated_concurrency_limit(high_concurrency in any::<bool>()) {
+                let after_tree = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                    .expect("the object ID must parse");
+                let concurrency = if high_concurrency {
+                    NonZeroUsize::new(2).expect("two must be nonzero")
+                } else {
+                    NonZeroUsize::MIN
+                };
+                let execution = coverage_execution_with_plan(
+                    after_tree,
+                    plan_with_jobs(concurrency),
+                );
+                let expected = plan_with_jobs(concurrency);
+
+                let plan = execution.plan();
+
+                prop_assert_eq!(plan, &expected);
             }
         }
     }
