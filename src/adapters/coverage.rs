@@ -2455,25 +2455,29 @@ mod tests {
         }
     }
 
-    mod reports {
-        use super::super::{CoverageExecution, CoverageRunner};
+    pub(in crate::adapters::coverage) mod reports {
+        use super::super::{CoverageExecution, CoverageRunner, TaskReport};
         use super::{absolute, context, plan};
         use crate::coverage::TargetSpan;
         use crate::failure::FailureClass;
         use crate::model::repository::ObjectId;
+        use crate::model::task::TaskId;
         use crate::process::ProcessExecutor;
         use crate::scheduler::RunnerFailure;
+        use std::path::PathBuf;
         use std::thread;
-        use tempfile::tempdir;
+        use tempfile::{TempDir, tempdir};
 
-        #[expect(
-            clippy::panic,
-            reason = "the test must poison the report lock to exercise its refusal"
-        )]
-        #[test]
-        fn refuses_a_poisoned_collection() {
+        /// One empty report collection over a valid execution.
+        fn runner() -> (TempDir, CoverageRunner<ProcessExecutor>, Vec<TaskId>) {
             let root = tempdir().expect("the temporary root must build");
             let plan = plan();
+            let task_ids = plan
+                .plan()
+                .tasks()
+                .iter()
+                .map(|task| task.id().clone())
+                .collect();
             let entries = plan
                 .plan()
                 .tasks()
@@ -2490,7 +2494,69 @@ mod tests {
                 .expect("the after tree must parse");
             let execution = CoverageExecution::new(after_tree, plan, entries)
                 .expect("the execution must build");
-            let runner = CoverageRunner::new(execution, ProcessExecutor);
+            (
+                root,
+                CoverageRunner::new(execution, ProcessExecutor),
+                task_ids,
+            )
+        }
+
+        /// Exercises successful and poisoned reads with the requested insertion order.
+        pub(in crate::adapters::coverage) fn scenario_matrix(reverse: bool) -> usize {
+            preserves_canonical_order(reverse);
+            refuses_a_poisoned_collection();
+            2
+        }
+
+        #[test]
+        fn preserves_every_report_scenario() {
+            assert_eq!(scenario_matrix(false), 2);
+        }
+
+        /// Inserts every report in the requested order and proves canonical output.
+        fn preserves_canonical_order(reverse: bool) {
+            let (_root, runner, mut task_ids) = runner();
+            if reverse {
+                task_ids.reverse();
+            }
+            for (position, task_id) in task_ids.iter().enumerate() {
+                runner
+                    .reports
+                    .lock()
+                    .expect("the report lock must remain usable")
+                    .insert(
+                        task_id.clone(),
+                        TaskReport::new(
+                            format!("cargo llvm-cov {position}"),
+                            PathBuf::from(format!("/owned/{position}/coverage.json")),
+                            format!("coverage report {position}"),
+                        ),
+                    );
+            }
+            let mut expected = task_ids;
+            expected.sort();
+
+            let reports = runner.reports().expect("the reports must remain readable");
+            let actual: Vec<_> = reports
+                .into_iter()
+                .map(|(task_id, _report)| task_id)
+                .collect();
+
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        fn preserves_reports_in_canonical_order() {
+            preserves_canonical_order(true);
+        }
+
+        #[expect(
+            clippy::panic,
+            reason = "the test must poison the report lock to exercise its refusal"
+        )]
+        #[test]
+        fn refuses_a_poisoned_collection() {
+            let (_root, runner, _task_ids) = runner();
             thread::scope(|scope| {
                 scope
                     .spawn(|| {
@@ -4271,6 +4337,22 @@ mod proptests {
 
             #[test]
             fn preserves_each_lookup_in_generated_order(reverse in any::<bool>()) {
+                prop_assert_eq!(scenario_matrix(reverse), 2);
+            }
+        }
+    }
+
+    /// The runner `reports` contract over successful and poisoned reads.
+    mod reports {
+        use super::super::tests::reports::scenario_matrix;
+        use proptest::prelude::{any, prop_assert_eq, proptest};
+        use proptest::test_runner::Config;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(4))]
+
+            #[test]
+            fn preserves_every_scenario_in_generated_order(reverse in any::<bool>()) {
                 prop_assert_eq!(scenario_matrix(reverse), 2);
             }
         }
