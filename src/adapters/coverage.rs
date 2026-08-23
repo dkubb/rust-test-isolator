@@ -3099,6 +3099,24 @@ mod tests {
         }
     }
 
+    mod command {
+        use super::super::TaskReport;
+        use std::path::PathBuf;
+
+        #[test]
+        fn returns_the_exact_child_command() {
+            let report = TaskReport::new(
+                "cargo llvm-cov".to_owned(),
+                PathBuf::from("/owned/report/coverage.json"),
+                "fully covered".to_owned(),
+            );
+
+            let command = report.command();
+
+            assert_eq!(command, "cargo llvm-cov");
+        }
+    }
+
     pub(in crate::adapters::coverage) mod input {
         use super::{coverage_execution, foreign_task};
         use crate::model::repository::ObjectId;
@@ -4551,6 +4569,32 @@ mod proptests {
             #[test]
             fn preserves_every_scenario_in_generated_order(reverse in any::<bool>()) {
                 prop_assert_eq!(scenario_matrix(reverse), 4);
+            }
+        }
+    }
+
+    /// The report `command` contract over generated child commands.
+    mod command {
+        use super::super::TaskReport;
+        use proptest::prelude::{prop_assert_eq, proptest};
+        use proptest::string::string_regex;
+        use std::path::PathBuf;
+
+        proptest! {
+            #[test]
+            fn preserves_every_generated_child_command(
+                expected in string_regex("[a-z][a-z0-9 -]{0,31}")
+                    .expect("the command pattern must compile"),
+            ) {
+                let report = TaskReport::new(
+                    expected.clone(),
+                    PathBuf::from("/owned/report/coverage.json"),
+                    "fully covered".to_owned(),
+                );
+
+                let command = report.command();
+
+                prop_assert_eq!(command, expected);
             }
         }
     }
