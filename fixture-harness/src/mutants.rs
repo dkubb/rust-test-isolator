@@ -591,6 +591,12 @@ mod tests {
                 identities,
                 [("member", "member/src/lib.rs", "witness", MEMBER_MUTANT, "0")]
             );
+            assert!(
+                mutants
+                    .iter()
+                    .all(|mutant| mutant.function.function_name != "values"),
+                "the real complete listing must prove the iterator method generated no mutant"
+            );
         }
 
         #[test]

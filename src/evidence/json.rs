@@ -179,6 +179,8 @@ pub(super) enum KnownKey {
     Caught,
     /// One structured mutation candidate.
     Candidate,
+    /// The proven number of generated mutation candidates.
+    CandidateCount,
     /// One contract class.
     Class,
     /// The current checkout tree.
@@ -249,6 +251,8 @@ pub(super) enum KnownKey {
     MutationSpan,
     /// One mutation verdict's non-gating evidence.
     MutationEvidence,
+    /// Why an exact mutation task required no mutation execution.
+    MutationApplicability,
     /// One tool name.
     Name,
     /// One task observation.
@@ -271,6 +275,8 @@ pub(super) enum KnownKey {
     RetainedArtifacts,
     /// One mutation replacement text.
     Replacement,
+    /// One stable applicability reason.
+    Reason,
     /// One exact tool's reported executable name.
     ReportedName,
     /// One function return type rendering.
@@ -299,6 +305,8 @@ pub(super) enum KnownKey {
     Start,
     /// The task state.
     State,
+    /// One applicability status.
+    Status,
     /// The retained standard error.
     Stderr,
     /// The retained standard output.
@@ -387,6 +395,7 @@ impl From<KnownKey> for Key {
             KnownKey::CargoExecutionInputs => "cargo_execution_inputs",
             KnownKey::Caught => "caught",
             KnownKey::Candidate => "candidate",
+            KnownKey::CandidateCount => "candidate_count",
             KnownKey::Class => "class",
             KnownKey::Checkout => "checkout",
             KnownKey::ConfigurationGraph => "configuration_graph",
@@ -422,6 +431,7 @@ impl From<KnownKey> for Key {
             KnownKey::Normalized => "normalized",
             KnownKey::MutationSpan => "mutation_span",
             KnownKey::MutationEvidence => "mutation_evidence",
+            KnownKey::MutationApplicability => "mutation_applicability",
             KnownKey::Name => "name",
             KnownKey::Observation => "observation",
             KnownKey::Items => "items",
@@ -433,6 +443,7 @@ impl From<KnownKey> for Key {
             KnownKey::Remedy => "remedy",
             KnownKey::RetainedArtifacts => "retained_artifacts",
             KnownKey::Replacement => "replacement",
+            KnownKey::Reason => "reason",
             KnownKey::ReportedName => "reported_name",
             KnownKey::ReturnType => "return_type",
             KnownKey::RunId => "run_id",
@@ -447,6 +458,7 @@ impl From<KnownKey> for Key {
             KnownKey::SourceLock => "source_lock",
             KnownKey::Start => "start",
             KnownKey::State => "state",
+            KnownKey::Status => "status",
             KnownKey::Stderr => "stderr",
             KnownKey::Stdout => "stdout",
             KnownKey::Target => "target",
@@ -690,11 +702,158 @@ fn write_text(text: &str, out: &mut String) {
     reason = "tests fail by panicking; the harness reports the message"
 )]
 mod tests {
-    use crate::evidence::json::Key;
+    use crate::evidence::json::{Key, KnownKey};
+
+    pub(super) const KNOWN_KEYS: &[(KnownKey, &str)] = &[
+        (KnownKey::Acquisitions, "acquisitions"),
+        (KnownKey::AggregateUsedBytes, "aggregate_used_bytes"),
+        (KnownKey::Arguments, "arguments"),
+        (KnownKey::Cause, "cause"),
+        (KnownKey::Child, "child"),
+        (KnownKey::Children, "children"),
+        (KnownKey::Checked, "checked"),
+        (KnownKey::Completion, "completion"),
+        (KnownKey::Cleanup, "cleanup"),
+        (KnownKey::Calls, "calls"),
+        (KnownKey::Directory, "directory"),
+        (KnownKey::Command, "command"),
+        (KnownKey::Environment, "environment"),
+        (KnownKey::Execution, "execution"),
+        (KnownKey::IndexFile, "index_file"),
+        (KnownKey::Invocation, "invocation"),
+        (KnownKey::LimitBytes, "limit_bytes"),
+        (KnownKey::Listing, "listing"),
+        (KnownKey::Output, "output"),
+        (KnownKey::Phase, "phase"),
+        (KnownKey::Program, "program"),
+        (KnownKey::Projection, "projection"),
+        (KnownKey::Request, "request"),
+        (KnownKey::Stage, "stage"),
+        (KnownKey::Postflight, "postflight"),
+        (KnownKey::StdoutCapture, "stdout_capture"),
+        (KnownKey::TargetIndex, "target_index"),
+        (KnownKey::Value, "value"),
+        (KnownKey::Verbose, "verbose"),
+        (KnownKey::WrittenBytes, "written_bytes"),
+        (KnownKey::Build, "build"),
+        (KnownKey::Boundary, "boundary"),
+        (KnownKey::CargoTarget, "cargo_target"),
+        (KnownKey::CargoExecutionInputs, "cargo_execution_inputs"),
+        (KnownKey::Caught, "caught"),
+        (KnownKey::Candidate, "candidate"),
+        (KnownKey::CandidateCount, "candidate_count"),
+        (KnownKey::Class, "class"),
+        (KnownKey::Checkout, "checkout"),
+        (KnownKey::ConfigurationGraph, "configuration_graph"),
+        (KnownKey::Count, "count"),
+        (KnownKey::CoverageClaim, "coverage_claim"),
+        (KnownKey::Contracts, "contracts"),
+        (KnownKey::Detail, "detail"),
+        (KnownKey::Dimension, "dimension"),
+        (KnownKey::EndExclusive, "end_exclusive"),
+        (KnownKey::Event, "event"),
+        (KnownKey::ExecutionCount, "execution_count"),
+        (KnownKey::Exit, "exit"),
+        (KnownKey::Exact, "exact"),
+        (KnownKey::FailFast, "fail_fast"),
+        (KnownKey::File, "file"),
+        (KnownKey::Failure, "failure"),
+        (KnownKey::FailureClass, "failure_class"),
+        (KnownKey::Disposition, "disposition"),
+        (KnownKey::Function, "function"),
+        (KnownKey::Found, "found"),
+        (KnownKey::FunctionKind, "function_kind"),
+        (KnownKey::FunctionSpan, "function_span"),
+        (KnownKey::GeneratedFunctionCount, "generated_function_count"),
+        (KnownKey::Genre, "genre"),
+        (KnownKey::Head, "head"),
+        (KnownKey::InheritedEnvironment, "inherited_environment"),
+        (KnownKey::Jobs, "jobs"),
+        (KnownKey::Kind, "kind"),
+        (KnownKey::Line, "line"),
+        (KnownKey::Location, "location"),
+        (KnownKey::Mode, "mode"),
+        (KnownKey::ModulePath, "module_path"),
+        (KnownKey::Normalized, "normalized"),
+        (KnownKey::MutationSpan, "mutation_span"),
+        (KnownKey::MutationEvidence, "mutation_evidence"),
+        (KnownKey::MutationApplicability, "mutation_applicability"),
+        (KnownKey::Name, "name"),
+        (KnownKey::Observation, "observation"),
+        (KnownKey::Items, "items"),
+        (KnownKey::Package, "package"),
+        (KnownKey::Owner, "owner"),
+        (KnownKey::Original, "original"),
+        (KnownKey::Prefix, "prefix"),
+        (KnownKey::Retained, "retained"),
+        (KnownKey::Remedy, "remedy"),
+        (KnownKey::RetainedArtifacts, "retained_artifacts"),
+        (KnownKey::Replacement, "replacement"),
+        (KnownKey::Reason, "reason"),
+        (KnownKey::ReportedName, "reported_name"),
+        (KnownKey::ReturnType, "return_type"),
+        (KnownKey::RunId, "run_id"),
+        (KnownKey::SchemaVersion, "schema_version"),
+        (KnownKey::Selector, "selector"),
+        (KnownKey::SelectorKind, "selector_kind"),
+        (KnownKey::Selection, "selection"),
+        (KnownKey::Queries, "queries"),
+        (KnownKey::Side, "side"),
+        (KnownKey::SpanEnd, "span_end"),
+        (KnownKey::SpanStart, "span_start"),
+        (KnownKey::SourceLock, "source_lock"),
+        (KnownKey::Start, "start"),
+        (KnownKey::State, "state"),
+        (KnownKey::Status, "status"),
+        (KnownKey::Stderr, "stderr"),
+        (KnownKey::Stdout, "stdout"),
+        (KnownKey::Target, "target"),
+        (KnownKey::TargetDetail, "target_detail"),
+        (KnownKey::TargetKind, "target_kind"),
+        (KnownKey::TraitPath, "trait_path"),
+        (KnownKey::TaskCount, "task_count"),
+        (KnownKey::TaskId, "task_id"),
+        (KnownKey::TaskKind, "task_kind"),
+        (KnownKey::Tasks, "tasks"),
+        (KnownKey::Termination, "termination"),
+        (KnownKey::TestCount, "test_count"),
+        (KnownKey::TotalBytes, "total_bytes"),
+        (KnownKey::Truncated, "truncated"),
+        (KnownKey::Tools, "tools"),
+        (KnownKey::Unviable, "unviable"),
+        (KnownKey::Verdict, "verdict"),
+        (KnownKey::Version, "version"),
+        (KnownKey::Visibility, "visibility"),
+        (KnownKey::TypePath, "type_path"),
+        (KnownKey::Column, "column"),
+    ];
 
     /// Parses a key the fixtures require to be valid.
     fn key(text: &str) -> Key {
         Key::parse(text).expect("the fixture key must parse")
+    }
+
+    mod from {
+        use super::KNOWN_KEYS;
+        use crate::evidence::json::Key;
+        use std::collections::BTreeSet;
+
+        #[test]
+        fn projects_every_closed_wire_key_exactly_once() {
+            let found = KNOWN_KEYS
+                .iter()
+                .map(|(known, expected)| (Key::from(*known).text().to_owned(), *expected))
+                .collect::<Vec<_>>();
+            assert!(found.iter().all(|(actual, expected)| actual == expected));
+            assert_eq!(
+                found
+                    .iter()
+                    .map(|(actual, _expected)| actual)
+                    .collect::<BTreeSet<_>>()
+                    .len(),
+                KNOWN_KEYS.len()
+            );
+        }
     }
 
     /// The `Error` rendering contract.
@@ -950,6 +1109,25 @@ mod tests {
     reason = "property tests fail by panicking; the harness reports the message"
 )]
 mod proptests {
+    mod from {
+        use crate::evidence::json::{Key, tests::KNOWN_KEYS};
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn preserves_every_closed_wire_key_in_every_generated_order(
+                rotate in 0..KNOWN_KEYS.len()
+            ) {
+                let mut cases = KNOWN_KEYS.to_vec();
+                cases.rotate_left(rotate);
+                for (known, expected) in cases {
+                    let found = Key::from(known);
+                    prop_assert_eq!(found.text(), expected);
+                }
+            }
+        }
+    }
+
     /// The `Value::render` contract.
     mod value_render {
         use crate::evidence::json::Value;

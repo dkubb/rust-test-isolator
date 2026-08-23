@@ -51,6 +51,7 @@ subject or a passing unit test.
 | 7 | Delivered | Mutation execution, exact common and mode-specific pins, verdicts, preserved collection refusals, and additive postflight evidence are implemented and tested. |
 | 8 | Delivered | Self-dogfood, consumer comparisons, exact compatibility enforcement, artifact confinement, and terminal-evidence reconciliation are implemented; the clean full gate and all three exact-head modes pass, and a fresh independent audit found no remaining acceptance gap. |
 | 9 | Delivered | Bounded exact function queries, current-checkout direct selection, range intersection, schema-V9 evidence, and focused default, coverage, and mutation dogfood are implemented and tested. |
+| 10 | In progress | Exact zero-candidate mutation projections produce explicit schema-V10 `not_applicable/no_generated_mutants` evidence, retain one task per applicable contract class, start no mutation child, and remain distinct from both `empty_selection` and mutation success. |
 
 Delivery checkpoint: on 2026-08-19, `just ci` passed from clean `main` at
 `19b3231`. The metadata-only rewrap at `275364e` retained the exact gated tree
@@ -692,6 +693,54 @@ Acceptance:
 - direct, partial-intersection, and empty-intersection witnesses pass focused
   default, coverage, and mutation checks before the clean full gate.
 
+## Stage 10: Represent Mutation Non-Applicability
+
+Goal: accept a selected supported Rust function for which the pinned
+cargo-mutants version generates no candidate without inventing production
+branches, reporting an empty function selection, or claiming mutation success.
+
+Status: Delivered.
+
+Target commit:
+
+1. `fix: represent mutation non-applicability`
+
+Acceptance:
+
+- a complete pinned workspace listing and exact structural attribution are the
+  only authority that may prove zero generated mutants;
+- zero selected functions remain `empty_selection`, while selected functions
+  with no candidates retain their unit task and optional property task as
+  `not_applicable/no_generated_mutants`;
+- no global, target, or execution child starts for an all-empty candidate
+  projection, and no ordinary mutation evidence or coverage claim is emitted;
+- all-non-applicable mutation runs have aggregate verdict `not_applicable`;
+  mixed passed and non-applicable mutation runs have aggregate verdict
+  `passed`;
+- stable non-applicability exits zero, while input drift and every unproven
+  absence still fail closed;
+- schema V10 records structured applicability and V1 through V9 compatibility
+  fixtures remain byte-identical; and
+- deterministic all-empty and mixed tests, a real cargo-mutants iterator-method
+  fixture, exact downstream replay, focused coverage and mutation, and the
+  clean full gate all pass.
+
+Focused downstream witness on 2026-08-23:
+
+- the clean target remained at
+  `a163bed4383b7a9d2fc3a5a6650c2bc6e94b1d4f`, tree
+  `86688503cf779c2dbf4e70d632b8ded8bfe637ac`;
+- this command exited zero:
+
+  ```sh
+  /Users/dkubb/workspace/dkubb/rust-test-isolator/target/debug/rust-test-isolator --mutate --jobs 1 -- HEAD^..HEAD
+  ```
+- the run retained exactly the unit and property tasks for
+  `dag::Dag::nodes`, both `not_applicable/no_generated_mutants`, with aggregate
+  verdict `not_applicable`; and
+- no mutation execution child started. This is a focused single-commit witness,
+  not the complete downstream per-commit replay.
+
 ## Deferred Work
 
 The following require a new idea-level decision before implementation:
@@ -726,3 +775,9 @@ completion claim. It is now delivered: its schema-V9 compatibility witnesses,
 three selection forms, focused self-dogfood, clean full gate, and fresh
 IDEA-to-ARCHITECTURE-to-PLAN audits pass at the recorded 2026-08-22 delivery
 checkpoint.
+
+Stage 10 is a delivered post-delivery compatibility repair. Its schema-V10
+applicability witnesses, frozen V9 projection, real cargo-mutants absence
+fixture, focused exact Symbiote replay, full 62-task coverage and mutation
+self-dogfood, clean full gate, and fresh IDEA-to-ARCHITECTURE-to-PLAN audit all
+pass on the committed repair.

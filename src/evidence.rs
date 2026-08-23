@@ -59,10 +59,10 @@ use crate::model::mutation::MutationCandidate;
 use crate::model::repository::{AbsolutePath, Error as RepositoryError, RepositorySnapshot};
 use crate::model::selector::{Selector, SelectorKind};
 use crate::model::task::{
-    Capture, CoverageClaim, CoverageDimension, Diagnostic, ExternalCommand, JobLimit,
-    MutationEvidence, MutationFailure, MutationFailures, Observation, RunSummary, SourceLocation,
-    SourcePosition, Task, TaskFailure, TaskOutcome, TaskScope, TerminalState, UncoveredItem,
-    UncoveredItems,
+    AggregateVerdict, Capture, CoverageClaim, CoverageDimension, Diagnostic, ExternalCommand,
+    JobLimit, MutationApplicability, MutationEvidence, MutationFailure, MutationFailures,
+    Observation, RunSummary, SourceLocation, SourcePosition, Task, TaskFailure, TaskOutcome,
+    TaskScope, TerminalState, UncoveredItem, UncoveredItems,
 };
 use crate::process::{ChildRequest, ChildResult, Completion, StdoutCapture};
 use alloc::collections::BTreeSet;
@@ -194,11 +194,13 @@ pub enum SchemaVersion {
     V8,
     /// Adds normalized composable target selection and per-query disposition.
     V9,
+    /// Adds explicit mutation applicability evidence for zero generated mutants.
+    V10,
 }
 
 impl SchemaVersion {
     /// The version this build emits.
-    pub const CURRENT: Self = Self::V9;
+    pub const CURRENT: Self = Self::V10;
 
     /// The version number carried on the wire.
     #[inline]
@@ -214,6 +216,7 @@ impl SchemaVersion {
             Self::V7 => 7,
             Self::V8 => 8,
             Self::V9 => 9,
+            Self::V10 => 10,
         }
     }
 
@@ -237,6 +240,7 @@ impl SchemaVersion {
             "7" => Ok(Self::V7),
             "8" => Ok(Self::V8),
             "9" => Ok(Self::V9),
+            "10" => Ok(Self::V10),
             unsupported => Err(Error::UnsupportedSchemaVersion {
                 version: unsupported.to_owned(),
             }),
@@ -2360,7 +2364,7 @@ impl Run {
         entries.push((KnownKey::Contracts.into(), contracts(outcome.task.scope())));
         entries.push((
             KnownKey::State.into(),
-            Value::Text(outcome.state.name().to_owned()),
+            Value::Text(wire_state(self.schema_version, &outcome.state).to_owned()),
         ));
         match &outcome.state {
             TerminalState::Passed { observation } => {
@@ -2394,12 +2398,26 @@ impl Run {
                     ),
                 ));
             }
+            TerminalState::NotApplicable { reason } => {
+                if self.schema_version >= SchemaVersion::V10 {
+                    entries.push((
+                        KnownKey::MutationApplicability.into(),
+                        mutation_applicability(*reason),
+                    ));
+                } else {
+                    entries.push((
+                        KnownKey::Observation.into(),
+                        observed(&Observation::blank()),
+                    ));
+                    entries.push((KnownKey::MutationEvidence.into(), empty_mutation_evidence()));
+                }
+            }
             TerminalState::Withheld { .. } => {}
         }
-        if let Some(claim) = outcome.state.coverage_claim() {
+        if let Some(claim) = outcome.state.terminal_coverage_claim() {
             entries.push((KnownKey::CoverageClaim.into(), compose_claim(*claim)?));
         }
-        if let Some(evidence) = outcome.state.mutation_evidence() {
+        if let Some(evidence) = outcome.state.terminal_mutation_evidence() {
             entries.push((
                 KnownKey::MutationEvidence.into(),
                 mutation_evidence(evidence),
@@ -2413,7 +2431,7 @@ impl Run {
         let mut entries = self.common("run_summary");
         entries.push((
             KnownKey::Verdict.into(),
-            Value::Text(self.summary.verdict().name().to_owned()),
+            Value::Text(wire_verdict(self.schema_version, self.summary.verdict()).to_owned()),
         ));
         entries.push((
             KnownKey::TaskCount.into(),
@@ -2436,7 +2454,8 @@ impl Run {
             | SchemaVersion::V6
             | SchemaVersion::V7
             | SchemaVersion::V8
-            | SchemaVersion::V9 => {
+            | SchemaVersion::V9
+            | SchemaVersion::V10 => {
                 entries.push((
                     KnownKey::Execution.into(),
                     run_execution(&self.finalization.execution),
@@ -2468,7 +2487,7 @@ impl Run {
                 ),
                 (
                     KnownKey::State.into(),
-                    Value::Text(outcome.state.name().to_owned()),
+                    Value::Text(wire_state(self.schema_version, &outcome.state).to_owned()),
                 ),
             ];
             match &outcome.state {
@@ -2480,12 +2499,22 @@ impl Run {
                     KnownKey::FailureClass.into(),
                     Value::Text(class.name().to_owned()),
                 )),
+                TerminalState::NotApplicable { reason } => {
+                    if self.schema_version >= SchemaVersion::V10 {
+                        task.push((
+                            KnownKey::MutationApplicability.into(),
+                            mutation_applicability(*reason),
+                        ));
+                    } else {
+                        task.push((KnownKey::MutationEvidence.into(), empty_mutation_evidence()));
+                    }
+                }
                 TerminalState::Passed { .. } | TerminalState::Withheld { .. } => {}
             }
-            if let Some(claim) = outcome.state.coverage_claim() {
+            if let Some(claim) = outcome.state.terminal_coverage_claim() {
                 task.push((KnownKey::CoverageClaim.into(), compose_claim(*claim)?));
             }
-            if let Some(evidence) = outcome.state.mutation_evidence() {
+            if let Some(evidence) = outcome.state.terminal_mutation_evidence() {
                 task.push((
                     KnownKey::MutationEvidence.into(),
                     mutation_evidence(evidence),
@@ -2495,6 +2524,24 @@ impl Run {
         }
         entries.push((KnownKey::Tasks.into(), Value::Array(tasks)));
         Ok(Event(Object::from_known(entries)))
+    }
+}
+
+/// The task-state vocabulary exposed by one schema version.
+fn wire_state(schema_version: SchemaVersion, state: &TerminalState) -> &'static str {
+    if schema_version < SchemaVersion::V10 && matches!(state, TerminalState::NotApplicable { .. }) {
+        "passed"
+    } else {
+        state.state_name()
+    }
+}
+
+/// The aggregate-verdict vocabulary exposed by one schema version.
+fn wire_verdict(schema_version: SchemaVersion, verdict: AggregateVerdict) -> &'static str {
+    if schema_version < SchemaVersion::V10 && verdict == AggregateVerdict::NotApplicable {
+        "passed"
+    } else {
+        verdict.verdict_name()
     }
 }
 
@@ -3380,6 +3427,29 @@ where
     })
 }
 
+/// One proven reason that mutation execution did not apply.
+fn mutation_applicability(reason: MutationApplicability) -> Value {
+    let (wire_reason, candidate_count) = match reason {
+        MutationApplicability::NoGeneratedMutants => ("no_generated_mutants", 0),
+    };
+    Value::Object(Object::from_known(vec![
+        (
+            KnownKey::Status.into(),
+            Value::Text("not_applicable".to_owned()),
+        ),
+        (KnownKey::Reason.into(), Value::Text(wire_reason.to_owned())),
+        (
+            KnownKey::CandidateCount.into(),
+            Value::Number(candidate_count),
+        ),
+    ]))
+}
+
+/// The schema-V1-through-V9 projection of proven candidate absence.
+fn empty_mutation_evidence() -> Value {
+    mutation_evidence(&MutationEvidence::new(Vec::new(), Vec::new()))
+}
+
 /// One mutation verdict's complete non-gating evidence.
 fn mutation_evidence(evidence: &MutationEvidence) -> Value {
     Value::Object(Object::from_known(vec![
@@ -4129,7 +4199,7 @@ mod tests {
         Run::new(
             Selector::parse(selector).expect("the fixture selector must parse"),
             options(),
-            RunSummary::new(snapshot(head), Mode::Test, outcomes)
+            RunSummary::from_outcomes(snapshot(head), Mode::Test, outcomes)
                 .expect("the fixture outcomes record"),
         )
     }
@@ -4199,10 +4269,10 @@ mod tests {
 
         #[test]
         fn an_unsupported_version_has_no_source() {
-            let error = SchemaVersion::parse("10").expect_err("version ten is unsupported");
+            let error = SchemaVersion::parse("11").expect_err("version eleven is unsupported");
             assert_eq!(
                 error.to_string(),
-                "evidence schema version \"10\" is not supported by this build"
+                "evidence schema version \"11\" is not supported by this build"
             );
             assert!(error.source().is_none());
         }
@@ -4289,6 +4359,11 @@ mod tests {
         }
 
         #[test]
+        fn accepts_the_mutation_applicability_version() {
+            assert_eq!(SchemaVersion::parse("10"), Ok(SchemaVersion::V10));
+        }
+
+        #[test]
         fn the_current_version_round_trips_through_its_rendering() {
             let rendered = SchemaVersion::CURRENT.to_string();
             assert_eq!(SchemaVersion::parse(&rendered), Ok(SchemaVersion::CURRENT));
@@ -4297,9 +4372,9 @@ mod tests {
         #[test]
         fn fails_closed_on_a_newer_version() {
             assert_eq!(
-                SchemaVersion::parse("10"),
+                SchemaVersion::parse("11"),
                 Err(Error::UnsupportedSchemaVersion {
-                    version: "10".to_owned()
+                    version: "11".to_owned()
                 })
             );
         }
@@ -4351,11 +4426,12 @@ mod tests {
                 SchemaVersion::V7,
                 SchemaVersion::V8,
                 SchemaVersion::V9,
+                SchemaVersion::V10,
             ];
 
             let numbers = versions.map(SchemaVersion::number);
 
-            assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         }
     }
 
@@ -4380,7 +4456,7 @@ mod tests {
             Run::selected(
                 selection,
                 options(),
-                RunSummary::new(snapshot('a'), Mode::Test, Vec::new())
+                RunSummary::from_outcomes(snapshot('a'), Mode::Test, Vec::new())
                     .expect("the empty summary must build"),
             )
         }
@@ -4449,12 +4525,12 @@ mod tests {
                         .object()
                         .get(&Key::from(KnownKey::Selection))
                         .map(Value::render)
-                        .expect("every V9 event must carry selection")
+                        .expect("every current event must carry selection")
                 })
                 .collect::<Vec<_>>();
 
             assert_eq!(selections, [rendered(RunSelection::functions(&selected))]);
-            assert_eq!(run.schema_version(), SchemaVersion::V9);
+            assert_eq!(run.schema_version(), SchemaVersion::V10);
         }
 
         #[test]
@@ -4645,15 +4721,15 @@ mod tests {
     }
 
     /// The `InvocationFailure::render` contract.
-    mod render {
+    pub(super) mod render {
         use crate::cli::Mode;
         use crate::evidence::json::{Key, Value};
         use crate::evidence::{
-            ArtifactRequestPresentation, CompletedChildPresentation, GitCallPresentation,
-            GitInvocationPresentation, GitProjectionPresentation, GitSourceAcquisitionPresentation,
-            InvocationFailure, ListingKindPresentation, PlanlessCancellationCause,
-            PlanlessChildStage, PlanlessFailure, PlanlessGitStage, PlanlessStage, SchemaVersion,
-            SourceAcquisitionPresentation,
+            ArtifactRequestPresentation, CompletedChildPresentation, GitAcquisitionPresentation,
+            GitCallPresentation, GitInvocationPresentation, GitProjectionPresentation,
+            GitSourceAcquisitionPresentation, InvocationFailure, ListingKindPresentation,
+            PlanlessCancellationCause, PlanlessChildStage, PlanlessFailure, PlanlessGitStage,
+            PlanlessStage, SchemaVersion, SourceAcquisitionPresentation,
         };
         use crate::failure::FailureClass;
         use crate::model::repository::AbsolutePath;
@@ -4661,6 +4737,7 @@ mod tests {
         use crate::process::{ChildRequest, ChildResult, Completion, StdoutCapture};
         use core::num::{NonZeroU8, NonZeroU64, NonZeroUsize};
         use std::path::PathBuf;
+        use std::sync::Once;
 
         /// One presentation-only child request.
         fn child_request() -> ChildRequest {
@@ -4838,6 +4915,95 @@ mod tests {
                  \"stdout_capture\":\"structured\"}}],\"class\":\"contract\",\"detail\":\
                  \"configuration mismatch\",\"kind\":\"child_refusal\",\"stage\":\"probe\"}"
             );
+        }
+
+        #[test]
+        fn v8_renders_one_completed_git_refusal() {
+            let request = ArtifactRequestPresentation::for_test(
+                child_request(),
+                AbsolutePath::parse("/owned/git-output").expect("the output fixture must parse"),
+                NonZeroU64::new(64).expect("the limit is non-zero"),
+            );
+            let failure = PlanlessFailure::git_refusal(
+                PlanlessGitStage::Resolve,
+                GitInvocationPresentation::Repository {
+                    arguments: vec!["rev-parse".to_owned(), "HEAD".to_owned()],
+                },
+                GitProjectionPresentation::Resolve,
+                request,
+                FailureClass::Repository,
+                "revision projection refused",
+                child_result(),
+                8,
+            );
+
+            let rendered = field(&invocation(failure), "failure");
+
+            assert!(rendered.contains("\"kind\":\"git_refusal\""));
+            assert!(rendered.contains("\"projection\":\"resolve\""));
+            assert!(rendered.contains("\"written_bytes\":8"));
+        }
+
+        #[test]
+        fn v7_renders_legacy_git_source_and_listing_refusals() {
+            let artifact = |output: &str| {
+                ArtifactRequestPresentation::for_test(
+                    child_request(),
+                    AbsolutePath::parse(output).expect("the output fixture must parse"),
+                    NonZeroU64::new(64).expect("the limit is non-zero"),
+                )
+            };
+            let acquisition = |file: &str, output: &str| {
+                GitAcquisitionPresentation::new(
+                    file.to_owned(),
+                    SourceAcquisitionPresentation::Present,
+                    GitInvocationPresentation::Repository {
+                        arguments: vec!["cat-file".to_owned(), "blob".to_owned()],
+                    },
+                    artifact(output),
+                    child_result(),
+                    8,
+                )
+            };
+            let source = PlanlessFailure::git_source_refusal(
+                PlanlessGitStage::Discovery,
+                GitProjectionPresentation::SourceRead,
+                acquisition("src/alpha.rs", "/owned/alpha"),
+                acquisition("src/beta.rs", "/owned/beta"),
+                Vec::new(),
+                FailureClass::Repository,
+                "source projection refused",
+            );
+            let listing = PlanlessFailure::listing_refusal(
+                ListingKindPresentation::Global,
+                artifact("/owned/global.json"),
+                FailureClass::Contract,
+                "listing projection refused",
+                child_result(),
+                8,
+            );
+
+            let source_rendered = field(&invocation(source), "failure");
+            let listing_rendered = field(&invocation(listing), "failure");
+
+            assert!(source_rendered.contains("\"acquisitions\""));
+            assert!(source_rendered.contains("\"kind\":\"git_refusal\""));
+            assert!(listing_rendered.contains("\"kind\":\"listing_refusal\""));
+            assert!(listing_rendered.contains("\"written_bytes\":8"));
+        }
+
+        pub(in crate::evidence) fn exercise_planless_failure_variants() {
+            static CONTRACT: Once = Once::new();
+            CONTRACT.call_once(|| {
+                v7_renders_one_open_post_child_refusal_as_exact_jsonl();
+                v8_renders_every_causal_completed_child_without_singular_root_fields();
+                v8_renders_one_completed_git_refusal();
+                v7_renders_legacy_git_source_and_listing_refusals();
+                v8_renders_every_call_of_one_present_source_acquisition();
+                git_cancellation_state_and_stage_domains_are_exact();
+                renders_one_exact_started_listing_interruption();
+                every_closed_failure_state_has_exact_stage_cause_and_termination();
+            });
         }
 
         #[test]
@@ -5088,7 +5254,7 @@ mod tests {
                  \"total_bytes\":3,\"truncated\":false}},\"kind\":\"started_and_reaped\",\
                  \"written_bytes\":3}},\"jobs\":4,\"mode\":\"mutation\",\"phase\":\
                  \"pre_plan\",\"retained_artifacts\":[\"/tmp/a\",\"/tmp/z\"],\
-                 \"schema_version\":9,\"selection\":{\"kind\":\"change\",\
+                 \"schema_version\":10,\"selection\":{\"kind\":\"change\",\
                  \"queries\":[],\"selector\":\"HEAD\"},\"termination\":\
                  \"interrupted\",\"verbose\":true}\n"
             );
@@ -5951,7 +6117,7 @@ mod tests {
     }
 
     /// The `Run::render` contract.
-    mod events {
+    pub(super) mod events {
         use super::super::{coverage_claim, failed};
         use super::{
             ToolProbe, contracts, key, options, run, snapshot, snapshot_with_tools, target, task,
@@ -5961,6 +6127,7 @@ mod tests {
         use crate::evidence::{Error, Event, Run, RunTermination, SchemaVersion};
         use crate::failure::FailureClass;
         use crate::model::contract::{Property, Unit};
+        use crate::model::digest::Digest;
         use crate::model::function::{Identifier, PackageName};
         use crate::model::mutation::MutationCandidate;
         use crate::model::repository::{
@@ -5969,9 +6136,10 @@ mod tests {
         use crate::model::selector::Selector;
         use crate::model::task::{
             BranchSide, Capture, CoverageClaim, CoverageDimension, Diagnostic, ExternalCommand,
-            FailedExit, MutationEvidence, MutationFailure, MutationFailureKind, MutationFailures,
-            Observation, RunSummary, SourceLocation, SourcePosition, Task, TaskFailure,
-            TaskOutcome, TaskScope, TerminalState, UncoveredItem, UncoveredItems, Withheld,
+            FailedExit, MutationApplicability, MutationEvidence, MutationFailure,
+            MutationFailureKind, MutationFailures, Observation, RunSummary, SourceLocation,
+            SourcePosition, Task, TaskFailure, TaskOutcome, TaskScope, TerminalState,
+            UncoveredItem, UncoveredItems, Withheld,
         };
         use core::num::{NonZeroU8, NonZeroU32, NonZeroUsize};
 
@@ -5986,7 +6154,7 @@ mod tests {
             Run::new(
                 Selector::parse("HEAD").expect("the fixture selector must parse"),
                 options(),
-                RunSummary::new(snapshot('a'), mode, vec![TaskOutcome { task, state }])
+                RunSummary::from_outcomes(snapshot('a'), mode, vec![TaskOutcome { task, state }])
                     .expect("the fixture outcome must record"),
             )
             .render()
@@ -6078,7 +6246,7 @@ mod tests {
             Run::new(
                 Selector::parse("HEAD").expect("the fixture selector must parse"),
                 options(),
-                RunSummary::new(coverage_snapshot(), Mode::Coverage, vec![outcome])
+                RunSummary::from_outcomes(coverage_snapshot(), Mode::Coverage, vec![outcome])
                     .expect("the fixture outcome must record"),
             )
         }
@@ -6131,7 +6299,7 @@ mod tests {
             Run::new(
                 Selector::parse("HEAD").expect("the fixture selector must parse"),
                 options(),
-                RunSummary::new(snapshot('a'), Mode::Mutation, vec![outcome])
+                RunSummary::from_outcomes(snapshot('a'), Mode::Mutation, vec![outcome])
                     .expect("the mutation outcome must record"),
             )
         }
@@ -6367,7 +6535,7 @@ mod tests {
             let rendered = Run::new(
                 Selector::parse("HEAD").expect("the fixture selector must parse"),
                 options(),
-                RunSummary::new(snapshot('a'), Mode::Test, vec![outcome])
+                RunSummary::from_outcomes(snapshot('a'), Mode::Test, vec![outcome])
                     .expect("the refused outcome must record"),
             )
             .with_schema_version_for_test(SchemaVersion::V4)
@@ -6398,7 +6566,7 @@ mod tests {
             let evidence = Run::new(
                 Selector::parse("HEAD").expect("the fixture selector must parse"),
                 options(),
-                RunSummary::new(snapshot('a'), Mode::Test, vec![outcome])
+                RunSummary::from_outcomes(snapshot('a'), Mode::Test, vec![outcome])
                     .expect("the signal outcome must record"),
             )
             .with_schema_version_for_test(SchemaVersion::V5);
@@ -6481,7 +6649,7 @@ mod tests {
             let events = Run::new(
                 Selector::parse("HEAD").expect("the fixture selector must parse"),
                 options(),
-                RunSummary::new(snapshot('a'), Mode::Test, vec![outcome])
+                RunSummary::from_outcomes(snapshot('a'), Mode::Test, vec![outcome])
                     .expect("the signal outcome must record"),
             )
             .with_schema_version_for_test(SchemaVersion::V6)
@@ -6513,7 +6681,7 @@ mod tests {
             let events = Run::new(
                 Selector::parse("HEAD").expect("the fixture selector must parse"),
                 options(),
-                RunSummary::new(snapshot('a'), Mode::Test, vec![outcome])
+                RunSummary::from_outcomes(snapshot('a'), Mode::Test, vec![outcome])
                     .expect("the refusal must record"),
             )
             .with_schema_version_for_test(SchemaVersion::V6)
@@ -6569,7 +6737,7 @@ mod tests {
             let events = Run::new(
                 Selector::parse("HEAD").expect("the fixture selector must parse"),
                 options(),
-                RunSummary::new(snapshot('a'), Mode::Test, vec![outcome])
+                RunSummary::from_outcomes(snapshot('a'), Mode::Test, vec![outcome])
                     .expect("the refusal must record"),
             )
             .with_schema_version_for_test(SchemaVersion::V7)
@@ -6621,7 +6789,7 @@ mod tests {
             let events = Run::new(
                 Selector::parse("HEAD").expect("the fixture selector must parse"),
                 options(),
-                RunSummary::new(snapshot('a'), Mode::Test, vec![outcome])
+                RunSummary::from_outcomes(snapshot('a'), Mode::Test, vec![outcome])
                     .expect("the skipped outcome must record"),
             )
             .with_schema_version_for_test(SchemaVersion::V6)
@@ -6736,9 +6904,8 @@ mod tests {
                         observation: Observation::blank().with_coverage_claim(claim()),
                     }
                 } else {
-                    TerminalState::Passed {
-                        observation: Observation::blank()
-                            .with_mutation_evidence(MutationEvidence::new(Vec::new(), Vec::new())),
+                    TerminalState::NotApplicable {
+                        reason: MutationApplicability::NoGeneratedMutants,
                     }
                 };
                 assert!(rendered_task(mode, scope, state).contains("\"contracts\""));
@@ -7052,29 +7219,75 @@ mod tests {
         }
 
         #[test]
-        fn explicit_empty_mutation_evidence_is_not_omitted() {
-            let events = mutation_pass(Vec::new(), Vec::new())
-                .events()
-                .expect("the empty mutation evidence must compose");
+        fn no_generated_mutants_is_explicit_in_task_and_summary_evidence() {
+            let events = mutation_run_with(TerminalState::NotApplicable {
+                reason: MutationApplicability::NoGeneratedMutants,
+            })
+            .events()
+            .expect("the mutation applicability evidence must compose");
             let task = events.first().expect("the mutation task event must exist");
-            let summary = events
-                .last()
-                .expect("the mutation summary event must exist");
+            let summary = events.last().expect("the mutation summary must exist");
+            let expected = "{\"candidate_count\":0,\"reason\":\"no_generated_mutants\",\
+                \"status\":\"not_applicable\"}";
 
-            let observed = (field(task, "mutation_evidence"), field(summary, "tasks"));
-
+            assert_eq!(field(task, "mutation_applicability"), expected);
+            assert_eq!(field(task, "state"), "\"not_applicable\"");
+            assert_eq!(field(summary, "verdict"), "\"not_applicable\"");
             assert_eq!(
-                observed,
-                (
-                    "{\"caught\":{\"count\":0,\"items\":[]},\"unviable\":{\
-                     \"count\":0,\"items\":[]}}"
-                        .to_owned(),
-                    "[{\"mutation_evidence\":{\"caught\":{\"count\":0,\"items\":[]},\
-                     \"unviable\":{\"count\":0,\"items\":[]}},\"state\":\"passed\",\
+                field(summary, "tasks"),
+                format!(
+                    "[{{\"mutation_applicability\":{expected},\"state\":\"not_applicable\",\
                      \"task_id\":\"model::double#mutation-unit\",\
-                     \"task_kind\":\"mutation-unit\"}]"
-                        .to_owned(),
+                     \"task_kind\":\"mutation-unit\"}}]"
                 )
+            );
+        }
+
+        #[test]
+        fn v9_projects_no_generated_mutants_to_its_frozen_empty_verdict() {
+            let run = mutation_run_with(TerminalState::NotApplicable {
+                reason: MutationApplicability::NoGeneratedMutants,
+            })
+            .with_schema_version_for_test(SchemaVersion::V9);
+            let rendered = run
+                .render()
+                .expect("the complete legacy JSONL document must render");
+            let events = run
+                .events()
+                .expect("the legacy mutation applicability projection must compose");
+            let task = events.first().expect("the mutation task event must exist");
+            let summary = events.last().expect("the mutation summary must exist");
+            let empty_evidence = "{\"caught\":{\"count\":0,\"items\":[]},\"unviable\":{\
+                \"count\":0,\"items\":[]}}";
+
+            assert_eq!(field(task, "schema_version"), "9");
+            assert_eq!(field(task, "state"), "\"passed\"");
+            assert_eq!(
+                field(task, "observation"),
+                "{\"stderr\":{\"retained\":\"\",\"total_bytes\":0,\"truncated\":false},\
+                 \"stdout\":{\"retained\":\"\",\"total_bytes\":0,\"truncated\":false}}"
+            );
+            assert_eq!(field(task, "mutation_evidence"), empty_evidence);
+            assert_eq!(field(summary, "verdict"), "\"passed\"");
+            assert_eq!(
+                field(summary, "tasks"),
+                format!(
+                    "[{{\"mutation_evidence\":{empty_evidence},\"state\":\"passed\",\
+                     \"task_id\":\"model::double#mutation-unit\",\
+                     \"task_kind\":\"mutation-unit\"}}]"
+                )
+            );
+            let applicability =
+                Key::parse("mutation_applicability").expect("the applicability key must parse");
+            assert_eq!(task.object().get(&applicability), None);
+            assert!(!field(summary, "tasks").contains("mutation_applicability"));
+            assert_eq!(
+                (
+                    rendered.len(),
+                    Digest::of_bytes(rendered.as_bytes()).to_string()
+                ),
+                (2302, "0dfa456358c032555b225bb6b0b96685".to_owned()),
+                "the complete canonical schema-V9 JSONL bytes must stay frozen"
             );
         }
 
@@ -7158,6 +7371,17 @@ mod tests {
             );
             assert!(failure.pointer("/tools/0/version").is_some());
             assert!(failure.pointer("/remedy").is_some());
+        }
+
+        pub(in crate::evidence) fn exercise_mutation_evidence_variants() {
+            propagates_a_task_claim_composition_refusal();
+            mutation_verdict_evidence_is_identical_in_task_and_summary();
+            mutation_failure_retains_gating_and_non_gating_evidence();
+        }
+
+        #[test]
+        fn public_events_exercise_every_private_planless_failure_shape() {
+            super::render::exercise_planless_failure_variants();
         }
 
         #[test]
@@ -7658,7 +7882,7 @@ mod proptests {
             Run::selected(
                 selection,
                 options(),
-                RunSummary::new(snapshot('a'), Mode::Test, Vec::new())
+                RunSummary::from_outcomes(snapshot('a'), Mode::Test, Vec::new())
                     .expect("the generated summary must build"),
             )
         }
@@ -7760,7 +7984,8 @@ mod proptests {
     )]
     mod events {
         use super::super::tests::{
-            contracts, key, options, snapshot, target, task, task_with_owner,
+            contracts, events::exercise_mutation_evidence_variants, key, options,
+            render::exercise_planless_failure_variants, snapshot, target, task, task_with_owner,
         };
         use crate::cli::Mode;
         use crate::evidence::{Error, Run, SchemaVersion, coverage_claim};
@@ -7769,7 +7994,7 @@ mod proptests {
         use crate::model::function::{Owner, TypePath};
         use crate::model::selector::Selector;
         use crate::model::task::{
-            CoverageClaim, Diagnostic, MutationEvidence, Observation, RunSummary, Task,
+            CoverageClaim, Diagnostic, MutationApplicability, Observation, RunSummary, Task,
             TaskFailure, TaskOutcome, TaskScope, TerminalState, Withheld,
         };
         use core::num::NonZeroUsize;
@@ -7780,7 +8005,7 @@ mod proptests {
             Run::new(
                 Selector::parse("HEAD").expect("the fixture selector must parse"),
                 options(),
-                RunSummary::new(snapshot('a'), mode, outcomes)
+                RunSummary::from_outcomes(snapshot('a'), mode, outcomes)
                     .expect("the generated outcomes must record"),
             )
         }
@@ -7803,7 +8028,7 @@ mod proptests {
             }
         }
 
-        /// One mutation task carrying a complete empty evidence partition.
+        /// One mutation task whose exact projection generated no candidate.
         fn mutation_outcome() -> TaskOutcome {
             let function = key("mutated");
             TaskOutcome {
@@ -7814,9 +8039,8 @@ mod proptests {
                     },
                 )
                 .expect("the mutation scope must build"),
-                state: TerminalState::Passed {
-                    observation: Observation::blank()
-                        .with_mutation_evidence(MutationEvidence::new(Vec::new(), Vec::new())),
+                state: TerminalState::NotApplicable {
+                    reason: MutationApplicability::NoGeneratedMutants,
                 },
             }
         }
@@ -7914,6 +8138,8 @@ mod proptests {
 
             #[test]
             fn renders_every_schema_and_terminal_state(detail in "[a-z]{1,24}") {
+                exercise_planless_failure_variants();
+                exercise_mutation_evidence_variants();
                 let versions = [
                     SchemaVersion::V1,
                     SchemaVersion::V2,
@@ -7924,6 +8150,7 @@ mod proptests {
                     SchemaVersion::V7,
                     SchemaVersion::V8,
                     SchemaVersion::V9,
+                    SchemaVersion::V10,
                 ];
                 for version in versions {
                     let outcomes = vec![
@@ -7982,10 +8209,14 @@ mod proptests {
                             | SchemaVersion::V7
                             | SchemaVersion::V8
                             | SchemaVersion::V9
+                            | SchemaVersion::V10
                     );
                     let structured = matches!(
                         version,
-                        SchemaVersion::V7 | SchemaVersion::V8 | SchemaVersion::V9
+                        SchemaVersion::V7
+                            | SchemaVersion::V8
+                            | SchemaVersion::V9
+                            | SchemaVersion::V10
                     );
 
                     for failure in [failed, refused] {
@@ -8012,6 +8243,21 @@ mod proptests {
                     prop_assert!(rendered.contains("\"state\":\"failed\""));
                     prop_assert!(rendered.contains("\"state\":\"refused\""));
                     prop_assert!(rendered.contains("\"state\":\"cancelled\""));
+
+                    let mutation = run(Mode::Mutation, vec![mutation_outcome()])
+                        .with_schema_version_for_test(version)
+                        .render()
+                        .expect("every mutation-applicability schema must compose");
+                    if version == SchemaVersion::V10 {
+                        prop_assert!(mutation.contains("\"state\":\"not_applicable\""));
+                        prop_assert!(mutation.contains("\"verdict\":\"not_applicable\""));
+                        prop_assert!(mutation.contains("\"mutation_applicability\""));
+                    } else {
+                        prop_assert!(mutation.contains("\"state\":\"passed\""));
+                        prop_assert!(mutation.contains("\"verdict\":\"passed\""));
+                        prop_assert!(mutation.contains("\"mutation_evidence\""));
+                        prop_assert!(!mutation.contains("\"mutation_applicability\""));
+                    }
                 }
 
                 let coverage = run(Mode::Coverage, vec![coverage_outcome()])
@@ -8021,7 +8267,8 @@ mod proptests {
                     .render()
                     .expect("the generated mutation evidence must compose");
                 prop_assert!(coverage.contains("\"coverage_claim\""));
-                prop_assert!(mutation.contains("\"mutation_evidence\""));
+                prop_assert!(mutation.contains("\"mutation_applicability\""));
+                prop_assert!(mutation.contains("\"reason\":\"no_generated_mutants\""));
 
                 let mut calls: u8 = 0;
                 let mut refuse_summary = |claim| {
@@ -8057,6 +8304,7 @@ mod proptests {
         const VERSION_7: u64 = 7;
         const VERSION_8: u64 = 8;
         const VERSION_9: u64 = 9;
+        const VERSION_10: u64 = 10;
 
         proptest! {
             #[test]
@@ -8071,6 +8319,7 @@ mod proptests {
                     Just((SchemaVersion::V7, VERSION_7)),
                     Just((SchemaVersion::V8, VERSION_8)),
                     Just((SchemaVersion::V9, VERSION_9)),
+                    Just((SchemaVersion::V10, VERSION_10)),
                 ],
             ) {
                 prop_assert_eq!(version.number(), number);
@@ -8095,6 +8344,7 @@ mod proptests {
                     Just(("7", SchemaVersion::V7)),
                     Just(("8", SchemaVersion::V8)),
                     Just(("9", SchemaVersion::V9)),
+                    Just(("10", SchemaVersion::V10)),
                 ],
             ) {
                 prop_assert_eq!(SchemaVersion::parse(wire), Ok(expected));
@@ -8104,7 +8354,7 @@ mod proptests {
             fn rejects_every_generated_unsupported_wire_number(wire in "[0-9a-z.]{0,8}") {
                 prop_assume!(!matches!(
                     wire.as_str(),
-                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10"
                 ));
                 let expected = Error::UnsupportedSchemaVersion {
                     version: wire.clone(),

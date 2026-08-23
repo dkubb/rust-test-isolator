@@ -179,8 +179,8 @@ impl fmt::Display for InputStability {
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ExitStatus {
-    /// Every required task passed and the recorded inputs stayed
-    /// stable.
+    /// Every required task was satisfied, or no task was selected,
+    /// and the recorded inputs stayed stable.
     Success,
     /// The invocation failed in one broad class.
     Failed(FailureClass),
@@ -200,19 +200,22 @@ impl ExitStatus {
     /// The exit status one aggregate verdict and one postflight
     /// stability outcome determine (IDEA Sections 5.4 and 5.8).
     ///
-    /// Exit zero requires both that every required task passed and
-    /// that the recorded inputs stayed stable, so drift decides the
-    /// status whatever the tasks concluded: evidence about bytes that
-    /// changed underneath the invocation supports no claim. An empty
-    /// selection performed no function verification and therefore
-    /// exits zero when the inputs stayed stable.
+    /// Exit zero requires that every required task passed or was proven
+    /// inapplicable to mutation generation and that the recorded inputs
+    /// stayed stable, so drift decides the status whatever the tasks
+    /// concluded: evidence about bytes that changed underneath the
+    /// invocation supports no claim. An empty selection performed no
+    /// function verification and therefore exits zero when the inputs
+    /// stayed stable.
     #[inline]
     #[must_use]
     pub const fn of(verdict: AggregateVerdict, stability: InputStability) -> Self {
         match stability {
             InputStability::Drifted => Self::Failed(FailureClass::Repository),
             InputStability::Stable => match verdict {
-                AggregateVerdict::Passed | AggregateVerdict::EmptySelection => Self::Success,
+                AggregateVerdict::Passed
+                | AggregateVerdict::EmptySelection
+                | AggregateVerdict::NotApplicable => Self::Success,
                 AggregateVerdict::Failed => Self::Failed(FailureClass::Verification),
             },
         }
@@ -354,7 +357,7 @@ mod tests {
     }
 
     /// The `ExitStatus::of` contract.
-    mod exit_status_of {
+    mod of {
         use crate::failure::{ExitStatus, FailureClass, InputStability};
         use crate::model::task::AggregateVerdict;
 
@@ -370,6 +373,14 @@ mod tests {
         fn a_stable_empty_selection_exits_zero() {
             assert_eq!(
                 ExitStatus::of(AggregateVerdict::EmptySelection, InputStability::Stable),
+                ExitStatus::Success
+            );
+        }
+
+        #[test]
+        fn a_stable_not_applicable_mutation_run_exits_zero() {
+            assert_eq!(
+                ExitStatus::of(AggregateVerdict::NotApplicable, InputStability::Stable),
                 ExitStatus::Success
             );
         }
@@ -399,6 +410,14 @@ mod tests {
         }
 
         #[test]
+        fn drift_makes_not_applicable_a_repository_failure() {
+            assert_eq!(
+                ExitStatus::of(AggregateVerdict::NotApplicable, InputStability::Drifted),
+                ExitStatus::Failed(FailureClass::Repository)
+            );
+        }
+
+        #[test]
         fn drift_decides_over_a_failing_verdict() {
             assert_eq!(
                 ExitStatus::of(AggregateVerdict::Failed, InputStability::Drifted),
@@ -414,6 +433,58 @@ mod tests {
                     .all(|class| ExitStatus::Failed(class).code() != 0)
             );
             assert_eq!(ExitStatus::Success.code(), 0);
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::inline_modules,
+    reason = "the compact property contract stays beside the failure projection it verifies"
+)]
+mod proptests {
+    #[expect(
+        clippy::inline_modules,
+        reason = "the single property contract remains nested under its exact function name"
+    )]
+    mod of {
+        use crate::failure::{ExitStatus, FailureClass, InputStability};
+        use crate::model::task::AggregateVerdict;
+        use proptest::prelude::*;
+
+        const CASE_COUNT: usize = 8;
+
+        proptest! {
+            #[test]
+            fn maps_every_verdict_and_stability_for_every_generated_rotation(
+                rotate in 0..CASE_COUNT
+            ) {
+                let verdicts = [
+                    AggregateVerdict::Passed,
+                    AggregateVerdict::EmptySelection,
+                    AggregateVerdict::NotApplicable,
+                    AggregateVerdict::Failed,
+                ];
+                let stabilities = [InputStability::Stable, InputStability::Drifted];
+                let mut cases = verdicts
+                    .into_iter()
+                    .flat_map(|verdict| {
+                        stabilities.into_iter().map(move |stability| (verdict, stability))
+                    })
+                    .collect::<Vec<_>>();
+                cases.rotate_left(rotate);
+
+                for (verdict, stability) in cases {
+                    let found = ExitStatus::of(verdict, stability);
+                    if stability == InputStability::Drifted {
+                        prop_assert_eq!(found, ExitStatus::Failed(FailureClass::Repository));
+                    } else if verdict == AggregateVerdict::Failed {
+                        prop_assert_eq!(found, ExitStatus::Failed(FailureClass::Verification));
+                    } else {
+                        prop_assert_eq!(found, ExitStatus::Success);
+                    }
+                }
+            }
         }
     }
 }

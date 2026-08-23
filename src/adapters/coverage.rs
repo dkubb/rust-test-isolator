@@ -3303,7 +3303,7 @@ mod tests {
             assert!(
                 outcomes
                     .iter()
-                    .all(|outcome| outcome.state.coverage_claim().is_some()),
+                    .all(|outcome| outcome.state.terminal_coverage_claim().is_some()),
                 "every passing coverage observation must retain its claim"
             );
             assert_eq!(reports.len(), 2);

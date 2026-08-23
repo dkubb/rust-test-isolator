@@ -21,9 +21,9 @@ use crate::model::function::{FunctionKey, Identifier, PackageName, TargetFunctio
 use crate::model::mutation::MutationCandidate;
 use crate::model::repository::{AbsolutePath, BuildConfiguration, ObjectId, RepositoryPath};
 use crate::model::task::{
-    Diagnostic, ExternalCommand, FailedExit, MutationEvidence, MutationFailure,
-    MutationFailureKind, MutationFailures, Observation, SourceLocation, SourcePosition, Task,
-    TaskFailure, TaskId, TaskOutcome, TaskScope, TerminalState, Withheld,
+    Diagnostic, ExternalCommand, FailedExit, MutationApplicability, MutationEvidence,
+    MutationFailure, MutationFailureKind, MutationFailures, Observation, SourceLocation,
+    SourcePosition, Task, TaskFailure, TaskId, TaskOutcome, TaskScope, TerminalState, Withheld,
 };
 use crate::plan::{MutationPlan, task_root_name};
 #[cfg(test)]
@@ -38,6 +38,7 @@ use crate::process::{
 use crate::scheduler::{RunnerFailure, TaskRunner, run_all_with_cancellation};
 use core::error;
 use core::fmt;
+use core::iter::once;
 use core::mem;
 use core::num::NonZeroU64;
 use serde::{Deserialize, Deserializer};
@@ -978,12 +979,23 @@ impl AttributedListing {
     }
 }
 
-/// One attributed candidate set proven exact by a second listing.
+/// One attributed candidate set proven exact by its complete listing evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
     attributed: AttributedListing,
-    proof: Listing,
-    regex: String,
+    proof: SelectionProof,
+}
+
+/// The closed proof for a global mutation candidate selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SelectionProof {
+    /// The complete initial listing attributed no candidate to any target.
+    Empty,
+    /// A second exact listing reproduced every attributed candidate.
+    Exact {
+        listing: Box<Listing>,
+        regex: String,
+    },
 }
 
 impl Selection {
@@ -994,18 +1006,24 @@ impl Selection {
         &self.attributed
     }
 
-    /// The second listing that proved the selection exact.
+    /// The second listing that proved a non-empty selection exact.
     #[inline]
     #[must_use]
-    pub const fn proof(&self) -> &Listing {
-        &self.proof
+    pub const fn global_proof(&self) -> Option<&Listing> {
+        match &self.proof {
+            SelectionProof::Empty => None,
+            SelectionProof::Exact { listing, .. } => Some(listing),
+        }
     }
 
     /// The anchored expression accepted by the second listing.
     #[inline]
     #[must_use]
-    pub fn regex(&self) -> &str {
-        &self.regex
+    pub fn global_regex(&self) -> Option<&str> {
+        match &self.proof {
+            SelectionProof::Empty => None,
+            SelectionProof::Exact { regex, .. } => Some(regex),
+        }
     }
 }
 
@@ -1104,17 +1122,14 @@ impl TargetSelections {
 
     /// Requires one executor to own every retained listing artifact.
     pub(crate) fn require_executor(&self, executor: &ProcessArtifactExecutor) -> Result<(), Error> {
-        let source = [
-            self.source.attributed().listing().artifact(),
-            self.source.proof().artifact(),
-        ];
+        let source = once(self.source.attributed().listing().artifact())
+            .chain(self.source.global_proof().map(Listing::artifact));
         let proofs = self
             .targets
             .iter()
             .filter_map(TargetSelection::proof)
             .map(Listing::artifact);
         if let Some(artifact) = source
-            .into_iter()
             .chain(proofs)
             .find(|artifact| !executor.owns(artifact.path()))
         {
@@ -1144,7 +1159,9 @@ impl TargetSelections {
                     initial_directory.display()
                 ),
             })?;
-        require_listing_workspace("global", self.source.proof(), initial_directory)?;
+        if let Some(proof) = self.source.global_proof() {
+            require_listing_workspace("global", proof, initial_directory)?;
+        }
         for (index, target) in self.targets.iter().enumerate() {
             if let Some(proof) = target.proof() {
                 require_listing_workspace(&format!("target-{index}"), proof, initial_directory)?;
@@ -1323,21 +1340,24 @@ impl TaskReport {
     #[inline]
     #[must_use]
     pub(crate) fn human(&self) -> String {
-        let execution = match &self.execution {
-            ReportExecution::Empty => {
-                "rust-test-isolator: mutation selection empty; no child started".to_owned()
-            }
-            ReportExecution::Completed {
-                command,
-                path,
-                total_bytes,
-                ..
-            } => format!(
-                "rust-test-isolator: mutation command {command}\n\
-                 rust-test-isolator: mutation outcomes {} ({total_bytes} bytes)",
-                path.display()
-            ),
+        let ReportExecution::Completed {
+            command,
+            path,
+            total_bytes,
+            ..
+        } = &self.execution
+        else {
+            return format!(
+                "rust-test-isolator: mutation task {}\n\
+                 rust-test-isolator: mutation not applicable: no generated mutants; no child started\n",
+                self.task
+            );
         };
+        let execution = format!(
+            "rust-test-isolator: mutation command {command}\n\
+             rust-test-isolator: mutation outcomes {} ({total_bytes} bytes)",
+            path.display()
+        );
         let (caught, missed, timed_out, unaccounted, unviable) = self.report.counts();
         let findings = [
             ("surviving", self.report.missed()),
@@ -1428,16 +1448,20 @@ impl Analysis {
     #[inline]
     #[must_use]
     pub(crate) fn terminal(&self) -> TerminalState {
+        let AnalysisEvidence::Completed {
+            execution,
+            accounted,
+            ..
+        } = &self.evidence
+        else {
+            return TerminalState::NotApplicable {
+                reason: MutationApplicability::NoGeneratedMutants,
+            };
+        };
         let evidence =
             MutationEvidence::new(self.report.caught.clone(), self.report.unviable.clone());
-        let (raw_observation, failures) = match &self.evidence {
-            AnalysisEvidence::Empty { execution } => (execution.observation(), None),
-            AnalysisEvidence::Completed {
-                execution,
-                accounted,
-                ..
-            } => (execution.observation(), gating_failures(accounted)),
-        };
+        let raw_observation = execution.observation();
+        let failures = gating_failures(accounted);
         let observation = raw_observation.with_mutation_evidence(evidence);
         match failures {
             None => TerminalState::Passed { observation },
@@ -2343,6 +2367,9 @@ fn acquire_selections_with_cancellation(
 ) -> Result<TargetSelections, Error> {
     let listing = list_with_cancellation(executor, directory, configuration, cancellation)?;
     let attributed = attribute(listing, targets, snapshot)?;
+    if targets.is_empty() {
+        return Err(attributed.listing().refusal(Error::EmptySelection));
+    }
     let selection = prove_selection_with_cancellation(
         executor,
         directory,
@@ -2404,6 +2431,12 @@ fn prove_selection_with_cancellation(
         .candidates()
         .map(|(_target, candidate)| candidate.name())
         .collect::<Vec<_>>();
+    if names.is_empty() {
+        return Ok(Selection {
+            attributed,
+            proof: SelectionProof::Empty,
+        });
+    }
     let regex = exact_regex(&names).map_err(|source| attributed.listing().refusal(source))?;
     let files = attributed
         .candidates()
@@ -2451,8 +2484,10 @@ fn prove_selection_with_cancellation(
     }
     Ok(Selection {
         attributed,
-        proof,
-        regex,
+        proof: SelectionProof::Exact {
+            listing: Box::new(proof),
+            regex,
+        },
     })
 }
 
@@ -2507,16 +2542,22 @@ fn prove_targets_with_cancellation(
     let mut requested = BTreeSet::new();
     for target in targets {
         if !requested.insert(target.key()) {
-            return Err(source.proof().refusal(Error::DuplicateTarget {
-                qualified: target.key().qualified(),
-            }));
+            return Err(source
+                .global_proof()
+                .unwrap_or_else(|| source.attributed().listing())
+                .refusal(Error::DuplicateTarget {
+                    qualified: target.key().qualified(),
+                }));
         }
     }
     for (target, _candidate) in source.attributed().candidates() {
         if !requested.contains(target) {
-            return Err(source.proof().refusal(Error::UnrequestedTarget {
-                qualified: target.qualified(),
-            }));
+            return Err(source
+                .global_proof()
+                .unwrap_or_else(|| source.attributed().listing())
+                .refusal(Error::UnrequestedTarget {
+                    qualified: target.qualified(),
+                }));
         }
     }
     let mut proven = Vec::with_capacity(targets.len());
@@ -4099,7 +4140,7 @@ mod tests {
         }
     }
 
-    fn artifact_executor(limit: u64) -> (TempDir, ProcessArtifactExecutor) {
+    pub(super) fn artifact_executor(limit: u64) -> (TempDir, ProcessArtifactExecutor) {
         let owned = tempdir().expect("the owned root must build");
         #[cfg(unix)]
         fs::set_permissions(owned.path(), fs::Permissions::from_mode(0o700))
@@ -5156,7 +5197,7 @@ mod tests {
         format!("[{candidate},{candidate}]")
     }
 
-    fn empty_attributed() -> AttributedListing {
+    pub(super) fn empty_attributed() -> AttributedListing {
         empty_attributed_on(Path::new("/workspace"))
     }
 
@@ -5182,7 +5223,7 @@ mod tests {
         .expect("the global selection must prove")
     }
 
-    fn selections(targets: &[TargetFunction]) -> TargetSelections {
+    pub(super) fn selections(targets: &[TargetFunction]) -> TargetSelections {
         prove_targets(
             &Fake::new(ATTRIBUTION_JSON),
             Path::new("/workspace"),
@@ -5232,7 +5273,7 @@ mod tests {
         clippy::panic,
         reason = "acquisition tests reject every unexpected completed-evidence variant"
     )]
-    mod acquire_selections {
+    pub(super) mod acquire_selections {
         use super::{
             ATTRIBUTION_JSON, Captured, Fake, MutationError, execution_request_at, target,
             target_with_span, tree,
@@ -5240,12 +5281,13 @@ mod tests {
         use crate::git::blob::TreeSources;
         use crate::model::task::FailedExit;
         use crate::process::{
-            ArtifactCause, Cancellation, ChildRequest, Error as ProcessError, StdoutCapture,
+            ArtifactCause, ArtifactRequest, Cancellation, ChildRequest, Error as ProcessError,
+            StdoutCapture,
         };
         use core::num::NonZeroU8;
         use std::env;
         use std::fs;
-        use std::path::Path;
+        use std::path::{Path, PathBuf};
         use tempfile::tempdir;
 
         #[test]
@@ -5400,12 +5442,22 @@ mod tests {
                 &super::configuration(),
             );
 
-            assert!(matches!(
-                result,
-                Err(MutationError::CompletedListing { failure })
-                    if failure.kind() == super::super::ListingKind::Initial
-                        && matches!(failure.source(), MutationError::EmptySelection)
-            ));
+            let selections = result
+                .expect("the complete initial listing proves the target generated no mutants");
+            assert_eq!(
+                selections
+                    .workspace()
+                    .expect("the initial request must prove the workspace")
+                    .relative()
+                    .to_string(),
+                "workspace"
+            );
+            assert_eq!(selections.targets().len(), 1);
+            assert!(selections.targets().first().is_some_and(|selection| {
+                selection.names().is_empty()
+                    && selection.proof().is_none()
+                    && selection.regex().is_none()
+            }));
             let requests = executor.requests.borrow();
             assert_eq!(requests.len(), 1);
             assert_eq!(
@@ -5434,6 +5486,29 @@ mod tests {
         }
 
         #[test]
+        fn binds_an_empty_selection_refusal_to_the_initial_listing() {
+            let selection = super::super::prove_selection_with(
+                &Fake::new("[]"),
+                Path::new("/workspace"),
+                super::empty_attributed(),
+                &super::configuration(),
+            )
+            .expect("the empty initial listing must prove candidate absence");
+
+            let error = selection
+                .global_proof()
+                .unwrap_or_else(|| selection.attributed().listing())
+                .refusal(MutationError::EmptySelection);
+
+            assert!(matches!(
+                error,
+                MutationError::CompletedListing { failure }
+                    if failure.kind() == super::super::ListingKind::Initial
+                        && matches!(failure.source(), MutationError::EmptySelection)
+            ));
+        }
+
+        #[test]
         fn stops_after_the_initial_listing_has_no_requested_candidates() {
             let git = Captured;
             let snapshot = TreeSources::new(&git, tree(), tree());
@@ -5454,6 +5529,103 @@ mod tests {
                         && matches!(failure.source(), MutationError::EmptySelection)
             ));
             assert_eq!(executor.requests.borrow().len(), 1);
+        }
+
+        fn set_listing_directory(listing: &mut super::super::Listing, directory: PathBuf) {
+            let request = listing.request().clone();
+            let mut child = request.child().clone();
+            child.directory = directory;
+            listing.request =
+                ArtifactRequest::new(child, request.stdout().clone(), request.limit());
+        }
+
+        fn workspace_with_initial_directory(directory: PathBuf) -> Result<(), MutationError> {
+            let mut selections = super::selections(&[target("double_until")]);
+            set_listing_directory(&mut selections.source.attributed.listing, directory);
+
+            selections.workspace().map(|_| ())
+        }
+
+        #[test]
+        fn refuses_a_relative_initial_listing_directory() {
+            let error = workspace_with_initial_directory(PathBuf::from("workspace"))
+                .expect_err("the initial workspace must be absolute");
+
+            assert!(matches!(error, MutationError::ArtifactPath { .. }));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn refuses_a_non_utf8_initial_listing_directory() {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt as _;
+
+            let error =
+                workspace_with_initial_directory(PathBuf::from(OsString::from_vec(vec![0xff])))
+                    .expect_err("the initial workspace must be UTF-8");
+
+            assert!(matches!(error, MutationError::ArtifactPath { .. }));
+        }
+
+        #[test]
+        fn accepts_one_workspace_shared_by_every_listing_proof() {
+            let selections = super::selections(&[target("double_until")]);
+
+            let workspace = selections
+                .workspace()
+                .expect("every retained listing uses the same workspace");
+
+            assert_eq!(workspace.relative().to_string(), "workspace");
+        }
+
+        #[test]
+        fn refuses_a_global_listing_from_another_workspace() {
+            let mut selections = super::selections(&[target("double_until")]);
+            let super::super::SelectionProof::Exact { listing, .. } = &mut selections.source.proof
+            else {
+                panic!("the fixture global proof must be exact");
+            };
+            set_listing_directory(listing, PathBuf::from("/other"));
+
+            let error = selections
+                .workspace()
+                .expect_err("the global proof must share the initial workspace");
+
+            assert!(matches!(error, MutationError::ArtifactPath { .. }));
+        }
+
+        #[test]
+        fn refuses_a_target_listing_from_another_workspace() {
+            let mut selections = super::selections(&[target("double_until")]);
+            let super::super::TargetProof::Exact { listing, .. } = &mut selections
+                .targets
+                .first_mut()
+                .expect("the fixture target selection must exist")
+                .proof
+            else {
+                panic!("the fixture target proof must be exact");
+            };
+            set_listing_directory(listing, PathBuf::from("/other"));
+
+            let error = selections
+                .workspace()
+                .expect_err("the target proof must share the initial workspace");
+
+            assert!(matches!(error, MutationError::ArtifactPath { .. }));
+        }
+
+        pub(in crate::adapters::mutation) fn exercise_workspace_and_empty_acquisition() {
+            starts_no_projection_child_for_an_empty_listing();
+            stops_after_the_initial_listing_has_no_requested_candidates();
+            stops_when_the_initial_candidate_claims_a_different_target_span();
+            stops_at_the_first_failed_listing_and_retains_exact_artifacts();
+            cancellation_short_circuits_each_ordered_listing_without_parsing();
+            refuses_a_relative_initial_listing_directory();
+            #[cfg(unix)]
+            refuses_a_non_utf8_initial_listing_directory();
+            accepts_one_workspace_shared_by_every_listing_proof();
+            refuses_a_global_listing_from_another_workspace();
+            refuses_a_target_listing_from_another_workspace();
         }
 
         #[test]
@@ -6078,26 +6250,28 @@ mod tests {
                 .expect("the second listing must prove the selection");
 
             assert_eq!(
-                selection.regex(),
-                "^(?:alpha/src/lib\\.rs:2:5: replace double_until \\-> u64 with 0)$"
+                selection.global_regex(),
+                Some("^(?:alpha/src/lib\\.rs:2:5: replace double_until \\-> u64 with 0)$")
             );
+            let proof = selection
+                .global_proof()
+                .expect("a non-empty selection has a proof");
             assert_eq!(
-                selection.proof().request().child().rendered(),
+                proof.request().child().rendered(),
                 format!(
                     "cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --workspace --list --json --file alpha/src/lib.rs --re {}",
-                    selection.regex()
+                    selection
+                        .global_regex()
+                        .expect("a non-empty selection has a regex")
                 )
             );
             assert_eq!(
-                selection.proof().artifact().path().relative().to_string(),
+                proof.artifact().path().relative().to_string(),
                 "mutation/listings/global.json"
             );
-            assert_eq!(
-                selection.proof().artifact().path(),
-                selection.proof().request().stdout()
-            );
+            assert_eq!(proof.artifact().path(), proof.request().stdout());
             assert_eq!(selection.attributed().candidates().len(), 1);
-            assert_eq!(selection.proof().candidates().len(), 1);
+            assert_eq!(proof.candidates().len(), 1);
         }
 
         #[test]
@@ -6130,17 +6304,16 @@ mod tests {
         }
 
         #[test]
-        fn refuses_an_empty_global_selection() {
+        fn proves_an_empty_global_selection_without_a_child() {
             let executor = Fake::new("[]");
             let attributed = empty_attributed();
-            let expected_request = attributed.listing().request().clone();
-            let expected_result = Arc::clone(&attributed.listing().completed);
 
-            let error = prove_selection(&executor, Path::new("/workspace"), attributed)
-                .expect_err("an empty selection must refuse before a global child");
-            let source = completed_initial_source(&error, &expected_request, &expected_result);
+            let selection = prove_selection(&executor, Path::new("/workspace"), attributed)
+                .expect("the complete initial listing proves no candidates were generated");
 
-            assert_eq!(source, &MutationError::EmptySelection);
+            assert!(selection.global_proof().is_none());
+            assert!(selection.global_regex().is_none());
+            assert!(selection.attributed().candidates().next().is_none());
             assert!(executor.requests.borrow().is_empty());
         }
 
@@ -6191,11 +6364,12 @@ mod tests {
         }
     }
 
-    mod prove_targets {
+    pub(super) mod prove_targets {
         use super::{
-            ATTRIBUTION_JSON, Fake, JSON, MutationError, RefusingFake, completed_global_source,
-            prove_targets, selection, target, tree,
+            ATTRIBUTION_JSON, Fake, JSON, MutationError, RefusingFake, attributed,
+            completed_initial_source, prove_targets, selection, target, tree,
         };
+        use crate::adapters::mutation::{Selection, SelectionProof};
         use crate::process::Error as ProcessError;
         use std::path::Path;
         use std::sync::Arc;
@@ -6267,9 +6441,12 @@ mod tests {
         fn refuses_a_duplicate_target() {
             let executor = Fake::new(ATTRIBUTION_JSON);
             let duplicate = target("double_until");
-            let selection = selection();
-            let expected_request = selection.proof().request().clone();
-            let expected_result = Arc::clone(&selection.proof().completed);
+            let selection = Selection {
+                attributed: attributed(),
+                proof: SelectionProof::Empty,
+            };
+            let expected_request = selection.attributed().listing().request().clone();
+            let expected_result = Arc::clone(&selection.attributed().listing().completed);
 
             let error = prove_targets(
                 &executor,
@@ -6278,7 +6455,7 @@ mod tests {
                 &[duplicate.clone(), duplicate],
             )
             .expect_err("a duplicate requested target must refuse");
-            let source = completed_global_source(&error, &expected_request, &expected_result);
+            let source = completed_initial_source(&error, &expected_request, &expected_result);
 
             assert_eq!(
                 source,
@@ -6293,13 +6470,16 @@ mod tests {
         fn refuses_a_candidate_outside_the_requested_targets() {
             let executor = Fake::new(ATTRIBUTION_JSON);
             let requested = target("untouched");
-            let selection = selection();
-            let expected_request = selection.proof().request().clone();
-            let expected_result = Arc::clone(&selection.proof().completed);
+            let selection = Selection {
+                attributed: attributed(),
+                proof: SelectionProof::Empty,
+            };
+            let expected_request = selection.attributed().listing().request().clone();
+            let expected_result = Arc::clone(&selection.attributed().listing().completed);
 
             let error = prove_targets(&executor, Path::new("/workspace"), selection, &[requested])
                 .expect_err("a candidate outside the requested targets must refuse");
-            let source = completed_global_source(&error, &expected_request, &expected_result);
+            let source = completed_initial_source(&error, &expected_request, &expected_result);
 
             assert_eq!(
                 source,
@@ -6308,6 +6488,11 @@ mod tests {
                 }
             );
             assert!(executor.requests.borrow().is_empty());
+        }
+
+        pub(in crate::adapters::mutation) fn exercise_empty_global_proof_refusals() {
+            refuses_a_duplicate_target();
+            refuses_a_candidate_outside_the_requested_targets();
         }
 
         #[test]
@@ -6377,12 +6562,86 @@ mod tests {
         }
     }
 
-    mod plan_mutation {
+    pub(super) mod global_proof {
+        use super::{empty_attributed, selection};
+        use crate::adapters::mutation::{Selection, SelectionProof};
+
+        pub(in crate::adapters::mutation) fn exercise(reverse: bool) {
+            let exact = selection();
+            let empty = Selection {
+                attributed: empty_attributed(),
+                proof: SelectionProof::Empty,
+            };
+            let mut cases = [(&exact, true), (&empty, false)];
+            if reverse {
+                cases.reverse();
+            }
+            for (selection, expected) in cases {
+                assert_eq!(selection.global_proof().is_some(), expected);
+            }
+        }
+
+        #[test]
+        fn distinguishes_exact_and_empty_global_proofs() {
+            exercise(false);
+        }
+    }
+
+    pub(super) mod global_regex {
+        use super::{empty_attributed, selection};
+        use crate::adapters::mutation::{Selection, SelectionProof};
+
+        pub(in crate::adapters::mutation) fn exercise(reverse: bool) {
+            let exact = selection();
+            let empty = Selection {
+                attributed: empty_attributed(),
+                proof: SelectionProof::Empty,
+            };
+            let mut cases = [(&exact, true), (&empty, false)];
+            if reverse {
+                cases.reverse();
+            }
+            for (selection, expected) in cases {
+                assert_eq!(selection.global_regex().is_some(), expected);
+            }
+        }
+
+        #[test]
+        fn distinguishes_exact_and_empty_global_regexes() {
+            exercise(false);
+        }
+    }
+
+    #[cfg(unix)]
+    mod terminal {
+        #[test]
+        fn projects_every_sealed_analysis_disposition() {
+            super::plan_mutation::exercise_terminal(false);
+        }
+    }
+
+    #[cfg(unix)]
+    mod human {
+        #[test]
+        fn renders_empty_and_completed_reports() {
+            super::plan_mutation::exercise_human(false);
+        }
+    }
+
+    #[cfg(unix)]
+    mod require_executor {
+        #[test]
+        fn accepts_its_owner_and_refuses_every_foreign_listing() {
+            super::plan_mutation::exercise_require_executor();
+        }
+    }
+
+    pub(super) mod plan_mutation {
         use super::super::{
             AccountedOutcome, AccountedOutcomes, AccountedSummary, AnalysisEvidence, ClassReport,
-            ExecutionCancellation, Listing, MutationRunner, Outcomes, TargetProof, TargetSelection,
-            TargetSelections, cancelled_terminal, empty_execution, judge, observed_error,
-            retain_analysis, run_mutation_task, take_analyses,
+            ExecutionCancellation, Listing, MutationRunner, Outcomes, SelectionProof, TargetProof,
+            TargetSelection, TargetSelections, cancelled_terminal, empty_execution, judge,
+            observed_error, retain_analysis, run_mutation_task, take_analyses,
         };
         use super::{
             Execution, MutationError, ONE_OUTCOME, OUTCOMES, OutcomeSummary, account,
@@ -6412,8 +6671,9 @@ mod tests {
         };
         use crate::model::selector::Selector;
         use crate::model::task::{
-            Capture, Diagnostic, ExternalCommand, FailedExit, JobLimit, MutationFailureKind,
-            Observation, Task, TaskDiscriminator, TaskFailure, TaskId, TerminalState, Withheld,
+            AggregateVerdict, Capture, Diagnostic, ExternalCommand, FailedExit, JobLimit,
+            MutationApplicability, MutationFailureKind, Observation, RunSummary, Task,
+            TaskDiscriminator, TaskFailure, TaskId, TaskOutcome, TerminalState, Withheld,
         };
         use crate::pipeline::{mutation_dispatch, summarize_mutation};
         use crate::plan::{MutationPlan, plan_default, task_root_name};
@@ -6472,6 +6732,15 @@ mod tests {
 
         type AccountingCase = (&'static str, fn(&mut Outcomes), &'static str);
 
+        fn has_one_caught_mutation(outcome: &TaskOutcome) -> bool {
+            outcome
+                .state
+                .terminal_mutation_evidence()
+                .is_some_and(|evidence| {
+                    evidence.caught().len() == 1 && evidence.unviable().is_empty()
+                })
+        }
+
         #[derive(Debug, Clone, Copy)]
         enum ListingBoundary {
             Initial,
@@ -6486,7 +6755,10 @@ mod tests {
         ) {
             let listing = match boundary {
                 ListingBoundary::Initial => &mut selections.source.attributed.listing,
-                ListingBoundary::Global => &mut selections.source.proof,
+                ListingBoundary::Global => match &mut selections.source.proof {
+                    SelectionProof::Empty => return,
+                    SelectionProof::Exact { listing, .. } => listing.as_mut(),
+                },
                 ListingBoundary::Target => selections
                     .targets
                     .iter_mut()
@@ -6708,12 +6980,10 @@ mod tests {
                 .artifact()
                 .path()
                 .clone();
-
             let run = MutationRunner::new(plan, executor)
                 .expect("the listing executor must bind the mutation run")
                 .execute()
                 .expect("the sealed mutation run must complete");
-
             assert_eq!(
                 run.outcomes()
                     .iter()
@@ -6742,11 +7012,7 @@ mod tests {
                     .iter()
                     .all(|outcome| outcome.state.is_passed())
             );
-            assert!(run.outcomes().iter().all(|outcome| {
-                outcome.state.mutation_evidence().is_some_and(|evidence| {
-                    evidence.caught().len() == 1 && evidence.unviable().is_empty()
-                })
-            }));
+            assert!(run.outcomes().iter().all(has_one_caught_mutation));
             let child_runs = fs::read_to_string(workspace.path().join(".cargo/outcome-runs"))
                 .expect("the real child run ledger must remain readable");
             assert_eq!(child_runs.lines().count(), 2);
@@ -7456,8 +7722,7 @@ mod tests {
                 .map(|task| {
                     format!(
                         "rust-test-isolator: mutation task {task}\n\
-                         rust-test-isolator: mutation selection empty; no child started\n\
-                         rust-test-isolator: mutation result caught 0, surviving 0, timed-out 0, unaccounted 0, unviable 0\n"
+                         rust-test-isolator: mutation not applicable: no generated mutants; no child started\n"
                     )
                 })
                 .collect::<Vec<_>>();
@@ -9148,7 +9413,9 @@ fn main() {
             }
 
             fn replace_global(selections: &mut TargetSelections, foreign: OwnedArtifactPath) {
-                selections.source.proof.artifact.path = foreign;
+                if let SelectionProof::Exact { listing, .. } = &mut selections.source.proof {
+                    listing.artifact.path = foreign;
+                }
             }
 
             fn replace_target(selections: &mut TargetSelections, foreign: OwnedArtifactPath) {
@@ -9191,6 +9458,9 @@ fn main() {
                 &super::configuration(),
             )
             .expect("the executor must acquire every listing proof");
+            selections
+                .require_executor(&executor)
+                .expect("the acquiring executor must own every listing artifact");
             let cases: [(&str, ReplaceArtifact); 3] = [
                 ("mutation/listings/initial.json", replace_initial),
                 ("mutation/listings/global.json", replace_global),
@@ -9459,17 +9729,46 @@ fn main() {
             assert_eq!(analysis.task(), task.id());
             assert!(analysis.passed());
             let terminal = analysis.terminal();
-            assert!(matches!(terminal, TerminalState::Passed { .. }));
-            let TerminalState::Passed { observation } = terminal else {
-                return;
-            };
-            let evidence = observation
-                .mutation_evidence()
-                .expect("an explicit empty verdict must retain present evidence");
-            assert!(evidence.caught().is_empty());
-            assert!(evidence.unviable().is_empty());
-            assert_ne!(observation, Observation::blank());
+            assert_eq!(
+                terminal,
+                TerminalState::NotApplicable {
+                    reason: MutationApplicability::NoGeneratedMutants,
+                }
+            );
             assert!(matches!(analysis.evidence, AnalysisEvidence::Empty { .. }));
+            assert_eq!(root_inventory(owned.path()), expected_inventory);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn all_tasks_without_generated_mutants_report_not_applicable() {
+            let targets = vec![target("untouched")];
+            let listing_workspace = cargo_alias_workspace();
+            fs::write(listing_workspace.path().join(".cargo/listing.json"), "[]")
+                .expect("the empty listing fixture must be writable");
+            let (owned, executor) =
+                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+            let plan = mutation_plan_fixture_on(&targets, &executor, listing_workspace.path());
+            let tree = plan.selections().source().attributed().after_tree();
+            let snapshot = mutation_snapshot(listing_workspace.path(), owned.path(), tree);
+            let expected_inventory = listing_root_inventory();
+
+            let run = MutationRunner::new(plan, executor)
+                .expect("the empty listing authority must bind the mutation run")
+                .execute()
+                .expect("the non-applicable mutation run must complete");
+            let outcomes = run.outcomes().to_vec();
+            let summary = RunSummary::from_outcomes(snapshot, Mode::Mutation, outcomes.clone())
+                .expect("the non-applicable outcomes must summarize");
+
+            assert_eq!(outcomes.len(), 2);
+            assert!(outcomes.iter().all(|outcome| matches!(
+                outcome.state,
+                TerminalState::NotApplicable {
+                    reason: MutationApplicability::NoGeneratedMutants,
+                }
+            )));
+            assert_eq!(summary.verdict(), AggregateVerdict::NotApplicable);
             assert_eq!(root_inventory(owned.path()), expected_inventory);
         }
 
@@ -9488,6 +9787,21 @@ fn main() {
                 ChildExecution::Cancelled(ExecutionCancellation::BeforeRequest { task: found })
                     if found == *task.id()
             ));
+        }
+
+        #[test]
+        fn an_empty_execution_has_a_blank_observation() {
+            let targets = vec![target("double_until"), target("untouched")];
+            let plan = mutation_plan_fixture(&targets);
+            let task = plan.plan().tasks().get(2).expect("the empty unit task");
+
+            let result = empty_execution(task.id(), &Cancellation::new());
+            let observation = match result {
+                ChildExecution::Completed(completed) => Some(completed.observation()),
+                ChildExecution::Cancelled(_) => None,
+            };
+
+            assert_eq!(observation, Some(Observation::blank()));
         }
 
         #[cfg(unix)]
@@ -10469,14 +10783,117 @@ fn main() {
 
             assert_eq!(error.class(), FailureClass::Internal);
         }
+
+        #[cfg(unix)]
+        pub(in crate::adapters::mutation) fn exercise_terminal(reverse: bool) {
+            let completed = || {
+                seals_completed_evidence_behind_its_planned_task();
+                projects_a_sealed_failure_without_consuming_its_evidence();
+                projects_unviable_evidence_without_consuming_raw_execution();
+            };
+            if reverse {
+                seals_an_empty_proof_without_starting_a_child();
+                completed();
+            } else {
+                completed();
+                seals_an_empty_proof_without_starting_a_child();
+            }
+        }
+
+        #[cfg(unix)]
+        pub(in crate::adapters::mutation) fn exercise_human(reverse: bool) {
+            if reverse {
+                seals_empty_classes_without_minting_task_paths();
+                renders_completed_findings_in_canonical_order();
+            } else {
+                renders_completed_findings_in_canonical_order();
+                seals_empty_classes_without_minting_task_paths();
+            }
+        }
+
+        #[cfg(unix)]
+        pub(in crate::adapters::mutation) fn exercise_require_executor() {
+            requires_the_executor_to_own_each_retained_listing_artifact();
+        }
     }
 }
 
 #[cfg(test)]
 /// Generated cargo-mutants listing contracts, grouped by public function.
 mod proptests {
+    mod global_proof {
+        use crate::adapters::mutation::tests::global_proof::exercise;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn distinguishes_every_proof_shape_in_every_generated_order(reverse in any::<bool>()) {
+                exercise(reverse);
+            }
+        }
+    }
+
+    mod global_regex {
+        use crate::adapters::mutation::tests::global_regex::exercise;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn distinguishes_every_regex_shape_in_every_generated_order(reverse in any::<bool>()) {
+                exercise(reverse);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    mod terminal {
+        use crate::adapters::mutation::tests::plan_mutation::exercise_terminal;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(2))]
+
+            #[test]
+            fn projects_every_analysis_shape_in_every_generated_order(reverse in any::<bool>()) {
+                exercise_terminal(reverse);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    mod human {
+        use crate::adapters::mutation::tests::plan_mutation::exercise_human;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(2))]
+
+            #[test]
+            fn renders_every_report_shape_in_every_generated_order(reverse in any::<bool>()) {
+                exercise_human(reverse);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    mod require_executor {
+        use crate::adapters::mutation::tests::plan_mutation::exercise_require_executor;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(1))]
+
+            #[test]
+            fn binds_every_listing_to_its_generated_executor(_rotate in any::<bool>()) {
+                exercise_require_executor();
+            }
+        }
+    }
+
     mod acquire_selections {
-        use crate::adapters::mutation::tests::execution_request_at;
+        use crate::adapters::mutation::tests::{
+            acquire_selections::exercise_workspace_and_empty_acquisition, execution_request_at,
+        };
         use proptest::prelude::*;
         use std::path::PathBuf;
 
@@ -10490,6 +10907,7 @@ mod proptests {
                 let workspace = PathBuf::from(format!("/workspace/{segment}"));
 
                 let observed = execution_request_at(&workspace);
+                exercise_workspace_and_empty_acquisition();
 
                 prop_assert!(observed.is_ok());
             }
@@ -10641,7 +11059,12 @@ mod proptests {
                     empty_attributed_on(&directory),
                     &configuration(),
                 );
-                prop_assert!(empty.is_err());
+                prop_assert!(matches!(
+                    empty,
+                    Ok(selection)
+                        if selection.global_proof().is_none()
+                            && selection.global_regex().is_none()
+                ));
 
                 let mut duplicated = attributed_on(&directory);
                 duplicated
@@ -10674,7 +11097,8 @@ mod proptests {
     mod prove_targets {
         use crate::adapters::mutation::tests::{
             ATTRIBUTION_JSON, Fake, JSON, RefusingFake, completed_global_source, configuration,
-            duplicate_listing, selection_on, target,
+            duplicate_listing, prove_targets::exercise_empty_global_proof_refusals, selection_on,
+            target,
         };
         use crate::adapters::mutation::{Error as MutationError, prove_targets_with};
         use crate::process::Error as ProcessError;
@@ -10693,6 +11117,7 @@ mod proptests {
             fn partitions_every_generated_target_relationship(
                 segment in "[a-z][a-z0-9]{0,7}"
             ) {
+                exercise_empty_global_proof_refusals();
                 let directory = workspace(&segment);
                 let duplicate = duplicate_listing(ATTRIBUTION_JSON);
                 for relationship in [
@@ -10727,8 +11152,12 @@ mod proptests {
                         _ => (JSON, vec![selected], "projection"),
                     };
                     let selection = selection_on(&directory);
-                    let expected_request = selection.proof().request().clone();
-                    let expected_result = Arc::clone(&selection.proof().completed);
+                    let Some(proof) = selection.global_proof() else {
+                        prop_assert!(false, "the fixture selection must be non-empty");
+                        continue;
+                    };
+                    let expected_request = proof.request().clone();
+                    let expected_result = Arc::clone(&proof.completed);
                     let observed = prove_targets_with(
                         &Fake::new(output),
                         &directory,

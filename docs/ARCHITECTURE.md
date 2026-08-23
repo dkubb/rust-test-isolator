@@ -190,9 +190,13 @@ alone sufficient identity. Owner identity distinguishes same-named methods.
 - `TaskId`: stable digest or canonical encoding of mode, function identity,
   test class, and contract scope.
 - `Task`: a fully validated execution request with no discovery left to do.
-- `TaskState`: planned, running, passed, failed, cancelled, or unstarted.
+- `TaskState`: planned or running before termination; passed, failed, refused,
+  not applicable, cancelled, or unstarted after termination.
 - `Observation`: bounded structured child result.
-- `Verdict`: pass or a typed failure with evidence.
+- `MutationApplicability`: a proven reason that candidate generation does not
+  apply to a selected mutation task.
+- `Verdict`: passed, failed, empty selection, or all tasks not applicable, with
+  typed evidence for every non-passing state.
 - `RunSummary`: repository snapshot, canonical plan, observations, and aggregate
   verdict.
 
@@ -715,6 +719,15 @@ default-member set cannot hide candidates owned by a member package. Each
 target proof listing and execution instead passes the exact owning `--package`;
 this narrows the tool without changing Cargo's default feature selection.
 
+The global proof domain is closed as `Empty | Exact`. `Empty` is inhabited only
+when the complete pinned workspace listing succeeds and exact structural
+attribution assigns zero candidates to every requested target; it starts no
+global or target listing child. Each affected target still produces its unit
+task and optional property task, and those tasks terminate as
+`not_applicable/no_generated_mutants` without an execution child. A zero target
+function set remains the separate `empty_selection` run result. Any inability
+to prove candidate absence remains a refusal.
+
 Execution selection renders an anchored alternation (`^(?:...|...)$`) from the
 validated candidate names, escaping ONLY the regex metacharacter set — blanket
 escaping breaks selection because the engine reads sequences such as `\<` as
@@ -760,7 +773,7 @@ and mutation remain exclusive user-selected modes with distinct claims.
 
 ### 11.1. JSONL
 
-Every planned stdout line is a self-contained schema-V9 object with at least:
+Every planned stdout line is a self-contained schema-V10 object with at least:
 
 - `schema_version`;
 - `event`;
@@ -801,6 +814,16 @@ taskless-only `missing` kind records an invalid embedding request with neither
 operand. The CLI rejects that shape before constructing a request and emits no
 JSONL for it. V1 through V8 rendering remains byte-compatible and is available
 only for legacy selector-backed compatibility fixtures.
+
+Schema V10 adds explicit mutation applicability without changing the V9
+selection object. A task with no generated candidates records state
+`not_applicable` and
+`mutation_applicability: { status, reason, candidate_count }`; an all-such run
+records aggregate verdict `not_applicable`. V1 through V9 rendering remains
+byte-compatible: their compatibility renderers project this state onto the
+prior `passed` task with blank observation and explicit empty mutation evidence
+and the prior `passed` aggregate verdict. Production emits only V10.
+
 An adapter cannot discard that observation during a later projection:
 nextest listing retains it through inventory parsing and selection round-trip,
 and mutation execution retains it through outcome parsing and accounting.
@@ -821,7 +844,7 @@ Execution, report-collection, postflight, and cleanup failures are additive.
 No later phase rewrites an earlier result or replaces already collected task
 outcomes. A retained cleanup state names only a revalidated invocation root;
 an unverified state carries a path-free failure. Before planning, bounded
-source proof instead emits one schema-V9 `invocation_failure` without a
+source proof instead emits one schema-V10 `invocation_failure` without a
 fabricated run ID, task, outcome, or verdict. It records the exact pre-plan
 stage. When a completed child is the source for a later parse or projection
 refusal, it retains both the exact request and bounded child result. This rule
@@ -833,7 +856,8 @@ occur before a root exists, so they emit the same taskless document with no
 fabricated cleanup path and an empty retained-artifact set. Unknown schema
 versions are rejected by consumers.
 
-Schema V9 retains V8's causal taskless evidence. An ordinary refusal after one
+Schema V10 retains V9's normalized selection evidence and V8's causal taskless
+evidence. An ordinary refusal after one
 or more completed metadata or probe children carries a non-empty ordered
 `children` array of exact requests and bounded child results. A package-level
 Cargo configuration disagreement keeps the first target probe and the

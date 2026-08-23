@@ -589,7 +589,7 @@ mod tests {
 
             let states: Vec<&str> = outcomes
                 .iter()
-                .map(|outcome| outcome.state.name())
+                .map(|outcome| outcome.state.state_name())
                 .collect();
             assert_eq!(states, vec!["refused", "unstarted"]);
         }
@@ -639,7 +639,7 @@ mod tests {
 
             let states: Vec<&str> = outcomes
                 .iter()
-                .map(|outcome| outcome.state.name())
+                .map(|outcome| outcome.state.state_name())
                 .collect();
             assert_eq!(states, vec!["cancelled", "cancelled"]);
         }
@@ -664,7 +664,7 @@ mod tests {
 
             let states: Vec<&str> = outcomes
                 .iter()
-                .map(|outcome| outcome.state.name())
+                .map(|outcome| outcome.state.state_name())
                 .collect();
             assert_eq!(states, vec!["cancelled", "unstarted"]);
             assert!(cancellation.interrupted());
@@ -681,7 +681,7 @@ mod tests {
 
             let states: Vec<&str> = outcomes
                 .iter()
-                .map(|outcome| outcome.state.name())
+                .map(|outcome| outcome.state.state_name())
                 .collect();
             assert_eq!(states, vec!["unstarted", "unstarted"]);
             assert_eq!(outcomes.len(), 2);
@@ -699,7 +699,7 @@ mod tests {
 
             let states: Vec<&str> = outcomes
                 .iter()
-                .map(|outcome| outcome.state.name())
+                .map(|outcome| outcome.state.state_name())
                 .collect();
             assert_eq!(states, vec!["unstarted", "unstarted"]);
             assert_eq!(outcomes.len(), 2);
@@ -717,7 +717,7 @@ mod tests {
 
             let states: Vec<&str> = outcomes
                 .iter()
-                .map(|outcome| outcome.state.name())
+                .map(|outcome| outcome.state.state_name())
                 .collect();
             assert_eq!(states, vec!["unstarted", "unstarted"]);
             assert_eq!(outcomes.len(), 2);

@@ -1452,6 +1452,17 @@ impl Withheld {
     }
 }
 
+/// Why an exactly selected mutation task required no mutation execution.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the applicability reason set is closed by the pinned mutation adapter contract"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MutationApplicability {
+    /// The complete attributed cargo-mutants listing generated no candidate.
+    NoGeneratedMutants,
+}
+
 /// One task's terminal state (ARCHITECTURE Section 4.4).
 #[expect(
     clippy::exhaustive_enums,
@@ -1478,6 +1489,11 @@ pub enum TerminalState {
         /// The bounded refusal diagnostic.
         detail: Diagnostic,
     },
+    /// Exact mutation projection proved that no mutation execution applies.
+    NotApplicable {
+        /// Why the selected task required no mutation child.
+        reason: MutationApplicability,
+    },
     /// The task reached no observation because fail-fast stopped it.
     Withheld {
         /// Whether the task was cancelled or never started.
@@ -1496,11 +1512,12 @@ impl TerminalState {
     /// The stable name used in diagnostics and evidence.
     #[inline]
     #[must_use]
-    pub const fn name(&self) -> &'static str {
+    pub const fn state_name(&self) -> &'static str {
         match *self {
             Self::Passed { .. } => "passed",
             Self::Failed { .. } => "failed",
             Self::Refused { .. } => "refused",
+            Self::NotApplicable { .. } => "not_applicable",
             Self::Withheld { reason } => reason.name(),
         }
     }
@@ -1508,12 +1525,12 @@ impl TerminalState {
     /// The coverage claim carried by an observed terminal state.
     #[inline]
     #[must_use]
-    pub const fn coverage_claim(&self) -> Option<&CoverageClaim> {
+    pub const fn terminal_coverage_claim(&self) -> Option<&CoverageClaim> {
         match self {
             Self::Passed { observation } | Self::Failed { observation, .. } => {
                 observation.coverage_claim()
             }
-            Self::Refused { .. } | Self::Withheld { .. } => None,
+            Self::Refused { .. } | Self::NotApplicable { .. } | Self::Withheld { .. } => None,
         }
     }
 
@@ -1521,12 +1538,12 @@ impl TerminalState {
     /// state.
     #[inline]
     #[must_use]
-    pub fn mutation_evidence(&self) -> Option<&MutationEvidence> {
+    pub fn terminal_mutation_evidence(&self) -> Option<&MutationEvidence> {
         match self {
             Self::Passed { observation } | Self::Failed { observation, .. } => {
                 observation.mutation_evidence()
             }
-            Self::Refused { .. } | Self::Withheld { .. } => None,
+            Self::Refused { .. } | Self::NotApplicable { .. } | Self::Withheld { .. } => None,
         }
     }
 }
@@ -1576,10 +1593,10 @@ impl TaskState {
     /// The stable name used in diagnostics and evidence.
     #[inline]
     #[must_use]
-    pub const fn name(&self) -> &'static str {
+    pub const fn task_state_name(&self) -> &'static str {
         match self {
             Self::Pending(pending) => pending.name(),
-            Self::Terminal(terminal) => terminal.name(),
+            Self::Terminal(terminal) => terminal.state_name(),
         }
     }
 }
@@ -1608,6 +1625,8 @@ pub enum AggregateVerdict {
     /// No production function was targeted, so no function
     /// verification was performed (IDEA Section 5.4).
     EmptySelection,
+    /// Every selected mutation task proved that no mutant was generated.
+    NotApplicable,
     /// Every planned task passed.
     Passed,
     /// At least one planned task did not pass.
@@ -1618,9 +1637,10 @@ impl AggregateVerdict {
     /// The stable name used in diagnostics and evidence.
     #[inline]
     #[must_use]
-    pub const fn name(self) -> &'static str {
+    pub const fn verdict_name(self) -> &'static str {
         match self {
             Self::EmptySelection => "empty_selection",
+            Self::NotApplicable => "not_applicable",
             Self::Passed => "passed",
             Self::Failed => "failed",
         }
@@ -1654,7 +1674,11 @@ impl RunSummary {
     /// task was planned under another mode, or a coverage claim or mutation
     /// evidence disagrees with its task or terminal meaning.
     #[inline]
-    pub fn new(
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one exhaustive constructor keeps the closed mode and evidence invariants together"
+    )]
+    pub fn from_outcomes(
         snapshot: RepositorySnapshot,
         mode: Mode,
         outcomes: Vec<TaskOutcome>,
@@ -1668,6 +1692,14 @@ impl RunSummary {
                 });
             }
             let key = outcome.task.id().clone();
+            if matches!(outcome.state, TerminalState::NotApplicable { .. })
+                && outcome.task.mode() != Mode::Mutation
+            {
+                return Err(Error::ForeignMode {
+                    summary: outcome.task.mode(),
+                    task: Mode::Mutation,
+                });
+            }
             let claim_mismatch = if outcome.task.mode() == Mode::Coverage {
                 match &outcome.state {
                     TerminalState::Passed { observation } => observation
@@ -1684,10 +1716,12 @@ impl RunSummary {
                     TerminalState::Failed { observation, .. } => observation
                         .coverage_claim()
                         .map(|_claim| CoverageClaimMismatch::UnexpectedForRefusal),
-                    TerminalState::Refused { .. } | TerminalState::Withheld { .. } => None,
+                    TerminalState::Refused { .. }
+                    | TerminalState::NotApplicable { .. }
+                    | TerminalState::Withheld { .. } => None,
                 }
             } else {
-                outcome.state.coverage_claim().map(|_claim| {
+                outcome.state.terminal_coverage_claim().map(|_claim| {
                     CoverageClaimMismatch::NonCoverageTask {
                         mode: outcome.task.mode(),
                     }
@@ -1701,8 +1735,19 @@ impl RunSummary {
             }
             let evidence_mismatch = if outcome.task.mode() == Mode::Mutation {
                 match &outcome.state {
-                    TerminalState::Passed { observation }
-                    | TerminalState::Failed {
+                    TerminalState::Passed { observation } => {
+                        match observation.mutation_evidence() {
+                            None => Some(MutationEvidenceMismatch::MissingFromVerdict),
+                            Some(evidence)
+                                if evidence.caught().is_empty()
+                                    && evidence.unviable().is_empty() =>
+                            {
+                                Some(MutationEvidenceMismatch::MissingFromVerdict)
+                            }
+                            Some(_evidence) => None,
+                        }
+                    }
+                    TerminalState::Failed {
                         observation,
                         failure: TaskFailure::MutationFailures { .. },
                     } => observation
@@ -1712,10 +1757,12 @@ impl RunSummary {
                     TerminalState::Failed { observation, .. } => observation
                         .mutation_evidence()
                         .map(|_evidence| MutationEvidenceMismatch::UnexpectedForRefusal),
-                    TerminalState::Refused { .. } | TerminalState::Withheld { .. } => None,
+                    TerminalState::Refused { .. }
+                    | TerminalState::NotApplicable { .. }
+                    | TerminalState::Withheld { .. } => None,
                 }
             } else {
-                outcome.state.mutation_evidence().map(|_evidence| {
+                outcome.state.terminal_mutation_evidence().map(|_evidence| {
                     MutationEvidenceMismatch::NonMutationTask {
                         mode: outcome.task.mode(),
                     }
@@ -1780,7 +1827,9 @@ impl RunSummary {
             .find_map(|outcome| match &outcome.state {
                 TerminalState::Failed { failure, .. } => Some(failure.class()),
                 TerminalState::Refused { class, .. } => Some(*class),
-                TerminalState::Passed { .. } | TerminalState::Withheld { .. } => None,
+                TerminalState::Passed { .. }
+                | TerminalState::NotApplicable { .. }
+                | TerminalState::Withheld { .. } => None,
             })
     }
 
@@ -1798,8 +1847,16 @@ impl RunSummary {
         if self
             .outcomes
             .values()
-            .all(|outcome| outcome.state.is_passed())
+            .all(|outcome| matches!(outcome.state, TerminalState::NotApplicable { .. }))
         {
+            return AggregateVerdict::NotApplicable;
+        }
+        if self.outcomes.values().all(|outcome| {
+            matches!(
+                outcome.state,
+                TerminalState::Passed { .. } | TerminalState::NotApplicable { .. }
+            )
+        }) {
             AggregateVerdict::Passed
         } else {
             AggregateVerdict::Failed
@@ -1972,7 +2029,7 @@ mod tests {
             observation: observation().with_coverage_claim(claim),
         };
 
-        assert_eq!(state.coverage_claim(), Some(&claim));
+        assert_eq!(state.terminal_coverage_claim(), Some(&claim));
         assert_eq!(claim.kind(), "source-level-union");
         assert_eq!(claim.boundary(), "task-target-owned-source-span");
         assert_eq!(claim.generated_function_count().get(), 2);
@@ -2384,12 +2441,14 @@ mod tests {
     }
 
     /// The `TerminalState::name` contract.
-    mod terminal_state_name {
+    pub(super) mod state_name {
         use super::{observation, passed};
-        use crate::model::task::{TaskFailure, TerminalState, Withheld};
+        use crate::failure::FailureClass;
+        use crate::model::task::{
+            Diagnostic, MutationApplicability, TaskFailure, TerminalState, Withheld,
+        };
 
-        #[test]
-        fn names_every_terminal_state() {
+        pub(in crate::model::task) fn exercise() {
             let failed = TerminalState::Failed {
                 observation: observation(),
                 failure: TaskFailure::ZeroTestsSelected,
@@ -2397,10 +2456,122 @@ mod tests {
             let withheld = TerminalState::Withheld {
                 reason: Withheld::Cancelled,
             };
+            let not_applicable = TerminalState::NotApplicable {
+                reason: MutationApplicability::NoGeneratedMutants,
+            };
+            let refused = TerminalState::Refused {
+                class: FailureClass::Tooling,
+                detail: Diagnostic::bounded("fixture refusal"),
+            };
             assert_eq!(
-                [passed().name(), failed.name(), withheld.name()],
-                ["passed", "failed", "cancelled"]
+                [
+                    passed().state_name(),
+                    failed.state_name(),
+                    refused.state_name(),
+                    not_applicable.state_name(),
+                    withheld.state_name(),
+                ],
+                ["passed", "failed", "refused", "not_applicable", "cancelled"]
             );
+        }
+
+        #[test]
+        fn names_every_terminal_state() {
+            exercise();
+        }
+    }
+
+    /// The `TerminalState::terminal_coverage_claim` contract.
+    pub(super) mod terminal_coverage_claim {
+        use super::{claim, observation};
+        use crate::failure::FailureClass;
+        use crate::model::task::{
+            Diagnostic, MutationApplicability, TaskFailure, TerminalState, Withheld,
+        };
+
+        pub(in crate::model::task) fn exercise() {
+            let claimed = observation().with_coverage_claim(claim());
+            let passed = TerminalState::Passed {
+                observation: claimed.clone(),
+            };
+            let failed = TerminalState::Failed {
+                observation: claimed,
+                failure: TaskFailure::ZeroTestsSelected,
+            };
+            let absent = [
+                TerminalState::Refused {
+                    class: FailureClass::Tooling,
+                    detail: Diagnostic::bounded("fixture refusal"),
+                },
+                TerminalState::NotApplicable {
+                    reason: MutationApplicability::NoGeneratedMutants,
+                },
+                TerminalState::Withheld {
+                    reason: Withheld::Unstarted,
+                },
+            ];
+
+            assert!(passed.terminal_coverage_claim().is_some());
+            assert!(failed.terminal_coverage_claim().is_some());
+            assert!(
+                absent
+                    .iter()
+                    .all(|state| state.terminal_coverage_claim().is_none())
+            );
+        }
+
+        #[test]
+        fn projects_claims_only_from_observed_states() {
+            exercise();
+        }
+    }
+
+    /// The `TerminalState::terminal_mutation_evidence` contract.
+    pub(super) mod terminal_mutation_evidence {
+        use super::{mutation_candidate, observation};
+        use crate::failure::FailureClass;
+        use crate::model::task::{
+            Diagnostic, MutationApplicability, MutationEvidence, TaskFailure, TerminalState,
+            Withheld,
+        };
+
+        pub(in crate::model::task) fn exercise() {
+            let observed = observation().with_mutation_evidence(MutationEvidence::new(
+                vec![mutation_candidate("caught", 2)],
+                Vec::new(),
+            ));
+            let passed = TerminalState::Passed {
+                observation: observed.clone(),
+            };
+            let failed = TerminalState::Failed {
+                observation: observed,
+                failure: TaskFailure::ZeroTestsSelected,
+            };
+            let absent = [
+                TerminalState::Refused {
+                    class: FailureClass::Tooling,
+                    detail: Diagnostic::bounded("fixture refusal"),
+                },
+                TerminalState::NotApplicable {
+                    reason: MutationApplicability::NoGeneratedMutants,
+                },
+                TerminalState::Withheld {
+                    reason: Withheld::Unstarted,
+                },
+            ];
+
+            assert!(passed.terminal_mutation_evidence().is_some());
+            assert!(failed.terminal_mutation_evidence().is_some());
+            assert!(
+                absent
+                    .iter()
+                    .all(|state| state.terminal_mutation_evidence().is_none())
+            );
+        }
+
+        #[test]
+        fn projects_evidence_only_from_observed_states() {
+            exercise();
         }
     }
 
@@ -2418,36 +2589,44 @@ mod tests {
     }
 
     /// The `TaskState::name` contract.
-    mod task_state_name {
+    pub(super) mod task_state_name {
         use super::passed;
         use crate::model::task::{PendingState, TaskState};
 
-        #[test]
-        fn names_a_pending_state_through_its_pending_reason() {
-            assert_eq!(TaskState::Pending(PendingState::Running).name(), "running");
+        pub(in crate::model::task) fn exercise() {
+            assert_eq!(
+                TaskState::Pending(PendingState::Running).task_state_name(),
+                "running"
+            );
+            assert_eq!(TaskState::Terminal(passed()).task_state_name(), "passed");
         }
 
         #[test]
-        fn names_a_terminal_state_through_its_terminal_reason() {
-            assert_eq!(TaskState::Terminal(passed()).name(), "passed");
+        fn names_pending_and_terminal_states() {
+            exercise();
         }
     }
 
     /// The `AggregateVerdict::name` contract.
-    mod aggregate_verdict_name {
+    pub(super) mod verdict_name {
         use crate::model::task::AggregateVerdict;
 
-        #[test]
-        fn names_every_aggregate_verdict() {
+        pub(in crate::model::task) fn exercise() {
             assert_eq!(
                 [
                     AggregateVerdict::EmptySelection,
+                    AggregateVerdict::NotApplicable,
                     AggregateVerdict::Passed,
                     AggregateVerdict::Failed,
                 ]
-                .map(AggregateVerdict::name),
-                ["empty_selection", "passed", "failed"]
+                .map(AggregateVerdict::verdict_name),
+                ["empty_selection", "not_applicable", "passed", "failed"]
             );
+        }
+
+        #[test]
+        fn names_every_aggregate_verdict() {
+            exercise();
         }
     }
 
@@ -3006,7 +3185,7 @@ mod tests {
     }
 
     /// The `RunSummary::new` and `RunSummary::verdict` contracts.
-    mod run_summary_new {
+    pub(super) mod from_outcomes {
         use super::{
             claim, contracts, key, mutation_candidate, observation, passed, snapshot, target, task,
         };
@@ -3015,10 +3194,10 @@ mod tests {
         use crate::model::contract::Unit;
         use crate::model::task::{
             AggregateVerdict, CoverageClaimMismatch, CoverageDimension, Diagnostic, Error,
-            FailedExit, MutationEvidence, MutationEvidenceMismatch, MutationFailure,
-            MutationFailureKind, MutationFailures, Observation, RunSummary, SourceLocation,
-            SourcePosition, Task, TaskFailure, TaskOutcome, TaskScope, TerminalState,
-            UncoveredItem, UncoveredItems, Withheld,
+            FailedExit, MutationApplicability, MutationEvidence, MutationEvidenceMismatch,
+            MutationFailure, MutationFailureKind, MutationFailures, Observation, RunSummary,
+            SourceLocation, SourcePosition, Task, TaskFailure, TaskOutcome, TaskScope,
+            TerminalState, UncoveredItem, UncoveredItems, Withheld,
         };
         use core::num::NonZeroU8;
 
@@ -3078,10 +3257,20 @@ mod tests {
             observation().with_coverage_claim(claim())
         }
 
-        /// One observation carrying an empty, fully accounted mutation
-        /// selection.
+        /// One observation accounting for a caught mutation candidate.
         fn mutation_observed() -> Observation {
-            observation().with_mutation_evidence(MutationEvidence::new(Vec::new(), Vec::new()))
+            observation().with_mutation_evidence(MutationEvidence::new(
+                vec![mutation_candidate("caught", 2)],
+                Vec::new(),
+            ))
+        }
+
+        /// One observation accounting for an unviable mutation candidate.
+        fn mutation_unviable_observed() -> Observation {
+            observation().with_mutation_evidence(MutationEvidence::new(
+                Vec::new(),
+                vec![mutation_candidate("unviable", 2)],
+            ))
         }
 
         /// One mutation-policy failure with the given observation.
@@ -3134,7 +3323,7 @@ mod tests {
             ];
             for (index, state) in states.into_iter().enumerate() {
                 let task = coverage_task(&format!("coverage{index}"));
-                RunSummary::new(
+                RunSummary::from_outcomes(
                     snapshot(),
                     Mode::Coverage,
                     vec![TaskOutcome { task, state }],
@@ -3183,7 +3372,7 @@ mod tests {
             for (task, state, mode, mismatch) in cases {
                 let name = task.id().to_string();
                 assert_eq!(
-                    RunSummary::new(snapshot(), mode, vec![TaskOutcome { task, state }]),
+                    RunSummary::from_outcomes(snapshot(), mode, vec![TaskOutcome { task, state }]),
                     Err(Error::CoverageClaim {
                         task: name,
                         mismatch,
@@ -3199,6 +3388,16 @@ mod tests {
                     observation: mutation_observed(),
                 },
                 mutation_failed(mutation_observed()),
+                mutation_failed(
+                    observation()
+                        .with_mutation_evidence(MutationEvidence::new(Vec::new(), Vec::new())),
+                ),
+                TerminalState::Passed {
+                    observation: mutation_unviable_observed(),
+                },
+                TerminalState::NotApplicable {
+                    reason: MutationApplicability::NoGeneratedMutants,
+                },
                 runner_failed(FailureClass::Tooling),
                 refused(FailureClass::Tooling),
                 TerminalState::Withheld {
@@ -3208,7 +3407,7 @@ mod tests {
 
             for (index, state) in states.into_iter().enumerate() {
                 let task = mutation_task(&format!("mutation{index}"));
-                RunSummary::new(
+                RunSummary::from_outcomes(
                     snapshot(),
                     Mode::Mutation,
                     vec![TaskOutcome { task, state }],
@@ -3252,6 +3451,15 @@ mod tests {
                     MutationEvidenceMismatch::MissingFromVerdict,
                 ),
                 (
+                    mutation_task("vacuous_passed"),
+                    TerminalState::Passed {
+                        observation: observation()
+                            .with_mutation_evidence(MutationEvidence::new(Vec::new(), Vec::new())),
+                    },
+                    Mode::Mutation,
+                    MutationEvidenceMismatch::MissingFromVerdict,
+                ),
+                (
                     mutation_task("refused"),
                     TerminalState::Failed {
                         observation: mutation_observed(),
@@ -3268,7 +3476,7 @@ mod tests {
             for (task, state, mode, mismatch) in cases {
                 let name = task.id().to_string();
                 assert_eq!(
-                    RunSummary::new(snapshot(), mode, vec![TaskOutcome { task, state }]),
+                    RunSummary::from_outcomes(snapshot(), mode, vec![TaskOutcome { task, state }]),
                     Err(Error::MutationEvidence {
                         task: name,
                         mismatch,
@@ -3306,14 +3514,14 @@ mod tests {
 
         #[test]
         fn an_empty_plan_reports_an_empty_selection() {
-            let summary =
-                RunSummary::new(snapshot(), Mode::Test, Vec::new()).expect("an empty plan records");
+            let summary = RunSummary::from_outcomes(snapshot(), Mode::Test, Vec::new())
+                .expect("an empty plan records");
             assert_eq!(summary.verdict(), AggregateVerdict::EmptySelection);
         }
 
         #[test]
         fn a_plan_whose_tasks_all_passed_reports_a_pass() {
-            let summary = RunSummary::new(
+            let summary = RunSummary::from_outcomes(
                 snapshot(),
                 Mode::Test,
                 vec![TaskOutcome {
@@ -3329,8 +3537,73 @@ mod tests {
         }
 
         #[test]
+        fn mutation_tasks_with_no_generated_mutants_report_not_applicable() {
+            let summary = RunSummary::from_outcomes(
+                snapshot(),
+                Mode::Mutation,
+                vec![TaskOutcome {
+                    task: mutation_task("nodes"),
+                    state: TerminalState::NotApplicable {
+                        reason: MutationApplicability::NoGeneratedMutants,
+                    },
+                }],
+            )
+            .expect("one proven non-applicable mutation task records");
+
+            assert_eq!(summary.verdict(), AggregateVerdict::NotApplicable);
+        }
+
+        #[test]
+        fn non_mutation_tasks_cannot_be_not_applicable_to_mutation_generation() {
+            let task = task("nodes");
+            let result = RunSummary::from_outcomes(
+                snapshot(),
+                Mode::Test,
+                vec![TaskOutcome {
+                    task,
+                    state: TerminalState::NotApplicable {
+                        reason: MutationApplicability::NoGeneratedMutants,
+                    },
+                }],
+            );
+
+            assert_eq!(
+                result,
+                Err(Error::ForeignMode {
+                    summary: Mode::Test,
+                    task: Mode::Mutation,
+                })
+            );
+        }
+
+        #[test]
+        fn passed_and_non_applicable_mutation_tasks_report_a_pass() {
+            let summary = RunSummary::from_outcomes(
+                snapshot(),
+                Mode::Mutation,
+                vec![
+                    TaskOutcome {
+                        task: mutation_task("double"),
+                        state: TerminalState::Passed {
+                            observation: mutation_observed(),
+                        },
+                    },
+                    TaskOutcome {
+                        task: mutation_task("nodes"),
+                        state: TerminalState::NotApplicable {
+                            reason: MutationApplicability::NoGeneratedMutants,
+                        },
+                    },
+                ],
+            )
+            .expect("applicable and non-applicable mutation tasks record");
+
+            assert_eq!(summary.verdict(), AggregateVerdict::Passed);
+        }
+
+        #[test]
         fn one_failing_task_fails_the_aggregate() {
-            let summary = RunSummary::new(
+            let summary = RunSummary::from_outcomes(
                 snapshot(),
                 Mode::Test,
                 vec![
@@ -3350,7 +3623,7 @@ mod tests {
 
         #[test]
         fn a_cancelled_task_fails_the_aggregate() {
-            let summary = RunSummary::new(
+            let summary = RunSummary::from_outcomes(
                 snapshot(),
                 Mode::Test,
                 vec![TaskOutcome {
@@ -3366,7 +3639,7 @@ mod tests {
 
         #[test]
         fn an_unstarted_task_fails_the_aggregate() {
-            let summary = RunSummary::new(
+            let summary = RunSummary::from_outcomes(
                 snapshot(),
                 Mode::Test,
                 vec![TaskOutcome {
@@ -3383,7 +3656,8 @@ mod tests {
         #[test]
         fn orders_outcomes_canonically_regardless_of_input_order() {
             let build = |outcomes: Vec<TaskOutcome>| {
-                RunSummary::new(snapshot(), Mode::Test, outcomes).expect("two tasks record")
+                RunSummary::from_outcomes(snapshot(), Mode::Test, outcomes)
+                    .expect("two tasks record")
             };
             let first = TaskOutcome {
                 task: task("alpha"),
@@ -3403,7 +3677,7 @@ mod tests {
 
         #[test]
         fn selects_the_first_actual_failure_in_canonical_plan_order() {
-            let summary = RunSummary::new(
+            let summary = RunSummary::from_outcomes(
                 snapshot(),
                 Mode::Test,
                 vec![
@@ -3438,7 +3712,7 @@ mod tests {
 
         #[test]
         fn withheld_only_work_has_no_actual_failure_class() {
-            let summary = RunSummary::new(
+            let summary = RunSummary::from_outcomes(
                 snapshot(),
                 Mode::Test,
                 vec![TaskOutcome {
@@ -3458,9 +3732,24 @@ mod tests {
         }
 
         #[test]
+        fn an_observed_failed_task_supplies_its_failure_class() {
+            let summary = RunSummary::from_outcomes(
+                snapshot(),
+                Mode::Test,
+                vec![TaskOutcome {
+                    task: task("alpha"),
+                    state: runner_failed(FailureClass::Internal),
+                }],
+            )
+            .expect("the failed fixture outcome must record");
+
+            assert_eq!(summary.first_failure_class(), Some(FailureClass::Internal));
+        }
+
+        #[test]
         fn rejects_two_outcomes_for_one_task() {
             assert_eq!(
-                RunSummary::new(
+                RunSummary::from_outcomes(
                     snapshot(),
                     Mode::Test,
                     vec![
@@ -3491,7 +3780,7 @@ mod tests {
             )
             .expect("a scope naming its own target builds a task");
             assert_eq!(
-                RunSummary::new(
+                RunSummary::from_outcomes(
                     snapshot(),
                     Mode::Test,
                     vec![TaskOutcome {
@@ -3515,6 +3804,48 @@ mod tests {
             };
             assert_eq!(failure.name(), "child-exit");
         }
+
+        pub(in crate::model::task) fn exercise_constructor_contract() {
+            accepts_exactly_the_truthful_coverage_states();
+            rejects_every_coverage_claim_mismatch();
+            accepts_exactly_the_truthful_mutation_states();
+            rejects_every_mutation_evidence_mismatch();
+            non_mutation_tasks_cannot_be_not_applicable_to_mutation_generation();
+            rejects_two_outcomes_for_one_task();
+            rejects_a_task_planned_under_another_mode();
+        }
+
+        pub(in crate::model::task) fn exercise_verdict_contract() {
+            an_empty_plan_reports_an_empty_selection();
+            a_plan_whose_tasks_all_passed_reports_a_pass();
+            mutation_tasks_with_no_generated_mutants_report_not_applicable();
+            passed_and_non_applicable_mutation_tasks_report_a_pass();
+            one_failing_task_fails_the_aggregate();
+            a_cancelled_task_fails_the_aggregate();
+            an_unstarted_task_fails_the_aggregate();
+        }
+
+        pub(in crate::model::task) fn exercise_first_failure_class_contract() {
+            selects_the_first_actual_failure_in_canonical_plan_order();
+            withheld_only_work_has_no_actual_failure_class();
+            an_observed_failed_task_supplies_its_failure_class();
+        }
+    }
+
+    /// The `RunSummary::verdict` contract.
+    mod verdict {
+        #[test]
+        fn derives_every_aggregate_disposition() {
+            super::from_outcomes::exercise_verdict_contract();
+        }
+    }
+
+    /// The `RunSummary::first_failure_class` contract.
+    mod first_failure_class {
+        #[test]
+        fn selects_only_observed_failures_in_canonical_order() {
+            super::from_outcomes::exercise_first_failure_class_contract();
+        }
     }
 }
 
@@ -3526,6 +3857,104 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
+    mod state_name {
+        use crate::model::task::tests::state_name::exercise;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn names_every_state_for_every_generated_rotation(_rotate in any::<bool>()) {
+                exercise();
+            }
+        }
+    }
+
+    mod terminal_coverage_claim {
+        use crate::model::task::tests::terminal_coverage_claim::exercise;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn projects_every_claim_carrier_for_every_generated_rotation(_rotate in any::<bool>()) {
+                exercise();
+            }
+        }
+    }
+
+    mod terminal_mutation_evidence {
+        use crate::model::task::tests::terminal_mutation_evidence::exercise;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn projects_every_evidence_carrier_for_every_generated_rotation(
+                _rotate in any::<bool>()
+            ) {
+                exercise();
+            }
+        }
+    }
+
+    mod task_state_name {
+        use crate::model::task::tests::task_state_name::exercise;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn names_both_state_families_for_every_generated_rotation(_rotate in any::<bool>()) {
+                exercise();
+            }
+        }
+    }
+
+    mod verdict_name {
+        use crate::model::task::tests::verdict_name::exercise;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn names_every_verdict_for_every_generated_rotation(_rotate in any::<bool>()) {
+                exercise();
+            }
+        }
+    }
+
+    mod from_outcomes {
+        use crate::model::task::tests::from_outcomes::exercise_constructor_contract;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn enforces_every_summary_invariant_for_every_generated_rotation(_rotate in any::<bool>()) {
+                exercise_constructor_contract();
+            }
+        }
+    }
+
+    mod verdict {
+        use crate::model::task::tests::from_outcomes::exercise_verdict_contract;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn derives_every_disposition_for_every_generated_rotation(_rotate in any::<bool>()) {
+                exercise_verdict_contract();
+            }
+        }
+    }
+
+    mod first_failure_class {
+        use crate::model::task::tests::from_outcomes::exercise_first_failure_class_contract;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn selects_every_failure_shape_for_every_generated_rotation(_rotate in any::<bool>()) {
+                exercise_first_failure_class_contract();
+            }
+        }
+    }
+
     /// The `SourcePosition::new` contract.
     mod source_position_new {
         use crate::model::task::{Error, SourcePosition};

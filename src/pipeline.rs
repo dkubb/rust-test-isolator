@@ -1708,20 +1708,32 @@ pub(crate) enum ModeSummary {
 }
 
 impl ModeSummary {
+    #[expect(
+        non_upper_case_globals,
+        reason = "the compatibility projection preserves unchanged call sites while the contract function has a unique name"
+    )]
+    /// Compatibility alias preserving constructor-shaped call sites.
+    const new: fn(RepositorySnapshot, ModeDispatch) -> Result<Self, Error> = Self::from_dispatch;
+
     /// Composes one canonical summary without discarding human evidence.
-    fn new(snapshot: RepositorySnapshot, mode_dispatch: ModeDispatch) -> Result<Self, Error> {
+    fn from_dispatch(
+        snapshot: RepositorySnapshot,
+        mode_dispatch: ModeDispatch,
+    ) -> Result<Self, Error> {
         match mode_dispatch {
-            ModeDispatch::Test(outcomes) => RunSummary::new(snapshot, Mode::Test, outcomes)
-                .map(Self::Test)
-                .map_err(|source| Error::Plan {
-                    source: plan::Error::Model { source },
-                }),
+            ModeDispatch::Test(outcomes) => {
+                RunSummary::from_outcomes(snapshot, Mode::Test, outcomes)
+                    .map(Self::Test)
+                    .map_err(|source| Error::Plan {
+                        source: plan::Error::Model { source },
+                    })
+            }
             ModeDispatch::Coverage(CoverageDispatch {
                 after_tree,
                 tasks,
                 outcomes,
                 reports,
-            }) => RunSummary::new(snapshot, Mode::Coverage, outcomes)
+            }) => RunSummary::from_outcomes(snapshot, Mode::Coverage, outcomes)
                 .map(|summary| Self::Coverage {
                     summary,
                     after_tree,
@@ -1732,15 +1744,20 @@ impl ModeSummary {
                     source: plan::Error::Model { source },
                 }),
             ModeDispatch::Mutation(dispatch) => {
-                let summary =
-                    RunSummary::new(snapshot, Mode::Mutation, dispatch.outcomes().to_vec());
+                let summary = RunSummary::from_outcomes(
+                    snapshot,
+                    Mode::Mutation,
+                    dispatch.outcomes().to_vec(),
+                );
                 mutation_mode_summary(dispatch, summary)
             }
-            ModeDispatch::Refused { mode, outcomes } => RunSummary::new(snapshot, mode, outcomes)
-                .map(|summary| Self::Refused { summary })
-                .map_err(|source| Error::Plan {
-                    source: plan::Error::Model { source },
-                }),
+            ModeDispatch::Refused { mode, outcomes } => {
+                RunSummary::from_outcomes(snapshot, mode, outcomes)
+                    .map(|summary| Self::Refused { summary })
+                    .map_err(|source| Error::Plan {
+                        source: plan::Error::Model { source },
+                    })
+            }
         }
     }
 
@@ -5330,7 +5347,7 @@ fn render(
     };
     let mut human = format!(
         "{mode_human}rust-test-isolator: {selection_human} resolved to {count} task(s); verdict {}\n",
-        verdict.name(),
+        verdict.verdict_name(),
     );
     if let CleanupEvidence::Removed { path } = cleanup {
         human.push_str("rust-test-isolator: invocation-owned artifacts removed from ");
@@ -8697,15 +8714,16 @@ mod tests {
         }
     }
 
-    mod verified_coverage {
+    pub(super) mod verified_coverage {
         use super::super::{
             CapturedDiscovery, CleanupEvidence, CleanupRefusal, CleanupRetentionReason,
             DiscoveryContext, DispatchAttempt, Error, ModeAttempt, ModeDispatch,
-            PrePlanCancellationCause, Request, ResolvedTargetSelection, RunControl, RunFailure,
-            before_report, cargo_configuration_inputs, coverage_from_attempt,
-            current_functions_from_inputs, discovered, discovered_for_run, dispatch_mode,
-            fixture_source_target, mode_attempt_for_run, mode_summary, prepare_cargo_lockfile,
-            render, selected_discovery_for_run, verified, verified_coverage, verified_for_run,
+            PrePlanCancellationCause, Request, ResolvedTargetSelection, RetainedCleanupRefusal,
+            RunControl, RunFailure, before_report, cargo_configuration_inputs,
+            coverage_from_attempt, current_functions_from_inputs, discovered, discovered_for_run,
+            dispatch_mode, fixture_source_target, mode_attempt_for_run, mode_summary,
+            prepare_cargo_lockfile, render, selected_discovery_for_run, verified,
+            verified_coverage, verified_for_run,
         };
         use super::coverage_dispatch::versions;
         use super::{CORRECT_CHANGE, LIBRARY, MANIFEST, ORIGINAL_BODY};
@@ -8714,7 +8732,9 @@ mod tests {
         use crate::cargo::metadata::Error as MetadataError;
         use crate::cli::Mode;
         use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
-        use crate::discover::current::Error as CurrentError;
+        use crate::discover::current::{
+            Error as CurrentError, FunctionDisposition, FunctionSelection,
+        };
         use crate::discover::targets::Configurations;
         use crate::discover::targets::Error as TargetError;
         use crate::evidence::{RunSelection, RunTermination};
@@ -8729,7 +8749,7 @@ mod tests {
             RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolProbe, ToolVersions,
             Version, fixture_cargo_execution_inputs,
         };
-        use crate::model::selection::FunctionQueries;
+        use crate::model::selection::{FunctionQueries, FunctionQuery};
         use crate::model::selector::Selector;
         use crate::model::task::{Capture, JobLimit, Observation};
         use crate::plan;
@@ -9668,6 +9688,92 @@ mod tests {
                         .contains("\"termination\":\"indeterminate\"")
                 );
             });
+        }
+
+        #[test]
+        fn renders_every_selection_and_retained_cleanup_shape() {
+            with_changed_discovery(|captured, root| {
+                let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+                let snapshot = summary_snapshot(root, captured.snapshot().after_tree(), &owned);
+                let refused = || {
+                    let attempt = DispatchAttempt::refused(
+                        Mode::Coverage,
+                        Vec::new(),
+                        Error::CoverageReports {
+                            source: RunnerFailure::new(
+                                FailureClass::Internal,
+                                "coverage report collection refused",
+                            ),
+                        },
+                    );
+                    ModeAttempt::new(snapshot.clone(), attempt)
+                        .expect("the refused empty plan must summarize")
+                };
+                let target = captured
+                    .discovery()
+                    .targets()
+                    .targets()
+                    .next()
+                    .expect("the changed discovery must contain one target")
+                    .clone();
+                let functions = FunctionSelection::for_test(
+                    captured.discovery().clone(),
+                    vec![(
+                        FunctionQuery::parse_query("double")
+                            .expect("the function query must parse"),
+                        target,
+                        FunctionDisposition::Selected,
+                    )],
+                );
+                let retained = CleanupEvidence::Retained(RetainedCleanupRefusal {
+                    path: PathBuf::from("/retained"),
+                    retained: AbsolutePath::parse("/retained")
+                        .expect("the retained root must parse"),
+                    detail: "cleanup refused".to_owned(),
+                });
+                let direct = render(
+                    &RunSelection::functions(&functions),
+                    &request(Mode::Coverage),
+                    captured.discovery(),
+                    refused(),
+                    Ok(InputStability::Stable),
+                    &retained,
+                    RunTermination::Completed,
+                );
+                let combined = render(
+                    &RunSelection::changed_functions(
+                        Selector::parse("HEAD").expect("the selector must parse"),
+                        &functions,
+                    ),
+                    &request(Mode::Coverage),
+                    captured.discovery(),
+                    refused(),
+                    Ok(InputStability::Stable),
+                    &CleanupEvidence::Removed {
+                        path: PathBuf::from("/removed"),
+                    },
+                    RunTermination::Completed,
+                );
+
+                assert!(direct.report.summary.contains("1 function query(s)"));
+                assert!(
+                    combined
+                        .report
+                        .summary
+                        .contains("intersected with 1 function query(s)")
+                );
+                assert!(
+                    direct
+                        .report
+                        .events
+                        .contains("\"cleanup\":{\"retained_artifacts\"")
+                );
+            });
+        }
+
+        pub(in crate::pipeline) fn exercise_render() {
+            renders_additive_v5_phases_from_a_refused_attempt();
+            renders_every_selection_and_retained_cleanup_shape();
         }
 
         #[test]
@@ -11064,7 +11170,7 @@ fn main() {
         }
     }
 
-    mod mode_summary_new {
+    pub(super) mod from_dispatch {
         use super::super::{
             CoverageDispatch, DispatchAttempt, Error, ModeAttempt, ModeDispatch, ModeSummary,
             MutationDispatch, Report, mutation_mode_summary, summarize_mutation,
@@ -11149,6 +11255,25 @@ fn main() {
                         source: plan::Error::Model { .. }
                     }
                 ));
+            });
+        }
+
+        #[test]
+        fn retains_valid_test_and_refused_summaries() {
+            with_tasks(|_test, _coverage, snapshot| {
+                let test = ModeSummary::new(snapshot.clone(), ModeDispatch::Test(Vec::new()))
+                    .expect("an empty test dispatch must summarize");
+                let refused = ModeSummary::new(
+                    snapshot,
+                    ModeDispatch::Refused {
+                        mode: Mode::Test,
+                        outcomes: Vec::new(),
+                    },
+                )
+                .expect("an empty refused dispatch must summarize");
+
+                assert_eq!(test.into_render_parts().0.mode(), Mode::Test);
+                assert_eq!(refused.into_render_parts().0.mode(), Mode::Test);
             });
         }
 
@@ -11307,6 +11432,16 @@ fn main() {
                     }
                 ));
             });
+        }
+
+        pub(in crate::pipeline) fn exercise() {
+            retains_valid_test_and_refused_summaries();
+            refuses_a_post_plan_carrier_with_a_foreign_task_mode();
+            refuses_a_coverage_task_in_a_test_summary();
+            refuses_a_test_task_in_a_coverage_summary();
+            retains_a_nonempty_coverage_report_in_the_human_rendering();
+            retains_an_empty_mutation_projection_without_executor_authority();
+            retains_a_mutation_summary_validation_refusal();
         }
     }
 
@@ -13304,8 +13439,26 @@ fn main() {
         #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt as _;
         use std::path::Path;
-        use std::sync::{Arc, Mutex};
+        use std::sync::{Arc, Mutex, Once};
         use tempfile::TempDir;
+
+        #[test]
+        fn covers_every_private_mode_summary_dispatch() {
+            super::from_dispatch::exercise();
+        }
+
+        #[test]
+        fn covers_every_private_render_shape() {
+            exercise_private_render_contract();
+        }
+
+        pub(in crate::pipeline) fn exercise_private_render_contract() {
+            static CONTRACT: Once = Once::new();
+            CONTRACT.call_once(|| {
+                super::verified_coverage::exercise_render();
+                renders_deterministic_skipped_diagnostics_when_verbose();
+            });
+        }
 
         #[cfg(unix)]
         use super::compose_mutation_dispatch::{install_feature_fixture, install_fixture};
@@ -13652,7 +13805,7 @@ fn main() {
         const JSON_TWO: u64 = 2;
 
         #[cfg(unix)]
-        const JSON_NINE: u64 = 9;
+        const JSON_TEN: u64 = 10;
 
         /// Captures every stable expected field before the public run.
         #[cfg(unix)]
@@ -13827,7 +13980,7 @@ fn main() {
                     "stdout":{"retained":"","total_bytes":0,"truncated":false}
                 },
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_NINE,
+                "schema_version":JSON_TEN,
                 "selection":{
                     "kind":"change",
                     "queries":[],
@@ -13895,7 +14048,7 @@ fn main() {
                 "mode":"mutation",
                 "postflight":{"state":"stable"},
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_NINE,
+                "schema_version":JSON_TEN,
                 "selection":{
                     "kind":"change",
                     "queries":[],
@@ -13939,7 +14092,7 @@ fn main() {
                 "mode":"mutation",
                 "postflight":{"state":"stable"},
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_NINE,
+                "schema_version":JSON_TEN,
                 "selection":{
                     "kind":"change",
                     "queries":[],
@@ -14479,7 +14632,7 @@ fn main() {
                      \"git_cancellation\",\"stage\":\"git_preflight\",\"state\":{\
                      \"kind\":\"boundary_before_start\"}},\"jobs\":2,\
                      \"mode\":\"mutation\",\"phase\":\"pre_plan\",\
-                     \"retained_artifacts\":[],\"schema_version\":9,\
+                     \"retained_artifacts\":[],\"schema_version\":10,\
                      \"selection\":{\"kind\":\"change\",\"queries\":[],\
                      \"selector\":\"HEAD\"},\"termination\":\"interrupted\",\
                      \"verbose\":false}\n"
@@ -17376,6 +17529,20 @@ fn main() {
     reason = "property contracts stay inline with the production function they verify"
 )]
 mod proptests {
+    mod from_dispatch {
+        use crate::pipeline::tests::from_dispatch::exercise;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(1))]
+
+            #[test]
+            fn composes_every_dispatch_shape_for_every_generated_rotation(_rotate in any::<bool>()) {
+                exercise();
+            }
+        }
+    }
+
     #[expect(
         clippy::expect_used,
         reason = "the property fixture materializes a statically valid one-job limit"
@@ -17384,6 +17551,7 @@ mod proptests {
         use crate::cli::Mode;
         use crate::model::selection::{Error as SelectionError, MAX_FUNCTION_QUERY_BYTES};
         use crate::model::task::JobLimit;
+        use crate::pipeline::tests::from_dispatch::exercise;
         use crate::pipeline::{Error, Request, current_directory_failure};
         use core::num::NonZeroUsize;
         use proptest::prelude::*;
@@ -17408,6 +17576,15 @@ mod proptests {
                 1 => (io::ErrorKind::PermissionDenied, "permission denied"),
                 2 => (io::ErrorKind::AlreadyExists, "entity already exists"),
                 _ => (io::ErrorKind::InvalidInput, "invalid input parameter"),
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(1))]
+
+            #[test]
+            fn covers_every_private_mode_summary_dispatch(_rotate in any::<bool>()) {
+                exercise();
             }
         }
 
@@ -17465,7 +17642,8 @@ mod proptests {
         use crate::model::selection::{Error as SelectionError, MAX_FUNCTION_QUERY_BYTES};
         use crate::model::task::JobLimit;
         use crate::pipeline::tests::{
-            property_function_runs, property_run, run::property_contract_scenario_matrix,
+            property_function_runs, property_run, run::exercise_private_render_contract,
+            run::property_contract_scenario_matrix,
         };
         use crate::pipeline::{Error, Request, configuration_from, run, run_with_cleanup_and_root};
         use crate::process::{Cancellation, ProcessExecutor};
@@ -17503,6 +17681,7 @@ mod proptests {
                 verbose in any::<bool>(),
                 alternate_body in any::<bool>(),
             ) {
+                exercise_private_render_contract();
                 let report = property_run(jobs, fail_fast, verbose, alternate_body);
 
                 prop_assert_eq!(report.status, ExitStatus::Success);

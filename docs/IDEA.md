@@ -423,6 +423,29 @@ same candidate mutants to the target function before execution. Their build
 artifacts, outcome reports, and verdicts MUST remain isolated and MUST NOT be
 merged.
 
+An exact target projection MAY prove that cargo-mutants generated no candidate
+for a selected supported function. That result is successful but explicitly
+`not_applicable` with reason `no_generated_mutants`; it is neither
+`empty_selection` nor mutation success, and it starts no mutation execution
+child. The complete pinned initial listing and exact structural attribution
+MUST prove the absence. A failed, malformed, truncated, ambiguous, or unstable
+listing MUST still fail closed rather than claim non-applicability. Mutation
+mode retains the planned unit task and any property task for that target so the
+evidence names every selected function and contract class.
+
+When every mutation task is `not_applicable`, the aggregate verdict is
+`not_applicable`. When at least one mutation task passes and every remaining
+task is `not_applicable`, the aggregate verdict is `passed`. Either successful
+aggregate MAY exit zero only while the recorded repository state is unchanged.
+Neither result makes a coverage claim, and a `not_applicable` task carries no
+ordinary mutation-verdict evidence.
+
+That is the production current-schema contract. Compatibility renderers for
+schemas V1 through V9 MUST preserve their frozen wire contract by projecting
+this state onto the former `passed` task with a blank observation and explicit
+empty mutation evidence, plus the former `passed` aggregate verdict. Production
+MUST NOT emit those legacy schemas.
+
 Every planned class task MUST independently have zero surviving and zero
 unaccounted in-scope mutants. A passing result from one test class MUST NOT
 compensate for a failing result from another.
@@ -507,8 +530,10 @@ command was not observed. When one refusal jointly depends on several
 completed requests, it MUST retain every request and bounded result in causal
 order rather than selecting one as a proxy for the others.
 
-Exit zero means every required task passed and the recorded repository inputs
-remained stable. Usage, discovery, contract, verification, external-tool, and
+Exit zero means every required task was satisfied by a pass or a proven
+mutation non-applicability and the recorded repository inputs remained stable.
+An empty selection also exits zero while explicitly recording that no function
+verification ran. Usage, discovery, contract, verification, external-tool, and
 internal-invariant failures MUST be distinguishable to an embedding caller
 through exit status plus the final JSONL summary.
 
