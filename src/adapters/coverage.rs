@@ -1185,6 +1185,22 @@ mod tests {
         }
     }
 
+    /// The `report_directory` contract.
+    mod report_directory {
+        use super::context;
+        use std::path::PathBuf;
+
+        #[test]
+        fn returns_the_task_owned_report_directory() {
+            let context = context("/owned/task");
+
+            let directory = context.report_directory();
+            let expected = PathBuf::from("/owned/task/report");
+
+            assert_eq!(directory, expected);
+        }
+    }
+
     /// The `From` contracts for typed child and selection refusals.
     mod from {
         use super::super::Error;
@@ -3722,6 +3738,30 @@ mod proptests {
                 let disjoint = left.is_disjoint_from(&right);
 
                 prop_assert!(!disjoint);
+            }
+        }
+    }
+
+    /// The `report_directory` contract over generated task roots.
+    mod report_directory {
+        use super::super::tests::context;
+        use proptest::prelude::{prop_assert_eq, proptest};
+        use proptest::string::string_regex;
+        use std::path::PathBuf;
+
+        proptest! {
+            #[test]
+            fn preserves_every_generated_task_root(
+                task in string_regex("[a-z][a-z0-9]{0,15}")
+                    .expect("the task-root pattern must compile"),
+            ) {
+                let task_root = format!("/owned/{task}");
+                let context = context(&task_root);
+
+                let directory = context.report_directory();
+                let expected = PathBuf::from(format!("{task_root}/report"));
+
+                prop_assert_eq!(directory, expected);
             }
         }
     }
