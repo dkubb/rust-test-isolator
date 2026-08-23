@@ -365,6 +365,7 @@ pub fn run_arguments(filterset: &str) -> Vec<String> {
     vec![
         "nextest".to_owned(),
         "run".to_owned(),
+        "--workspace".to_owned(),
         "--message-format".to_owned(),
         "libtest-json-plus".to_owned(),
         "--message-format-version".to_owned(),
@@ -1065,6 +1066,23 @@ mod tests {
         .join("\n")
     }
 
+    mod run_arguments {
+        use super::super::{IGNORE_DEFAULT_FILTER, run_arguments};
+
+        #[test]
+        fn selects_the_workspace_and_structured_result_contract() {
+            let arguments = run_arguments("package(=alpha) & test(=tests::double::works)");
+
+            assert!(arguments.contains(&"--workspace".to_owned()));
+            assert!(arguments.contains(&IGNORE_DEFAULT_FILTER.to_owned()));
+            assert!(
+                arguments
+                    .windows(2)
+                    .any(|pair| pair == ["--message-format", "libtest-json-plus"])
+            );
+        }
+    }
+
     mod boundary_contract {
         use crate::adapters::nextest::Error;
         use crate::contracts::{inventory, selection};
@@ -1576,6 +1594,25 @@ mod tests {
         }
 
         #[test]
+        fn selects_the_workspace_for_both_children() {
+            let executor = Replay::new(vec![
+                Ok(result(&matching_list(), Completion::Succeeded)),
+                Ok(result(&matching_run(), Completion::Succeeded)),
+            ]);
+
+            verified_run(&executor, &context(), &task(), &Cancellation::new())
+                .expect("the task must run");
+
+            assert!(
+                executor.requests.borrow().iter().all(|request| request
+                    .arguments
+                    .iter()
+                    .any(|argument| argument == "--workspace")),
+                "both children must include workspace member packages"
+            );
+        }
+
+        #[test]
         fn gives_every_child_the_owned_target_directory() {
             let executor = Replay::new(vec![
                 Ok(result(&matching_list(), Completion::Succeeded)),
@@ -1853,6 +1890,30 @@ mod tests {
             ));
             assert_eq!(executor.requests.borrow().len(), 2);
             assert!(cancellation.requested());
+        }
+    }
+}
+
+#[cfg(test)]
+/// Nextest argument projection property tests, grouped by contract function.
+mod proptests {
+    use super::run_arguments;
+    use proptest::prelude::*;
+
+    mod run_arguments {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn preserves_every_generated_filterset(filterset in ".{0,128}") {
+                let arguments = run_arguments(&filterset);
+
+                prop_assert_eq!(arguments.last(), Some(&filterset));
+                prop_assert_eq!(
+                    arguments.iter().filter(|argument| *argument == "--workspace").count(),
+                    1
+                );
+            }
         }
     }
 }

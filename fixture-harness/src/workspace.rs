@@ -91,6 +91,26 @@ const FILES: [(&str, &str); 6] = [
     ),
 ];
 
+/// A root package with no test harness and one non-default member package.
+const MEMBER_FILES: [(&str, &str); 4] = [
+    (
+        "Cargo.toml",
+        include_str!("../fixtures/member-workspace/Cargo.toml"),
+    ),
+    (
+        "src/main.rs",
+        include_str!("../fixtures/member-workspace/src/main.rs"),
+    ),
+    (
+        "member/Cargo.toml",
+        include_str!("../fixtures/member-workspace/member/Cargo.toml"),
+    ),
+    (
+        "member/src/lib.rs",
+        include_str!("../fixtures/member-workspace/member/src/lib.rs"),
+    ),
+];
+
 /// One failure while materializing a fixture workspace or creating an
 /// invocation-owned directory.
 #[expect(
@@ -149,8 +169,25 @@ impl Workspace {
     /// cannot be created.
     #[inline]
     pub fn materialize() -> Result<Self, Error> {
-        let root = owned_dir("tool-workspace")?;
-        for (relative, contents) in FILES {
+        Self::materialize_files("tool-workspace", &FILES)
+    }
+
+    /// Copies the root-package workspace whose member is excluded from the
+    /// default-member set into a fresh temporary directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the temporary directory or a fixture file
+    /// cannot be created.
+    #[inline]
+    pub fn materialize_member_workspace() -> Result<Self, Error> {
+        Self::materialize_files("member-workspace", &MEMBER_FILES)
+    }
+
+    /// Copies one checked-in fixture file set into a fresh temporary root.
+    fn materialize_files(prefix: &str, files: &[(&str, &str)]) -> Result<Self, Error> {
+        let root = owned_dir(prefix)?;
+        for &(relative, contents) in files {
             let path = root.path().join(relative);
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(|source| Error::Io { source })?;
@@ -248,7 +285,7 @@ pub fn owned_dir(prefix: &str) -> Result<TempDir, Error> {
     reason = "unit tests live inline with the code under test"
 )]
 mod tests {
-    use super::{FILES, REMOVED_VARIABLES, Workspace, owned_dir};
+    use super::{FILES, MEMBER_FILES, REMOVED_VARIABLES, Workspace, owned_dir};
     use std::fs;
 
     mod files {
@@ -313,6 +350,31 @@ mod tests {
             );
             assert!(fixture.path().join("alpha/src/lib.rs").is_file());
             assert!(fixture.path().join("beta/src/lib.rs").is_file());
+        }
+    }
+
+    mod materialize_member_workspace {
+        use super::{MEMBER_FILES, Workspace, fs};
+
+        #[test]
+        fn copies_the_root_package_and_hidden_member() {
+            let fixture = Workspace::materialize_member_workspace()
+                .expect("the member workspace must materialize");
+            let manifest =
+                fs::read_to_string(fixture.manifest_path()).expect("the manifest must be readable");
+            let paths: Vec<&str> = MEMBER_FILES.iter().map(|&(path, _)| path).collect();
+
+            assert!(manifest.contains("default-members = [\".\"]"));
+            assert_eq!(
+                paths,
+                [
+                    "Cargo.toml",
+                    "src/main.rs",
+                    "member/Cargo.toml",
+                    "member/src/lib.rs"
+                ]
+            );
+            assert!(fixture.path().join("member/src/lib.rs").is_file());
         }
     }
 

@@ -184,10 +184,11 @@ pub fn render(tests: &[&TestId]) -> Result<String, Error> {
 /// against a silently narrowed set.
 #[inline]
 #[must_use]
-pub fn list_arguments(filterset: &str) -> [String; 7] {
+pub fn list_arguments(filterset: &str) -> [String; 8] {
     [
         "nextest".to_owned(),
         "list".to_owned(),
+        "--workspace".to_owned(),
         "--message-format".to_owned(),
         "json".to_owned(),
         IGNORE_DEFAULT_FILTER.to_owned(),
@@ -510,6 +511,16 @@ mod tests {
         }
 
         #[test]
+        fn always_selects_the_workspace() {
+            let arguments = list_arguments("package(=alpha) & (test(=tests::a::b))");
+
+            assert!(
+                arguments.contains(&"--workspace".to_owned()),
+                "the workspace flag is missing: {arguments:?}"
+            );
+        }
+
+        #[test]
         fn requests_the_machine_readable_list() {
             let arguments = list_arguments("package(=alpha) & (test(=tests::a::b))");
 
@@ -619,7 +630,7 @@ mod tests {
     reason = "property fixtures materialize values from an independent valid grammar"
 )]
 mod proptests {
-    use super::{Error, render};
+    use super::{Error, list_arguments, render};
     use crate::failure::FailureClass;
     use crate::model::contract::{BinaryKind, RunnerBinaryId, TestBinaryId, TestId, TestName};
     use crate::model::function::{PackageName, TargetName};
@@ -727,6 +738,23 @@ mod proptests {
                 let observed = error.to_string();
 
                 prop_assert_eq!(observed, expected);
+            }
+        }
+    }
+
+    mod list_arguments {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn preserves_every_generated_filterset(filterset in ".{0,128}") {
+                let arguments = list_arguments(&filterset);
+
+                prop_assert_eq!(arguments.last(), Some(&filterset));
+                prop_assert_eq!(
+                    arguments.iter().filter(|argument| *argument == "--workspace").count(),
+                    1
+                );
             }
         }
     }

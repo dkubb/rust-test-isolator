@@ -17,7 +17,9 @@
 //!   restores it, so exact selection must pass that flag; and
 //! - the same fully qualified test name can exist in several packages or
 //!   binaries, so an exact filterset conjoins `package(=…)` and the retained
-//!   `binary_id(=…)`.
+//!   `binary_id(=…)`; and
+//! - `--workspace` is required when a root package's default-member set hides
+//!   the selected member package from both listing and execution.
 
 #![expect(
     clippy::implicit_return,
@@ -327,10 +329,6 @@ fn validate_name(name: &str) -> Result<(), Error> {
     reason = "tests group by contract function in the order the module documents them"
 )]
 #[expect(
-    clippy::single_call_fn,
-    reason = "the spawn helper is a named single-call function so the run mechanics stay reviewable"
-)]
-#[expect(
     clippy::inline_modules,
     reason = "unit tests live inline with the code under test"
 )]
@@ -492,7 +490,7 @@ mod tests {
 
     mod render_exact_filterset {
         use super::{
-            TestId, Workspace, list, render_binary_exact_filterset, render_exact_filterset,
+            TestId, Workspace, list, render_binary_exact_filterset, render_exact_filterset, run,
             workspace,
         };
 
@@ -619,6 +617,63 @@ mod tests {
             fixture
                 .remove_file(".config/nextest.toml")
                 .expect("the nextest configuration must uninstall");
+        }
+
+        #[test]
+        fn reaches_a_member_hidden_by_the_root_default_member_set() {
+            let fixture = Workspace::materialize_member_workspace()
+                .expect("the member workspace must materialize");
+            let list_target = workspace::owned_dir("nextest-member-list-target")
+                .expect("the list target must create");
+            let run_target = workspace::owned_dir("nextest-member-run-target")
+                .expect("the run target must create");
+            let filterset = render_binary_exact_filterset(
+                "member",
+                &[("member", "tests::witness::returns_one")],
+            )
+            .expect("the member filterset must render");
+
+            let hidden = list(
+                &fixture,
+                list_target.path(),
+                &["--ignore-default-filter", "-E", &filterset],
+            );
+            let selected = list(
+                &fixture,
+                list_target.path(),
+                &["--workspace", "--ignore-default-filter", "-E", &filterset],
+            );
+
+            assert_eq!(hidden.matched(), Vec::<TestId>::new());
+            assert_eq!(
+                selected.matched(),
+                vec![TestId {
+                    suite_id: "member".to_owned(),
+                    name: "tests::witness::returns_one".to_owned(),
+                }]
+            );
+
+            let mut command = fixture.cargo(workspace::STABLE_TOOLCHAIN);
+            command
+                .env("CARGO_TARGET_DIR", run_target.path())
+                .env("NEXTEST_EXPERIMENTAL_LIBTEST_JSON", "1")
+                .args([
+                    "nextest",
+                    "run",
+                    "--workspace",
+                    "--message-format",
+                    "libtest-json-plus",
+                    "--message-format-version",
+                    "0.1",
+                    "--ignore-default-filter",
+                    "--no-fail-fast",
+                    "-E",
+                    &filterset,
+                ]);
+            let output = run(&mut command);
+
+            assert!(output.contains("tests::witness::returns_one"));
+            assert!(output.contains("\"event\":\"ok\""));
         }
     }
 }

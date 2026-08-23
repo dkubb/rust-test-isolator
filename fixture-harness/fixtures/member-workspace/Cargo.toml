@@ -1,0 +1,15 @@
+[package]
+name = "workspace-root"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "workspace-root"
+path = "src/main.rs"
+test = false
+
+[workspace]
+members = ["member"]
+default-members = ["."]
+resolver = "2"

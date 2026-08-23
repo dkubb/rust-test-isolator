@@ -195,10 +195,11 @@ Delivered commits:
 4. `Add the cargo-mutants selection contracts`
 5. `Add the supported verification tool pins`
 
-Use one small fixture workspace and checked-in bounded outputs. Prove:
+Use small fixture workspaces and checked-in bounded outputs. Prove:
 
 - nextest's machine-readable list schema and exact package/binary/test
-  selection, including default filters, ignored tests, and zero matches;
+  selection, including default filters, ignored tests, zero matches, and a
+  root package whose default-member set hides a selected workspace member;
 - cargo-llvm-cov plus nextest command composition, independent profile paths,
   LLVM JSON files/functions/lines/regions/branches, and zero-count branches;
 - the nightly and versions needed for branch coverage; and
@@ -554,6 +555,7 @@ compiler-visible cfg and resolved feature set under the same explicit host
 target, test profile, and owned lock used by inventory and every verification
 adapter. Package targets must agree. Mutation refuses cargo-mutants
 configuration; nextest receives an owned configuration/store in every mode;
+inventory and default task relist/run pass `--workspace` to cargo-nextest; and
 coverage suppresses instrumentation cfgs that would change source activity and
 passes `--workspace` to cargo-llvm-cov so member-package contracts are built.
 Schema V5 retains V4's sealed plan

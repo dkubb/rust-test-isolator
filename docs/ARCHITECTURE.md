@@ -537,7 +537,8 @@ and `TestName` admits one or more `::`-joined ASCII identifier components.
 The renderer projects those closed types without a second string-validation
 state. Both qualifiers are required because an unqualified `test(=...)`
 filter can match across packages and across multiple test binaries in one
-package.
+package. The initial inventory and every exact-selection relist pass
+`--workspace`, so a root package cannot hide a selected member package.
 `--ignore-default-filter` is REQUIRED: a repository
 `.config/nextest.toml` `default-filter` otherwise silently masks an exactly
 selected test. A required test listed `ignored: true` still mismatches with
@@ -646,9 +647,9 @@ summary records `indeterminate` termination and the status fails closed.
 The default adapter runs cargo-nextest with the prevalidated union of the exact
 unit and any property `TestId` values for one function. It rejects default
 filters or ignored-test behavior that would silently remove a required test.
-Both list and run pass the mandatory `--ignore-default-filter`; the list
-round-trip fails before execution when an intended ignored test is not in the
-matched set.
+Both list and run pass `--workspace` and the mandatory
+`--ignore-default-filter`; the list round-trip fails before execution when an
+intended ignored test is not in the matched set.
 
 Pass requires successful runner startup, the exact intended selected set, and
 all selected tests passing. The run requests cargo-nextest 0.9.122's
@@ -1024,7 +1025,9 @@ The following are blockers, ordered before broad implementation:
 5. **Nextest exactness.** RATIFIED by the Stage 0.5 spike (Section 8.1):
    version-pinned schema, filter-match-based matching, mandatory
    `--ignore-default-filter`, ignored-test refusal, fail-closed mismatch
-   reasons, and the projection round-trip against a fixture workspace.
+   reasons, and the projection round-trip against fixture workspaces. A real
+   root-package fixture proves that filtered list and structured run both need
+   `--workspace` to reach a selected non-default member.
 6. **Coverage isolation.** RATIFIED by the Stage 0.5 spike (Section 10.2):
    command composition, disjoint per-task target and report paths proven
    under real concurrency, LLVM JSON mapping, and zero-count branch sides
