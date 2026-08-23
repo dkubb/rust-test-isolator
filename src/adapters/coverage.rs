@@ -3117,6 +3117,24 @@ mod tests {
         }
     }
 
+    mod path {
+        use super::super::TaskReport;
+        use std::path::{Path, PathBuf};
+
+        #[test]
+        fn returns_the_exact_report_path() {
+            let report = TaskReport::new(
+                "cargo llvm-cov".to_owned(),
+                PathBuf::from("/owned/report/coverage.json"),
+                "fully covered".to_owned(),
+            );
+
+            let path = report.path();
+
+            assert_eq!(path, Path::new("/owned/report/coverage.json"));
+        }
+    }
+
     pub(in crate::adapters::coverage) mod input {
         use super::{coverage_execution, foreign_task};
         use crate::model::repository::ObjectId;
@@ -4595,6 +4613,33 @@ mod proptests {
                 let command = report.command();
 
                 prop_assert_eq!(command, expected);
+            }
+        }
+    }
+
+    /// The report `path` contract over generated task directories.
+    mod path {
+        use super::super::TaskReport;
+        use proptest::prelude::{prop_assert_eq, proptest};
+        use proptest::string::string_regex;
+        use std::path::PathBuf;
+
+        proptest! {
+            #[test]
+            fn preserves_every_generated_report_path(
+                task in string_regex("[a-z][a-z0-9]{0,15}")
+                    .expect("the task-directory pattern must compile"),
+            ) {
+                let expected = PathBuf::from(format!("/owned/{task}/coverage.json"));
+                let report = TaskReport::new(
+                    "cargo llvm-cov".to_owned(),
+                    expected.clone(),
+                    "fully covered".to_owned(),
+                );
+
+                let path = report.path();
+
+                prop_assert_eq!(path, expected);
             }
         }
     }
