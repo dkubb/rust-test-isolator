@@ -1107,9 +1107,10 @@ pub(crate) fn verified_run(
 )]
 mod tests {
     use super::{
-        BRANCH_TOOLCHAIN, Context, IGNORE_DEFAULT_FILTER, PROGRAM, TOOLCHAIN_VARIABLE,
-        run_arguments,
+        BRANCH_TOOLCHAIN, Context, CoverageExecution, IGNORE_DEFAULT_FILTER, PROGRAM,
+        TOOLCHAIN_VARIABLE, run_arguments,
     };
+    use crate::coverage::TargetSpan;
     use crate::model::contract::{
         BinaryKind, ContractPrefix, ContractSet, Property, RunnerBinaryId, TestBinaryId, TestId,
         TestName, Unit,
@@ -1119,7 +1120,8 @@ mod tests {
         Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
     };
     use crate::model::repository::{
-        AbsolutePath, BuildConfiguration, FeatureSelection, Profile, RepositoryPath, TargetTriple,
+        AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile, RepositoryPath,
+        TargetTriple,
     };
     use crate::model::repository::{ToolName, ToolProbe, ToolVersions, Version};
     use crate::model::task::{Capture, JobLimit, Observation, Task, TaskScope};
@@ -1158,6 +1160,47 @@ mod tests {
             &configuration(),
         )
         .expect("the coverage context must build")
+    }
+
+    /// A valid execution sealed over the requested captured tree.
+    pub(in crate::adapters::coverage) fn coverage_execution(
+        after_tree: ObjectId,
+    ) -> CoverageExecution {
+        let plan = plan();
+        let entries = plan
+            .plan()
+            .tasks()
+            .iter()
+            .zip(["/owned/property", "/owned/unit"])
+            .map(|(task, root)| {
+                let target = TargetSpan::of(
+                    absolute("/workspace/src/lib.rs"),
+                    &"x".repeat(32),
+                    task.target().id().span,
+                )
+                .expect("the target span must build");
+                (task.id().clone(), context(root), target)
+            })
+            .collect();
+        CoverageExecution::new(after_tree, plan, entries)
+            .expect("the coverage execution must build")
+    }
+
+    /// The `after_tree` contract.
+    mod after_tree {
+        use super::coverage_execution;
+        use crate::model::repository::ObjectId;
+
+        #[test]
+        fn returns_the_exact_captured_tree() {
+            let expected = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .expect("the object ID must parse");
+            let execution = coverage_execution(expected);
+
+            let after_tree = execution.after_tree();
+
+            assert_eq!(after_tree, expected);
+        }
     }
 
     /// The `environment` contract.
@@ -3673,6 +3716,30 @@ mod tests {
     reason = "property tests fail by panicking; the harness reports the message"
 )]
 mod proptests {
+    /// The `after_tree` contract over generated object IDs.
+    mod after_tree {
+        use super::super::tests::coverage_execution;
+        use crate::model::repository::ObjectId;
+        use proptest::prelude::{prop_assert_eq, proptest};
+        use proptest::string::string_regex;
+
+        proptest! {
+            #[test]
+            fn preserves_every_generated_object_id(
+                object_id in string_regex("[0-9a-f]{40}")
+                    .expect("the object-ID pattern must compile"),
+            ) {
+                let expected = ObjectId::parse(&object_id)
+                    .expect("the generated object ID must parse");
+                let execution = coverage_execution(expected);
+
+                let after_tree = execution.after_tree();
+
+                prop_assert_eq!(after_tree, expected);
+            }
+        }
+    }
+
     /// The `environment` contract over generated task roots.
     mod environment {
         use super::super::tests::context;
