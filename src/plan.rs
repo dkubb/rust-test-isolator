@@ -896,6 +896,7 @@ mod tests {
         use crate::failure::FailureClass;
         use crate::model::repository::{ToolName, ToolProbe, ToolVersions};
         use crate::model::task::{self, Task, TaskScope};
+        use core::slice::from_ref;
 
         #[test]
         fn accepts_the_required_stable_patch_release() {
@@ -989,8 +990,8 @@ mod tests {
         #[test]
         fn refuses_tasks_that_would_share_an_output_root() {
             let repeated = target("beta", "describe");
+            let mapped = contracts(from_ref(&repeated));
             let targets = vec![repeated.clone(), repeated];
-            let mapped = contracts(&targets);
 
             let error = plan_default(&targets, &mapped, &versions(), jobs(), false)
                 .expect_err("repeated tasks must not share an output root");
@@ -1222,6 +1223,7 @@ mod tests {
         use crate::model::contract::TestClass;
         use crate::model::repository::{ToolName, ToolProbe, ToolVersions, Version};
         use crate::model::task;
+        use core::slice::from_ref;
 
         /// Parses one exact fixture report.
         fn probe(tool: ToolName, report: &str) -> ToolProbe {
@@ -1439,8 +1441,8 @@ mod tests {
         #[test]
         fn refuses_coverage_tasks_that_share_an_output_root() {
             let repeated = target("beta", "describe");
+            let mapped = contracts(from_ref(&repeated));
             let targets = vec![repeated.clone(), repeated];
-            let mapped = contracts(&targets);
 
             let error = plan_coverage(&targets, &mapped, &covered(), jobs(), false)
                 .expect_err("repeated coverage tasks must not share roots");

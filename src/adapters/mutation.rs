@@ -10856,7 +10856,7 @@ fn main() {
 
             let error = plan_mutation(
                 &targets,
-                &contracts(&targets),
+                &contracts(&proven),
                 &mutation_versions(),
                 selections(&proven),
                 jobs(),
