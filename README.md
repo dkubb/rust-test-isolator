@@ -109,8 +109,16 @@ Tests must follow the repository convention the tool can prove:
 
 - unit tests live below `mod tests`;
 - property tests live below `mod proptests`; and
-- each class groups tests below the public function or method name, such as
-  `tests::try_new::...` and `proptests::try_new::...`.
+- a free function uses `tests::<function>::<test-name>`, an inherent function
+  uses `tests::<type-path>::<function>::<test-name>`, and a trait function uses
+  `tests::<type-path>::<trait-path>::<function>::<test-name>`; property tests
+  mirror the same structure below `proptests`.
+
+Type and trait path components use snake-case Rust module spelling and retain
+their `::` boundaries. Function names remain exact and case-sensitive. A
+contract has exactly one test-name leaf. Discovery refuses before runner
+inventory if distinct function identities project to one namespace, including
+when a direct function query selected only one member of the collision.
 
 Public functions use their own contract modules. Private functions are reached
 only through public contracts in the same source module; the tool does not

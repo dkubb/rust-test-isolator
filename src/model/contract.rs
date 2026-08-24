@@ -47,7 +47,7 @@
 )]
 
 use crate::model::function::{
-    Error as FunctionError, FunctionKey, Identifier, ModulePath, PackageName, TargetName,
+    Error as FunctionError, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetName,
 };
 use core::error;
 use core::fmt;
@@ -457,6 +457,8 @@ impl fmt::Display for TestId {
 pub struct ContractPrefix<Class: ClassTag> {
     /// The source module the contract's tests live in.
     module_path: ModulePath,
+    /// The owner-qualified namespace between the class and function.
+    owner_path: Vec<Identifier>,
     /// The public contract's function name.
     contract: Identifier,
     /// The class this prefix belongs to.
@@ -470,9 +472,81 @@ impl<Class: ClassTag> ContractPrefix<Class> {
     pub const fn new(module_path: ModulePath, contract: Identifier) -> Self {
         Self {
             module_path,
+            owner_path: Vec::new(),
             contract,
             class: PhantomData,
         }
+    }
+
+    /// Projects one structured function identity to its contract
+    /// namespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an owner component cannot be projected
+    /// to a bounded identifier or the resulting namespace leaves no
+    /// room for exactly one test-name leaf.
+    #[inline]
+    pub fn for_function(key: &FunctionKey) -> Result<Self, Error> {
+        let snake_case = |identifier: &Identifier| {
+            let bytes = identifier.text().as_bytes();
+            let mut projected = String::with_capacity(bytes.len());
+            for (position, byte) in bytes.iter().copied().enumerate() {
+                if byte.is_ascii_uppercase() {
+                    let previous = position.checked_sub(1).and_then(|index| bytes.get(index));
+                    let next = bytes.get(position.wrapping_add(1));
+                    let starts_word = previous.is_some_and(|candidate| {
+                        candidate.is_ascii_lowercase()
+                            || candidate.is_ascii_digit()
+                            || (candidate.is_ascii_uppercase()
+                                && next.is_some_and(u8::is_ascii_lowercase))
+                    });
+                    if starts_word {
+                        projected.push('_');
+                    }
+                    projected.push(char::from(byte.to_ascii_lowercase()));
+                } else {
+                    projected.push(char::from(byte));
+                }
+            }
+            Identifier::parse(&projected)
+        };
+        let owner_path = match &key.owner {
+            Owner::Free => Vec::new(),
+            Owner::Inherent { type_path } => type_path
+                .segments()
+                .map(snake_case)
+                .collect::<Result<Vec<_>, _>>()?,
+            Owner::Trait {
+                trait_path,
+                type_path,
+            } => type_path
+                .segments()
+                .chain(trait_path.segments())
+                .map(snake_case)
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        let prefix_depth = key
+            .module_path
+            .components()
+            .len()
+            .wrapping_add(1)
+            .wrapping_add(owner_path.len())
+            .wrapping_add(1);
+        let test_depth = prefix_depth.wrapping_add(1);
+        if test_depth > MAX_NAME_COMPONENTS {
+            return Err(Error::TooLong {
+                domain: "projected test name depth",
+                limit: MAX_NAME_COMPONENTS,
+                length: test_depth,
+            });
+        }
+        Ok(Self {
+            module_path: key.module_path.clone(),
+            owner_path,
+            contract: key.name.clone(),
+            class: PhantomData,
+        })
     }
 
     /// The source module the contract's tests live in.
@@ -496,6 +570,21 @@ impl<Class: ClassTag> ContractPrefix<Class> {
         Class::CLASS
     }
 
+    /// Reuses this structural namespace for another contract class.
+    #[inline]
+    #[must_use]
+    pub fn for_class<Other>(&self) -> ContractPrefix<Other>
+    where
+        Other: ClassTag,
+    {
+        ContractPrefix {
+            module_path: self.module_path.clone(),
+            owner_path: self.owner_path.clone(),
+            contract: self.contract.clone(),
+            class: PhantomData,
+        }
+    }
+
     /// Whether a test name lies strictly below this prefix.
     ///
     /// A name equal to the prefix is not below it: the convention
@@ -513,10 +602,14 @@ impl<Class: ClassTag> ContractPrefix<Class> {
         if components.next().map(Identifier::text) != Some(Class::CLASS.module_name()) {
             return false;
         }
-        if components.next() != Some(&self.contract) {
-            return false;
+        for expected in &self.owner_path {
+            if components.next() != Some(expected) {
+                return false;
+            }
         }
-        components.next().is_some()
+        components.next() == Some(&self.contract)
+            && components.next().is_some()
+            && components.next().is_none()
     }
 }
 
@@ -526,7 +619,11 @@ impl<Class: ClassTag> fmt::Display for ContractPrefix<Class> {
         if !self.module_path.is_root() {
             write!(f, "{}::", self.module_path)?;
         }
-        write!(f, "{}::{}", Class::CLASS.module_name(), self.contract)
+        write!(f, "{}", Class::CLASS.module_name())?;
+        for owner in &self.owner_path {
+            write!(f, "::{owner}")?;
+        }
+        write!(f, "::{}", self.contract)
     }
 }
 
@@ -538,11 +635,11 @@ impl<Class: ClassTag> fmt::Display for ContractPrefix<Class> {
 /// this set. The keyed carrier makes duplicates unrepresentable and
 /// fixes the canonical selection order.
 ///
-/// A public target is scoped by exactly one contract prefix — its own
-/// name. A private target is scoped by every public contract prefix in
-/// its module (ARCHITECTURE Section 8.3), so the scope is a non-empty
-/// ordered set of prefixes rather than a single one, and a test must
-/// lie below at least one of them.
+/// A public target is scoped by exactly one owner-qualified contract
+/// prefix. A private target is scoped by every public contract prefix
+/// in its module (ARCHITECTURE Section 8.3), so the scope is a
+/// non-empty ordered set of prefixes rather than a single one, and a
+/// test must lie below at least one of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContractSet<Class: ClassTag> {
     /// The target function this contract scopes.
@@ -1041,6 +1138,226 @@ mod tests {
         }
     }
 
+    /// Owner-qualified `ContractPrefix` contracts.
+    mod contract_prefix {
+        /// The `ContractPrefix::new` contract.
+        mod new {
+            use super::super::{module_path, test_name};
+            use crate::model::contract::{ContractPrefix, Unit};
+            use crate::model::function::Identifier;
+
+            #[test]
+            fn builds_a_free_function_namespace_with_one_test_leaf() {
+                let prefix = ContractPrefix::<Unit>::new(
+                    module_path("model"),
+                    Identifier::parse("parse").expect("the function name must parse"),
+                );
+
+                let covered = prefix.covers(&test_name("model::tests::parse::round_trips"));
+
+                assert!(covered);
+            }
+        }
+
+        /// The `ContractPrefix::for_function` contract.
+        mod for_function {
+            use super::super::{key, module_path};
+            use crate::model::contract::{ContractPrefix, Error, MAX_NAME_COMPONENTS, Unit};
+            use crate::model::function::{Error as FunctionError, Owner, TypePath};
+
+            #[test]
+            fn projects_inherent_and_trait_owner_paths() {
+                let free = key("", "render");
+                let mut inherent = key("", "new");
+                inherent.owner = Owner::Inherent {
+                    type_path: TypePath::parse("RunId").expect("the type path must parse"),
+                };
+                let mut trait_method = key("", "fmt");
+                trait_method.owner = Owner::Trait {
+                    trait_path: TypePath::parse("fmt::Display").expect("the trait path must parse"),
+                    type_path: TypePath::parse("URL").expect("the type path must parse"),
+                };
+                let mut numeric = key("", "parse");
+                numeric.owner = Owner::Inherent {
+                    type_path: TypePath::parse("IPv6Addr").expect("the type path must parse"),
+                };
+                let mut underscored = key("", "parse");
+                underscored.owner = Owner::Inherent {
+                    type_path: TypePath::parse("A_B").expect("the type path must parse"),
+                };
+
+                let observed =
+                    [free, inherent, trait_method, numeric, underscored].map(|function| {
+                        ContractPrefix::<Unit>::for_function(&function)
+                            .expect("the owner must project")
+                            .to_string()
+                    });
+
+                assert_eq!(
+                    observed,
+                    [
+                        "tests::render",
+                        "tests::run_id::new",
+                        "tests::url::fmt::display::fmt",
+                        "tests::i_pv6_addr::parse",
+                        "tests::a_b::parse",
+                    ]
+                );
+            }
+
+            #[test]
+            fn rejects_a_snake_case_owner_above_the_identifier_bound() {
+                let owner = format!("{}a", "aA".repeat(127));
+                let mut function = key("", "parse");
+                function.owner = Owner::Inherent {
+                    type_path: TypePath::parse(&owner).expect("the source type path must parse"),
+                };
+
+                let error = ContractPrefix::<Unit>::for_function(&function)
+                    .expect_err("the expanded owner must refuse");
+
+                assert!(matches!(
+                    error,
+                    Error::Identity {
+                        source: FunctionError::TooLong {
+                            domain: "identifier length",
+                            ..
+                        }
+                    }
+                ));
+            }
+
+            #[test]
+            fn rejects_a_trait_component_above_the_identifier_bound() {
+                let owner = format!("{}a", "aA".repeat(127));
+                let mut function = key("", "parse");
+                function.owner = Owner::Trait {
+                    trait_path: TypePath::parse(&owner).expect("the source trait must parse"),
+                    type_path: TypePath::parse("Url").expect("the source type must parse"),
+                };
+
+                let error = ContractPrefix::<Unit>::for_function(&function)
+                    .expect_err("the expanded trait must refuse");
+
+                assert!(matches!(error, Error::Identity { .. }));
+            }
+
+            #[test]
+            fn rejects_a_namespace_that_leaves_no_test_leaf() {
+                let mut boundary = key("", "parse");
+                boundary.module_path = module_path(&vec!["m"; 29].join("::"));
+                let mut function = key("", "parse");
+                function.module_path = module_path(&vec!["m"; 30].join("::"));
+
+                let boundary_prefix = ContractPrefix::<Unit>::for_function(&boundary)
+                    .expect("the exact maximum-depth namespace must project");
+                let error = ContractPrefix::<Unit>::for_function(&function)
+                    .expect_err("the overdeep namespace must refuse");
+
+                assert_eq!(
+                    boundary_prefix.to_string().split("::").count(),
+                    MAX_NAME_COMPONENTS.wrapping_sub(1)
+                );
+                assert_eq!(
+                    error,
+                    Error::TooLong {
+                        domain: "projected test name depth",
+                        limit: MAX_NAME_COMPONENTS,
+                        length: 33,
+                    }
+                );
+            }
+        }
+
+        /// The `ContractPrefix::for_class` contract.
+        mod for_class {
+            use super::super::prefix;
+            use crate::model::contract::{Property, Unit};
+
+            #[test]
+            fn preserves_the_namespace_while_changing_the_class() {
+                let unit = prefix::<Unit>("model", "parse");
+
+                let property = unit.for_class::<Property>();
+
+                assert_eq!(property.to_string(), "model::proptests::parse");
+            }
+        }
+
+        /// The `ContractPrefix::covers` contract.
+        mod covers {
+            use super::super::{key, prefix, test_name};
+            use crate::model::contract::{ContractPrefix, Property, Unit};
+            use crate::model::function::{Owner, TypePath};
+
+            #[test]
+            fn accepts_only_one_exact_leaf_below_the_structured_prefix() {
+                let free = prefix::<Unit>("model", "parse");
+                let mut function = key("model", "parse");
+                function.owner = Owner::Inherent {
+                    type_path: TypePath::parse("RunId").expect("the owner must parse"),
+                };
+                let owned = ContractPrefix::<Unit>::for_function(&function)
+                    .expect("the owner must project");
+
+                let observed = [
+                    free.covers(&test_name("model::tests::parse::round_trips")),
+                    free.covers(&test_name("other::tests::parse::round_trips")),
+                    free.covers(&test_name("model::proptests::parse::round_trips")),
+                    free.covers(&test_name("model::tests::other::round_trips")),
+                    free.covers(&test_name("model::tests::parse")),
+                    free.covers(&test_name("model::tests::parse::nested::round_trips")),
+                    owned.covers(&test_name("model::tests::other::parse::round_trips")),
+                    owned.covers(&test_name("model::tests::run_id::parse::round_trips")),
+                    free.for_class::<Property>()
+                        .covers(&test_name("model::proptests::parse::round_trips")),
+                ];
+
+                assert_eq!(
+                    observed,
+                    [true, false, false, false, false, false, false, true, true]
+                );
+            }
+        }
+
+        /// The owner-qualified `Display::fmt` contract.
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::{RefusingWriter, key, prefix};
+                    use crate::model::contract::{ContractPrefix, Unit};
+                    use crate::model::function::{Owner, TypePath};
+                    use core::fmt::{self, Write as _};
+
+                    #[test]
+                    fn renders_every_component_and_propagates_each_write_refusal() {
+                        let mut function = key("model", "fmt");
+                        function.owner = Owner::Trait {
+                            trait_path: TypePath::parse("fmt::Display")
+                                .expect("the trait path must parse"),
+                            type_path: TypePath::parse("RunId").expect("the type path must parse"),
+                        };
+                        let owned = ContractPrefix::<Unit>::for_function(&function)
+                            .expect("the owner must project");
+                        let root = prefix::<Unit>("", "parse");
+
+                        let rendered = owned.to_string();
+                        let mut has_failure = false;
+                        for accepted in 0..=6 {
+                            let mut sink = RefusingWriter { accepted };
+                            has_failure |= write!(sink, "{owned}") == Err(fmt::Error);
+                        }
+                        let mut root_sink = RefusingWriter { accepted: 0 };
+
+                        assert_eq!(rendered, "model::tests::run_id::fmt::display::fmt");
+                        assert!(has_failure);
+                        assert_eq!(write!(root_sink, "{root}"), Err(fmt::Error));
+                    }
+                }
+            }
+        }
+    }
+
     /// The `TestName::parse` contract.
     mod test_name_parse {
         use crate::model::contract::{Error, MAX_NAME_COMPONENTS, TestName};
@@ -1130,7 +1447,6 @@ mod tests {
         }
 
         #[test]
-        #[should_panic(expected = "one contract owns exactly one test-name leaf")]
         fn does_not_cover_a_case_nested_below_the_test_name() {
             let scope = prefix::<Unit>("model", "try_new");
             assert!(
@@ -1184,8 +1500,9 @@ mod tests {
 
     /// The `ContractPrefix` rendering contract.
     mod contract_prefix_display {
-        use super::prefix;
-        use crate::model::contract::{Property, Unit};
+        use super::{key, prefix};
+        use crate::model::contract::{ContractPrefix, Property, Unit};
+        use crate::model::function::{Owner, TypePath};
         use core::fmt::{self, Write as _};
 
         #[test]
@@ -1213,6 +1530,25 @@ mod tests {
         fn refuses_to_render_past_a_refused_module_write() {
             let rendered = prefix::<Unit>("model", "try_new");
             let mut sink = super::RefusingWriter { accepted: 0 };
+            assert_eq!(write!(sink, "{rendered}"), Err(fmt::Error));
+        }
+
+        #[test]
+        fn refuses_to_render_past_a_refused_class_write() {
+            let rendered = prefix::<Unit>("", "try_new");
+            let mut sink = super::RefusingWriter { accepted: 0 };
+            assert_eq!(write!(sink, "{rendered}"), Err(fmt::Error));
+        }
+
+        #[test]
+        fn refuses_to_render_past_a_refused_owner_write() {
+            let mut function = key("", "new");
+            function.owner = Owner::Inherent {
+                type_path: TypePath::parse("RunId").expect("the owner must parse"),
+            };
+            let rendered =
+                ContractPrefix::<Unit>::for_function(&function).expect("the owner must project");
+            let mut sink = super::RefusingWriter { accepted: 1 };
             assert_eq!(write!(sink, "{rendered}"), Err(fmt::Error));
         }
     }
@@ -1416,6 +1752,352 @@ mod tests {
             )
             .expect("a same-module public contract scopes a private target");
             assert_eq!(set.scope(), "model::tests::try_new");
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "generated values and fixed fixture identities must satisfy their constructors"
+)]
+mod proptests {
+    /// Properties of `ContractPrefix::for_function`.
+    mod contract_prefix {
+        mod new {
+            use crate::model::contract::{ContractPrefix, TestName, Unit};
+            use crate::model::function::{Identifier, ModulePath};
+            use proptest::prelude::{ProptestConfig, prop_assert, proptest};
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(16))]
+
+                #[test]
+                fn every_bounded_function_name_owns_its_exact_leaf(
+                    function in "[a-z][a-z0-9_]{0,15}",
+                    case in "[a-z][a-z0-9_]{0,15}"
+                ) {
+                    let prefix = ContractPrefix::<Unit>::new(
+                        ModulePath::default(),
+                        Identifier::parse(&function).expect("the generated function must parse"),
+                    );
+                    let test = TestName::parse(&format!("tests::{function}::{case}"))
+                        .expect("the generated test must parse");
+
+                    let covered = prefix.covers(&test);
+
+                    prop_assert!(covered);
+                }
+            }
+        }
+
+        mod for_function {
+            use crate::model::contract::{ContractPrefix, Unit};
+            use crate::model::function::{
+                CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+                TargetName, TypePath,
+            };
+            use proptest::prelude::{ProptestConfig, prop_assert, proptest};
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(32))]
+
+                #[test]
+                fn projects_every_owner_to_lowercase_module_spelling(
+                    owner in "[A-Z][A-Za-z0-9_]{0,31}"
+                ) {
+                    let function = FunctionKey {
+                        target: CargoTarget {
+                            package: PackageName::parse("witness")
+                                .expect("the package must parse"),
+                            name: TargetName::parse("witness")
+                                .expect("the target must parse"),
+                            kind: TargetKind::Library,
+                        },
+                        module_path: ModulePath::default(),
+                        owner: Owner::Inherent {
+                            type_path: TypePath::parse(&owner)
+                                .expect("the generated type path must parse"),
+                        },
+                        name: Identifier::parse("parse")
+                            .expect("the function name must parse"),
+                    };
+
+                    let prefix = ContractPrefix::<Unit>::for_function(&function)
+                        .expect("the bounded owner must project")
+                        .to_string();
+                    let free = FunctionKey {
+                        owner: Owner::Free,
+                        ..function.clone()
+                    };
+                    let trait_method = FunctionKey {
+                        owner: Owner::Trait {
+                            trait_path: TypePath::parse("fmt::Display")
+                                .expect("the trait path must parse"),
+                            type_path: TypePath::parse("IPv6Addr")
+                                .expect("the type path must parse"),
+                        },
+                        ..function.clone()
+                    };
+                    let mut deep = free.clone();
+                    deep.module_path = ModulePath::parse(&vec!["m"; 30].join("::"))
+                        .expect("the deep module must parse");
+                    let mut boundary = free.clone();
+                    boundary.module_path = ModulePath::parse(&vec!["m"; 29].join("::"))
+                        .expect("the boundary module must parse");
+                    let separated = FunctionKey {
+                        owner: Owner::Inherent {
+                            type_path: TypePath::parse("A_Bc")
+                                .expect("the separated owner must parse"),
+                        },
+                        ..free.clone()
+                    };
+                    let long_owner = format!("{}a", "aA".repeat(127));
+                    let unprojectable = FunctionKey {
+                        owner: Owner::Inherent {
+                            type_path: TypePath::parse(&long_owner)
+                                .expect("the source owner must parse"),
+                        },
+                        ..function
+                    };
+                    let unprojectable_trait = FunctionKey {
+                        owner: Owner::Trait {
+                            trait_path: TypePath::parse(&long_owner)
+                                .expect("the source trait must parse"),
+                            type_path: TypePath::parse("Url")
+                                .expect("the source owner must parse"),
+                        },
+                        ..free.clone()
+                    };
+
+                    let free_prefix = ContractPrefix::<Unit>::for_function(&free);
+                    let trait_prefix = ContractPrefix::<Unit>::for_function(&trait_method);
+                    let boundary_prefix = ContractPrefix::<Unit>::for_function(&boundary);
+                    let separated_prefix = ContractPrefix::<Unit>::for_function(&separated);
+                    let deep_prefix = ContractPrefix::<Unit>::for_function(&deep);
+                    let refused_prefix = ContractPrefix::<Unit>::for_function(&unprojectable);
+                    let refused_trait =
+                        ContractPrefix::<Unit>::for_function(&unprojectable_trait);
+
+                    prop_assert!(prefix
+                        .split("::")
+                        .nth(1)
+                        .is_some_and(|component| component
+                            .chars()
+                            .all(|character| !character.is_ascii_uppercase())));
+                    prop_assert!(free_prefix.is_ok());
+                    prop_assert!(matches!(
+                        trait_prefix.as_ref().map(ToString::to_string),
+                        Ok(rendered)
+                            if rendered == "tests::i_pv6_addr::fmt::display::parse"
+                    ), "numeric acronym boundaries must project exactly");
+                    prop_assert!(boundary_prefix.is_ok());
+                    prop_assert!(matches!(
+                        separated_prefix.as_ref().map(ToString::to_string),
+                        Ok(rendered) if rendered == "tests::a_bc::parse"
+                    ), "an underscore before a capitalized word must not be duplicated");
+                    prop_assert!(deep_prefix.is_err());
+                    prop_assert!(refused_prefix.is_err());
+                    prop_assert!(refused_trait.is_err());
+                }
+            }
+        }
+
+        mod for_class {
+            use crate::model::contract::{ContractPrefix, Property, Unit};
+            use crate::model::function::{Identifier, ModulePath};
+            use proptest::prelude::{ProptestConfig, prop_assert_eq, proptest};
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(16))]
+
+                #[test]
+                fn changing_class_preserves_every_structural_component(
+                    function in "[a-z][a-z0-9_]{0,15}"
+                ) {
+                    let unit = ContractPrefix::<Unit>::new(
+                        ModulePath::default(),
+                        Identifier::parse(&function).expect("the generated function must parse"),
+                    );
+
+                    let property = unit.for_class::<Property>();
+
+                    prop_assert_eq!(property.to_string(), format!("proptests::{function}"));
+                }
+            }
+        }
+
+        mod covers {
+            use crate::model::contract::{ContractPrefix, Property, TestName, Unit};
+            use crate::model::function::{
+                CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+                TargetName, TypePath,
+            };
+            use proptest::prelude::{ProptestConfig, prop_assert_eq, proptest};
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(16))]
+
+                #[test]
+                fn only_the_exact_class_function_and_single_leaf_are_covered(
+                    function in "[a-z][a-z0-9_]{0,15}",
+                    case in "[a-z][a-z0-9_]{0,15}"
+                ) {
+                    let unit = ContractPrefix::<Unit>::new(
+                        ModulePath::default(),
+                        Identifier::parse(&function).expect("the generated function must parse"),
+                    );
+                    let exact = TestName::parse(&format!("tests::{function}::{case}"))
+                        .expect("the exact test must parse");
+                    let nested = TestName::parse(&format!("tests::{function}::nested::{case}"))
+                        .expect("the nested test must parse");
+                    let property = TestName::parse(&format!("proptests::{function}::{case}"))
+                        .expect("the property test must parse");
+                    let other_function = TestName::parse(&format!("tests::other::{case}"))
+                        .expect("the other-function test must parse");
+                    let no_case = TestName::parse(&format!("tests::{function}"))
+                        .expect("the leafless test name must parse");
+                    let module_prefix = ContractPrefix::<Unit>::new(
+                        ModulePath::parse("model").expect("the module must parse"),
+                        Identifier::parse(&function).expect("the function must parse"),
+                    );
+                    let module_exact = TestName::parse(&format!(
+                        "model::tests::{function}::{case}"
+                    ))
+                    .expect("the module test must parse");
+                    let other_module = TestName::parse(&format!(
+                        "other::tests::{function}::{case}"
+                    ))
+                    .expect("the other-module test must parse");
+                    let mut owner_key = FunctionKey {
+                        target: CargoTarget {
+                            package: PackageName::parse("witness")
+                                .expect("the package must parse"),
+                            name: TargetName::parse("witness")
+                                .expect("the target must parse"),
+                            kind: TargetKind::Library,
+                        },
+                        module_path: ModulePath::default(),
+                        owner: Owner::Free,
+                        name: Identifier::parse(&function).expect("the function must parse"),
+                    };
+                    owner_key.owner = Owner::Inherent {
+                        type_path: TypePath::parse("RunId").expect("the owner must parse"),
+                    };
+                    let owner_prefix = ContractPrefix::<Unit>::for_function(&owner_key)
+                        .expect("the owner must project");
+                    let owner_exact = TestName::parse(&format!(
+                        "tests::run_id::{function}::{case}"
+                    ))
+                    .expect("the owner test must parse");
+                    let other_owner = TestName::parse(&format!(
+                        "tests::other::{function}::{case}"
+                    ))
+                    .expect("the other-owner test must parse");
+
+                    let observed = [
+                        unit.covers(&exact),
+                        unit.covers(&nested),
+                        unit.covers(&property),
+                        unit.covers(&other_function),
+                        unit.covers(&no_case),
+                        unit.for_class::<Property>().covers(&property),
+                        module_prefix.covers(&module_exact),
+                        module_prefix.covers(&other_module),
+                        owner_prefix.covers(&owner_exact),
+                        owner_prefix.covers(&other_owner),
+                    ];
+
+                    prop_assert_eq!(
+                        observed,
+                        [
+                            true, false, false, false, false, true, true, false, true, false
+                        ]
+                    );
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::contract::{ContractPrefix, Unit};
+                    use crate::model::function::{
+                        CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName,
+                        TargetKind, TargetName, TypePath,
+                    };
+                    use core::fmt::{self, Write as _};
+                    use proptest::prelude::{
+                        ProptestConfig, prop_assert, prop_assert_eq, proptest,
+                    };
+
+                    struct RefusingWriter {
+                        accepted: usize,
+                    }
+
+                    #[expect(
+                        clippy::missing_trait_methods,
+                        reason = "the provided defaults for the remaining methods route through write_str"
+                    )]
+                    impl fmt::Write for RefusingWriter {
+                        fn write_str(&mut self, _text: &str) -> fmt::Result {
+                            let Some(remaining) = self.accepted.checked_sub(1) else {
+                                return Err(fmt::Error);
+                            };
+                            self.accepted = remaining;
+                            Ok(())
+                        }
+                    }
+
+                    proptest! {
+                        #![proptest_config(ProptestConfig::with_cases(16))]
+
+                        #[test]
+                        fn rendering_is_structural_and_propagates_write_refusals(
+                            owner in "[A-Z][A-Za-z0-9]{0,15}"
+                        ) {
+                            let function = FunctionKey {
+                                target: CargoTarget {
+                                    package: PackageName::parse("witness")
+                                        .expect("the package must parse"),
+                                    name: TargetName::parse("witness")
+                                        .expect("the target must parse"),
+                                    kind: TargetKind::Library,
+                                },
+                                module_path: ModulePath::parse("model")
+                                    .expect("the module must parse"),
+                                owner: Owner::Inherent {
+                                    type_path: TypePath::parse(&owner)
+                                        .expect("the generated owner must parse"),
+                                },
+                                name: Identifier::parse("parse")
+                                    .expect("the function must parse"),
+                            };
+                            let prefix = ContractPrefix::<Unit>::for_function(&function)
+                                .expect("the bounded owner must project");
+                            let root = ContractPrefix::<Unit>::new(
+                                ModulePath::default(),
+                                Identifier::parse("parse").expect("the function must parse"),
+                            );
+
+                            let rendered = prefix.to_string();
+                            let failures = (0..5)
+                                .map(|accepted| {
+                                    let mut sink = RefusingWriter { accepted };
+                                    write!(sink, "{prefix}") == Err(fmt::Error)
+                                })
+                                .collect::<Vec<_>>();
+                            let mut root_sink = RefusingWriter { accepted: 0 };
+                            let root_failure = write!(root_sink, "{root}") == Err(fmt::Error);
+
+                            prop_assert!(rendered.starts_with("model::tests::"));
+                            prop_assert!(rendered.ends_with("::parse"));
+                            prop_assert_eq!(failures.first(), Some(&true));
+                            prop_assert!(root_failure);
+                        }
+                    }
+                }
+            }
         }
     }
 }

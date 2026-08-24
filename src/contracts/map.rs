@@ -7,12 +7,10 @@
 //! functions should learn about all five missing contracts in one
 //! pass rather than one per re-run.
 //!
-//! Two production functions in one module whose contract prefixes are
-//! equal — same module and same item name on different owners — are a
-//! collision the name-only convention cannot resolve. IDEA Section 5.3
-//! requires reporting it and refusing rather than verifying one
-//! function through another's tests, and the tool never invents a
-//! private owner-qualified naming extension to paper over it.
+//! Structured owners project to explicit `::`-separated test modules.
+//! When two identities still project to one prefix, the collision is
+//! proven from discovery before inventory and refuses rather than
+//! allowing one function's evidence to verify another.
 
 #![expect(
     clippy::implicit_return,
@@ -45,12 +43,17 @@
 
 use crate::contracts::inventory::TestInventory;
 use crate::contracts::private::map_private;
-use crate::contracts::public::{Contracts, map_public};
+use crate::contracts::public::{Contracts, map_public, prefix_of};
 use crate::failure::FailureClass;
+use crate::model::contract::{ContractPrefix, Unit};
 use crate::model::function::{ExplicitInputs, FunctionKey, TargetFunction, Visibility};
 use core::error;
 use core::fmt;
 use std::collections::BTreeMap;
+
+/// The corrective action shared by static projection refusals.
+const PROJECTION_REMEDY: &str =
+    "rename or move a public function so every contract namespace is unique and bounded";
 
 /// One target that could not be mapped, with the corrective action it
 /// needs (IDEA Section 5.8).
@@ -194,6 +197,7 @@ pub fn map_all(
     module: &[(FunctionKey, Visibility, ExplicitInputs)],
     inventory: &TestInventory,
 ) -> Result<ContractMap, Error> {
+    preflight(targets, module)?;
     let mut mapped: BTreeMap<FunctionKey, Contracts> = BTreeMap::new();
     let mut unmapped: Vec<Unmapped> = Vec::new();
     for target in targets {
@@ -218,16 +222,6 @@ fn mapped_pair(
     inventory: &TestInventory,
 ) -> Result<Contracts, Unmapped> {
     let key = target.key();
-    if let Some(colliding) = collision(key, module) {
-        return Err(Unmapped {
-            qualified: key.qualified(),
-            detail: format!(
-                "the contract prefix is shared with {colliding}, which the name-only \
-                 convention cannot distinguish"
-            ),
-            remedy: "rename one function, or move one to its own module",
-        });
-    }
     let mapped = match target.visibility() {
         Visibility::PublicContract => map_public(target, inventory),
         Visibility::PrivateImplementation => map_private(target, module, inventory),
@@ -239,27 +233,96 @@ fn mapped_pair(
     })
 }
 
-/// The rendering of a function whose contract prefix collides with
-/// this target's, when the module declares one.
-fn collision(
-    key: &FunctionKey,
+/// Refuses every selected target whose relevant public-contract scope
+/// cannot project to unique namespaces.
+///
+/// This check reads discovery only, so callers can and must run it
+/// before acquiring runner inventory.
+///
+/// # Errors
+///
+/// Returns [`Error::Unmapped`] when a namespace cannot be projected or
+/// distinct structured identities project to the same prefix.
+#[inline]
+pub fn preflight(
+    targets: &[TargetFunction],
     module: &[(FunctionKey, Visibility, ExplicitInputs)],
-) -> Option<String> {
-    module
+) -> Result<(), Error> {
+    let mut unmapped = targets
         .iter()
-        .map(|entry| &entry.0)
-        .find(|candidate| {
-            candidate.target == key.target
-                && candidate.module_path == key.module_path
-                && candidate.name == key.name
-                && candidate.owner != key.owner
+        .filter_map(|target| projection_refusal(target, module))
+        .collect::<Vec<_>>();
+    if unmapped.is_empty() {
+        return Ok(());
+    }
+    unmapped.sort();
+    Err(Error::Unmapped { targets: unmapped })
+}
+
+/// One selected target's static namespace refusal, when present.
+fn projection_refusal(
+    target: &TargetFunction,
+    module: &[(FunctionKey, Visibility, ExplicitInputs)],
+) -> Option<Unmapped> {
+    let key = target.key();
+    let mut groups: BTreeMap<ContractPrefix<Unit>, Vec<&FunctionKey>> = BTreeMap::new();
+    for (candidate, visibility, _inputs) in module {
+        if *visibility != Visibility::PublicContract
+            || candidate.target != key.target
+            || candidate.module_path != key.module_path
+        {
+            continue;
+        }
+        let prefix = match prefix_of::<Unit>(candidate) {
+            Ok(prefix) => prefix,
+            Err(source) => {
+                return Some(Unmapped {
+                    qualified: key.qualified(),
+                    detail: format!(
+                        "public contract {} cannot project to a test namespace: {source}",
+                        candidate.qualified()
+                    ),
+                    remedy: PROJECTION_REMEDY,
+                });
+            }
+        };
+        let projected = groups.entry(prefix).or_default();
+        if !projected.contains(&candidate) {
+            projected.push(candidate);
+        }
+    }
+    for candidates in groups.values_mut() {
+        candidates.sort();
+    }
+    let collisions = groups
+        .into_iter()
+        .filter(|(_prefix, candidates)| {
+            candidates.len() > 1
+                && (target.visibility() == Visibility::PrivateImplementation
+                    || candidates.contains(&key))
         })
-        .map(FunctionKey::qualified)
+        .map(|(prefix, candidates)| {
+            let qualified = candidates
+                .into_iter()
+                .map(FunctionKey::qualified)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("contract prefix {prefix} is projected by {qualified}")
+        })
+        .collect::<Vec<_>>();
+    if collisions.is_empty() {
+        return None;
+    }
+    Some(Unmapped {
+        qualified: key.qualified(),
+        detail: collisions.join("; "),
+        remedy: PROJECTION_REMEDY,
+    })
 }
 
 #[cfg(test)]
-/// Report tests: the complete unmapped report and the collision the
-/// name-only convention cannot resolve, grouped by contract function.
+/// Report tests: complete unmapped reports and structured namespace
+/// projection, grouped by contract function.
 #[expect(
     clippy::expect_used,
     reason = "tests fail by panicking; the harness reports the message"
@@ -319,6 +382,127 @@ mod tests {
         }
     }
 
+    mod preflight {
+        use super::map_all::{key_with, private, public};
+        use crate::contracts::map::preflight;
+        use crate::model::function::{
+            ExplicitInputs, ModulePath, Owner, PackageName, TypePath, Visibility,
+        };
+
+        #[test]
+        fn accepts_empty_unique_duplicate_and_irrelevant_scopes() {
+            let url = key_with(
+                "beta",
+                "parse",
+                Owner::Inherent {
+                    type_path: TypePath::parse("Url").expect("the type path must parse"),
+                },
+            );
+            let mut other_package = url.clone();
+            other_package.target.package =
+                PackageName::parse("other").expect("the package must parse");
+            let mut other_module = url.clone();
+            other_module.module_path = ModulePath::parse("other").expect("the module must parse");
+            let module = vec![
+                (
+                    url.clone(),
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                ),
+                (
+                    url.clone(),
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                ),
+                (
+                    other_package,
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                ),
+                (
+                    other_module,
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                ),
+                (
+                    key_with("beta", "private", Owner::Free),
+                    Visibility::PrivateImplementation,
+                    ExplicitInputs::Present,
+                ),
+            ];
+
+            let empty = preflight(&[], &[]);
+            let unique = preflight(&[public(url)], &module);
+
+            empty.expect("an empty selection has no collisions");
+            unique.expect("a unique owner projection passes preflight");
+        }
+
+        #[test]
+        fn names_every_identity_in_a_normalized_owner_collision() {
+            let url = key_with(
+                "beta",
+                "parse",
+                Owner::Inherent {
+                    type_path: TypePath::parse("Url").expect("the type path must parse"),
+                },
+            );
+            let acronym = key_with(
+                "beta",
+                "parse",
+                Owner::Inherent {
+                    type_path: TypePath::parse("URL").expect("the type path must parse"),
+                },
+            );
+            let module = [url.clone(), acronym]
+                .map(|key| (key, Visibility::PublicContract, ExplicitInputs::Present));
+
+            let error = preflight(&[public(url)], &module)
+                .expect_err("the normalized collision must refuse");
+            let private_error =
+                preflight(&[private(key_with("beta", "helper", Owner::Free))], &module)
+                    .expect_err("a private target must refuse every collision in its public scope");
+            let rendering = error.to_string();
+
+            assert!(
+                rendering.contains("tests::url::parse")
+                    && rendering.contains("Url::parse")
+                    && rendering.contains("URL::parse"),
+                "unexpected collision: {rendering}"
+            );
+            let private_rendering = private_error.to_string();
+            assert!(
+                private_rendering.contains("helper")
+                    && private_rendering.contains("tests::url::parse")
+                    && private_rendering.contains("Url::parse")
+                    && private_rendering.contains("URL::parse"),
+                "unexpected private collision: {private_rendering}"
+            );
+        }
+
+        #[test]
+        fn refuses_an_owner_that_cannot_project_to_a_bounded_identifier() {
+            let owner = format!("{}a", "aA".repeat(127));
+            let key = key_with(
+                "beta",
+                "parse",
+                Owner::Inherent {
+                    type_path: TypePath::parse(&owner).expect("the source path must parse"),
+                },
+            );
+            let module = vec![(
+                key.clone(),
+                Visibility::PublicContract,
+                ExplicitInputs::Present,
+            )];
+
+            let error = preflight(&[public(key)], &module)
+                .expect_err("the unprojectable owner must refuse");
+
+            assert!(error.to_string().contains("cannot project"));
+        }
+    }
+
     mod map_all {
         use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
         use crate::contracts::map::map_all;
@@ -353,7 +537,7 @@ mod tests {
         }
 
         /// A root-module key in the named package with the given owner.
-        fn key_with(package: &str, name: &str, owner: Owner) -> FunctionKey {
+        pub(super) fn key_with(package: &str, name: &str, owner: Owner) -> FunctionKey {
             FunctionKey {
                 target: CargoTarget {
                     package: PackageName::parse(package).expect("the package must parse"),
@@ -372,7 +556,17 @@ mod tests {
         }
 
         /// A public target carrying the given key.
-        fn public(key: FunctionKey) -> TargetFunction {
+        pub(super) fn public(key: FunctionKey) -> TargetFunction {
+            target(key, Visibility::PublicContract)
+        }
+
+        /// A private target carrying the given key.
+        pub(super) fn private(key: FunctionKey) -> TargetFunction {
+            target(key, Visibility::PrivateImplementation)
+        }
+
+        /// A target carrying the given visibility and key.
+        fn target(key: FunctionKey, visibility: Visibility) -> TargetFunction {
             let id = FunctionId {
                 key,
                 file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
@@ -380,7 +574,7 @@ mod tests {
             };
             TargetFunction::new(
                 id,
-                Visibility::PublicContract,
+                visibility,
                 ExplicitInputs::Present,
                 &CfgActivity::Active,
             )
@@ -451,7 +645,6 @@ mod tests {
         }
 
         #[test]
-        #[should_panic(expected = "distinct owners must map to distinct contract namespaces")]
         fn maps_same_named_functions_on_distinct_owners() {
             let runner = Version::parse(SUPPORTED_RUNNER).expect("the pinned version must parse");
             let inventory = parse(OWNER_QUALIFIED, &runner).expect("the inventory must parse");
@@ -481,6 +674,31 @@ mod tests {
                 .expect("distinct owners must map to distinct contract namespaces");
 
             assert_eq!(mapped.len(), 2);
+        }
+
+        #[test]
+        fn refuses_distinct_owners_that_project_to_one_namespace() {
+            let url = key_with(
+                "beta",
+                "parse",
+                Owner::Inherent {
+                    type_path: TypePath::parse("Url").expect("the type path must parse"),
+                },
+            );
+            let acronym = key_with(
+                "beta",
+                "parse",
+                Owner::Inherent {
+                    type_path: TypePath::parse("URL").expect("the type path must parse"),
+                },
+            );
+            let module = [url.clone(), acronym]
+                .map(|key| (key, Visibility::PublicContract, ExplicitInputs::Present));
+
+            let error = map_all(&[public(url)], &module, &inventory())
+                .expect_err("the projected collision must refuse");
+
+            assert!(error.to_string().contains("tests::url::parse"));
         }
 
         #[test]
@@ -534,6 +752,296 @@ mod tests {
                 .map(|(_key, contracts)| contracts.unit().scope())
                 .collect();
             assert_eq!(scopes, vec!["tests::describe".to_owned()]);
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "generated values and fixed fixture identities must satisfy their constructors"
+)]
+mod proptests {
+    use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
+    use crate::model::function::{
+        CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier, ModulePath,
+        Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
+    };
+    use crate::model::repository::{RepositoryPath, Version};
+
+    const LIST_ALL: &str = include_str!("../../fixture-harness/fixtures/nextest/list-all.json");
+
+    fn inventory() -> TestInventory {
+        let runner = Version::parse(SUPPORTED_RUNNER).expect("the pinned version must parse");
+        parse(LIST_ALL, &runner).expect("the inventory must parse")
+    }
+
+    fn key_with(package: &str, name: &str, owner: Owner) -> FunctionKey {
+        FunctionKey {
+            target: CargoTarget {
+                package: PackageName::parse(package).expect("the package must parse"),
+                name: TargetName::parse(package).expect("the target must parse"),
+                kind: TargetKind::Library,
+            },
+            module_path: ModulePath::default(),
+            owner,
+            name: Identifier::parse(name).expect("the function name must parse"),
+        }
+    }
+
+    fn key(package: &str, name: &str) -> FunctionKey {
+        key_with(package, name, Owner::Free)
+    }
+
+    fn target(key: FunctionKey, visibility: Visibility) -> TargetFunction {
+        TargetFunction::new(
+            FunctionId {
+                key,
+                file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
+                span: SourceRange::new(0, 64).expect("the span must build"),
+            },
+            visibility,
+            ExplicitInputs::Present,
+            &CfgActivity::Active,
+        )
+        .expect("the active function must become a target")
+    }
+
+    mod map_all {
+        use super::{inventory, key, key_with, target};
+        use crate::contracts::map::map_all;
+        use crate::model::function::{ExplicitInputs, Owner, TypePath, Visibility};
+        use proptest::prelude::{ProptestConfig, any, prop_assert, proptest};
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn every_target_set_maps_completely_or_refuses_before_partial_success(reverse in any::<bool>()) {
+                let valid_key = key("beta", "describe");
+                let valid_module = vec![(
+                    valid_key.clone(),
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                )];
+                let valid = map_all(
+                    &[target(valid_key, Visibility::PublicContract)],
+                    &valid_module,
+                    &inventory(),
+                );
+                let missing_key = key("alpha", "absent_function");
+                let missing = map_all(
+                    &[target(missing_key.clone(), Visibility::PublicContract)],
+                    &[(
+                        missing_key,
+                        Visibility::PublicContract,
+                        ExplicitInputs::Present,
+                    )],
+                    &inventory(),
+                );
+                let private_key = key("beta", "private_helper");
+                let private = map_all(
+                    &[target(private_key.clone(), Visibility::PrivateImplementation)],
+                    &[
+                        (
+                            key("beta", "describe"),
+                            Visibility::PublicContract,
+                            ExplicitInputs::Present,
+                        ),
+                        (
+                            private_key,
+                            Visibility::PrivateImplementation,
+                            ExplicitInputs::Present,
+                        ),
+                    ],
+                    &inventory(),
+                );
+                let url = key_with(
+                    "beta",
+                    "parse",
+                    Owner::Inherent {
+                        type_path: TypePath::parse("Url").expect("the owner must parse"),
+                    },
+                );
+                let acronym = key_with(
+                    "beta",
+                    "parse",
+                    Owner::Inherent {
+                        type_path: TypePath::parse("URL").expect("the owner must parse"),
+                    },
+                );
+                let mut collision_module = [url.clone(), acronym]
+                    .map(|key| (key, Visibility::PublicContract, ExplicitInputs::Present));
+                if reverse {
+                    collision_module.reverse();
+                }
+                let collision = map_all(
+                    &[target(url, Visibility::PublicContract)],
+                    &collision_module,
+                    &inventory(),
+                );
+                let empty = map_all(&[], &[], &inventory());
+
+                prop_assert!(valid.is_ok());
+                prop_assert!(private.is_ok());
+                prop_assert!(missing.is_err());
+                prop_assert!(collision.is_err());
+                prop_assert!(empty.is_ok());
+            }
+        }
+    }
+
+    mod preflight {
+        use super::{key, key_with, target};
+        use crate::contracts::map::preflight;
+        use crate::model::function::{
+            CargoTarget, ExplicitInputs, FunctionKey, ModulePath, Owner, PackageName, TypePath,
+            Visibility,
+        };
+        use proptest::prelude::{ProptestConfig, any, prop_assert, proptest};
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn every_relevant_scope_is_unique_or_reports_all_colliders(reverse in any::<bool>()) {
+                let url = key_with(
+                    "beta",
+                    "parse",
+                    Owner::Inherent {
+                        type_path: TypePath::parse("Url").expect("the owner must parse"),
+                    },
+                );
+                let acronym = key_with(
+                    "beta",
+                    "parse",
+                    Owner::Inherent {
+                        type_path: TypePath::parse("URL").expect("the owner must parse"),
+                    },
+                );
+                let mut collision_module = vec![
+                    (
+                        url.clone(),
+                        Visibility::PublicContract,
+                        ExplicitInputs::Present,
+                    ),
+                    (
+                        acronym,
+                        Visibility::PublicContract,
+                        ExplicitInputs::Present,
+                    ),
+                ];
+                if reverse {
+                    collision_module.reverse();
+                }
+                let public_collision = preflight(
+                    &[target(url.clone(), Visibility::PublicContract)],
+                    &collision_module,
+                );
+                let private_collision = preflight(
+                    &[target(key("beta", "helper"), Visibility::PrivateImplementation)],
+                    &collision_module,
+                );
+                let unique = preflight(
+                    &[target(url.clone(), Visibility::PublicContract)],
+                    &[(
+                        url.clone(),
+                        Visibility::PublicContract,
+                        ExplicitInputs::Present,
+                    )],
+                );
+                let duplicate = preflight(
+                    &[target(url.clone(), Visibility::PublicContract)],
+                    &[
+                        (
+                            url.clone(),
+                            Visibility::PublicContract,
+                            ExplicitInputs::Present,
+                        ),
+                        (
+                            url.clone(),
+                            Visibility::PublicContract,
+                            ExplicitInputs::Present,
+                        ),
+                    ],
+                );
+                let owner = format!("{}a", "aA".repeat(127));
+                let unprojectable_key = key_with(
+                    "beta",
+                    "parse",
+                    Owner::Inherent {
+                        type_path: TypePath::parse(&owner).expect("the source owner must parse"),
+                    },
+                );
+                let unprojectable = preflight(
+                    &[target(
+                        unprojectable_key.clone(),
+                        Visibility::PublicContract,
+                    )],
+                    &[(
+                        unprojectable_key.clone(),
+                        Visibility::PublicContract,
+                        ExplicitInputs::Present,
+                    )],
+                );
+                let mut other_module = unprojectable_key.clone();
+                other_module.module_path =
+                    ModulePath::parse("other").expect("the other module must parse");
+                let other_package = FunctionKey {
+                    target: CargoTarget {
+                        package: PackageName::parse("other").expect("the package must parse"),
+                        ..url.target.clone()
+                    },
+                    ..url.clone()
+                };
+                let private = FunctionKey {
+                    owner: unprojectable_key.owner,
+                    ..key("beta", "private")
+                };
+                let irrelevant = FunctionKey {
+                    module_path: ModulePath::parse("other").expect("the other module must parse"),
+                    ..key("beta", "other")
+                };
+                let ignores_irrelevant = preflight(
+                    &[target(url.clone(), Visibility::PublicContract)],
+                    &[
+                        (
+                            url,
+                            Visibility::PublicContract,
+                            ExplicitInputs::Present,
+                        ),
+                        (
+                            private,
+                            Visibility::PrivateImplementation,
+                            ExplicitInputs::Present,
+                        ),
+                        (
+                            other_package,
+                            Visibility::PublicContract,
+                            ExplicitInputs::Present,
+                        ),
+                        (
+                            other_module,
+                            Visibility::PublicContract,
+                            ExplicitInputs::Present,
+                        ),
+                        (
+                            irrelevant,
+                            Visibility::PrivateImplementation,
+                            ExplicitInputs::Present,
+                        ),
+                    ],
+                );
+                let empty = preflight(&[], &[]);
+
+                prop_assert!(public_collision.is_err());
+                prop_assert!(private_collision.is_err());
+                prop_assert!(unique.is_ok());
+                prop_assert!(duplicate.is_ok());
+                prop_assert!(unprojectable.is_err());
+                prop_assert!(ignores_irrelevant.is_ok());
+                prop_assert!(empty.is_ok());
+            }
         }
     }
 }

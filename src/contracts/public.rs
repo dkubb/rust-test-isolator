@@ -213,13 +213,17 @@ impl Contracts {
 }
 
 /// The contract prefix one public target carries in one class.
+///
+/// # Errors
+///
+/// Returns a model refusal when the structured owner cannot project
+/// to a bounded test namespace.
 #[inline]
-#[must_use]
-pub fn prefix_of<Class>(key: &FunctionKey) -> ContractPrefix<Class>
+pub fn prefix_of<Class>(key: &FunctionKey) -> Result<ContractPrefix<Class>, contract::Error>
 where
     Class: ClassTag,
 {
-    ContractPrefix::new(key.module_path.clone(), key.name.clone())
+    ContractPrefix::for_function(key)
 }
 
 /// Maps one public target function onto its applicable contract sets.
@@ -231,8 +235,9 @@ where
 /// contract contradicts the validated model.
 #[inline]
 pub fn map_public(target: &TargetFunction, inventory: &TestInventory) -> Result<Contracts, Error> {
-    let unit = class_set::<Unit>(target.key(), &[prefix_of(target.key())], inventory)?;
-    let property_prefixes = [prefix_of(target.key())];
+    let unit_prefixes = [prefix_of::<Unit>(target.key())?];
+    let unit = class_set::<Unit>(target.key(), &unit_prefixes, inventory)?;
+    let property_prefixes = [unit_prefixes[0].for_class::<Property>()];
     match target.explicit_inputs() {
         ExplicitInputs::Present => Ok(Contracts::UnitAndProperty {
             unit,
@@ -413,6 +418,38 @@ mod tests {
         }
     }
 
+    mod prefix_of {
+        use super::map_public::target;
+        use crate::contracts::public::prefix_of;
+        use crate::model::contract::{Property, Unit};
+        use crate::model::function::{Owner, TypePath};
+
+        #[test]
+        fn projects_every_class_from_the_same_structured_owner() {
+            let mut key = target("beta", "parse").key().clone();
+            key.owner = Owner::Inherent {
+                type_path: TypePath::parse("RunId").expect("the owner must parse"),
+            };
+
+            let observed = (
+                prefix_of::<Unit>(&key)
+                    .expect("the unit prefix must project")
+                    .to_string(),
+                prefix_of::<Property>(&key)
+                    .expect("the property prefix must project")
+                    .to_string(),
+            );
+
+            assert_eq!(
+                observed,
+                (
+                    "tests::run_id::parse".to_owned(),
+                    "proptests::run_id::parse".to_owned(),
+                )
+            );
+        }
+    }
+
     mod map_public {
         use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
         use crate::contracts::public::{Contracts, Error, class_set_with, map_public, prefix_of};
@@ -443,7 +480,7 @@ mod tests {
         }
 
         /// A public root-module target in the given package.
-        fn target(package: &str, name: &str) -> TargetFunction {
+        pub(super) fn target(package: &str, name: &str) -> TargetFunction {
             target_with_inputs(package, name, ExplicitInputs::Present)
         }
 
@@ -478,9 +515,6 @@ mod tests {
         }
 
         #[test]
-        #[should_panic(
-            expected = "owner-qualified contract prefixes must preserve structured owners"
-        )]
         fn projects_each_structured_owner_to_its_contract_namespace() {
             let free = target("beta", "render").key().clone();
             let mut inherent = target("beta", "new").key().clone();
@@ -493,8 +527,11 @@ mod tests {
                 type_path: TypePath::parse("RunId").expect("the type path must parse"),
             };
 
-            let observed =
-                [free, inherent, trait_method].map(|key| prefix_of::<Unit>(&key).to_string());
+            let observed = [free, inherent, trait_method].map(|key| {
+                prefix_of::<Unit>(&key)
+                    .expect("the structured owner must project")
+                    .to_string()
+            });
 
             assert_eq!(
                 observed,
@@ -642,6 +679,39 @@ mod tests {
         }
 
         #[test]
+        fn refuses_an_owner_that_cannot_project_to_a_contract_prefix() {
+            let owner = format!("{}a", "aA".repeat(127));
+            let key = FunctionKey {
+                target: CargoTarget {
+                    package: PackageName::parse("beta").expect("the package must parse"),
+                    name: TargetName::parse("beta").expect("the target must parse"),
+                    kind: TargetKind::Library,
+                },
+                module_path: ModulePath::default(),
+                owner: Owner::Inherent {
+                    type_path: TypePath::parse(&owner).expect("the source path must parse"),
+                },
+                name: Identifier::parse("parse").expect("the name must parse"),
+            };
+            let target = TargetFunction::new(
+                FunctionId {
+                    key,
+                    file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
+                    span: SourceRange::new(0, 64).expect("the span must build"),
+                },
+                Visibility::PublicContract,
+                ExplicitInputs::Present,
+                &CfgActivity::Active,
+            )
+            .expect("the active function must become a target");
+
+            let error =
+                map_public(&target, &inventory()).expect_err("the unprojectable owner must refuse");
+
+            assert!(matches!(error, Error::Model { .. }));
+        }
+
+        #[test]
         fn names_the_prefix_that_selected_nothing() {
             let inventory = inventory();
 
@@ -671,7 +741,7 @@ mod tests {
         fn retains_a_contract_set_model_failure() {
             let inventory = inventory();
             let target = target("beta", "describe");
-            let prefix = prefix_of::<Unit>(target.key());
+            let prefix = prefix_of::<Unit>(target.key()).expect("the prefix must project");
             let refuse = |_key, _prefix, _tests| {
                 Err(contract::Error::Empty {
                     domain: "injected contract set",
@@ -752,6 +822,177 @@ mod tests {
             let error = map_public(&target(), &inventory).expect_err("an ignored test must refuse");
 
             assert_eq!(error.class(), FailureClass::Contract);
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "generated values and fixed fixture identities must satisfy their constructors"
+)]
+mod proptests {
+    use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
+    use crate::model::function::{
+        CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier, ModulePath,
+        Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
+    };
+    use crate::model::repository::{RepositoryPath, Version};
+
+    const LIST_ALL: &str = include_str!("../../fixture-harness/fixtures/nextest/list-all.json");
+    const OPTIONAL_IGNORED: &str = r#"{"test-count":2,"rust-suites":{"alpha":{
+        "package-name":"alpha","binary-id":"alpha","binary-name":"alpha","kind":"lib",
+        "status":"listed","testcases":{
+        "tests::issue_token::preserves_value":{"ignored":false,
+          "filter-match":{"status":"matches"}},
+        "proptests::issue_token::ignored_probe":{"ignored":true,
+          "filter-match":{"status":"mismatch","reason":"ignored"}}}}}}"#;
+
+    fn inventory() -> TestInventory {
+        let runner = Version::parse(SUPPORTED_RUNNER).expect("the pinned version must parse");
+        parse(LIST_ALL, &runner).expect("the inventory must parse")
+    }
+
+    fn optional_ignored() -> TestInventory {
+        let runner = Version::parse(SUPPORTED_RUNNER).expect("the pinned version must parse");
+        parse(OPTIONAL_IGNORED, &runner).expect("the optional inventory must parse")
+    }
+
+    fn target(package: &str, name: &str, inputs: ExplicitInputs) -> TargetFunction {
+        let key = FunctionKey {
+            target: CargoTarget {
+                package: PackageName::parse(package).expect("the package must parse"),
+                name: TargetName::parse(package).expect("the target must parse"),
+                kind: TargetKind::Library,
+            },
+            module_path: ModulePath::default(),
+            owner: Owner::Free,
+            name: Identifier::parse(name).expect("the function name must parse"),
+        };
+        target_from_key(key, inputs)
+    }
+
+    fn target_from_key(key: FunctionKey, inputs: ExplicitInputs) -> TargetFunction {
+        TargetFunction::new(
+            FunctionId {
+                key,
+                file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
+                span: SourceRange::new(0, 64).expect("the span must build"),
+            },
+            Visibility::PublicContract,
+            inputs,
+            &CfgActivity::Active,
+        )
+        .expect("the active function must become a target")
+    }
+
+    mod prefix_of {
+        use super::target;
+        use crate::contracts::public::prefix_of;
+        use crate::model::contract::{Property, Unit};
+        use crate::model::function::{ExplicitInputs, Owner, TypePath};
+        use proptest::prelude::{ProptestConfig, prop_assert, prop_assert_eq, proptest};
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(16))]
+
+            #[test]
+            fn every_owner_projects_identically_across_classes(
+                owner in "[A-Z][A-Za-z0-9]{0,15}"
+            ) {
+                let mut key = target("beta", "parse", ExplicitInputs::Present)
+                    .key()
+                    .clone();
+                key.owner = Owner::Inherent {
+                    type_path: TypePath::parse(&owner)
+                        .expect("the generated owner must parse"),
+                };
+
+                let unit = prefix_of::<Unit>(&key)
+                    .expect("the unit prefix must project")
+                    .to_string();
+                let property = prefix_of::<Property>(&key)
+                    .expect("the property prefix must project")
+                    .to_string();
+
+                prop_assert!(unit.ends_with("::parse"));
+                prop_assert!(property.ends_with("::parse"));
+                prop_assert_eq!(
+                    unit.strip_prefix("tests::"),
+                    property.strip_prefix("proptests::")
+                );
+            }
+        }
+    }
+
+    mod map_public {
+        use super::{inventory, optional_ignored, target};
+        use crate::contracts::public::{Contracts, map_public};
+        use crate::model::function::{ExplicitInputs, FunctionKey, Owner, TypePath};
+        use proptest::prelude::{ProptestConfig, any, prop_assert, proptest};
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(16))]
+
+            #[test]
+            fn every_input_shape_retains_exactly_its_applicable_classes(variable in any::<bool>()) {
+                let inputs = if variable {
+                    ExplicitInputs::Present
+                } else {
+                    ExplicitInputs::None
+                };
+
+                let described = map_public(&target("beta", "describe", inputs), &inventory())
+                    .expect("the authored classes must map");
+                let zero_input = map_public(
+                    &target("alpha", "issue_token", ExplicitInputs::None),
+                    &inventory(),
+                )
+                .expect("the absent optional property must be not applicable");
+                let missing = map_public(
+                    &target("alpha", "absent_function", ExplicitInputs::Present),
+                    &inventory(),
+                );
+                let ignored = map_public(
+                    &target("alpha", "double_until", ExplicitInputs::Present),
+                    &inventory(),
+                );
+                let missing_property = map_public(
+                    &target("alpha", "issue_token", ExplicitInputs::Present),
+                    &inventory(),
+                );
+                let ignored_optional = map_public(
+                    &target("alpha", "issue_token", ExplicitInputs::None),
+                    &optional_ignored(),
+                );
+                let owner = format!("{}a", "aA".repeat(127));
+                let base = target("beta", "parse", ExplicitInputs::Present);
+                let unprojectable_key = FunctionKey {
+                    owner: Owner::Inherent {
+                        type_path: TypePath::parse(&owner).expect("the source owner must parse"),
+                    },
+                    ..base.key().clone()
+                };
+                let unprojectable_target = super::target_from_key(
+                    unprojectable_key,
+                    ExplicitInputs::Present,
+                );
+                let unprojectable = map_public(&unprojectable_target, &inventory());
+
+                prop_assert!(
+                    matches!(described, Contracts::UnitAndProperty { .. }),
+                    "described contracts must retain both classes"
+                );
+                prop_assert!(
+                    matches!(zero_input, Contracts::UnitOnly { .. }),
+                    "zero-input contracts must omit an absent property class"
+                );
+                prop_assert!(missing.is_err());
+                prop_assert!(ignored.is_err());
+                prop_assert!(missing_property.is_err());
+                prop_assert!(ignored_optional.is_err());
+                prop_assert!(unprojectable.is_err());
+            }
         }
     }
 }

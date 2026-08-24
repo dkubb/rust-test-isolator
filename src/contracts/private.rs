@@ -31,7 +31,7 @@
 
 use crate::contracts::inventory::TestInventory;
 use crate::contracts::public::{Contracts, Error, class_set, class_set_optional, prefix_of};
-use crate::model::contract::{Property, Unit};
+use crate::model::contract::{ContractPrefix, Property, Unit};
 use crate::model::function::{ExplicitInputs, FunctionKey, TargetFunction, Visibility};
 
 /// Maps one private target function onto the public contracts of its
@@ -57,10 +57,10 @@ pub fn map_private(
     let unit_prefixes = public
         .iter()
         .map(|contract| prefix_of(contract.0))
-        .collect::<Vec<_>>();
-    let property_prefixes = public
+        .collect::<Result<Vec<_>, _>>()?;
+    let property_prefixes = unit_prefixes
         .iter()
-        .map(|contract| prefix_of(contract.0))
+        .map(ContractPrefix::for_class::<Property>)
         .collect::<Vec<_>>();
     let unit_contracts = class_set::<Unit>(key, &unit_prefixes, inventory)?;
     if public
@@ -128,12 +128,12 @@ mod tests {
     mod map_private {
         use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
         use crate::contracts::private::map_private;
-        use crate::contracts::public::Contracts;
+        use crate::contracts::public::{Contracts, Error};
         use crate::model::contract::TestId;
         use crate::model::function::{
             CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
             ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName,
-            Visibility,
+            TypePath, Visibility,
         };
         use crate::model::repository::{RepositoryPath, Version};
 
@@ -264,6 +264,30 @@ mod tests {
                 error.to_string().contains("exposes no public contract"),
                 "unexpected rendering: {error}"
             );
+        }
+
+        #[test]
+        fn refuses_a_public_scope_that_cannot_project() {
+            let owner = format!("{}a", "aA".repeat(127));
+            let public = FunctionKey {
+                owner: Owner::Inherent {
+                    type_path: TypePath::parse(&owner).expect("the source path must parse"),
+                },
+                ..key("describe")
+            };
+            let module = vec![
+                (public, Visibility::PublicContract, ExplicitInputs::Present),
+                (
+                    key("is_large"),
+                    Visibility::PrivateImplementation,
+                    ExplicitInputs::Present,
+                ),
+            ];
+
+            let error = map_private(&target(), &module, &inventory())
+                .expect_err("the unprojectable public scope must refuse");
+
+            assert!(matches!(error, Error::Model { .. }));
         }
 
         #[test]
@@ -436,6 +460,164 @@ mod tests {
                 map_private(&target(), &nested, &inventory).expect("the public scope must map");
 
             assert_eq!(pair.unit().scope(), "tests::describe");
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "generated values and fixed fixture identities must satisfy their constructors"
+)]
+#[expect(
+    clippy::arbitrary_source_item_ordering,
+    reason = "property fixtures precede the contract module that exercises them"
+)]
+mod proptests {
+    use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
+    use crate::model::function::{
+        CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier, ModulePath,
+        Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
+    };
+    use crate::model::repository::{RepositoryPath, Version};
+
+    const LIST_ALL: &str = include_str!("../../fixture-harness/fixtures/nextest/list-all.json");
+    const OPTIONAL_IGNORED: &str = r#"{"test-count":2,"rust-suites":{"alpha":{
+        "package-name":"alpha","binary-id":"alpha","binary-name":"alpha","kind":"lib",
+        "status":"listed","testcases":{
+        "tests::issue_token::preserves_value":{"ignored":false,
+          "filter-match":{"status":"matches"}},
+        "proptests::issue_token::ignored_probe":{"ignored":true,
+          "filter-match":{"status":"mismatch","reason":"ignored"}}}}}}"#;
+
+    fn inventory_from(raw: &str) -> TestInventory {
+        let runner = Version::parse(SUPPORTED_RUNNER).expect("the pinned version must parse");
+        parse(raw, &runner).expect("the inventory must parse")
+    }
+
+    fn inventory() -> TestInventory {
+        inventory_from(LIST_ALL)
+    }
+
+    fn key(package: &str, name: &str) -> FunctionKey {
+        FunctionKey {
+            target: CargoTarget {
+                package: PackageName::parse(package).expect("the package must parse"),
+                name: TargetName::parse(package).expect("the target must parse"),
+                kind: TargetKind::Library,
+            },
+            module_path: ModulePath::default(),
+            owner: Owner::Free,
+            name: Identifier::parse(name).expect("the function name must parse"),
+        }
+    }
+
+    fn target(package: &str) -> TargetFunction {
+        TargetFunction::new(
+            FunctionId {
+                key: key(package, "private_helper"),
+                file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
+                span: SourceRange::new(0, 64).expect("the span must build"),
+            },
+            Visibility::PrivateImplementation,
+            ExplicitInputs::Present,
+            &CfgActivity::Active,
+        )
+        .expect("the active helper must become a target")
+    }
+
+    fn module(
+        package: &str,
+        contract: &str,
+        inputs: ExplicitInputs,
+    ) -> Vec<(FunctionKey, Visibility, ExplicitInputs)> {
+        vec![
+            (key(package, contract), Visibility::PublicContract, inputs),
+            (
+                key(package, "private_helper"),
+                Visibility::PrivateImplementation,
+                ExplicitInputs::Present,
+            ),
+        ]
+    }
+
+    mod map_private {
+        use super::{OPTIONAL_IGNORED, inventory, inventory_from, key, module, target};
+        use crate::contracts::private::map_private;
+        use crate::contracts::public::Contracts;
+        use crate::model::function::{ExplicitInputs, FunctionKey, Owner, TypePath, Visibility};
+        use proptest::prelude::{ProptestConfig, any, prop_assert, proptest};
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn every_public_scope_shape_is_explicitly_mapped_or_refused(reverse in any::<bool>()) {
+                let mut cases = vec![
+                    ("beta", "describe", ExplicitInputs::Present),
+                    ("beta", "describe", ExplicitInputs::None),
+                    ("alpha", "issue_token", ExplicitInputs::None),
+                ];
+                if reverse {
+                    cases.reverse();
+                }
+                let mapped = cases
+                    .into_iter()
+                    .map(|(package, contract, inputs)| {
+                        map_private(
+                            &target(package),
+                            &module(package, contract, inputs),
+                            &inventory(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let empty = map_private(&target("beta"), &[], &inventory());
+                let missing_unit = map_private(
+                    &target("alpha"),
+                    &module("alpha", "absent_function", ExplicitInputs::Present),
+                    &inventory(),
+                );
+                let missing_property = map_private(
+                    &target("alpha"),
+                    &module("alpha", "issue_token", ExplicitInputs::Present),
+                    &inventory(),
+                );
+                let ignored_optional = map_private(
+                    &target("alpha"),
+                    &module("alpha", "issue_token", ExplicitInputs::None),
+                    &inventory_from(OPTIONAL_IGNORED),
+                );
+                let owner = format!("{}a", "aA".repeat(127));
+                let public = FunctionKey {
+                    owner: Owner::Inherent {
+                        type_path: TypePath::parse(&owner).expect("the source owner must parse"),
+                    },
+                    ..key("beta", "describe")
+                };
+                let unprojectable = map_private(
+                    &target("beta"),
+                    &[
+                        (public, Visibility::PublicContract, ExplicitInputs::Present),
+                        (
+                            key("beta", "private_helper"),
+                            Visibility::PrivateImplementation,
+                            ExplicitInputs::Present,
+                        ),
+                    ],
+                    &inventory(),
+                );
+
+                prop_assert!(matches!(
+                    mapped.first(),
+                    Some(Ok(Contracts::UnitAndProperty { .. } | Contracts::UnitOnly { .. }))
+                ), "the first mapped scope must have an applicable contract shape");
+                prop_assert!(mapped.iter().all(Result::is_ok));
+                prop_assert!(empty.is_err());
+                prop_assert!(missing_unit.is_err());
+                prop_assert!(missing_property.is_err());
+                prop_assert!(ignored_optional.is_err());
+                prop_assert!(unprojectable.is_err());
+            }
         }
     }
 }

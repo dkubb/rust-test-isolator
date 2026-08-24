@@ -381,13 +381,13 @@ mod tests {
             let key = function_key("double");
             let unit = ContractSet::new(
                 key.clone(),
-                prefix_of::<Unit>(&key),
+                prefix_of::<Unit>(&key).expect("the unit prefix must project"),
                 vec![test_id("alpha", "tests::double::works")],
             )
             .expect("the unit set must build");
             let property = ContractSet::new(
                 key.clone(),
-                prefix_of::<Property>(&key),
+                prefix_of::<Property>(&key).expect("the property prefix must project"),
                 vec![test_id("alpha", "proptests::double::holds")],
             )
             .expect("the property set must build");

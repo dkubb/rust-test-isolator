@@ -58,7 +58,9 @@ use crate::adapters::nextest::{self, Context};
 use crate::cargo::{Error as CargoError, ModuleIndex, SourceTarget, configuration, metadata};
 use crate::cli::Mode;
 use crate::contracts::inventory::{self, TestInventory};
-use crate::contracts::map::{self, ContractMap, map_all};
+use crate::contracts::map::{
+    self, ContractMap, map_all, preflight as contract_namespace_preflight,
+};
 use crate::discover::current::{self, intersect_changed, select_current};
 use crate::discover::targets::{self, Configurations, Discovery, Sources as _, discover};
 #[cfg(test)]
@@ -4565,6 +4567,15 @@ fn mode_attempt_for_run<E>(
 where
     E: Executor + Sync,
 {
+    let preflight_targets = captured
+        .discovery()
+        .targets()
+        .targets()
+        .cloned()
+        .collect::<Vec<_>>();
+    contract_namespace_preflight(&preflight_targets, captured.discovery().module_functions())
+        .map_err(|source| Error::Contracts { source })
+        .map_err(|primary| before_report_refusal(PlanlessStage::ContractMapping, primary))?;
     let configuration = snapshot.build_configuration().clone();
     let cargo = CargoExecutionContext::new(versions, &configuration);
     let workspace_path = workspace.to_string();
@@ -4670,6 +4681,10 @@ fn verified_for_run<E>(
 where
     E: Executor + Sync,
 {
+    let preflight_targets = discovery.targets().targets().cloned().collect::<Vec<_>>();
+    contract_namespace_preflight(&preflight_targets, discovery.module_functions())
+        .map_err(|source| Error::Contracts { source })
+        .map_err(|primary| before_report_refusal(PlanlessStage::ContractMapping, primary))?;
     if discovery.targets().targets().next().is_none() {
         return Ok(Vec::new());
     }
@@ -9392,7 +9407,6 @@ mod tests {
         }
 
         #[test]
-        #[should_panic(expected = "contract namespace preflight must precede inventory")]
         fn refuses_a_static_namespace_collision_before_inventory() {
             let calls = Arc::new(AtomicUsize::new(0));
             let executor = CountingInventoryProcess {
@@ -9413,7 +9427,15 @@ mod tests {
             )
             .expect_err("a statically colliding namespace must refuse");
 
-            assert!(matches!(error.into_primary(), Error::Contracts { .. }));
+            let primary = error.into_primary();
+            let rendering = primary.to_string();
+            assert!(matches!(primary, Error::Contracts { .. }));
+            assert!(
+                rendering.contains("tests::url::parse")
+                    && rendering.contains("Url::parse")
+                    && rendering.contains("URL::parse"),
+                "the collision must name the prefix and both identities: {rendering}"
+            );
             assert_eq!(
                 calls.load(Ordering::SeqCst),
                 0,
@@ -10124,9 +10146,13 @@ mod tests {
             retains_a_metadata_process_refusal_before_discovery();
             retains_an_unstarted_metadata_refusal_without_child_evidence();
             retains_a_source_reader_refusal_before_discovery_completes();
+            refuses_a_static_namespace_collision_before_inventory();
             preserves_the_captured_tree_and_exact_empty_plan();
             preserves_a_typed_planning_refusal();
             refuses_an_unmapped_target_before_planning();
+            retains_the_completed_inventory_for_a_coverage_contract_refusal();
+            retains_the_completed_inventory_for_a_test_contract_refusal();
+            routes_a_post_inventory_test_plan_refusal_without_child_evidence();
             dispatches_test_outcomes_from_the_captured_discovery();
             dispatches_coverage_from_the_exact_captured_inputs();
             preserves_a_coverage_inventory_refusal_while_summarizing();
@@ -12071,9 +12097,8 @@ fn main() {
     /// public contract passing.
     const PRIVATE_CHANGE: &str = "\x20   value >= 101";
 
-    /// A library declaring two same-named methods on different owners,
-    /// which one contract prefix cannot distinguish.
-    const COLLIDING_LIBRARY: &str = "//! Witness library with a colliding contract prefix.\n\
+    /// A library declaring two same-named methods on distinct owners.
+    const COLLIDING_LIBRARY: &str = "//! Witness library with owner-qualified contracts.\n\
         \n\
         /// The first owner.\n\
         pub struct Alpha;\n\
@@ -12123,6 +12148,37 @@ fn main() {
 
     /// The colliding library's changed body line.
     const COLLIDING_CHANGE: &str = "\x20       \"ALPHA\"";
+
+    /// A library whose distinct owner spellings project to one test module.
+    const NORMALIZED_COLLISION_LIBRARY: &str = "//! Witness library with a normalized owner collision.\n\
+        \n\
+        /// A conventional URL owner.\n\
+        pub struct Url;\n\
+        \n\
+        /// An acronym URL owner.\n\
+        pub struct URL;\n\
+        \n\
+        impl Url {\n\
+        \x20   /// Parses through the conventional owner.\n\
+        \x20   #[must_use]\n\
+        \x20   pub fn parse() -> &'static str {\n\
+        \x20       \"url\"\n\
+        \x20   }\n\
+        }\n\
+        \n\
+        impl URL {\n\
+        \x20   /// Parses through the acronym owner.\n\
+        \x20   #[must_use]\n\
+        \x20   pub fn parse() -> &'static str {\n\
+        \x20       \"URL\"\n\
+        \x20   }\n\
+        }\n";
+
+    /// The normalized-collision library's committed body line.
+    const NORMALIZED_COLLISION_BODY: &str = "\x20       \"url\"";
+
+    /// The normalized-collision library's changed body line.
+    const NORMALIZED_COLLISION_CHANGE: &str = "\x20       \"Url\"";
 
     mod class {
         use crate::adapters::coverage::Error as CoverageError;
@@ -13546,9 +13602,11 @@ fn main() {
         use super::{
             BROKEN_CHANGE, CDYLIB_MANIFEST, CFG_TWIN_PRIVATE_LIBRARY, COLLIDING_BODY,
             COLLIDING_CHANGE, COLLIDING_LIBRARY, CORRECT_CHANGE, FEATURE_LIBRARY, FEATURE_MANIFEST,
-            LIBRARY, MANIFEST, ORIGINAL_BODY, PRIVATE_BODY, PRIVATE_CHANGE, PRIVATE_LIBRARY,
-            REQUIRED_FEATURE_MANIFEST, ROOT_LIBRARY_MANIFEST, STRUCT_CHANGE, STRUCT_LIBRARY,
-            UNCOVERED_CHANGE, ZERO_INPUT_BODY, ZERO_INPUT_CHANGE, ZERO_INPUT_LIBRARY,
+            LIBRARY, MANIFEST, NORMALIZED_COLLISION_BODY, NORMALIZED_COLLISION_CHANGE,
+            NORMALIZED_COLLISION_LIBRARY, ORIGINAL_BODY, PRIVATE_BODY, PRIVATE_CHANGE,
+            PRIVATE_LIBRARY, REQUIRED_FEATURE_MANIFEST, ROOT_LIBRARY_MANIFEST, STRUCT_CHANGE,
+            STRUCT_LIBRARY, UNCOVERED_CHANGE, ZERO_INPUT_BODY, ZERO_INPUT_CHANGE,
+            ZERO_INPUT_LIBRARY,
         };
         use crate::cli::Mode;
         use crate::failure::{ExitStatus, FailureClass};
@@ -14449,15 +14507,17 @@ fn main() {
         ) -> (usize, usize) {
             let private_count = contract_scenario_matrix(start);
             #[cfg(unix)]
-            let public_scenarios: [fn(); 3] = [
+            let public_scenarios: [fn(); 4] = [
                 retains_selector_preflight_and_resolution_failures,
                 retains_lockfile_preparation_and_module_graph_failures,
                 returns_an_empty_mutation_report_without_listing_or_task_children,
+                refuses_a_normalized_owner_collision_before_inventory,
             ];
             #[cfg(not(unix))]
-            let public_scenarios: [fn(); 2] = [
+            let public_scenarios: [fn(); 3] = [
                 retains_selector_preflight_and_resolution_failures,
                 retains_lockfile_preparation_and_module_graph_failures,
+                refuses_a_normalized_owner_collision_before_inventory,
             ];
             let public_count = run_scenarios(&public_scenarios, start);
 
@@ -15982,7 +16042,6 @@ fn main() {
         }
 
         #[test]
-        #[should_panic(expected = "distinct owners must map to distinct contract namespaces")]
         fn verifies_same_named_functions_on_distinct_owners() {
             let repo = packaged(MANIFEST, COLLIDING_LIBRARY);
 
@@ -15990,6 +16049,31 @@ fn main() {
                 .expect("distinct owners must map to distinct contract namespaces");
 
             assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+        }
+
+        #[test]
+        fn refuses_a_normalized_owner_collision_before_inventory() {
+            let repo = packaged(MANIFEST, NORMALIZED_COLLISION_LIBRARY);
+
+            let error = rewritten(
+                &repo,
+                NORMALIZED_COLLISION_LIBRARY,
+                NORMALIZED_COLLISION_BODY,
+                NORMALIZED_COLLISION_CHANGE,
+            )
+            .expect_err("the normalized owner collision must refuse");
+            let rendering = error.to_string();
+
+            assert_eq!(
+                error.exit_status(),
+                ExitStatus::Failed(FailureClass::Contract)
+            );
+            assert!(
+                rendering.contains("tests::url::parse")
+                    && rendering.contains("Url::parse")
+                    && rendering.contains("URL::parse"),
+                "unexpected collision: {rendering}"
+            );
         }
 
         #[test]
@@ -17950,9 +18034,9 @@ mod proptests {
             fn preserves_every_source_proven_private_stage(start in any::<usize>()) {
                 let executed = property_contract_scenario_matrix(start);
                 #[cfg(unix)]
-                let expected = (4, 3);
+                let expected = (4, 4);
                 #[cfg(not(unix))]
-                let expected = (4, 2);
+                let expected = (4, 3);
 
                 prop_assert_eq!(executed, expected);
             }

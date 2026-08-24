@@ -6871,8 +6871,12 @@ mod tests {
                     .expect("the test name must parse"),
                 })
                 .collect();
-            ContractSet::new(target.key().clone(), prefix_of(target.key()), tests)
-                .expect("the contract set must build")
+            ContractSet::new(
+                target.key().clone(),
+                prefix_of(target.key()).expect("the fixture prefix must project"),
+                tests,
+            )
+            .expect("the contract set must build")
         }
 
         fn mapped_pair(
