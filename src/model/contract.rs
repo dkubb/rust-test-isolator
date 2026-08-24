@@ -585,6 +585,21 @@ impl<Class: ClassTag> ContractPrefix<Class> {
         }
     }
 
+    /// Whether this namespace is equal to or a structural ancestor of
+    /// another namespace in the same module and class.
+    #[inline]
+    #[must_use]
+    pub fn is_prefix_of(&self, other: &Self) -> bool {
+        if self.module_path != other.module_path {
+            return false;
+        }
+        let mut other_components = other.owner_path.iter().chain(iter::once(&other.contract));
+        self.owner_path
+            .iter()
+            .chain(iter::once(&self.contract))
+            .all(|component| other_components.next() == Some(component))
+    }
+
     /// Whether a test name lies strictly below this prefix.
     ///
     /// A name equal to the prefix is not below it: the convention
@@ -1284,6 +1299,36 @@ mod tests {
             }
         }
 
+        /// The `ContractPrefix::is_prefix_of` contract.
+        mod is_prefix_of {
+            use super::super::{key, prefix};
+            use crate::model::contract::{ContractPrefix, Unit};
+            use crate::model::function::{Owner, TypePath};
+
+            #[test]
+            fn distinguishes_equal_ancestor_sibling_and_foreign_namespaces() {
+                let ancestor = prefix::<Unit>("model", "url");
+                let mut method = key("model", "parse");
+                method.owner = Owner::Inherent {
+                    type_path: TypePath::parse("Url").expect("the owner must parse"),
+                };
+                let descendant =
+                    ContractPrefix::<Unit>::for_function(&method).expect("the method must project");
+                let sibling = prefix::<Unit>("model", "other");
+                let foreign = prefix::<Unit>("other", "url");
+
+                let observed = [
+                    ancestor.is_prefix_of(&ancestor),
+                    ancestor.is_prefix_of(&descendant),
+                    descendant.is_prefix_of(&ancestor),
+                    ancestor.is_prefix_of(&sibling),
+                    ancestor.is_prefix_of(&foreign),
+                ];
+
+                assert_eq!(observed, [true, true, false, false, false]);
+            }
+        }
+
         /// The `ContractPrefix::covers` contract.
         mod covers {
             use super::super::{key, prefix, test_name};
@@ -1923,6 +1968,63 @@ mod proptests {
                     let property = unit.for_class::<Property>();
 
                     prop_assert_eq!(property.to_string(), format!("proptests::{function}"));
+                }
+            }
+        }
+
+        mod is_prefix_of {
+            use crate::model::contract::{ContractPrefix, Unit};
+            use crate::model::function::{
+                CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+                TargetName, TypePath,
+            };
+            use proptest::prelude::{ProptestConfig, prop_assert, proptest};
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(16))]
+
+                #[test]
+                fn every_owner_extension_preserves_only_the_ancestor_direction(
+                    owner in "[a-m][a-m0-9_]{0,15}",
+                    function in "[a-z][a-z0-9_]{0,15}",
+                    sibling in "[n-z][n-z0-9_]{0,15}",
+                ) {
+                    let ancestor = ContractPrefix::<Unit>::new(
+                        ModulePath::default(),
+                        Identifier::parse(&owner).expect("the owner must parse"),
+                    );
+                    let method = FunctionKey {
+                        target: CargoTarget {
+                            package: PackageName::parse("witness")
+                                .expect("the package must parse"),
+                            name: TargetName::parse("witness")
+                                .expect("the target must parse"),
+                            kind: TargetKind::Library,
+                        },
+                        module_path: ModulePath::default(),
+                        owner: Owner::Inherent {
+                            type_path: TypePath::parse(&owner)
+                                .expect("the owner path must parse"),
+                        },
+                        name: Identifier::parse(&function)
+                            .expect("the function must parse"),
+                    };
+                    let descendant = ContractPrefix::<Unit>::for_function(&method)
+                        .expect("the method must project");
+                    let disjoint = ContractPrefix::<Unit>::new(
+                        ModulePath::default(),
+                        Identifier::parse(&sibling).expect("the sibling must parse"),
+                    );
+                    let foreign = ContractPrefix::<Unit>::new(
+                        ModulePath::parse("other").expect("the foreign module must parse"),
+                        Identifier::parse(&owner).expect("the foreign function must parse"),
+                    );
+
+                    prop_assert!(ancestor.is_prefix_of(&ancestor));
+                    prop_assert!(ancestor.is_prefix_of(&descendant));
+                    prop_assert!(!descendant.is_prefix_of(&ancestor));
+                    prop_assert!(!ancestor.is_prefix_of(&disjoint));
+                    prop_assert!(!ancestor.is_prefix_of(&foreign));
                 }
             }
         }

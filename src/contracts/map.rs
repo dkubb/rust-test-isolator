@@ -53,7 +53,7 @@ use std::collections::BTreeMap;
 
 /// The corrective action shared by static projection refusals.
 const PROJECTION_REMEDY: &str =
-    "rename or move a public function so every contract namespace is unique and bounded";
+    "change the public API or contract grammar so every contract namespace is unique and disjoint";
 
 /// One target that could not be mapped, with the corrective action it
 /// needs (IDEA Section 5.8).
@@ -286,16 +286,13 @@ fn projection_refusal(
                 });
             }
         };
-        let projected = groups.entry(prefix).or_default();
-        if !projected.contains(&candidate) {
-            projected.push(candidate);
-        }
+        groups.entry(prefix).or_default().push(candidate);
     }
     for candidates in groups.values_mut() {
         candidates.sort();
     }
-    let collisions = groups
-        .into_iter()
+    let mut collisions = groups
+        .iter()
         .filter(|(_prefix, candidates)| {
             candidates.len() > 1
                 && (target.visibility() == Visibility::PrivateImplementation
@@ -303,13 +300,42 @@ fn projection_refusal(
         })
         .map(|(prefix, candidates)| {
             let qualified = candidates
-                .into_iter()
-                .map(FunctionKey::qualified)
+                .iter()
+                .map(|candidate| candidate.qualified())
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("contract prefix {prefix} is projected by {qualified}")
         })
         .collect::<Vec<_>>();
+    let prefixes = groups.iter().collect::<Vec<_>>();
+    for (index, (left_prefix, left_candidates)) in prefixes.iter().enumerate() {
+        for (right_prefix, right_candidates) in prefixes.iter().skip(index.wrapping_add(1)) {
+            if !left_prefix.is_prefix_of(right_prefix) {
+                continue;
+            }
+            if target.visibility() == Visibility::PublicContract
+                && !left_candidates.contains(&key)
+                && !right_candidates.contains(&key)
+            {
+                continue;
+            }
+            let mut candidates = left_candidates
+                .iter()
+                .chain(right_candidates.iter())
+                .copied()
+                .collect::<Vec<_>>();
+            candidates.sort();
+            let qualified = candidates
+                .into_iter()
+                .map(FunctionKey::qualified)
+                .collect::<Vec<_>>()
+                .join(", ");
+            collisions.push(format!(
+                "contract prefixes {left_prefix} and {right_prefix} overlap and are projected by \
+                 {qualified}"
+            ));
+        }
+    }
     if collisions.is_empty() {
         return None;
     }
@@ -390,7 +416,7 @@ mod tests {
         };
 
         #[test]
-        fn accepts_empty_unique_duplicate_and_irrelevant_scopes() {
+        fn accepts_empty_unique_and_irrelevant_scopes() {
             let url = key_with(
                 "beta",
                 "parse",
@@ -404,11 +430,6 @@ mod tests {
             let mut other_module = url.clone();
             other_module.module_path = ModulePath::parse("other").expect("the module must parse");
             let module = vec![
-                (
-                    url.clone(),
-                    Visibility::PublicContract,
-                    ExplicitInputs::Present,
-                ),
                 (
                     url.clone(),
                     Visibility::PublicContract,
@@ -436,6 +457,41 @@ mod tests {
 
             empty.expect("an empty selection has no collisions");
             unique.expect("a unique owner projection passes preflight");
+        }
+
+        #[test]
+        fn refuses_structurally_equal_functions_from_distinct_source_items() {
+            let function = key_with(
+                "beta",
+                "parse",
+                Owner::Inherent {
+                    type_path: TypePath::parse("Url").expect("the type path must parse"),
+                },
+            );
+            let module = [
+                (
+                    function.clone(),
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                ),
+                (
+                    function.clone(),
+                    Visibility::PublicContract,
+                    ExplicitInputs::Present,
+                ),
+            ];
+
+            let error = preflight(&[public(function)], &module)
+                .expect_err("equal structured identities must still collide");
+            let rendering = error.to_string();
+
+            assert!(
+                rendering.contains(
+                    "contract prefix tests::url::parse is projected by \
+                     Url::parse, Url::parse"
+                ),
+                "unexpected collision: {rendering}"
+            );
         }
 
         #[test]
@@ -478,6 +534,48 @@ mod tests {
                     && private_rendering.contains("URL::parse"),
                 "unexpected private collision: {private_rendering}"
             );
+        }
+
+        #[test]
+        fn names_both_identities_in_an_ancestor_namespace_collision() {
+            let free = key_with("beta", "url", Owner::Free);
+            let method = key_with(
+                "beta",
+                "parse",
+                Owner::Inherent {
+                    type_path: TypePath::parse("Url").expect("the type path must parse"),
+                },
+            );
+            let module = [free.clone(), method.clone()]
+                .map(|key| (key, Visibility::PublicContract, ExplicitInputs::Present));
+
+            let free_error =
+                preflight(&[public(free)], &module).expect_err("the ancestor prefix must refuse");
+            let method_error = preflight(&[public(method)], &module)
+                .expect_err("the descendant prefix must refuse");
+            let private_error =
+                preflight(&[private(key_with("beta", "helper", Owner::Free))], &module)
+                    .expect_err("a private target must refuse the ancestor collision");
+
+            for error in [free_error, method_error, private_error] {
+                let rendering = error.to_string();
+                assert!(
+                    rendering.contains("tests::url")
+                        && rendering.contains("tests::url::parse")
+                        && rendering.contains("projected by url, Url::parse"),
+                    "unexpected collision: {rendering}"
+                );
+            }
+
+            let unrelated = key_with("beta", "other", Owner::Free);
+            let mut extended = module.to_vec();
+            extended.push((
+                unrelated.clone(),
+                Visibility::PublicContract,
+                ExplicitInputs::Present,
+            ));
+            preflight(&[public(unrelated)], &extended)
+                .expect("an unrelated public target does not own the collision");
         }
 
         #[test]
@@ -528,6 +626,19 @@ mod tests {
             "tests::beta::name::names_beta":{"ignored":false,
               "filter-match":{"status":"matches"}},
             "proptests::beta::name::is_stable":{"ignored":false,
+              "filter-match":{"status":"matches"}}}}}}"#;
+
+        /// Contracts whose function and test leaves differ only by case.
+        const CASE_DISTINCT: &str = r#"{"test-count":4,"rust-suites":{"beta":{
+            "package-name":"beta","binary-id":"beta","binary-name":"beta","kind":"lib",
+            "status":"listed","testcases":{
+            "tests::render::Case":{"ignored":false,
+              "filter-match":{"status":"matches"}},
+            "proptests::render::Case":{"ignored":false,
+              "filter-match":{"status":"matches"}},
+            "tests::Render::case":{"ignored":false,
+              "filter-match":{"status":"matches"}},
+            "proptests::Render::case":{"ignored":false,
               "filter-match":{"status":"matches"}}}}}}"#;
 
         /// The parsed fixture inventory.
@@ -674,6 +785,37 @@ mod tests {
                 .expect("distinct owners must map to distinct contract namespaces");
 
             assert_eq!(mapped.len(), 2);
+        }
+
+        #[test]
+        fn keeps_case_distinct_functions_and_test_leaves_separate() {
+            let runner = Version::parse(SUPPORTED_RUNNER).expect("the pinned version must parse");
+            let inventory = parse(CASE_DISTINCT, &runner).expect("the inventory must parse");
+            let lower = key("beta", "render");
+            let upper = key("beta", "Render");
+            let targets = vec![public(lower.clone()), public(upper.clone())];
+            let module = [lower.clone(), upper.clone()]
+                .map(|key| (key, Visibility::PublicContract, ExplicitInputs::Present));
+
+            let mapped = map_all(&targets, &module, &inventory)
+                .expect("case-distinct functions must map independently");
+            let lower_tests = mapped
+                .get(&lower)
+                .expect("the lowercase function must map")
+                .unit()
+                .tests()
+                .map(|test| test.name.to_string())
+                .collect::<Vec<_>>();
+            let upper_tests = mapped
+                .get(&upper)
+                .expect("the uppercase function must map")
+                .unit()
+                .tests()
+                .map(|test| test.name.to_string())
+                .collect::<Vec<_>>();
+
+            assert_eq!(lower_tests, ["tests::render::Case"]);
+            assert_eq!(upper_tests, ["tests::Render::case"]);
         }
 
         #[test]
@@ -965,6 +1107,118 @@ mod proptests {
                         ),
                     ],
                 );
+                let free = key_with("beta", "url", Owner::Free);
+                let method = key_with(
+                    "beta",
+                    "parse",
+                    Owner::Inherent {
+                        type_path: TypePath::parse("Url").expect("the owner must parse"),
+                    },
+                );
+                let ancestor = preflight(
+                    &[target(free.clone(), Visibility::PublicContract)],
+                    &[
+                        (
+                            free,
+                            Visibility::PublicContract,
+                            ExplicitInputs::Present,
+                        ),
+                        (
+                            method,
+                            Visibility::PublicContract,
+                            ExplicitInputs::Present,
+                        ),
+                    ],
+                );
+                let descendant = key_with(
+                    "beta",
+                    "parse",
+                    Owner::Inherent {
+                        type_path: TypePath::parse("Url").expect("the owner must parse"),
+                    },
+                );
+                let descendant_ancestor = preflight(
+                    &[target(descendant.clone(), Visibility::PublicContract)],
+                    &[
+                        (
+                            key_with("beta", "url", Owner::Free),
+                            Visibility::PublicContract,
+                            ExplicitInputs::Present,
+                        ),
+                        (
+                            descendant,
+                            Visibility::PublicContract,
+                            ExplicitInputs::Present,
+                        ),
+                    ],
+                );
+                let private_ancestor = preflight(
+                    &[target(key("beta", "helper"), Visibility::PrivateImplementation)],
+                    &[
+                        (
+                            key_with("beta", "url", Owner::Free),
+                            Visibility::PublicContract,
+                            ExplicitInputs::Present,
+                        ),
+                        (
+                            key_with(
+                                "beta",
+                                "parse",
+                                Owner::Inherent {
+                                    type_path: TypePath::parse("Url")
+                                        .expect("the owner must parse"),
+                                },
+                            ),
+                            Visibility::PublicContract,
+                            ExplicitInputs::Present,
+                        ),
+                    ],
+                );
+                let unrelated = key_with("beta", "other", Owner::Free);
+                let unrelated_ancestor = preflight(
+                    &[target(unrelated.clone(), Visibility::PublicContract)],
+                    &[
+                        (
+                            key_with("beta", "url", Owner::Free),
+                            Visibility::PublicContract,
+                            ExplicitInputs::Present,
+                        ),
+                        (
+                            key_with(
+                                "beta",
+                                "parse",
+                                Owner::Inherent {
+                                    type_path: TypePath::parse("Url")
+                                        .expect("the owner must parse"),
+                                },
+                            ),
+                            Visibility::PublicContract,
+                            ExplicitInputs::Present,
+                        ),
+                        (
+                            unrelated,
+                            Visibility::PublicContract,
+                            ExplicitInputs::Present,
+                        ),
+                    ],
+                );
+                let lower = key_with("beta", "render", Owner::Free);
+                let upper = key_with("beta", "Render", Owner::Free);
+                let case_distinct = preflight(
+                    &[target(lower.clone(), Visibility::PublicContract)],
+                    &[
+                        (
+                            lower,
+                            Visibility::PublicContract,
+                            ExplicitInputs::Present,
+                        ),
+                        (
+                            upper,
+                            Visibility::PublicContract,
+                            ExplicitInputs::Present,
+                        ),
+                    ],
+                );
                 let owner = format!("{}a", "aA".repeat(127));
                 let unprojectable_key = key_with(
                     "beta",
@@ -1037,7 +1291,12 @@ mod proptests {
                 prop_assert!(public_collision.is_err());
                 prop_assert!(private_collision.is_err());
                 prop_assert!(unique.is_ok());
-                prop_assert!(duplicate.is_ok());
+                prop_assert!(duplicate.is_err());
+                prop_assert!(ancestor.is_err());
+                prop_assert!(descendant_ancestor.is_err());
+                prop_assert!(private_ancestor.is_err());
+                prop_assert!(unrelated_ancestor.is_ok());
+                prop_assert!(case_distinct.is_ok());
                 prop_assert!(unprojectable.is_err());
                 prop_assert!(ignores_irrelevant.is_ok());
                 prop_assert!(empty.is_ok());

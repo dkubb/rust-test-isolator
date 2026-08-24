@@ -379,11 +379,14 @@ test-function leaf; descendants below that leaf are not part of the contract.
 
 After discovery and before acquiring test inventory, the tool MUST project the
 contract prefixes of the selected target's relevant public-contract scope. If
-two distinct structured function identities project to the same prefix, the
-tool MUST report every colliding identity and refuse before starting any
-runner process. A direct function query MUST NOT bypass a collision with an
-unselected function in that scope. This static refusal prevents inventory,
-coverage, or mutation evidence for one function from proving another.
+two distinct source functions project to the same prefix, or either projected
+prefix is a structural ancestor of the other, the tool MUST report every
+colliding identity and prefix and refuse before starting any runner process.
+A direct function query MUST NOT bypass a collision with an unselected
+function in that scope. This static refusal prevents a descendant function
+module from being mistaken for an ancestor function's test leaf and prevents
+inventory, coverage, or mutation evidence for one function from proving
+another.
 
 ### 5.4. Default Verification
 

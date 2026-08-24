@@ -117,8 +117,9 @@ Tests must follow the repository convention the tool can prove:
 Type and trait path components use snake-case Rust module spelling and retain
 their `::` boundaries. Function names remain exact and case-sensitive. A
 contract has exactly one test-name leaf. Discovery refuses before runner
-inventory if distinct function identities project to one namespace, including
-when a direct function query selected only one member of the collision.
+inventory if distinct source functions project to equal namespaces or one
+namespace is a structural ancestor of another, including when a direct
+function query selected only one member of the collision.
 
 Public functions use their own contract modules. Private functions are reached
 only through public contracts in the same source module; the tool does not

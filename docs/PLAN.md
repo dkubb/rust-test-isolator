@@ -52,6 +52,7 @@ subject or a passing unit test.
 | 8 | Delivered | Self-dogfood, consumer comparisons, exact compatibility enforcement, artifact confinement, and terminal-evidence reconciliation are implemented; the clean full gate and all three exact-head modes pass, and a fresh independent audit found no remaining acceptance gap. |
 | 9 | Delivered | Bounded exact function queries, current-checkout direct selection, range intersection, schema-V9 evidence, and focused default, coverage, and mutation dogfood are implemented and tested. |
 | 10 | Delivered | Exact zero-candidate mutation projections produce explicit schema-V10 `not_applicable/no_generated_mutants` evidence, retain one task per applicable contract class, start no mutation child, and remain distinct from both `empty_selection` and mutation success. |
+| 11 | In progress | The owner-qualified mechanism and equal/ancestor collision preflight are implemented and focused gates pass. Migration must still preserve 167 previously usable public/private mappings before the stage is delivered. |
 
 Delivery checkpoint: on 2026-08-19, `just ci` passed from clean `main` at
 `19b3231`. The metadata-only rewrap at `275364e` retained the exact gated tree
@@ -494,6 +495,15 @@ Current dogfood evidence:
   property contracts, the same 431 prefix collisions, and the same three empty
   private scopes. The `fmt` atom renamed only its test contract module to the
   specified prefix; no production symbol was renamed or moved.
+- On 2026-08-24, the canonical empty-tree coverage sweep at `9818fc6`
+  reached the owner-qualified contract mapper and reported 1,495 targets before
+  planning: 1,372 without usable unit contracts, 120 without usable property
+  contracts, three empty private scopes, and zero namespace collisions. This
+  is a contract-mapping measurement, not a coverage verdict. The count includes
+  existing witnesses that still use the retired name-only method namespace, so
+  each next target must be classified before editing: add genuinely absent
+  coverage first; otherwise move the existing witness under its exact owner
+  namespace and then prove it with focused coverage and mutation.
 - The 2026-08-19 closure replay at `7de76a5` passes clean `just ci` and all
   three exact-head modes. Default and coverage ran serially with `--jobs 1`;
   mutation passed all 56 planned tasks after its focused evidence-schema replay
@@ -558,19 +568,20 @@ Post-delivery sequence:
    expand its unit and generated contracts until the recorded 70-task coverage
    and mutation comparisons pass; do not weaken this tool's class-independent
    claims to make adoption easier.
-3. Continue adding missing non-colliding unit and property contracts one
-   function at a time. For each test-only atom, run focused coverage, focused
-   mutation, and clean `just ci`, then repeat the canonical empty-tree sweep to
-   measure the remaining pre-plan backlog.
-4. After the missing non-colliding contracts are mapped, use exact function
-   queries to drive every mapped unit and property class to 100% isolated
-   coverage without waiting for the colliding targets to plan globally.
-5. Before renaming or moving any production symbol, audit the remaining
-   name-only collisions as a specification boundary. Ratify an owner-qualified
-   contract grammar when idiomatic trait or same-named methods prove the
-   current convention insufficient; rename only when the production name is
-   independently wrong.
-6. Once the full empty-tree coverage sweep passes, begin the empty-tree
+3. Continue adding missing unit and property contracts one function at a time.
+   For each test-only atom, run focused coverage, focused mutation, and clean
+   `just ci`, then repeat the canonical empty-tree sweep to measure the
+   remaining pre-plan backlog.
+4. Use exact function queries to drive every newly mapped unit and property
+   class to 100% isolated coverage without waiting for the full sweep to plan.
+5. Completed: the owner-qualified grammar resolves idiomatic same-named
+   methods without production renames. Equal or ancestor-related projected
+   namespaces refuse before inventory or execution. Rename a production symbol
+   only when its name is independently wrong.
+6. Classify and repair the first exact target reported by the canonical
+   empty-tree coverage sweep, then repeat the sweep to measure the remaining
+   missing contracts, legacy paths, and empty private scopes.
+7. Once the full empty-tree coverage sweep passes, begin the empty-tree
    mutation sweep in the same deterministic order.
 
 The 2026-08-19 workspace, lockfile, and ambient-input repairs completed the former
@@ -772,6 +783,48 @@ Focused downstream witness on 2026-08-23:
 - no mutation execution child started. This is a focused single-commit witness,
   not the complete downstream per-commit replay.
 
+## Stage 11: Qualify Public Contract Namespaces
+
+Goal: let idiomatic same-named functions retain distinct exact contracts while
+refusing every namespace projection that could let one function's tests prove
+another function.
+
+Status: In progress.
+
+Mechanism commits:
+
+1. `Add owner-qualified contract namespace contract`
+2. `feat: add owner-qualified contract namespaces`
+3. `fix: distinguish disjoint mutation candidates`
+4. `fix: refuse overlapping contract namespaces`
+
+Acceptance:
+
+- free functions map to `tests::<function>::<test-name>`;
+- inherent functions map to
+  `tests::<type-path>::<function>::<test-name>`;
+- trait-associated functions map to
+  `tests::<type-path>::<trait-path>::<function>::<test-name>`;
+- property contracts mirror the same structure below `proptests`;
+- type and trait path components use snake-case Rust module spelling and retain
+  real `::` boundaries, while function and test names remain exact and
+  case-sensitive;
+- exactly one test-function leaf follows every projected prefix;
+- every selected target's relevant public-contract scope is projected before
+  test inventory or mutation listing, and equal or ancestor-related prefixes
+  report every conflicting source function and prefix before a runner;
+- direct function selection cannot hide an unselected collision in the same
+  relevant scope;
+- same-named methods on distinct non-colliding owners map independently, while
+  owners such as `Url` and `URL` refuse after both project to `url`;
+- no production function is renamed merely to satisfy the contract grammar;
+- every repository contract that mapped before Stage 11 remains usable after
+  its existing unit and property witnesses move to the exact owner namespace;
+  and
+- exact self-coverage and self-mutation pass for the namespace delivery and
+  for the disjoint-candidate attribution repair exposed by dogfooding, followed
+  by the clean full repository gate.
+
 ## Deferred Work
 
 The following require a new idea-level decision before implementation:
@@ -812,3 +865,13 @@ applicability witnesses, frozen V9 projection, real cargo-mutants absence
 fixture, focused exact Symbiote replay, full 62-task coverage and mutation
 self-dogfood, clean full gate, and fresh IDEA-to-ARCHITECTURE-to-PLAN audit all
 pass on the committed repair.
+
+Stage 11 is not yet delivered. Its owner-qualified unit and property
+namespaces, exact case-sensitive leaf matching, early equal-or-ancestor prefix
+collision refusal, direct-selection witness, same-named owner fixture, focused
+self-coverage, and focused self-mutation pass. The adoption audit found 66
+formerly usable public mappings and 101 dependent private mappings that now
+require legacy contract-path migration. Stage 11 completes only after those
+167 mappings are preserved and the clean full gate and independent
+IDEA-to-ARCHITECTURE-to-PLAN audit pass. Genuinely absent contracts and empty
+private scopes remain separate hardening debt.

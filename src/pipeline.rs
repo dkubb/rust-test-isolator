@@ -9406,6 +9406,34 @@ mod tests {
             )
         }
 
+        /// One selected free function whose namespace is an ancestor of an
+        /// unselected method namespace.
+        fn ancestor_colliding_discovery() -> Discovery {
+            let method = owner_key("Url");
+            let selected = FunctionKey {
+                owner: Owner::Free,
+                name: Identifier::parse("url").expect("the function name must parse"),
+                ..method.clone()
+            };
+            let target = TargetFunction::new(
+                FunctionId {
+                    key: selected.clone(),
+                    file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
+                    span: SourceRange::new(0, 32).expect("the span must build"),
+                },
+                Visibility::PublicContract,
+                ExplicitInputs::Present,
+                &CfgActivity::Active,
+            )
+            .expect("the active function must become a target");
+            Discovery::from_current(
+                TargetSet::new(vec![target]).expect("the target set must build"),
+                [selected, method]
+                    .map(|key| (key, Visibility::PublicContract, ExplicitInputs::Present))
+                    .into(),
+            )
+        }
+
         #[test]
         fn refuses_a_static_namespace_collision_before_inventory() {
             let calls = Arc::new(AtomicUsize::new(0));
@@ -9435,6 +9463,43 @@ mod tests {
                     && rendering.contains("Url::parse")
                     && rendering.contains("URL::parse"),
                 "the collision must name the prefix and both identities: {rendering}"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "contract namespace preflight must precede inventory"
+            );
+        }
+
+        #[test]
+        fn refuses_an_ancestor_namespace_collision_before_inventory() {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let executor = CountingInventoryProcess {
+                document: EMPTY_INVENTORY,
+                calls: Arc::clone(&calls),
+            };
+            let error = verified_for_run(
+                executor,
+                Path::new("/workspace"),
+                Path::new("/owned"),
+                &ancestor_colliding_discovery(),
+                super::super::CargoExecutionContext::new(
+                    &versions(),
+                    &super::super::fixture_build_configuration(),
+                ),
+                &request(Mode::Test),
+                &Cancellation::new(),
+            )
+            .expect_err("an ancestor namespace collision must refuse");
+
+            let primary = error.into_primary();
+            let rendering = primary.to_string();
+            assert!(matches!(primary, Error::Contracts { .. }));
+            assert!(
+                rendering.contains("tests::url")
+                    && rendering.contains("tests::url::parse")
+                    && rendering.contains("projected by url, Url::parse"),
+                "the collision must name both prefixes and identities: {rendering}"
             );
             assert_eq!(
                 calls.load(Ordering::SeqCst),

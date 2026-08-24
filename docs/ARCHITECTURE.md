@@ -568,11 +568,12 @@ property tests are optional; when present, they remain part of the enforced
 contract.
 
 Discovery projects this owner-qualified namespace for every relevant public
-function before test inventory is acquired. If distinct structured identities
+function before test inventory is acquired. If distinct source functions
 project to one prefix, such as owners `Url` and `URL` both projecting to `url`,
-the preflight reports the conflict and refuses before any runner process. The
-same preflight applies when a direct function query selected only one member of
-the conflicting group.
+or one prefix is a structural ancestor of another, such as `tests::url` and
+`tests::url::parse`, the preflight reports every conflicting identity and
+prefix and refuses before any runner process. The same preflight applies when
+a direct function query selected only one member of the conflicting group.
 
 ### 8.3. Private Functions
 
