@@ -254,7 +254,7 @@ impl Repo {
     reason = "unit tests live inline with the code under test"
 )]
 mod tests {
-    use super::Repo;
+    use super::{Error, Repo};
 
     /// The pinned object ID of the one-file greeting commit; any drift
     /// means the harness stopped being deterministic.
@@ -268,17 +268,97 @@ mod tests {
             .expect("the fixture commit must succeed")
     }
 
-    mod init {
-        use super::Repo;
+    pub(super) mod repo {
+        mod init {
+            use super::super::{Error, Repo};
+            use std::env;
+            use std::ffi::OsStr;
+            use std::fs;
+            use std::process::Command;
+            use tempfile::tempdir;
 
-        #[test]
-        fn creates_an_empty_repository_on_the_fixed_branch() {
-            let repo = Repo::init().expect("the repository must initialize");
-            assert_eq!(
-                repo.git(&["symbolic-ref", "HEAD"])
-                    .expect("HEAD must resolve"),
-                "refs/heads/main"
-            );
+            const REENTRY: &str = "RUST_TEST_ISOLATOR_SCRATCH_INIT_REENTRY";
+
+            fn reenter(test: &str, kind: &str, configure: impl FnOnce(&mut Command)) {
+                let mut command = Command::new(
+                    env::current_exe().expect("the current test executable must resolve"),
+                );
+                command
+                    .arg("--exact")
+                    .arg(test)
+                    .arg("--nocapture")
+                    .env(REENTRY, kind);
+                configure(&mut command);
+
+                let output = command.output().expect("the reentered test must run");
+
+                assert!(
+                    output.status.success(),
+                    "the reentered test must pass:\nstdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+
+            #[test]
+            fn creates_an_empty_repository_on_the_fixed_branch() {
+                let repo = Repo::init().expect("the repository must initialize");
+                assert_eq!(
+                    repo.git(&["symbolic-ref", "HEAD"])
+                        .expect("HEAD must resolve"),
+                    "refs/heads/main"
+                );
+            }
+
+            #[test]
+            fn reports_a_temporary_directory_failure() {
+                if env::var_os(REENTRY).as_deref() == Some(OsStr::new("temp-directory")) {
+                    let error = Repo::init().expect_err("the invalid temp root must refuse");
+                    assert!(matches!(error, Error::Io { .. }));
+                    return;
+                }
+                let root = tempdir().expect("the parent temp root must build");
+                let invalid = root.path().join("not-a-directory");
+                fs::write(&invalid, "file").expect("the invalid temp root must be a file");
+
+                reenter(
+                    "scratch::tests::repo::init::reports_a_temporary_directory_failure",
+                    "temp-directory",
+                    |command| {
+                        command.env("TMPDIR", &invalid);
+                    },
+                );
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn reports_a_git_initialization_failure() {
+                use std::os::unix::fs::PermissionsExt as _;
+
+                if env::var_os(REENTRY).as_deref() == Some(OsStr::new("git")) {
+                    let error = Repo::init().expect_err("the failing git must refuse");
+                    assert!(matches!(error, Error::Git { .. }));
+                    return;
+                }
+                let path = tempdir().expect("the fake executable root must build");
+                let git = path.path().join("git");
+                fs::write(&git, "#!/bin/sh\nexit 64\n")
+                    .expect("the fake git executable must write");
+                let mut permissions = fs::metadata(&git)
+                    .expect("the fake git metadata must resolve")
+                    .permissions();
+                permissions.set_mode(0o755);
+                fs::set_permissions(&git, permissions)
+                    .expect("the fake git executable bit must set");
+
+                reenter(
+                    "scratch::tests::repo::init::reports_a_git_initialization_failure",
+                    "git",
+                    |command| {
+                        command.env("PATH", path.path());
+                    },
+                );
+            }
         }
     }
 
