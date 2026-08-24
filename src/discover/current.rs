@@ -1360,42 +1360,29 @@ mod tests {
         }
 
         #[test]
-        fn refuses_generic_trait_owner_collisions_with_distinct_locations() {
-            let source_text = "pub struct Failure;\n\
-                               impl From<u8> for Failure {\n\
-                                   fn from(_: u8) -> Self { Self }\n\
+        fn resolves_generic_trait_owners_independently() {
+            let source_text = "mod process { pub struct Error; }\n\
+                               mod selection { pub struct Error; }\n\
+                               pub struct Failure;\n\
+                               impl From<process::Error> for Failure {\n\
+                                   fn from(_: process::Error) -> Self { Self }\n\
                                }\n\
-                               impl From<u16> for Failure {\n\
-                                   fn from(_: u16) -> Self { Self }\n\
+                               impl From<selection::Error> for Failure {\n\
+                                   fn from(_: selection::Error) -> Self { Self }\n\
                                }\n";
             let current = library(source_text);
-            let first_start = source_text
-                .find("fn from(_: u8)")
-                .expect("the first method must exist");
-            let first_end = first_start + "fn from(_: u8) -> Self { Self }".len();
-            let second_start = source_text
-                .find("fn from(_: u16)")
-                .expect("the second method must exist");
-            let second_end = second_start + "fn from(_: u16) -> Self { Self }".len();
+            let query = "<From<process::Error> for Failure>::from";
 
-            let error = current
-                .resolve(&queries(&["<From for Failure>::from"]))
-                .expect_err("generic trait-owner collisions must remain ambiguous");
-            let expected = Error::AmbiguousQuery {
-                query: "<From for Failure>::from".to_owned(),
-                candidates: vec![
-                    format!(
-                        "alpha/lib:alpha/<From for Failure>::from \
-                         [src/lib.rs:{first_start}..{first_end}]"
-                    ),
-                    format!(
-                        "alpha/lib:alpha/<From for Failure>::from \
-                         [src/lib.rs:{second_start}..{second_end}]"
-                    ),
-                ],
-            };
+            let resolved = current
+                .resolve(&queries(&[query]))
+                .expect("the exact generic trait owner must resolve");
+            let qualified = resolved
+                .targets()
+                .targets()
+                .map(|target| target.id().key.qualified())
+                .collect::<Vec<_>>();
 
-            assert_eq!(error, expected);
+            assert_eq!(qualified, vec![query]);
         }
 
         #[test]

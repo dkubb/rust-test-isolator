@@ -459,6 +459,8 @@ pub struct ContractPrefix<Class: ClassTag> {
     module_path: ModulePath,
     /// The owner-qualified namespace between the class and function.
     owner_path: Vec<Identifier>,
+    /// The pre-generic-owner namespace retained for frozen evidence schemas.
+    legacy_owner_path: Vec<Identifier>,
     /// The public contract's function name.
     contract: Identifier,
     /// The class this prefix belongs to.
@@ -473,6 +475,7 @@ impl<Class: ClassTag> ContractPrefix<Class> {
         Self {
             module_path,
             owner_path: Vec::new(),
+            legacy_owner_path: Vec::new(),
             contract,
             class: PhantomData,
         }
@@ -511,20 +514,35 @@ impl<Class: ClassTag> ContractPrefix<Class> {
             }
             Identifier::parse(&projected)
         };
-        let owner_path = match &key.owner {
-            Owner::Free => Vec::new(),
-            Owner::Inherent { type_path } => type_path
-                .segments()
-                .map(snake_case)
-                .collect::<Result<Vec<_>, _>>()?,
+        let (owner_path, legacy_owner_path) = match &key.owner {
+            Owner::Free => (Vec::new(), Vec::new()),
+            Owner::Inherent { type_path } => {
+                let path = type_path
+                    .segments()
+                    .map(snake_case)
+                    .collect::<Result<Vec<_>, _>>()?;
+                (path.clone(), path)
+            }
             Owner::Trait {
                 trait_path,
                 type_path,
-            } => type_path
-                .segments()
-                .chain(trait_path.segments())
-                .map(snake_case)
-                .collect::<Result<Vec<_>, _>>()?,
+            } => {
+                let legacy_depth = type_path
+                    .segments()
+                    .count()
+                    .wrapping_add(trait_path.base_segments().count());
+                let current = type_path
+                    .segments()
+                    .chain(trait_path.segments())
+                    .map(snake_case)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let legacy = current
+                    .iter()
+                    .take(legacy_depth)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                (current, legacy)
+            }
         };
         let prefix_depth = key
             .module_path
@@ -544,6 +562,7 @@ impl<Class: ClassTag> ContractPrefix<Class> {
         Ok(Self {
             module_path: key.module_path.clone(),
             owner_path,
+            legacy_owner_path,
             contract: key.name.clone(),
             class: PhantomData,
         })
@@ -580,6 +599,7 @@ impl<Class: ClassTag> ContractPrefix<Class> {
         ContractPrefix {
             module_path: self.module_path.clone(),
             owner_path: self.owner_path.clone(),
+            legacy_owner_path: self.legacy_owner_path.clone(),
             contract: self.contract.clone(),
             class: PhantomData,
         }
@@ -754,6 +774,27 @@ impl<Class: ClassTag> ContractSet<Class> {
     #[must_use]
     pub fn scope(&self) -> String {
         rendered_scope(&self.prefixes)
+    }
+
+    /// The frozen pre-generic-owner scope used by legacy evidence schemas.
+    #[inline]
+    #[must_use]
+    pub(crate) fn legacy_scope(&self) -> String {
+        let projected = self
+            .prefixes
+            .iter()
+            .map(|prefix| {
+                let owner_path = prefix.legacy_owner_path.clone();
+                ContractPrefix::<Class> {
+                    module_path: prefix.module_path.clone(),
+                    owner_path: owner_path.clone(),
+                    legacy_owner_path: owner_path,
+                    contract: prefix.contract.clone(),
+                    class: PhantomData,
+                }
+            })
+            .collect::<BTreeSet<_>>();
+        rendered_scope(&projected)
     }
 
     /// Every module prefix the tests live below, in canonical order.
@@ -1178,7 +1219,7 @@ mod tests {
         mod for_function {
             use super::super::{key, module_path};
             use crate::model::contract::{ContractPrefix, Error, MAX_NAME_COMPONENTS, Unit};
-            use crate::model::function::{Error as FunctionError, Owner, TypePath};
+            use crate::model::function::{Error as FunctionError, Owner, TraitPath, TypePath};
 
             #[test]
             fn projects_inherent_and_trait_owner_paths() {
@@ -1189,7 +1230,8 @@ mod tests {
                 };
                 let mut trait_method = key("", "fmt");
                 trait_method.owner = Owner::Trait {
-                    trait_path: TypePath::parse("fmt::Display").expect("the trait path must parse"),
+                    trait_path: TraitPath::parse("fmt::Display")
+                        .expect("the trait path must parse"),
                     type_path: TypePath::parse("URL").expect("the type path must parse"),
                 };
                 let mut numeric = key("", "parse");
@@ -1221,6 +1263,24 @@ mod tests {
             }
 
             #[test]
+            fn projects_generic_trait_arguments_as_module_components() {
+                let mut function = key("adapters::coverage", "from");
+                function.owner = Owner::Trait {
+                    trait_path: TraitPath::parse("From<process::Error>")
+                        .expect("the generic trait path must parse"),
+                    type_path: TypePath::parse("Error").expect("the type path must parse"),
+                };
+
+                let prefix = ContractPrefix::<Unit>::for_function(&function)
+                    .expect("the generic trait owner must project");
+
+                assert_eq!(
+                    prefix.to_string(),
+                    "adapters::coverage::tests::error::from::process::error::from"
+                );
+            }
+
+            #[test]
             fn rejects_a_snake_case_owner_above_the_identifier_bound() {
                 let owner = format!("{}a", "aA".repeat(127));
                 let mut function = key("", "parse");
@@ -1247,7 +1307,7 @@ mod tests {
                 let owner = format!("{}a", "aA".repeat(127));
                 let mut function = key("", "parse");
                 function.owner = Owner::Trait {
-                    trait_path: TypePath::parse(&owner).expect("the source trait must parse"),
+                    trait_path: TraitPath::parse(&owner).expect("the source trait must parse"),
                     type_path: TypePath::parse("Url").expect("the source type must parse"),
                 };
 
@@ -1371,14 +1431,14 @@ mod tests {
                 mod fmt {
                     use super::super::super::super::{RefusingWriter, key, prefix};
                     use crate::model::contract::{ContractPrefix, Unit};
-                    use crate::model::function::{Owner, TypePath};
+                    use crate::model::function::{Owner, TraitPath, TypePath};
                     use core::fmt::{self, Write as _};
 
                     #[test]
                     fn renders_every_component_and_propagates_each_write_refusal() {
                         let mut function = key("model", "fmt");
                         function.owner = Owner::Trait {
-                            trait_path: TypePath::parse("fmt::Display")
+                            trait_path: TraitPath::parse("fmt::Display")
                                 .expect("the trait path must parse"),
                             type_path: TypePath::parse("RunId").expect("the type path must parse"),
                         };
@@ -1799,6 +1859,46 @@ mod tests {
             assert_eq!(set.scope(), "model::tests::try_new");
         }
     }
+
+    /// The `ContractSet` contracts added after construction.
+    mod contract_set {
+        /// The `ContractSet::legacy_scope` contract.
+        mod legacy_scope {
+            use super::super::{key, test};
+            use crate::model::contract::{ContractPrefix, ContractSet, Unit};
+            use crate::model::function::{Owner, TraitPath, TypePath};
+
+            #[test]
+            fn canonicalizes_and_deduplicates_after_projecting_generic_arguments() {
+                let generic_prefix = |argument: &str| {
+                    let mut function = key("model", "from");
+                    function.owner = Owner::Trait {
+                        trait_path: TraitPath::parse(&format!("From<{argument}>"))
+                            .expect("the generic trait path must parse"),
+                        type_path: TypePath::parse("Error")
+                            .expect("the implementing type path must parse"),
+                    };
+                    ContractPrefix::<Unit>::for_function(&function)
+                        .expect("the generic owner must project")
+                };
+                let process = generic_prefix("process::Error");
+                let selection = generic_prefix("selection::Error");
+                let set = ContractSet::union(
+                    key("model", "helper"),
+                    vec![selection, process],
+                    vec![
+                        test("model::tests::error::from::process::error::from::works"),
+                        test("model::tests::error::from::selection::error::from::works"),
+                    ],
+                )
+                .expect("the current generic scopes must build");
+
+                let observed = set.legacy_scope();
+
+                assert_eq!(observed, "model::tests::error::from::from");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1840,7 +1940,7 @@ mod proptests {
             use crate::model::contract::{ContractPrefix, Unit};
             use crate::model::function::{
                 CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
-                TargetName, TypePath,
+                TargetName, TraitPath, TypePath,
             };
             use proptest::prelude::{ProptestConfig, prop_assert, proptest};
 
@@ -1877,7 +1977,7 @@ mod proptests {
                     };
                     let trait_method = FunctionKey {
                         owner: Owner::Trait {
-                            trait_path: TypePath::parse("fmt::Display")
+                            trait_path: TraitPath::parse("fmt::Display")
                                 .expect("the trait path must parse"),
                             type_path: TypePath::parse("IPv6Addr")
                                 .expect("the type path must parse"),
@@ -1907,7 +2007,7 @@ mod proptests {
                     };
                     let unprojectable_trait = FunctionKey {
                         owner: Owner::Trait {
-                            trait_path: TypePath::parse(&long_owner)
+                            trait_path: TraitPath::parse(&long_owner)
                                 .expect("the source trait must parse"),
                             type_path: TypePath::parse("Url")
                                 .expect("the source owner must parse"),
@@ -2198,6 +2298,68 @@ mod proptests {
                             prop_assert!(root_failure);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    mod contract_set {
+        mod legacy_scope {
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
+                TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+                TargetName, TraitPath, TypePath,
+            };
+            use proptest::prelude::{ProptestConfig, prop_assert_eq, proptest};
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(16))]
+
+                #[test]
+                fn every_generic_argument_projects_to_the_same_legacy_scope(
+                    argument in "[A-Za-z][A-Za-z0-9_]{0,15}",
+                ) {
+                    let target = CargoTarget {
+                        package: PackageName::parse("witness")
+                            .expect("the package must parse"),
+                        name: TargetName::parse("witness")
+                            .expect("the target must parse"),
+                        kind: TargetKind::Library,
+                    };
+                    let function = FunctionKey {
+                        target: target.clone(),
+                        module_path: ModulePath::default(),
+                        owner: Owner::Trait {
+                            trait_path: TraitPath::parse(&format!("From<{argument}>"))
+                                .expect("the generated generic trait must parse"),
+                            type_path: TypePath::parse("Error")
+                                .expect("the implementing type must parse"),
+                        },
+                        name: Identifier::parse("from")
+                            .expect("the function must parse"),
+                    };
+                    let prefix = ContractPrefix::<Unit>::for_function(&function)
+                        .expect("the generated generic owner must project");
+                    let test = TestId {
+                        binary: TestBinaryId {
+                            package: target.package.clone(),
+                            target: target.name,
+                            kind: BinaryKind::Library,
+                            runner_id: RunnerBinaryId::parse("witness")
+                                .expect("the runner ID must parse"),
+                        },
+                        name: TestName::parse(&format!("{prefix}::works"))
+                            .expect("the generated test name must parse"),
+                    };
+                    let set = ContractSet::new(function, prefix, vec![test])
+                        .expect("the generated contract set must build");
+
+                    let projected = set.legacy_scope();
+
+                    prop_assert_eq!(projected, "tests::error::from::from");
                 }
             }
         }

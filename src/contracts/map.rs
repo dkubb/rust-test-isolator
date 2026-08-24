@@ -412,7 +412,7 @@ mod tests {
         use super::map_all::{key_with, private, public};
         use crate::contracts::map::preflight;
         use crate::model::function::{
-            ExplicitInputs, ModulePath, Owner, PackageName, TypePath, Visibility,
+            ExplicitInputs, ModulePath, Owner, PackageName, TraitPath, TypePath, Visibility,
         };
 
         #[test]
@@ -533,6 +533,41 @@ mod tests {
                     && private_rendering.contains("Url::parse")
                     && private_rendering.contains("URL::parse"),
                 "unexpected private collision: {private_rendering}"
+            );
+        }
+
+        #[test]
+        fn refuses_distinct_generic_trait_structures_that_flatten_to_one_prefix() {
+            let nested_argument = key_with(
+                "beta",
+                "from",
+                Owner::Trait {
+                    trait_path: TraitPath::parse("Convert<a::b>")
+                        .expect("the nested argument must parse"),
+                    type_path: TypePath::parse("Error").expect("the type path must parse"),
+                },
+            );
+            let separate_arguments = key_with(
+                "beta",
+                "from",
+                Owner::Trait {
+                    trait_path: TraitPath::parse("Convert<a,b>")
+                        .expect("the separate arguments must parse"),
+                    type_path: TypePath::parse("Error").expect("the type path must parse"),
+                },
+            );
+            let module = [nested_argument.clone(), separate_arguments]
+                .map(|key| (key, Visibility::PublicContract, ExplicitInputs::Present));
+
+            let error = preflight(&[public(nested_argument)], &module)
+                .expect_err("a flattened generic-trait collision must refuse before execution");
+            let rendering = error.to_string();
+
+            assert!(
+                rendering.contains("tests::error::convert::a::b::from")
+                    && rendering.contains("<Convert<a::b> for Error>::from")
+                    && rendering.contains("<Convert<a,b> for Error>::from"),
+                "unexpected collision: {rendering}"
             );
         }
 

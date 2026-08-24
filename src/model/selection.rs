@@ -32,7 +32,7 @@
 
 use crate::model::function::{
     CargoTarget, Error as FunctionError, Identifier, ModulePath, PackageName, TargetKind,
-    TargetName, TypePath,
+    TargetName, TraitPath, TypePath,
 };
 use crate::model::selector::{Error as SelectorError, Selector};
 use alloc::collections::BTreeSet;
@@ -572,7 +572,7 @@ fn parse_trait_projection(module_prefix: &str, owner: &str) -> Result<(), Error>
                 domain: "function query projection",
                 detail: "a trait owner ends with `>::FUNCTION`".to_owned(),
             })?;
-    identity(TypePath::parse(trait_path), "trait path")?;
+    identity(TraitPath::parse(trait_path), "trait path")?;
     identity(TypePath::parse(type_path), "type path")?;
     identity(Identifier::parse(function), "function name")
 }
@@ -840,130 +840,142 @@ mod tests {
         }
     }
 
-    mod parse_query {
-        use super::{
-            Error, FunctionQuery, MAX_FUNCTION_QUERY_BYTES, TargetKind, reported_byte_limit,
-            reported_size,
-        };
-        use core::error::Error as _;
+    mod function_query {
+        mod parse_query {
+            use super::super::{
+                Error, FunctionQuery, MAX_FUNCTION_QUERY_BYTES, TargetKind, reported_byte_limit,
+                reported_size,
+            };
+            use core::error::Error as _;
 
-        #[test]
-        fn accepts_an_exact_short_projection() {
-            let query = FunctionQuery::parse_query("evidence::render")
-                .expect("a supported short projection must parse");
+            #[test]
+            fn accepts_an_exact_short_projection() {
+                let query = FunctionQuery::parse_query("evidence::render")
+                    .expect("a supported short projection must parse");
 
-            assert_eq!(query.original(), "evidence::render");
-            assert_eq!(query.projection(), "evidence::render");
-            assert!(query.target().is_none());
-        }
+                assert_eq!(query.original(), "evidence::render");
+                assert_eq!(query.projection(), "evidence::render");
+                assert!(query.target().is_none());
+            }
 
-        #[test]
-        fn accepts_an_exact_cargo_target_qualifier() {
-            let text = "rust-test-isolator/bin:rust-test-isolator/evidence::render";
+            #[test]
+            fn accepts_an_exact_cargo_target_qualifier() {
+                let text = "rust-test-isolator/bin:rust-test-isolator/evidence::render";
 
-            let query = FunctionQuery::parse_query(text)
-                .expect("a supported fully qualified projection must parse");
-            let target = query.target().expect("the target qualifier must exist");
+                let query = FunctionQuery::parse_query(text)
+                    .expect("a supported fully qualified projection must parse");
+                let target = query.target().expect("the target qualifier must exist");
 
-            assert_eq!(query.original(), text);
-            assert_eq!(query.projection(), "evidence::render");
-            assert_eq!(target.package.text(), "rust-test-isolator");
-            assert_eq!(target.kind, TargetKind::Binary);
-            assert_eq!(target.name.text(), "rust-test-isolator");
-        }
+                assert_eq!(query.original(), text);
+                assert_eq!(query.projection(), "evidence::render");
+                assert_eq!(target.package.text(), "rust-test-isolator");
+                assert_eq!(target.kind, TargetKind::Binary);
+                assert_eq!(target.name.text(), "rust-test-isolator");
+            }
 
-        #[test]
-        fn accepts_a_trait_owner_projection() {
-            let projection = "model::<Display for FunctionKey>::fmt";
+            #[test]
+            fn accepts_a_trait_owner_projection() {
+                let projection = "model::<Display for FunctionKey>::fmt";
 
-            let query = FunctionQuery::parse_query(projection)
-                .expect("an exact trait owner projection must parse");
+                let query = FunctionQuery::parse_query(projection)
+                    .expect("an exact trait owner projection must parse");
 
-            assert_eq!(query.projection(), projection);
+                assert_eq!(query.projection(), projection);
 
-            let root = FunctionQuery::parse_query("<Display for FunctionKey>::fmt")
-                .expect("a root trait owner projection must parse");
-            assert_eq!(root.projection(), "<Display for FunctionKey>::fmt");
-        }
+                let root = FunctionQuery::parse_query("<Display for FunctionKey>::fmt")
+                    .expect("a root trait owner projection must parse");
+                assert_eq!(root.projection(), "<Display for FunctionKey>::fmt");
+            }
 
-        #[test]
-        fn refuses_empty_and_non_exact_queries() {
-            for text in [
-                "",
-                "evidence::*",
-                "evidence/render",
-                "package/lib:target",
-                "package/lib/evidence::render",
-                "package/example:target/evidence::render",
-                "package/lib:/evidence::render",
-                "package/:target/evidence::render",
-                "package/lib:target/",
-                "evidence::render\n",
-                "model<Display for FunctionKey>::fmt",
-                "model::<Display FunctionKey>::fmt",
-                "model::<Display for FunctionKey::fmt",
-            ] {
-                assert!(
-                    FunctionQuery::parse_query(text).is_err(),
-                    "query {text:?} must refuse"
+            #[test]
+            fn accepts_a_generic_trait_owner_projection() {
+                let projection = "adapters::coverage::<From<process::Error> for Error>::from";
+
+                let query = FunctionQuery::parse_query(projection)
+                    .expect("an exact generic trait owner projection must parse");
+
+                assert_eq!(query.projection(), projection);
+            }
+
+            #[test]
+            fn refuses_empty_and_non_exact_queries() {
+                for text in [
+                    "",
+                    "evidence::*",
+                    "evidence/render",
+                    "package/lib:target",
+                    "package/lib/evidence::render",
+                    "package/example:target/evidence::render",
+                    "package/lib:/evidence::render",
+                    "package/:target/evidence::render",
+                    "package/lib:target/",
+                    "evidence::render\n",
+                    "model<Display for FunctionKey>::fmt",
+                    "model::<Display FunctionKey>::fmt",
+                    "model::<Display for FunctionKey::fmt",
+                ] {
+                    assert!(
+                        FunctionQuery::parse_query(text).is_err(),
+                        "query {text:?} must refuse"
+                    );
+                }
+            }
+
+            #[test]
+            fn retains_identity_refusals_as_sources() {
+                for text in [
+                    "1package/lib:target/evidence::render",
+                    "package/lib:1target/evidence::render",
+                    "1model::<Display for FunctionKey>::fmt",
+                    "model::<1Display for FunctionKey>::fmt",
+                    "model::<Display for 1FunctionKey>::fmt",
+                    "model::<Display for FunctionKey>::1fmt",
+                ] {
+                    let error = FunctionQuery::parse_query(text)
+                        .expect_err("an invalid identity component must refuse");
+
+                    assert!(matches!(error, Error::Identity { .. }));
+                    assert!(error.source().is_some());
+                }
+            }
+
+            #[test]
+            fn accepts_the_byte_ceiling_and_refuses_the_next_byte() {
+                let mut components = vec!["a".repeat(255); 15];
+                components.push("a".repeat(241));
+                let longest = components.join("::");
+                let oversized = format!("{longest}a");
+
+                let accepted = FunctionQuery::parse_query(&longest);
+                let refused = FunctionQuery::parse_query(&oversized);
+
+                assert_eq!(accepted.err(), None, "the query byte ceiling must parse");
+                assert_eq!(
+                    refused,
+                    Err(Error::TooLong {
+                        domain: "function query",
+                        limit: reported_byte_limit(MAX_FUNCTION_QUERY_BYTES),
+                        length: reported_size(MAX_FUNCTION_QUERY_BYTES + 1),
+                    }),
+                    "the first byte above the query ceiling must refuse"
                 );
             }
-        }
 
-        #[test]
-        fn retains_identity_refusals_as_sources() {
-            for text in [
-                "1package/lib:target/evidence::render",
-                "package/lib:1target/evidence::render",
-                "1model::<Display for FunctionKey>::fmt",
-                "model::<1Display for FunctionKey>::fmt",
-                "model::<Display for 1FunctionKey>::fmt",
-                "model::<Display for FunctionKey>::1fmt",
-            ] {
-                let error = FunctionQuery::parse_query(text)
-                    .expect_err("an invalid identity component must refuse");
+            #[test]
+            fn ordinary_refusals_have_exact_source_shapes() {
+                let empty = FunctionQuery::parse_query("").expect_err("an empty query must refuse");
+                let malformed = FunctionQuery::parse_query("evidence/render")
+                    .expect_err("a malformed query must refuse");
+                let identity = FunctionQuery::parse_query("1package/lib:target/evidence::render")
+                    .expect_err("an invalid identity must refuse");
 
-                assert!(matches!(error, Error::Identity { .. }));
-                assert!(error.source().is_some());
+                assert!(empty.source().is_none());
+                assert!(malformed.source().is_none());
+                assert!(identity.source().is_some());
+                assert_eq!(empty.to_string(), "function query must not be empty");
+                assert!(malformed.to_string().contains("is malformed"));
+                assert!(identity.to_string().contains("is unusable"));
             }
-        }
-
-        #[test]
-        fn accepts_the_byte_ceiling_and_refuses_the_next_byte() {
-            let mut components = vec!["a".repeat(255); 15];
-            components.push("a".repeat(241));
-            let longest = components.join("::");
-            let oversized = format!("{longest}a");
-
-            let accepted = FunctionQuery::parse_query(&longest);
-            let refused = FunctionQuery::parse_query(&oversized);
-
-            assert_eq!(accepted.err(), None, "the query byte ceiling must parse");
-            assert_eq!(
-                refused,
-                Err(Error::TooLong {
-                    domain: "function query",
-                    limit: reported_byte_limit(MAX_FUNCTION_QUERY_BYTES),
-                    length: reported_size(MAX_FUNCTION_QUERY_BYTES + 1),
-                }),
-                "the first byte above the query ceiling must refuse"
-            );
-        }
-
-        #[test]
-        fn ordinary_refusals_have_exact_source_shapes() {
-            let empty = FunctionQuery::parse_query("").expect_err("an empty query must refuse");
-            let malformed = FunctionQuery::parse_query("evidence/render")
-                .expect_err("a malformed query must refuse");
-            let identity = FunctionQuery::parse_query("1package/lib:target/evidence::render")
-                .expect_err("an invalid identity must refuse");
-
-            assert!(empty.source().is_none());
-            assert!(malformed.source().is_none());
-            assert!(identity.source().is_some());
-            assert_eq!(empty.to_string(), "function query must not be empty");
-            assert!(malformed.to_string().contains("is malformed"));
-            assert!(identity.to_string().contains("is unusable"));
         }
     }
 
@@ -1485,163 +1497,197 @@ mod proptests {
         }
     }
 
-    mod parse_query {
-        use super::*;
+    mod function_query {
+        mod parse_query {
+            use super::super::*;
 
-        proptest! {
-            #[test]
-            fn accepts_generated_short_projections(
-                module in "[a-z][a-z0-9_]{0,15}",
-                function in "[a-z][a-z0-9_]{0,15}",
-            ) {
-                let text = format!("{module}::{function}");
+            proptest! {
+                #[test]
+                fn accepts_generated_short_projections(
+                    module in "[a-z][a-z0-9_]{0,15}",
+                    function in "[a-z][a-z0-9_]{0,15}",
+                ) {
+                    let text = format!("{module}::{function}");
 
-                let query = FunctionQuery::parse_query(&text)
-                    .expect("a generated exact projection must parse");
+                    let query = FunctionQuery::parse_query(&text)
+                        .expect("a generated exact projection must parse");
 
-                prop_assert_eq!(query.original(), text.as_str());
-                prop_assert_eq!(query.projection(), text.as_str());
-                prop_assert!(query.target().is_none());
+                    prop_assert_eq!(query.original(), text.as_str());
+                    prop_assert_eq!(query.projection(), text.as_str());
+                    prop_assert!(query.target().is_none());
+                }
+
+                #[test]
+                fn accepts_generated_target_qualified_projections(
+                    package in "[a-z][a-z0-9_-]{0,15}",
+                    target in "[a-z][a-z0-9_-]{0,15}",
+                    module in "[a-z][a-z0-9_]{0,15}",
+                    function in "[a-z][a-z0-9_]{0,15}",
+                    library in any::<bool>(),
+                ) {
+                    let kind = if library { "lib" } else { "bin" };
+                    let text = format!(
+                        "{package}/{kind}:{target}/{module}::{function}"
+                    );
+
+                    let query = FunctionQuery::parse_query(&text)
+                        .expect("a generated qualified projection must parse");
+
+                    prop_assert_eq!(query.original(), text.as_str());
+                    prop_assert_eq!(query.projection(), format!("{module}::{function}"));
+                    prop_assert_eq!(query.target().map(|value| value.kind.name()), Some(kind));
+                }
+
+                #[test]
+                fn accepts_every_generated_query_at_the_byte_ceiling(character in "[a-z]") {
+                    let mut components = vec!["a".repeat(255); 15];
+                    components.push(format!("{}{}", "a".repeat(240), character));
+                    let text = components.join("::");
+
+                    let result = FunctionQuery::parse_query(&text);
+
+                    prop_assert_eq!(text.len(), super::super::super::MAX_FUNCTION_QUERY_BYTES);
+                    prop_assert!(result.is_ok(), "the exact query byte ceiling must parse");
+                }
+
+                #[test]
+                fn refuses_every_query_above_the_byte_ceiling(extra in MIN_OVERFLOW..=128) {
+                    let length = super::super::super::MAX_FUNCTION_QUERY_BYTES.wrapping_add(extra);
+                    let text = "a".repeat(length);
+
+                    let result = FunctionQuery::parse_query(&text);
+
+                    prop_assert_eq!(
+                        result,
+                        Err(Error::TooLong {
+                            domain: "function query",
+                            limit: reported_byte_limit(super::super::super::MAX_FUNCTION_QUERY_BYTES),
+                            length: reported_size(length),
+                        })
+                    );
+                }
+
+                #[test]
+                fn refuses_every_generated_control_character(
+                    name in "[a-z][a-z0-9_]{0,15}",
+                    control in prop_oneof![Just('\0'), Just('\n'), Just('\t')],
+                ) {
+                    let text = format!("module::{name}{control}");
+
+                    let result = FunctionQuery::parse_query(&text);
+
+                    prop_assert_eq!(
+                        result,
+                        Err(Error::Malformed {
+                            domain: "function query",
+                            detail: format!("control character {control:?} is not allowed"),
+                        })
+                    );
+                }
+
+                #[test]
+                fn refuses_every_generated_non_field_slash_shape(
+                    left in "[a-z][a-z0-9_]{0,15}",
+                    right in "[a-z][a-z0-9_]{0,15}",
+                ) {
+                    let text = format!("{left}/{right}");
+
+                    let result = FunctionQuery::parse_query(&text);
+
+                    prop_assert_eq!(
+                        result,
+                        Err(Error::Malformed {
+                            domain: "function query",
+                            detail: "expected FUNCTION or PACKAGE/KIND:TARGET/FUNCTION".to_owned(),
+                        })
+                    );
+                }
+
+                #[test]
+                fn retains_every_generated_target_identity_refusal(
+                    package in "[a-z][a-z0-9_-]{0,15}",
+                ) {
+                    let text = format!("1{package}/lib:target/module::run");
+
+                    let result = FunctionQuery::parse_query(&text);
+
+                    prop_assert_eq!(
+                        result,
+                        Err(Error::Identity {
+                            component: "package",
+                            source: FunctionError::Malformed {
+                                domain: "package name",
+                                detail: "a name starts with an ASCII letter".to_owned(),
+                            },
+                        })
+                    );
+                }
+
+                #[test]
+                fn retains_every_generated_projection_identity_refusal(
+                    name in "[a-z][a-z0-9_]{0,15}",
+                ) {
+                    let text = format!("module::{name}*");
+
+                    let result = FunctionQuery::parse_query(&text);
+
+                    prop_assert_eq!(
+                        result,
+                        Err(Error::Identity {
+                            component: "identifier",
+                            source: FunctionError::Malformed {
+                                domain: "identifier",
+                                detail: "character '*' is not allowed in an identifier".to_owned(),
+                            },
+                        })
+                    );
+                }
+
+                #[test]
+                fn preserves_every_generated_trait_projection_boundary(
+                    suffix in "[A-Za-z][A-Za-z0-9_]{0,7}",
+                ) {
+                    let trait_name = format!("Display{suffix}");
+                    let type_name = format!("Type{suffix}");
+                    let function = format!("run{suffix}");
+                    let cases = [
+                        (format!("<{trait_name} for {type_name}>::{function}"), true),
+                        (
+                            format!(
+                                "model::<From<process::{type_name}> for {type_name}>::{function}"
+                            ),
+                            true,
+                    ),
+                    (format!("model<{trait_name} for {type_name}>::{function}"), false),
+                    (
+                        format!("0model::<{trait_name} for {type_name}>::{function}"),
+                        false,
+                    ),
+                    (format!("<{trait_name} {type_name}>::{function}"), false),
+                        (format!("<{trait_name} for {type_name}::{function}"), false),
+                        (format!("<0Trait for {type_name}>::{function}"), false),
+                        (format!("<{trait_name} for 0Type>::{function}"), false),
+                        (format!("<{trait_name} for {type_name}>::0run"), false),
+                    ];
+
+                    for (query, accepted) in cases {
+                        prop_assert_eq!(FunctionQuery::parse_query(&query).is_ok(), accepted);
+                    }
+                }
             }
 
-            #[test]
-            fn accepts_generated_target_qualified_projections(
-                package in "[a-z][a-z0-9_-]{0,15}",
-                target in "[a-z][a-z0-9_-]{0,15}",
-                module in "[a-z][a-z0-9_]{0,15}",
-                function in "[a-z][a-z0-9_]{0,15}",
-                library in any::<bool>(),
-            ) {
-                let kind = if library { "lib" } else { "bin" };
-                let text = format!(
-                    "{package}/{kind}:{target}/{module}::{function}"
-                );
+            proptest! {
+                #[test]
+                fn refuses_the_empty_projection(text in Just(String::new())) {
+                    let result = FunctionQuery::parse_query(&text);
 
-                let query = FunctionQuery::parse_query(&text)
-                    .expect("a generated qualified projection must parse");
-
-                prop_assert_eq!(query.original(), text.as_str());
-                prop_assert_eq!(query.projection(), format!("{module}::{function}"));
-                prop_assert_eq!(query.target().map(|value| value.kind.name()), Some(kind));
-            }
-
-            #[test]
-            fn accepts_every_generated_query_at_the_byte_ceiling(character in "[a-z]") {
-                let mut components = vec!["a".repeat(255); 15];
-                components.push(format!("{}{}", "a".repeat(240), character));
-                let text = components.join("::");
-
-                let result = FunctionQuery::parse_query(&text);
-
-                prop_assert_eq!(text.len(), super::super::MAX_FUNCTION_QUERY_BYTES);
-                prop_assert!(result.is_ok(), "the exact query byte ceiling must parse");
-            }
-
-            #[test]
-            fn refuses_every_query_above_the_byte_ceiling(extra in MIN_OVERFLOW..=128) {
-                let length = super::super::MAX_FUNCTION_QUERY_BYTES.wrapping_add(extra);
-                let text = "a".repeat(length);
-
-                let result = FunctionQuery::parse_query(&text);
-
-                prop_assert_eq!(
-                    result,
-                    Err(Error::TooLong {
-                        domain: "function query",
-                        limit: reported_byte_limit(super::super::MAX_FUNCTION_QUERY_BYTES),
-                        length: reported_size(length),
-                    })
-                );
-            }
-
-            #[test]
-            fn refuses_every_generated_control_character(
-                name in "[a-z][a-z0-9_]{0,15}",
-                control in prop_oneof![Just('\0'), Just('\n'), Just('\t')],
-            ) {
-                let text = format!("module::{name}{control}");
-
-                let result = FunctionQuery::parse_query(&text);
-
-                prop_assert_eq!(
-                    result,
-                    Err(Error::Malformed {
-                        domain: "function query",
-                        detail: format!("control character {control:?} is not allowed"),
-                    })
-                );
-            }
-
-            #[test]
-            fn refuses_every_generated_non_field_slash_shape(
-                left in "[a-z][a-z0-9_]{0,15}",
-                right in "[a-z][a-z0-9_]{0,15}",
-            ) {
-                let text = format!("{left}/{right}");
-
-                let result = FunctionQuery::parse_query(&text);
-
-                prop_assert_eq!(
-                    result,
-                    Err(Error::Malformed {
-                        domain: "function query",
-                        detail: "expected FUNCTION or PACKAGE/KIND:TARGET/FUNCTION".to_owned(),
-                    })
-                );
-            }
-
-            #[test]
-            fn retains_every_generated_target_identity_refusal(
-                package in "[a-z][a-z0-9_-]{0,15}",
-            ) {
-                let text = format!("1{package}/lib:target/module::run");
-
-                let result = FunctionQuery::parse_query(&text);
-
-                prop_assert_eq!(
-                    result,
-                    Err(Error::Identity {
-                        component: "package",
-                        source: FunctionError::Malformed {
-                            domain: "package name",
-                            detail: "a name starts with an ASCII letter".to_owned(),
-                        },
-                    })
-                );
-            }
-
-            #[test]
-            fn retains_every_generated_projection_identity_refusal(
-                name in "[a-z][a-z0-9_]{0,15}",
-            ) {
-                let text = format!("module::{name}*");
-
-                let result = FunctionQuery::parse_query(&text);
-
-                prop_assert_eq!(
-                    result,
-                    Err(Error::Identity {
-                        component: "identifier",
-                        source: FunctionError::Malformed {
-                            domain: "identifier",
-                            detail: "character '*' is not allowed in an identifier".to_owned(),
-                        },
-                    })
-                );
-            }
-        }
-
-        proptest! {
-            #[test]
-            fn refuses_the_empty_projection(text in Just(String::new())) {
-                let result = FunctionQuery::parse_query(&text);
-
-                prop_assert_eq!(
-                    result,
-                    Err(Error::Empty {
-                        domain: "function query",
-                    })
-                );
+                    prop_assert_eq!(
+                        result,
+                        Err(Error::Empty {
+                            domain: "function query",
+                        })
+                    );
+                }
             }
         }
     }

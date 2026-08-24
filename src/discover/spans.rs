@@ -43,7 +43,7 @@ use crate::discover::activity::{self, cfg_activity};
 use crate::failure::FailureClass;
 use crate::model::function::{
     self, CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
-    ModulePath, Owner, SourceRange, TypePath, Visibility,
+    ModulePath, Owner, SourceRange, TraitPath, TypePath, Visibility,
 };
 use crate::model::repository::RepositoryPath;
 use crate::source::config::Configuration;
@@ -452,7 +452,8 @@ fn exceeds_model_identity_bound(failure: &Error) -> bool {
     };
     ((*domain == "identifier length" && *limit == function::MAX_IDENTIFIER_BYTES)
         || ((*domain == "module path depth" || *domain == "type path depth")
-            && *limit == function::MAX_PATH_COMPONENTS))
+            && *limit == function::MAX_PATH_COMPONENTS)
+        || (*domain == "trait generic argument count" && *limit == function::MAX_TRAIT_ARGUMENTS))
         && *length > *limit
 }
 
@@ -539,7 +540,7 @@ fn owner(reported: &IndexOwner, file: &RepositoryPath) -> Result<Owner, Error> {
             trait_name,
             type_name,
         } => Ok(Owner::Trait {
-            trait_path: type_path(trait_name, file)?,
+            trait_path: trait_path(trait_name, file)?,
             type_path: type_path(type_name, file)?,
         }),
     }
@@ -550,6 +551,15 @@ fn type_path(text: &str, file: &RepositoryPath) -> Result<TypePath, Error> {
     TypePath::parse(text).map_err(|source| Error::Identity {
         file: file.clone(),
         component: format!("type path {text}"),
+        source: Box::new(source),
+    })
+}
+
+/// One validated trait path.
+fn trait_path(text: &str, file: &RepositoryPath) -> Result<TraitPath, Error> {
+    TraitPath::parse(text).map_err(|source| Error::Identity {
+        file: file.clone(),
+        component: format!("trait path {text}"),
         source: Box::new(source),
     })
 }
@@ -619,12 +629,12 @@ mod tests {
     use fixture_harness::source::Assembly;
 
     /// The evaluation set every test lifts under.
-    fn configuration() -> Configuration {
+    pub(super) fn configuration() -> Configuration {
         Configuration::new(&["unix"], &[], &[]).expect("the configuration must build")
     }
 
     /// The location of `src/model.rs` in the `alpha` library.
-    fn location() -> Location {
+    pub(super) fn location() -> Location {
         Location {
             target: CargoTarget {
                 package: PackageName::parse("alpha").expect("the package must parse"),
@@ -687,8 +697,8 @@ mod tests {
     /// Error and raw-to-model boundary contracts.
     mod boundary_contract {
         use super::super::{
-            Error, IndexedFunction, exceeds_model_identity_bound, module_path, owner, source_range,
-            target, unsupported_description,
+            Error, IndexedFunction, module_path, owner, source_range, target,
+            unsupported_description,
         };
         use super::{
             FileIndex, Function, Owner, configuration, file, function, identity, lift, location,
@@ -696,9 +706,7 @@ mod tests {
         use crate::cargo::{Location, ModuleIndex, SourceTarget};
         use crate::discover::activity;
         use crate::failure::FailureClass;
-        use crate::model::function::{
-            self, Identifier, MAX_IDENTIFIER_BYTES, MAX_PATH_COMPONENTS, ModulePath, PackageName,
-        };
+        use crate::model::function::{Identifier, MAX_PATH_COMPONENTS, ModulePath, PackageName};
         use crate::model::repository::RepositoryPath;
         use crate::source::config::{Activity, Configuration};
         use crate::source::index;
@@ -782,70 +790,6 @@ mod tests {
                     Err(Error::Identity { .. })
                 ));
             }
-        }
-
-        #[test]
-        fn unsupported_bound_classification_accepts_only_exact_identity_bounds() {
-            let classified = |domain, limit, length| {
-                exceeds_model_identity_bound(&Error::Identity {
-                    file: file(),
-                    component: "parser-origin identity".to_owned(),
-                    source: Box::new(function::Error::TooLong {
-                        domain,
-                        limit,
-                        length,
-                    }),
-                })
-            };
-            let observed = [
-                classified(
-                    "identifier length",
-                    MAX_IDENTIFIER_BYTES,
-                    MAX_IDENTIFIER_BYTES + 1,
-                ),
-                classified(
-                    "module path depth",
-                    MAX_PATH_COMPONENTS,
-                    MAX_PATH_COMPONENTS + 1,
-                ),
-                classified(
-                    "type path depth",
-                    MAX_PATH_COMPONENTS,
-                    MAX_PATH_COMPONENTS + 1,
-                ),
-                classified(
-                    "package name length",
-                    MAX_IDENTIFIER_BYTES,
-                    MAX_IDENTIFIER_BYTES + 1,
-                ),
-                classified(
-                    "identifier length",
-                    MAX_IDENTIFIER_BYTES + 1,
-                    MAX_IDENTIFIER_BYTES + 2,
-                ),
-                classified(
-                    "identifier length",
-                    MAX_IDENTIFIER_BYTES,
-                    MAX_IDENTIFIER_BYTES,
-                ),
-                exceeds_model_identity_bound(&Error::Span {
-                    file: file(),
-                    span: 0..1,
-                }),
-                exceeds_model_identity_bound(&Error::Identity {
-                    file: file(),
-                    component: "parser-origin identity".to_owned(),
-                    source: Box::new(function::Error::Malformed {
-                        domain: "identifier",
-                        detail: "unexpected parser drift".to_owned(),
-                    }),
-                }),
-            ];
-
-            assert_eq!(
-                observed,
-                [true, true, true, false, false, false, false, false]
-            );
         }
 
         #[test]
@@ -1033,316 +977,448 @@ mod tests {
         }
     }
 
-    mod parse {
-        use super::super::{FileIndex, FunctionProjection};
-        use super::{Assembly, configuration, indexed, location, qualified};
-        use crate::model::function::{
-            ExplicitInputs, FunctionKind, MAX_IDENTIFIER_BYTES, MAX_PATH_COMPONENTS, Visibility,
-        };
-        use crate::model::repository::RepositoryPath;
-        use fixture_harness::source::{
-            ALPHA_IMPL, FREE_FUNCTION, GENERIC_FUNCTION, NESTED_MODULE, SPEAK_IMPL, TEST_MODULE,
-            TYPE_ITEMS,
-        };
+    mod file_index {
+        mod parse {
+            use super::super::super::{
+                Error, FileIndex, FunctionProjection, exceeds_model_identity_bound,
+            };
+            use super::super::{Assembly, configuration, file, indexed, location, qualified};
+            use crate::model::function::{
+                self, ExplicitInputs, FunctionKind, MAX_IDENTIFIER_BYTES, MAX_PATH_COMPONENTS,
+                MAX_TRAIT_ARGUMENTS, Visibility,
+            };
+            use crate::model::repository::RepositoryPath;
+            use fixture_harness::source::{
+                ALPHA_IMPL, FREE_FUNCTION, GENERIC_FUNCTION, NESTED_MODULE, SPEAK_IMPL,
+                TEST_MODULE, TYPE_ITEMS,
+            };
 
-        #[test]
-        fn names_a_free_function_below_the_files_own_module() {
-            let index = indexed(&Assembly::new().with(FREE_FUNCTION));
-            assert_eq!(qualified(&index), vec!["model::double".to_owned()]);
-        }
+            #[test]
+            fn classifies_only_exact_parser_identity_bounds_as_unsupported() {
+                let classified = |domain, limit, length| {
+                    exceeds_model_identity_bound(&Error::Identity {
+                        file: file(),
+                        component: "parser-origin identity".to_owned(),
+                        source: Box::new(function::Error::TooLong {
+                            domain,
+                            limit,
+                            length,
+                        }),
+                    })
+                };
+                let observed = [
+                    classified(
+                        "identifier length",
+                        MAX_IDENTIFIER_BYTES,
+                        MAX_IDENTIFIER_BYTES + 1,
+                    ),
+                    classified(
+                        "module path depth",
+                        MAX_PATH_COMPONENTS,
+                        MAX_PATH_COMPONENTS + 1,
+                    ),
+                    classified(
+                        "type path depth",
+                        MAX_PATH_COMPONENTS,
+                        MAX_PATH_COMPONENTS + 1,
+                    ),
+                    classified(
+                        "trait generic argument count",
+                        MAX_TRAIT_ARGUMENTS,
+                        MAX_TRAIT_ARGUMENTS + 1,
+                    ),
+                    classified(
+                        "package name length",
+                        MAX_IDENTIFIER_BYTES,
+                        MAX_IDENTIFIER_BYTES + 1,
+                    ),
+                    classified(
+                        "identifier length",
+                        MAX_IDENTIFIER_BYTES + 1,
+                        MAX_IDENTIFIER_BYTES + 2,
+                    ),
+                    classified(
+                        "identifier length",
+                        MAX_IDENTIFIER_BYTES,
+                        MAX_IDENTIFIER_BYTES,
+                    ),
+                    classified(
+                        "module path depth",
+                        MAX_PATH_COMPONENTS + 1,
+                        MAX_PATH_COMPONENTS + 2,
+                    ),
+                    classified(
+                        "trait generic argument count",
+                        MAX_TRAIT_ARGUMENTS + 1,
+                        MAX_TRAIT_ARGUMENTS + 2,
+                    ),
+                    exceeds_model_identity_bound(&Error::Span {
+                        file: file(),
+                        span: 0..1,
+                    }),
+                    exceeds_model_identity_bound(&Error::Identity {
+                        file: file(),
+                        component: "parser-origin identity".to_owned(),
+                        source: Box::new(function::Error::Malformed {
+                            domain: "identifier",
+                            detail: "unexpected parser drift".to_owned(),
+                        }),
+                    }),
+                ];
 
-        #[test]
-        fn preserves_the_explicit_input_shape() {
-            let with_input = indexed(&Assembly::new().with(FREE_FUNCTION));
-            let without_input = indexed(&Assembly::new().with(NESTED_MODULE));
+                assert_eq!(
+                    observed,
+                    [
+                        true, true, true, true, false, false, false, false, false, false, false,
+                    ]
+                );
+            }
 
-            assert_eq!(
-                with_input
+            #[test]
+            fn names_a_free_function_below_the_files_own_module() {
+                let index = indexed(&Assembly::new().with(FREE_FUNCTION));
+                assert_eq!(qualified(&index), vec!["model::double".to_owned()]);
+            }
+
+            #[test]
+            fn preserves_the_explicit_input_shape() {
+                let with_input = indexed(&Assembly::new().with(FREE_FUNCTION));
+                let without_input = indexed(&Assembly::new().with(NESTED_MODULE));
+
+                assert_eq!(
+                    with_input
+                        .functions()
+                        .first()
+                        .map(|function| function.explicit_inputs),
+                    Some(ExplicitInputs::Present)
+                );
+                assert_eq!(
+                    without_input
+                        .functions()
+                        .first()
+                        .map(|function| function.explicit_inputs),
+                    Some(ExplicitInputs::None)
+                );
+            }
+
+            #[test]
+            fn covers_the_attributes_documentation_and_body_in_the_owned_span() {
+                let assembly = Assembly::new().with(FREE_FUNCTION);
+                let text = assembly.text();
+                let index = indexed(&assembly);
+                let function = index.functions().first().expect("one function must index");
+                let span = usize::try_from(function.id.span.start())
+                    .expect("the start must convert")
+                    ..usize::try_from(function.id.span.end()).expect("the end must convert");
+                assert_eq!(text.get(span), Some(FREE_FUNCTION));
+            }
+
+            #[test]
+            fn distinguishes_same_named_methods_by_owner() {
+                let index = indexed(
+                    &Assembly::new()
+                        .with(TYPE_ITEMS)
+                        .with(ALPHA_IMPL)
+                        .with(SPEAK_IMPL),
+                );
+                assert_eq!(
+                    qualified(&index),
+                    vec![
+                        "model::Alpha::name".to_owned(),
+                        "model::Alpha::helper".to_owned(),
+                        "model::<Speak for Alpha>::speak".to_owned(),
+                    ]
+                );
+            }
+
+            #[test]
+            fn reads_the_function_kind_from_the_owner() {
+                let index = indexed(&Assembly::new().with(TYPE_ITEMS).with(SPEAK_IMPL));
+                let function = index.functions().first().expect("one function must index");
+                assert_eq!(function.id.key.kind(), FunctionKind::TraitMethod);
+            }
+
+            #[test]
+            fn extends_the_module_path_with_in_file_nesting() {
+                let index = indexed(&Assembly::new().with(NESTED_MODULE));
+                assert_eq!(
+                    qualified(&index),
+                    vec!["model::outer::inner::deep".to_owned()]
+                );
+            }
+
+            #[test]
+            fn records_a_qualified_item_as_a_public_contract() {
+                let index = indexed(&Assembly::new().with(FREE_FUNCTION));
+                let function = index.functions().first().expect("one function must index");
+                assert_eq!(function.visibility, Visibility::PublicContract);
+            }
+
+            #[test]
+            fn records_an_unqualified_method_as_a_private_detail() {
+                let index = indexed(&Assembly::new().with(TYPE_ITEMS).with(ALPHA_IMPL));
+                let helper = index
                     .functions()
-                    .first()
-                    .map(|function| function.explicit_inputs),
-                Some(ExplicitInputs::Present)
-            );
-            assert_eq!(
-                without_input
-                    .functions()
-                    .first()
-                    .map(|function| function.explicit_inputs),
-                Some(ExplicitInputs::None)
-            );
-        }
+                    .iter()
+                    .find(|function| function.id.key.name.text() == "helper")
+                    .expect("the helper must index");
+                assert_eq!(helper.visibility, Visibility::PrivateImplementation);
+            }
 
-        #[test]
-        fn covers_the_attributes_documentation_and_body_in_the_owned_span() {
-            let assembly = Assembly::new().with(FREE_FUNCTION);
-            let text = assembly.text();
-            let index = indexed(&assembly);
-            let function = index.functions().first().expect("one function must index");
-            let span = usize::try_from(function.id.span.start()).expect("the start must convert")
-                ..usize::try_from(function.id.span.end()).expect("the end must convert");
-            assert_eq!(text.get(span), Some(FREE_FUNCTION));
-        }
+            #[test]
+            fn records_a_trait_method_as_a_public_contract() {
+                let index = indexed(&Assembly::new().with(TYPE_ITEMS).with(SPEAK_IMPL));
+                let function = index.functions().first().expect("one function must index");
+                assert_eq!(function.visibility, Visibility::PublicContract);
+            }
 
-        #[test]
-        fn distinguishes_same_named_methods_by_owner() {
-            let index = indexed(
-                &Assembly::new()
-                    .with(TYPE_ITEMS)
-                    .with(ALPHA_IMPL)
-                    .with(SPEAK_IMPL),
-            );
-            assert_eq!(
-                qualified(&index),
-                vec![
-                    "model::Alpha::name".to_owned(),
-                    "model::Alpha::helper".to_owned(),
-                    "model::<Speak for Alpha>::speak".to_owned(),
-                ]
-            );
-        }
+            #[test]
+            fn keeps_a_generic_signature_in_one_owned_span() {
+                let assembly = Assembly::new().with(GENERIC_FUNCTION);
+                let text = assembly.text();
+                let index = indexed(&assembly);
+                let function = index.functions().first().expect("one function must index");
+                let span = usize::try_from(function.id.span.start())
+                    .expect("the start must convert")
+                    ..usize::try_from(function.id.span.end()).expect("the end must convert");
+                assert_eq!(text.get(span), Some(GENERIC_FUNCTION));
+            }
 
-        #[test]
-        fn reads_the_function_kind_from_the_owner() {
-            let index = indexed(&Assembly::new().with(TYPE_ITEMS).with(SPEAK_IMPL));
-            let function = index.functions().first().expect("one function must index");
-            assert_eq!(function.id.key.kind(), FunctionKind::TraitMethod);
-        }
+            #[test]
+            fn lifts_no_function_from_a_test_module() {
+                let index = indexed(&Assembly::new().with(TEST_MODULE));
+                assert_eq!(qualified(&index), Vec::<String>::new());
+            }
 
-        #[test]
-        fn extends_the_module_path_with_in_file_nesting() {
-            let index = indexed(&Assembly::new().with(NESTED_MODULE));
-            assert_eq!(
-                qualified(&index),
-                vec!["model::outer::inner::deep".to_owned()]
-            );
-        }
+            #[test]
+            fn refuses_source_that_does_not_parse() {
+                let error = FileIndex::parse(
+                    "fn broken( {",
+                    RepositoryPath::parse("src/model.rs").expect("the path must parse"),
+                    location(),
+                    &configuration(),
+                )
+                .expect_err("unparseable source must refuse");
+                assert!(
+                    error.to_string().contains("did not index"),
+                    "unexpected rendering: {error}"
+                );
+            }
 
-        #[test]
-        fn records_a_qualified_item_as_a_public_contract() {
-            let index = indexed(&Assembly::new().with(FREE_FUNCTION));
-            let function = index.functions().first().expect("one function must index");
-            assert_eq!(function.visibility, Visibility::PublicContract);
-        }
+            #[test]
+            fn trait_argument_ceiling_lifts_and_the_next_argument_is_non_targeting() {
+                let ceiling_arguments = vec!["Arg"; MAX_TRAIT_ARGUMENTS].join(",");
+                let excessive_arguments = vec!["Arg"; MAX_TRAIT_ARGUMENTS + 1].join(",");
+                let source = format!(
+                    "impl Convert<{ceiling_arguments}> for Type {{ fn ceiling() {{}} }}\n\
+                     impl Transform<{excessive_arguments}> for Type {{ fn excessive() {{}} }}\n"
+                );
 
-        #[test]
-        fn records_an_unqualified_method_as_a_private_detail() {
-            let index = indexed(&Assembly::new().with(TYPE_ITEMS).with(ALPHA_IMPL));
-            let helper = index
-                .functions()
-                .iter()
-                .find(|function| function.id.key.name.text() == "helper")
-                .expect("the helper must index");
-            assert_eq!(helper.visibility, Visibility::PrivateImplementation);
-        }
-
-        #[test]
-        fn records_a_trait_method_as_a_public_contract() {
-            let index = indexed(&Assembly::new().with(TYPE_ITEMS).with(SPEAK_IMPL));
-            let function = index.functions().first().expect("one function must index");
-            assert_eq!(function.visibility, Visibility::PublicContract);
-        }
-
-        #[test]
-        fn keeps_a_generic_signature_in_one_owned_span() {
-            let assembly = Assembly::new().with(GENERIC_FUNCTION);
-            let text = assembly.text();
-            let index = indexed(&assembly);
-            let function = index.functions().first().expect("one function must index");
-            let span = usize::try_from(function.id.span.start()).expect("the start must convert")
-                ..usize::try_from(function.id.span.end()).expect("the end must convert");
-            assert_eq!(text.get(span), Some(GENERIC_FUNCTION));
-        }
-
-        #[test]
-        fn lifts_no_function_from_a_test_module() {
-            let index = indexed(&Assembly::new().with(TEST_MODULE));
-            assert_eq!(qualified(&index), Vec::<String>::new());
-        }
-
-        #[test]
-        fn refuses_source_that_does_not_parse() {
-            let error = FileIndex::parse(
-                "fn broken( {",
-                RepositoryPath::parse("src/model.rs").expect("the path must parse"),
-                location(),
-                &configuration(),
-            )
-            .expect_err("unparseable source must refuse");
-            assert!(
-                error.to_string().contains("did not index"),
-                "unexpected rendering: {error}"
-            );
-        }
-
-        #[test]
-        #[expect(
-            clippy::too_many_lines,
-            reason = "the table covers every bounded function identity component"
-        )]
-        fn records_each_parser_origin_identity_beyond_a_model_bound_as_unsupported() {
-            let overlong = "a".repeat(
-                MAX_IDENTIFIER_BYTES
-                    .checked_add(1)
-                    .expect("the model bound must permit a boundary witness"),
-            );
-            let deep_type = vec!["Type"; MAX_PATH_COMPONENTS + 1].join("::");
-            let module_depth = MAX_PATH_COMPONENTS;
-            let nested = "nested";
-            let deep_module = vec![nested; module_depth].join("::");
-            let cases = [
-                (
-                    format!("fn {overlong}() {{}}\nfn ordinary() {{}}\n"),
-                    overlong.clone(),
-                    format!("fn {overlong}() {{}}"),
-                    format!("model::{overlong}"),
-                    format!("function name {overlong}"),
-                    "identifier length",
-                    MAX_IDENTIFIER_BYTES,
-                    overlong.len(),
-                ),
-                (
-                    format!("impl {overlong} {{ fn affected() {{}} }}\nfn ordinary() {{}}\n"),
-                    "affected".to_owned(),
-                    "fn affected() {}".to_owned(),
-                    format!("model::{overlong}::affected"),
-                    format!("type path {overlong}"),
-                    "identifier length",
-                    MAX_IDENTIFIER_BYTES,
-                    overlong.len(),
-                ),
-                (
-                    format!(
-                        "impl {overlong} for Type {{ fn affected() {{}} }}\nfn ordinary() {{}}\n"
-                    ),
-                    "affected".to_owned(),
-                    "fn affected() {}".to_owned(),
-                    format!("model::<{overlong} for Type>::affected"),
-                    format!("type path {overlong}"),
-                    "identifier length",
-                    MAX_IDENTIFIER_BYTES,
-                    overlong.len(),
-                ),
-                (
-                    format!(
-                        "impl Trait for {overlong} {{ fn affected() {{}} }}\nfn ordinary() {{}}\n"
-                    ),
-                    "affected".to_owned(),
-                    "fn affected() {}".to_owned(),
-                    format!("model::<Trait for {overlong}>::affected"),
-                    format!("type path {overlong}"),
-                    "identifier length",
-                    MAX_IDENTIFIER_BYTES,
-                    overlong.len(),
-                ),
-                (
-                    format!("mod {overlong} {{ fn affected() {{}} }}\nfn ordinary() {{}}\n"),
-                    "affected".to_owned(),
-                    "fn affected() {}".to_owned(),
-                    format!("model::{overlong}::affected"),
-                    format!("module component {overlong}"),
-                    "identifier length",
-                    MAX_IDENTIFIER_BYTES,
-                    overlong.len(),
-                ),
-                (
-                    format!("impl {deep_type} {{ fn affected() {{}} }}\nfn ordinary() {{}}\n"),
-                    "affected".to_owned(),
-                    "fn affected() {}".to_owned(),
-                    format!("model::{deep_type}::affected"),
-                    format!("type path {deep_type}"),
-                    "type path depth",
-                    MAX_PATH_COMPONENTS,
-                    MAX_PATH_COMPONENTS + 1,
-                ),
-                (
-                    format!(
-                        "{}fn affected() {{}}{}\nfn ordinary() {{}}\n",
-                        format!("mod {nested} {{").repeat(module_depth),
-                        "}".repeat(module_depth),
-                    ),
-                    "affected".to_owned(),
-                    "fn affected() {}".to_owned(),
-                    format!("model::{deep_module}::affected"),
-                    "module path".to_owned(),
-                    "module path depth",
-                    MAX_PATH_COMPONENTS,
-                    MAX_PATH_COMPONENTS + 1,
-                ),
-            ];
-
-            for (source, name, owned, expected_qualified, component, domain, limit, length) in cases
-            {
                 let index = FileIndex::parse(
                     &source,
                     RepositoryPath::parse("src/model.rs").expect("the path must parse"),
                     location(),
                     &configuration(),
                 )
-                .expect("a parser-origin model-bound identity must not refuse its file");
-                let raw = index
+                .expect("the excessive generic trait identity must not refuse its file");
+                let excessive = index
                     .raw()
                     .functions()
                     .into_iter()
-                    .find(|function| function.identity.name == name)
-                    .expect("the model-bound function must remain in the raw index");
+                    .find(|function| function.identity.name == "excessive")
+                    .expect("the excessive function must remain in the raw index");
                 let FunctionProjection::Unsupported(unsupported) = index
-                    .projection(raw)
-                    .expect("the raw function must have one exact projection")
+                    .projection(excessive)
+                    .expect("the excessive function must retain one projection")
                 else {
-                    panic!("a model-bound identity must not lift");
+                    panic!("the excessive generic trait identity must not lift");
                 };
 
-                assert_eq!(qualified(&index), vec!["model::ordinary".to_owned()]);
-                assert_eq!(source.get(unsupported.span.clone()), Some(owned.as_str()));
                 assert_eq!(
+                    qualified(&index),
+                    vec![format!(
+                        "model::<Convert<{ceiling_arguments}> for Type>::ceiling"
+                    )]
+                );
+                assert!(
+                    unsupported
+                        .description
+                        .contains("trait generic argument count is 17, above the limit of 16"),
+                    "unexpected unsupported description: {}",
+                    unsupported.description
+                );
+            }
+
+            #[test]
+            #[expect(
+                clippy::too_many_lines,
+                reason = "the table covers every bounded function identity component"
+            )]
+            fn records_each_parser_origin_identity_beyond_a_model_bound_as_unsupported() {
+                let overlong = "a".repeat(
+                    MAX_IDENTIFIER_BYTES
+                        .checked_add(1)
+                        .expect("the model bound must permit a boundary witness"),
+                );
+                let deep_type = vec!["Type"; MAX_PATH_COMPONENTS + 1].join("::");
+                let module_depth = MAX_PATH_COMPONENTS;
+                let nested = "nested";
+                let deep_module = vec![nested; module_depth].join("::");
+                let cases = [
+                    (
+                        format!("fn {overlong}() {{}}\nfn ordinary() {{}}\n"),
+                        overlong.clone(),
+                        format!("fn {overlong}() {{}}"),
+                        format!("model::{overlong}"),
+                        format!("function name {overlong}"),
+                        "identifier length",
+                        MAX_IDENTIFIER_BYTES,
+                        overlong.len(),
+                    ),
+                    (
+                        format!("impl {overlong} {{ fn affected() {{}} }}\nfn ordinary() {{}}\n"),
+                        "affected".to_owned(),
+                        "fn affected() {}".to_owned(),
+                        format!("model::{overlong}::affected"),
+                        format!("type path {overlong}"),
+                        "identifier length",
+                        MAX_IDENTIFIER_BYTES,
+                        overlong.len(),
+                    ),
+                    (
+                        format!(
+                            "impl {overlong} for Type {{ fn affected() {{}} }}\nfn ordinary() {{}}\n"
+                        ),
+                        "affected".to_owned(),
+                        "fn affected() {}".to_owned(),
+                        format!("model::<{overlong} for Type>::affected"),
+                        format!("trait path {overlong}"),
+                        "identifier length",
+                        MAX_IDENTIFIER_BYTES,
+                        overlong.len(),
+                    ),
+                    (
+                        format!(
+                            "impl Trait for {overlong} {{ fn affected() {{}} }}\nfn ordinary() {{}}\n"
+                        ),
+                        "affected".to_owned(),
+                        "fn affected() {}".to_owned(),
+                        format!("model::<Trait for {overlong}>::affected"),
+                        format!("type path {overlong}"),
+                        "identifier length",
+                        MAX_IDENTIFIER_BYTES,
+                        overlong.len(),
+                    ),
+                    (
+                        format!("mod {overlong} {{ fn affected() {{}} }}\nfn ordinary() {{}}\n"),
+                        "affected".to_owned(),
+                        "fn affected() {}".to_owned(),
+                        format!("model::{overlong}::affected"),
+                        format!("module component {overlong}"),
+                        "identifier length",
+                        MAX_IDENTIFIER_BYTES,
+                        overlong.len(),
+                    ),
+                    (
+                        format!("impl {deep_type} {{ fn affected() {{}} }}\nfn ordinary() {{}}\n"),
+                        "affected".to_owned(),
+                        "fn affected() {}".to_owned(),
+                        format!("model::{deep_type}::affected"),
+                        format!("type path {deep_type}"),
+                        "type path depth",
+                        MAX_PATH_COMPONENTS,
+                        MAX_PATH_COMPONENTS + 1,
+                    ),
+                    (
+                        format!(
+                            "{}fn affected() {{}}{}\nfn ordinary() {{}}\n",
+                            format!("mod {nested} {{").repeat(module_depth),
+                            "}".repeat(module_depth),
+                        ),
+                        "affected".to_owned(),
+                        "fn affected() {}".to_owned(),
+                        format!("model::{deep_module}::affected"),
+                        "module path".to_owned(),
+                        "module path depth",
+                        MAX_PATH_COMPONENTS,
+                        MAX_PATH_COMPONENTS + 1,
+                    ),
+                ];
+
+                for (source, name, owned, expected_qualified, component, domain, limit, length) in
+                    cases
+                {
+                    let index = FileIndex::parse(
+                        &source,
+                        RepositoryPath::parse("src/model.rs").expect("the path must parse"),
+                        location(),
+                        &configuration(),
+                    )
+                    .expect("a parser-origin model-bound identity must not refuse its file");
+                    let raw = index
+                        .raw()
+                        .functions()
+                        .into_iter()
+                        .find(|function| function.identity.name == name)
+                        .expect("the model-bound function must remain in the raw index");
+                    let FunctionProjection::Unsupported(unsupported) = index
+                        .projection(raw)
+                        .expect("the raw function must have one exact projection")
+                    else {
+                        panic!("a model-bound identity must not lift");
+                    };
+
+                    assert_eq!(qualified(&index), vec!["model::ordinary".to_owned()]);
+                    assert_eq!(source.get(unsupported.span.clone()), Some(owned.as_str()));
+                    assert_eq!(
                     unsupported.description.as_str(),
                     format!(
                         "function {expected_qualified} has an unsupported identity: src/model.rs names an unusable {component}: {domain} is {length}, above the limit of {limit}"
                     )
                     .as_str()
                 );
+                }
             }
-        }
 
-        #[test]
-        fn records_extended_function_identities_as_exact_unsupported_projections() {
-            let source = "fn ordinary() {}\nfn r#type() {}\nfn caf\u{e9}() {}\n";
-            let index = FileIndex::parse(
-                source,
-                RepositoryPath::parse("src/model.rs").expect("the path must parse"),
-                location(),
-                &configuration(),
-            )
-            .expect("valid Rust identities outside the model must not refuse the file");
+            #[test]
+            fn records_extended_function_identities_as_exact_unsupported_projections() {
+                let source = "fn ordinary() {}\nfn r#type() {}\nfn caf\u{e9}() {}\n";
+                let index = FileIndex::parse(
+                    source,
+                    RepositoryPath::parse("src/model.rs").expect("the path must parse"),
+                    location(),
+                    &configuration(),
+                )
+                .expect("valid Rust identities outside the model must not refuse the file");
 
-            assert_eq!(qualified(&index), vec!["model::ordinary".to_owned()]);
-            let projected: Vec<(String, String)> = index
-                .raw()
-                .functions()
-                .into_iter()
-                .map(|raw| {
-                    let projection = index
-                        .projection(raw)
-                        .expect("every raw function must have one projection");
-                    match projection {
-                        FunctionProjection::Lifted(function) => (
-                            function.id.key.qualified(),
-                            source
-                                .get(raw.span.clone())
-                                .expect("the lifted span must slice")
-                                .to_owned(),
-                        ),
-                        FunctionProjection::Unsupported(function) => (
-                            function.description.clone(),
-                            source
-                                .get(function.span.clone())
-                                .expect("the unsupported span must slice")
-                                .to_owned(),
-                        ),
-                    }
-                })
-                .collect();
-            assert_eq!(
+                assert_eq!(qualified(&index), vec!["model::ordinary".to_owned()]);
+                let projected: Vec<(String, String)> = index
+                    .raw()
+                    .functions()
+                    .into_iter()
+                    .map(|raw| {
+                        let projection = index
+                            .projection(raw)
+                            .expect("every raw function must have one projection");
+                        match projection {
+                            FunctionProjection::Lifted(function) => (
+                                function.id.key.qualified(),
+                                source
+                                    .get(raw.span.clone())
+                                    .expect("the lifted span must slice")
+                                    .to_owned(),
+                            ),
+                            FunctionProjection::Unsupported(function) => (
+                                function.description.clone(),
+                                source
+                                    .get(function.span.clone())
+                                    .expect("the unsupported span must slice")
+                                    .to_owned(),
+                            ),
+                        }
+                    })
+                    .collect();
+                assert_eq!(
                 projected,
                 vec![
                     ("model::ordinary".to_owned(), "fn ordinary() {}".to_owned()),
@@ -1356,94 +1432,97 @@ mod tests {
                     ),
                 ]
             );
-        }
+            }
 
-        #[test]
-        fn records_functions_below_extended_inline_modules_as_unsupported() {
-            let source = "mod r#type { fn raw_nested() {} }\n\
+            #[test]
+            fn records_functions_below_extended_inline_modules_as_unsupported() {
+                let source = "mod r#type { fn raw_nested() {} }\n\
                           mod caf\u{e9} { fn unicode_nested() {} }\n\
                           fn ordinary() {}\n";
-            let index = FileIndex::parse(
-                source,
-                RepositoryPath::parse("src/model.rs").expect("the path must parse"),
-                location(),
-                &configuration(),
-            )
-            .expect("unsupported inline module identities must not refuse supported siblings");
+                let index = FileIndex::parse(
+                    source,
+                    RepositoryPath::parse("src/model.rs").expect("the path must parse"),
+                    location(),
+                    &configuration(),
+                )
+                .expect("unsupported inline module identities must not refuse supported siblings");
 
-            let projection_names: Vec<&str> = index
-                .raw()
-                .functions()
-                .into_iter()
-                .map(|raw| {
-                    match index
-                        .projection(raw)
-                        .expect("every raw function must have one projection")
-                    {
-                        FunctionProjection::Lifted(function) => function.id.key.name.text(),
-                        FunctionProjection::Unsupported(function) => function.description.as_str(),
-                    }
-                })
-                .collect();
+                let projection_names: Vec<&str> = index
+                    .raw()
+                    .functions()
+                    .into_iter()
+                    .map(|raw| {
+                        match index
+                            .projection(raw)
+                            .expect("every raw function must have one projection")
+                        {
+                            FunctionProjection::Lifted(function) => function.id.key.name.text(),
+                            FunctionProjection::Unsupported(function) => {
+                                function.description.as_str()
+                            }
+                        }
+                    })
+                    .collect();
 
-            assert_eq!(
-                projection_names,
-                vec![
-                    "function model::r#type::raw_nested has an unsupported identity: src/model.rs names an unusable module component r#type: identifier is malformed: character '#' is not allowed in an identifier",
-                    "function model::caf\u{e9}::unicode_nested has an unsupported identity: src/model.rs names an unusable module component caf\u{e9}: identifier is malformed: character '\u{e9}' is not allowed in an identifier",
-                    "ordinary",
-                ]
-            );
-        }
+                assert_eq!(
+                    projection_names,
+                    vec![
+                        "function model::r#type::raw_nested has an unsupported identity: src/model.rs names an unusable module component r#type: identifier is malformed: character '#' is not allowed in an identifier",
+                        "function model::caf\u{e9}::unicode_nested has an unsupported identity: src/model.rs names an unusable module component caf\u{e9}: identifier is malformed: character '\u{e9}' is not allowed in an identifier",
+                        "ordinary",
+                    ]
+                );
+            }
 
-        #[test]
-        fn records_methods_on_extended_owners_as_unsupported() {
-            let source = "struct R\u{e9}sum\u{e9};\n\
+            #[test]
+            fn records_methods_on_extended_owners_as_unsupported() {
+                let source = "struct R\u{e9}sum\u{e9};\n\
                           impl R\u{e9}sum\u{e9} { fn unicode_owner(&self) {} }\n\
                           struct r#type;\n\
                           impl r#type { fn raw_owner(&self) {} }\n";
-            let index = FileIndex::parse(
-                source,
-                RepositoryPath::parse("src/model.rs").expect("the path must parse"),
-                location(),
-                &configuration(),
-            )
-            .expect("extended owners must become unsupported function projections");
+                let index = FileIndex::parse(
+                    source,
+                    RepositoryPath::parse("src/model.rs").expect("the path must parse"),
+                    location(),
+                    &configuration(),
+                )
+                .expect("extended owners must become unsupported function projections");
 
-            let projections: Vec<(&str, &str)> = index
-                .raw()
-                .functions()
-                .into_iter()
-                .map(|raw| {
-                    let FunctionProjection::Unsupported(function) = index
-                        .projection(raw)
-                        .expect("every raw method must have one projection")
-                    else {
-                        panic!("a method on an extended owner must not lift");
-                    };
-                    (
-                        function.description.as_str(),
-                        source
-                            .get(function.span.clone())
-                            .expect("the unsupported span must slice"),
-                    )
-                })
-                .collect();
+                let projections: Vec<(&str, &str)> = index
+                    .raw()
+                    .functions()
+                    .into_iter()
+                    .map(|raw| {
+                        let FunctionProjection::Unsupported(function) = index
+                            .projection(raw)
+                            .expect("every raw method must have one projection")
+                        else {
+                            panic!("a method on an extended owner must not lift");
+                        };
+                        (
+                            function.description.as_str(),
+                            source
+                                .get(function.span.clone())
+                                .expect("the unsupported span must slice"),
+                        )
+                    })
+                    .collect();
 
-            assert_eq!(
-                projections,
-                vec![
-                    (
-                        "function model::R\u{e9}sum\u{e9}::unicode_owner has an unsupported identity: src/model.rs names an unusable type path R\u{e9}sum\u{e9}: identifier is malformed: character '\u{e9}' is not allowed in an identifier",
-                        "fn unicode_owner(&self) {}",
-                    ),
-                    (
-                        "function model::r#type::raw_owner has an unsupported identity: src/model.rs names an unusable type path r#type: identifier is malformed: character '#' is not allowed in an identifier",
-                        "fn raw_owner(&self) {}",
-                    ),
-                ]
-            );
-            assert!(index.functions().is_empty());
+                assert_eq!(
+                    projections,
+                    vec![
+                        (
+                            "function model::R\u{e9}sum\u{e9}::unicode_owner has an unsupported identity: src/model.rs names an unusable type path R\u{e9}sum\u{e9}: identifier is malformed: character '\u{e9}' is not allowed in an identifier",
+                            "fn unicode_owner(&self) {}",
+                        ),
+                        (
+                            "function model::r#type::raw_owner has an unsupported identity: src/model.rs names an unusable type path r#type: identifier is malformed: character '#' is not allowed in an identifier",
+                            "fn raw_owner(&self) {}",
+                        ),
+                    ]
+                );
+                assert!(index.functions().is_empty());
+            }
         }
     }
 
@@ -1570,113 +1649,243 @@ mod tests {
             assert_eq!(index.location().module.to_string(), "model");
         }
     }
+}
 
-    mod properties {
-        use super::super::FunctionProjection;
-        use super::{configuration, location};
-        use crate::discover::spans::FileIndex;
-        use crate::model::function::MAX_IDENTIFIER_BYTES;
-        use crate::model::repository::RepositoryPath;
-        use proptest::prelude::*;
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "generated fixtures fail by panicking; the harness reports the message"
+)]
+mod proptests {
+    mod file_index {
+        mod parse {
+            use super::super::super::{Error, FunctionProjection, exceeds_model_identity_bound};
+            use crate::discover::spans::FileIndex;
+            use crate::discover::spans::tests::{configuration, location};
+            use crate::model::function::{
+                self, MAX_IDENTIFIER_BYTES, MAX_PATH_COMPONENTS, MAX_TRAIT_ARGUMENTS,
+            };
+            use crate::model::repository::RepositoryPath;
+            use proptest::prelude::*;
 
-        const MAX_IDENTITY_EXCESS: usize = 8;
+            const MAX_IDENTITY_EXCESS: usize = 8;
 
-        proptest! {
-            #[test]
-            fn generated_raw_functions_have_one_exact_unsupported_projection(
-                suffix in "[a-z0-9_]{0,15}",
-            ) {
-                let name = format!("r#generated_{suffix}");
-                let source = format!("fn {name}() {{}}\nfn ordinary() {{}}\n");
-                let index = FileIndex::parse(
-                    &source,
-                    RepositoryPath::parse("src/model.rs").expect("the path must parse"),
-                    location(),
-                    &configuration(),
-                )
-                .expect("the generated source must index");
-                let raw = index
-                    .raw()
-                    .functions()
-                    .into_iter()
-                    .find(|function| function.identity.name == name)
-                    .expect("the raw function must be retained");
-
-                let projection = index
-                    .projection(raw)
-                    .expect("the raw function must have one projection");
-
-                let FunctionProjection::Unsupported(function) = projection else {
-                    prop_assert!(false, "a generated raw function must not lift");
-                    return Ok(());
-                };
-                let expected = format!("fn {name}() {{}}");
-                prop_assert_eq!(
-                    source.get(function.span.clone()),
-                    Some(expected.as_str()),
-                );
-                prop_assert!(function.description.contains(&name));
-                prop_assert_eq!(index.functions().len(), 1);
-                let Some(ordinary) = index.functions().first() else {
-                    return Err(TestCaseError::fail(
-                        "the supported sibling must remain indexed",
-                    ));
-                };
-                prop_assert_eq!(ordinary.id.key.name.text(), "ordinary");
+            fn identity_too_long(domain: &'static str, limit: usize, length: usize) -> Error {
+                Error::Identity {
+                    file: RepositoryPath::parse("src/model.rs").expect("the path must parse"),
+                    component: "parser-origin identity".to_owned(),
+                    source: Box::new(function::Error::TooLong {
+                        domain,
+                        limit,
+                        length,
+                    }),
+                }
             }
 
-            #[test]
-            fn generated_overlong_functions_keep_one_exact_skip_and_supported_sibling(
-                excess in 1..=MAX_IDENTITY_EXCESS,
-                suffix in "[a-z0-9_]{0,15}",
-            ) {
-                let length = MAX_IDENTIFIER_BYTES
-                    .checked_add(excess)
-                    .expect("the generated identifier length must fit");
-                let name = "a".repeat(length);
-                let sibling = format!("ordinary_{suffix}");
-                let owned = format!("fn {name}() {{}}");
-                let source = format!("{owned}\nfn {sibling}() {{}}\n");
-                let index = FileIndex::parse(
-                    &source,
-                    RepositoryPath::parse("src/model.rs").expect("the path must parse"),
-                    location(),
-                    &configuration(),
-                )
-                .expect("the generated model-bound identity must index");
-                let raw = index
-                    .raw()
-                    .functions()
-                    .into_iter()
-                    .find(|function| function.identity.name == name)
-                    .expect("the generated model-bound function must remain raw");
+            proptest! {
+                #[test]
+                fn generated_exact_bounds_classify_only_excess_lengths(
+                    (domain, limit) in prop_oneof![
+                        Just(("identifier length", MAX_IDENTIFIER_BYTES)),
+                        Just(("module path depth", MAX_PATH_COMPONENTS)),
+                        Just(("type path depth", MAX_PATH_COMPONENTS)),
+                        Just(("trait generic argument count", MAX_TRAIT_ARGUMENTS)),
+                    ],
+                    excess in 0..=MAX_IDENTITY_EXCESS,
+                ) {
+                    let length = limit
+                        .checked_add(excess)
+                        .expect("the generated length must fit");
+                    let next = limit
+                        .checked_add(1)
+                        .expect("the generated next length must fit");
+                    let later = limit
+                        .checked_add(2)
+                        .expect("the generated later length must fit");
 
-                let projection = index
-                    .projection(raw)
-                    .expect("the raw function must have one projection");
+                    prop_assert_eq!(
+                        exceeds_model_identity_bound(&identity_too_long(domain, limit, length)),
+                        excess > 0,
+                    );
+                    prop_assert!(!exceeds_model_identity_bound(&identity_too_long(
+                        "package name length",
+                        limit,
+                        next,
+                    )));
+                    prop_assert!(!exceeds_model_identity_bound(&identity_too_long(
+                        domain,
+                        next,
+                        later,
+                    )));
+                    let span_failure = Error::Span {
+                        file: RepositoryPath::parse("src/model.rs")
+                            .expect("the path must parse"),
+                        span: 0..1,
+                    };
+                    prop_assert!(!exceeds_model_identity_bound(&span_failure));
+                    let malformed_failure = Error::Identity {
+                        file: RepositoryPath::parse("src/model.rs")
+                            .expect("the path must parse"),
+                        component: "parser-origin identity".to_owned(),
+                        source: Box::new(function::Error::Malformed {
+                            domain: "identifier",
+                            detail: "unexpected parser drift".to_owned(),
+                        }),
+                    };
+                    prop_assert!(!exceeds_model_identity_bound(&malformed_failure));
+                }
 
-                let FunctionProjection::Unsupported(unsupported) = projection else {
-                    prop_assert!(false, "a generated model-bound identity must not lift");
-                    return Ok(());
-                };
-                prop_assert_eq!(
-                    source.get(unsupported.span.clone()),
-                    Some(owned.as_str()),
-                );
-                let expected_description = format!(
-                    "function model::{name} has an unsupported identity: src/model.rs names an unusable function name {name}: identifier length is {length}, above the limit of {MAX_IDENTIFIER_BYTES}"
-                );
-                prop_assert_eq!(
-                    unsupported.description.as_str(),
-                    expected_description.as_str(),
-                );
-                prop_assert_eq!(index.functions().len(), 1);
-                let Some(ordinary) = index.functions().first() else {
-                    return Err(TestCaseError::fail(
-                        "the generated supported sibling must remain indexed",
-                    ));
-                };
-                prop_assert_eq!(ordinary.id.key.name.text(), sibling.as_str());
+                #[test]
+                fn generated_owner_matrix_lifts_supported_and_retains_unsupported_methods(
+                    suffix in "[A-Z][A-Za-z0-9]{0,7}",
+                ) {
+                    let type_name = format!("Type{suffix}");
+                    let error_name = format!("Error{suffix}");
+                    let source = format!(
+                        "fn free{suffix}() {{}}\n\
+                         impl {type_name} {{ fn inherent(&self) {{}} }}\n\
+                         impl From<process::{error_name}> for {type_name} {{\n\
+                             fn from(_: process::{error_name}) -> Self {{ Self }}\n\
+                         }}\n\
+                         impl From<r#type> for {type_name} {{\n\
+                             fn from(_: r#type) -> Self {{ Self }}\n\
+                         }}\n\
+                         impl Trait for r#type {{ fn raw_trait_type(&self) {{}} }}\n\
+                         impl r#type {{ fn raw_inherent(&self) {{}} }}\n"
+                    );
+                    let index = FileIndex::parse(
+                        &source,
+                        RepositoryPath::parse("src/model.rs").expect("the path must parse"),
+                        location(),
+                        &configuration(),
+                    )
+                    .expect("the generated owner matrix must index");
+
+                    let lifted = index
+                        .functions()
+                        .iter()
+                        .map(|function| function.id.key.qualified())
+                        .collect::<Vec<_>>();
+                    prop_assert_eq!(
+                        lifted,
+                        [
+                            format!("model::free{suffix}"),
+                            format!("model::{type_name}::inherent"),
+                            format!(
+                                "model::<From<process::{error_name}> for {type_name}>::from"
+                            ),
+                        ]
+                    );
+                    let unsupported = index
+                        .raw()
+                        .functions()
+                        .into_iter()
+                        .filter(|function| {
+                            matches!(
+                                index.projection(function),
+                                Ok(FunctionProjection::Unsupported(_))
+                            )
+                        })
+                        .count();
+                    prop_assert_eq!(unsupported, 3);
+                }
+
+                #[test]
+                fn generated_raw_functions_have_one_exact_unsupported_projection(
+                    suffix in "[a-z0-9_]{0,15}",
+                ) {
+                    let name = format!("r#generated_{suffix}");
+                    let source = format!("fn {name}() {{}}\nfn ordinary() {{}}\n");
+                    let index = FileIndex::parse(
+                        &source,
+                        RepositoryPath::parse("src/model.rs").expect("the path must parse"),
+                        location(),
+                        &configuration(),
+                    )
+                    .expect("the generated source must index");
+                    let raw = index
+                        .raw()
+                        .functions()
+                        .into_iter()
+                        .find(|function| function.identity.name == name)
+                        .expect("the raw function must be retained");
+
+                    let projection = index
+                        .projection(raw)
+                        .expect("the raw function must have one projection");
+
+                    let FunctionProjection::Unsupported(function) = projection else {
+                        prop_assert!(false, "a generated raw function must not lift");
+                        return Ok(());
+                    };
+                    let expected = format!("fn {name}() {{}}");
+                    prop_assert_eq!(
+                        source.get(function.span.clone()),
+                        Some(expected.as_str()),
+                    );
+                    prop_assert!(function.description.contains(&name));
+                    prop_assert_eq!(index.functions().len(), 1);
+                    let Some(ordinary) = index.functions().first() else {
+                        return Err(TestCaseError::fail(
+                            "the supported sibling must remain indexed",
+                        ));
+                    };
+                    prop_assert_eq!(ordinary.id.key.name.text(), "ordinary");
+                }
+
+                #[test]
+                fn generated_overlong_functions_keep_one_exact_skip_and_supported_sibling(
+                    excess in 1..=MAX_IDENTITY_EXCESS,
+                    suffix in "[a-z0-9_]{0,15}",
+                ) {
+                    let length = MAX_IDENTIFIER_BYTES
+                        .checked_add(excess)
+                        .expect("the generated identifier length must fit");
+                    let name = "a".repeat(length);
+                    let sibling = format!("ordinary_{suffix}");
+                    let owned = format!("fn {name}() {{}}");
+                    let source = format!("{owned}\nfn {sibling}() {{}}\n");
+                    let index = FileIndex::parse(
+                        &source,
+                        RepositoryPath::parse("src/model.rs").expect("the path must parse"),
+                        location(),
+                        &configuration(),
+                    )
+                    .expect("the generated model-bound identity must index");
+                    let raw = index
+                        .raw()
+                        .functions()
+                        .into_iter()
+                        .find(|function| function.identity.name == name)
+                        .expect("the generated model-bound function must remain raw");
+
+                    let projection = index
+                        .projection(raw)
+                        .expect("the raw function must have one projection");
+
+                    let FunctionProjection::Unsupported(unsupported) = projection else {
+                        prop_assert!(false, "a generated model-bound identity must not lift");
+                        return Ok(());
+                    };
+                    prop_assert_eq!(
+                        source.get(unsupported.span.clone()),
+                        Some(owned.as_str()),
+                    );
+                    let expected_description = format!(
+                        "function model::{name} has an unsupported identity: src/model.rs names an unusable function name {name}: identifier length is {length}, above the limit of {MAX_IDENTIFIER_BYTES}"
+                    );
+                    prop_assert_eq!(
+                        unsupported.description.as_str(),
+                        expected_description.as_str(),
+                    );
+                    prop_assert_eq!(index.functions().len(), 1);
+                    let Some(ordinary) = index.functions().first() else {
+                        return Err(TestCaseError::fail(
+                            "the generated supported sibling must remain indexed",
+                        ));
+                    };
+                    prop_assert_eq!(ordinary.id.key.name.text(), sibling.as_str());
+                }
             }
         }
     }

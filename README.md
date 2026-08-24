@@ -114,12 +114,15 @@ Tests must follow the repository convention the tool can prove:
   `tests::<type-path>::<trait-path>::<function>::<test-name>`; property tests
   mirror the same structure below `proptests`.
 
-Type and trait path components use snake-case Rust module spelling and retain
-their `::` boundaries. Function names remain exact and case-sensitive. A
-contract has exactly one test-name leaf. Discovery refuses before runner
-inventory if distinct source functions project to equal namespaces or one
-namespace is a structural ancestor of another, including when a direct
-function query selected only one member of the collision.
+Supported non-generic type-path arguments on a trait follow the trait path in
+source order. For example, `<From<process::Error> for Error>::from` maps to
+`tests::error::from::process::error::from::<test-name>`. Type, trait, and
+argument path components use snake-case Rust module spelling and retain their
+`::` boundaries. Function names remain exact and case-sensitive. A contract
+has exactly one test-name leaf. Discovery refuses before runner inventory if
+distinct source functions project to equal namespaces or one namespace is a
+structural ancestor of another, including when a direct function query
+selected only one member of the collision.
 
 Public functions use their own contract modules. Private functions are reached
 only through public contracts in the same source module; the tool does not
@@ -187,15 +190,15 @@ After command-line parsing succeeds, standard output is reserved for JSONL.
 Human progress, summaries, skipped-construct diagnostics, and refusal details
 go to standard error.
 
-This release emits JSONL schema version `10`. The schema number, event names,
+This release emits JSONL schema version `11`. The schema number, event names,
 field meanings, and exit-status table are compatibility surface. Consumers
 must inspect `schema_version` and reject any version they do not implement;
 they must not guess that a newer document preserves an older meaning. Schema
-V10 has two document shapes: planned reports contain `task_observation` events
+V11 has two document shapes: planned reports contain `task_observation` events
 followed by `run_summary`, while a source-proven refusal before planning emits
 one `invocation_failure` event.
 
-Every planned V10 event retains V5's `cargo_execution_inputs`: independent
+Every planned V11 event retains V5's `cargo_execution_inputs`: independent
 non-secret fingerprints for the complete captured Cargo configuration graph,
 selected workspace lock state and bytes, and inherited child environment after
 the mandatory scrub policy. Those identities contribute to `run_id`. Raw
@@ -207,14 +210,15 @@ followed by one canonical `run_summary`. A setup refusal that has no child
 observation uses `refused`; it does not fabricate empty output. A later report-
 collection refusal preserves the exact task outcomes already collected.
 
-Every V10 planned-task failure states what was checked and found, embeds its
+Every V11 planned-task failure states what was checked and found, embeds its
 structured function identity and exact contract classes, retains the relevant
 exact tool table, and gives the next useful corrective action. If a child
 reached the process boundary, `command` retains its program and argument
 boundaries with state `attempted`; a refusal before that boundary records state
 `not-observed` instead of fabricating a command. The structured target includes
 the canonical function `name` and a closed `owner` object: free, inherent with
-`type_path`, or trait with `trait_path` and `type_path`.
+`type_path`, or trait with `trait_path` and `type_path`. A V11 trait path
+retains every supported generic type-path argument.
 Nextest list observations remain attached through inventory parsing and exact
 selection comparison. Cargo-mutants execution observations likewise remain
 attached through outcome parsing and total accounting, so either post-child
@@ -225,14 +229,14 @@ only after a successful exact-path tree listing proves absence. Completed
 cargo-mutants initial, global, and target listings retain their exact bounded
 artifact through exit, parse, and selection-projection refusals.
 
-Every planned V10 event also carries one normalized `selection` object. Its
+Every planned V11 event also carries one normalized `selection` object. Its
 closed kind is `change`, `functions`, or `changed-functions`; a Git selector
 retains its original spelling and normalized meaning, while every distinct
 function query retains its exact active current target and final `selected` or
 `outside-change` disposition. Query spelling does not change `run_id` after it
 resolves to the same structured target and disposition.
 
-The V10 summary retains V4's execution, postflight, cleanup, and termination
+The V11 summary retains V4's execution, postflight, cleanup, and termination
 independently. Execution or report collection can be refused while postflight
 still records stable or refused inputs; cleanup can be removed, retained, or
 unverified without erasing either earlier result. Combined failures remain
@@ -241,7 +245,7 @@ with internal status.
 
 An empty successful production selection emits only an explicit summary saying
 that no function verification ran. A source-proven refusal before a plan exists
-emits one schema-V10 `invocation_failure` instead: it has no fabricated run ID,
+emits one schema-V11 `invocation_failure` instead: it has no fabricated run ID,
 task, outcome, or verdict. It names the exact pre-plan stage; when a child
 completed before a later refusal, it also retains the exact request and bounded
 child result. Metadata, workspace, compiler, exact-tool, and inventory
@@ -254,7 +258,7 @@ resolution. Its three non-empty shapes use `change`, `functions`, or
 embedding request with neither operand. Command-line parsing rejects that
 shape before constructing a request and emits no partial JSONL document.
 
-Schema V10 retains every completed child that causally contributed to a later
+Schema V11 retains every completed child that causally contributed to a later
 taskless refusal. An ordinary completed-child refusal carries a non-empty
 `children` array of exact request and bounded-result pairs in issue order; a
 Cargo configuration disagreement therefore keeps both the first target probe
@@ -263,10 +267,19 @@ a non-empty `acquisitions` array. Each acquisition names its path and present-
 or-absent state and contains a non-empty `calls` array: present source has the
 successful exact-path `ls-tree` call followed by `cat-file`, while proven
 absence has only the successful listing. Unobserved seams never fabricate a
-call. V1 through V9 rendering remains byte-compatible: their compatibility
-renderers project proven candidate absence onto the prior `passed` task with a
-blank observation and explicit empty mutation evidence. Production emits only
-V10; consumers that implement only older versions must reject it.
+call. V1 through V10 rendering remains byte-compatible. V7 through V10 project
+a supported generic trait owner to its base trait path, while V11 retains its
+ordered arguments in run identity, selection, task and target identity,
+failure detail, and contract prefixes. V1 through V9 compatibility renderers
+project proven candidate absence onto the prior `passed` task with a blank
+observation and explicit empty mutation evidence. Production emits only V11;
+consumers that implement only older versions must reject it.
+
+Every schema-sensitive identity, task, and contract-scope set is canonically
+ordered and deduplicated after that projection. Legacy run IDs and task arrays
+therefore retain their published order even when V11 generic arguments would
+sort the source targets differently. The `selection.queries` array continues
+to retain caller-query order.
 
 During an active CLI invocation, Ctrl-C requests cooperative interruption.
 Cancellation before admission starts no child. An admitted child is stopped at

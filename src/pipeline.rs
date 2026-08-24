@@ -14065,7 +14065,7 @@ fn main() {
         const JSON_TWO: u64 = 2;
 
         #[cfg(unix)]
-        const JSON_TEN: u64 = 10;
+        const JSON_ELEVEN: u64 = 11;
 
         /// Captures every stable expected field before the public run.
         #[cfg(unix)]
@@ -14240,7 +14240,7 @@ fn main() {
                     "stdout":{"retained":"","total_bytes":0,"truncated":false}
                 },
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_TEN,
+                "schema_version":JSON_ELEVEN,
                 "selection":{
                     "kind":"change",
                     "queries":[],
@@ -14308,7 +14308,7 @@ fn main() {
                 "mode":"mutation",
                 "postflight":{"state":"stable"},
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_TEN,
+                "schema_version":JSON_ELEVEN,
                 "selection":{
                     "kind":"change",
                     "queries":[],
@@ -14352,7 +14352,7 @@ fn main() {
                 "mode":"mutation",
                 "postflight":{"state":"stable"},
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_TEN,
+                "schema_version":JSON_ELEVEN,
                 "selection":{
                     "kind":"change",
                     "queries":[],
@@ -14894,7 +14894,7 @@ fn main() {
                      \"git_cancellation\",\"stage\":\"git_preflight\",\"state\":{\
                      \"kind\":\"boundary_before_start\"}},\"jobs\":2,\
                      \"mode\":\"mutation\",\"phase\":\"pre_plan\",\
-                     \"retained_artifacts\":[],\"schema_version\":10,\
+                     \"retained_artifacts\":[],\"schema_version\":11,\
                      \"selection\":{\"kind\":\"change\",\"queries\":[],\
                      \"selector\":\"HEAD\"},\"termination\":\"interrupted\",\
                      \"verbose\":false}\n"

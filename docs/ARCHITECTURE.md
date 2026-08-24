@@ -159,6 +159,8 @@ API.
 - `ParsedFile`: logical module, bytes, syntax tree, and indexed owned spans.
 - `FunctionId`: package, target, module path, optional owner identity, function
   name, current file, and current source span.
+- `TraitPath`: base trait path plus zero or more ordered, non-generic type-path
+  arguments.
 - `FunctionKind`: free function, inherent method, or supported trait method.
 - `ExplicitInputs`: no receiver or value parameter, or at least one such
   runtime input; type and const generics do not count.
@@ -561,6 +563,16 @@ uses `tests::run_id::try_new`, while `<fmt::Display for RunId>::fmt` uses
 component boundaries, with each owner component projected to Rust's snake-case
 module spelling. Function names remain exact and case-sensitive.
 
+A supported generic trait argument is a non-generic type path retained in
+canonical identity and projected immediately after the trait path. Therefore
+`<From<process::Error> for Error>::from` uses
+`tests::error::from::process::error::from`, while the `selection::Error`
+implementation substitutes `selection` for `process`. The structured
+`TraitPath` retains argument boundaries even though the Rust module projection
+contains only ordinary `::` components. If different structures flatten to an
+equal or ancestor-related prefix, the ordinary projection preflight refuses
+them before inventory.
+
 Exactly one test-function name MUST follow the prefix. At least one exact unit
 leaf is required. At least one property leaf is required when the function
 accepts a receiver or value parameter. For a function with no such input,
@@ -783,7 +795,7 @@ and mutation remain exclusive user-selected modes with distinct claims.
 
 ### 11.1. JSONL
 
-Every planned stdout line is a self-contained schema-V10 object with at least:
+Every planned stdout line is a self-contained schema-V11 object with at least:
 
 - `schema_version`;
 - `event`;
@@ -803,7 +815,8 @@ embedded structured target identity, its exact contract classes, the exact
 relevant tool table, and the next useful corrective action required by IDEA.
 The structured identity includes the canonical function `name` and a closed
 `owner`: free, inherent with `type_path`, or trait with `trait_path` and
-`type_path`. Rendered target names remain presentation only.
+`type_path`. Schema V11 retains every supported generic type-path argument in
+the trait path. Rendered target names remain presentation only.
 An observed child retains its exact program and argument boundaries with
 command state `attempted`; a refusal before the process boundary records
 `not-observed` rather than a fabricated command. The deterministic `run_id`
@@ -832,7 +845,18 @@ selection object. A task with no generated candidates records state
 records aggregate verdict `not_applicable`. V1 through V9 rendering remains
 byte-compatible: their compatibility renderers project this state onto the
 prior `passed` task with blank observation and explicit empty mutation evidence
-and the prior `passed` aggregate verdict. Production emits only V10.
+and the prior `passed` aggregate verdict.
+
+Schema V11 adds supported generic trait arguments to structured owner identity
+without changing any V1-through-V10 document. V7 through V10 project such an
+owner to the base trait path they historically carried; V11 retains the
+ordered generic type-path arguments. The versioned projection is shared by run
+identity, normalized selection, task and target displays, nested failure and
+refusal evidence, structured owner detail, and contract prefixes. Production
+emits only V11. Canonical identity, task, and contract-scope sets are ordered
+and deduplicated after this versioned projection, so a V11 argument cannot
+reorder a V1-through-V10 run identity, task event, summary entry, or contract
+scope. The normalized selection array retains caller-query order.
 
 An adapter cannot discard that observation during a later projection:
 nextest listing retains it through inventory parsing and selection round-trip,
@@ -854,7 +878,7 @@ Execution, report-collection, postflight, and cleanup failures are additive.
 No later phase rewrites an earlier result or replaces already collected task
 outcomes. A retained cleanup state names only a revalidated invocation root;
 an unverified state carries a path-free failure. Before planning, bounded
-source proof instead emits one schema-V10 `invocation_failure` without a
+source proof instead emits one schema-V11 `invocation_failure` without a
 fabricated run ID, task, outcome, or verdict. It records the exact pre-plan
 stage. When a completed child is the source for a later parse or projection
 refusal, it retains both the exact request and bounded child result. This rule
@@ -866,8 +890,8 @@ occur before a root exists, so they emit the same taskless document with no
 fabricated cleanup path and an empty retained-artifact set. Unknown schema
 versions are rejected by consumers.
 
-Schema V10 retains V9's normalized selection evidence and V8's causal taskless
-evidence. An ordinary refusal after one
+Schema V11 retains V10's mutation applicability, V9's normalized selection
+evidence, and V8's causal taskless evidence. An ordinary refusal after one
 or more completed metadata or probe children carries a non-empty ordered
 `children` array of exact requests and bounded child results. A package-level
 Cargo configuration disagreement keeps the first target probe and the
@@ -1057,11 +1081,14 @@ The following are blockers, ordered before broad implementation:
    (fail-safe over-selection); test-module detection is the exact
    `#[cfg(test)]` gate only.
 4. **Method collisions.** RATIFIED as owner-qualified identity by the Stage
-   0.4 spike: canonical identity is (module path, owner, name), with display
-   projections `mod::Type::name` and `mod::<Trait for Type>::name` proven
-   distinct for same-named methods; cfg-exclusive twins verify through the
-   sole not-provably-excluded carrier; owners distinguished only by generic
-   arguments collide and refuse as ambiguous, fixtured.
+   0.4 spike and revised by Stage 11: canonical identity is (module path,
+   owner, name), with display projections `mod::Type::name` and
+   `mod::<Trait for Type>::name` proven distinct for same-named methods.
+   Ordered non-generic type-path arguments on the trait participate in owner
+   identity and contract projection. Other generic trait-argument shapes are
+   non-targeting; implementing types distinguished only by generic arguments
+   still collide and refuse as ambiguous. Cfg-exclusive twins verify through
+   the sole not-provably-excluded carrier.
 5. **Nextest exactness.** RATIFIED by the Stage 0.5 spike (Section 8.1):
    version-pinned schema, filter-match-based matching, mandatory
    `--ignore-default-filter`, ignored-test refusal, fail-closed mismatch

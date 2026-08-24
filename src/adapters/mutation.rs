@@ -1208,6 +1208,10 @@ struct ExecutionInput<'plan> {
 
 /// The raw evidence from one planned mutation task.
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "both variants retain one affine task identity without an allocation"
+)]
 enum Execution {
     /// A proven empty candidate set starts no child.
     Empty {

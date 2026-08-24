@@ -13,8 +13,6 @@ Status has the following meaning:
 
 - `preserved`: every listed prefix and legacy leaf has moved to its exact owner
   namespace and passes focused coverage and mutation;
-- `blocked`: the current ratified function identity cannot distinguish every
-  listed Rust function; and
 - `pending`: the legacy contracts have not yet been migrated.
 
 | # | Source | Owner or trait owner | Functions | Unit prefixes | Unit leaves | Property prefixes | Property leaves | Status |
@@ -29,7 +27,7 @@ Status has the following meaning:
 | 8 | `src/adapters/coverage.rs` | `Error` | `class`, `into_child_result` | 2 | 7 | 2 | 2 | preserved |
 | 9 | `src/adapters/coverage.rs` | `Error` / `error::Error` | `source` | 1 | 3 | 1 | 1 | preserved |
 | 10 | `src/adapters/coverage.rs` | `Error` / `fmt::Display` | `fmt` | 1 | 6 | 1 | 1 | preserved |
-| 11 | `src/adapters/coverage.rs` | `Error` / `From` | `from` | 1 | 1 | 1 | 1 | blocked |
+| 11 | `src/adapters/coverage.rs` | `Error` / `From` | `from` | 1 | 1 | 1 | 1 | preserved |
 | 12 | `src/adapters/coverage.rs` | `TaskReport` | `command`, `path` | 2 | 2 | 2 | 2 | preserved |
 | 13 | `src/adapters/mutation.rs` | `Analysis` | `terminal` | 1 | 1 | 1 | 1 | pending |
 | 14 | `src/adapters/mutation.rs` | `Selection` | `global_proof`, `global_regex` | 2 | 2 | 2 | 2 | pending |
@@ -46,13 +44,13 @@ Status has the following meaning:
 | 25 | `src/evidence.rs` | `PlanlessFailure` | `child_refusal` | 1 | 1 | 1 | 1 | pending |
 | 26 | `src/evidence.rs` | `PlanlessGitStage` | `planless` | 1 | 1 | 1 | 1 | pending |
 | 27 | `src/evidence.rs` | `Run` | `events` | 1 | 48 | 1 | 2 | pending |
-| 28 | `src/evidence.rs` | `SchemaVersion` | `number`, `parse` | 2 | 16 | 2 | 3 | pending |
+| 28 | `src/evidence.rs` | `SchemaVersion` | `number`, `parse` | 2 | 16 | 2 | 3 | preserved |
 | 29 | `src/evidence/json.rs` | `Key` / `From` | `from` | 1 | 1 | 1 | 1 | preserved |
 | 30 | `src/failure.rs` | `ExitStatus` | `of` | 1 | 9 | 1 | 1 | pending |
 | 31 | `src/model/selection.rs` | `Error` / `error::Error` | `source` | 1 | 1 | 1 | 1 | pending |
 | 32 | `src/model/selection.rs` | `Error` / `fmt::Display` | `fmt` | 1 | 1 | 1 | 1 | pending |
 | 33 | `src/model/selection.rs` | `FunctionQueries` | `parse_queries` | 1 | 5 | 1 | 5 | pending |
-| 34 | `src/model/selection.rs` | `FunctionQuery` | `parse_query` | 1 | 7 | 1 | 9 | pending |
+| 34 | `src/model/selection.rs` | `FunctionQuery` | `parse_query` | 1 | 7 | 1 | 9 | preserved |
 | 35 | `src/model/selection.rs` | `FunctionQueryIngress` | `accept`, `new` | 2 | 6 | 1 | 5 | pending |
 | 36 | `src/model/selection.rs` | `TargetSelection` | `parse_selection` | 1 | 4 | 1 | 3 | pending |
 | 37 | `src/model/selector.rs` | `Dispatch` | `after_snapshot`, `before_snapshot`, `dispatch_name`, `follows`, `head` | 5 | 15 | 5 | 5 | pending |
@@ -63,18 +61,25 @@ Status has the following meaning:
 | 42 | `src/model/task.rs` | `TerminalState` | `state_name`, `terminal_coverage_claim`, `terminal_mutation_evidence` | 3 | 3 | 3 | 3 | pending |
 | 43 | `src/source/intersect.rs` | `Lines` | `byte_range` | 1 | 10 | 1 | 2 | pending |
 |  | **Mandatory total** |  |  | **66** | **269** | **62** | **143** |  |
-|  | **Preserved** |  |  | **21** | **45** | **18** | **26** |  |
-|  | **Blocked** |  |  | **1** | **1** | **1** | **1** |  |
-|  | **Pending** |  |  | **44** | **223** | **43** | **116** |  |
+|  | **Preserved** |  |  | **25** | **69** | **22** | **39** |  |
+|  | **Pending** |  |  | **41** | **200** | **40** | **104** |  |
 
 The mandatory total is therefore 128 prefixes and 412 legacy leaves. The
-preserved rows account for 39 prefixes and 71 legacy leaves. The blocked row
-contains two distinct Rust implementations:
+preserved rows account for 47 prefixes and 108 legacy leaves. The former
+collision row contains two distinct Rust implementations:
 
 - `impl From<process::Error> for Error`; and
 - `impl From<selection::Error> for Error`.
 
-Both currently have the canonical identity `<From for Error>::from`. Generic
-trait arguments are intentionally absent from `TypePath`, so distinguishing
-this pair requires an explicit IDEA and ARCHITECTURE revision. It is not a
-remaining mechanical Stage 11 migration decision.
+Their canonical identities now retain `process::Error` and `selection::Error`
+as ordered generic trait arguments. Each implementation owns distinct unit and
+property prefixes; the additional leaves needed to split the formerly shared
+tests do not change this frozen legacy denominator.
+
+`FunctionQuery::parse_query` now owns its exact unit and property prefixes.
+The generic-trait projection witnesses added while migrating that family do
+not change its frozen legacy-leaf counts.
+
+`SchemaVersion::{number,parse}` now own their exact unit and property prefixes.
+The compatibility witnesses added while closing their complete coverage do
+not change the frozen legacy-leaf counts.

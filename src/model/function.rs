@@ -68,6 +68,11 @@ pub const MAX_IDENTIFIER_BYTES: usize = 255;
 /// path. Estimated from the deepest nesting a reviewed crate carries.
 pub const MAX_PATH_COMPONENTS: usize = 32;
 
+/// The greatest accepted number of generic type-path arguments on one trait.
+/// Estimated from ordinary standard-library conversion traits; a larger list
+/// is generated rather than reviewed source.
+pub const MAX_TRAIT_ARGUMENTS: usize = 16;
+
 /// The greatest accepted length of one package or target name, in
 /// bytes. Estimated: crates.io caps published names well below this.
 pub const MAX_CRATE_NAME_BYTES: usize = 64;
@@ -306,7 +311,7 @@ impl fmt::Display for ModulePath {
     }
 }
 
-/// One type or trait path, which always names at least one segment.
+/// One non-generic type path, which always names at least one segment.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TypePath {
     /// The first segment, which always exists.
@@ -316,11 +321,7 @@ pub struct TypePath {
 }
 
 impl TypePath {
-    /// Parses a `::`-joined type or trait path.
-    ///
-    /// Generic arguments are not part of the path: owners that differ
-    /// only by generic argument collide here and are refused later as
-    /// ambiguous, which is the ratified Stage 0.4 behavior.
+    /// Parses a `::`-joined non-generic type path.
     ///
     /// # Errors
     ///
@@ -368,6 +369,106 @@ impl fmt::Display for TypePath {
     }
 }
 
+/// One trait path with zero or more non-generic type-path arguments.
+///
+/// The base path and every argument remain structurally separate even though
+/// contract namespaces project all of their identifier components through
+/// ordinary `::` module boundaries. Distinct structures that flatten to the
+/// same contract prefix are refused by the projection preflight.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TraitPath {
+    /// The trait's own path.
+    path: TypePath,
+    /// The trait's generic type-path arguments in source order.
+    arguments: Vec<TypePath>,
+}
+
+impl TraitPath {
+    /// Parses a trait path with optional non-generic type-path arguments.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the base path or an argument is invalid, an
+    /// argument is empty or nested, the closing delimiter is absent, or the
+    /// argument count exceeds [`MAX_TRAIT_ARGUMENTS`].
+    #[inline]
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        let Some((path_text, raw_arguments)) = text.split_once('<') else {
+            return Ok(Self {
+                path: TypePath::parse(text)?,
+                arguments: Vec::new(),
+            });
+        };
+        let argument_text = raw_arguments
+            .strip_suffix('>')
+            .ok_or_else(|| Error::Malformed {
+                domain: "trait path",
+                detail: "generic arguments end with `>`".to_owned(),
+            })?;
+        if argument_text.is_empty() {
+            return Err(Error::Empty {
+                domain: "trait generic arguments",
+            });
+        }
+        let parsed_arguments = argument_text
+            .split(',')
+            .map(TypePath::parse)
+            .collect::<Result<Vec<_>, _>>()?;
+        if parsed_arguments.len() > MAX_TRAIT_ARGUMENTS {
+            return Err(Error::TooLong {
+                domain: "trait generic argument count",
+                limit: MAX_TRAIT_ARGUMENTS,
+                length: parsed_arguments.len(),
+            });
+        }
+        Ok(Self {
+            path: TypePath::parse(path_text)?,
+            arguments: parsed_arguments,
+        })
+    }
+
+    /// The base and argument identifier segments in namespace-projection
+    /// order.
+    #[inline]
+    pub fn segments(&self) -> impl Iterator<Item = &Identifier> {
+        self.path
+            .segments()
+            .chain(self.arguments.iter().flat_map(TypePath::segments))
+    }
+
+    /// The base trait identifier segments, excluding generic arguments.
+    #[inline]
+    pub(crate) fn base_segments(&self) -> impl Iterator<Item = &Identifier> {
+        self.path.segments()
+    }
+
+    /// The same trait path with every generic argument projected away.
+    #[inline]
+    #[must_use]
+    pub(crate) fn without_arguments(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            arguments: Vec::new(),
+        }
+    }
+}
+
+impl fmt::Display for TraitPath {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.path)?;
+        let mut arguments = self.arguments.iter();
+        if let Some(first) = arguments.next() {
+            write!(f, "<{first}")?;
+            for argument in arguments {
+                write!(f, ",{argument}")?;
+            }
+            write!(f, ">")?;
+        }
+        Ok(())
+    }
+}
+
 /// The owner a function hangs from, part of its canonical identity
 /// (ARCHITECTURE Section 4.2).
 #[expect(
@@ -386,7 +487,7 @@ pub enum Owner {
     /// A method inside a trait implementation block.
     Trait {
         /// The implemented trait's path.
-        trait_path: TypePath,
+        trait_path: TraitPath,
         /// The implementing type's path.
         type_path: TypePath,
     },
@@ -1031,7 +1132,7 @@ impl TargetSet {
 mod tests {
     use crate::model::function::{
         CargoTarget, CfgActivity, FunctionId, FunctionKey, Identifier, ModulePath, Owner,
-        PackageName, PredicateEvidence, SourceRange, TargetKind, TargetName, TypePath,
+        PackageName, PredicateEvidence, SourceRange, TargetKind, TargetName, TraitPath, TypePath,
     };
     use crate::model::repository::RepositoryPath;
     use core::fmt;
@@ -1049,6 +1150,11 @@ mod tests {
     /// Parses a type path the fixtures require to be valid.
     fn type_path(text: &str) -> TypePath {
         TypePath::parse(text).expect("the fixture type path must parse")
+    }
+
+    /// Parses a trait path the fixtures require to be valid.
+    fn trait_path(text: &str) -> TraitPath {
+        TraitPath::parse(text).expect("the fixture trait path must parse")
     }
 
     /// The fixture Cargo target.
@@ -1334,101 +1440,338 @@ mod tests {
         }
     }
 
-    /// The `TypePath::parse` contract.
-    mod type_path_parse {
-        use crate::model::function::{Error, MAX_PATH_COMPONENTS, TypePath};
+    /// The `TypePath` contracts.
+    mod type_path {
+        /// The `TypePath::parse` contract.
+        mod parse {
+            use crate::model::function::{Error, MAX_PATH_COMPONENTS, TypePath};
 
-        #[test]
-        fn parses_a_single_segment_and_renders_it_back() {
-            let parsed = TypePath::parse("ObjectId").expect("a single segment parses");
-            assert_eq!(parsed.to_string(), "ObjectId");
+            #[test]
+            fn parses_a_single_segment_and_renders_it_back() {
+                let parsed = TypePath::parse("ObjectId").expect("a single segment parses");
+                assert_eq!(parsed.to_string(), "ObjectId");
+            }
+
+            #[test]
+            fn parses_a_qualified_type_and_renders_it_back() {
+                let parsed = TypePath::parse("model::ObjectId").expect("a qualified type parses");
+                assert_eq!(parsed.to_string(), "model::ObjectId");
+            }
+
+            #[test]
+            fn rejects_an_empty_path() {
+                assert_eq!(
+                    TypePath::parse(""),
+                    Err(Error::Empty {
+                        domain: "identifier"
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_a_segment_outside_the_identifier_grammar() {
+                assert_eq!(
+                    TypePath::parse("model::0bject"),
+                    Err(Error::Malformed {
+                        domain: "identifier",
+                        detail: "an identifier does not start with a digit".to_owned(),
+                    })
+                );
+            }
+
+            #[test]
+            fn accepts_the_deepest_path() {
+                let deepest = vec!["a"; MAX_PATH_COMPONENTS].join("::");
+                let parsed = TypePath::parse(&deepest).expect("the deepest path must parse");
+                assert_eq!(parsed.to_string(), deepest);
+            }
+
+            #[test]
+            fn rejects_one_segment_past_the_deepest_path() {
+                let length = MAX_PATH_COMPONENTS.wrapping_add(1);
+                assert_eq!(
+                    TypePath::parse(&vec!["a"; length].join("::")),
+                    Err(Error::TooLong {
+                        domain: "type path depth",
+                        limit: MAX_PATH_COMPONENTS,
+                        length,
+                    })
+                );
+            }
         }
 
-        #[test]
-        fn parses_a_qualified_type_and_renders_it_back() {
-            let parsed = TypePath::parse("model::ObjectId").expect("a qualified type parses");
-            assert_eq!(parsed.to_string(), "model::ObjectId");
+        /// The `TypePath::segments` contract.
+        mod segments {
+            use super::super::{identifier, type_path};
+            use crate::model::function::Identifier;
+
+            #[test]
+            fn reports_every_segment_starting_with_the_head() {
+                assert_eq!(
+                    type_path("model::repository::ObjectId")
+                        .segments()
+                        .collect::<Vec<&Identifier>>(),
+                    vec![
+                        &identifier("model"),
+                        &identifier("repository"),
+                        &identifier("ObjectId"),
+                    ]
+                );
+            }
         }
 
-        #[test]
-        fn rejects_an_empty_path() {
-            assert_eq!(
-                TypePath::parse(""),
-                Err(Error::Empty {
-                    domain: "identifier"
-                })
-            );
-        }
+        /// The `fmt::Display for TypePath::fmt` contract.
+        mod fmt {
+            /// The `fmt::Display` owner.
+            mod display {
+                /// The `fmt` function contract.
+                mod fmt {
+                    use super::super::super::super::{RefusingWriter, type_path};
+                    use core::fmt::{self, Write as _};
 
-        #[test]
-        fn rejects_a_segment_outside_the_identifier_grammar() {
-            assert_eq!(
-                TypePath::parse("model::0bject"),
-                Err(Error::Malformed {
-                    domain: "identifier",
-                    detail: "an identifier does not start with a digit".to_owned(),
-                })
-            );
-        }
+                    #[test]
+                    fn refuses_to_render_past_a_refused_head_write() {
+                        let path = type_path("model::ObjectId");
+                        let mut sink = RefusingWriter { accepted: 0 };
+                        assert_eq!(write!(sink, "{path}"), Err(fmt::Error));
+                    }
 
-        #[test]
-        fn accepts_the_deepest_path() {
-            let deepest = vec!["a"; MAX_PATH_COMPONENTS].join("::");
-            let parsed = TypePath::parse(&deepest).expect("the deepest path must parse");
-            assert_eq!(parsed.to_string(), deepest);
-        }
-
-        #[test]
-        fn rejects_one_segment_past_the_deepest_path() {
-            let length = MAX_PATH_COMPONENTS.wrapping_add(1);
-            assert_eq!(
-                TypePath::parse(&vec!["a"; length].join("::")),
-                Err(Error::TooLong {
-                    domain: "type path depth",
-                    limit: MAX_PATH_COMPONENTS,
-                    length,
-                })
-            );
+                    #[test]
+                    fn refuses_to_render_past_a_refused_tail_write() {
+                        let path = type_path("model::ObjectId");
+                        let mut sink = RefusingWriter { accepted: 1 };
+                        assert_eq!(write!(sink, "{path}"), Err(fmt::Error));
+                    }
+                }
+            }
         }
     }
 
-    /// The `TypePath::segments` contract.
-    mod type_path_segments {
-        use super::{identifier, type_path};
-        use crate::model::function::Identifier;
+    /// The `TraitPath` contracts.
+    mod trait_path {
+        /// The `TraitPath::parse` contract.
+        mod parse {
+            use crate::model::function::{Error, MAX_TRAIT_ARGUMENTS, TraitPath};
 
-        #[test]
-        fn reports_every_segment_starting_with_the_head() {
-            assert_eq!(
-                type_path("model::repository::ObjectId")
-                    .segments()
-                    .collect::<Vec<&Identifier>>(),
-                vec![
-                    &identifier("model"),
-                    &identifier("repository"),
-                    &identifier("ObjectId"),
-                ]
-            );
+            #[test]
+            fn accepts_a_trait_without_arguments() {
+                let path =
+                    TraitPath::parse("fmt::Display").expect("a non-generic trait path must parse");
+
+                assert_eq!(path.to_string(), "fmt::Display");
+            }
+
+            #[test]
+            fn retains_one_qualified_type_argument() {
+                let path = TraitPath::parse("From<process::Error>")
+                    .expect("a generic trait path must parse");
+
+                assert_eq!(path.to_string(), "From<process::Error>");
+            }
+
+            #[test]
+            fn retains_multiple_type_arguments_in_order() {
+                let path = TraitPath::parse("Convert<source::Error,target::Error>")
+                    .expect("multiple trait arguments must parse");
+
+                assert_eq!(path.to_string(), "Convert<source::Error,target::Error>");
+            }
+
+            #[test]
+            fn rejects_an_empty_argument_list() {
+                assert_eq!(
+                    TraitPath::parse("From<>"),
+                    Err(Error::Empty {
+                        domain: "trait generic arguments"
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_a_missing_closing_delimiter() {
+                assert_eq!(
+                    TraitPath::parse("From<process::Error"),
+                    Err(Error::Malformed {
+                        domain: "trait path",
+                        detail: "generic arguments end with `>`".to_owned(),
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_a_nested_generic_argument() {
+                assert!(matches!(
+                    TraitPath::parse("From<Vec<u8>>"),
+                    Err(Error::Malformed {
+                        domain: "identifier",
+                        ..
+                    })
+                ));
+            }
+
+            #[test]
+            fn rejects_an_invalid_non_generic_trait_path() {
+                assert!(matches!(
+                    TraitPath::parse("0Trait"),
+                    Err(Error::Malformed {
+                        domain: "identifier",
+                        ..
+                    })
+                ));
+            }
+
+            #[test]
+            fn rejects_an_invalid_generic_trait_base() {
+                assert!(matches!(
+                    TraitPath::parse("0Trait<Error>"),
+                    Err(Error::Malformed {
+                        domain: "identifier",
+                        ..
+                    })
+                ));
+            }
+
+            #[test]
+            fn accepts_the_argument_count_ceiling() {
+                let arguments = vec!["Error"; MAX_TRAIT_ARGUMENTS].join(",");
+                let text = format!("Convert<{arguments}>");
+
+                let path =
+                    TraitPath::parse(&text).expect("the trait argument count ceiling must parse");
+
+                assert_eq!(path.to_string(), text);
+            }
+
+            #[test]
+            fn rejects_the_first_argument_above_the_ceiling() {
+                let length = MAX_TRAIT_ARGUMENTS.wrapping_add(1);
+                let arguments = vec!["Error"; length].join(",");
+
+                assert_eq!(
+                    TraitPath::parse(&format!("Convert<{arguments}>")),
+                    Err(Error::TooLong {
+                        domain: "trait generic argument count",
+                        limit: MAX_TRAIT_ARGUMENTS,
+                        length,
+                    })
+                );
+            }
         }
-    }
 
-    /// The `TypePath` rendering contract.
-    mod type_path_display {
-        use super::{RefusingWriter, type_path};
-        use core::fmt::{self, Write as _};
+        /// The `TraitPath::without_arguments` contract.
+        mod without_arguments {
+            use crate::model::function::TraitPath;
 
-        #[test]
-        fn refuses_to_render_past_a_refused_head_write() {
-            let path = type_path("model::ObjectId");
-            let mut sink = RefusingWriter { accepted: 0 };
-            assert_eq!(write!(sink, "{path}"), Err(fmt::Error));
+            #[test]
+            fn removes_every_argument_without_changing_the_base_path() {
+                let path = TraitPath::parse("Convert<source::Error,target::Error>")
+                    .expect("the generic trait path must parse");
+
+                let projected = path.without_arguments();
+
+                assert_eq!(projected.to_string(), "Convert");
+            }
         }
 
-        #[test]
-        fn refuses_to_render_past_a_refused_tail_write() {
-            let path = type_path("model::ObjectId");
-            let mut sink = RefusingWriter { accepted: 1 };
-            assert_eq!(write!(sink, "{path}"), Err(fmt::Error));
+        /// The `TraitPath::base_segments` contract.
+        mod base_segments {
+            use crate::model::function::TraitPath;
+
+            #[test]
+            fn reports_only_the_trait_path_before_its_arguments() {
+                let path = TraitPath::parse("conversion::Convert<source::Error,target::Error>")
+                    .expect("the generic trait path must parse");
+
+                let observed = path
+                    .base_segments()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>();
+
+                assert_eq!(observed, ["conversion", "Convert"]);
+            }
+        }
+
+        /// The `TraitPath::segments` contract.
+        mod segments {
+            use crate::model::function::TraitPath;
+
+            #[test]
+            fn projects_base_and_argument_segments_in_order() {
+                let path = TraitPath::parse("convert::From<process::Error,target::Error>")
+                    .expect("the generic trait path must parse");
+
+                let segments = path.segments().map(ToString::to_string).collect::<Vec<_>>();
+
+                assert_eq!(
+                    segments,
+                    ["convert", "From", "process", "Error", "target", "Error"]
+                );
+            }
+        }
+
+        /// The `fmt::Display for TraitPath::fmt` contract.
+        mod fmt {
+            /// The `fmt::Display` owner.
+            mod display {
+                /// The `fmt` function contract.
+                mod fmt {
+                    use super::super::super::super::RefusingWriter;
+                    use crate::model::function::TraitPath;
+                    use core::fmt::{self, Write as _};
+
+                    #[test]
+                    fn renders_a_trait_without_arguments() {
+                        let path = TraitPath::parse("fmt::Display")
+                            .expect("the non-generic trait path must parse");
+
+                        assert_eq!(path.to_string(), "fmt::Display");
+                    }
+
+                    #[test]
+                    fn refuses_the_base_path_write() {
+                        let path = TraitPath::parse("From<Error>")
+                            .expect("the generic trait path must parse");
+                        let mut sink = RefusingWriter { accepted: 0 };
+
+                        let result = write!(sink, "{path}");
+
+                        assert_eq!(result, Err(fmt::Error));
+                    }
+
+                    #[test]
+                    fn refuses_after_the_base_path() {
+                        let path = TraitPath::parse("From<process::Error>")
+                            .expect("the generic trait path must parse");
+                        let mut sink = RefusingWriter { accepted: 1 };
+
+                        let result = write!(sink, "{path}");
+
+                        assert_eq!(result, Err(fmt::Error));
+                    }
+
+                    #[test]
+                    fn refuses_between_generic_arguments() {
+                        let path = TraitPath::parse("Convert<Source,Target>")
+                            .expect("the generic trait path must parse");
+                        let mut sink = RefusingWriter { accepted: 3 };
+
+                        let result = write!(sink, "{path}");
+
+                        assert_eq!(result, Err(fmt::Error));
+                    }
+
+                    #[test]
+                    fn refuses_the_closing_delimiter() {
+                        let path = TraitPath::parse("From<Error>")
+                            .expect("the generic trait path must parse");
+                        let mut sink = RefusingWriter { accepted: 3 };
+
+                        let result = write!(sink, "{path}");
+
+                        assert_eq!(result, Err(fmt::Error));
+                    }
+                }
+            }
         }
     }
 
@@ -1623,7 +1966,7 @@ mod tests {
 
     /// The `Owner::kind` contract.
     mod owner_kind {
-        use super::type_path;
+        use super::{trait_path, type_path};
         use crate::model::function::{FunctionKind, Owner};
 
         #[test]
@@ -1642,7 +1985,7 @@ mod tests {
         #[test]
         fn a_trait_owner_is_a_trait_method() {
             let owner = Owner::Trait {
-                trait_path: type_path("Display"),
+                trait_path: trait_path("Display"),
                 type_path: type_path("ObjectId"),
             };
             assert_eq!(owner.kind(), FunctionKind::TraitMethod);
@@ -1725,7 +2068,7 @@ mod tests {
 
     /// The `FunctionKey::qualified` contract.
     mod function_key_qualified {
-        use super::{key, type_path};
+        use super::{key, trait_path, type_path};
         use crate::model::function::{FunctionKind, Owner};
 
         #[test]
@@ -1763,7 +2106,7 @@ mod tests {
         #[test]
         fn renders_a_trait_method_with_both_paths() {
             let owner = Owner::Trait {
-                trait_path: type_path("Display"),
+                trait_path: trait_path("Display"),
                 type_path: type_path("ObjectId"),
             };
             assert_eq!(
@@ -2006,6 +2349,347 @@ mod tests {
                     .expect("the fixture predicate must record"),
             };
             assert_eq!(unsupported.outcome(), Activity::Unknown);
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "generated fixtures fail by panicking; the harness reports the message"
+)]
+mod proptests {
+    use proptest::{collection, prelude::*};
+
+    fn type_path() -> impl Strategy<Value = String> {
+        collection::vec("[A-Za-z][A-Za-z0-9_]{0,7}", 1..=4).prop_map(|segments| segments.join("::"))
+    }
+
+    fn trait_path() -> impl Strategy<Value = String> {
+        (type_path(), collection::vec(type_path(), 0..=4)).prop_map(|(path, arguments)| {
+            if arguments.is_empty() {
+                path
+            } else {
+                format!("{path}<{}>", arguments.join(","))
+            }
+        })
+    }
+
+    mod type_path {
+        mod parse {
+            use crate::model::function::{Error, MAX_PATH_COMPONENTS, TypePath};
+            use proptest::{collection, prelude::*};
+
+            const MIN_EXCESS: usize = 1;
+
+            proptest! {
+                #[test]
+                fn round_trips_every_generated_supported_path(
+                    segments in collection::vec(
+                        "[A-Za-z][A-Za-z0-9_]{0,7}",
+                        1..=4,
+                    ),
+                ) {
+                    let text = segments.join("::");
+
+                    let path = TypePath::parse(&text)
+                        .expect("the generated supported type path must parse");
+
+                    prop_assert_eq!(path.to_string(), text);
+                }
+
+                #[test]
+                fn rejects_every_generated_path_beyond_the_depth_ceiling(
+                    excess in MIN_EXCESS..=4,
+                    component in "[A-Za-z][A-Za-z0-9_]{0,7}",
+                ) {
+                    let length = MAX_PATH_COMPONENTS
+                        .checked_add(excess)
+                        .expect("the generated depth must fit");
+                    let text = vec![component; length].join("::");
+
+                    let result = TypePath::parse(&text);
+
+                    prop_assert_eq!(
+                        result,
+                        Err(Error::TooLong {
+                            domain: "type path depth",
+                            limit: MAX_PATH_COMPONENTS,
+                            length,
+                        })
+                    );
+                }
+
+                #[test]
+                fn rejects_every_generated_invalid_head_and_tail(
+                    suffix in "[A-Za-z][A-Za-z0-9_]{0,7}",
+                ) {
+                    let invalid_head = TypePath::parse(&format!("0{suffix}"));
+                    let invalid_tail = TypePath::parse(&format!("Valid::0{suffix}"));
+
+                    prop_assert!(invalid_head.is_err());
+                    prop_assert!(invalid_tail.is_err());
+                }
+            }
+        }
+
+        mod segments {
+            use crate::model::function::TypePath;
+            use proptest::{collection, prelude::*};
+
+            proptest! {
+                #[test]
+                fn retains_every_generated_component(
+                    expected in collection::vec(
+                        "[A-Za-z][A-Za-z0-9_]{0,7}",
+                        1..=4,
+                    ),
+                ) {
+                    let text = expected.join("::");
+                    let path = TypePath::parse(&text)
+                        .expect("the generated supported type path must parse");
+
+                    let segments = path
+                        .segments()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>();
+
+                    prop_assert_eq!(segments, expected);
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::type_path;
+                    use crate::model::function::TypePath;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_every_generated_supported_path(text in type_path()) {
+                            let path = TypePath::parse(&text)
+                                .expect("the generated supported type path must parse");
+
+                            let rendered = path.to_string();
+
+                            prop_assert_eq!(rendered, text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod trait_path {
+        mod base_segments {
+            use super::super::trait_path;
+            use crate::model::function::TraitPath;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn retains_exactly_the_generated_base_components(text in trait_path()) {
+                    let expected = text
+                        .split_once('<')
+                        .map_or(text.as_str(), |(base, _arguments)| base)
+                        .split("::")
+                        .collect::<Vec<_>>();
+                    let path = TraitPath::parse(&text)
+                        .expect("the generated trait path must parse");
+
+                    let observed = path
+                        .base_segments()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>();
+
+                    prop_assert_eq!(observed, expected);
+                }
+            }
+        }
+
+        mod parse {
+            use super::super::trait_path;
+            use crate::model::function::{Error, MAX_TRAIT_ARGUMENTS, TraitPath};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn round_trips_every_generated_supported_path(text in trait_path()) {
+                    let path = TraitPath::parse(&text)
+                        .expect("the generated supported trait path must parse");
+
+                    let rendered = path.to_string();
+
+                    prop_assert_eq!(rendered, text);
+                }
+
+                #[test]
+                fn rejects_every_fixed_unsupported_shape(
+                    suffix in "[A-Za-z][A-Za-z0-9_]{0,7}",
+                ) {
+                    let excessive = vec![suffix.as_str(); MAX_TRAIT_ARGUMENTS + 1].join(",");
+                    let cases = [
+                        "0Trait".to_owned(),
+                        "From<>".to_owned(),
+                        "From<Error".to_owned(),
+                        "From<0Error>".to_owned(),
+                        "From<Vec<u8>>".to_owned(),
+                        "0Trait<Error>".to_owned(),
+                        format!("Convert<{excessive}>"),
+                    ];
+
+                    for text in cases {
+                        prop_assert!(
+                            TraitPath::parse(&text).is_err(),
+                            "unsupported path {text:?} must refuse",
+                        );
+                    }
+
+                    let overflow = TraitPath::parse(&format!("Convert<{excessive}>"));
+                    prop_assert_eq!(
+                        overflow,
+                        Err(Error::TooLong {
+                            domain: "trait generic argument count",
+                            limit: MAX_TRAIT_ARGUMENTS,
+                            length: MAX_TRAIT_ARGUMENTS + 1,
+                        })
+                    );
+                }
+
+                #[test]
+                fn accepts_every_generated_argument_count_ceiling(
+                    suffix in "[A-Za-z][A-Za-z0-9_]{0,7}",
+                ) {
+                    let arguments = vec![suffix.as_str(); MAX_TRAIT_ARGUMENTS].join(",");
+                    let text = format!("Convert<{arguments}>");
+
+                    let parsed = TraitPath::parse(&text)
+                        .expect("the generated argument-count ceiling must parse");
+
+                    prop_assert_eq!(parsed.to_string(), text);
+                }
+            }
+        }
+
+        mod segments {
+            use super::super::trait_path;
+            use crate::model::function::TraitPath;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn emits_only_identifier_components(text in trait_path()) {
+                    let path = TraitPath::parse(&text)
+                        .expect("the generated supported trait path must parse");
+
+                    let segments = path
+                        .segments()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>();
+
+                    prop_assert!(!segments.is_empty());
+                    let valid = segments.iter().all(|segment| {
+                        segment.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                    });
+
+                    prop_assert_eq!(valid, true);
+                }
+            }
+        }
+
+        mod without_arguments {
+            use super::super::trait_path;
+            use crate::model::function::TraitPath;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_every_generated_base_and_removes_every_argument(
+                    text in trait_path(),
+                ) {
+                    let expected = text
+                        .split_once('<')
+                        .map_or(text.as_str(), |(base, _arguments)| base);
+                    let path = TraitPath::parse(&text)
+                        .expect("the generated trait path must parse");
+
+                    let projected = path.without_arguments().to_string();
+
+                    prop_assert_eq!(projected, expected);
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::trait_path;
+                    use crate::model::function::TraitPath;
+                    use core::fmt::{self, Write as _};
+                    use proptest::prelude::*;
+
+                    struct RefusingWriter {
+                        accepted: usize,
+                    }
+
+                    #[expect(
+                        clippy::missing_trait_methods,
+                        reason = "the provided defaults route every write through write_str"
+                    )]
+                    impl fmt::Write for RefusingWriter {
+                        fn write_str(&mut self, _text: &str) -> fmt::Result {
+                            match self.accepted.checked_sub(1) {
+                                Some(remaining) => {
+                                    self.accepted = remaining;
+                                    Ok(())
+                                }
+                                None => Err(fmt::Error),
+                            }
+                        }
+                    }
+
+                    proptest! {
+                        #[test]
+                        fn renders_every_generated_supported_path(text in trait_path()) {
+                            let path = TraitPath::parse(&text)
+                                .expect("the generated supported trait path must parse");
+
+                            let rendered = path.to_string();
+
+                            prop_assert_eq!(rendered, text);
+                        }
+
+                        #[test]
+                        fn propagates_every_fixed_generic_write_boundary(
+                            suffix in "[A-Za-z][A-Za-z0-9_]{0,7}",
+                        ) {
+                            let plain = TraitPath::parse(&format!("Display{suffix}"))
+                                .expect("the generated plain trait must parse");
+                            prop_assert_eq!(plain.to_string(), format!("Display{suffix}"));
+
+                            let generic = TraitPath::parse(&format!(
+                                "Convert{suffix}<Source,Target>"
+                            ))
+                            .expect("the generated generic trait must parse");
+                            for accepted in 0..=3 {
+                                let mut sink = RefusingWriter { accepted };
+                                let result = write!(sink, "{generic}");
+                                prop_assert_eq!(result, Err(fmt::Error));
+                            }
+                            let single = TraitPath::parse(&format!("From{suffix}<Error>"))
+                                .expect("the generated single-argument trait must parse");
+                            let mut closing = RefusingWriter { accepted: 3 };
+                            prop_assert_eq!(write!(closing, "{single}"), Err(fmt::Error));
+                            prop_assert_eq!(
+                                generic.to_string(),
+                                format!("Convert{suffix}<Source,Target>"),
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

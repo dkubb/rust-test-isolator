@@ -52,7 +52,7 @@ subject or a passing unit test.
 | 8 | Delivered | Self-dogfood, consumer comparisons, exact compatibility enforcement, artifact confinement, and terminal-evidence reconciliation are implemented; the clean full gate and all three exact-head modes pass, and a fresh independent audit found no remaining acceptance gap. |
 | 9 | Delivered | Bounded exact function queries, current-checkout direct selection, range intersection, schema-V9 evidence, and focused default, coverage, and mutation dogfood are implemented and tested. |
 | 10 | Delivered | Exact zero-candidate mutation projections produce explicit schema-V10 `not_applicable/no_generated_mutants` evidence, retain one task per applicable contract class, start no mutation child, and remain distinct from both `empty_selection` and mutation success. |
-| 11 | In progress | The owner-qualified mechanism and equal/ancestor collision preflight are implemented. The migration ledger records 39 of 128 mandatory prefixes and 71 of 412 legacy leaves as preserved. The remaining coverage-adapter `From` pair collides under the ratified generic-argument-insensitive identity. |
+| 11 | In progress | The owner-qualified mechanism, generic trait-argument identity, and equal/ancestor collision preflight are implemented. The migration ledger records 47 of 128 mandatory prefixes and 108 of 412 legacy leaves as preserved. |
 
 Delivery checkpoint: on 2026-08-19, `just ci` passed from clean `main` at
 `19b3231`. The metadata-only rewrap at `275364e` retained the exact gated tree
@@ -797,6 +797,7 @@ Mechanism commits:
 2. `feat: add owner-qualified contract namespaces`
 3. `fix: distinguish disjoint mutation candidates`
 4. `fix: refuse overlapping contract namespaces`
+5. `feat: distinguish generic trait owners`
 
 Acceptance:
 
@@ -805,6 +806,9 @@ Acceptance:
   `tests::<type-path>::<function>::<test-name>`;
 - trait-associated functions map to
   `tests::<type-path>::<trait-path>::<function>::<test-name>`;
+- supported non-generic type-path arguments on a trait follow the trait path
+  in source order, so `<From<process::Error> for Error>::from` maps to
+  `tests::error::from::process::error::from::<test-name>`;
 - property contracts mirror the same structure below `proptests`;
 - type and trait path components use snake-case Rust module spelling and retain
   real `::` boundaries, while function and test names remain exact and
@@ -817,6 +821,10 @@ Acceptance:
   relevant scope;
 - same-named methods on distinct non-colliding owners map independently, while
   owners such as `Url` and `URL` refuse after both project to `url`;
+- schema V11 retains supported generic trait arguments in structured owner
+  evidence while V1 through V10 remain byte-compatible, with identity, task,
+  and scope ordering and deduplication applied only after projection into the
+  selected schema while selection queries retain caller order;
 - no production function is renamed merely to satisfy the contract grammar;
 - every repository contract that mapped before Stage 11 remains usable after
   its existing unit and property witnesses move to the exact owner namespace;
@@ -827,23 +835,20 @@ Acceptance:
 
 Current migration checkpoint:
 
-- five source-file atoms now qualify the `Key`, `Repo`, `Selector`,
-  `Workspace`, coverage-adapter, and related trait contract namespaces;
+- the migrated source-file groups now qualify the `Key`, `Repo`, `Selector`,
+  `Workspace`, coverage-adapter, `FunctionQuery::parse_query`,
+  `SchemaVersion::{number,parse}`, and related trait contract namespaces;
 - the [Stage 11 migration ledger](STAGE_11_MIGRATION.md) enumerates all 128
-  mandatory legacy prefixes and 412 legacy test leaves, of which 39 prefixes
-  and 71 leaves remain usable under their exact owner paths;
+  mandatory legacy prefixes and 412 legacy test leaves, of which 47 prefixes
+  and 108 leaves remain usable under their exact owner paths;
 - dogfooding added two real `Repo::init` failure witnesses and strengthened the
   `Selector::parse` property family until both coverage classes and mutation
   passed independently;
-- the 16 resolvable coverage-adapter methods pass focused coverage and
-  mutation, and every committed migration atom passes the clean full gate;
-  and
+- all 18 coverage-adapter methods pass focused coverage and mutation, and
+  every committed migration atom passes the clean full gate; and
 - `impl From<process::Error> for Error` and
-  `impl From<selection::Error> for Error` both currently index as
-  `<From for Error>::from`, so discovery refuses before inventory or a runner.
-  IDEA and ARCHITECTURE intentionally exclude generic arguments from canonical
-  identity, so distinguishing that idiomatic pair requires an explicit
-  specification revision rather than another mechanical Stage 11 migration.
+  `impl From<selection::Error> for Error` now retain distinct canonical
+  identities and exact `::`-only contract namespaces.
 
 ## Deferred Work
 
@@ -895,7 +900,4 @@ require legacy contract-path migration. Stage 11 completes only after those
 167 mappings are preserved and the clean full gate and independent
 IDEA-to-ARCHITECTURE-to-PLAN audit pass. Genuinely absent contracts and empty
 private scopes remain separate hardening debt. The Stage 11 migration ledger
-reproduces the current 39-of-128-prefix and 71-of-412-leaf checkpoint. Its
-coverage-adapter `From` pair is blocked by the ratified identity rule that
-ignores generic arguments; changing that rule would reopen IDEA and
-ARCHITECTURE.
+reproduces the current 47-of-128-prefix and 108-of-412-leaf checkpoint.

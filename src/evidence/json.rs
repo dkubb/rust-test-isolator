@@ -835,29 +835,29 @@ mod tests {
 
     mod key {
         mod from {
-            #[expect(
-                clippy::module_inception,
-                reason = "the contract path mirrors the exact From::from source identity"
-            )]
-            mod from {
-                use crate::evidence::json::{Key, tests::KNOWN_KEYS};
-                use std::collections::BTreeSet;
+            mod known_key {
+                mod from {
+                    use crate::evidence::json::{Key, tests::KNOWN_KEYS};
+                    use std::collections::BTreeSet;
 
-                #[test]
-                fn projects_every_closed_wire_key_exactly_once() {
-                    let found = KNOWN_KEYS
-                        .iter()
-                        .map(|(known, expected)| (Key::from(*known).text().to_owned(), *expected))
-                        .collect::<Vec<_>>();
-                    assert!(found.iter().all(|(actual, expected)| actual == expected));
-                    assert_eq!(
-                        found
+                    #[test]
+                    fn projects_every_closed_wire_key_exactly_once() {
+                        let found = KNOWN_KEYS
                             .iter()
-                            .map(|(actual, _expected)| actual)
-                            .collect::<BTreeSet<_>>()
-                            .len(),
-                        KNOWN_KEYS.len()
-                    );
+                            .map(|(known, expected)| {
+                                (Key::from(*known).text().to_owned(), *expected)
+                            })
+                            .collect::<Vec<_>>();
+                        assert!(found.iter().all(|(actual, expected)| actual == expected));
+                        assert_eq!(
+                            found
+                                .iter()
+                                .map(|(actual, _expected)| actual)
+                                .collect::<BTreeSet<_>>()
+                                .len(),
+                            KNOWN_KEYS.len()
+                        );
+                    }
                 }
             }
         }
@@ -1118,24 +1118,22 @@ mod tests {
 mod proptests {
     mod key {
         mod from {
-            #[expect(
-                clippy::module_inception,
-                reason = "the contract path mirrors the exact From::from source identity"
-            )]
-            mod from {
-                use crate::evidence::json::{Key, tests::KNOWN_KEYS};
-                use proptest::prelude::*;
+            mod known_key {
+                mod from {
+                    use crate::evidence::json::{Key, tests::KNOWN_KEYS};
+                    use proptest::prelude::*;
 
-                proptest! {
-                    #[test]
-                    fn preserves_every_closed_wire_key_in_every_generated_order(
-                        rotate in 0..KNOWN_KEYS.len()
-                    ) {
-                        let mut cases = KNOWN_KEYS.to_vec();
-                        cases.rotate_left(rotate);
-                        for (known, expected) in cases {
-                            let found = Key::from(known);
-                            prop_assert_eq!(found.text(), expected);
+                    proptest! {
+                        #[test]
+                        fn preserves_every_closed_wire_key_in_every_generated_order(
+                            rotate in 0..KNOWN_KEYS.len()
+                        ) {
+                            let mut cases = KNOWN_KEYS.to_vec();
+                            cases.rotate_left(rotate);
+                            for (known, expected) in cases {
+                                let found = Key::from(known);
+                                prop_assert_eq!(found.text(), expected);
+                            }
                         }
                     }
                 }

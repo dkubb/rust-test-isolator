@@ -306,6 +306,29 @@ The discovery algorithm MUST include a function's signature, attributes, and
 body in its owned source span. A hunk that intersects several functions MUST
 target all of them.
 
+A supported trait owner MUST retain its base trait path and every ordered
+generic argument when each argument is a non-generic type path. Thus
+`impl From<process::Error> for Error` owns the canonical display projection
+`<From<process::Error> for Error>::from`, distinct from the corresponding
+`selection::Error` implementation. References, const arguments, associated
+bindings, parenthesized trait arguments, and nested generic arguments remain
+outside the supported exact identity grammar and are non-targeting. Generic
+arguments on the implementing type remain outside owner identity; otherwise
+identical implementations distinguished only by those arguments still
+collide and refuse as ambiguous.
+
+The production current-schema structured owner evidence MUST retain that full
+generic trait identity. Compatibility renderers MUST NOT rewrite an already
+published schema: schemas V7 through V10 project a supported generic trait to
+the base trait path they historically carried, while the current schema
+retains its ordered arguments. That projection applies to every
+identity-bearing coordinate, including run identity, normalized selection,
+task and target displays, structured failure identity, and contract prefixes.
+Canonical identity, task, and contract-scope sets MUST be ordered and
+deduplicated after projection into the selected schema, preserving the
+published legacy order as well as its values. The normalized selection query
+array MUST retain caller order.
+
 Every syntactically valid selected Rust change MUST be admissible. Recognized
 non-targeting constructs — including structure definitions and fields,
 module-level items, macros, functions inactive under the effective build
@@ -372,10 +395,17 @@ Public contracts MUST use this structural namespace grammar, mirrored below
 - a trait-associated function or method uses
   `tests::<type-path>::<trait-path>::<function>::<test-name>`.
 
-Every component of a type or trait path MUST be projected to Rust's snake-case
-module spelling, while preserving component boundaries as `::`. Function and
-test names MUST retain their exact case. The final `<test-name>` is exactly one
-test-function leaf; descendants below that leaf are not part of the contract.
+When a supported trait path carries generic type-path arguments, each argument
+is inserted after the trait path in source order. For example,
+`<From<process::Error> for Error>::from` uses
+`tests::error::from::process::error::from::<test-name>`. Angle brackets,
+commas, spaces, and other non-identifier syntax never become module names.
+
+Every component of a type path, trait path, or supported trait argument MUST
+be projected to Rust's snake-case module spelling, while preserving component
+boundaries as `::`. Function and test names MUST retain their exact case. The
+final `<test-name>` is exactly one test-function leaf; descendants below that
+leaf are not part of the contract.
 
 After discovery and before acquiring test inventory, the tool MUST project the
 contract prefixes of the selected target's relevant public-contract scope. If

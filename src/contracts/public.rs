@@ -457,7 +457,7 @@ mod tests {
         use crate::model::function::{
             CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
             ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName,
-            TypePath, Visibility,
+            TraitPath, TypePath, Visibility,
         };
         use crate::model::repository::{RepositoryPath, Version};
 
@@ -523,7 +523,7 @@ mod tests {
             };
             let mut trait_method = target("beta", "fmt").key().clone();
             trait_method.owner = Owner::Trait {
-                trait_path: TypePath::parse("fmt::Display").expect("the trait path must parse"),
+                trait_path: TraitPath::parse("fmt::Display").expect("the trait path must parse"),
                 type_path: TypePath::parse("RunId").expect("the type path must parse"),
             };
 
