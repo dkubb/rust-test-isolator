@@ -912,82 +912,84 @@ mod tests {
         ]
     }
 
-    mod parse {
-        use super::super::{Error, Selector};
+    pub(super) mod selector {
+        mod parse {
+            use super::super::super::{Error, Selector};
 
-        #[test]
-        fn parses_the_current_change_selector() {
-            assert_eq!(
-                Selector::parse("HEAD").expect("HEAD must parse"),
-                Selector::Head
-            );
-        }
+            #[test]
+            fn parses_the_current_change_selector() {
+                assert_eq!(
+                    Selector::parse("HEAD").expect("HEAD must parse"),
+                    Selector::Head
+                );
+            }
 
-        #[test]
-        fn parses_an_explicit_two_dot_range() {
-            assert_eq!(
-                Selector::parse("main..HEAD").expect("the range must parse"),
-                Selector::Range {
-                    start: "main".to_owned(),
-                    end: Some("HEAD".to_owned()),
-                }
-            );
-        }
+            #[test]
+            fn parses_an_explicit_two_dot_range() {
+                assert_eq!(
+                    Selector::parse("main..HEAD").expect("the range must parse"),
+                    Selector::Range {
+                        start: "main".to_owned(),
+                        end: Some("HEAD".to_owned()),
+                    }
+                );
+            }
 
-        #[test]
-        fn normalizes_an_omitted_end_to_none() {
-            assert_eq!(
-                Selector::parse("main..").expect("the range must parse"),
-                Selector::Range {
-                    start: "main".to_owned(),
-                    end: None,
-                }
-            );
-        }
+            #[test]
+            fn normalizes_an_omitted_end_to_none() {
+                assert_eq!(
+                    Selector::parse("main..").expect("the range must parse"),
+                    Selector::Range {
+                        start: "main".to_owned(),
+                        end: None,
+                    }
+                );
+            }
 
-        #[test]
-        fn refuses_a_three_dot_range() {
-            let error = Selector::parse("main...HEAD").expect_err("the range must refuse");
-            assert!(
-                matches!(error, Error::UnsupportedForm { .. }),
-                "expected an unsupported form: {error}"
-            );
-        }
+            #[test]
+            fn refuses_a_three_dot_range() {
+                let error = Selector::parse("main...HEAD").expect_err("the range must refuse");
+                assert!(
+                    matches!(error, Error::UnsupportedForm { .. }),
+                    "expected an unsupported form: {error}"
+                );
+            }
 
-        #[test]
-        fn refuses_a_standalone_revision() {
-            let error = Selector::parse("main").expect_err("the revision must refuse");
-            assert!(
-                matches!(error, Error::UnsupportedForm { .. }),
-                "expected an unsupported form: {error}"
-            );
-        }
+            #[test]
+            fn refuses_a_standalone_revision() {
+                let error = Selector::parse("main").expect_err("the revision must refuse");
+                assert!(
+                    matches!(error, Error::UnsupportedForm { .. }),
+                    "expected an unsupported form: {error}"
+                );
+            }
 
-        #[test]
-        fn refuses_a_missing_start() {
-            let error = Selector::parse("..HEAD").expect_err("the range must refuse");
-            assert!(
-                matches!(error, Error::MissingStart { .. }),
-                "expected a missing start: {error}"
-            );
-        }
+            #[test]
+            fn refuses_a_missing_start() {
+                let error = Selector::parse("..HEAD").expect_err("the range must refuse");
+                assert!(
+                    matches!(error, Error::MissingStart { .. }),
+                    "expected a missing start: {error}"
+                );
+            }
 
-        #[test]
-        fn refuses_whitespace() {
-            let error = Selector::parse("main..HEAD extra").expect_err("the text must refuse");
-            assert!(
-                matches!(error, Error::UnsupportedForm { .. }),
-                "expected an unsupported form: {error}"
-            );
-        }
+            #[test]
+            fn refuses_whitespace() {
+                let error = Selector::parse("main..HEAD extra").expect_err("the text must refuse");
+                assert!(
+                    matches!(error, Error::UnsupportedForm { .. }),
+                    "expected an unsupported form: {error}"
+                );
+            }
 
-        #[test]
-        fn refuses_a_second_range() {
-            let error = Selector::parse("a..b..c").expect_err("the text must refuse");
-            assert!(
-                matches!(error, Error::UnsupportedForm { .. }),
-                "expected an unsupported form: {error}"
-            );
+            #[test]
+            fn refuses_a_second_range() {
+                let error = Selector::parse("a..b..c").expect_err("the text must refuse");
+                assert!(
+                    matches!(error, Error::UnsupportedForm { .. }),
+                    "expected an unsupported form: {error}"
+                );
+            }
         }
     }
 
@@ -1532,55 +1534,82 @@ mod proptests {
         string_regex("[A-Za-z0-9_/^~-]{1,12}").expect("the expression pattern must compile")
     }
 
-    mod parse {
-        use super::super::{Error, Selector};
-        use super::expression;
-        use proptest::prelude::proptest;
-        use proptest::prop_assert;
-        use proptest::prop_assert_eq;
+    pub(super) mod selector {
+        mod parse {
+            use super::super::super::{Error, Selector};
+            use super::super::expression;
+            use proptest::prelude::proptest;
+            use proptest::prop_assert;
+            use proptest::prop_assert_eq;
 
-        proptest! {
-            #[test]
-            fn round_trips_an_explicit_range(start in expression(), end in expression()) {
-                let parsed = Selector::parse(&format!("{start}..{end}"));
-                prop_assert_eq!(parsed.ok(), Some(Selector::Range { start, end: Some(end) }));
-            }
+            proptest! {
+                #[test]
+                fn round_trips_an_explicit_range(start in expression(), end in expression()) {
+                    let parsed = Selector::parse(&format!("{start}..{end}"));
+                    prop_assert_eq!(parsed.ok(), Some(Selector::Range { start, end: Some(end) }));
+                }
 
-            #[test]
-            fn normalizes_every_omitted_end_to_none(start in expression()) {
-                let parsed = Selector::parse(&format!("{start}.."));
-                prop_assert_eq!(parsed.ok(), Some(Selector::Range { start, end: None }));
-            }
+                #[test]
+                fn normalizes_every_omitted_end_to_none(start in expression()) {
+                    let parsed = Selector::parse(&format!("{start}.."));
+                    prop_assert_eq!(parsed.ok(), Some(Selector::Range { start, end: None }));
+                }
 
-            #[test]
-            fn refuses_every_three_dot_range(start in expression(), end in expression()) {
-                let parsed = Selector::parse(&format!("{start}...{end}"));
-                let refused = matches!(parsed, Err(Error::UnsupportedForm { .. }));
-                prop_assert!(refused);
-            }
-
-            #[test]
-            fn refuses_every_standalone_revision(text in expression()) {
-                if text != "HEAD" {
-                    let parsed = Selector::parse(&text);
+                #[test]
+                fn refuses_every_three_dot_range(start in expression(), end in expression()) {
+                    let parsed = Selector::parse(&format!("{start}...{end}"));
                     let refused = matches!(parsed, Err(Error::UnsupportedForm { .. }));
                     prop_assert!(refused);
                 }
-            }
 
-            #[test]
-            fn never_accepts_arbitrary_text_with_whitespace(
-                start in expression(),
-                end in expression(),
-            ) {
-                let parsed = Selector::parse(&format!("{start}..{end} {start}..{end}"));
-                let refused = matches!(parsed, Err(Error::UnsupportedForm { .. }));
-                prop_assert!(refused);
-            }
+                #[test]
+                fn classifies_head_and_every_generated_standalone_revision(text in expression()) {
+                    let head = Selector::parse("HEAD");
+                    let parsed = Selector::parse(&text);
 
-            #[test]
-            fn never_panics_on_arbitrary_text(text in ".{0,40}") {
-                drop(Selector::parse(&text));
+                    prop_assert_eq!(head.ok(), Some(Selector::Head));
+                    if text == "HEAD" {
+                        prop_assert_eq!(parsed.ok(), Some(Selector::Head));
+                    } else {
+                        let refused = matches!(parsed, Err(Error::UnsupportedForm { .. }));
+                        prop_assert!(refused);
+                    }
+                }
+
+                #[test]
+                fn refuses_every_generated_range_without_a_start(end in expression()) {
+                    let parsed = Selector::parse(&format!("..{end}"));
+                    let refused = matches!(parsed, Err(Error::MissingStart { .. }));
+
+                    prop_assert!(refused);
+                }
+
+                #[test]
+                fn refuses_every_generated_second_range(
+                    start in expression(),
+                    middle in expression(),
+                    end in expression(),
+                ) {
+                    let parsed = Selector::parse(&format!("{start}..{middle}..{end}"));
+                    let refused = matches!(parsed, Err(Error::UnsupportedForm { .. }));
+
+                    prop_assert!(refused);
+                }
+
+                #[test]
+                fn never_accepts_arbitrary_text_with_whitespace(
+                    start in expression(),
+                    end in expression(),
+                ) {
+                    let parsed = Selector::parse(&format!("{start}..{end} {start}..{end}"));
+                    let refused = matches!(parsed, Err(Error::UnsupportedForm { .. }));
+                    prop_assert!(refused);
+                }
+
+                #[test]
+                fn never_panics_on_arbitrary_text(text in ".{0,40}") {
+                    drop(Selector::parse(&text));
+                }
             }
         }
     }
