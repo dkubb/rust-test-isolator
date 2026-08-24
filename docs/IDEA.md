@@ -363,8 +363,27 @@ reachability through their respective observations; failure to reach the
 private function is a verification failure. Default mode proves only that the
 selected public contracts pass and MUST NOT make a dynamic-reachability claim.
 
-If two production functions map to the same contract prefix and the inventory
-cannot distinguish them, the tool MUST report the collision and refuse.
+Public contracts MUST use this structural namespace grammar, mirrored below
+`proptests` for the property class:
+
+- a free function uses `tests::<function>::<test-name>`;
+- an inherent associated function or method uses
+  `tests::<type-path>::<function>::<test-name>`; and
+- a trait-associated function or method uses
+  `tests::<type-path>::<trait-path>::<function>::<test-name>`.
+
+Every component of a type or trait path MUST be projected to Rust's snake-case
+module spelling, while preserving component boundaries as `::`. Function and
+test names MUST retain their exact case. The final `<test-name>` is exactly one
+test-function leaf; descendants below that leaf are not part of the contract.
+
+After discovery and before acquiring test inventory, the tool MUST project the
+contract prefixes of the selected target's relevant public-contract scope. If
+two distinct structured function identities project to the same prefix, the
+tool MUST report every colliding identity and refuse before starting any
+runner process. A direct function query MUST NOT bypass a collision with an
+unselected function in that scope. This static refusal prevents inventory,
+coverage, or mutation evidence for one function from proving another.
 
 ### 5.4. Default Verification
 

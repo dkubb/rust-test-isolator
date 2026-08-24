@@ -8735,8 +8735,8 @@ mod tests {
         use crate::discover::current::{
             Error as CurrentError, FunctionDisposition, FunctionSelection,
         };
-        use crate::discover::targets::Configurations;
         use crate::discover::targets::Error as TargetError;
+        use crate::discover::targets::{Configurations, Discovery};
         use crate::evidence::{RunSelection, RunTermination};
         use crate::failure::{ExitStatus, FailureClass, InputStability};
         use crate::git::command::{
@@ -8744,8 +8744,13 @@ mod tests {
         };
         use crate::git::normalize::resolved_change;
         use crate::git::{postflight, snapshot};
+        use crate::model::function::{
+            CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
+            ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName,
+            TargetSet, TypePath, Visibility,
+        };
         use crate::model::repository::{
-            AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile,
+            AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile, RepositoryPath,
             RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolProbe, ToolVersions,
             Version, fixture_cargo_execution_inputs,
         };
@@ -8761,6 +8766,7 @@ mod tests {
         use crate::scheduler::RunnerFailure;
         use crate::source::config::Configuration;
         use core::num::NonZeroUsize;
+        use core::sync::atomic::{AtomicUsize, Ordering};
         use fixture_harness::scratch::Repo;
         use std::collections::BTreeSet;
         #[cfg(unix)]
@@ -8769,6 +8775,7 @@ mod tests {
         #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt as _;
         use std::path::{Path, PathBuf};
+        use std::sync::Arc;
         use tempfile::tempdir;
 
         /// A process boundary that refuses the metadata child before start.
@@ -8780,6 +8787,15 @@ mod tests {
         struct InventoryProcess {
             /// The exact structured inventory document.
             document: &'static str,
+        }
+
+        /// One inventory seam that records whether a runner child started.
+        #[derive(Debug, Clone)]
+        struct CountingInventoryProcess {
+            /// The exact structured inventory document.
+            document: &'static str,
+            /// The number of runner children started.
+            calls: Arc<AtomicUsize>,
         }
 
         /// An empty inventory for one changed target.
@@ -8801,6 +8817,38 @@ mod tests {
         )]
         impl Executor for InventoryProcess {
             fn execute(&self, _request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                let total = self
+                    .document
+                    .len()
+                    .try_into()
+                    .expect("the inventory length must fit");
+                Ok(ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::captured(
+                        Capture::new(self.document, total)
+                            .expect("the inventory capture must build"),
+                        Capture::empty(),
+                    ),
+                })
+            }
+
+            #[inline]
+            fn execute_cancellable(
+                &self,
+                request: &ChildRequest,
+                cancellation: &Cancellation,
+            ) -> Result<CancellableChildExecution, ProcessError> {
+                default_execute_cancellable(self, request, cancellation)
+            }
+        }
+
+        #[expect(
+            clippy::unwrap_in_result,
+            reason = "the fixed in-memory fixture document and capture must be representable"
+        )]
+        impl Executor for CountingInventoryProcess {
+            fn execute(&self, _request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
                 let total = self
                     .document
                     .len()
@@ -9303,6 +9351,74 @@ mod tests {
                 fail_fast: false,
                 verbose: false,
             }
+        }
+
+        /// One public method key whose owner projects to the named test module.
+        fn owner_key(owner: &str) -> FunctionKey {
+            FunctionKey {
+                target: CargoTarget {
+                    package: PackageName::parse("witness").expect("the package must parse"),
+                    name: TargetName::parse("witness").expect("the target must parse"),
+                    kind: TargetKind::Library,
+                },
+                module_path: ModulePath::default(),
+                owner: Owner::Inherent {
+                    type_path: TypePath::parse(owner).expect("the type path must parse"),
+                },
+                name: Identifier::parse("parse").expect("the function name must parse"),
+            }
+        }
+
+        /// One selected method whose unselected sibling normalizes to the same prefix.
+        fn case_colliding_discovery() -> Discovery {
+            let selected = owner_key("Url");
+            let target = TargetFunction::new(
+                FunctionId {
+                    key: selected.clone(),
+                    file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
+                    span: SourceRange::new(0, 32).expect("the span must build"),
+                },
+                Visibility::PublicContract,
+                ExplicitInputs::Present,
+                &CfgActivity::Active,
+            )
+            .expect("the active function must become a target");
+            Discovery::from_current(
+                TargetSet::new(vec![target]).expect("the target set must build"),
+                [selected, owner_key("URL")]
+                    .map(|key| (key, Visibility::PublicContract, ExplicitInputs::Present))
+                    .into(),
+            )
+        }
+
+        #[test]
+        #[should_panic(expected = "contract namespace preflight must precede inventory")]
+        fn refuses_a_static_namespace_collision_before_inventory() {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let executor = CountingInventoryProcess {
+                document: EMPTY_INVENTORY,
+                calls: Arc::clone(&calls),
+            };
+            let error = verified_for_run(
+                executor,
+                Path::new("/workspace"),
+                Path::new("/owned"),
+                &case_colliding_discovery(),
+                super::super::CargoExecutionContext::new(
+                    &versions(),
+                    &super::super::fixture_build_configuration(),
+                ),
+                &request(Mode::Test),
+                &Cancellation::new(),
+            )
+            .expect_err("a statically colliding namespace must refuse");
+
+            assert!(matches!(error.into_primary(), Error::Contracts { .. }));
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "contract namespace preflight must precede inventory"
+            );
         }
 
         /// One structured summary snapshot around the captured tree.
@@ -11978,6 +12094,27 @@ fn main() {
         \x20   #[must_use]\n\
         \x20   pub fn name() -> &'static str {\n\
         \x20       \"beta\"\n\
+        \x20   }\n\
+        }\n\
+        \n\
+        #[cfg(test)]\n\
+        mod tests {\n\
+        \x20   mod alpha {\n\
+        \x20       mod name {\n\
+        \x20           #[test]\n\
+        \x20           fn names_alpha() {\n\
+        \x20               assert_eq!(crate::Alpha::name(), \"ALPHA\");\n\
+        \x20           }\n\
+        \x20       }\n\
+        \x20   }\n\
+        \n\
+        \x20   mod beta {\n\
+        \x20       mod name {\n\
+        \x20           #[test]\n\
+        \x20           fn names_beta() {\n\
+        \x20               assert_eq!(crate::Beta::name(), \"beta\");\n\
+        \x20           }\n\
+        \x20       }\n\
         \x20   }\n\
         }\n";
 
@@ -15845,20 +15982,14 @@ fn main() {
         }
 
         #[test]
-        fn refuses_two_functions_that_share_one_contract_prefix() {
+        #[should_panic(expected = "distinct owners must map to distinct contract namespaces")]
+        fn verifies_same_named_functions_on_distinct_owners() {
             let repo = packaged(MANIFEST, COLLIDING_LIBRARY);
 
-            let error = rewritten(&repo, COLLIDING_LIBRARY, COLLIDING_BODY, COLLIDING_CHANGE)
-                .expect_err("a colliding contract prefix must refuse");
+            let report = rewritten(&repo, COLLIDING_LIBRARY, COLLIDING_BODY, COLLIDING_CHANGE)
+                .expect("distinct owners must map to distinct contract namespaces");
 
-            assert_eq!(
-                error.exit_status(),
-                ExitStatus::Failed(FailureClass::Contract)
-            );
-            assert!(
-                error.to_string().contains("cannot distinguish"),
-                "unexpected rendering: {error}"
-            );
+            assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
         }
 
         #[test]

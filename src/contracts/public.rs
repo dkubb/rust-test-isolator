@@ -420,7 +420,7 @@ mod tests {
         use crate::model::function::{
             CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
             ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName,
-            Visibility,
+            TypePath, Visibility,
         };
         use crate::model::repository::{RepositoryPath, Version};
 
@@ -475,6 +475,36 @@ mod tests {
                 &CfgActivity::Active,
             )
             .expect("an active function must become a target")
+        }
+
+        #[test]
+        #[should_panic(
+            expected = "owner-qualified contract prefixes must preserve structured owners"
+        )]
+        fn projects_each_structured_owner_to_its_contract_namespace() {
+            let free = target("beta", "render").key().clone();
+            let mut inherent = target("beta", "new").key().clone();
+            inherent.owner = Owner::Inherent {
+                type_path: TypePath::parse("RunId").expect("the type path must parse"),
+            };
+            let mut trait_method = target("beta", "fmt").key().clone();
+            trait_method.owner = Owner::Trait {
+                trait_path: TypePath::parse("fmt::Display").expect("the trait path must parse"),
+                type_path: TypePath::parse("RunId").expect("the type path must parse"),
+            };
+
+            let observed =
+                [free, inherent, trait_method].map(|key| prefix_of::<Unit>(&key).to_string());
+
+            assert_eq!(
+                observed,
+                [
+                    "tests::render",
+                    "tests::run_id::new",
+                    "tests::run_id::fmt::display::fmt",
+                ],
+                "owner-qualified contract prefixes must preserve structured owners"
+            );
         }
 
         #[test]

@@ -554,16 +554,25 @@ set before running tests.
 ### 8.2. Public Contracts
 
 For a public function named `try_new` in module `crate::widget`, accepted unit
-tests have the structural prefix `crate::widget::tests::try_new::`; property
-tests use `crate::widget::proptests::try_new::`. At least one exact unit leaf is
-required. At least one property leaf is required when the function accepts a
-receiver or value parameter. For a function with no such input, property tests
-are optional; when present, they remain part of the enforced contract.
+tests have the structural prefix `crate::widget::tests::try_new`; property
+tests use `crate::widget::proptests::try_new`. An inherent `RunId::try_new`
+uses `tests::run_id::try_new`, while `<fmt::Display for RunId>::fmt` uses
+`tests::run_id::fmt::display::fmt`. Full type and trait paths retain their `::`
+component boundaries, with each owner component projected to Rust's snake-case
+module spelling. Function names remain exact and case-sensitive.
 
-Methods with the same name on different owners expose an ambiguity in a
-name-only convention. The mapper refuses unless the repository convention and
-inventory provide an owner-qualified distinction. The tool does not invent a
-private naming extension silently.
+Exactly one test-function name MUST follow the prefix. At least one exact unit
+leaf is required. At least one property leaf is required when the function
+accepts a receiver or value parameter. For a function with no such input,
+property tests are optional; when present, they remain part of the enforced
+contract.
+
+Discovery projects this owner-qualified namespace for every relevant public
+function before test inventory is acquired. If distinct structured identities
+project to one prefix, such as owners `Url` and `URL` both projecting to `url`,
+the preflight reports the conflict and refuses before any runner process. The
+same preflight applies when a direct function query selected only one member of
+the conflicting group.
 
 ### 8.3. Private Functions
 

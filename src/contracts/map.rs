@@ -333,6 +333,19 @@ mod tests {
         /// The checked-in unfiltered inventory of the fixture workspace.
         const LIST_ALL: &str = include_str!("../../fixture-harness/fixtures/nextest/list-all.json");
 
+        /// Contracts for two same-named methods on distinct owners.
+        const OWNER_QUALIFIED: &str = r#"{"test-count":4,"rust-suites":{"beta":{
+            "package-name":"beta","binary-id":"beta","binary-name":"beta","kind":"lib",
+            "status":"listed","testcases":{
+            "tests::alpha::name::names_alpha":{"ignored":false,
+              "filter-match":{"status":"matches"}},
+            "proptests::alpha::name::is_stable":{"ignored":false,
+              "filter-match":{"status":"matches"}},
+            "tests::beta::name::names_beta":{"ignored":false,
+              "filter-match":{"status":"matches"}},
+            "proptests::beta::name::is_stable":{"ignored":false,
+              "filter-match":{"status":"matches"}}}}}}"#;
+
         /// The parsed fixture inventory.
         fn inventory() -> TestInventory {
             let runner = Version::parse(SUPPORTED_RUNNER).expect("the pinned version must parse");
@@ -438,32 +451,36 @@ mod tests {
         }
 
         #[test]
-        fn refuses_two_functions_sharing_one_contract_prefix() {
-            let inventory = inventory();
-            let owner = Owner::Inherent {
-                type_path: TypePath::parse("Widget").expect("the type path must parse"),
+        #[should_panic(expected = "distinct owners must map to distinct contract namespaces")]
+        fn maps_same_named_functions_on_distinct_owners() {
+            let runner = Version::parse(SUPPORTED_RUNNER).expect("the pinned version must parse");
+            let inventory = parse(OWNER_QUALIFIED, &runner).expect("the inventory must parse");
+            let alpha = Owner::Inherent {
+                type_path: TypePath::parse("Alpha").expect("the type path must parse"),
             };
-            let targets = vec![public(key("beta", "describe"))];
+            let beta = Owner::Inherent {
+                type_path: TypePath::parse("Beta").expect("the type path must parse"),
+            };
+            let alpha_key = key_with("beta", "name", alpha);
+            let beta_key = key_with("beta", "name", beta);
+            let targets = vec![public(alpha_key.clone()), public(beta_key.clone())];
             let module = vec![
                 (
-                    key("beta", "describe"),
+                    alpha_key,
                     Visibility::PublicContract,
                     ExplicitInputs::Present,
                 ),
                 (
-                    key_with("beta", "describe", owner),
+                    beta_key,
                     Visibility::PublicContract,
                     ExplicitInputs::Present,
                 ),
             ];
 
-            let error =
-                map_all(&targets, &module, &inventory).expect_err("a collision must refuse");
+            let mapped = map_all(&targets, &module, &inventory)
+                .expect("distinct owners must map to distinct contract namespaces");
 
-            assert!(
-                error.to_string().contains("cannot distinguish"),
-                "unexpected rendering: {error}"
-            );
+            assert_eq!(mapped.len(), 2);
         }
 
         #[test]

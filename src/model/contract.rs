@@ -1130,9 +1130,13 @@ mod tests {
         }
 
         #[test]
-        fn covers_a_case_nested_further_below_the_contract_module() {
+        #[should_panic(expected = "one contract owns exactly one test-name leaf")]
+        fn does_not_cover_a_case_nested_below_the_test_name() {
             let scope = prefix::<Unit>("model", "try_new");
-            assert!(scope.covers(&test_name("model::tests::try_new::bounds::rejects_zero")));
+            assert!(
+                !scope.covers(&test_name("model::tests::try_new::bounds::rejects_zero")),
+                "one contract owns exactly one test-name leaf"
+            );
         }
 
         #[test]
