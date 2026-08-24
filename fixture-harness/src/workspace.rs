@@ -335,46 +335,49 @@ mod tests {
         }
     }
 
-    mod materialize {
-        use super::{Workspace, fs};
+    pub(super) mod workspace {
+        mod materialize {
+            use super::super::{Workspace, fs};
 
-        #[test]
-        fn copies_every_fixture_file_outside_the_repository() {
-            let fixture = Workspace::materialize().expect("the fixture workspace must materialize");
-            let manifest =
-                fs::read_to_string(fixture.manifest_path()).expect("the manifest must be readable");
-            assert!(manifest.contains("[workspace]"));
-            assert!(
-                !fixture.path().starts_with(env!("CARGO_MANIFEST_DIR")),
-                "the copy must live outside the repository"
-            );
-            assert!(fixture.path().join("alpha/src/lib.rs").is_file());
-            assert!(fixture.path().join("beta/src/lib.rs").is_file());
+            #[test]
+            fn copies_every_fixture_file_outside_the_repository() {
+                let fixture =
+                    Workspace::materialize().expect("the fixture workspace must materialize");
+                let manifest = fs::read_to_string(fixture.manifest_path())
+                    .expect("the manifest must be readable");
+                assert!(manifest.contains("[workspace]"));
+                assert!(
+                    !fixture.path().starts_with(env!("CARGO_MANIFEST_DIR")),
+                    "the copy must live outside the repository"
+                );
+                assert!(fixture.path().join("alpha/src/lib.rs").is_file());
+                assert!(fixture.path().join("beta/src/lib.rs").is_file());
+            }
         }
-    }
 
-    mod materialize_member_workspace {
-        use super::{MEMBER_FILES, Workspace, fs};
+        mod materialize_member_workspace {
+            use super::super::{MEMBER_FILES, Workspace, fs};
 
-        #[test]
-        fn copies_the_root_package_and_hidden_member() {
-            let fixture = Workspace::materialize_member_workspace()
-                .expect("the member workspace must materialize");
-            let manifest =
-                fs::read_to_string(fixture.manifest_path()).expect("the manifest must be readable");
-            let paths: Vec<&str> = MEMBER_FILES.iter().map(|&(path, _)| path).collect();
+            #[test]
+            fn copies_the_root_package_and_hidden_member() {
+                let fixture = Workspace::materialize_member_workspace()
+                    .expect("the member workspace must materialize");
+                let manifest = fs::read_to_string(fixture.manifest_path())
+                    .expect("the manifest must be readable");
+                let paths: Vec<&str> = MEMBER_FILES.iter().map(|&(path, _)| path).collect();
 
-            assert!(manifest.contains("default-members = [\".\"]"));
-            assert_eq!(
-                paths,
-                [
-                    "Cargo.toml",
-                    "src/main.rs",
-                    "member/Cargo.toml",
-                    "member/src/lib.rs"
-                ]
-            );
-            assert!(fixture.path().join("member/src/lib.rs").is_file());
+                assert!(manifest.contains("default-members = [\".\"]"));
+                assert_eq!(
+                    paths,
+                    [
+                        "Cargo.toml",
+                        "src/main.rs",
+                        "member/Cargo.toml",
+                        "member/src/lib.rs"
+                    ]
+                );
+                assert!(fixture.path().join("member/src/lib.rs").is_file());
+            }
         }
     }
 
