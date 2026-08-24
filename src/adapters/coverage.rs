@@ -1193,139 +1193,784 @@ mod tests {
             .expect("the coverage execution must build")
     }
 
-    /// The `after_tree` contract.
-    mod after_tree {
-        use super::coverage_execution;
-        use crate::model::repository::ObjectId;
+    pub(super) mod context {
+        /// The `environment` contract.
+        mod environment {
+            use super::super::{BRANCH_TOOLCHAIN, TOOLCHAIN_VARIABLE, context};
 
-        #[test]
-        fn returns_the_exact_captured_tree() {
-            let expected = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-                .expect("the object ID must parse");
-            let execution = coverage_execution(expected);
+            #[test]
+            fn returns_task_owned_cargo_paths_and_the_pinned_toolchain() {
+                let context = context("/owned/task");
 
-            let after_tree = execution.after_tree();
+                let environment = context.environment();
+                let expected = vec![
+                    (
+                        "CARGO_TARGET_DIR".to_owned(),
+                        "/owned/task/target".to_owned(),
+                    ),
+                    (
+                        "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
+                        "/owned/Cargo.lock".to_owned(),
+                    ),
+                    (TOOLCHAIN_VARIABLE.to_owned(), BRANCH_TOOLCHAIN.to_owned()),
+                ];
 
-            assert_eq!(after_tree, expected);
+                assert_eq!(environment, expected);
+            }
+        }
+
+        /// The `report_directory` contract.
+        mod report_directory {
+            use super::super::context;
+            use std::path::PathBuf;
+
+            #[test]
+            fn returns_the_task_owned_report_directory() {
+                let context = context("/owned/task");
+
+                let directory = context.report_directory();
+                let expected = PathBuf::from("/owned/task/report");
+
+                assert_eq!(directory, expected);
+            }
+        }
+
+        /// The `report_path` contract.
+        mod report_path {
+            use super::super::context;
+            use std::path::PathBuf;
+
+            #[test]
+            fn returns_the_task_owned_coverage_export_path() {
+                let context = context("/owned/task");
+
+                let path = context.report_path();
+                let expected = PathBuf::from("/owned/task/report/coverage.json");
+
+                assert_eq!(path, expected);
+            }
+        }
+
+        /// The `target_directory` contract.
+        mod target_directory {
+            use super::super::context;
+            use std::path::PathBuf;
+
+            #[test]
+            fn returns_the_task_owned_cargo_target_directory() {
+                let context = context("/owned/task");
+
+                let directory = context.target_directory();
+                let expected = PathBuf::from("/owned/task/target");
+
+                assert_eq!(directory, expected);
+            }
+        }
+
+        mod is_disjoint_from {
+            use super::super::context;
+
+            #[test]
+            fn accepts_two_tasks_with_separate_owned_roots() {
+                let unit = context("/owned/unit");
+                let property = context("/owned/property");
+
+                let disjoint = unit.is_disjoint_from(&property);
+
+                assert!(disjoint, "two class tasks must share no artifact state");
+            }
+
+            #[test]
+            fn refuses_two_tasks_sharing_one_owned_root() {
+                let unit = context("/owned/shared");
+                let property = context("/owned/shared");
+
+                let disjoint = unit.is_disjoint_from(&property);
+
+                assert!(!disjoint, "a shared root would merge two profiles");
+            }
+
+            #[test]
+            fn refuses_two_tasks_with_nested_owned_roots() {
+                let unit = context("/owned/unit");
+                let property = context("/owned/unit/property");
+
+                let disjoint = unit.is_disjoint_from(&property);
+
+                assert!(!disjoint, "a nested root would share profile state");
+            }
         }
     }
 
-    /// The `plan` contract.
-    mod plan {
-        use super::{coverage_execution_with_plan, plan};
-        use crate::model::repository::ObjectId;
+    pub(super) mod error {
+        pub(in super::super) mod from {
+            /// The `From` contracts for typed child and selection refusals.
+            #[expect(
+                clippy::module_inception,
+                reason = "the contract path mirrors the exact Rust source identity"
+            )]
+            mod from {
+                use super::super::super::super::Error;
+                use crate::contracts::selection;
+                use crate::process::Error as ProcessError;
 
-        #[test]
-        fn returns_the_exact_sealed_plan() {
-            let after_tree = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-                .expect("the object ID must parse");
-            let execution = coverage_execution_with_plan(after_tree, plan());
-            let expected = plan();
+                #[test]
+                fn retains_each_typed_source() {
+                    let process = ProcessError::Spawn {
+                        command: "cargo llvm-cov".to_owned(),
+                        detail: "injected".to_owned(),
+                    };
+                    let selection = selection::Error::Projection {
+                        missing: vec!["alpha::tests::unit".to_owned()],
+                        extra: vec!["alpha::tests::foreign".to_owned()],
+                    };
 
-            let plan = execution.plan();
-
-            assert_eq!(plan, &expected);
+                    assert_eq!(
+                        Error::from(process.clone()),
+                        Error::Child { source: process }
+                    );
+                    assert_eq!(
+                        Error::from(selection.clone()),
+                        Error::Selection { source: selection }
+                    );
+                }
+            }
         }
-    }
 
-    /// The `environment` contract.
-    mod environment {
-        use super::{BRANCH_TOOLCHAIN, TOOLCHAIN_VARIABLE, context};
+        pub(in crate::adapters::coverage) mod into_child_result {
+            use super::super::super::Error;
+            use super::super::observation;
+            use crate::coverage::Error as CoverageError;
+            use crate::model::task::FailedExit;
+            use crate::process::{ChildResult, Completion};
+            use core::num::NonZeroU8;
+            use std::path::PathBuf;
 
-        #[test]
-        fn returns_task_owned_cargo_paths_and_the_pinned_toolchain() {
-            let context = context("/owned/task");
+            /// Exercises every completion-transfer branch in the requested order.
+            pub(in crate::adapters::coverage) fn scenario_matrix(reverse: bool) -> usize {
+                let exit = FailedExit::Code {
+                    code: NonZeroU8::MIN,
+                };
+                let succeeded = Some(ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: observation(),
+                });
+                let mut scenarios = vec![
+                    (
+                        Error::Coverage {
+                            source: CoverageError::ExecutionCountOverflow,
+                            observation: Box::new(observation()),
+                        },
+                        succeeded.clone(),
+                    ),
+                    (
+                        Error::Report {
+                            command: "cargo llvm-cov".to_owned(),
+                            report: PathBuf::from("/owned/report/coverage.json"),
+                            detail: "missing report".to_owned(),
+                            observation: Box::new(observation()),
+                        },
+                        succeeded,
+                    ),
+                    (
+                        Error::RunFailed {
+                            command: "cargo llvm-cov".to_owned(),
+                            exit,
+                            observation: Box::new(observation()),
+                        },
+                        Some(ChildResult {
+                            completion: Completion::Failed { exit },
+                            observation: observation(),
+                        }),
+                    ),
+                    (Error::ForeignScope { mode: "test" }, None),
+                ];
+                if reverse {
+                    scenarios.reverse();
+                }
+                let count = scenarios.len();
+                for (error, expected) in scenarios {
+                    assert_eq!(error.into_child_result(), expected);
+                }
+                count
+            }
 
-            let environment = context.environment();
-            let expected = vec![
-                (
-                    "CARGO_TARGET_DIR".to_owned(),
-                    "/owned/task/target".to_owned(),
-                ),
-                (
-                    "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
-                    "/owned/Cargo.lock".to_owned(),
-                ),
-                (TOOLCHAIN_VARIABLE.to_owned(), BRANCH_TOOLCHAIN.to_owned()),
-            ];
+            #[test]
+            fn preserves_every_completion_scenario() {
+                assert_eq!(scenario_matrix(false), 4);
+            }
 
-            assert_eq!(environment, expected);
+            #[test]
+            fn preserves_a_failed_completion_and_observation() {
+                let exit = FailedExit::Code {
+                    code: NonZeroU8::MIN,
+                };
+                let error = Error::RunFailed {
+                    command: "cargo llvm-cov".to_owned(),
+                    exit,
+                    observation: Box::new(observation()),
+                };
+                let expected = Some(ChildResult {
+                    completion: Completion::Failed { exit },
+                    observation: observation(),
+                });
+
+                let result = error.into_child_result();
+
+                assert_eq!(result, expected);
+            }
+
+            #[test]
+            fn preserves_a_successful_completion_and_observation() {
+                let error = Error::Report {
+                    command: "cargo llvm-cov".to_owned(),
+                    report: PathBuf::from("/owned/report/coverage.json"),
+                    detail: "missing report".to_owned(),
+                    observation: Box::new(observation()),
+                };
+                let expected = Some(ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: observation(),
+                });
+
+                let result = error.into_child_result();
+
+                assert_eq!(result, expected);
+            }
+
+            #[test]
+            fn refuses_an_error_raised_before_child_completion() {
+                let error = Error::ForeignScope { mode: "test" };
+
+                let result = error.into_child_result();
+
+                assert_eq!(result, None);
+            }
         }
-    }
 
-    /// The `report_directory` contract.
-    mod report_directory {
-        use super::context;
-        use std::path::PathBuf;
+        pub(in super::super) mod fmt {
+            pub(in super::super::super) mod display {
+                pub(in crate::adapters::coverage) mod fmt {
+                    use super::super::super::super::super::Error;
+                    use super::super::super::super::observation;
+                    use crate::contracts::selection;
+                    use crate::coverage::Error as CoverageError;
+                    use crate::git::blob;
+                    use crate::model::repository::RepositoryPath;
+                    use crate::model::task::FailedExit;
+                    use crate::process::Error as ProcessError;
+                    use core::num::NonZeroU8;
+                    use std::path::PathBuf;
 
-        #[test]
-        fn returns_the_task_owned_report_directory() {
-            let context = context("/owned/task");
+                    /// Exercises every formatting branch in the requested order.
+                    #[expect(
+                        clippy::too_many_lines,
+                        reason = "one exhaustive matrix keeps all error variants in a reviewable contract"
+                    )]
+                    pub(in crate::adapters::coverage) fn scenario_matrix(reverse: bool) -> usize {
+                        let process = ProcessError::Spawn {
+                            command: "cargo llvm-cov".to_owned(),
+                            detail: "unavailable".to_owned(),
+                        };
+                        let process_rendered = process.to_string();
+                        let selection = selection::Error::EmptySelection;
+                        let selection_rendered = selection.to_string();
+                        let path =
+                            RepositoryPath::parse("src/lib.rs").expect("the path must parse");
+                        let source_read =
+                            blob::Error::ListingEvidenceWithoutBlob { path: path.clone() };
+                        let source_read_rendered = source_read.to_string();
+                        let coverage = CoverageError::ExecutionCountOverflow;
+                        let coverage_rendered = coverage.to_string();
+                        let target_span = CoverageError::Span {
+                            file: "/workspace/src/lib.rs".to_owned(),
+                            start: 0,
+                            end: 2,
+                        };
+                        let target_span_rendered = target_span.to_string();
+                        let mut scenarios = vec![
+                            (Error::Child { source: process }, process_rendered),
+                            (Error::Selection { source: selection }, selection_rendered),
+                            (
+                                Error::InvalidTopology {
+                                    detail: "the roots overlap",
+                                },
+                                "the coverage context has invalid topology: the roots overlap".to_owned(),
+                            ),
+                            (
+                                Error::CapturedSource { path },
+                                "the captured after tree has no UTF-8 source for coverage target src/lib.rs"
+                                    .to_owned(),
+                            ),
+                            (
+                                Error::CapturedSourceRead {
+                                    source: source_read,
+                                },
+                                source_read_rendered,
+                            ),
+                            (
+                                Error::InputPath {
+                                    path: "/workspace/..".to_owned(),
+                                    detail: "noncanonical".to_owned(),
+                                },
+                                "coverage input path /workspace/.. is unusable: noncanonical".to_owned(),
+                            ),
+                            (
+                                Error::TargetSpan {
+                                    source: target_span,
+                                },
+                                target_span_rendered,
+                            ),
+                            (
+                                Error::Directory {
+                                    directory: PathBuf::from("/owned/target"),
+                                    detail: "unavailable".to_owned(),
+                                },
+                                "the coverage directory /owned/target could not be created: unavailable"
+                                    .to_owned(),
+                            ),
+                            (
+                                Error::RunFailed {
+                                    command: "cargo llvm-cov".to_owned(),
+                                    exit: FailedExit::Code {
+                                        code: NonZeroU8::MIN,
+                                    },
+                                    observation: Box::new(observation()),
+                                },
+                                "cargo llvm-cov exited with exit code 1 without producing a coverage export: \
+                                 coverage stderr\n"
+                                    .to_owned(),
+                            ),
+                            (
+                                Error::Coverage {
+                                    source: coverage,
+                                    observation: Box::new(observation()),
+                                },
+                                coverage_rendered,
+                            ),
+                            (
+                                Error::Report {
+                                    command: "cargo llvm-cov".to_owned(),
+                                    report: PathBuf::from("/owned/report/coverage.json"),
+                                    detail: "missing report".to_owned(),
+                                    observation: Box::new(observation()),
+                                },
+                                "cargo llvm-cov reported success but its export \
+                                 /owned/report/coverage.json could not be read: missing report"
+                                    .to_owned(),
+                            ),
+                            (
+                                Error::ForeignScope { mode: "test" },
+                                "the coverage adapter cannot run a test task".to_owned(),
+                            ),
+                        ];
+                        if reverse {
+                            scenarios.reverse();
+                        }
+                        let count = scenarios.len();
+                        for (error, expected) in scenarios {
+                            assert_eq!(error.to_string(), expected);
+                        }
+                        count
+                    }
 
-            let directory = context.report_directory();
-            let expected = PathBuf::from("/owned/task/report");
+                    #[test]
+                    fn renders_every_refusal() {
+                        assert_eq!(scenario_matrix(false), 12);
+                    }
 
-            assert_eq!(directory, expected);
+                    #[test]
+                    fn renders_a_failed_child_with_its_exact_exit_and_diagnostic() {
+                        let error = Error::RunFailed {
+                            command: "cargo llvm-cov".to_owned(),
+                            exit: FailedExit::Code {
+                                code: NonZeroU8::MIN,
+                            },
+                            observation: Box::new(observation()),
+                        };
+
+                        let rendered = error.to_string();
+
+                        assert_eq!(
+                            rendered,
+                            "cargo llvm-cov exited with exit code 1 without producing a coverage export: \
+                             coverage stderr\n"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_a_missing_report_with_its_exact_path_and_diagnostic() {
+                        let error = Error::Report {
+                            command: "cargo llvm-cov".to_owned(),
+                            report: PathBuf::from("/owned/report/coverage.json"),
+                            detail: "missing report".to_owned(),
+                            observation: Box::new(observation()),
+                        };
+
+                        let rendered = error.to_string();
+
+                        assert_eq!(
+                            rendered,
+                            "cargo llvm-cov reported success but its export \
+                             /owned/report/coverage.json could not be read: missing report"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_missing_captured_source() {
+                        let error = Error::CapturedSource {
+                            path: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
+                        };
+
+                        let rendered = error.to_string();
+
+                        assert_eq!(
+                            rendered,
+                            "the captured after tree has no UTF-8 source for coverage target src/lib.rs"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_an_unusable_input_path() {
+                        let error = Error::InputPath {
+                            path: "/workspace/..".to_owned(),
+                            detail: "noncanonical".to_owned(),
+                        };
+
+                        let rendered = error.to_string();
+
+                        assert_eq!(
+                            rendered,
+                            "coverage input path /workspace/.. is unusable: noncanonical"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_an_invalid_target_span() {
+                        let error = Error::TargetSpan {
+                            source: CoverageError::Span {
+                                file: "/workspace/src/lib.rs".to_owned(),
+                                start: 0,
+                                end: 2,
+                            },
+                        };
+
+                        let rendered = error.to_string();
+
+                        assert_eq!(
+                            rendered,
+                            "the owned span 0..2 does not address the current /workspace/src/lib.rs"
+                        );
+                    }
+                }
+            }
         }
-    }
 
-    /// The `report_path` contract.
-    mod report_path {
-        use super::context;
-        use std::path::PathBuf;
+        pub(in crate::adapters::coverage) mod class {
+            use super::super::super::Error;
+            use super::super::observation;
+            use crate::contracts::selection;
+            use crate::coverage::Error as CoverageError;
+            use crate::failure::FailureClass;
+            use crate::git::blob;
+            use crate::model::repository::RepositoryPath;
+            use crate::model::task::FailedExit;
+            use crate::process::Error as ProcessError;
+            use core::num::NonZeroU8;
+            use std::path::PathBuf;
 
-        #[test]
-        fn returns_the_task_owned_coverage_export_path() {
-            let context = context("/owned/task");
+            /// Exercises every classification branch in the requested order.
+            pub(in crate::adapters::coverage) fn scenario_matrix(reverse: bool) -> usize {
+                let path = RepositoryPath::parse("src/lib.rs").expect("the path must parse");
+                let mut scenarios = vec![
+                    (
+                        Error::Child {
+                            source: ProcessError::Spawn {
+                                command: "cargo llvm-cov".to_owned(),
+                                detail: "unavailable".to_owned(),
+                            },
+                        },
+                        FailureClass::Tooling,
+                    ),
+                    (
+                        Error::Selection {
+                            source: selection::Error::EmptySelection,
+                        },
+                        FailureClass::Contract,
+                    ),
+                    (
+                        Error::InvalidTopology {
+                            detail: "the roots overlap",
+                        },
+                        FailureClass::Internal,
+                    ),
+                    (
+                        Error::CapturedSource { path: path.clone() },
+                        FailureClass::Repository,
+                    ),
+                    (
+                        Error::CapturedSourceRead {
+                            source: blob::Error::ListingEvidenceWithoutBlob { path },
+                        },
+                        FailureClass::Internal,
+                    ),
+                    (
+                        Error::InputPath {
+                            path: "/workspace/..".to_owned(),
+                            detail: "noncanonical".to_owned(),
+                        },
+                        FailureClass::Internal,
+                    ),
+                    (
+                        Error::TargetSpan {
+                            source: CoverageError::Span {
+                                file: "/workspace/src/lib.rs".to_owned(),
+                                start: 0,
+                                end: 2,
+                            },
+                        },
+                        FailureClass::Repository,
+                    ),
+                    (
+                        Error::Directory {
+                            directory: PathBuf::from("/owned/target"),
+                            detail: "unavailable".to_owned(),
+                        },
+                        FailureClass::Tooling,
+                    ),
+                    (
+                        Error::RunFailed {
+                            command: "cargo llvm-cov".to_owned(),
+                            exit: FailedExit::Code {
+                                code: NonZeroU8::MIN,
+                            },
+                            observation: Box::new(observation()),
+                        },
+                        FailureClass::Tooling,
+                    ),
+                    (
+                        Error::Coverage {
+                            source: CoverageError::ExecutionCountOverflow,
+                            observation: Box::new(observation()),
+                        },
+                        FailureClass::Tooling,
+                    ),
+                    (
+                        Error::Report {
+                            command: "cargo llvm-cov".to_owned(),
+                            report: PathBuf::from("/owned/report/coverage.json"),
+                            detail: "missing report".to_owned(),
+                            observation: Box::new(observation()),
+                        },
+                        FailureClass::Tooling,
+                    ),
+                    (Error::ForeignScope { mode: "test" }, FailureClass::Internal),
+                ];
+                if reverse {
+                    scenarios.reverse();
+                }
+                let count = scenarios.len();
+                for (error, expected) in scenarios {
+                    assert_eq!(error.class(), expected);
+                }
+                count
+            }
 
-            let path = context.report_path();
-            let expected = PathBuf::from("/owned/task/report/coverage.json");
+            #[test]
+            fn classifies_every_refusal() {
+                assert_eq!(scenario_matrix(false), 12);
+            }
 
-            assert_eq!(path, expected);
+            #[test]
+            fn classifies_a_target_span_as_repository() {
+                let error = Error::TargetSpan {
+                    source: CoverageError::Span {
+                        file: "/workspace/src/lib.rs".to_owned(),
+                        start: 0,
+                        end: 2,
+                    },
+                };
+
+                let class = error.class();
+
+                assert_eq!(class, FailureClass::Repository);
+            }
+
+            #[test]
+            fn classifies_an_input_path_as_internal() {
+                let error = Error::InputPath {
+                    path: "/workspace/..".to_owned(),
+                    detail: "noncanonical".to_owned(),
+                };
+
+                let class = error.class();
+
+                assert_eq!(class, FailureClass::Internal);
+            }
         }
-    }
 
-    /// The `target_directory` contract.
-    mod target_directory {
-        use super::context;
-        use std::path::PathBuf;
+        #[expect(
+            clippy::module_inception,
+            reason = "the contract path mirrors the exact Rust source identity"
+        )]
+        pub(in super::super) mod error {
+            #[expect(
+                clippy::module_inception,
+                reason = "the contract path mirrors the exact Rust source identity"
+            )]
+            pub(in super::super::super) mod error {
+                pub(in crate::adapters::coverage) mod source {
+                    use super::super::super::super::super::Error;
+                    use super::super::super::super::observation;
+                    use crate::contracts::selection;
+                    use crate::coverage::Error as CoverageError;
+                    use crate::git::blob;
+                    use crate::model::repository::RepositoryPath;
+                    use crate::model::task::FailedExit;
+                    use crate::process::Error as ProcessError;
+                    use core::error::Error as _;
+                    use core::num::NonZeroU8;
+                    use std::path::PathBuf;
 
-        #[test]
-        fn returns_the_task_owned_cargo_target_directory() {
-            let context = context("/owned/task");
+                    /// Exercises every source-presence branch in the requested order.
+                    pub(in crate::adapters::coverage) fn scenario_matrix(reverse: bool) -> usize {
+                        let path =
+                            RepositoryPath::parse("src/lib.rs").expect("the path must parse");
+                        let mut scenarios = vec![
+                            (
+                                Error::Child {
+                                    source: ProcessError::Spawn {
+                                        command: "cargo llvm-cov".to_owned(),
+                                        detail: "unavailable".to_owned(),
+                                    },
+                                },
+                                true,
+                            ),
+                            (
+                                Error::Selection {
+                                    source: selection::Error::EmptySelection,
+                                },
+                                true,
+                            ),
+                            (
+                                Error::CapturedSourceRead {
+                                    source: blob::Error::ListingEvidenceWithoutBlob {
+                                        path: path.clone(),
+                                    },
+                                },
+                                true,
+                            ),
+                            (
+                                Error::Coverage {
+                                    source: CoverageError::ExecutionCountOverflow,
+                                    observation: Box::new(observation()),
+                                },
+                                true,
+                            ),
+                            (
+                                Error::TargetSpan {
+                                    source: CoverageError::Span {
+                                        file: "/workspace/src/lib.rs".to_owned(),
+                                        start: 0,
+                                        end: 2,
+                                    },
+                                },
+                                true,
+                            ),
+                            (Error::CapturedSource { path }, false),
+                            (
+                                Error::Directory {
+                                    directory: PathBuf::from("/owned/target"),
+                                    detail: "unavailable".to_owned(),
+                                },
+                                false,
+                            ),
+                            (Error::ForeignScope { mode: "test" }, false),
+                            (
+                                Error::InputPath {
+                                    path: "/workspace/..".to_owned(),
+                                    detail: "noncanonical".to_owned(),
+                                },
+                                false,
+                            ),
+                            (
+                                Error::InvalidTopology {
+                                    detail: "the roots overlap",
+                                },
+                                false,
+                            ),
+                            (
+                                Error::Report {
+                                    command: "cargo llvm-cov".to_owned(),
+                                    report: PathBuf::from("/owned/report/coverage.json"),
+                                    detail: "missing report".to_owned(),
+                                    observation: Box::new(observation()),
+                                },
+                                false,
+                            ),
+                            (
+                                Error::RunFailed {
+                                    command: "cargo llvm-cov".to_owned(),
+                                    exit: FailedExit::Code {
+                                        code: NonZeroU8::MIN,
+                                    },
+                                    observation: Box::new(observation()),
+                                },
+                                false,
+                            ),
+                        ];
+                        if reverse {
+                            scenarios.reverse();
+                        }
+                        let count = scenarios.len();
+                        for (error, expected) in scenarios {
+                            assert_eq!(error.source().is_some(), expected);
+                        }
+                        count
+                    }
 
-            let directory = context.target_directory();
-            let expected = PathBuf::from("/owned/task/target");
+                    #[test]
+                    fn exposes_only_nested_refusals() {
+                        assert_eq!(scenario_matrix(false), 12);
+                    }
 
-            assert_eq!(directory, expected);
-        }
-    }
+                    #[test]
+                    fn exposes_a_target_span_failure() {
+                        let error = Error::TargetSpan {
+                            source: CoverageError::Span {
+                                file: "/workspace/src/lib.rs".to_owned(),
+                                start: 0,
+                                end: 2,
+                            },
+                        };
 
-    /// The `From` contracts for typed child and selection refusals.
-    mod from {
-        use super::super::Error;
-        use crate::contracts::selection;
-        use crate::process::Error as ProcessError;
+                        let source = error.source().map(ToString::to_string);
 
-        #[test]
-        fn retains_each_typed_source() {
-            let process = ProcessError::Spawn {
-                command: "cargo llvm-cov".to_owned(),
-                detail: "injected".to_owned(),
-            };
-            let selection = selection::Error::Projection {
-                missing: vec!["alpha::tests::unit".to_owned()],
-                extra: vec!["alpha::tests::foreign".to_owned()],
-            };
+                        assert_eq!(
+                            source,
+                            Some(
+                                "the owned span 0..2 does not address the current /workspace/src/lib.rs"
+                                    .to_owned()
+                            )
+                        );
+                    }
 
-            assert_eq!(
-                Error::from(process.clone()),
-                Error::Child { source: process }
-            );
-            assert_eq!(
-                Error::from(selection.clone()),
-                Error::Selection { source: selection }
-            );
+                    #[test]
+                    fn exposes_a_coverage_failure() {
+                        let error = Error::Coverage {
+                            source: CoverageError::ExecutionCountOverflow,
+                            observation: Box::new(observation()),
+                        };
+
+                        let source = error.source().map(ToString::to_string);
+
+                        assert_eq!(
+                            source,
+                            Some("generated-function execution counts exceed u64::MAX".to_owned())
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -2005,783 +2650,172 @@ mod tests {
         }
     }
 
-    pub(in crate::adapters::coverage) mod into_child_result {
-        use super::super::Error;
-        use super::observation;
-        use crate::coverage::Error as CoverageError;
-        use crate::model::task::FailedExit;
-        use crate::process::{ChildResult, Completion};
-        use core::num::NonZeroU8;
-        use std::path::PathBuf;
+    pub(super) mod coverage_runner {
+        pub(in crate::adapters::coverage) mod reports {
+            use super::super::super::{CoverageExecution, CoverageRunner, TaskReport};
+            use super::super::{absolute, context, plan};
+            use crate::coverage::TargetSpan;
+            use crate::failure::FailureClass;
+            use crate::model::repository::ObjectId;
+            use crate::model::task::TaskId;
+            use crate::process::ProcessExecutor;
+            use crate::scheduler::RunnerFailure;
+            use std::path::PathBuf;
+            use std::thread;
+            use tempfile::{TempDir, tempdir};
 
-        /// Exercises every completion-transfer branch in the requested order.
-        pub(in crate::adapters::coverage) fn scenario_matrix(reverse: bool) -> usize {
-            let exit = FailedExit::Code {
-                code: NonZeroU8::MIN,
-            };
-            let succeeded = Some(ChildResult {
-                completion: Completion::Succeeded,
-                observation: observation(),
-            });
-            let mut scenarios = vec![
-                (
-                    Error::Coverage {
-                        source: CoverageError::ExecutionCountOverflow,
-                        observation: Box::new(observation()),
-                    },
-                    succeeded.clone(),
-                ),
-                (
-                    Error::Report {
-                        command: "cargo llvm-cov".to_owned(),
-                        report: PathBuf::from("/owned/report/coverage.json"),
-                        detail: "missing report".to_owned(),
-                        observation: Box::new(observation()),
-                    },
-                    succeeded,
-                ),
-                (
-                    Error::RunFailed {
-                        command: "cargo llvm-cov".to_owned(),
-                        exit,
-                        observation: Box::new(observation()),
-                    },
-                    Some(ChildResult {
-                        completion: Completion::Failed { exit },
-                        observation: observation(),
-                    }),
-                ),
-                (Error::ForeignScope { mode: "test" }, None),
-            ];
-            if reverse {
-                scenarios.reverse();
-            }
-            let count = scenarios.len();
-            for (error, expected) in scenarios {
-                assert_eq!(error.into_child_result(), expected);
-            }
-            count
-        }
-
-        #[test]
-        fn preserves_every_completion_scenario() {
-            assert_eq!(scenario_matrix(false), 4);
-        }
-
-        #[test]
-        fn preserves_a_failed_completion_and_observation() {
-            let exit = FailedExit::Code {
-                code: NonZeroU8::MIN,
-            };
-            let error = Error::RunFailed {
-                command: "cargo llvm-cov".to_owned(),
-                exit,
-                observation: Box::new(observation()),
-            };
-            let expected = Some(ChildResult {
-                completion: Completion::Failed { exit },
-                observation: observation(),
-            });
-
-            let result = error.into_child_result();
-
-            assert_eq!(result, expected);
-        }
-
-        #[test]
-        fn preserves_a_successful_completion_and_observation() {
-            let error = Error::Report {
-                command: "cargo llvm-cov".to_owned(),
-                report: PathBuf::from("/owned/report/coverage.json"),
-                detail: "missing report".to_owned(),
-                observation: Box::new(observation()),
-            };
-            let expected = Some(ChildResult {
-                completion: Completion::Succeeded,
-                observation: observation(),
-            });
-
-            let result = error.into_child_result();
-
-            assert_eq!(result, expected);
-        }
-
-        #[test]
-        fn refuses_an_error_raised_before_child_completion() {
-            let error = Error::ForeignScope { mode: "test" };
-
-            let result = error.into_child_result();
-
-            assert_eq!(result, None);
-        }
-    }
-
-    pub(in crate::adapters::coverage) mod fmt {
-        use super::super::Error;
-        use super::observation;
-        use crate::contracts::selection;
-        use crate::coverage::Error as CoverageError;
-        use crate::git::blob;
-        use crate::model::repository::RepositoryPath;
-        use crate::model::task::FailedExit;
-        use crate::process::Error as ProcessError;
-        use core::num::NonZeroU8;
-        use std::path::PathBuf;
-
-        /// Exercises every formatting branch in the requested order.
-        #[expect(
-            clippy::too_many_lines,
-            reason = "one exhaustive matrix keeps all error variants in a reviewable contract"
-        )]
-        pub(in crate::adapters::coverage) fn scenario_matrix(reverse: bool) -> usize {
-            let process = ProcessError::Spawn {
-                command: "cargo llvm-cov".to_owned(),
-                detail: "unavailable".to_owned(),
-            };
-            let process_rendered = process.to_string();
-            let selection = selection::Error::EmptySelection;
-            let selection_rendered = selection.to_string();
-            let path = RepositoryPath::parse("src/lib.rs").expect("the path must parse");
-            let source_read = blob::Error::ListingEvidenceWithoutBlob { path: path.clone() };
-            let source_read_rendered = source_read.to_string();
-            let coverage = CoverageError::ExecutionCountOverflow;
-            let coverage_rendered = coverage.to_string();
-            let target_span = CoverageError::Span {
-                file: "/workspace/src/lib.rs".to_owned(),
-                start: 0,
-                end: 2,
-            };
-            let target_span_rendered = target_span.to_string();
-            let mut scenarios = vec![
-                (Error::Child { source: process }, process_rendered),
-                (Error::Selection { source: selection }, selection_rendered),
-                (
-                    Error::InvalidTopology {
-                        detail: "the roots overlap",
-                    },
-                    "the coverage context has invalid topology: the roots overlap".to_owned(),
-                ),
-                (
-                    Error::CapturedSource { path },
-                    "the captured after tree has no UTF-8 source for coverage target src/lib.rs"
-                        .to_owned(),
-                ),
-                (
-                    Error::CapturedSourceRead {
-                        source: source_read,
-                    },
-                    source_read_rendered,
-                ),
-                (
-                    Error::InputPath {
-                        path: "/workspace/..".to_owned(),
-                        detail: "noncanonical".to_owned(),
-                    },
-                    "coverage input path /workspace/.. is unusable: noncanonical".to_owned(),
-                ),
-                (
-                    Error::TargetSpan {
-                        source: target_span,
-                    },
-                    target_span_rendered,
-                ),
-                (
-                    Error::Directory {
-                        directory: PathBuf::from("/owned/target"),
-                        detail: "unavailable".to_owned(),
-                    },
-                    "the coverage directory /owned/target could not be created: unavailable"
-                        .to_owned(),
-                ),
-                (
-                    Error::RunFailed {
-                        command: "cargo llvm-cov".to_owned(),
-                        exit: FailedExit::Code {
-                            code: NonZeroU8::MIN,
-                        },
-                        observation: Box::new(observation()),
-                    },
-                    "cargo llvm-cov exited with exit code 1 without producing a coverage export: \
-                     coverage stderr\n"
-                        .to_owned(),
-                ),
-                (
-                    Error::Coverage {
-                        source: coverage,
-                        observation: Box::new(observation()),
-                    },
-                    coverage_rendered,
-                ),
-                (
-                    Error::Report {
-                        command: "cargo llvm-cov".to_owned(),
-                        report: PathBuf::from("/owned/report/coverage.json"),
-                        detail: "missing report".to_owned(),
-                        observation: Box::new(observation()),
-                    },
-                    "cargo llvm-cov reported success but its export \
-                     /owned/report/coverage.json could not be read: missing report"
-                        .to_owned(),
-                ),
-                (
-                    Error::ForeignScope { mode: "test" },
-                    "the coverage adapter cannot run a test task".to_owned(),
-                ),
-            ];
-            if reverse {
-                scenarios.reverse();
-            }
-            let count = scenarios.len();
-            for (error, expected) in scenarios {
-                assert_eq!(error.to_string(), expected);
-            }
-            count
-        }
-
-        #[test]
-        fn renders_every_refusal() {
-            assert_eq!(scenario_matrix(false), 12);
-        }
-
-        #[test]
-        fn renders_a_failed_child_with_its_exact_exit_and_diagnostic() {
-            let error = Error::RunFailed {
-                command: "cargo llvm-cov".to_owned(),
-                exit: FailedExit::Code {
-                    code: NonZeroU8::MIN,
-                },
-                observation: Box::new(observation()),
-            };
-
-            let rendered = error.to_string();
-
-            assert_eq!(
-                rendered,
-                "cargo llvm-cov exited with exit code 1 without producing a coverage export: \
-                 coverage stderr\n"
-            );
-        }
-
-        #[test]
-        fn renders_a_missing_report_with_its_exact_path_and_diagnostic() {
-            let error = Error::Report {
-                command: "cargo llvm-cov".to_owned(),
-                report: PathBuf::from("/owned/report/coverage.json"),
-                detail: "missing report".to_owned(),
-                observation: Box::new(observation()),
-            };
-
-            let rendered = error.to_string();
-
-            assert_eq!(
-                rendered,
-                "cargo llvm-cov reported success but its export \
-                 /owned/report/coverage.json could not be read: missing report"
-            );
-        }
-
-        #[test]
-        fn renders_missing_captured_source() {
-            let error = Error::CapturedSource {
-                path: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
-            };
-
-            let rendered = error.to_string();
-
-            assert_eq!(
-                rendered,
-                "the captured after tree has no UTF-8 source for coverage target src/lib.rs"
-            );
-        }
-
-        #[test]
-        fn renders_an_unusable_input_path() {
-            let error = Error::InputPath {
-                path: "/workspace/..".to_owned(),
-                detail: "noncanonical".to_owned(),
-            };
-
-            let rendered = error.to_string();
-
-            assert_eq!(
-                rendered,
-                "coverage input path /workspace/.. is unusable: noncanonical"
-            );
-        }
-
-        #[test]
-        fn renders_an_invalid_target_span() {
-            let error = Error::TargetSpan {
-                source: CoverageError::Span {
-                    file: "/workspace/src/lib.rs".to_owned(),
-                    start: 0,
-                    end: 2,
-                },
-            };
-
-            let rendered = error.to_string();
-
-            assert_eq!(
-                rendered,
-                "the owned span 0..2 does not address the current /workspace/src/lib.rs"
-            );
-        }
-    }
-
-    pub(in crate::adapters::coverage) mod class {
-        use super::super::Error;
-        use super::observation;
-        use crate::contracts::selection;
-        use crate::coverage::Error as CoverageError;
-        use crate::failure::FailureClass;
-        use crate::git::blob;
-        use crate::model::repository::RepositoryPath;
-        use crate::model::task::FailedExit;
-        use crate::process::Error as ProcessError;
-        use core::num::NonZeroU8;
-        use std::path::PathBuf;
-
-        /// Exercises every classification branch in the requested order.
-        pub(in crate::adapters::coverage) fn scenario_matrix(reverse: bool) -> usize {
-            let path = RepositoryPath::parse("src/lib.rs").expect("the path must parse");
-            let mut scenarios = vec![
-                (
-                    Error::Child {
-                        source: ProcessError::Spawn {
-                            command: "cargo llvm-cov".to_owned(),
-                            detail: "unavailable".to_owned(),
-                        },
-                    },
-                    FailureClass::Tooling,
-                ),
-                (
-                    Error::Selection {
-                        source: selection::Error::EmptySelection,
-                    },
-                    FailureClass::Contract,
-                ),
-                (
-                    Error::InvalidTopology {
-                        detail: "the roots overlap",
-                    },
-                    FailureClass::Internal,
-                ),
-                (
-                    Error::CapturedSource { path: path.clone() },
-                    FailureClass::Repository,
-                ),
-                (
-                    Error::CapturedSourceRead {
-                        source: blob::Error::ListingEvidenceWithoutBlob { path },
-                    },
-                    FailureClass::Internal,
-                ),
-                (
-                    Error::InputPath {
-                        path: "/workspace/..".to_owned(),
-                        detail: "noncanonical".to_owned(),
-                    },
-                    FailureClass::Internal,
-                ),
-                (
-                    Error::TargetSpan {
-                        source: CoverageError::Span {
-                            file: "/workspace/src/lib.rs".to_owned(),
-                            start: 0,
-                            end: 2,
-                        },
-                    },
-                    FailureClass::Repository,
-                ),
-                (
-                    Error::Directory {
-                        directory: PathBuf::from("/owned/target"),
-                        detail: "unavailable".to_owned(),
-                    },
-                    FailureClass::Tooling,
-                ),
-                (
-                    Error::RunFailed {
-                        command: "cargo llvm-cov".to_owned(),
-                        exit: FailedExit::Code {
-                            code: NonZeroU8::MIN,
-                        },
-                        observation: Box::new(observation()),
-                    },
-                    FailureClass::Tooling,
-                ),
-                (
-                    Error::Coverage {
-                        source: CoverageError::ExecutionCountOverflow,
-                        observation: Box::new(observation()),
-                    },
-                    FailureClass::Tooling,
-                ),
-                (
-                    Error::Report {
-                        command: "cargo llvm-cov".to_owned(),
-                        report: PathBuf::from("/owned/report/coverage.json"),
-                        detail: "missing report".to_owned(),
-                        observation: Box::new(observation()),
-                    },
-                    FailureClass::Tooling,
-                ),
-                (Error::ForeignScope { mode: "test" }, FailureClass::Internal),
-            ];
-            if reverse {
-                scenarios.reverse();
-            }
-            let count = scenarios.len();
-            for (error, expected) in scenarios {
-                assert_eq!(error.class(), expected);
-            }
-            count
-        }
-
-        #[test]
-        fn classifies_every_refusal() {
-            assert_eq!(scenario_matrix(false), 12);
-        }
-
-        #[test]
-        fn classifies_a_target_span_as_repository() {
-            let error = Error::TargetSpan {
-                source: CoverageError::Span {
-                    file: "/workspace/src/lib.rs".to_owned(),
-                    start: 0,
-                    end: 2,
-                },
-            };
-
-            let class = error.class();
-
-            assert_eq!(class, FailureClass::Repository);
-        }
-
-        #[test]
-        fn classifies_an_input_path_as_internal() {
-            let error = Error::InputPath {
-                path: "/workspace/..".to_owned(),
-                detail: "noncanonical".to_owned(),
-            };
-
-            let class = error.class();
-
-            assert_eq!(class, FailureClass::Internal);
-        }
-    }
-
-    pub(in crate::adapters::coverage) mod source {
-        use super::super::Error;
-        use super::observation;
-        use crate::contracts::selection;
-        use crate::coverage::Error as CoverageError;
-        use crate::git::blob;
-        use crate::model::repository::RepositoryPath;
-        use crate::model::task::FailedExit;
-        use crate::process::Error as ProcessError;
-        use core::error::Error as _;
-        use core::num::NonZeroU8;
-        use std::path::PathBuf;
-
-        /// Exercises every source-presence branch in the requested order.
-        pub(in crate::adapters::coverage) fn scenario_matrix(reverse: bool) -> usize {
-            let path = RepositoryPath::parse("src/lib.rs").expect("the path must parse");
-            let mut scenarios = vec![
-                (
-                    Error::Child {
-                        source: ProcessError::Spawn {
-                            command: "cargo llvm-cov".to_owned(),
-                            detail: "unavailable".to_owned(),
-                        },
-                    },
-                    true,
-                ),
-                (
-                    Error::Selection {
-                        source: selection::Error::EmptySelection,
-                    },
-                    true,
-                ),
-                (
-                    Error::CapturedSourceRead {
-                        source: blob::Error::ListingEvidenceWithoutBlob { path: path.clone() },
-                    },
-                    true,
-                ),
-                (
-                    Error::Coverage {
-                        source: CoverageError::ExecutionCountOverflow,
-                        observation: Box::new(observation()),
-                    },
-                    true,
-                ),
-                (
-                    Error::TargetSpan {
-                        source: CoverageError::Span {
-                            file: "/workspace/src/lib.rs".to_owned(),
-                            start: 0,
-                            end: 2,
-                        },
-                    },
-                    true,
-                ),
-                (Error::CapturedSource { path }, false),
-                (
-                    Error::Directory {
-                        directory: PathBuf::from("/owned/target"),
-                        detail: "unavailable".to_owned(),
-                    },
-                    false,
-                ),
-                (Error::ForeignScope { mode: "test" }, false),
-                (
-                    Error::InputPath {
-                        path: "/workspace/..".to_owned(),
-                        detail: "noncanonical".to_owned(),
-                    },
-                    false,
-                ),
-                (
-                    Error::InvalidTopology {
-                        detail: "the roots overlap",
-                    },
-                    false,
-                ),
-                (
-                    Error::Report {
-                        command: "cargo llvm-cov".to_owned(),
-                        report: PathBuf::from("/owned/report/coverage.json"),
-                        detail: "missing report".to_owned(),
-                        observation: Box::new(observation()),
-                    },
-                    false,
-                ),
-                (
-                    Error::RunFailed {
-                        command: "cargo llvm-cov".to_owned(),
-                        exit: FailedExit::Code {
-                            code: NonZeroU8::MIN,
-                        },
-                        observation: Box::new(observation()),
-                    },
-                    false,
-                ),
-            ];
-            if reverse {
-                scenarios.reverse();
-            }
-            let count = scenarios.len();
-            for (error, expected) in scenarios {
-                assert_eq!(error.source().is_some(), expected);
-            }
-            count
-        }
-
-        #[test]
-        fn exposes_only_nested_refusals() {
-            assert_eq!(scenario_matrix(false), 12);
-        }
-
-        #[test]
-        fn exposes_a_target_span_failure() {
-            let error = Error::TargetSpan {
-                source: CoverageError::Span {
-                    file: "/workspace/src/lib.rs".to_owned(),
-                    start: 0,
-                    end: 2,
-                },
-            };
-
-            let source = error.source().map(ToString::to_string);
-
-            assert_eq!(
-                source,
-                Some(
-                    "the owned span 0..2 does not address the current /workspace/src/lib.rs"
-                        .to_owned()
-                )
-            );
-        }
-
-        #[test]
-        fn exposes_a_coverage_failure() {
-            let error = Error::Coverage {
-                source: CoverageError::ExecutionCountOverflow,
-                observation: Box::new(observation()),
-            };
-
-            let source = error.source().map(ToString::to_string);
-
-            assert_eq!(
-                source,
-                Some("generated-function execution counts exceed u64::MAX".to_owned())
-            );
-        }
-    }
-
-    pub(in crate::adapters::coverage) mod reports {
-        use super::super::{CoverageExecution, CoverageRunner, TaskReport};
-        use super::{absolute, context, plan};
-        use crate::coverage::TargetSpan;
-        use crate::failure::FailureClass;
-        use crate::model::repository::ObjectId;
-        use crate::model::task::TaskId;
-        use crate::process::ProcessExecutor;
-        use crate::scheduler::RunnerFailure;
-        use std::path::PathBuf;
-        use std::thread;
-        use tempfile::{TempDir, tempdir};
-
-        /// One empty report collection over a valid execution.
-        fn runner() -> (TempDir, CoverageRunner<ProcessExecutor>, Vec<TaskId>) {
-            let root = tempdir().expect("the temporary root must build");
-            let plan = plan();
-            let task_ids = plan
-                .plan()
-                .tasks()
-                .iter()
-                .map(|task| task.id().clone())
-                .collect();
-            let entries = plan
-                .plan()
-                .tasks()
-                .iter()
-                .zip([root.path().join("property"), root.path().join("unit")])
-                .map(|(task, task_root)| {
-                    let file = absolute("/workspace/src/lib.rs");
-                    let target = TargetSpan::of(file, &"x".repeat(32), task.target().id().span)
-                        .expect("the target span must build");
-                    (task.id().clone(), context(task_root), target)
-                })
-                .collect();
-            let after_tree = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-                .expect("the after tree must parse");
-            let execution = CoverageExecution::new(after_tree, plan, entries)
-                .expect("the execution must build");
-            (
-                root,
-                CoverageRunner::new(execution, ProcessExecutor),
-                task_ids,
-            )
-        }
-
-        /// Exercises successful and poisoned reads with the requested insertion order.
-        pub(in crate::adapters::coverage) fn scenario_matrix(reverse: bool) -> usize {
-            preserves_canonical_order(reverse);
-            refuses_a_poisoned_collection();
-            2
-        }
-
-        #[test]
-        fn preserves_every_report_scenario() {
-            assert_eq!(scenario_matrix(false), 2);
-        }
-
-        /// Inserts every report in the requested order and proves canonical output.
-        fn preserves_canonical_order(reverse: bool) {
-            let (_root, runner, mut task_ids) = runner();
-            if reverse {
-                task_ids.reverse();
-            }
-            for (position, task_id) in task_ids.iter().enumerate() {
-                runner
-                    .reports
-                    .lock()
-                    .expect("the report lock must remain usable")
-                    .insert(
-                        task_id.clone(),
-                        TaskReport::new(
-                            format!("cargo llvm-cov {position}"),
-                            PathBuf::from(format!("/owned/{position}/coverage.json")),
-                            format!("coverage report {position}"),
-                        ),
-                    );
-            }
-            let mut expected = task_ids;
-            expected.sort();
-
-            let reports = runner.reports().expect("the reports must remain readable");
-            let actual: Vec<_> = reports
-                .into_iter()
-                .map(|(task_id, _report)| task_id)
-                .collect();
-
-            assert_eq!(actual, expected);
-        }
-
-        #[test]
-        fn preserves_reports_in_canonical_order() {
-            preserves_canonical_order(true);
-        }
-
-        #[expect(
-            clippy::panic,
-            reason = "the test must poison the report lock to exercise its refusal"
-        )]
-        #[test]
-        fn refuses_a_poisoned_collection() {
-            let (_root, runner, _task_ids) = runner();
-            thread::scope(|scope| {
-                scope
-                    .spawn(|| {
-                        let _guard = runner
-                            .reports
-                            .lock()
-                            .expect("the report lock must begin usable");
-                        panic!("poison the report lock");
+            /// One empty report collection over a valid execution.
+            fn runner() -> (TempDir, CoverageRunner<ProcessExecutor>, Vec<TaskId>) {
+                let root = tempdir().expect("the temporary root must build");
+                let plan = plan();
+                let task_ids = plan
+                    .plan()
+                    .tasks()
+                    .iter()
+                    .map(|task| task.id().clone())
+                    .collect();
+                let entries = plan
+                    .plan()
+                    .tasks()
+                    .iter()
+                    .zip([root.path().join("property"), root.path().join("unit")])
+                    .map(|(task, task_root)| {
+                        let file = absolute("/workspace/src/lib.rs");
+                        let target = TargetSpan::of(file, &"x".repeat(32), task.target().id().span)
+                            .expect("the target span must build");
+                        (task.id().clone(), context(task_root), target)
                     })
-                    .join()
-                    .expect_err("the arranged worker must panic");
-            });
-            let expected = RunnerFailure::new(
-                FailureClass::Internal,
-                "the coverage report lock was poisoned",
-            );
+                    .collect();
+                let after_tree = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                    .expect("the after tree must parse");
+                let execution = CoverageExecution::new(after_tree, plan, entries)
+                    .expect("the execution must build");
+                (
+                    root,
+                    CoverageRunner::new(execution, ProcessExecutor),
+                    task_ids,
+                )
+            }
 
-            let error = runner
-                .reports()
-                .expect_err("a poisoned report collection must be refused");
+            /// Exercises successful and poisoned reads with the requested insertion order.
+            pub(in crate::adapters::coverage) fn scenario_matrix(reverse: bool) -> usize {
+                preserves_canonical_order(reverse);
+                refuses_a_poisoned_collection();
+                2
+            }
 
-            assert_eq!(error, expected);
+            #[test]
+            fn preserves_every_report_scenario() {
+                assert_eq!(scenario_matrix(false), 2);
+            }
+
+            /// Inserts every report in the requested order and proves canonical output.
+            fn preserves_canonical_order(reverse: bool) {
+                let (_root, runner, mut task_ids) = runner();
+                if reverse {
+                    task_ids.reverse();
+                }
+                for (position, task_id) in task_ids.iter().enumerate() {
+                    runner
+                        .reports
+                        .lock()
+                        .expect("the report lock must remain usable")
+                        .insert(
+                            task_id.clone(),
+                            TaskReport::new(
+                                format!("cargo llvm-cov {position}"),
+                                PathBuf::from(format!("/owned/{position}/coverage.json")),
+                                format!("coverage report {position}"),
+                            ),
+                        );
+                }
+                let mut expected = task_ids;
+                expected.sort();
+
+                let reports = runner.reports().expect("the reports must remain readable");
+                let actual: Vec<_> = reports
+                    .into_iter()
+                    .map(|(task_id, _report)| task_id)
+                    .collect();
+
+                assert_eq!(actual, expected);
+            }
+
+            #[test]
+            fn preserves_reports_in_canonical_order() {
+                preserves_canonical_order(true);
+            }
+
+            #[expect(
+                clippy::panic,
+                reason = "the test must poison the report lock to exercise its refusal"
+            )]
+            #[test]
+            fn refuses_a_poisoned_collection() {
+                let (_root, runner, _task_ids) = runner();
+                thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            let _guard = runner
+                                .reports
+                                .lock()
+                                .expect("the report lock must begin usable");
+                            panic!("poison the report lock");
+                        })
+                        .join()
+                        .expect_err("the arranged worker must panic");
+                });
+                let expected = RunnerFailure::new(
+                    FailureClass::Internal,
+                    "the coverage report lock was poisoned",
+                );
+
+                let error = runner
+                    .reports()
+                    .expect_err("a poisoned report collection must be refused");
+
+                assert_eq!(error, expected);
+            }
         }
-    }
 
-    mod run {
-        use super::super::{CoverageExecution, CoverageRunner};
-        use super::coverage_execution::task_runner_scenario_matrix;
-        use super::{plan, task};
-        use crate::failure::FailureClass;
-        use crate::model::repository::ObjectId;
-        use crate::process::{Cancellation, ProcessExecutor};
-        use crate::scheduler::{RunnerFailure, TaskRunner};
-        use std::collections::BTreeMap;
+        pub(in super::super) mod task_runner {
+            mod run {
+                use super::super::super::super::{CoverageExecution, CoverageRunner};
+                use super::super::super::coverage_execution::task_runner_scenario_matrix;
+                use super::super::super::{plan, task};
+                use crate::failure::FailureClass;
+                use crate::model::repository::ObjectId;
+                use crate::process::{Cancellation, ProcessExecutor};
+                use crate::scheduler::{RunnerFailure, TaskRunner};
+                use std::collections::BTreeMap;
 
-        #[test]
-        fn preserves_every_terminal_scenario() {
-            assert_eq!(task_runner_scenario_matrix(false), 7);
-        }
+                #[test]
+                fn preserves_every_terminal_scenario() {
+                    assert_eq!(task_runner_scenario_matrix(false), 7);
+                }
 
-        #[test]
-        fn refuses_a_task_without_an_execution_input() {
-            let after_tree = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-                .expect("the after tree must parse");
-            let execution = CoverageExecution {
-                after_tree,
-                plan: plan(),
-                inputs: BTreeMap::new(),
-            };
-            let runner = CoverageRunner::new(execution, ProcessExecutor);
-            let task = task(true);
-            let expected = RunnerFailure::new(
-                FailureClass::Internal,
-                "a coverage task owns no execution input",
-            );
+                #[test]
+                fn refuses_a_task_without_an_execution_input() {
+                    let after_tree = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                        .expect("the after tree must parse");
+                    let execution = CoverageExecution {
+                        after_tree,
+                        plan: plan(),
+                        inputs: BTreeMap::new(),
+                    };
+                    let runner = CoverageRunner::new(execution, ProcessExecutor);
+                    let task = task(true);
+                    let expected = RunnerFailure::new(
+                        FailureClass::Internal,
+                        "a coverage task owns no execution input",
+                    );
 
-            let error = TaskRunner::run(&runner, &task, &Cancellation::new())
-                .expect_err("a missing execution input must refuse the task");
+                    let error = TaskRunner::run(&runner, &task, &Cancellation::new())
+                        .expect_err("a missing execution input must refuse the task");
 
-            assert_eq!(error, expected);
+                    assert_eq!(error, expected);
+                }
+            }
         }
     }
 
@@ -3099,75 +3133,41 @@ mod tests {
         }
     }
 
-    mod command {
-        use super::super::TaskReport;
-        use std::path::PathBuf;
+    pub(super) mod task_report {
+        mod command {
+            use super::super::super::TaskReport;
+            use std::path::PathBuf;
 
-        #[test]
-        fn returns_the_exact_child_command() {
-            let report = TaskReport::new(
-                "cargo llvm-cov".to_owned(),
-                PathBuf::from("/owned/report/coverage.json"),
-                "fully covered".to_owned(),
-            );
+            #[test]
+            fn returns_the_exact_child_command() {
+                let report = TaskReport::new(
+                    "cargo llvm-cov".to_owned(),
+                    PathBuf::from("/owned/report/coverage.json"),
+                    "fully covered".to_owned(),
+                );
 
-            let command = report.command();
+                let command = report.command();
 
-            assert_eq!(command, "cargo llvm-cov");
-        }
-    }
-
-    mod path {
-        use super::super::TaskReport;
-        use std::path::{Path, PathBuf};
-
-        #[test]
-        fn returns_the_exact_report_path() {
-            let report = TaskReport::new(
-                "cargo llvm-cov".to_owned(),
-                PathBuf::from("/owned/report/coverage.json"),
-                "fully covered".to_owned(),
-            );
-
-            let path = report.path();
-
-            assert_eq!(path, Path::new("/owned/report/coverage.json"));
-        }
-    }
-
-    pub(in crate::adapters::coverage) mod input {
-        use super::{coverage_execution, foreign_task};
-        use crate::model::repository::ObjectId;
-        use crate::model::task::TaskId;
-
-        /// Exercises the present and absent lookup cases in the requested order.
-        pub(in crate::adapters::coverage) fn scenario_matrix(reverse: bool) -> usize {
-            let after_tree = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-                .expect("the after tree must parse");
-            let execution = coverage_execution(after_tree);
-            let present = execution
-                .plan()
-                .plan()
-                .tasks()
-                .first()
-                .expect("the plan must contain a task")
-                .id()
-                .clone();
-            let absent = foreign_task().id().clone();
-            let mut scenarios: [(TaskId, bool); 2] = [(present, true), (absent, false)];
-            if reverse {
-                scenarios.reverse();
+                assert_eq!(command, "cargo llvm-cov");
             }
-            let count = scenarios.len();
-            for (id, expected) in scenarios {
-                assert_eq!(execution.input(&id).is_some(), expected);
-            }
-            count
         }
 
-        #[test]
-        fn returns_only_the_planned_input() {
-            assert_eq!(scenario_matrix(false), 2);
+        mod path {
+            use super::super::super::TaskReport;
+            use std::path::{Path, PathBuf};
+
+            #[test]
+            fn returns_the_exact_report_path() {
+                let report = TaskReport::new(
+                    "cargo llvm-cov".to_owned(),
+                    PathBuf::from("/owned/report/coverage.json"),
+                    "fully covered".to_owned(),
+                );
+
+                let path = report.path();
+
+                assert_eq!(path, Path::new("/owned/report/coverage.json"));
+            }
         }
     }
 
@@ -4189,39 +4189,76 @@ mod tests {
             assert_eq!(targets.len(), 2);
             assert_eq!(report_paths.len(), 2);
         }
-    }
 
-    mod is_disjoint_from {
-        use super::context;
+        /// The `after_tree` contract.
+        mod after_tree {
+            use super::super::coverage_execution;
+            use crate::model::repository::ObjectId;
 
-        #[test]
-        fn accepts_two_tasks_with_separate_owned_roots() {
-            let unit = context("/owned/unit");
-            let property = context("/owned/property");
+            #[test]
+            fn returns_the_exact_captured_tree() {
+                let expected = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                    .expect("the object ID must parse");
+                let execution = coverage_execution(expected);
 
-            let disjoint = unit.is_disjoint_from(&property);
+                let after_tree = execution.after_tree();
 
-            assert!(disjoint, "two class tasks must share no artifact state");
+                assert_eq!(after_tree, expected);
+            }
         }
 
-        #[test]
-        fn refuses_two_tasks_sharing_one_owned_root() {
-            let unit = context("/owned/shared");
-            let property = context("/owned/shared");
+        /// The `plan` contract.
+        mod plan {
+            use super::super::{coverage_execution_with_plan, plan};
+            use crate::model::repository::ObjectId;
 
-            let disjoint = unit.is_disjoint_from(&property);
+            #[test]
+            fn returns_the_exact_sealed_plan() {
+                let after_tree = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                    .expect("the object ID must parse");
+                let execution = coverage_execution_with_plan(after_tree, plan());
+                let expected = plan();
 
-            assert!(!disjoint, "a shared root would merge two profiles");
+                let plan = execution.plan();
+
+                assert_eq!(plan, &expected);
+            }
         }
 
-        #[test]
-        fn refuses_two_tasks_with_nested_owned_roots() {
-            let unit = context("/owned/unit");
-            let property = context("/owned/unit/property");
+        pub(in crate::adapters::coverage) mod input {
+            use super::super::{coverage_execution, foreign_task};
+            use crate::model::repository::ObjectId;
+            use crate::model::task::TaskId;
 
-            let disjoint = unit.is_disjoint_from(&property);
+            /// Exercises the present and absent lookup cases in the requested order.
+            pub(in crate::adapters::coverage) fn scenario_matrix(reverse: bool) -> usize {
+                let after_tree = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                    .expect("the after tree must parse");
+                let execution = coverage_execution(after_tree);
+                let present = execution
+                    .plan()
+                    .plan()
+                    .tasks()
+                    .first()
+                    .expect("the plan must contain a task")
+                    .id()
+                    .clone();
+                let absent = foreign_task().id().clone();
+                let mut scenarios: [(TaskId, bool); 2] = [(present, true), (absent, false)];
+                if reverse {
+                    scenarios.reverse();
+                }
+                let count = scenarios.len();
+                for (id, expected) in scenarios {
+                    assert_eq!(execution.input(&id).is_some(), expected);
+                }
+                count
+            }
 
-            assert!(!disjoint, "a nested root would share profile state");
+            #[test]
+            fn returns_only_the_planned_input() {
+                assert_eq!(scenario_matrix(false), 2);
+            }
         }
     }
 
@@ -4268,416 +4305,466 @@ mod tests {
     reason = "property tests fail by panicking; the harness reports the message"
 )]
 mod proptests {
-    /// The `after_tree` contract over generated object IDs.
-    mod after_tree {
-        use super::super::tests::coverage_execution;
-        use crate::model::repository::ObjectId;
-        use proptest::prelude::{prop_assert_eq, proptest};
-        use proptest::string::string_regex;
+    pub(super) mod coverage_execution {
+        /// The `after_tree` contract over generated object IDs.
+        mod after_tree {
+            use super::super::super::tests::coverage_execution;
+            use crate::model::repository::ObjectId;
+            use proptest::prelude::{prop_assert_eq, proptest};
+            use proptest::string::string_regex;
 
-        proptest! {
-            #[test]
-            fn preserves_every_generated_object_id(
-                object_id in string_regex("[0-9a-f]{40}")
-                    .expect("the object-ID pattern must compile"),
-            ) {
-                let expected = ObjectId::parse(&object_id)
-                    .expect("the generated object ID must parse");
-                let execution = coverage_execution(expected);
+            proptest! {
+                #[test]
+                fn preserves_every_generated_object_id(
+                    object_id in string_regex("[0-9a-f]{40}")
+                        .expect("the object-ID pattern must compile"),
+                ) {
+                    let expected = ObjectId::parse(&object_id)
+                        .expect("the generated object ID must parse");
+                    let execution = coverage_execution(expected);
 
-                let after_tree = execution.after_tree();
+                    let after_tree = execution.after_tree();
 
-                prop_assert_eq!(after_tree, expected);
+                    prop_assert_eq!(after_tree, expected);
+                }
+            }
+        }
+
+        /// The `plan` contract over generated concurrency limits.
+        mod plan {
+            use super::super::super::tests::{coverage_execution_with_plan, plan_with_jobs};
+            use crate::model::repository::ObjectId;
+            use core::num::NonZeroUsize;
+            use proptest::prelude::{any, prop_assert_eq, proptest};
+
+            proptest! {
+                #[test]
+                fn preserves_each_generated_concurrency_limit(high_concurrency in any::<bool>()) {
+                    let after_tree = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                        .expect("the object ID must parse");
+                    let concurrency = if high_concurrency {
+                        NonZeroUsize::new(2).expect("two must be nonzero")
+                    } else {
+                        NonZeroUsize::MIN
+                    };
+                    let execution = coverage_execution_with_plan(
+                        after_tree,
+                        plan_with_jobs(concurrency),
+                    );
+                    let expected = plan_with_jobs(concurrency);
+
+                    let plan = execution.plan();
+
+                    prop_assert_eq!(plan, &expected);
+                }
+            }
+        }
+
+        /// The execution `input` contract over present and absent task IDs.
+        mod input {
+            use super::super::super::tests::coverage_execution::input::scenario_matrix;
+            use proptest::prelude::{any, prop_assert_eq, proptest};
+            use proptest::test_runner::Config;
+
+            proptest! {
+                #![proptest_config(Config::with_cases(4))]
+
+                #[test]
+                fn preserves_each_lookup_in_generated_order(reverse in any::<bool>()) {
+                    prop_assert_eq!(scenario_matrix(reverse), 2);
+                }
             }
         }
     }
 
-    /// The `plan` contract over generated concurrency limits.
-    mod plan {
-        use super::super::tests::{coverage_execution_with_plan, plan_with_jobs};
-        use crate::model::repository::ObjectId;
-        use core::num::NonZeroUsize;
-        use proptest::prelude::{any, prop_assert_eq, proptest};
+    pub(super) mod context {
+        /// The `environment` contract over generated task roots.
+        mod environment {
+            use super::super::super::tests::context;
+            use super::super::super::{BRANCH_TOOLCHAIN, TOOLCHAIN_VARIABLE};
+            use proptest::prelude::{prop_assert_eq, proptest};
+            use proptest::string::string_regex;
 
-        proptest! {
-            #[test]
-            fn preserves_each_generated_concurrency_limit(high_concurrency in any::<bool>()) {
-                let after_tree = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-                    .expect("the object ID must parse");
-                let concurrency = if high_concurrency {
-                    NonZeroUsize::new(2).expect("two must be nonzero")
-                } else {
-                    NonZeroUsize::MIN
-                };
-                let execution = coverage_execution_with_plan(
-                    after_tree,
-                    plan_with_jobs(concurrency),
-                );
-                let expected = plan_with_jobs(concurrency);
+            proptest! {
+                #[test]
+                fn preserves_every_generated_task_root(
+                    task in string_regex("[a-z][a-z0-9]{0,15}")
+                        .expect("the task-root pattern must compile"),
+                ) {
+                    let task_root = format!("/owned/{task}");
+                    let context = context(&task_root);
 
-                let plan = execution.plan();
+                    let environment = context.environment();
+                    let expected = vec![
+                        (
+                            "CARGO_TARGET_DIR".to_owned(),
+                            format!("{task_root}/target"),
+                        ),
+                        (
+                            "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
+                            "/owned/Cargo.lock".to_owned(),
+                        ),
+                        (TOOLCHAIN_VARIABLE.to_owned(), BRANCH_TOOLCHAIN.to_owned()),
+                    ];
 
-                prop_assert_eq!(plan, &expected);
+                    prop_assert_eq!(environment, expected);
+                }
+            }
+        }
+
+        /// The `is_disjoint_from` contract over generated root relationships.
+        mod is_disjoint_from {
+            use super::super::super::tests::context;
+            use proptest::prelude::{prop_assert, proptest};
+            use proptest::string::string_regex;
+
+            proptest! {
+                #[test]
+                fn accepts_every_pair_of_distinct_sibling_roots(
+                    first_name in string_regex("[a-z]{1,8}")
+                        .expect("the first root pattern must compile"),
+                    second_name in string_regex("[0-9]{1,8}")
+                        .expect("the second root pattern must compile"),
+                ) {
+                    let first = context(format!("/owned/{first_name}"));
+                    let second = context(format!("/owned/{second_name}"));
+
+                    let disjoint = first.is_disjoint_from(&second);
+
+                    prop_assert!(disjoint);
+                }
+
+                #[test]
+                fn rejects_every_identical_root(
+                    root in string_regex("[a-z][a-z0-9]{0,15}")
+                        .expect("the root pattern must compile"),
+                ) {
+                    let first = context(format!("/owned/{root}"));
+                    let second = context(format!("/owned/{root}"));
+
+                    let disjoint = first.is_disjoint_from(&second);
+
+                    prop_assert!(!disjoint);
+                }
+
+                #[test]
+                fn rejects_every_left_parent_root(
+                    parent in string_regex("[a-z][a-z0-9]{0,7}")
+                        .expect("the parent pattern must compile"),
+                    child in string_regex("[a-z][a-z0-9]{0,7}")
+                        .expect("the child pattern must compile"),
+                ) {
+                    let left = context(format!("/owned/{parent}"));
+                    let right = context(format!("/owned/{parent}/{child}"));
+
+                    let disjoint = left.is_disjoint_from(&right);
+
+                    prop_assert!(!disjoint);
+                }
+
+                #[test]
+                fn rejects_every_right_parent_root(
+                    parent in string_regex("[a-z][a-z0-9]{0,7}")
+                        .expect("the parent pattern must compile"),
+                    child in string_regex("[a-z][a-z0-9]{0,7}")
+                        .expect("the child pattern must compile"),
+                ) {
+                    let left = context(format!("/owned/{parent}/{child}"));
+                    let right = context(format!("/owned/{parent}"));
+
+                    let disjoint = left.is_disjoint_from(&right);
+
+                    prop_assert!(!disjoint);
+                }
+            }
+        }
+
+        /// The `report_directory` contract over generated task roots.
+        mod report_directory {
+            use super::super::super::tests::context;
+            use proptest::prelude::{prop_assert_eq, proptest};
+            use proptest::string::string_regex;
+            use std::path::PathBuf;
+
+            proptest! {
+                #[test]
+                fn preserves_every_generated_task_root(
+                    task in string_regex("[a-z][a-z0-9]{0,15}")
+                        .expect("the task-root pattern must compile"),
+                ) {
+                    let task_root = format!("/owned/{task}");
+                    let context = context(&task_root);
+
+                    let directory = context.report_directory();
+                    let expected = PathBuf::from(format!("{task_root}/report"));
+
+                    prop_assert_eq!(directory, expected);
+                }
+            }
+        }
+
+        /// The `report_path` contract over generated task roots.
+        mod report_path {
+            use super::super::super::tests::context;
+            use proptest::prelude::{prop_assert_eq, proptest};
+            use proptest::string::string_regex;
+            use std::path::PathBuf;
+
+            proptest! {
+                #[test]
+                fn preserves_every_generated_task_root(
+                    task in string_regex("[a-z][a-z0-9]{0,15}")
+                        .expect("the task-root pattern must compile"),
+                ) {
+                    let task_root = format!("/owned/{task}");
+                    let context = context(&task_root);
+
+                    let path = context.report_path();
+                    let expected = PathBuf::from(format!("{task_root}/report/coverage.json"));
+
+                    prop_assert_eq!(path, expected);
+                }
+            }
+        }
+
+        /// The `target_directory` contract over generated task roots.
+        mod target_directory {
+            use super::super::super::tests::context;
+            use proptest::prelude::{prop_assert_eq, proptest};
+            use proptest::string::string_regex;
+            use std::path::PathBuf;
+
+            proptest! {
+                #[test]
+                fn preserves_every_generated_task_root(
+                    task in string_regex("[a-z][a-z0-9]{0,15}")
+                        .expect("the task-root pattern must compile"),
+                ) {
+                    let task_root = format!("/owned/{task}");
+                    let context = context(&task_root);
+
+                    let directory = context.target_directory();
+                    let expected = PathBuf::from(format!("{task_root}/target"));
+
+                    prop_assert_eq!(directory, expected);
+                }
             }
         }
     }
 
-    /// The `environment` contract over generated task roots.
-    mod environment {
-        use super::super::tests::context;
-        use super::super::{BRANCH_TOOLCHAIN, TOOLCHAIN_VARIABLE};
-        use proptest::prelude::{prop_assert_eq, proptest};
-        use proptest::string::string_regex;
+    pub(super) mod error {
+        #[expect(
+            clippy::module_inception,
+            reason = "the contract path mirrors the exact Rust source identity"
+        )]
+        pub(in super::super) mod error {
+            #[expect(
+                clippy::module_inception,
+                reason = "the contract path mirrors the exact Rust source identity"
+            )]
+            pub(in super::super::super) mod error {
+                /// The error `source` contract over every source-presence branch.
+                mod source {
+                    use super::super::super::super::super::tests::error::error::error::source::scenario_matrix;
+                    use proptest::prelude::{any, prop_assert_eq, proptest};
+                    use proptest::test_runner::Config;
 
-        proptest! {
-            #[test]
-            fn preserves_every_generated_task_root(
-                task in string_regex("[a-z][a-z0-9]{0,15}")
-                    .expect("the task-root pattern must compile"),
-            ) {
-                let task_root = format!("/owned/{task}");
-                let context = context(&task_root);
+                    proptest! {
+                        #![proptest_config(Config::with_cases(4))]
 
-                let environment = context.environment();
-                let expected = vec![
-                    (
-                        "CARGO_TARGET_DIR".to_owned(),
-                        format!("{task_root}/target"),
-                    ),
-                    (
-                        "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
-                        "/owned/Cargo.lock".to_owned(),
-                    ),
-                    (TOOLCHAIN_VARIABLE.to_owned(), BRANCH_TOOLCHAIN.to_owned()),
-                ];
+                        #[test]
+                        fn preserves_every_scenario_in_each_generated_order(reverse in any::<bool>()) {
+                            prop_assert_eq!(scenario_matrix(reverse), 12);
+                        }
+                    }
+                }
+            }
+        }
 
-                prop_assert_eq!(environment, expected);
+        pub(in super::super) mod fmt {
+            pub(in super::super::super) mod display {
+                /// The error `fmt` contract over every formatting branch.
+                mod fmt {
+                    use super::super::super::super::super::tests::error::fmt::display::fmt::scenario_matrix;
+                    use proptest::prelude::{any, prop_assert_eq, proptest};
+                    use proptest::test_runner::Config;
+
+                    proptest! {
+                        #![proptest_config(Config::with_cases(4))]
+
+                        #[test]
+                        fn preserves_every_scenario_in_each_generated_order(reverse in any::<bool>()) {
+                            prop_assert_eq!(scenario_matrix(reverse), 12);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// The error `class` contract over every refusal variant.
+        mod class {
+            use super::super::super::tests::error::class::scenario_matrix;
+            use proptest::prelude::{any, prop_assert_eq, proptest};
+            use proptest::test_runner::Config;
+
+            proptest! {
+                #![proptest_config(Config::with_cases(4))]
+
+                #[test]
+                fn preserves_every_scenario_in_generated_order(reverse in any::<bool>()) {
+                    prop_assert_eq!(scenario_matrix(reverse), 12);
+                }
+            }
+        }
+
+        /// The `into_child_result` contract over every transfer branch.
+        mod into_child_result {
+            use super::super::super::tests::error::into_child_result::scenario_matrix;
+            use proptest::prelude::{any, prop_assert_eq, proptest};
+            use proptest::test_runner::Config;
+
+            proptest! {
+                #![proptest_config(Config::with_cases(4))]
+
+                #[test]
+                fn preserves_every_scenario_in_generated_order(reverse in any::<bool>()) {
+                    prop_assert_eq!(scenario_matrix(reverse), 4);
+                }
+            }
+        }
+
+        pub(in super::super) mod from {
+            /// The `From` contracts for generated typed refusals.
+            #[expect(
+                clippy::module_inception,
+                reason = "the contract path mirrors the exact Rust source identity"
+            )]
+            mod from {
+                use super::super::super::super::Error;
+                use crate::contracts::selection;
+                use crate::process::Error as ProcessError;
+                use proptest::prelude::{prop_assert_eq, proptest};
+                use proptest::string::string_regex;
+
+                proptest! {
+                    #[test]
+                    fn retains_every_generated_typed_source(
+                        command in string_regex("[a-z][a-z0-9 -]{0,31}")
+                            .expect("the command pattern must compile"),
+                        detail in string_regex("[a-z][a-z0-9 -]{0,31}")
+                            .expect("the detail pattern must compile"),
+                        missing in string_regex("[a-z][a-z0-9_:]{0,31}")
+                            .expect("the missing-test pattern must compile"),
+                        extra in string_regex("[a-z][a-z0-9_:]{0,31}")
+                            .expect("the extra-test pattern must compile"),
+                    ) {
+                        let process = ProcessError::Spawn { command, detail };
+                        let selection = selection::Error::Projection {
+                            missing: vec![missing],
+                            extra: vec![extra],
+                        };
+
+                        prop_assert_eq!(
+                            Error::from(process.clone()),
+                            Error::Child { source: process },
+                        );
+                        prop_assert_eq!(
+                            Error::from(selection.clone()),
+                            Error::Selection { source: selection },
+                        );
+                    }
+                }
             }
         }
     }
 
-    /// The `is_disjoint_from` contract over generated root relationships.
-    mod is_disjoint_from {
-        use super::super::tests::context;
-        use proptest::prelude::{prop_assert, proptest};
-        use proptest::string::string_regex;
+    pub(super) mod coverage_runner {
+        /// The runner `reports` contract over successful and poisoned reads.
+        mod reports {
+            use super::super::super::tests::coverage_runner::reports::scenario_matrix;
+            use proptest::prelude::{any, prop_assert_eq, proptest};
+            use proptest::test_runner::Config;
 
-        proptest! {
-            #[test]
-            fn accepts_every_pair_of_distinct_sibling_roots(
-                first_name in string_regex("[a-z]{1,8}")
-                    .expect("the first root pattern must compile"),
-                second_name in string_regex("[0-9]{1,8}")
-                    .expect("the second root pattern must compile"),
-            ) {
-                let first = context(format!("/owned/{first_name}"));
-                let second = context(format!("/owned/{second_name}"));
+            proptest! {
+                #![proptest_config(Config::with_cases(4))]
 
-                let disjoint = first.is_disjoint_from(&second);
-
-                prop_assert!(disjoint);
+                #[test]
+                fn preserves_every_scenario_in_generated_order(reverse in any::<bool>()) {
+                    prop_assert_eq!(scenario_matrix(reverse), 2);
+                }
             }
+        }
 
-            #[test]
-            fn rejects_every_identical_root(
-                root in string_regex("[a-z][a-z0-9]{0,15}")
-                    .expect("the root pattern must compile"),
-            ) {
-                let first = context(format!("/owned/{root}"));
-                let second = context(format!("/owned/{root}"));
+        pub(in super::super) mod task_runner {
+            /// The task-runner `run` contract over every terminal scenario.
+            mod run {
+                use super::super::super::super::tests::coverage_execution::task_runner_scenario_matrix;
+                use proptest::prelude::{any, prop_assert_eq, proptest};
+                use proptest::test_runner::Config;
 
-                let disjoint = first.is_disjoint_from(&second);
+                proptest! {
+                    #![proptest_config(Config::with_cases(4))]
 
-                prop_assert!(!disjoint);
-            }
-
-            #[test]
-            fn rejects_every_left_parent_root(
-                parent in string_regex("[a-z][a-z0-9]{0,7}")
-                    .expect("the parent pattern must compile"),
-                child in string_regex("[a-z][a-z0-9]{0,7}")
-                    .expect("the child pattern must compile"),
-            ) {
-                let left = context(format!("/owned/{parent}"));
-                let right = context(format!("/owned/{parent}/{child}"));
-
-                let disjoint = left.is_disjoint_from(&right);
-
-                prop_assert!(!disjoint);
-            }
-
-            #[test]
-            fn rejects_every_right_parent_root(
-                parent in string_regex("[a-z][a-z0-9]{0,7}")
-                    .expect("the parent pattern must compile"),
-                child in string_regex("[a-z][a-z0-9]{0,7}")
-                    .expect("the child pattern must compile"),
-            ) {
-                let left = context(format!("/owned/{parent}/{child}"));
-                let right = context(format!("/owned/{parent}"));
-
-                let disjoint = left.is_disjoint_from(&right);
-
-                prop_assert!(!disjoint);
+                    #[test]
+                    fn preserves_every_scenario_in_each_generated_order(reverse in any::<bool>()) {
+                        prop_assert_eq!(task_runner_scenario_matrix(reverse), 7);
+                    }
+                }
             }
         }
     }
 
-    /// The `report_directory` contract over generated task roots.
-    mod report_directory {
-        use super::super::tests::context;
-        use proptest::prelude::{prop_assert_eq, proptest};
-        use proptest::string::string_regex;
-        use std::path::PathBuf;
+    pub(super) mod task_report {
+        /// The report `command` contract over generated child commands.
+        mod command {
+            use super::super::super::TaskReport;
+            use proptest::prelude::{prop_assert_eq, proptest};
+            use proptest::string::string_regex;
+            use std::path::PathBuf;
 
-        proptest! {
-            #[test]
-            fn preserves_every_generated_task_root(
-                task in string_regex("[a-z][a-z0-9]{0,15}")
-                    .expect("the task-root pattern must compile"),
-            ) {
-                let task_root = format!("/owned/{task}");
-                let context = context(&task_root);
+            proptest! {
+                #[test]
+                fn preserves_every_generated_child_command(
+                    expected in string_regex("[a-z][a-z0-9 -]{0,31}")
+                        .expect("the command pattern must compile"),
+                ) {
+                    let report = TaskReport::new(
+                        expected.clone(),
+                        PathBuf::from("/owned/report/coverage.json"),
+                        "fully covered".to_owned(),
+                    );
 
-                let directory = context.report_directory();
-                let expected = PathBuf::from(format!("{task_root}/report"));
+                    let command = report.command();
 
-                prop_assert_eq!(directory, expected);
+                    prop_assert_eq!(command, expected);
+                }
             }
         }
-    }
 
-    /// The `report_path` contract over generated task roots.
-    mod report_path {
-        use super::super::tests::context;
-        use proptest::prelude::{prop_assert_eq, proptest};
-        use proptest::string::string_regex;
-        use std::path::PathBuf;
+        /// The report `path` contract over generated task directories.
+        mod path {
+            use super::super::super::TaskReport;
+            use proptest::prelude::{prop_assert_eq, proptest};
+            use proptest::string::string_regex;
+            use std::path::PathBuf;
 
-        proptest! {
-            #[test]
-            fn preserves_every_generated_task_root(
-                task in string_regex("[a-z][a-z0-9]{0,15}")
-                    .expect("the task-root pattern must compile"),
-            ) {
-                let task_root = format!("/owned/{task}");
-                let context = context(&task_root);
+            proptest! {
+                #[test]
+                fn preserves_every_generated_report_path(
+                    task in string_regex("[a-z][a-z0-9]{0,15}")
+                        .expect("the task-directory pattern must compile"),
+                ) {
+                    let expected = PathBuf::from(format!("/owned/{task}/coverage.json"));
+                    let report = TaskReport::new(
+                        "cargo llvm-cov".to_owned(),
+                        expected.clone(),
+                        "fully covered".to_owned(),
+                    );
 
-                let path = context.report_path();
-                let expected = PathBuf::from(format!("{task_root}/report/coverage.json"));
+                    let path = report.path();
 
-                prop_assert_eq!(path, expected);
-            }
-        }
-    }
-
-    /// The `target_directory` contract over generated task roots.
-    mod target_directory {
-        use super::super::tests::context;
-        use proptest::prelude::{prop_assert_eq, proptest};
-        use proptest::string::string_regex;
-        use std::path::PathBuf;
-
-        proptest! {
-            #[test]
-            fn preserves_every_generated_task_root(
-                task in string_regex("[a-z][a-z0-9]{0,15}")
-                    .expect("the task-root pattern must compile"),
-            ) {
-                let task_root = format!("/owned/{task}");
-                let context = context(&task_root);
-
-                let directory = context.target_directory();
-                let expected = PathBuf::from(format!("{task_root}/target"));
-
-                prop_assert_eq!(directory, expected);
-            }
-        }
-    }
-
-    /// The error `source` contract over every source-presence branch.
-    mod source {
-        use super::super::tests::source::scenario_matrix;
-        use proptest::prelude::{any, prop_assert_eq, proptest};
-        use proptest::test_runner::Config;
-
-        proptest! {
-            #![proptest_config(Config::with_cases(4))]
-
-            #[test]
-            fn preserves_every_scenario_in_each_generated_order(reverse in any::<bool>()) {
-                prop_assert_eq!(scenario_matrix(reverse), 12);
-            }
-        }
-    }
-
-    /// The error `fmt` contract over every formatting branch.
-    mod fmt {
-        use super::super::tests::fmt::scenario_matrix;
-        use proptest::prelude::{any, prop_assert_eq, proptest};
-        use proptest::test_runner::Config;
-
-        proptest! {
-            #![proptest_config(Config::with_cases(4))]
-
-            #[test]
-            fn preserves_every_scenario_in_each_generated_order(reverse in any::<bool>()) {
-                prop_assert_eq!(scenario_matrix(reverse), 12);
-            }
-        }
-    }
-
-    /// The execution `input` contract over present and absent task IDs.
-    mod input {
-        use super::super::tests::input::scenario_matrix;
-        use proptest::prelude::{any, prop_assert_eq, proptest};
-        use proptest::test_runner::Config;
-
-        proptest! {
-            #![proptest_config(Config::with_cases(4))]
-
-            #[test]
-            fn preserves_each_lookup_in_generated_order(reverse in any::<bool>()) {
-                prop_assert_eq!(scenario_matrix(reverse), 2);
-            }
-        }
-    }
-
-    /// The runner `reports` contract over successful and poisoned reads.
-    mod reports {
-        use super::super::tests::reports::scenario_matrix;
-        use proptest::prelude::{any, prop_assert_eq, proptest};
-        use proptest::test_runner::Config;
-
-        proptest! {
-            #![proptest_config(Config::with_cases(4))]
-
-            #[test]
-            fn preserves_every_scenario_in_generated_order(reverse in any::<bool>()) {
-                prop_assert_eq!(scenario_matrix(reverse), 2);
-            }
-        }
-    }
-
-    /// The error `class` contract over every refusal variant.
-    mod class {
-        use super::super::tests::class::scenario_matrix;
-        use proptest::prelude::{any, prop_assert_eq, proptest};
-        use proptest::test_runner::Config;
-
-        proptest! {
-            #![proptest_config(Config::with_cases(4))]
-
-            #[test]
-            fn preserves_every_scenario_in_generated_order(reverse in any::<bool>()) {
-                prop_assert_eq!(scenario_matrix(reverse), 12);
-            }
-        }
-    }
-
-    /// The `into_child_result` contract over every transfer branch.
-    mod into_child_result {
-        use super::super::tests::into_child_result::scenario_matrix;
-        use proptest::prelude::{any, prop_assert_eq, proptest};
-        use proptest::test_runner::Config;
-
-        proptest! {
-            #![proptest_config(Config::with_cases(4))]
-
-            #[test]
-            fn preserves_every_scenario_in_generated_order(reverse in any::<bool>()) {
-                prop_assert_eq!(scenario_matrix(reverse), 4);
-            }
-        }
-    }
-
-    /// The report `command` contract over generated child commands.
-    mod command {
-        use super::super::TaskReport;
-        use proptest::prelude::{prop_assert_eq, proptest};
-        use proptest::string::string_regex;
-        use std::path::PathBuf;
-
-        proptest! {
-            #[test]
-            fn preserves_every_generated_child_command(
-                expected in string_regex("[a-z][a-z0-9 -]{0,31}")
-                    .expect("the command pattern must compile"),
-            ) {
-                let report = TaskReport::new(
-                    expected.clone(),
-                    PathBuf::from("/owned/report/coverage.json"),
-                    "fully covered".to_owned(),
-                );
-
-                let command = report.command();
-
-                prop_assert_eq!(command, expected);
-            }
-        }
-    }
-
-    /// The report `path` contract over generated task directories.
-    mod path {
-        use super::super::TaskReport;
-        use proptest::prelude::{prop_assert_eq, proptest};
-        use proptest::string::string_regex;
-        use std::path::PathBuf;
-
-        proptest! {
-            #[test]
-            fn preserves_every_generated_report_path(
-                task in string_regex("[a-z][a-z0-9]{0,15}")
-                    .expect("the task-directory pattern must compile"),
-            ) {
-                let expected = PathBuf::from(format!("/owned/{task}/coverage.json"));
-                let report = TaskReport::new(
-                    "cargo llvm-cov".to_owned(),
-                    expected.clone(),
-                    "fully covered".to_owned(),
-                );
-
-                let path = report.path();
-
-                prop_assert_eq!(path, expected);
-            }
-        }
-    }
-
-    /// The `From` contracts for generated typed refusals.
-    mod from {
-        use super::super::Error;
-        use crate::contracts::selection;
-        use crate::process::Error as ProcessError;
-        use proptest::prelude::{prop_assert_eq, proptest};
-        use proptest::string::string_regex;
-
-        proptest! {
-            #[test]
-            fn retains_every_generated_typed_source(
-                command in string_regex("[a-z][a-z0-9 -]{0,31}")
-                    .expect("the command pattern must compile"),
-                detail in string_regex("[a-z][a-z0-9 -]{0,31}")
-                    .expect("the detail pattern must compile"),
-                missing in string_regex("[a-z][a-z0-9_:]{0,31}")
-                    .expect("the missing-test pattern must compile"),
-                extra in string_regex("[a-z][a-z0-9_:]{0,31}")
-                    .expect("the extra-test pattern must compile"),
-            ) {
-                let process = ProcessError::Spawn { command, detail };
-                let selection = selection::Error::Projection {
-                    missing: vec![missing],
-                    extra: vec![extra],
-                };
-
-                prop_assert_eq!(
-                    Error::from(process.clone()),
-                    Error::Child { source: process },
-                );
-                prop_assert_eq!(
-                    Error::from(selection.clone()),
-                    Error::Selection { source: selection },
-                );
+                    prop_assert_eq!(path, expected);
+                }
             }
         }
     }
@@ -4694,22 +4781,6 @@ mod proptests {
             #[test]
             fn preserves_every_scenario_in_each_generated_order(reverse in any::<bool>()) {
                 prop_assert_eq!(scenario_matrix(reverse), 9);
-            }
-        }
-    }
-
-    /// The task-runner `run` contract over every terminal scenario.
-    mod run {
-        use super::super::tests::coverage_execution::task_runner_scenario_matrix;
-        use proptest::prelude::{any, prop_assert_eq, proptest};
-        use proptest::test_runner::Config;
-
-        proptest! {
-            #![proptest_config(Config::with_cases(4))]
-
-            #[test]
-            fn preserves_every_scenario_in_each_generated_order(reverse in any::<bool>()) {
-                prop_assert_eq!(task_runner_scenario_matrix(reverse), 7);
             }
         }
     }
