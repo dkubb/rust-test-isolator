@@ -1,0 +1,80 @@
+# Stage 11 Contract Migration Ledger
+
+This ledger freezes the mandatory pre-Stage 11 contract surface. It makes the
+migration denominator in [PLAN.md](PLAN.md) reproducible and separates legacy
+contract preservation from new coverage added during migration.
+
+Each prefix count is one exact unit or property contract namespace. Each leaf
+count is a test function that existed before the owner-qualified namespace
+migration. New witnesses added while closing coverage gaps do not increase the
+legacy denominator.
+
+Status has the following meaning:
+
+- `preserved`: every listed prefix and legacy leaf has moved to its exact owner
+  namespace and passes focused coverage and mutation;
+- `blocked`: the current ratified function identity cannot distinguish every
+  listed Rust function; and
+- `pending`: the legacy contracts have not yet been migrated.
+
+| # | Source | Owner or trait owner | Functions | Unit prefixes | Unit leaves | Property prefixes | Property leaves | Status |
+| -: | --- | --- | --- | -: | -: | -: | -: | --- |
+| 1 | `fixture-harness/src/scratch.rs` | `Repo` | `init` | 1 | 1 | 0 | 0 | preserved |
+| 2 | `fixture-harness/src/selector.rs` | `Selector` | `parse` | 1 | 8 | 1 | 6 | preserved |
+| 3 | `fixture-harness/src/workspace.rs` | `Workspace` | `materialize`, `materialize_member_workspace` | 2 | 2 | 0 | 0 | preserved |
+| 4 | `src/adapters/coverage.rs` | `Context` | `environment`, `is_disjoint_from`, `report_directory`, `report_path`, `target_directory` | 5 | 7 | 5 | 8 | preserved |
+| 5 | `src/adapters/coverage.rs` | `CoverageExecution` | `after_tree`, `input`, `plan` | 3 | 3 | 3 | 3 | preserved |
+| 6 | `src/adapters/coverage.rs` | `CoverageRunner` | `reports` | 1 | 3 | 1 | 1 | preserved |
+| 7 | `src/adapters/coverage.rs` | `CoverageRunner` / `TaskRunner` | `run` | 1 | 2 | 1 | 1 | preserved |
+| 8 | `src/adapters/coverage.rs` | `Error` | `class`, `into_child_result` | 2 | 7 | 2 | 2 | preserved |
+| 9 | `src/adapters/coverage.rs` | `Error` / `error::Error` | `source` | 1 | 3 | 1 | 1 | preserved |
+| 10 | `src/adapters/coverage.rs` | `Error` / `fmt::Display` | `fmt` | 1 | 6 | 1 | 1 | preserved |
+| 11 | `src/adapters/coverage.rs` | `Error` / `From` | `from` | 1 | 1 | 1 | 1 | blocked |
+| 12 | `src/adapters/coverage.rs` | `TaskReport` | `command`, `path` | 2 | 2 | 2 | 2 | preserved |
+| 13 | `src/adapters/mutation.rs` | `Analysis` | `terminal` | 1 | 1 | 1 | 1 | pending |
+| 14 | `src/adapters/mutation.rs` | `Selection` | `global_proof`, `global_regex` | 2 | 2 | 2 | 2 | pending |
+| 15 | `src/adapters/mutation.rs` | `TargetSelections` | `require_executor` | 1 | 1 | 1 | 1 | pending |
+| 16 | `src/adapters/mutation.rs` | `TaskReport` | `human` | 1 | 1 | 1 | 1 | pending |
+| 17 | `src/cargo.rs` | `ModuleIndex` | `from_sources` | 1 | 38 | 1 | 50 | pending |
+| 18 | `src/contracts/selection.rs` | `Error` | `class`, `remedy` | 2 | 2 | 2 | 2 | pending |
+| 19 | `src/contracts/selection.rs` | `Error` / `fmt::Display` | `fmt` | 1 | 1 | 1 | 1 | pending |
+| 20 | `src/discover/current.rs` | `CurrentFunctions` | `module_functions`, `resolve` | 2 | 13 | 2 | 5 | pending |
+| 21 | `src/discover/current.rs` | `Error` | `class`, `into_source_projection` | 2 | 5 | 2 | 2 | pending |
+| 22 | `src/discover/current.rs` | `Error` / `error::Error` | `source` | 1 | 1 | 1 | 1 | pending |
+| 23 | `src/discover/current.rs` | `Error` / `fmt::Display` | `fmt` | 1 | 1 | 1 | 1 | pending |
+| 24 | `src/evidence.rs` | `PlanlessChildStage` | `child_planless_stage` | 1 | 1 | 1 | 1 | pending |
+| 25 | `src/evidence.rs` | `PlanlessFailure` | `child_refusal` | 1 | 1 | 1 | 1 | pending |
+| 26 | `src/evidence.rs` | `PlanlessGitStage` | `planless` | 1 | 1 | 1 | 1 | pending |
+| 27 | `src/evidence.rs` | `Run` | `events` | 1 | 48 | 1 | 2 | pending |
+| 28 | `src/evidence.rs` | `SchemaVersion` | `number`, `parse` | 2 | 16 | 2 | 3 | pending |
+| 29 | `src/evidence/json.rs` | `Key` / `From` | `from` | 1 | 1 | 1 | 1 | preserved |
+| 30 | `src/failure.rs` | `ExitStatus` | `of` | 1 | 9 | 1 | 1 | pending |
+| 31 | `src/model/selection.rs` | `Error` / `error::Error` | `source` | 1 | 1 | 1 | 1 | pending |
+| 32 | `src/model/selection.rs` | `Error` / `fmt::Display` | `fmt` | 1 | 1 | 1 | 1 | pending |
+| 33 | `src/model/selection.rs` | `FunctionQueries` | `parse_queries` | 1 | 5 | 1 | 5 | pending |
+| 34 | `src/model/selection.rs` | `FunctionQuery` | `parse_query` | 1 | 7 | 1 | 9 | pending |
+| 35 | `src/model/selection.rs` | `FunctionQueryIngress` | `accept`, `new` | 2 | 6 | 1 | 5 | pending |
+| 36 | `src/model/selection.rs` | `TargetSelection` | `parse_selection` | 1 | 4 | 1 | 3 | pending |
+| 37 | `src/model/selector.rs` | `Dispatch` | `after_snapshot`, `before_snapshot`, `dispatch_name`, `follows`, `head` | 5 | 15 | 5 | 5 | pending |
+| 38 | `src/model/selector.rs` | `ResolvedChange` | `compose` | 1 | 5 | 1 | 1 | pending |
+| 39 | `src/model/task.rs` | `AggregateVerdict` | `verdict_name` | 1 | 1 | 1 | 1 | pending |
+| 40 | `src/model/task.rs` | `RunSummary` | `first_failure_class`, `from_outcomes`, `verdict` | 3 | 22 | 3 | 3 | pending |
+| 41 | `src/model/task.rs` | `TaskState` | `task_state_name` | 1 | 1 | 1 | 1 | pending |
+| 42 | `src/model/task.rs` | `TerminalState` | `state_name`, `terminal_coverage_claim`, `terminal_mutation_evidence` | 3 | 3 | 3 | 3 | pending |
+| 43 | `src/source/intersect.rs` | `Lines` | `byte_range` | 1 | 10 | 1 | 2 | pending |
+|  | **Mandatory total** |  |  | **66** | **269** | **62** | **143** |  |
+|  | **Preserved** |  |  | **21** | **45** | **18** | **26** |  |
+|  | **Blocked** |  |  | **1** | **1** | **1** | **1** |  |
+|  | **Pending** |  |  | **44** | **223** | **43** | **116** |  |
+
+The mandatory total is therefore 128 prefixes and 412 legacy leaves. The
+preserved rows account for 39 prefixes and 71 legacy leaves. The blocked row
+contains two distinct Rust implementations:
+
+- `impl From<process::Error> for Error`; and
+- `impl From<selection::Error> for Error`.
+
+Both currently have the canonical identity `<From for Error>::from`. Generic
+trait arguments are intentionally absent from `TypePath`, so distinguishing
+this pair requires an explicit IDEA and ARCHITECTURE revision. It is not a
+remaining mechanical Stage 11 migration decision.

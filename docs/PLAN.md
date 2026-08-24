@@ -52,7 +52,7 @@ subject or a passing unit test.
 | 8 | Delivered | Self-dogfood, consumer comparisons, exact compatibility enforcement, artifact confinement, and terminal-evidence reconciliation are implemented; the clean full gate and all three exact-head modes pass, and a fresh independent audit found no remaining acceptance gap. |
 | 9 | Delivered | Bounded exact function queries, current-checkout direct selection, range intersection, schema-V9 evidence, and focused default, coverage, and mutation dogfood are implemented and tested. |
 | 10 | Delivered | Exact zero-candidate mutation projections produce explicit schema-V10 `not_applicable/no_generated_mutants` evidence, retain one task per applicable contract class, start no mutation child, and remain distinct from both `empty_selection` and mutation success. |
-| 11 | In progress | The owner-qualified mechanism and equal/ancestor collision preflight are implemented. Migration has preserved 39 of 128 mandatory prefixes and 71 of 412 legacy leaves; an idiomatic generic-trait identity collision is the next specification boundary. |
+| 11 | In progress | The owner-qualified mechanism and equal/ancestor collision preflight are implemented. The migration ledger records 39 of 128 mandatory prefixes and 71 of 412 legacy leaves as preserved. The remaining coverage-adapter `From` pair collides under the ratified generic-argument-insensitive identity. |
 
 Delivery checkpoint: on 2026-08-19, `just ci` passed from clean `main` at
 `19b3231`. The metadata-only rewrap at `275364e` retained the exact gated tree
@@ -829,8 +829,9 @@ Current migration checkpoint:
 
 - five source-file atoms now qualify the `Key`, `Repo`, `Selector`,
   `Workspace`, coverage-adapter, and related trait contract namespaces;
-- 39 of the 128 mandatory legacy prefixes and 71 of the 412 legacy test leaves
-  remain usable under their exact owner paths;
+- the [Stage 11 migration ledger](STAGE_11_MIGRATION.md) enumerates all 128
+  mandatory legacy prefixes and 412 legacy test leaves, of which 39 prefixes
+  and 71 leaves remain usable under their exact owner paths;
 - dogfooding added two real `Repo::init` failure witnesses and strengthened the
   `Selector::parse` property family until both coverage classes and mutation
   passed independently;
@@ -840,8 +841,9 @@ Current migration checkpoint:
 - `impl From<process::Error> for Error` and
   `impl From<selection::Error> for Error` both currently index as
   `<From for Error>::from`, so discovery refuses before inventory or a runner.
-  Stage 11 must decide how generic trait arguments participate in
-  `trait-path` before that idiomatic pair can own distinct exact contracts.
+  IDEA and ARCHITECTURE intentionally exclude generic arguments from canonical
+  identity, so distinguishing that idiomatic pair requires an explicit
+  specification revision rather than another mechanical Stage 11 migration.
 
 ## Deferred Work
 
@@ -892,6 +894,8 @@ formerly usable public mappings and 101 dependent private mappings that now
 require legacy contract-path migration. Stage 11 completes only after those
 167 mappings are preserved and the clean full gate and independent
 IDEA-to-ARCHITECTURE-to-PLAN audit pass. Genuinely absent contracts and empty
-private scopes remain separate hardening debt. At the current checkpoint, 39
-of 128 mandatory prefixes and 71 of 412 legacy leaves are preserved; generic
-trait-argument identity is the next specification decision.
+private scopes remain separate hardening debt. The Stage 11 migration ledger
+reproduces the current 39-of-128-prefix and 71-of-412-leaf checkpoint. Its
+coverage-adapter `From` pair is blocked by the ratified identity rule that
+ignores generic arguments; changing that rule would reopen IDEA and
+ARCHITECTURE.
