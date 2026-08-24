@@ -2164,11 +2164,13 @@ pub fn attribute(
             .iter()
             .filter(|(target, location)| candidate.matches(target, *location));
         let Some((target, _location)) = matches.next() else {
-            let (package, file, function, _function_span) = candidate.attribution();
-            let claims_target = prepared.iter().any(|(target, _target_location)| {
+            let (package, file, function, function_span) = candidate.attribution();
+            let claims_target = prepared.iter().any(|(target, target_location)| {
                 package == &target.key().target.package
                     && file == &target.id().file
                     && function == &target.key().name
+                    && function_span.start() < target_location.end()
+                    && target_location.start() < function_span.end()
             });
             if claims_target {
                 return Err(listing.refusal(Error::Unattributed {
@@ -5989,10 +5991,11 @@ mod tests {
         .expect("the tool table must build")
     }
 
-    mod attribute {
+    pub(super) mod attribute {
         use super::{
-            ATTRIBUTION_JSON, Candidate, Captured, Missing, MutationError, SOURCE, attribute,
-            completed_initial_source, listed, raw_candidate, target, target_with_span, tree,
+            ATTRIBUTION_JSON, Candidate, Captured, Missing, MutationError, RawPosition, SOURCE,
+            attribute, completed_initial_source, listed, raw_candidate, target, target_with_span,
+            tree,
         };
         use crate::failure::FailureClass;
         use crate::git::blob::TreeSources;
@@ -6064,11 +6067,72 @@ mod tests {
         }
 
         #[test]
+        fn skips_a_disjoint_same_named_function_in_the_same_file() {
+            let git = Captured;
+            let snapshot = TreeSources::new(&git, tree(), tree());
+            let requested = target_with_span("double_until", 0, 1);
+            let mut raw = raw_candidate();
+            raw.function.span.start = super::super::RawPosition { line: 2, column: 1 };
+            raw.function.span.end = super::super::RawPosition { line: 3, column: 2 };
+            raw.span.start = super::super::RawPosition { line: 2, column: 1 };
+            raw.span.end = super::super::RawPosition { line: 2, column: 2 };
+            let candidate = Candidate::try_from(raw).expect("the disjoint candidate must build");
+            let mut listing = listed();
+            listing.candidates = vec![candidate];
+
+            let attributed = attribute(listing, from_ref(&requested), &snapshot)
+                .expect("a disjoint same-named function must be unrelated");
+
+            assert!(attributed.candidates().next().is_none());
+            assert!(attributed.listing().candidates().is_empty());
+        }
+
+        #[test]
+        fn skips_candidates_touching_each_target_boundary() {
+            let git = Captured;
+            let snapshot = TreeSources::new(&git, tree(), tree());
+            let cases = [
+                (
+                    target_with_span("double_until", 0, 1),
+                    RawPosition { line: 1, column: 2 },
+                    RawPosition { line: 1, column: 3 },
+                ),
+                (
+                    target_with_span("double_until", 10, 1),
+                    RawPosition { line: 1, column: 1 },
+                    RawPosition {
+                        line: 1,
+                        column: 11,
+                    },
+                ),
+            ];
+
+            for (requested, start, end) in cases {
+                let mut raw = raw_candidate();
+                raw.function.span.start = start;
+                raw.function.span.end = end;
+                raw.span.start = start;
+                raw.span.end = end;
+                let candidate =
+                    Candidate::try_from(raw).expect("the touching candidate must build");
+                let mut listing = listed();
+                listing.candidates = vec![candidate];
+
+                let attributed = attribute(listing, from_ref(&requested), &snapshot)
+                    .expect("a boundary-touching same-named function must be unrelated");
+
+                assert!(attributed.candidates().next().is_none());
+                assert!(attributed.listing().candidates().is_empty());
+            }
+        }
+
+        #[test]
         fn skips_every_partial_target_identity_match() {
             let git = Captured;
             let snapshot = TreeSources::new(&git, tree(), tree());
             let requested = target("double_until");
             let cases: &[(&str, CandidateChange)] = &[
+                ("package", |raw| raw.package = "beta".to_owned()),
                 ("file", |raw| raw.file = "alpha/src/other.rs".to_owned()),
                 ("function", |raw| {
                     raw.function.function_name = "other".to_owned();
@@ -6207,6 +6271,21 @@ mod tests {
                     ),
                 }
             );
+        }
+
+        /// Exercises every source and identity boundary inherited by the
+        /// property contract for global candidate attribution.
+        pub(in crate::adapters::mutation) fn run_contract_scenarios() {
+            retains_one_to_one_attribution_and_provenance();
+            skips_a_candidate_outside_the_requested_targets();
+            skips_a_disjoint_same_named_function_in_the_same_file();
+            skips_candidates_touching_each_target_boundary();
+            skips_every_partial_target_identity_match();
+            refuses_a_candidate_claiming_a_target_with_a_different_span();
+            refuses_a_candidate_with_multiple_targets();
+            refuses_missing_captured_source();
+            retains_a_git_source_read_refusal_instead_of_claiming_absence();
+            refuses_a_target_span_outside_captured_source();
         }
     }
 
@@ -10920,13 +10999,23 @@ mod proptests {
 
     mod attribute {
         use crate::adapters::mutation::tests::{
-            Captured, Missing, completed_initial_source, listed, target, target_with_span, tree,
+            Captured, Missing, attribute::run_contract_scenarios, completed_initial_source, listed,
+            target, target_with_span, tree,
         };
         use crate::adapters::mutation::{Error as MutationError, attribute};
         use crate::git::blob::TreeSources;
         use core::slice::from_ref;
         use proptest::prelude::*;
         use std::sync::Arc;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(1))]
+
+            #[test]
+            fn preserves_every_source_and_identity_boundary(_rotate in any::<bool>()) {
+                run_contract_scenarios();
+            }
+        }
 
         proptest! {
             #[test]
