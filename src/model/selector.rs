@@ -1890,72 +1890,75 @@ mod tests {
         }
     }
 
-    /// The `ResolvedChange::compose` contract.
-    mod compose {
-        use super::{commit_tree, object_id, range_dispatch};
-        use crate::model::selector::{ChangeSet, Dispatch, Error, ResolvedChange, Selector};
+    mod resolved_change {
+        /// The `ResolvedChange::compose` contract.
+        mod compose {
+            use super::super::{commit_tree, object_id, range_dispatch};
+            use crate::model::selector::{ChangeSet, Dispatch, Error, ResolvedChange, Selector};
 
-        /// An empty change set.
-        fn changes() -> ChangeSet {
-            ChangeSet::new(Vec::new()).expect("an empty set builds")
-        }
+            /// An empty change set.
+            fn changes() -> ChangeSet {
+                ChangeSet::new(Vec::new()).expect("an empty set builds")
+            }
 
-        /// Parses a selector the fixtures require to be valid.
-        fn selector(text: &str) -> Selector {
-            Selector::parse(text).expect("the fixture selector must parse")
-        }
+            /// Parses a selector the fixtures require to be valid.
+            fn selector(text: &str) -> Selector {
+                Selector::parse(text).expect("the fixture selector must parse")
+            }
 
-        #[test]
-        fn accepts_a_range_selector_through_the_range_rule() {
-            let resolved = ResolvedChange::compose(selector("main.."), range_dispatch(), changes())
-                .expect("a range resolves through the range rule");
-            assert_eq!(resolved.dispatch(), range_dispatch());
-        }
+            #[test]
+            fn accepts_a_range_selector_through_the_range_rule() {
+                let resolved =
+                    ResolvedChange::compose(selector("main.."), range_dispatch(), changes())
+                        .expect("a range resolves through the range rule");
+                assert_eq!(resolved.dispatch(), range_dispatch());
+            }
 
-        #[test]
-        fn accepts_the_shorthand_through_the_pending_checkout_rule() {
-            let dispatch = Dispatch::PendingCheckout {
-                head: commit_tree('b'),
-                checkout: object_id('c'),
-            };
-            let resolved = ResolvedChange::compose(selector("HEAD"), dispatch, changes())
-                .expect("the shorthand resolves through the pending-checkout rule");
-            assert_eq!(resolved.selector().original(), "HEAD");
-        }
+            #[test]
+            fn accepts_the_shorthand_through_the_pending_checkout_rule() {
+                let dispatch = Dispatch::PendingCheckout {
+                    head: commit_tree('b'),
+                    checkout: object_id('c'),
+                };
+                let resolved = ResolvedChange::compose(selector("HEAD"), dispatch, changes())
+                    .expect("the shorthand resolves through the pending-checkout rule");
+                assert_eq!(resolved.selector().original(), "HEAD");
+            }
 
-        #[test]
-        fn accepts_the_shorthand_through_the_root_rule() {
-            let dispatch = Dispatch::Root {
-                head: commit_tree('b'),
-            };
-            let resolved = ResolvedChange::compose(selector("HEAD"), dispatch, changes())
-                .expect("the shorthand resolves through the root rule");
-            assert_eq!(resolved.dispatch(), dispatch);
-        }
+            #[test]
+            fn accepts_the_shorthand_through_the_root_rule() {
+                let dispatch = Dispatch::Root {
+                    head: commit_tree('b'),
+                };
+                let resolved = ResolvedChange::compose(selector("HEAD"), dispatch, changes())
+                    .expect("the shorthand resolves through the root rule");
+                assert_eq!(resolved.dispatch(), dispatch);
+            }
 
-        #[test]
-        fn rejects_the_shorthand_through_the_range_rule() {
-            assert_eq!(
-                ResolvedChange::compose(selector("HEAD"), range_dispatch(), changes()),
-                Err(Error::DispatchMismatch {
-                    selector: "current-change",
-                    dispatch: "range",
-                })
-            );
-        }
+            #[test]
+            fn rejects_the_shorthand_through_the_range_rule() {
+                assert_eq!(
+                    ResolvedChange::compose(selector("HEAD"), range_dispatch(), changes()),
+                    Err(Error::DispatchMismatch {
+                        selector: "current-change",
+                        dispatch: "range",
+                    })
+                );
+            }
 
-        #[test]
-        fn rejects_a_range_selector_through_the_root_rule() {
-            let dispatch = Dispatch::Root {
-                head: commit_tree('b'),
-            };
-            assert_eq!(
-                ResolvedChange::compose(selector("main.."), dispatch, changes()),
-                Err(Error::DispatchMismatch {
-                    selector: "base-to-head",
-                    dispatch: "root",
-                })
-            );
+            #[test]
+            fn rejects_a_range_selector_through_the_root_rule() {
+                let dispatch = Dispatch::Root {
+                    head: commit_tree('b'),
+                };
+                assert_eq!(
+                    ResolvedChange::compose(selector("main.."), dispatch, changes()),
+                    Err(Error::DispatchMismatch {
+                        selector: "base-to-head",
+                        dispatch: "root",
+                    })
+                );
+            }
         }
     }
 
@@ -2142,18 +2145,19 @@ mod proptests {
         }
     }
 
-    /// The `ResolvedChange::compose` contract.
-    mod compose {
-        use super::dispatch;
-        use crate::model::repository::RepositoryPath;
-        use crate::model::selector::{
-            ChangeKind, ChangeSet, Error, FileChange, ResolvedChange, Selector,
-        };
-        use proptest::collection::vec;
-        use proptest::prelude::{any, prop_assert, prop_assert_eq, proptest};
-        use proptest::string::string_regex;
+    mod resolved_change {
+        /// The `ResolvedChange::compose` contract.
+        mod compose {
+            use super::super::dispatch;
+            use crate::model::repository::RepositoryPath;
+            use crate::model::selector::{
+                ChangeKind, ChangeSet, Error, FileChange, ResolvedChange, Selector,
+            };
+            use proptest::collection::vec;
+            use proptest::prelude::{any, prop_assert, prop_assert_eq, proptest};
+            use proptest::string::string_regex;
 
-        proptest! {
+            proptest! {
             #[test]
             fn accepts_exactly_compatible_selector_dispatch_pairs_and_preserves_changes(
                 dispatch in dispatch(),
@@ -2205,6 +2209,7 @@ mod proptests {
                     }
                     Err(error) => prop_assert!(false, "unexpected composition refusal: {error}"),
                 }
+            }
             }
         }
     }
