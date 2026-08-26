@@ -1724,37 +1724,39 @@ mod tests {
         }
     }
 
-    /// The `Dispatch::dispatch_name` contract.
-    mod dispatch_name {
-        use super::{commit_tree, object_id, range_dispatch};
-        use crate::model::selector::Dispatch;
+    mod dispatch {
+        /// The `Dispatch::dispatch_name` contract.
+        mod dispatch_name {
+            use super::super::{commit_tree, object_id, range_dispatch};
+            use crate::model::selector::Dispatch;
 
-        #[test]
-        fn names_every_dispatch_rule() {
-            let pending = Dispatch::PendingCheckout {
-                head: commit_tree('b'),
-                checkout: object_id('c'),
-            };
-            let first_parent = Dispatch::FirstParent {
-                parent: commit_tree('a'),
-                head: commit_tree('b'),
-            };
-            let root = Dispatch::Root {
-                head: commit_tree('b'),
-            };
-            assert_eq!(
-                [
-                    pending.dispatch_name(),
-                    first_parent.dispatch_name(),
-                    root.dispatch_name(),
-                    Dispatch::EmptyTreeRange {
-                        head: commit_tree('b')
-                    }
-                    .dispatch_name(),
-                    range_dispatch().dispatch_name(),
-                ],
-                ["pending-checkout", "first-parent", "root", "range", "range"]
-            );
+            #[test]
+            fn names_every_dispatch_rule() {
+                let pending = Dispatch::PendingCheckout {
+                    head: commit_tree('b'),
+                    checkout: object_id('c'),
+                };
+                let first_parent = Dispatch::FirstParent {
+                    parent: commit_tree('a'),
+                    head: commit_tree('b'),
+                };
+                let root = Dispatch::Root {
+                    head: commit_tree('b'),
+                };
+                assert_eq!(
+                    [
+                        pending.dispatch_name(),
+                        first_parent.dispatch_name(),
+                        root.dispatch_name(),
+                        Dispatch::EmptyTreeRange {
+                            head: commit_tree('b')
+                        }
+                        .dispatch_name(),
+                        range_dispatch().dispatch_name(),
+                    ],
+                    ["pending-checkout", "first-parent", "root", "range", "range"]
+                );
+            }
         }
     }
 
@@ -2065,13 +2067,14 @@ mod proptests {
         }
     }
 
-    /// The `Dispatch::dispatch_name` contract.
-    mod dispatch_name {
-        use super::dispatch;
-        use crate::model::selector::Dispatch;
-        use proptest::prelude::{prop_assert_eq, proptest};
+    mod dispatch {
+        /// The `Dispatch::dispatch_name` contract.
+        mod dispatch_name {
+            use super::super::dispatch;
+            use crate::model::selector::Dispatch;
+            use proptest::prelude::{prop_assert_eq, proptest};
 
-        proptest! {
+            proptest! {
             #[test]
             fn returns_the_stable_rule_name(dispatch in dispatch()) {
                 let expected = match dispatch {
@@ -2081,6 +2084,7 @@ mod proptests {
                     Dispatch::EmptyTreeRange { .. } | Dispatch::Range { .. } => "range",
                 };
                 prop_assert_eq!(dispatch.dispatch_name(), expected);
+            }
             }
         }
     }

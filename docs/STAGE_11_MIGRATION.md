@@ -56,7 +56,8 @@ Status has the following meaning:
 | 35a | `src/model/selection.rs` | `FunctionQueryIngress` | `new` | 1 | 1 | 0 | 0 | preserved |
 | 35b | `src/model/selection.rs` | `FunctionQueryIngress` | `accept` | 1 | 5 | 1 | 5 | preserved |
 | 36 | `src/model/selection.rs` | `TargetSelection` | `parse_selection` | 1 | 4 | 1 | 3 | preserved |
-| 37 | `src/model/selector.rs` | `Dispatch` | `after_snapshot`, `before_snapshot`, `dispatch_name`, `follows`, `head` | 5 | 15 | 5 | 5 | pending |
+| 37a | `src/model/selector.rs` | `Dispatch` | `dispatch_name` | 1 | 1 | 1 | 1 | preserved |
+| 37b | `src/model/selector.rs` | `Dispatch` | `after_snapshot`, `before_snapshot`, `follows`, `head` | 4 | 14 | 4 | 4 | pending |
 | 38 | `src/model/selector.rs` | `ResolvedChange` | `compose` | 1 | 5 | 1 | 1 | pending |
 | 39 | `src/model/task.rs` | `AggregateVerdict` | `verdict_name` | 1 | 1 | 1 | 1 | pending |
 | 40 | `src/model/task.rs` | `RunSummary` | `first_failure_class`, `from_outcomes`, `verdict` | 3 | 22 | 3 | 3 | pending |
@@ -64,11 +65,11 @@ Status has the following meaning:
 | 42 | `src/model/task.rs` | `TerminalState` | `state_name`, `terminal_coverage_claim`, `terminal_mutation_evidence` | 3 | 3 | 3 | 3 | pending |
 | 43 | `src/source/intersect.rs` | `Lines` | `byte_range` | 1 | 10 | 1 | 2 | pending |
 |  | **Mandatory total** |  |  | **66** | **269** | **62** | **143** |  |
-|  | **Preserved** |  |  | **51** | **212** | **47** | **127** |  |
-|  | **Pending** |  |  | **15** | **57** | **15** | **16** |  |
+|  | **Preserved** |  |  | **52** | **213** | **48** | **128** |  |
+|  | **Pending** |  |  | **14** | **56** | **14** | **15** |  |
 
 The mandatory total is therefore 128 prefixes and 412 legacy leaves. The
-preserved contracts account for 98 prefixes and 339 legacy leaves. The former
+preserved contracts account for 100 prefixes and 341 legacy leaves. The former
 collision row contains two distinct Rust implementations:
 
 - `impl From<process::Error> for Error`; and
