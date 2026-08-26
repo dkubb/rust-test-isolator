@@ -877,38 +877,40 @@ mod tests {
         ]
     }
 
-    mod class {
-        use super::*;
+    mod error {
+        mod class {
+            use super::super::*;
 
-        #[test]
-        fn classifies_each_refusal_source() {
-            let mut errors = vec![
-                source_read_refusal("read refused"),
-                source_projection_refusal(Error::MissingSource {
-                    path: path("src/lib.rs"),
-                }),
-                location_refusal(),
-                spans_refusal(),
-            ];
-            errors.extend(leaf_refusals());
+            #[test]
+            fn classifies_each_refusal_source() {
+                let mut errors = vec![
+                    source_read_refusal("read refused"),
+                    source_projection_refusal(Error::MissingSource {
+                        path: path("src/lib.rs"),
+                    }),
+                    location_refusal(),
+                    spans_refusal(),
+                ];
+                errors.extend(leaf_refusals());
 
-            let classes = errors.iter().map(Error::class).collect::<Vec<_>>();
+                let classes = errors.iter().map(Error::class).collect::<Vec<_>>();
 
-            assert_eq!(
-                classes,
-                [
-                    FailureClass::Tooling,
-                    FailureClass::Discovery,
-                    FailureClass::Discovery,
-                    FailureClass::Discovery,
-                    FailureClass::Discovery,
-                    FailureClass::Discovery,
-                    FailureClass::Discovery,
-                    FailureClass::Discovery,
-                    FailureClass::Discovery,
-                    FailureClass::Discovery,
-                ]
-            );
+                assert_eq!(
+                    classes,
+                    [
+                        FailureClass::Tooling,
+                        FailureClass::Discovery,
+                        FailureClass::Discovery,
+                        FailureClass::Discovery,
+                        FailureClass::Discovery,
+                        FailureClass::Discovery,
+                        FailureClass::Discovery,
+                        FailureClass::Discovery,
+                        FailureClass::Discovery,
+                        FailureClass::Discovery,
+                    ]
+                );
+            }
         }
     }
 
@@ -1970,22 +1972,24 @@ mod proptests {
         }
     }
 
-    mod class {
-        use super::{Error, ErrorShape, error_shapes};
-        use proptest::prelude::*;
+    mod error {
+        mod class {
+            use super::super::{Error, ErrorShape, error_shapes};
+            use proptest::prelude::*;
 
-        proptest! {
-            #[test]
-            fn matches_every_generated_refusal_shape(shapes in error_shapes()) {
-                let errors = shapes.iter().map(ErrorShape::error).collect::<Vec<_>>();
-                let expected = shapes
-                    .iter()
-                    .map(ErrorShape::expected_class)
-                    .collect::<Vec<_>>();
+            proptest! {
+                #[test]
+                fn matches_every_generated_refusal_shape(shapes in error_shapes()) {
+                    let errors = shapes.iter().map(ErrorShape::error).collect::<Vec<_>>();
+                    let expected = shapes
+                        .iter()
+                        .map(ErrorShape::expected_class)
+                        .collect::<Vec<_>>();
 
-                let classes = errors.iter().map(Error::class).collect::<Vec<_>>();
+                    let classes = errors.iter().map(Error::class).collect::<Vec<_>>();
 
-                prop_assert_eq!(classes, expected);
+                    prop_assert_eq!(classes, expected);
+                }
             }
         }
     }
