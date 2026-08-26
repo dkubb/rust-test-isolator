@@ -5593,27 +5593,29 @@ mod tests {
     }
 
     /// The `PlanlessChildStage::child_planless_stage` contract.
-    mod child_planless_stage {
-        use crate::evidence::{PlanlessChildStage, PlanlessStage};
+    mod planless_child_stage {
+        mod child_planless_stage {
+            use crate::evidence::{PlanlessChildStage, PlanlessStage};
 
-        #[test]
-        fn projects_each_child_stage_into_the_public_stage_domain() {
-            let stages = [
-                PlanlessChildStage::Metadata,
-                PlanlessChildStage::Probe,
-                PlanlessChildStage::ContractMapping,
-            ];
+            #[test]
+            fn projects_each_child_stage_into_the_public_stage_domain() {
+                let stages = [
+                    PlanlessChildStage::Metadata,
+                    PlanlessChildStage::Probe,
+                    PlanlessChildStage::ContractMapping,
+                ];
 
-            let projected = stages.map(PlanlessChildStage::child_planless_stage);
+                let projected = stages.map(PlanlessChildStage::child_planless_stage);
 
-            assert_eq!(
-                projected,
-                [
-                    PlanlessStage::Metadata,
-                    PlanlessStage::Probe,
-                    PlanlessStage::ContractMapping,
-                ]
-            );
+                assert_eq!(
+                    projected,
+                    [
+                        PlanlessStage::Metadata,
+                        PlanlessStage::Probe,
+                        PlanlessStage::ContractMapping,
+                    ]
+                );
+            }
         }
     }
 
@@ -9639,66 +9641,68 @@ mod proptests {
         }
     }
 
-    mod child_planless_stage {
-        use super::super::{
-            PlanlessChildStage, PlanlessFailure, planless_child_refusal, planless_failure,
-        };
-        use crate::evidence::json::{Object, Value};
-        use crate::failure::FailureClass;
-        use crate::model::task::{Diagnostic, Observation};
-        use crate::process::{ChildRequest, ChildResult, Completion, StdoutCapture};
-        use proptest::prelude::*;
-        use std::path::PathBuf;
+    mod planless_child_stage {
+        mod child_planless_stage {
+            use super::super::super::{
+                PlanlessChildStage, PlanlessFailure, planless_child_refusal, planless_failure,
+            };
+            use crate::evidence::json::{Object, Value};
+            use crate::failure::FailureClass;
+            use crate::model::task::{Diagnostic, Observation};
+            use crate::process::{ChildRequest, ChildResult, Completion, StdoutCapture};
+            use proptest::prelude::*;
+            use std::path::PathBuf;
 
-        proptest! {
-            #[test]
-            fn renders_every_generated_child_refusal(
-                stage in prop_oneof![
-                    Just(PlanlessChildStage::Metadata),
-                    Just(PlanlessChildStage::Probe),
-                    Just(PlanlessChildStage::ContractMapping),
-                ],
-                detail in "[a-z]{1,24}",
-            ) {
-                let request = ChildRequest {
-                    program: "cargo".to_owned(),
-                    arguments: vec!["--version".to_owned()],
-                    directory: PathBuf::from("/repo"),
-                    environment: Vec::new(),
-                    stdout_capture: StdoutCapture::Structured,
-                };
-                let child = ChildResult {
-                    completion: Completion::Succeeded,
-                    observation: Observation::blank(),
-                };
-                let diagnostic = Diagnostic::bounded(&detail);
-                let direct = Value::Object(Object::from_known(planless_child_refusal(
-                    stage,
-                    &request,
-                    FailureClass::Tooling,
-                    &diagnostic,
-                    &child,
-                )));
-                let wrapped = planless_failure(&PlanlessFailure::child_refusal(
-                    stage,
-                    request,
-                    FailureClass::Tooling,
-                    &detail,
-                    child,
-                ));
-                let expected_stage = match stage {
-                    PlanlessChildStage::Metadata => "metadata",
-                    PlanlessChildStage::Probe => "probe",
-                    PlanlessChildStage::ContractMapping => "contract_mapping",
-                };
-                let stage_fragment = format!("\"stage\":\"{expected_stage}\"");
-                let detail_fragment = format!("\"detail\":\"{detail}\"");
-                let direct_rendered = direct.render();
-                let wrapped_rendered = wrapped.render();
+            proptest! {
+                #[test]
+                fn renders_every_generated_child_refusal(
+                    stage in prop_oneof![
+                        Just(PlanlessChildStage::Metadata),
+                        Just(PlanlessChildStage::Probe),
+                        Just(PlanlessChildStage::ContractMapping),
+                    ],
+                    detail in "[a-z]{1,24}",
+                ) {
+                    let request = ChildRequest {
+                        program: "cargo".to_owned(),
+                        arguments: vec!["--version".to_owned()],
+                        directory: PathBuf::from("/repo"),
+                        environment: Vec::new(),
+                        stdout_capture: StdoutCapture::Structured,
+                    };
+                    let child = ChildResult {
+                        completion: Completion::Succeeded,
+                        observation: Observation::blank(),
+                    };
+                    let diagnostic = Diagnostic::bounded(&detail);
+                    let direct = Value::Object(Object::from_known(planless_child_refusal(
+                        stage,
+                        &request,
+                        FailureClass::Tooling,
+                        &diagnostic,
+                        &child,
+                    )));
+                    let wrapped = planless_failure(&PlanlessFailure::child_refusal(
+                        stage,
+                        request,
+                        FailureClass::Tooling,
+                        &detail,
+                        child,
+                    ));
+                    let expected_stage = match stage {
+                        PlanlessChildStage::Metadata => "metadata",
+                        PlanlessChildStage::Probe => "probe",
+                        PlanlessChildStage::ContractMapping => "contract_mapping",
+                    };
+                    let stage_fragment = format!("\"stage\":\"{expected_stage}\"");
+                    let detail_fragment = format!("\"detail\":\"{detail}\"");
+                    let direct_rendered = direct.render();
+                    let wrapped_rendered = wrapped.render();
 
-                prop_assert_eq!(&direct_rendered, &wrapped_rendered);
-                prop_assert!(wrapped_rendered.contains(&stage_fragment));
-                prop_assert!(wrapped_rendered.contains(&detail_fragment));
+                    prop_assert_eq!(&direct_rendered, &wrapped_rendered);
+                    prop_assert!(wrapped_rendered.contains(&stage_fragment));
+                    prop_assert!(wrapped_rendered.contains(&detail_fragment));
+                }
             }
         }
     }
