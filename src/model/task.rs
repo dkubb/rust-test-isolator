@@ -2440,44 +2440,46 @@ mod tests {
         }
     }
 
-    /// The `TerminalState::name` contract.
-    pub(super) mod state_name {
-        use super::{observation, passed};
-        use crate::failure::FailureClass;
-        use crate::model::task::{
-            Diagnostic, MutationApplicability, TaskFailure, TerminalState, Withheld,
-        };
+    pub(super) mod terminal_state {
+        /// The `TerminalState::name` contract.
+        pub(in crate::model::task) mod state_name {
+            use super::super::{observation, passed};
+            use crate::failure::FailureClass;
+            use crate::model::task::{
+                Diagnostic, MutationApplicability, TaskFailure, TerminalState, Withheld,
+            };
 
-        pub(in crate::model::task) fn exercise() {
-            let failed = TerminalState::Failed {
-                observation: observation(),
-                failure: TaskFailure::ZeroTestsSelected,
-            };
-            let withheld = TerminalState::Withheld {
-                reason: Withheld::Cancelled,
-            };
-            let not_applicable = TerminalState::NotApplicable {
-                reason: MutationApplicability::NoGeneratedMutants,
-            };
-            let refused = TerminalState::Refused {
-                class: FailureClass::Tooling,
-                detail: Diagnostic::bounded("fixture refusal"),
-            };
-            assert_eq!(
-                [
-                    passed().state_name(),
-                    failed.state_name(),
-                    refused.state_name(),
-                    not_applicable.state_name(),
-                    withheld.state_name(),
-                ],
-                ["passed", "failed", "refused", "not_applicable", "cancelled"]
-            );
-        }
+            pub(in crate::model::task) fn exercise() {
+                let failed = TerminalState::Failed {
+                    observation: observation(),
+                    failure: TaskFailure::ZeroTestsSelected,
+                };
+                let withheld = TerminalState::Withheld {
+                    reason: Withheld::Cancelled,
+                };
+                let not_applicable = TerminalState::NotApplicable {
+                    reason: MutationApplicability::NoGeneratedMutants,
+                };
+                let refused = TerminalState::Refused {
+                    class: FailureClass::Tooling,
+                    detail: Diagnostic::bounded("fixture refusal"),
+                };
+                assert_eq!(
+                    [
+                        passed().state_name(),
+                        failed.state_name(),
+                        refused.state_name(),
+                        not_applicable.state_name(),
+                        withheld.state_name(),
+                    ],
+                    ["passed", "failed", "refused", "not_applicable", "cancelled"]
+                );
+            }
 
-        #[test]
-        fn names_every_terminal_state() {
-            exercise();
+            #[test]
+            fn names_every_terminal_state() {
+                exercise();
+            }
         }
     }
 
@@ -3875,14 +3877,16 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
-    mod state_name {
-        use crate::model::task::tests::state_name::exercise;
-        use proptest::prelude::*;
+    mod terminal_state {
+        mod state_name {
+            use crate::model::task::tests::terminal_state::state_name::exercise;
+            use proptest::prelude::*;
 
-        proptest! {
+            proptest! {
             #[test]
             fn names_every_state_for_every_generated_rotation(_rotate in any::<bool>()) {
                 exercise();
+            }
             }
         }
     }
