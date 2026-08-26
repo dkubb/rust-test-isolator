@@ -6414,39 +6414,40 @@ mod tests {
     }
 
     /// The `PlanlessFailure::child_refusal` contract.
-    mod child_refusal {
-        use super::super::planless_failure;
-        use crate::evidence::{PlanlessChildStage, PlanlessFailure};
-        use crate::failure::FailureClass;
-        use crate::model::task::Observation;
-        use crate::process::{ChildRequest, ChildResult, Completion, StdoutCapture};
-        use std::path::PathBuf;
+    mod planless_failure {
+        mod child_refusal {
+            use super::super::super::planless_failure;
+            use crate::evidence::{PlanlessChildStage, PlanlessFailure};
+            use crate::failure::FailureClass;
+            use crate::model::task::Observation;
+            use crate::process::{ChildRequest, ChildResult, Completion, StdoutCapture};
+            use std::path::PathBuf;
 
-        #[test]
-        fn retains_the_completed_child_and_its_exact_request() {
-            let request = ChildRequest {
-                program: "cargo".to_owned(),
-                arguments: vec!["nextest".to_owned(), "list".to_owned()],
-                directory: PathBuf::from("/repo"),
-                environment: Vec::new(),
-                stdout_capture: StdoutCapture::Structured,
-            };
-            let child = ChildResult {
-                completion: Completion::Succeeded,
-                observation: Observation::blank(),
-            };
+            #[test]
+            fn retains_the_completed_child_and_its_exact_request() {
+                let request = ChildRequest {
+                    program: "cargo".to_owned(),
+                    arguments: vec!["nextest".to_owned(), "list".to_owned()],
+                    directory: PathBuf::from("/repo"),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Structured,
+                };
+                let child = ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                };
 
-            let failure = PlanlessFailure::child_refusal(
-                PlanlessChildStage::Probe,
-                request,
-                FailureClass::Contract,
-                "inventory mapping refused",
-                child,
-            );
+                let failure = PlanlessFailure::child_refusal(
+                    PlanlessChildStage::Probe,
+                    request,
+                    FailureClass::Contract,
+                    "inventory mapping refused",
+                    child,
+                );
 
-            assert_eq!(
-                planless_failure(&failure).render(),
-                "{\"cause\":\"open\",\"child\":{\"completion\":{\"kind\":\
+                assert_eq!(
+                    planless_failure(&failure).render(),
+                    "{\"cause\":\"open\",\"child\":{\"completion\":{\"kind\":\
                  \"succeeded\"},\"stderr\":{\"retained\":\"\",\"total_bytes\":0,\
                  \"truncated\":false},\"stdout\":{\"retained\":\"\",\"total_bytes\":0,\
                  \"truncated\":false}},\"class\":\"contract\",\"detail\":\
@@ -6454,6 +6455,28 @@ mod tests {
                  \"arguments\":[\"nextest\",\"list\"],\"directory\":\"/repo\",\
                  \"environment\":[],\"program\":\"cargo\",\"stdout_capture\":\
                  \"structured\"},\"stage\":\"probe\"}"
+                );
+            }
+        }
+
+        use super::super::planless_failure;
+        use crate::evidence::{PlanlessFailure, PlanlessStage};
+        use crate::failure::FailureClass;
+
+        #[test]
+        fn renders_one_ordinary_refusal() {
+            let failure = PlanlessFailure::refusal(
+                PlanlessStage::Planning,
+                FailureClass::Contract,
+                "plan refused",
+            );
+
+            let rendered = planless_failure(&failure).render();
+
+            assert_eq!(
+                rendered,
+                "{\"cause\":\"open\",\"class\":\"contract\",\"detail\":\
+                 \"plan refused\",\"kind\":\"refusal\",\"stage\":\"planning\"}"
             );
         }
     }
@@ -6501,30 +6524,6 @@ mod tests {
                  \"arguments\":[\"--version\"],\"directory\":\"/repo\",\
                  \"environment\":[],\"program\":\"rustc\",\"stdout_capture\":\
                  \"structured\"},\"stage\":\"probe\"}"
-            );
-        }
-    }
-
-    /// The `planless_failure` contract.
-    mod planless_failure {
-        use super::super::planless_failure;
-        use crate::evidence::{PlanlessFailure, PlanlessStage};
-        use crate::failure::FailureClass;
-
-        #[test]
-        fn renders_one_ordinary_refusal() {
-            let failure = PlanlessFailure::refusal(
-                PlanlessStage::Planning,
-                FailureClass::Contract,
-                "plan refused",
-            );
-
-            let rendered = planless_failure(&failure).render();
-
-            assert_eq!(
-                rendered,
-                "{\"cause\":\"open\",\"class\":\"contract\",\"detail\":\
-                 \"plan refused\",\"kind\":\"refusal\",\"stage\":\"planning\"}"
             );
         }
     }
@@ -9430,42 +9429,44 @@ mod proptests {
         }
     }
 
-    mod child_refusal {
-        use crate::evidence::{PlanlessCause, PlanlessChildStage, PlanlessFailure};
-        use crate::failure::FailureClass;
-        use crate::model::task::Observation;
-        use crate::process::{ChildRequest, ChildResult, Completion, StdoutCapture};
-        use proptest::prelude::*;
-        use std::path::PathBuf;
+    mod planless_failure {
+        mod child_refusal {
+            use crate::evidence::{PlanlessCause, PlanlessChildStage, PlanlessFailure};
+            use crate::failure::FailureClass;
+            use crate::model::task::Observation;
+            use crate::process::{ChildRequest, ChildResult, Completion, StdoutCapture};
+            use proptest::prelude::*;
+            use std::path::PathBuf;
 
-        proptest! {
-            #[test]
-            fn retains_every_generated_stage_and_detail(
-                stage in prop_oneof![
-                    Just(PlanlessChildStage::Metadata),
-                    Just(PlanlessChildStage::Probe),
-                    Just(PlanlessChildStage::ContractMapping),
-                ],
-                detail in "[a-z]{1,24}",
-            ) {
-                let failure = PlanlessFailure::child_refusal(
-                    stage,
-                    ChildRequest {
-                        program: "cargo".to_owned(),
-                        arguments: vec!["--version".to_owned()],
-                        directory: PathBuf::from("/repo"),
-                        environment: Vec::new(),
-                        stdout_capture: StdoutCapture::Structured,
-                    },
-                    FailureClass::Tooling,
-                    &detail,
-                    ChildResult {
-                        completion: Completion::Succeeded,
-                        observation: Observation::blank(),
-                    },
-                );
+            proptest! {
+                #[test]
+                fn retains_every_generated_stage_and_detail(
+                    stage in prop_oneof![
+                        Just(PlanlessChildStage::Metadata),
+                        Just(PlanlessChildStage::Probe),
+                        Just(PlanlessChildStage::ContractMapping),
+                    ],
+                    detail in "[a-z]{1,24}",
+                ) {
+                    let failure = PlanlessFailure::child_refusal(
+                        stage,
+                        ChildRequest {
+                            program: "cargo".to_owned(),
+                            arguments: vec!["--version".to_owned()],
+                            directory: PathBuf::from("/repo"),
+                            environment: Vec::new(),
+                            stdout_capture: StdoutCapture::Structured,
+                        },
+                        FailureClass::Tooling,
+                        &detail,
+                        ChildResult {
+                            completion: Completion::Succeeded,
+                            observation: Observation::blank(),
+                        },
+                    );
 
-                prop_assert_eq!(failure.cause(), PlanlessCause::Open);
+                    prop_assert_eq!(failure.cause(), PlanlessCause::Open);
+                }
             }
         }
     }
