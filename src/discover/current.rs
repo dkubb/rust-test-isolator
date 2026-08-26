@@ -1258,110 +1258,111 @@ mod tests {
         }
     }
 
-    mod resolve {
-        use super::*;
+    mod current_functions {
+        mod resolve {
+            use super::super::*;
 
-        #[test]
-        fn resolves_one_unique_short_query() {
-            let current = library("pub fn value() {}\npub fn other() {}\n");
+            #[test]
+            fn resolves_one_unique_short_query() {
+                let current = library("pub fn value() {}\npub fn other() {}\n");
 
-            let resolved = current
-                .resolve(&queries(&["value"]))
-                .expect("the unique short query must resolve");
-            let mapping = resolved
-                .mappings()
-                .first()
-                .expect("one query must have one mapping");
+                let resolved = current
+                    .resolve(&queries(&["value"]))
+                    .expect("the unique short query must resolve");
+                let mapping = resolved
+                    .mappings()
+                    .first()
+                    .expect("one query must have one mapping");
 
-            assert_eq!(resolved.targets().len(), 1);
-            assert_eq!(mapping.query().original(), "value");
-            assert_eq!(mapping.target().key().qualified(), "value");
-        }
+                assert_eq!(resolved.targets().len(), 1);
+                assert_eq!(mapping.query().original(), "value");
+                assert_eq!(mapping.target().key().qualified(), "value");
+            }
 
-        #[test]
-        fn a_full_query_disambiguates_equal_short_projections() {
-            let targets = vec![
-                source("alpha", "alpha", TargetKind::Library, "src/lib.rs"),
-                source("alpha", "tool", TargetKind::Binary, "src/main.rs"),
-            ];
-            let (index, sources, configurations) = fixture(
-                targets,
-                &[
-                    ("src/lib.rs", "pub fn run() {}"),
-                    ("src/main.rs", "pub fn run() {}"),
-                ],
-            );
-            let current = inventory(&index, &sources, &configurations)
-                .expect("both current targets must inventory");
+            #[test]
+            fn a_full_query_disambiguates_equal_short_projections() {
+                let targets = vec![
+                    source("alpha", "alpha", TargetKind::Library, "src/lib.rs"),
+                    source("alpha", "tool", TargetKind::Binary, "src/main.rs"),
+                ];
+                let (index, sources, configurations) = fixture(
+                    targets,
+                    &[
+                        ("src/lib.rs", "pub fn run() {}"),
+                        ("src/main.rs", "pub fn run() {}"),
+                    ],
+                );
+                let current = inventory(&index, &sources, &configurations)
+                    .expect("both current targets must inventory");
 
-            let resolved = current
-                .resolve(&queries(&["alpha/bin:tool/run"]))
-                .expect("the target-qualified query must resolve");
-            let target = resolved
-                .targets()
-                .targets()
-                .next()
-                .expect("one binary target must remain");
-
-            assert_eq!(target.key().target.kind, TargetKind::Binary);
-            assert_eq!(target.key().target.name.text(), "tool");
-        }
-
-        #[test]
-        fn selects_the_only_active_same_key_definition() {
-            let source_text = "#[cfg(feature = \"extra\")]\npub fn value() {}\n\
-                               #[cfg(not(feature = \"extra\"))]\npub fn value() {}\n";
-            let current = library(source_text);
-            let expected_start = u32::try_from(
-                source_text
-                    .find("#[cfg(not(feature")
-                    .expect("the active declaration must exist"),
-            )
-            .expect("the fixture span must fit");
-
-            let resolved = current.resolve(&queries(&["value"]));
-            let selected_start = resolved.map(|functions| {
-                functions
+                let resolved = current
+                    .resolve(&queries(&["alpha/bin:tool/run"]))
+                    .expect("the target-qualified query must resolve");
+                let target = resolved
                     .targets()
                     .targets()
                     .next()
-                    .expect("one active definition must remain")
-                    .id()
-                    .span
-                    .start()
-            });
+                    .expect("one binary target must remain");
 
-            assert_eq!(selected_start, Ok(expected_start));
-        }
+                assert_eq!(target.key().target.kind, TargetKind::Binary);
+                assert_eq!(target.key().target.name.text(), "tool");
+            }
 
-        #[test]
-        fn refuses_an_active_definition_beside_unsupported_activity() {
-            let source_text = "#[cfg(unix)] pub fn value() {}\n\
+            #[test]
+            fn selects_the_only_active_same_key_definition() {
+                let source_text = "#[cfg(feature = \"extra\")]\npub fn value() {}\n\
+                               #[cfg(not(feature = \"extra\"))]\npub fn value() {}\n";
+                let current = library(source_text);
+                let expected_start = u32::try_from(
+                    source_text
+                        .find("#[cfg(not(feature")
+                        .expect("the active declaration must exist"),
+                )
+                .expect("the fixture span must fit");
+
+                let resolved = current.resolve(&queries(&["value"]));
+                let selected_start = resolved.map(|functions| {
+                    functions
+                        .targets()
+                        .targets()
+                        .next()
+                        .expect("one active definition must remain")
+                        .id()
+                        .span
+                        .start()
+                });
+
+                assert_eq!(selected_start, Ok(expected_start));
+            }
+
+            #[test]
+            fn refuses_an_active_definition_beside_unsupported_activity() {
+                let source_text = "#[cfg(unix)] pub fn value() {}\n\
                                #[cfg(has_custom)] pub fn value() {}\n";
-            let current = library(source_text);
-            let first_end = source_text
-                .find('\n')
-                .expect("the first declaration must end");
-            let second_start = first_end + 1;
-            let second_end = source_text.len() - 1;
+                let current = library(source_text);
+                let first_end = source_text
+                    .find('\n')
+                    .expect("the first declaration must end");
+                let second_start = first_end + 1;
+                let second_end = source_text.len() - 1;
 
-            let error = current
-                .resolve(&queries(&["value"]))
-                .expect_err("unsupported activity beside an active twin must refuse");
-            let expected = Error::AmbiguousQuery {
-                query: "value".to_owned(),
-                candidates: vec![
-                    format!("alpha/lib:alpha/value [src/lib.rs:0..{first_end}]"),
-                    format!("alpha/lib:alpha/value [src/lib.rs:{second_start}..{second_end}]"),
-                ],
-            };
+                let error = current
+                    .resolve(&queries(&["value"]))
+                    .expect_err("unsupported activity beside an active twin must refuse");
+                let expected = Error::AmbiguousQuery {
+                    query: "value".to_owned(),
+                    candidates: vec![
+                        format!("alpha/lib:alpha/value [src/lib.rs:0..{first_end}]"),
+                        format!("alpha/lib:alpha/value [src/lib.rs:{second_start}..{second_end}]"),
+                    ],
+                };
 
-            assert_eq!(error, expected);
-        }
+                assert_eq!(error, expected);
+            }
 
-        #[test]
-        fn resolves_generic_trait_owners_independently() {
-            let source_text = "mod process { pub struct Error; }\n\
+            #[test]
+            fn resolves_generic_trait_owners_independently() {
+                let source_text = "mod process { pub struct Error; }\n\
                                mod selection { pub struct Error; }\n\
                                pub struct Failure;\n\
                                impl From<process::Error> for Failure {\n\
@@ -1370,185 +1371,187 @@ mod tests {
                                impl From<selection::Error> for Failure {\n\
                                    fn from(_: selection::Error) -> Self { Self }\n\
                                }\n";
-            let current = library(source_text);
-            let query = "<From<process::Error> for Failure>::from";
+                let current = library(source_text);
+                let query = "<From<process::Error> for Failure>::from";
 
-            let resolved = current
-                .resolve(&queries(&[query]))
-                .expect("the exact generic trait owner must resolve");
-            let qualified = resolved
-                .targets()
-                .targets()
-                .map(|target| target.id().key.qualified())
-                .collect::<Vec<_>>();
+                let resolved = current
+                    .resolve(&queries(&[query]))
+                    .expect("the exact generic trait owner must resolve");
+                let qualified = resolved
+                    .targets()
+                    .targets()
+                    .map(|target| target.id().key.qualified())
+                    .collect::<Vec<_>>();
 
-            assert_eq!(qualified, vec![query]);
-        }
+                assert_eq!(qualified, vec![query]);
+            }
 
-        #[test]
-        fn deduplicates_byte_identical_ambiguity_locations() {
-            let mut current = library("pub fn value() {}\n");
-            let (key, duplicate) = current
-                .functions
-                .iter()
-                .next()
-                .and_then(|(key, definitions)| {
-                    definitions
-                        .first()
-                        .map(|definition| (key.clone(), definition.clone()))
-                })
-                .expect("one current definition must exist");
-            current
-                .functions
-                .get_mut(&key)
-                .expect("the identity group must exist")
-                .push(duplicate.clone());
+            #[test]
+            fn deduplicates_byte_identical_ambiguity_locations() {
+                let mut current = library("pub fn value() {}\n");
+                let (key, duplicate) = current
+                    .functions
+                    .iter()
+                    .next()
+                    .and_then(|(key, definitions)| {
+                        definitions
+                            .first()
+                            .map(|definition| (key.clone(), definition.clone()))
+                    })
+                    .expect("one current definition must exist");
+                current
+                    .functions
+                    .get_mut(&key)
+                    .expect("the identity group must exist")
+                    .push(duplicate.clone());
 
-            let error = current
-                .resolve(&queries(&["value"]))
-                .expect_err("byte-identical definitions must remain ambiguous");
-            let expected = Error::AmbiguousQuery {
-                query: "value".to_owned(),
-                candidates: vec![format!(
-                    "alpha/lib:alpha/value [{}:{}]",
-                    duplicate.id.file, duplicate.id.span
-                )],
-            };
+                let error = current
+                    .resolve(&queries(&["value"]))
+                    .expect_err("byte-identical definitions must remain ambiguous");
+                let expected = Error::AmbiguousQuery {
+                    query: "value".to_owned(),
+                    candidates: vec![format!(
+                        "alpha/lib:alpha/value [{}:{}]",
+                        duplicate.id.file, duplicate.id.span
+                    )],
+                };
 
-            assert_eq!(error, expected);
-        }
+                assert_eq!(error, expected);
+            }
 
-        #[test]
-        fn refuses_an_empty_internal_identity_group() {
-            let mut current = library("pub fn value() {}\n");
-            let key = current
-                .functions
-                .keys()
-                .next()
-                .expect("one current identity must exist")
-                .clone();
-            current.functions.insert(key, Vec::new());
+            #[test]
+            fn refuses_an_empty_internal_identity_group() {
+                let mut current = library("pub fn value() {}\n");
+                let key = current
+                    .functions
+                    .keys()
+                    .next()
+                    .expect("one current identity must exist")
+                    .clone();
+                current.functions.insert(key, Vec::new());
 
-            let error = current
-                .resolve(&queries(&["value"]))
-                .expect_err("an empty identity group must refuse");
+                let error = current
+                    .resolve(&queries(&["value"]))
+                    .expect_err("an empty identity group must refuse");
 
-            assert_eq!(
-                error,
-                Error::MissingQuery {
-                    query: "value".to_owned()
-                }
-            );
-        }
+                assert_eq!(
+                    error,
+                    Error::MissingQuery {
+                        query: "value".to_owned()
+                    }
+                );
+            }
 
-        #[test]
-        fn refuses_an_ambiguous_short_query_with_exact_candidates() {
-            let (index, sources, configurations) = fixture(
-                vec![
-                    source("alpha", "alpha", TargetKind::Library, "src/lib.rs"),
-                    source("alpha", "tool", TargetKind::Binary, "src/main.rs"),
-                ],
-                &[
-                    ("src/lib.rs", "pub fn run() {}"),
-                    ("src/main.rs", "pub fn run() {}"),
-                ],
-            );
-            let current = inventory(&index, &sources, &configurations)
-                .expect("both current targets must inventory");
+            #[test]
+            fn refuses_an_ambiguous_short_query_with_exact_candidates() {
+                let (index, sources, configurations) = fixture(
+                    vec![
+                        source("alpha", "alpha", TargetKind::Library, "src/lib.rs"),
+                        source("alpha", "tool", TargetKind::Binary, "src/main.rs"),
+                    ],
+                    &[
+                        ("src/lib.rs", "pub fn run() {}"),
+                        ("src/main.rs", "pub fn run() {}"),
+                    ],
+                );
+                let current = inventory(&index, &sources, &configurations)
+                    .expect("both current targets must inventory");
 
-            let error = current
-                .resolve(&queries(&["run"]))
-                .expect_err("the short query must remain ambiguous");
+                let error = current
+                    .resolve(&queries(&["run"]))
+                    .expect_err("the short query must remain ambiguous");
 
-            assert!(matches!(
-                &error,
-                Error::AmbiguousQuery { query, candidates }
-                    if query == "run"
-                        && candidates == &[
-                            "alpha/lib:alpha/run".to_owned(),
-                            "alpha/bin:tool/run".to_owned(),
-                        ]
-            ));
-            assert!(error.to_string().contains("alpha/lib:alpha/run"));
-            assert_eq!(error.class(), FailureClass::Discovery);
-            assert!(error.source().is_none());
-        }
+                assert!(matches!(
+                    &error,
+                    Error::AmbiguousQuery { query, candidates }
+                        if query == "run"
+                            && candidates == &[
+                                "alpha/lib:alpha/run".to_owned(),
+                                "alpha/bin:tool/run".to_owned(),
+                            ]
+                ));
+                assert!(error.to_string().contains("alpha/lib:alpha/run"));
+                assert_eq!(error.class(), FailureClass::Discovery);
+                assert!(error.source().is_none());
+            }
 
-        #[test]
-        fn refuses_a_target_mismatch_with_every_qualified_correction() {
-            let (index, sources, configurations) = fixture(
-                vec![
-                    source("alpha", "alpha", TargetKind::Library, "src/lib.rs"),
-                    source("alpha", "tool", TargetKind::Binary, "src/main.rs"),
-                ],
-                &[
-                    ("src/lib.rs", "pub fn run() {}"),
-                    ("src/main.rs", "pub fn run() {}"),
-                ],
-            );
-            let current = inventory(&index, &sources, &configurations)
-                .expect("both correction candidates must inventory");
+            #[test]
+            fn refuses_a_target_mismatch_with_every_qualified_correction() {
+                let (index, sources, configurations) = fixture(
+                    vec![
+                        source("alpha", "alpha", TargetKind::Library, "src/lib.rs"),
+                        source("alpha", "tool", TargetKind::Binary, "src/main.rs"),
+                    ],
+                    &[
+                        ("src/lib.rs", "pub fn run() {}"),
+                        ("src/main.rs", "pub fn run() {}"),
+                    ],
+                );
+                let current = inventory(&index, &sources, &configurations)
+                    .expect("both correction candidates must inventory");
 
-            let error = current
-                .resolve(&queries(&["alpha/bin:missing/run"]))
-                .expect_err("a mismatched exact Cargo target must refuse");
-            let expected = Error::TargetMismatchQuery {
-                query: "alpha/bin:missing/run".to_owned(),
-                candidates: vec![
-                    "alpha/lib:alpha/run".to_owned(),
-                    "alpha/bin:tool/run".to_owned(),
-                ],
-            };
+                let error = current
+                    .resolve(&queries(&["alpha/bin:missing/run"]))
+                    .expect_err("a mismatched exact Cargo target must refuse");
+                let expected = Error::TargetMismatchQuery {
+                    query: "alpha/bin:missing/run".to_owned(),
+                    candidates: vec![
+                        "alpha/lib:alpha/run".to_owned(),
+                        "alpha/bin:tool/run".to_owned(),
+                    ],
+                };
 
-            assert_eq!(error, expected);
-            assert_eq!(error.class(), FailureClass::Discovery);
-            assert_eq!(
-                error.to_string(),
-                "function query \"alpha/bin:missing/run\" names no function in that Cargo \
+                assert_eq!(error, expected);
+                assert_eq!(error.class(), FailureClass::Discovery);
+                assert_eq!(
+                    error.to_string(),
+                    "function query \"alpha/bin:missing/run\" names no function in that Cargo \
                  target; canonical candidates: alpha/lib:alpha/run, alpha/bin:tool/run"
-            );
-            assert!(error.source().is_none());
-            assert_eq!(error.clone().into_source_projection(), Err(error));
-        }
+                );
+                assert!(error.source().is_none());
+                assert_eq!(error.clone().into_source_projection(), Err(error));
+            }
 
-        #[test]
-        fn refuses_a_missing_exact_query() {
-            let error = library("pub fn value() {}")
-                .resolve(&queries(&["missing"]))
-                .expect_err("a missing exact query must refuse");
+            #[test]
+            fn refuses_a_missing_exact_query() {
+                let error = library("pub fn value() {}")
+                    .resolve(&queries(&["missing"]))
+                    .expect_err("a missing exact query must refuse");
 
-            assert!(matches!(
-                &error,
-                Error::MissingQuery { query } if query == "missing"
-            ));
-            assert!(error.to_string().contains("no supported current match"));
-        }
+                assert!(matches!(
+                    &error,
+                    Error::MissingQuery { query } if query == "missing"
+                ));
+                assert!(error.to_string().contains("no supported current match"));
+            }
 
-        #[test]
-        fn refuses_an_inactive_exact_query() {
-            let error =
-                library("#[cfg(feature = \"extra\")] pub fn disabled() {}\npub fn active() {}\n")
-                    .resolve(&queries(&["disabled"]))
-                    .expect_err("an inactive exact query must refuse");
+            #[test]
+            fn refuses_an_inactive_exact_query() {
+                let error = library(
+                    "#[cfg(feature = \"extra\")] pub fn disabled() {}\npub fn active() {}\n",
+                )
+                .resolve(&queries(&["disabled"]))
+                .expect_err("an inactive exact query must refuse");
 
-            assert!(matches!(
-                &error,
-                Error::UnavailableQuery { query, function, .. }
-                    if query == "disabled" && function == "alpha/lib:alpha/disabled"
-            ));
-            assert!(error.to_string().contains("inactive"));
-            assert_eq!(error.class(), FailureClass::Discovery);
-            assert!(error.source().is_none());
-        }
+                assert!(matches!(
+                    &error,
+                    Error::UnavailableQuery { query, function, .. }
+                        if query == "disabled" && function == "alpha/lib:alpha/disabled"
+                ));
+                assert!(error.to_string().contains("inactive"));
+                assert_eq!(error.class(), FailureClass::Discovery);
+                assert!(error.source().is_none());
+            }
 
-        #[test]
-        fn deduplicates_two_queries_that_name_one_target() {
-            let resolved = library("pub fn value() {}")
-                .resolve(&queries(&["value", "alpha/lib:alpha/value"]))
-                .expect("both projections name one current function");
+            #[test]
+            fn deduplicates_two_queries_that_name_one_target() {
+                let resolved = library("pub fn value() {}")
+                    .resolve(&queries(&["value", "alpha/lib:alpha/value"]))
+                    .expect("both projections name one current function");
 
-            assert_eq!(resolved.targets().len(), 1);
-            assert_eq!(resolved.mappings().len(), 2);
+                assert_eq!(resolved.targets().len(), 1);
+                assert_eq!(resolved.mappings().len(), 2);
+            }
         }
     }
 
@@ -2179,252 +2182,256 @@ mod proptests {
 
     }
 
-    mod resolve {
-        use super::{Configurations, Error, PackageName, fixture, inventory, queries, source};
-        use crate::discover::current::CurrentFunctions;
-        use crate::model::function::TargetKind;
-        use crate::source::config::Configuration;
-        use proptest::prelude::*;
+    mod current_functions {
+        mod resolve {
+            use super::super::{
+                Configurations, Error, PackageName, fixture, inventory, queries, source,
+            };
+            use crate::discover::current::CurrentFunctions;
+            use crate::model::function::TargetKind;
+            use crate::source::config::Configuration;
+            use proptest::prelude::*;
 
-        /// Inventories one generated library-root property fixture.
-        fn library(text: &str) -> CurrentFunctions {
-            let (index, sources, configurations) = fixture(
-                vec![source("alpha", "alpha", TargetKind::Library, "src/lib.rs")],
-                &[("src/lib.rs", text)],
-            );
-            inventory(&index, &sources, &configurations)
-                .expect("the generated library functions must inventory")
-        }
-
-        proptest! {
-            #[test]
-            fn cfg_exclusive_same_key_twins_select_the_proven_active_definition(
-                enabled in any::<bool>(),
-            ) {
-                let features = enabled.then_some("extra").into_iter().collect::<Vec<_>>();
-                let configurations = Configurations::new(vec![(
-                    PackageName::parse("alpha").expect("the package must parse"),
-                    Configuration::new(&["unix"], &[], &features)
-                        .expect("the configuration must build"),
-                )]);
-                let source_text = "#[cfg(feature = \"extra\")]\npub fn value() {}\n\
-                                   #[cfg(not(feature = \"extra\"))]\npub fn value() {}\n";
-                let (index, sources, _default) = fixture(
+            /// Inventories one generated library-root property fixture.
+            fn library(text: &str) -> CurrentFunctions {
+                let (index, sources, configurations) = fixture(
                     vec![source("alpha", "alpha", TargetKind::Library, "src/lib.rs")],
-                    &[("src/lib.rs", source_text)],
+                    &[("src/lib.rs", text)],
                 );
-                let current = inventory(&index, &sources, &configurations)
-                    .expect("the exclusive definitions must inventory");
-                let expected_start = if enabled {
-                    0
-                } else {
-                    u32::try_from(
-                        source_text
-                            .find("#[cfg(not(feature")
-                            .expect("the fallback declaration must exist"),
-                    )
-                    .expect("the fixture span must fit")
-                };
+                inventory(&index, &sources, &configurations)
+                    .expect("the generated library functions must inventory")
+            }
 
-                let resolved = current.resolve(&queries(&["value"]));
+            proptest! {
+                #[test]
+                fn cfg_exclusive_same_key_twins_select_the_proven_active_definition(
+                    enabled in any::<bool>(),
+                ) {
+                    let features = enabled.then_some("extra").into_iter().collect::<Vec<_>>();
+                    let configurations = Configurations::new(vec![(
+                        PackageName::parse("alpha").expect("the package must parse"),
+                        Configuration::new(&["unix"], &[], &features)
+                            .expect("the configuration must build"),
+                    )]);
+                    let source_text = "#[cfg(feature = \"extra\")]\npub fn value() {}\n\
+                                       #[cfg(not(feature = \"extra\"))]\npub fn value() {}\n";
+                    let (index, sources, _default) = fixture(
+                        vec![source("alpha", "alpha", TargetKind::Library, "src/lib.rs")],
+                        &[("src/lib.rs", source_text)],
+                    );
+                    let current = inventory(&index, &sources, &configurations)
+                        .expect("the exclusive definitions must inventory");
+                    let expected_start = if enabled {
+                        0
+                    } else {
+                        u32::try_from(
+                            source_text
+                                .find("#[cfg(not(feature")
+                                .expect("the fallback declaration must exist"),
+                        )
+                        .expect("the fixture span must fit")
+                    };
 
-                prop_assert_eq!(
-                    resolved.map(|functions| {
-                        functions
+                    let resolved = current.resolve(&queries(&["value"]));
+
+                    prop_assert_eq!(
+                        resolved.map(|functions| {
+                            functions
+                                .targets()
+                                .targets()
+                                .next()
+                                .expect("one active definition must remain")
+                                .id()
+                                .span
+                                .start()
+                        }),
+                        Ok(expected_start),
+                    );
+                }
+
+                #[test]
+                fn generated_target_qualification_covers_every_match_shape(
+                    name in "function_[a-z][a-z0-9_]{0,15}",
+                ) {
+                    let source_text = format!("pub fn {name}() {{}}\n");
+                    let (index, sources, configurations) = fixture(
+                        vec![
+                            source("alpha", "alpha", TargetKind::Library, "src/lib.rs"),
+                            source("alpha", "tool", TargetKind::Binary, "src/main.rs"),
+                        ],
+                        &[
+                            ("src/lib.rs", &source_text),
+                            ("src/main.rs", &source_text),
+                        ],
+                    );
+                    let current = inventory(&index, &sources, &configurations)
+                        .expect("both generated targets must inventory");
+                    let exact_query = format!("alpha/bin:tool/{name}");
+                    let mismatch_query = format!("alpha/bin:missing/{name}");
+                    let absent = format!("missing_{name}");
+                    let qualified_absent = format!("alpha/bin:missing/{absent}");
+
+                    let exact = current.resolve(&queries(&[&exact_query])).map(|resolved| {
+                        resolved
                             .targets()
                             .targets()
                             .next()
-                            .expect("one active definition must remain")
-                            .id()
-                            .span
-                            .start()
-                    }),
-                    Ok(expected_start),
-                );
-            }
+                            .expect("one exact target must remain")
+                            .key()
+                            .target
+                            .name
+                            .text()
+                            .to_owned()
+                    });
+                    let ambiguous = current
+                        .resolve(&queries(&[&name]))
+                        .expect_err("the generated short query must remain ambiguous");
+                    let mismatch = current
+                        .resolve(&queries(&[&mismatch_query]))
+                        .expect_err("the generated target mismatch must refuse");
+                    let missing = current
+                        .resolve(&queries(&[&absent]))
+                        .expect_err("the generated short absence must refuse");
+                    let qualified_missing = current
+                        .resolve(&queries(&[&qualified_absent]))
+                        .expect_err("the generated qualified absence must refuse");
 
-            #[test]
-            fn generated_target_qualification_covers_every_match_shape(
-                name in "function_[a-z][a-z0-9_]{0,15}",
-            ) {
-                let source_text = format!("pub fn {name}() {{}}\n");
-                let (index, sources, configurations) = fixture(
-                    vec![
-                        source("alpha", "alpha", TargetKind::Library, "src/lib.rs"),
-                        source("alpha", "tool", TargetKind::Binary, "src/main.rs"),
-                    ],
-                    &[
-                        ("src/lib.rs", &source_text),
-                        ("src/main.rs", &source_text),
-                    ],
-                );
-                let current = inventory(&index, &sources, &configurations)
-                    .expect("both generated targets must inventory");
-                let exact_query = format!("alpha/bin:tool/{name}");
-                let mismatch_query = format!("alpha/bin:missing/{name}");
-                let absent = format!("missing_{name}");
-                let qualified_absent = format!("alpha/bin:missing/{absent}");
+                    prop_assert_eq!(exact, Ok("tool".to_owned()));
+                    prop_assert_eq!(
+                        ambiguous,
+                        Error::AmbiguousQuery {
+                            query: name.clone(),
+                            candidates: vec![
+                                format!("alpha/lib:alpha/{name}"),
+                                format!("alpha/bin:tool/{name}"),
+                            ],
+                        }
+                    );
+                    prop_assert_eq!(
+                        mismatch,
+                        Error::TargetMismatchQuery {
+                            query: mismatch_query,
+                            candidates: vec![
+                                format!("alpha/lib:alpha/{name}"),
+                                format!("alpha/bin:tool/{name}"),
+                            ],
+                        }
+                    );
+                    prop_assert_eq!(missing, Error::MissingQuery { query: absent });
+                    prop_assert_eq!(
+                        qualified_missing,
+                        Error::MissingQuery {
+                            query: qualified_absent
+                        }
+                    );
+                }
 
-                let exact = current.resolve(&queries(&[&exact_query])).map(|resolved| {
-                    resolved
-                        .targets()
-                        .targets()
+                #[test]
+                fn generated_same_identity_ambiguity_deduplicates_only_equal_locations(
+                    name in "function_[a-z][a-z0-9_]{0,15}",
+                ) {
+                    let distinct_source = format!(
+                        "#[cfg(unix)] pub fn {name}() {{}}\n\
+                         #[cfg(has_custom)] pub fn {name}() {{}}\n"
+                    );
+                    let distinct = library(&distinct_source);
+                    let first_end = distinct_source
+                        .find('\n')
+                        .expect("the first generated declaration must end");
+                    let second_start = first_end.wrapping_add(1);
+                    let second_end = distinct_source.len().wrapping_sub(1);
+                    let distinct_error = distinct
+                        .resolve(&queries(&[&name]))
+                        .expect_err("distinct viable definitions must refuse");
+
+                    let mut duplicate = library(&format!("pub fn {name}() {{}}\n"));
+                    let (key, definition) = duplicate
+                        .functions
+                        .iter()
                         .next()
-                        .expect("one exact target must remain")
-                        .key()
-                        .target
-                        .name
-                        .text()
-                        .to_owned()
-                });
-                let ambiguous = current
-                    .resolve(&queries(&[&name]))
-                    .expect_err("the generated short query must remain ambiguous");
-                let mismatch = current
-                    .resolve(&queries(&[&mismatch_query]))
-                    .expect_err("the generated target mismatch must refuse");
-                let missing = current
-                    .resolve(&queries(&[&absent]))
-                    .expect_err("the generated short absence must refuse");
-                let qualified_missing = current
-                    .resolve(&queries(&[&qualified_absent]))
-                    .expect_err("the generated qualified absence must refuse");
+                        .and_then(|(key, definitions)| {
+                            definitions
+                                .first()
+                                .map(|definition| (key.clone(), definition.clone()))
+                        })
+                        .expect("one generated definition must exist");
+                    duplicate
+                        .functions
+                        .get_mut(&key)
+                        .expect("the generated identity group must exist")
+                        .push(definition.clone());
+                    let duplicate_error = duplicate
+                        .resolve(&queries(&[&name]))
+                        .expect_err("duplicate viable definitions must refuse");
 
-                prop_assert_eq!(exact, Ok("tool".to_owned()));
-                prop_assert_eq!(
-                    ambiguous,
-                    Error::AmbiguousQuery {
+                    prop_assert_eq!(
+                        distinct_error,
+                        Error::AmbiguousQuery {
+                            query: name.clone(),
+                            candidates: vec![
+                                format!(
+                                    "alpha/lib:alpha/{name} [src/lib.rs:0..{first_end}]"
+                                ),
+                                format!(
+                                    "alpha/lib:alpha/{name} \
+                                     [src/lib.rs:{second_start}..{second_end}]"
+                                ),
+                            ],
+                        }
+                    );
+                    prop_assert_eq!(
+                        duplicate_error,
+                        Error::AmbiguousQuery {
+                            query: name,
+                            candidates: vec![format!(
+                                "alpha/lib:alpha/{} [{}:{}]",
+                                definition.id.key.name,
+                                definition.id.file,
+                                definition.id.span,
+                            )],
+                        }
+                    );
+                }
+
+                #[test]
+                fn generated_unavailable_and_empty_identity_groups_refuse(
+                    name in "function_[a-z][a-z0-9_]{0,15}",
+                ) {
+                    let inactive_source = format!(
+                        "#[cfg(feature = \"extra\")] pub fn {name}() {{}}\n"
+                    );
+                    let inactive = library(&inactive_source);
+                    let unavailable_definition = inactive
+                        .functions
+                        .values()
+                        .next()
+                        .and_then(|definitions| definitions.first())
+                        .expect("one inactive definition must exist");
+                    let expected_unavailable = Error::UnavailableQuery {
                         query: name.clone(),
-                        candidates: vec![
-                            format!("alpha/lib:alpha/{name}"),
-                            format!("alpha/bin:tool/{name}"),
-                        ],
-                    }
-                );
-                prop_assert_eq!(
-                    mismatch,
-                    Error::TargetMismatchQuery {
-                        query: mismatch_query,
-                        candidates: vec![
-                            format!("alpha/lib:alpha/{name}"),
-                            format!("alpha/bin:tool/{name}"),
-                        ],
-                    }
-                );
-                prop_assert_eq!(missing, Error::MissingQuery { query: absent });
-                prop_assert_eq!(
-                    qualified_missing,
-                    Error::MissingQuery {
-                        query: qualified_absent
-                    }
-                );
-            }
+                        function: format!("alpha/lib:alpha/{name}"),
+                        activity: unavailable_definition.activity.clone(),
+                    };
 
-            #[test]
-            fn generated_same_identity_ambiguity_deduplicates_only_equal_locations(
-                name in "function_[a-z][a-z0-9_]{0,15}",
-            ) {
-                let distinct_source = format!(
-                    "#[cfg(unix)] pub fn {name}() {{}}\n\
-                     #[cfg(has_custom)] pub fn {name}() {{}}\n"
-                );
-                let distinct = library(&distinct_source);
-                let first_end = distinct_source
-                    .find('\n')
-                    .expect("the first generated declaration must end");
-                let second_start = first_end.wrapping_add(1);
-                let second_end = distinct_source.len().wrapping_sub(1);
-                let distinct_error = distinct
-                    .resolve(&queries(&[&name]))
-                    .expect_err("distinct viable definitions must refuse");
+                    let unavailable = inactive
+                        .resolve(&queries(&[&name]))
+                        .expect_err("the generated inactive definition must refuse");
 
-                let mut duplicate = library(&format!("pub fn {name}() {{}}\n"));
-                let (key, definition) = duplicate
-                    .functions
-                    .iter()
-                    .next()
-                    .and_then(|(key, definitions)| {
-                        definitions
-                            .first()
-                            .map(|definition| (key.clone(), definition.clone()))
-                    })
-                    .expect("one generated definition must exist");
-                duplicate
-                    .functions
-                    .get_mut(&key)
-                    .expect("the generated identity group must exist")
-                    .push(definition.clone());
-                let duplicate_error = duplicate
-                    .resolve(&queries(&[&name]))
-                    .expect_err("duplicate viable definitions must refuse");
+                    let mut empty = library(&format!("pub fn {name}() {{}}\n"));
+                    let key = empty
+                        .functions
+                        .keys()
+                        .next()
+                        .expect("one generated identity must exist")
+                        .clone();
+                    empty.functions.insert(key, Vec::new());
+                    let empty_error = empty
+                        .resolve(&queries(&[&name]))
+                        .expect_err("the empty generated identity group must refuse");
 
-                prop_assert_eq!(
-                    distinct_error,
-                    Error::AmbiguousQuery {
-                        query: name.clone(),
-                        candidates: vec![
-                            format!(
-                                "alpha/lib:alpha/{name} [src/lib.rs:0..{first_end}]"
-                            ),
-                            format!(
-                                "alpha/lib:alpha/{name} \
-                                 [src/lib.rs:{second_start}..{second_end}]"
-                            ),
-                        ],
-                    }
-                );
-                prop_assert_eq!(
-                    duplicate_error,
-                    Error::AmbiguousQuery {
-                        query: name,
-                        candidates: vec![format!(
-                            "alpha/lib:alpha/{} [{}:{}]",
-                            definition.id.key.name,
-                            definition.id.file,
-                            definition.id.span,
-                        )],
-                    }
-                );
-            }
-
-            #[test]
-            fn generated_unavailable_and_empty_identity_groups_refuse(
-                name in "function_[a-z][a-z0-9_]{0,15}",
-            ) {
-                let inactive_source = format!(
-                    "#[cfg(feature = \"extra\")] pub fn {name}() {{}}\n"
-                );
-                let inactive = library(&inactive_source);
-                let unavailable_definition = inactive
-                    .functions
-                    .values()
-                    .next()
-                    .and_then(|definitions| definitions.first())
-                    .expect("one inactive definition must exist");
-                let expected_unavailable = Error::UnavailableQuery {
-                    query: name.clone(),
-                    function: format!("alpha/lib:alpha/{name}"),
-                    activity: unavailable_definition.activity.clone(),
-                };
-
-                let unavailable = inactive
-                    .resolve(&queries(&[&name]))
-                    .expect_err("the generated inactive definition must refuse");
-
-                let mut empty = library(&format!("pub fn {name}() {{}}\n"));
-                let key = empty
-                    .functions
-                    .keys()
-                    .next()
-                    .expect("one generated identity must exist")
-                    .clone();
-                empty.functions.insert(key, Vec::new());
-                let empty_error = empty
-                    .resolve(&queries(&[&name]))
-                    .expect_err("the empty generated identity group must refuse");
-
-                prop_assert_eq!(unavailable, expected_unavailable);
-                prop_assert_eq!(empty_error, Error::MissingQuery { query: name });
+                    prop_assert_eq!(unavailable, expected_unavailable);
+                    prop_assert_eq!(empty_error, Error::MissingQuery { query: name });
+                }
             }
         }
     }
