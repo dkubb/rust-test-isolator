@@ -912,6 +912,76 @@ mod tests {
                 );
             }
         }
+
+        mod into_source_projection {
+            use super::super::*;
+
+            #[test]
+            fn separates_a_direct_current_projection() {
+                let acquisition = AcquiredSource::unobserved(
+                    path("src/lib.rs"),
+                    Some("pub fn value() {}".to_owned()),
+                );
+                let projection = acquisition.refused(Error::MissingSource {
+                    path: path("src/missing.rs"),
+                });
+                let error = Error::SourceProjection {
+                    source: Box::new(projection.clone()),
+                };
+
+                let result = error.into_source_projection();
+
+                assert_eq!(result, Ok(projection));
+            }
+
+            #[test]
+            fn lifts_a_nested_cargo_projection() {
+                let acquisition = AcquiredSource::unobserved(
+                    path("src/lib.rs"),
+                    Some("pub fn value() {}".to_owned()),
+                );
+                let cause = CargoError::ModuleGraph {
+                    target: "alpha:lib:alpha".to_owned(),
+                    detail: "module refused".to_owned(),
+                };
+                let error = Error::Location {
+                    source: Box::new(CargoError::SourceProjection {
+                        source: Box::new(acquisition.clone().refused(cause.clone())),
+                    }),
+                };
+                let expected = acquisition.refused(Error::Location {
+                    source: Box::new(cause),
+                });
+
+                let result = error.into_source_projection();
+
+                assert_eq!(result, Ok(expected));
+            }
+
+            #[test]
+            fn preserves_an_ordinary_location_refusal() {
+                let error = location_refusal();
+
+                let result = error.clone().into_source_projection();
+
+                assert_eq!(result, Err(error));
+            }
+
+            #[test]
+            fn preserves_every_ordinary_non_location_refusal() {
+                let mut errors = vec![source_read_refusal("read refused"), spans_refusal()];
+                errors.extend(leaf_refusals());
+
+                let results = errors
+                    .iter()
+                    .cloned()
+                    .map(Error::into_source_projection)
+                    .collect::<Vec<_>>();
+                let expected = errors.into_iter().map(Err).collect::<Vec<_>>();
+
+                assert_eq!(results, expected);
+            }
+        }
     }
 
     mod fmt {
@@ -1017,76 +1087,6 @@ mod tests {
                     None,
                 ]
             );
-        }
-    }
-
-    mod into_source_projection {
-        use super::*;
-
-        #[test]
-        fn separates_a_direct_current_projection() {
-            let acquisition = AcquiredSource::unobserved(
-                path("src/lib.rs"),
-                Some("pub fn value() {}".to_owned()),
-            );
-            let projection = acquisition.refused(Error::MissingSource {
-                path: path("src/missing.rs"),
-            });
-            let error = Error::SourceProjection {
-                source: Box::new(projection.clone()),
-            };
-
-            let result = error.into_source_projection();
-
-            assert_eq!(result, Ok(projection));
-        }
-
-        #[test]
-        fn lifts_a_nested_cargo_projection() {
-            let acquisition = AcquiredSource::unobserved(
-                path("src/lib.rs"),
-                Some("pub fn value() {}".to_owned()),
-            );
-            let cause = CargoError::ModuleGraph {
-                target: "alpha:lib:alpha".to_owned(),
-                detail: "module refused".to_owned(),
-            };
-            let error = Error::Location {
-                source: Box::new(CargoError::SourceProjection {
-                    source: Box::new(acquisition.clone().refused(cause.clone())),
-                }),
-            };
-            let expected = acquisition.refused(Error::Location {
-                source: Box::new(cause),
-            });
-
-            let result = error.into_source_projection();
-
-            assert_eq!(result, Ok(expected));
-        }
-
-        #[test]
-        fn preserves_an_ordinary_location_refusal() {
-            let error = location_refusal();
-
-            let result = error.clone().into_source_projection();
-
-            assert_eq!(result, Err(error));
-        }
-
-        #[test]
-        fn preserves_every_ordinary_non_location_refusal() {
-            let mut errors = vec![source_read_refusal("read refused"), spans_refusal()];
-            errors.extend(leaf_refusals());
-
-            let results = errors
-                .iter()
-                .cloned()
-                .map(Error::into_source_projection)
-                .collect::<Vec<_>>();
-            let expected = errors.into_iter().map(Err).collect::<Vec<_>>();
-
-            assert_eq!(results, expected);
         }
     }
 
@@ -1992,6 +1992,29 @@ mod proptests {
                 }
             }
         }
+
+        mod into_source_projection {
+            use super::super::{Error, ErrorShape, error_shapes};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn separates_only_generated_source_projections(shapes in error_shapes()) {
+                    let expected = shapes
+                        .iter()
+                        .map(ErrorShape::expected_projection)
+                        .collect::<Vec<_>>();
+
+                    let results = shapes
+                        .iter()
+                        .map(ErrorShape::error)
+                        .map(Error::into_source_projection)
+                        .collect::<Vec<_>>();
+
+                    prop_assert_eq!(results, expected);
+                }
+            }
+        }
     }
 
     mod fmt {
@@ -2034,29 +2057,6 @@ mod proptests {
                     .collect::<Vec<_>>();
 
                 prop_assert_eq!(sources, expected);
-            }
-        }
-    }
-
-    mod into_source_projection {
-        use super::{Error, ErrorShape, error_shapes};
-        use proptest::prelude::*;
-
-        proptest! {
-            #[test]
-            fn separates_only_generated_source_projections(shapes in error_shapes()) {
-                let expected = shapes
-                    .iter()
-                    .map(ErrorShape::expected_projection)
-                    .collect::<Vec<_>>();
-
-                let results = shapes
-                    .iter()
-                    .map(ErrorShape::error)
-                    .map(Error::into_source_projection)
-                    .collect::<Vec<_>>();
-
-                prop_assert_eq!(results, expected);
             }
         }
     }
