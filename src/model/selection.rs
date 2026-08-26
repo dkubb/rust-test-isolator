@@ -779,32 +779,6 @@ mod tests {
         }
     }
 
-    mod fmt {
-        use super::every_error;
-
-        #[test]
-        fn renders_every_closed_refusal_exactly() {
-            let errors = every_error();
-
-            let rendered = errors.iter().map(ToString::to_string).collect::<Vec<_>>();
-
-            assert_eq!(
-                rendered,
-                [
-                    "a Git selector or at least one function query is required",
-                    "function query must not be empty",
-                    "function query is 5 bytes; the limit is 4",
-                    "function query count 3 exceeds the limit 2",
-                    "function query is malformed: unsupported form",
-                    "function query identifier is unusable: identifier is malformed: \
-                     an identifier does not start with a digit",
-                    "Git selector is unusable: selector \"main...HEAD\" is unsupported: \
-                     three-dot ranges are outside the initial selector language",
-                ]
-            );
-        }
-    }
-
     mod error {
         #[expect(
             clippy::module_inception,
@@ -848,6 +822,36 @@ mod tests {
                     ),
                 ]
             );
+                    }
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::every_error;
+
+                    #[test]
+                    fn renders_every_closed_refusal_exactly() {
+                        let errors = every_error();
+
+                        let rendered = errors.iter().map(ToString::to_string).collect::<Vec<_>>();
+
+                        assert_eq!(
+                            rendered,
+                            [
+                                "a Git selector or at least one function query is required",
+                                "function query must not be empty",
+                                "function query is 5 bytes; the limit is 4",
+                                "function query count 3 exceeds the limit 2",
+                                "function query is malformed: unsupported form",
+                                "function query identifier is unusable: identifier is malformed: \
+                                 an identifier does not start with a digit",
+                                "Git selector is unusable: selector \"main...HEAD\" is unsupported: \
+                                 three-dot ranges are outside the initial selector language",
+                            ]
+                        );
                     }
                 }
             }
@@ -1359,21 +1363,6 @@ mod proptests {
         ]
     }
 
-    mod fmt {
-        use super::*;
-
-        proptest! {
-            #[test]
-            fn renders_every_generated_closed_shape_exactly(
-                (error, expected, _source) in error_case(),
-            ) {
-                let actual = error.to_string();
-
-                prop_assert_eq!(actual, expected);
-            }
-        }
-    }
-
     mod error {
         #[expect(
             clippy::module_inception,
@@ -1395,6 +1384,25 @@ mod proptests {
                             (error, _rendered, expected) in error_case(),
                         ) {
                             let actual = error.source().map(ToString::to_string);
+
+                            prop_assert_eq!(actual, expected);
+                        }
+                    }
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_every_generated_closed_shape_exactly(
+                            (error, expected, _source) in error_case(),
+                        ) {
+                            let actual = error.to_string();
 
                             prop_assert_eq!(actual, expected);
                         }
