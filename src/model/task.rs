@@ -2607,26 +2607,28 @@ mod tests {
         }
     }
 
-    /// The `AggregateVerdict::name` contract.
-    pub(super) mod verdict_name {
-        use crate::model::task::AggregateVerdict;
+    pub(super) mod aggregate_verdict {
+        /// The `AggregateVerdict::name` contract.
+        pub(in crate::model::task) mod verdict_name {
+            use crate::model::task::AggregateVerdict;
 
-        pub(in crate::model::task) fn exercise() {
-            assert_eq!(
-                [
-                    AggregateVerdict::EmptySelection,
-                    AggregateVerdict::NotApplicable,
-                    AggregateVerdict::Passed,
-                    AggregateVerdict::Failed,
-                ]
-                .map(AggregateVerdict::verdict_name),
-                ["empty_selection", "not_applicable", "passed", "failed"]
-            );
-        }
+            pub(in crate::model::task) fn exercise() {
+                assert_eq!(
+                    [
+                        AggregateVerdict::EmptySelection,
+                        AggregateVerdict::NotApplicable,
+                        AggregateVerdict::Passed,
+                        AggregateVerdict::Failed,
+                    ]
+                    .map(AggregateVerdict::verdict_name),
+                    ["empty_selection", "not_applicable", "passed", "failed"]
+                );
+            }
 
-        #[test]
-        fn names_every_aggregate_verdict() {
-            exercise();
+            #[test]
+            fn names_every_aggregate_verdict() {
+                exercise();
+            }
         }
     }
 
@@ -3907,14 +3909,16 @@ mod proptests {
         }
     }
 
-    mod verdict_name {
-        use crate::model::task::tests::verdict_name::exercise;
-        use proptest::prelude::*;
+    mod aggregate_verdict {
+        mod verdict_name {
+            use crate::model::task::tests::aggregate_verdict::verdict_name::exercise;
+            use proptest::prelude::*;
 
-        proptest! {
+            proptest! {
             #[test]
             fn names_every_verdict_for_every_generated_rotation(_rotate in any::<bool>()) {
                 exercise();
+            }
             }
         }
     }
