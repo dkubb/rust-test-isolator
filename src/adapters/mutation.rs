@@ -6670,30 +6670,30 @@ mod tests {
                 exercise(false);
             }
         }
-    }
 
-    pub(super) mod global_regex {
-        use super::{empty_attributed, selection};
-        use crate::adapters::mutation::{Selection, SelectionProof};
+        pub(in crate::adapters::mutation) mod global_regex {
+            use super::super::{empty_attributed, selection};
+            use crate::adapters::mutation::{Selection, SelectionProof};
 
-        pub(in crate::adapters::mutation) fn exercise(reverse: bool) {
-            let exact = selection();
-            let empty = Selection {
-                attributed: empty_attributed(),
-                proof: SelectionProof::Empty,
-            };
-            let mut cases = [(&exact, true), (&empty, false)];
-            if reverse {
-                cases.reverse();
+            pub(in crate::adapters::mutation) fn exercise(reverse: bool) {
+                let exact = selection();
+                let empty = Selection {
+                    attributed: empty_attributed(),
+                    proof: SelectionProof::Empty,
+                };
+                let mut cases = [(&exact, true), (&empty, false)];
+                if reverse {
+                    cases.reverse();
+                }
+                for (selection, expected) in cases {
+                    assert_eq!(selection.global_regex().is_some(), expected);
+                }
             }
-            for (selection, expected) in cases {
-                assert_eq!(selection.global_regex().is_some(), expected);
-            }
-        }
 
-        #[test]
-        fn distinguishes_exact_and_empty_global_regexes() {
-            exercise(false);
+            #[test]
+            fn distinguishes_exact_and_empty_global_regexes() {
+                exercise(false);
+            }
         }
     }
 
@@ -10924,16 +10924,16 @@ mod proptests {
                 }
             }
         }
-    }
 
-    mod global_regex {
-        use crate::adapters::mutation::tests::global_regex::exercise;
-        use proptest::prelude::*;
+        mod global_regex {
+            use crate::adapters::mutation::tests::selection::global_regex::exercise;
+            use proptest::prelude::*;
 
-        proptest! {
-            #[test]
-            fn distinguishes_every_regex_shape_in_every_generated_order(reverse in any::<bool>()) {
-                exercise(reverse);
+            proptest! {
+                #[test]
+                fn distinguishes_every_regex_shape_in_every_generated_order(reverse in any::<bool>()) {
+                    exercise(reverse);
+                }
             }
         }
     }
