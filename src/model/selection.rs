@@ -1068,90 +1068,92 @@ mod tests {
         }
     }
 
-    mod parse_queries {
-        use super::{
-            Error, FunctionQueries, MAX_FUNCTION_QUERIES, MAX_FUNCTION_QUERY_TOTAL_BYTES,
-            reported_byte_limit, reported_query_limit, reported_size,
-        };
+    mod function_queries {
+        mod parse_queries {
+            use super::super::{
+                Error, FunctionQueries, MAX_FUNCTION_QUERIES, MAX_FUNCTION_QUERY_TOTAL_BYTES,
+                reported_byte_limit, reported_query_limit, reported_size,
+            };
 
-        #[test]
-        fn requires_at_least_one_query() {
-            assert_eq!(
-                FunctionQueries::parse_queries(&[]),
-                Err(Error::Empty {
-                    domain: "function queries"
-                })
-            );
-        }
+            #[test]
+            fn requires_at_least_one_query() {
+                assert_eq!(
+                    FunctionQueries::parse_queries(&[]),
+                    Err(Error::Empty {
+                        domain: "function queries"
+                    })
+                );
+            }
 
-        #[test]
-        fn sorts_and_deduplicates_exact_spellings() {
-            let texts = vec![
-                "zeta::run".to_owned(),
-                "alpha::run".to_owned(),
-                "zeta::run".to_owned(),
-            ];
+            #[test]
+            fn sorts_and_deduplicates_exact_spellings() {
+                let texts = vec![
+                    "zeta::run".to_owned(),
+                    "alpha::run".to_owned(),
+                    "zeta::run".to_owned(),
+                ];
 
-            let queries = FunctionQueries::parse_queries(&texts)
-                .expect("a non-empty exact query set must parse");
-            let observed: Vec<&str> = queries
-                .queries()
-                .iter()
-                .map(super::FunctionQuery::original)
-                .collect();
+                let queries = FunctionQueries::parse_queries(&texts)
+                    .expect("a non-empty exact query set must parse");
+                let observed: Vec<&str> = queries
+                    .queries()
+                    .iter()
+                    .map(super::super::FunctionQuery::original)
+                    .collect();
 
-            assert_eq!(observed, ["alpha::run", "zeta::run"]);
-        }
+                assert_eq!(observed, ["alpha::run", "zeta::run"]);
+            }
 
-        #[test]
-        fn refuses_one_invalid_member() {
-            let texts = vec!["alpha::run".to_owned(), "alpha::*".to_owned()];
+            #[test]
+            fn refuses_one_invalid_member() {
+                let texts = vec!["alpha::run".to_owned(), "alpha::*".to_owned()];
 
-            let _error = FunctionQueries::parse_queries(&texts)
-                .expect_err("one invalid query must refuse the complete set");
-        }
+                let _error = FunctionQueries::parse_queries(&texts)
+                    .expect_err("one invalid query must refuse the complete set");
+            }
 
-        #[test]
-        fn accepts_the_count_ceiling_and_refuses_one_more_query() {
-            let accepted = vec!["module::run".to_owned(); MAX_FUNCTION_QUERIES];
-            let refused = vec!["module::run".to_owned(); MAX_FUNCTION_QUERIES + 1];
+            #[test]
+            fn accepts_the_count_ceiling_and_refuses_one_more_query() {
+                let accepted = vec!["module::run".to_owned(); MAX_FUNCTION_QUERIES];
+                let refused = vec!["module::run".to_owned(); MAX_FUNCTION_QUERIES + 1];
 
-            let accepted_result = FunctionQueries::parse_queries(&accepted);
-            let refused_result = FunctionQueries::parse_queries(&refused);
+                let accepted_result = FunctionQueries::parse_queries(&accepted);
+                let refused_result = FunctionQueries::parse_queries(&refused);
 
-            assert_eq!(
-                accepted_result.err(),
-                None,
-                "the query-count ceiling must parse"
-            );
-            assert_eq!(
-                refused_result,
-                Err(Error::TooMany {
-                    limit: reported_query_limit(MAX_FUNCTION_QUERIES),
-                    count: reported_size(MAX_FUNCTION_QUERIES + 1),
-                }),
-                "the first query above the count ceiling must refuse"
-            );
-        }
+                assert_eq!(
+                    accepted_result.err(),
+                    None,
+                    "the query-count ceiling must parse"
+                );
+                assert_eq!(
+                    refused_result,
+                    Err(Error::TooMany {
+                        limit: reported_query_limit(MAX_FUNCTION_QUERIES),
+                        count: reported_size(MAX_FUNCTION_QUERIES + 1),
+                    }),
+                    "the first query above the count ceiling must refuse"
+                );
+            }
 
-        #[test]
-        fn refuses_a_valid_query_list_above_the_total_byte_ceiling() {
-            let component = "a".repeat(255);
-            let query = format!("module::{component}");
-            let texts = vec![query; MAX_FUNCTION_QUERIES];
-            let length = texts.iter().map(String::len).sum();
+            #[test]
+            fn refuses_a_valid_query_list_above_the_total_byte_ceiling() {
+                let component = "a".repeat(255);
+                let query = format!("module::{component}");
+                let texts = vec![query; MAX_FUNCTION_QUERIES];
+                let length = texts.iter().map(String::len).sum();
 
-            let result = FunctionQueries::parse_queries(&texts);
+                let result = FunctionQueries::parse_queries(&texts);
 
-            assert_eq!(
-                result,
-                Err(Error::TooLong {
-                    domain: "function queries",
-                    limit: reported_byte_limit(MAX_FUNCTION_QUERY_TOTAL_BYTES),
-                    length: reported_size(length),
-                }),
-                "a valid query list above the total-byte ceiling must refuse"
-            );
+                assert_eq!(
+                    result,
+                    Err(Error::TooLong {
+                        domain: "function queries",
+                        limit: reported_byte_limit(MAX_FUNCTION_QUERY_TOTAL_BYTES),
+                        length: reported_size(length),
+                    }),
+                    "a valid query list above the total-byte ceiling must refuse"
+                );
+            }
         }
     }
 
@@ -1728,101 +1730,103 @@ mod proptests {
         }
     }
 
-    mod parse_queries {
-        use super::*;
-        use alloc::collections::BTreeSet;
+    mod function_queries {
+        mod parse_queries {
+            use super::super::*;
+            use alloc::collections::BTreeSet;
 
-        proptest! {
-            #[test]
-            fn canonicalizes_every_generated_order_and_duplicate(
-                left_name in "[a-z][a-z0-9_]{0,15}",
-                right_name in "[a-z][a-z0-9_]{0,15}",
-            ) {
-                let left = format!("module::{left_name}");
-                let right = format!("module::{right_name}");
-                let first_texts = vec![left.clone(), right.clone(), left.clone()];
-                let second_texts = vec![right, left];
+            proptest! {
+                #[test]
+                fn canonicalizes_every_generated_order_and_duplicate(
+                    left_name in "[a-z][a-z0-9_]{0,15}",
+                    right_name in "[a-z][a-z0-9_]{0,15}",
+                ) {
+                    let left = format!("module::{left_name}");
+                    let right = format!("module::{right_name}");
+                    let first_texts = vec![left.clone(), right.clone(), left.clone()];
+                    let second_texts = vec![right, left];
 
-                let first_queries = FunctionQueries::parse_queries(&first_texts)
-                    .expect("the first generated query set must parse");
-                let second_queries = FunctionQueries::parse_queries(&second_texts)
-                    .expect("the second generated query set must parse");
+                    let first_queries = FunctionQueries::parse_queries(&first_texts)
+                        .expect("the first generated query set must parse");
+                    let second_queries = FunctionQueries::parse_queries(&second_texts)
+                        .expect("the second generated query set must parse");
 
-                prop_assert_eq!(first_queries, second_queries);
-            }
+                    prop_assert_eq!(first_queries, second_queries);
+                }
 
-            #[test]
-            fn refuses_every_count_above_the_ceiling(extra in MIN_OVERFLOW..=32) {
-                let count = super::super::MAX_FUNCTION_QUERIES.wrapping_add(extra);
-                let texts = vec!["module::run".to_owned(); count];
+                #[test]
+                fn refuses_every_count_above_the_ceiling(extra in MIN_OVERFLOW..=32) {
+                    let count = super::super::super::MAX_FUNCTION_QUERIES.wrapping_add(extra);
+                    let texts = vec!["module::run".to_owned(); count];
 
-                let result = FunctionQueries::parse_queries(&texts);
+                    let result = FunctionQueries::parse_queries(&texts);
 
-                prop_assert_eq!(
-                    result,
-                    Err(Error::TooMany {
-                        limit: reported_query_limit(super::super::MAX_FUNCTION_QUERIES),
-                        count: reported_size(count),
-                    })
-                );
-            }
+                    prop_assert_eq!(
+                        result,
+                        Err(Error::TooMany {
+                            limit: reported_query_limit(super::super::super::MAX_FUNCTION_QUERIES),
+                            count: reported_size(count),
+                        })
+                    );
+                }
 
-            #[test]
-            fn accepts_every_generated_nonempty_set(
-                texts in collection::vec("[a-z][a-z0-9_]{0,15}", 1..=8),
-            ) {
-                let qualified = texts
-                    .iter()
-                    .map(|name| format!("module::{name}"))
-                    .collect::<Vec<_>>();
-                let expected = qualified
-                    .iter()
-                    .cloned()
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect::<Vec<_>>();
+                #[test]
+                fn accepts_every_generated_nonempty_set(
+                    texts in collection::vec("[a-z][a-z0-9_]{0,15}", 1..=8),
+                ) {
+                    let qualified = texts
+                        .iter()
+                        .map(|name| format!("module::{name}"))
+                        .collect::<Vec<_>>();
+                    let expected = qualified
+                        .iter()
+                        .cloned()
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect::<Vec<_>>();
 
-                let result = FunctionQueries::parse_queries(&qualified);
+                    let result = FunctionQueries::parse_queries(&qualified);
 
-                let queries = result.expect("a generated non-empty exact set must parse");
-                let actual = queries
-                    .queries()
-                    .iter()
-                    .map(|query| query.original().to_owned())
-                    .collect::<Vec<_>>();
-                prop_assert_eq!(actual, expected);
-            }
+                    let queries = result.expect("a generated non-empty exact set must parse");
+                    let actual = queries
+                        .queries()
+                        .iter()
+                        .map(|query| query.original().to_owned())
+                        .collect::<Vec<_>>();
+                    prop_assert_eq!(actual, expected);
+                }
 
-            #[test]
-            fn refuses_the_empty_set(texts in Just(Vec::<String>::new())) {
-                let result = FunctionQueries::parse_queries(&texts);
+                #[test]
+                fn refuses_the_empty_set(texts in Just(Vec::<String>::new())) {
+                    let result = FunctionQueries::parse_queries(&texts);
 
-                prop_assert_eq!(
-                    result,
-                    Err(Error::Empty {
-                        domain: "function queries",
-                    })
-                );
-            }
+                    prop_assert_eq!(
+                        result,
+                        Err(Error::Empty {
+                            domain: "function queries",
+                        })
+                    );
+                }
 
-            #[test]
-            fn retains_every_generated_invalid_member_refusal(
-                name in "[a-z][a-z0-9_]{0,15}",
-            ) {
-                let texts = vec!["module::valid".to_owned(), format!("module::{name}*")];
+                #[test]
+                fn retains_every_generated_invalid_member_refusal(
+                    name in "[a-z][a-z0-9_]{0,15}",
+                ) {
+                    let texts = vec!["module::valid".to_owned(), format!("module::{name}*")];
 
-                let result = FunctionQueries::parse_queries(&texts);
+                    let result = FunctionQueries::parse_queries(&texts);
 
-                prop_assert_eq!(
-                    result,
-                    Err(Error::Identity {
-                        component: "identifier",
-                        source: FunctionError::Malformed {
-                            domain: "identifier",
-                            detail: "character '*' is not allowed in an identifier".to_owned(),
-                        },
-                    })
-                );
+                    prop_assert_eq!(
+                        result,
+                        Err(Error::Identity {
+                            component: "identifier",
+                            source: FunctionError::Malformed {
+                                domain: "identifier",
+                                detail: "character '*' is not allowed in an identifier".to_owned(),
+                            },
+                        })
+                    );
+                }
             }
         }
     }
