@@ -1578,51 +1578,6 @@ mod tests {
         }
     }
 
-    /// The `Dispatch::head` contract.
-    mod head {
-        use super::{commit_tree, object_id, range_dispatch};
-        use crate::model::selector::Dispatch;
-
-        #[test]
-        fn the_pending_checkout_rule_anchors_at_the_recorded_head() {
-            let dispatch = Dispatch::PendingCheckout {
-                head: commit_tree('b'),
-                checkout: object_id('c'),
-            };
-            assert_eq!(dispatch.head(), commit_tree('b'));
-        }
-
-        #[test]
-        fn the_first_parent_rule_anchors_at_the_recorded_head() {
-            let dispatch = Dispatch::FirstParent {
-                parent: commit_tree('a'),
-                head: commit_tree('b'),
-            };
-            assert_eq!(dispatch.head(), commit_tree('b'));
-        }
-
-        #[test]
-        fn the_root_rule_anchors_at_the_recorded_head() {
-            let dispatch = Dispatch::Root {
-                head: commit_tree('b'),
-            };
-            assert_eq!(dispatch.head(), commit_tree('b'));
-        }
-
-        #[test]
-        fn the_empty_tree_range_anchors_at_the_recorded_head() {
-            let dispatch = Dispatch::EmptyTreeRange {
-                head: commit_tree('b'),
-            };
-            assert_eq!(dispatch.head(), commit_tree('b'));
-        }
-
-        #[test]
-        fn the_range_rule_anchors_at_the_recorded_head() {
-            assert_eq!(range_dispatch().head(), commit_tree('b'));
-        }
-    }
-
     mod dispatch {
         /// The `Dispatch::dispatch_name` contract.
         mod dispatch_name {
@@ -1756,6 +1711,51 @@ mod tests {
                         AfterSnapshot::Commit(commit_tree('b'))
                     );
                 }
+            }
+        }
+
+        /// The `Dispatch::head` contract.
+        mod head {
+            use super::super::{commit_tree, object_id, range_dispatch};
+            use crate::model::selector::Dispatch;
+
+            #[test]
+            fn the_pending_checkout_rule_anchors_at_the_recorded_head() {
+                let dispatch = Dispatch::PendingCheckout {
+                    head: commit_tree('b'),
+                    checkout: object_id('c'),
+                };
+                assert_eq!(dispatch.head(), commit_tree('b'));
+            }
+
+            #[test]
+            fn the_first_parent_rule_anchors_at_the_recorded_head() {
+                let dispatch = Dispatch::FirstParent {
+                    parent: commit_tree('a'),
+                    head: commit_tree('b'),
+                };
+                assert_eq!(dispatch.head(), commit_tree('b'));
+            }
+
+            #[test]
+            fn the_root_rule_anchors_at_the_recorded_head() {
+                let dispatch = Dispatch::Root {
+                    head: commit_tree('b'),
+                };
+                assert_eq!(dispatch.head(), commit_tree('b'));
+            }
+
+            #[test]
+            fn the_empty_tree_range_anchors_at_the_recorded_head() {
+                let dispatch = Dispatch::EmptyTreeRange {
+                    head: commit_tree('b'),
+                };
+                assert_eq!(dispatch.head(), commit_tree('b'));
+            }
+
+            #[test]
+            fn the_range_rule_anchors_at_the_recorded_head() {
+                assert_eq!(range_dispatch().head(), commit_tree('b'));
             }
         }
     }
@@ -2087,6 +2087,27 @@ mod proptests {
                 }
             }
         }
+
+        /// The `Dispatch::head` contract.
+        mod head {
+            use super::super::dispatch;
+            use crate::model::selector::Dispatch;
+            use proptest::prelude::{prop_assert_eq, proptest};
+
+            proptest! {
+                #[test]
+                fn returns_the_variant_owned_head(dispatch in dispatch()) {
+                    let expected = match dispatch {
+                        Dispatch::PendingCheckout { head, .. }
+                        | Dispatch::FirstParent { head, .. }
+                        | Dispatch::Root { head }
+                        | Dispatch::EmptyTreeRange { head }
+                        | Dispatch::Range { head, .. } => head,
+                    };
+                    prop_assert_eq!(dispatch.head(), expected);
+                }
+            }
+        }
     }
 
     /// The `Dispatch::follows` contract.
@@ -2117,27 +2138,6 @@ mod proptests {
                 );
                 let range_selector = matches!(kind, SelectorKind::BaseToHead { .. });
                 prop_assert_eq!(dispatch.follows(&kind), range_rule == range_selector);
-            }
-        }
-    }
-
-    /// The `Dispatch::head` contract.
-    mod head {
-        use super::dispatch;
-        use crate::model::selector::Dispatch;
-        use proptest::prelude::{prop_assert_eq, proptest};
-
-        proptest! {
-            #[test]
-            fn returns_the_variant_owned_head(dispatch in dispatch()) {
-                let expected = match dispatch {
-                    Dispatch::PendingCheckout { head, .. }
-                    | Dispatch::FirstParent { head, .. }
-                    | Dispatch::Root { head }
-                    | Dispatch::EmptyTreeRange { head }
-                    | Dispatch::Range { head, .. } => head,
-                };
-                prop_assert_eq!(dispatch.head(), expected);
             }
         }
     }
