@@ -1578,64 +1578,6 @@ mod tests {
         }
     }
 
-    /// The `Dispatch::before_snapshot` contract.
-    mod before_snapshot {
-        use super::{commit_tree, object_id};
-        use crate::model::selector::{Dispatch, SourceSnapshot};
-
-        #[test]
-        fn the_root_rule_starts_at_the_empty_tree() {
-            let dispatch = Dispatch::Root {
-                head: commit_tree('b'),
-            };
-            assert_eq!(dispatch.before_snapshot(), SourceSnapshot::EmptyTree);
-        }
-
-        #[test]
-        fn the_pending_checkout_rule_starts_at_head() {
-            let dispatch = Dispatch::PendingCheckout {
-                head: commit_tree('b'),
-                checkout: object_id('c'),
-            };
-            assert_eq!(
-                dispatch.before_snapshot(),
-                SourceSnapshot::Commit(commit_tree('b'))
-            );
-        }
-
-        #[test]
-        fn the_first_parent_rule_starts_at_the_parent() {
-            let dispatch = Dispatch::FirstParent {
-                parent: commit_tree('a'),
-                head: commit_tree('b'),
-            };
-            assert_eq!(
-                dispatch.before_snapshot(),
-                SourceSnapshot::Commit(commit_tree('a'))
-            );
-        }
-
-        #[test]
-        fn the_range_rule_starts_at_its_commit() {
-            let dispatch = Dispatch::Range {
-                start: commit_tree('a'),
-                head: commit_tree('b'),
-            };
-            assert_eq!(
-                dispatch.before_snapshot(),
-                SourceSnapshot::Commit(commit_tree('a'))
-            );
-        }
-
-        #[test]
-        fn the_empty_tree_range_starts_at_the_empty_tree() {
-            let dispatch = Dispatch::EmptyTreeRange {
-                head: commit_tree('b'),
-            };
-            assert_eq!(dispatch.before_snapshot(), SourceSnapshot::EmptyTree);
-        }
-    }
-
     /// The `Dispatch::after_snapshot` contract.
     mod after_snapshot {
         use super::{commit_tree, object_id, range_dispatch};
@@ -1756,6 +1698,64 @@ mod tests {
                     ],
                     ["pending-checkout", "first-parent", "root", "range", "range"]
                 );
+            }
+        }
+
+        /// The `Dispatch::before_snapshot` contract.
+        mod before_snapshot {
+            use super::super::{commit_tree, object_id};
+            use crate::model::selector::{Dispatch, SourceSnapshot};
+
+            #[test]
+            fn the_root_rule_starts_at_the_empty_tree() {
+                let dispatch = Dispatch::Root {
+                    head: commit_tree('b'),
+                };
+                assert_eq!(dispatch.before_snapshot(), SourceSnapshot::EmptyTree);
+            }
+
+            #[test]
+            fn the_pending_checkout_rule_starts_at_head() {
+                let dispatch = Dispatch::PendingCheckout {
+                    head: commit_tree('b'),
+                    checkout: object_id('c'),
+                };
+                assert_eq!(
+                    dispatch.before_snapshot(),
+                    SourceSnapshot::Commit(commit_tree('b'))
+                );
+            }
+
+            #[test]
+            fn the_first_parent_rule_starts_at_the_parent() {
+                let dispatch = Dispatch::FirstParent {
+                    parent: commit_tree('a'),
+                    head: commit_tree('b'),
+                };
+                assert_eq!(
+                    dispatch.before_snapshot(),
+                    SourceSnapshot::Commit(commit_tree('a'))
+                );
+            }
+
+            #[test]
+            fn the_range_rule_starts_at_its_commit() {
+                let dispatch = Dispatch::Range {
+                    start: commit_tree('a'),
+                    head: commit_tree('b'),
+                };
+                assert_eq!(
+                    dispatch.before_snapshot(),
+                    SourceSnapshot::Commit(commit_tree('a'))
+                );
+            }
+
+            #[test]
+            fn the_empty_tree_range_starts_at_the_empty_tree() {
+                let dispatch = Dispatch::EmptyTreeRange {
+                    head: commit_tree('b'),
+                };
+                assert_eq!(dispatch.before_snapshot(), SourceSnapshot::EmptyTree);
             }
         }
     }
@@ -2022,28 +2022,6 @@ mod proptests {
         .boxed()
     }
 
-    /// The `Dispatch::before_snapshot` contract.
-    mod before_snapshot {
-        use super::dispatch;
-        use crate::model::selector::{Dispatch, SourceSnapshot};
-        use proptest::prelude::{prop_assert_eq, proptest};
-
-        proptest! {
-            #[test]
-            fn returns_the_variant_owned_before_side(dispatch in dispatch()) {
-                let expected = match dispatch {
-                    Dispatch::PendingCheckout { head, .. } => SourceSnapshot::Commit(head),
-                    Dispatch::FirstParent { parent, .. } => SourceSnapshot::Commit(parent),
-                    Dispatch::Root { .. } | Dispatch::EmptyTreeRange { .. } => {
-                        SourceSnapshot::EmptyTree
-                    }
-                    Dispatch::Range { start, .. } => SourceSnapshot::Commit(start),
-                };
-                prop_assert_eq!(dispatch.before_snapshot(), expected);
-            }
-        }
-    }
-
     /// The `Dispatch::after_snapshot` contract.
     mod after_snapshot {
         use super::dispatch;
@@ -2085,6 +2063,28 @@ mod proptests {
                 };
                 prop_assert_eq!(dispatch.dispatch_name(), expected);
             }
+            }
+        }
+
+        /// The `Dispatch::before_snapshot` contract.
+        mod before_snapshot {
+            use super::super::dispatch;
+            use crate::model::selector::{Dispatch, SourceSnapshot};
+            use proptest::prelude::{prop_assert_eq, proptest};
+
+            proptest! {
+                #[test]
+                fn returns_the_variant_owned_before_side(dispatch in dispatch()) {
+                    let expected = match dispatch {
+                        Dispatch::PendingCheckout { head, .. } => SourceSnapshot::Commit(head),
+                        Dispatch::FirstParent { parent, .. } => SourceSnapshot::Commit(parent),
+                        Dispatch::Root { .. } | Dispatch::EmptyTreeRange { .. } => {
+                            SourceSnapshot::EmptyTree
+                        }
+                        Dispatch::Range { start, .. } => SourceSnapshot::Commit(start),
+                    };
+                    prop_assert_eq!(dispatch.before_snapshot(), expected);
+                }
             }
         }
     }
