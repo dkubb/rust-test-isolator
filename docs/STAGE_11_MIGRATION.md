@@ -13,6 +13,8 @@ Status has the following meaning:
 
 - `preserved`: every listed prefix and legacy leaf has moved to its exact owner
   namespace and passes focused coverage and mutation;
+- `partial`: the status cell names the functions whose prefixes and legacy
+  leaves are preserved; the other listed functions remain pending; and
 - `pending`: the legacy contracts have not yet been migrated.
 
 | # | Source | Owner or trait owner | Functions | Unit prefixes | Unit leaves | Property prefixes | Property leaves | Status |
@@ -30,7 +32,7 @@ Status has the following meaning:
 | 11 | `src/adapters/coverage.rs` | `Error` / `From` | `from` | 1 | 1 | 1 | 1 | preserved |
 | 12 | `src/adapters/coverage.rs` | `TaskReport` | `command`, `path` | 2 | 2 | 2 | 2 | preserved |
 | 13 | `src/adapters/mutation.rs` | `Analysis` | `terminal` | 1 | 1 | 1 | 1 | preserved |
-| 14 | `src/adapters/mutation.rs` | `Selection` | `global_proof`, `global_regex` | 2 | 2 | 2 | 2 | pending |
+| 14 | `src/adapters/mutation.rs` | `Selection` | `global_proof`, `global_regex` | 2 | 2 | 2 | 2 | partial: `global_proof` preserved |
 | 15 | `src/adapters/mutation.rs` | `TargetSelections` | `require_executor` | 1 | 1 | 1 | 1 | pending |
 | 16 | `src/adapters/mutation.rs` | `TaskReport` | `human` | 1 | 1 | 1 | 1 | pending |
 | 17 | `src/cargo.rs` | `ModuleIndex` | `from_sources` | 1 | 38 | 1 | 50 | pending |
@@ -61,11 +63,11 @@ Status has the following meaning:
 | 42 | `src/model/task.rs` | `TerminalState` | `state_name`, `terminal_coverage_claim`, `terminal_mutation_evidence` | 3 | 3 | 3 | 3 | pending |
 | 43 | `src/source/intersect.rs` | `Lines` | `byte_range` | 1 | 10 | 1 | 2 | pending |
 |  | **Mandatory total** |  |  | **66** | **269** | **62** | **143** |  |
-|  | **Preserved** |  |  | **26** | **70** | **23** | **40** |  |
-|  | **Pending** |  |  | **40** | **199** | **39** | **103** |  |
+|  | **Preserved** |  |  | **27** | **71** | **24** | **41** |  |
+|  | **Pending** |  |  | **39** | **198** | **38** | **102** |  |
 
 The mandatory total is therefore 128 prefixes and 412 legacy leaves. The
-preserved rows account for 49 prefixes and 110 legacy leaves. The former
+preserved prefixes account for 51 prefixes and 112 legacy leaves. The former
 collision row contains two distinct Rust implementations:
 
 - `impl From<process::Error> for Error`; and

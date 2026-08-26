@@ -6645,28 +6645,30 @@ mod tests {
         }
     }
 
-    pub(super) mod global_proof {
-        use super::{empty_attributed, selection};
-        use crate::adapters::mutation::{Selection, SelectionProof};
+    pub(super) mod selection {
+        pub(in crate::adapters::mutation) mod global_proof {
+            use super::super::{empty_attributed, selection};
+            use crate::adapters::mutation::{Selection, SelectionProof};
 
-        pub(in crate::adapters::mutation) fn exercise(reverse: bool) {
-            let exact = selection();
-            let empty = Selection {
-                attributed: empty_attributed(),
-                proof: SelectionProof::Empty,
-            };
-            let mut cases = [(&exact, true), (&empty, false)];
-            if reverse {
-                cases.reverse();
+            pub(in crate::adapters::mutation) fn exercise(reverse: bool) {
+                let exact = selection();
+                let empty = Selection {
+                    attributed: empty_attributed(),
+                    proof: SelectionProof::Empty,
+                };
+                let mut cases = [(&exact, true), (&empty, false)];
+                if reverse {
+                    cases.reverse();
+                }
+                for (selection, expected) in cases {
+                    assert_eq!(selection.global_proof().is_some(), expected);
+                }
             }
-            for (selection, expected) in cases {
-                assert_eq!(selection.global_proof().is_some(), expected);
-            }
-        }
 
-        #[test]
-        fn distinguishes_exact_and_empty_global_proofs() {
-            exercise(false);
+            #[test]
+            fn distinguishes_exact_and_empty_global_proofs() {
+                exercise(false);
+            }
         }
     }
 
@@ -10910,14 +10912,16 @@ fn main() {
 #[cfg(test)]
 /// Generated cargo-mutants listing contracts, grouped by public function.
 mod proptests {
-    mod global_proof {
-        use crate::adapters::mutation::tests::global_proof::exercise;
-        use proptest::prelude::*;
+    mod selection {
+        mod global_proof {
+            use crate::adapters::mutation::tests::selection::global_proof::exercise;
+            use proptest::prelude::*;
 
-        proptest! {
-            #[test]
-            fn distinguishes_every_proof_shape_in_every_generated_order(reverse in any::<bool>()) {
-                exercise(reverse);
+            proptest! {
+                #[test]
+                fn distinguishes_every_proof_shape_in_every_generated_order(reverse in any::<bool>()) {
+                    exercise(reverse);
+                }
             }
         }
     }
