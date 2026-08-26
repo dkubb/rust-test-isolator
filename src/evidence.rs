@@ -5578,20 +5578,6 @@ mod tests {
         }
     }
 
-    /// The `Run` contracts.
-    mod run {
-        /// The `Run::render` contract.
-        mod render {
-            #[test]
-            fn preserves_legacy_generic_owner_identity_and_order() {
-                super::super::assert_legacy_generic_order();
-                super::super::assert_every_owner_shape_renders("process::Error");
-                super::super::assert_every_task_scope_renders();
-                super::super::assert_composed_event_refusals_propagate();
-            }
-        }
-    }
-
     /// The `PlanlessChildStage::child_planless_stage` contract.
     mod planless_child_stage {
         mod child_planless_stage {
@@ -7130,236 +7116,246 @@ mod tests {
         }
     }
 
-    /// The `Run::render` contract.
-    pub(super) mod events {
-        use super::super::{coverage_claim, failed};
-        use super::{
-            ToolProbe, contracts, key, options, run, snapshot, snapshot_with_tools, target, task,
-        };
-        use crate::cli::Mode;
-        use crate::evidence::json::{Key, Value};
-        use crate::evidence::{Error, Event, Run, RunTermination, SchemaVersion};
-        use crate::failure::FailureClass;
-        use crate::model::contract::{Property, Unit};
-        use crate::model::digest::Digest;
-        use crate::model::function::{Identifier, PackageName};
-        use crate::model::mutation::MutationCandidate;
-        use crate::model::repository::{
-            AbsolutePath, RepositoryPath, RepositorySnapshot, ToolName, ToolVersions,
-        };
-        use crate::model::selector::Selector;
-        use crate::model::task::{
-            BranchSide, Capture, CoverageClaim, CoverageDimension, Diagnostic, ExternalCommand,
-            FailedExit, MutationApplicability, MutationEvidence, MutationFailure,
-            MutationFailureKind, MutationFailures, Observation, RunSummary, SourceLocation,
-            SourcePosition, Task, TaskFailure, TaskOutcome, TaskScope, TerminalState,
-            UncoveredItem, UncoveredItems, Withheld,
-        };
-        use core::num::{NonZeroU8, NonZeroU32, NonZeroUsize};
+    /// The `Run` contracts.
+    pub(super) mod run {
+        /// The `Run::events` contract.
+        pub(in crate::evidence) mod events {
+            use super::super::super::{coverage_claim, failed};
+            use super::super::{
+                ToolProbe, contracts, key, options, run, snapshot, snapshot_with_tools, target,
+                task,
+            };
+            use crate::cli::Mode;
+            use crate::evidence::json::{Key, Value};
+            use crate::evidence::{Error, Event, Run, RunTermination, SchemaVersion};
+            use crate::failure::FailureClass;
+            use crate::model::contract::{Property, Unit};
+            use crate::model::digest::Digest;
+            use crate::model::function::{Identifier, PackageName};
+            use crate::model::mutation::MutationCandidate;
+            use crate::model::repository::{
+                AbsolutePath, RepositoryPath, RepositorySnapshot, ToolName, ToolVersions,
+            };
+            use crate::model::selector::Selector;
+            use crate::model::task::{
+                BranchSide, Capture, CoverageClaim, CoverageDimension, Diagnostic, ExternalCommand,
+                FailedExit, MutationApplicability, MutationEvidence, MutationFailure,
+                MutationFailureKind, MutationFailures, Observation, RunSummary, SourceLocation,
+                SourcePosition, Task, TaskFailure, TaskOutcome, TaskScope, TerminalState,
+                UncoveredItem, UncoveredItems, Withheld,
+            };
+            use core::num::{NonZeroU8, NonZeroU32, NonZeroUsize};
 
-        /// Canonical JSON for the source-level union boundary.
-        const CLAIM_JSON: &str = "{\"boundary\":\"task-target-owned-source-span\",\
+            /// Canonical JSON for the source-level union boundary.
+            const CLAIM_JSON: &str = "{\"boundary\":\"task-target-owned-source-span\",\
              \"generated_function_count\":2,\"kind\":\"source-level-union\"}";
 
-        /// Renders one task with the given mode, scope, and state.
-        fn rendered_task(mode: Mode, scope: TaskScope, state: TerminalState) -> String {
-            let task = Task::new(target("double"), scope)
-                .expect("a scope naming its own target must build");
-            Run::new(
-                Selector::parse("HEAD").expect("the fixture selector must parse"),
-                options(),
-                RunSummary::from_outcomes(snapshot('a'), mode, vec![TaskOutcome { task, state }])
+            /// Renders one task with the given mode, scope, and state.
+            fn rendered_task(mode: Mode, scope: TaskScope, state: TerminalState) -> String {
+                let task = Task::new(target("double"), scope)
+                    .expect("a scope naming its own target must build");
+                Run::new(
+                    Selector::parse("HEAD").expect("the fixture selector must parse"),
+                    options(),
+                    RunSummary::from_outcomes(
+                        snapshot('a'),
+                        mode,
+                        vec![TaskOutcome { task, state }],
+                    )
                     .expect("the fixture outcome must record"),
-            )
-            .render()
-            .expect("the fixed evidence schema must compose")
-        }
+                )
+                .render()
+                .expect("the fixed evidence schema must compose")
+            }
 
-        /// An empty observation.
-        fn observation() -> Observation {
-            Observation::captured(
-                Capture::new("", 0).expect("an empty capture records"),
-                Capture::new("", 0).expect("an empty capture records"),
-            )
-        }
+            /// An empty observation.
+            fn observation() -> Observation {
+                Observation::captured(
+                    Capture::new("", 0).expect("an empty capture records"),
+                    Capture::new("", 0).expect("an empty capture records"),
+                )
+            }
 
-        /// One valid fixture location.
-        fn location(start: (u64, u64), end: (u64, u64)) -> SourceLocation {
-            SourceLocation::new(
-                SourcePosition::new(start.0, start.1).expect("the fixture start must build"),
-                SourcePosition::new(end.0, end.1).expect("the fixture end must build"),
-            )
-            .expect("the fixture location must build")
-        }
+            /// One valid fixture location.
+            fn location(start: (u64, u64), end: (u64, u64)) -> SourceLocation {
+                SourceLocation::new(
+                    SourcePosition::new(start.0, start.1).expect("the fixture start must build"),
+                    SourcePosition::new(end.0, end.1).expect("the fixture end must build"),
+                )
+                .expect("the fixture location must build")
+            }
 
-        /// One exact structured mutation candidate at the given line.
-        fn mutant(name: &str, line: u64) -> MutationCandidate {
-            MutationCandidate::new(
-                RepositoryPath::parse("alpha/src/lib.rs").expect("the path must parse"),
-                Identifier::parse("double").expect("the function must parse"),
-                location((1, 1), (9, 2)),
-                "FnValue".to_owned(),
-                location((line, 5), (line, 6)),
-                name.to_owned(),
-                PackageName::parse("alpha").expect("the package must parse"),
-                "0".to_owned(),
-                "-> u64".to_owned(),
-            )
-        }
+            /// One exact structured mutation candidate at the given line.
+            fn mutant(name: &str, line: u64) -> MutationCandidate {
+                MutationCandidate::new(
+                    RepositoryPath::parse("alpha/src/lib.rs").expect("the path must parse"),
+                    Identifier::parse("double").expect("the function must parse"),
+                    location((1, 1), (9, 2)),
+                    "FnValue".to_owned(),
+                    location((line, 5), (line, 6)),
+                    name.to_owned(),
+                    PackageName::parse("alpha").expect("the package must parse"),
+                    "0".to_owned(),
+                    "-> u64".to_owned(),
+                )
+            }
 
-        /// One coverage snapshot carrying exact stable and nightly probes.
-        fn coverage_snapshot() -> RepositorySnapshot {
-            let stable =
-                ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (stable-a1b2c3 2026-07-15)")
-                    .expect("the stable fixture probe must parse");
-            let nightly = ToolProbe::parse(
-                ToolName::RustcBranchCoverage,
-                "rustc 1.98.0-nightly (nightly-d4e5f6 2026-08-01)",
-            )
-            .expect("the nightly fixture probe must parse");
-            let tools = ToolVersions::from_probes(vec![stable, nightly])
-                .expect("the coverage fixture pins must build");
-            snapshot_with_tools('a', tools)
-        }
+            /// One coverage snapshot carrying exact stable and nightly probes.
+            fn coverage_snapshot() -> RepositorySnapshot {
+                let stable =
+                    ToolProbe::parse(ToolName::Rustc, "rustc 1.97.0 (stable-a1b2c3 2026-07-15)")
+                        .expect("the stable fixture probe must parse");
+                let nightly = ToolProbe::parse(
+                    ToolName::RustcBranchCoverage,
+                    "rustc 1.98.0-nightly (nightly-d4e5f6 2026-08-01)",
+                )
+                .expect("the nightly fixture probe must parse");
+                let tools = ToolVersions::from_probes(vec![stable, nightly])
+                    .expect("the coverage fixture pins must build");
+                snapshot_with_tools('a', tools)
+            }
 
-        /// The canonical evidence for the exact coverage probes.
-        fn coverage_tools() -> String {
-            "[{\"build\":\"(stable-a1b2c3 2026-07-15)\",\"exact\":true,\
+            /// The canonical evidence for the exact coverage probes.
+            fn coverage_tools() -> String {
+                "[{\"build\":\"(stable-a1b2c3 2026-07-15)\",\"exact\":true,\
              \"name\":\"rustc\",\"reported_name\":\"rustc\",\"version\":\"1.97.0\"},\
              {\"build\":\"(nightly-d4e5f6 2026-08-01)\",\"exact\":true,\
              \"name\":\"rustc-branch-coverage\",\"reported_name\":\"rustc\",\
              \"version\":\"1.98.0-nightly\"}]"
-                .to_owned()
-        }
+                    .to_owned()
+            }
 
-        /// One two-generated-function source-level union.
-        fn claim() -> CoverageClaim {
-            CoverageClaim::source_level_union(
-                NonZeroUsize::new(2).expect("two generated functions is positive"),
-            )
-        }
+            /// One two-generated-function source-level union.
+            fn claim() -> CoverageClaim {
+                CoverageClaim::source_level_union(
+                    NonZeroUsize::new(2).expect("two generated functions is positive"),
+                )
+            }
 
-        /// The coverage task shared by passing and failing fixtures.
-        fn coverage_task() -> Task {
-            let function = key("double");
-            Task::new(
-                target("double"),
-                TaskScope::CoverageUnit {
-                    unit: contracts::<Unit>(&function),
-                },
-            )
-            .expect("the coverage task must build")
-        }
+            /// The coverage task shared by passing and failing fixtures.
+            fn coverage_task() -> Task {
+                let function = key("double");
+                Task::new(
+                    target("double"),
+                    TaskScope::CoverageUnit {
+                        unit: contracts::<Unit>(&function),
+                    },
+                )
+                .expect("the coverage task must build")
+            }
 
-        /// One run carrying the given coverage terminal state.
-        fn coverage_run(state: TerminalState) -> Run {
-            let outcome = TaskOutcome {
-                task: coverage_task(),
-                state,
-            };
-            Run::new(
-                Selector::parse("HEAD").expect("the fixture selector must parse"),
-                options(),
-                RunSummary::from_outcomes(coverage_snapshot(), Mode::Coverage, vec![outcome])
-                    .expect("the fixture outcome must record"),
-            )
-        }
+            /// One run carrying the given coverage terminal state.
+            fn coverage_run(state: TerminalState) -> Run {
+                let outcome = TaskOutcome {
+                    task: coverage_task(),
+                    state,
+                };
+                Run::new(
+                    Selector::parse("HEAD").expect("the fixture selector must parse"),
+                    options(),
+                    RunSummary::from_outcomes(coverage_snapshot(), Mode::Coverage, vec![outcome])
+                        .expect("the fixture outcome must record"),
+                )
+            }
 
-        /// One passing coverage-unit run.
-        fn coverage_pass() -> Run {
-            coverage_run(TerminalState::Passed {
-                observation: Observation::blank().with_coverage_claim(claim()),
-            })
-        }
+            /// One passing coverage-unit run.
+            fn coverage_pass() -> Run {
+                coverage_run(TerminalState::Passed {
+                    observation: Observation::blank().with_coverage_claim(claim()),
+                })
+            }
 
-        /// One failed coverage-unit run with two exact findings.
-        fn coverage_failure() -> Run {
-            let first = UncoveredItem {
-                dimension: CoverageDimension::Function,
-                location: location((3, 2), (7, 4)),
-            };
-            let branch = UncoveredItem {
-                dimension: CoverageDimension::Branch {
-                    side: BranchSide::NotTaken,
-                },
-                location: location((4, 1), (4, 9)),
-            };
-            coverage_run(TerminalState::Failed {
-                observation: Observation::blank().with_coverage_claim(claim()),
-                failure: TaskFailure::UncoveredItems {
-                    findings: UncoveredItems::new(first, vec![branch]),
-                },
-            })
-        }
+            /// One failed coverage-unit run with two exact findings.
+            fn coverage_failure() -> Run {
+                let first = UncoveredItem {
+                    dimension: CoverageDimension::Function,
+                    location: location((3, 2), (7, 4)),
+                };
+                let branch = UncoveredItem {
+                    dimension: CoverageDimension::Branch {
+                        side: BranchSide::NotTaken,
+                    },
+                    location: location((4, 1), (4, 9)),
+                };
+                coverage_run(TerminalState::Failed {
+                    observation: Observation::blank().with_coverage_claim(claim()),
+                    failure: TaskFailure::UncoveredItems {
+                        findings: UncoveredItems::new(first, vec![branch]),
+                    },
+                })
+            }
 
-        /// The mutation task shared by verdict and refusal fixtures.
-        fn mutation_task() -> Task {
-            let function = key("double");
-            Task::new(
-                target("double"),
-                TaskScope::MutationUnit {
-                    unit: contracts::<Unit>(&function),
-                },
-            )
-            .expect("the mutation task must build")
-        }
+            /// The mutation task shared by verdict and refusal fixtures.
+            fn mutation_task() -> Task {
+                let function = key("double");
+                Task::new(
+                    target("double"),
+                    TaskScope::MutationUnit {
+                        unit: contracts::<Unit>(&function),
+                    },
+                )
+                .expect("the mutation task must build")
+            }
 
-        /// One mutation run carrying the given terminal state.
-        fn mutation_run_with(state: TerminalState) -> Run {
-            let outcome = TaskOutcome {
-                task: mutation_task(),
-                state,
-            };
-            Run::new(
-                Selector::parse("HEAD").expect("the fixture selector must parse"),
-                options(),
-                RunSummary::from_outcomes(snapshot('a'), Mode::Mutation, vec![outcome])
-                    .expect("the mutation outcome must record"),
-            )
-        }
+            /// One mutation run carrying the given terminal state.
+            fn mutation_run_with(state: TerminalState) -> Run {
+                let outcome = TaskOutcome {
+                    task: mutation_task(),
+                    state,
+                };
+                Run::new(
+                    Selector::parse("HEAD").expect("the fixture selector must parse"),
+                    options(),
+                    RunSummary::from_outcomes(snapshot('a'), Mode::Mutation, vec![outcome])
+                        .expect("the mutation outcome must record"),
+                )
+            }
 
-        /// One passing mutation run with the given non-gating evidence.
-        fn mutation_pass(caught: Vec<MutationCandidate>, unviable: Vec<MutationCandidate>) -> Run {
-            mutation_run_with(TerminalState::Passed {
-                observation: Observation::blank()
-                    .with_mutation_evidence(MutationEvidence::new(caught, unviable)),
-            })
-        }
+            /// One passing mutation run with the given non-gating evidence.
+            fn mutation_pass(
+                caught: Vec<MutationCandidate>,
+                unviable: Vec<MutationCandidate>,
+            ) -> Run {
+                mutation_run_with(TerminalState::Passed {
+                    observation: Observation::blank()
+                        .with_mutation_evidence(MutationEvidence::new(caught, unviable)),
+                })
+            }
 
-        /// One mutation run with distinct caught and unviable candidates.
-        fn mutation_run() -> Run {
-            mutation_pass(vec![mutant("caught", 2)], vec![mutant("unviable", 3)])
-        }
+            /// One mutation run with distinct caught and unviable candidates.
+            fn mutation_run() -> Run {
+                mutation_pass(vec![mutant("caught", 2)], vec![mutant("unviable", 3)])
+            }
 
-        /// One rendered event field.
-        fn field(event: &Event, name: &str) -> String {
-            event
-                .object()
-                .get(&Key::parse(name).expect("the fixture key must parse"))
-                .map(Value::render)
-                .expect("the fixture event must carry the field")
-        }
+            /// One rendered event field.
+            fn field(event: &Event, name: &str) -> String {
+                event
+                    .object()
+                    .get(&Key::parse(name).expect("the fixture key must parse"))
+                    .map(Value::render)
+                    .expect("the fixture event must carry the field")
+            }
 
-        /// The rendered lines of one run.
-        fn lines(selector: &str, head: char, tasks: &[&str]) -> Vec<String> {
-            run(selector, head, tasks)
-                .render()
-                .expect("the fixture evidence composes")
-                .lines()
-                .map(str::to_owned)
-                .collect()
-        }
+            /// The rendered lines of one run.
+            fn lines(selector: &str, head: char, tasks: &[&str]) -> Vec<String> {
+                run(selector, head, tasks)
+                    .render()
+                    .expect("the fixture evidence composes")
+                    .lines()
+                    .map(str::to_owned)
+                    .collect()
+            }
 
-        #[test]
-        fn v1_schema_bytes_remain_exact() {
-            let rendered = run("HEAD", 'a', &[])
-                .with_schema_version_for_test(SchemaVersion::V1)
-                .render()
-                .expect("the V1 fixture evidence composes");
+            #[test]
+            fn v1_schema_bytes_remain_exact() {
+                let rendered = run("HEAD", 'a', &[])
+                    .with_schema_version_for_test(SchemaVersion::V1)
+                    .render()
+                    .expect("the V1 fixture evidence composes");
 
-            assert_eq!(
-                rendered,
-                "{\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                assert_eq!(
+                    rendered,
+                    "{\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
                  \"event\":\"run_summary\",\"fail_fast\":false,\
                  \"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
                  \"jobs\":4,\"mode\":\"test\",\
@@ -7368,19 +7364,19 @@ mod tests {
                  \"selector_kind\":\"current-change\",\"task_count\":0,\
                  \"tasks\":[],\"tools\":[{\"name\":\"rustc\",\
                  \"version\":\"1.97.0\"}],\"verdict\":\"empty_selection\"}\n"
-            );
-        }
+                );
+            }
 
-        #[test]
-        fn ordinary_completion_renders_exact_v2_finalization() {
-            let rendered = run("HEAD", 'a', &[])
-                .with_schema_version_for_test(SchemaVersion::V2)
-                .render()
-                .expect("the V2 fixture evidence composes");
+            #[test]
+            fn ordinary_completion_renders_exact_v2_finalization() {
+                let rendered = run("HEAD", 'a', &[])
+                    .with_schema_version_for_test(SchemaVersion::V2)
+                    .render()
+                    .expect("the V2 fixture evidence composes");
 
-            assert_eq!(
-                rendered,
-                "{\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                assert_eq!(
+                    rendered,
+                    "{\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
                  \"event\":\"run_summary\",\"fail_fast\":false,\
                  \"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
                  \"jobs\":4,\"mode\":\"test\",\"retained_artifacts\":[],\
@@ -7390,22 +7386,22 @@ mod tests {
                  \"tasks\":[],\"termination\":\"completed\",\
                  \"tools\":[{\"name\":\"rustc\",\"version\":\"1.97.0\"}],\
                  \"verdict\":\"empty_selection\"}\n"
-            );
-        }
+                );
+            }
 
-        #[test]
-        fn cleanup_refusal_renders_exactly_one_retained_root() {
-            let retained =
-                AbsolutePath::parse("/tmp/retained").expect("the fixture path must parse");
-            let rendered = run("HEAD", 'a', &[])
-                .after_cleanup_refusal(RunTermination::Interrupted, retained)
-                .with_schema_version_for_test(SchemaVersion::V2)
-                .render()
-                .expect("the retained fixture evidence composes");
+            #[test]
+            fn cleanup_refusal_renders_exactly_one_retained_root() {
+                let retained =
+                    AbsolutePath::parse("/tmp/retained").expect("the fixture path must parse");
+                let rendered = run("HEAD", 'a', &[])
+                    .after_cleanup_refusal(RunTermination::Interrupted, retained)
+                    .with_schema_version_for_test(SchemaVersion::V2)
+                    .render()
+                    .expect("the retained fixture evidence composes");
 
-            assert_eq!(
-                rendered,
-                "{\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                assert_eq!(
+                    rendered,
+                    "{\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
                  \"event\":\"run_summary\",\"fail_fast\":false,\
                  \"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
                  \"jobs\":4,\"mode\":\"test\",\"retained_artifacts\":[\
@@ -7416,25 +7412,25 @@ mod tests {
                  \"tasks\":[],\"termination\":\"interrupted\",\
                  \"tools\":[{\"name\":\"rustc\",\"version\":\"1.97.0\"}],\
                  \"verdict\":\"empty_selection\"}\n"
-            );
-        }
+                );
+            }
 
-        #[test]
-        fn interruption_canonicalizes_retained_artifact_paths() {
-            let retained = vec![
-                AbsolutePath::parse("/tmp/z").expect("the fixture path must parse"),
-                AbsolutePath::parse("/tmp/a").expect("the fixture path must parse"),
-                AbsolutePath::parse("/tmp/z").expect("the fixture path must parse"),
-            ];
-            let rendered = run("HEAD", 'a', &[])
-                .with_finalization_for_test(RunTermination::Interrupted, retained)
-                .with_schema_version_for_test(SchemaVersion::V2)
-                .render()
-                .expect("the interrupted fixture evidence composes");
+            #[test]
+            fn interruption_canonicalizes_retained_artifact_paths() {
+                let retained = vec![
+                    AbsolutePath::parse("/tmp/z").expect("the fixture path must parse"),
+                    AbsolutePath::parse("/tmp/a").expect("the fixture path must parse"),
+                    AbsolutePath::parse("/tmp/z").expect("the fixture path must parse"),
+                ];
+                let rendered = run("HEAD", 'a', &[])
+                    .with_finalization_for_test(RunTermination::Interrupted, retained)
+                    .with_schema_version_for_test(SchemaVersion::V2)
+                    .render()
+                    .expect("the interrupted fixture evidence composes");
 
-            assert_eq!(
-                rendered,
-                "{\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                assert_eq!(
+                    rendered,
+                    "{\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
                  \"event\":\"run_summary\",\"fail_fast\":false,\
                  \"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
                  \"jobs\":4,\"mode\":\"test\",\"retained_artifacts\":[\
@@ -7445,19 +7441,19 @@ mod tests {
                  \"tasks\":[],\"termination\":\"interrupted\",\
                  \"tools\":[{\"name\":\"rustc\",\"version\":\"1.97.0\"}],\
                  \"verdict\":\"empty_selection\"}\n"
-            );
-        }
+                );
+            }
 
-        #[test]
-        fn ordinary_completion_renders_exact_v3_finalization() {
-            let rendered = run("HEAD", 'a', &[])
-                .with_schema_version_for_test(SchemaVersion::V3)
-                .render()
-                .expect("the V3 fixture evidence composes");
+            #[test]
+            fn ordinary_completion_renders_exact_v3_finalization() {
+                let rendered = run("HEAD", 'a', &[])
+                    .with_schema_version_for_test(SchemaVersion::V3)
+                    .render()
+                    .expect("the V3 fixture evidence composes");
 
-            assert_eq!(
-                rendered,
-                "{\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                assert_eq!(
+                    rendered,
+                    "{\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
                  \"event\":\"run_summary\",\"fail_fast\":false,\
                  \"head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
                  \"jobs\":4,\"mode\":\"test\",\"retained_artifacts\":[],\
@@ -7467,19 +7463,19 @@ mod tests {
                  \"tasks\":[],\"termination\":\"completed\",\
                  \"tools\":[{\"name\":\"rustc\",\"version\":\"1.97.0\"}],\
                  \"verdict\":\"empty_selection\"}\n"
-            );
-        }
+                );
+            }
 
-        #[test]
-        fn ordinary_completion_renders_exact_v4_phases() {
-            let rendered = run("HEAD", 'a', &[])
-                .with_schema_version_for_test(SchemaVersion::V4)
-                .render()
-                .expect("the V4 fixture evidence composes");
+            #[test]
+            fn ordinary_completion_renders_exact_v4_phases() {
+                let rendered = run("HEAD", 'a', &[])
+                    .with_schema_version_for_test(SchemaVersion::V4)
+                    .render()
+                    .expect("the V4 fixture evidence composes");
 
-            assert_eq!(
-                rendered,
-                "{\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
+                assert_eq!(
+                    rendered,
+                    "{\"checkout\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\
                  \"cleanup\":{\"state\":\"removed\"},\
                  \"event\":\"run_summary\",\"execution\":{\"state\":\"completed\"},\
                  \"fail_fast\":false,\
@@ -7492,104 +7488,104 @@ mod tests {
                  \"tasks\":[],\"termination\":\"completed\",\
                  \"tools\":[{\"name\":\"rustc\",\"version\":\"1.97.0\"}],\
                  \"verdict\":\"empty_selection\"}\n"
-            );
-        }
+                );
+            }
 
-        #[test]
-        fn v4_preserves_combined_phase_refusals_without_a_retained_path() {
-            let rendered = run("HEAD", 'a', &[])
-                .after_execution_refusal(FailureClass::Tooling, "report collection refused")
-                .after_postflight_refusal(FailureClass::Repository, "checkout drifted")
-                .after_unverified_cleanup(
-                    RunTermination::Indeterminate,
-                    "retention could not be proven",
+            #[test]
+            fn v4_preserves_combined_phase_refusals_without_a_retained_path() {
+                let rendered = run("HEAD", 'a', &[])
+                    .after_execution_refusal(FailureClass::Tooling, "report collection refused")
+                    .after_postflight_refusal(FailureClass::Repository, "checkout drifted")
+                    .after_unverified_cleanup(
+                        RunTermination::Indeterminate,
+                        "retention could not be proven",
+                    )
+                    .with_schema_version_for_test(SchemaVersion::V4)
+                    .render()
+                    .expect("the combined V4 evidence composes");
+
+                assert!(rendered.contains(
+                "\"cleanup\":{\"failure\":{\"class\":\"repository\",\"detail\":\"retention could not be proven\"},\"state\":\"unverified\"}"
+            ));
+                assert!(rendered.contains(
+                "\"execution\":{\"failure\":{\"class\":\"tooling\",\"detail\":\"report collection refused\"},\"state\":\"refused\"}"
+            ));
+                assert!(rendered.contains(
+                "\"postflight\":{\"failure\":{\"class\":\"repository\",\"detail\":\"checkout drifted\"},\"state\":\"refused\"}"
+            ));
+                assert!(rendered.contains("\"termination\":\"indeterminate\""));
+                assert!(!rendered.contains("retained_artifacts"));
+            }
+
+            #[test]
+            fn v4_cleanup_refusal_names_only_the_proven_retained_root() {
+                let retained =
+                    AbsolutePath::parse("/tmp/retained").expect("the fixture path must parse");
+                let rendered = run("HEAD", 'a', &[])
+                    .after_cleanup_refusal(RunTermination::Interrupted, retained)
+                    .with_schema_version_for_test(SchemaVersion::V4)
+                    .render()
+                    .expect("the retained V4 evidence composes");
+
+                assert!(rendered.contains(
+                "\"cleanup\":{\"retained_artifacts\":[\"/tmp/retained\"],\"state\":\"retained\"}"
+            ));
+                assert!(rendered.contains("\"termination\":\"interrupted\""));
+            }
+
+            #[test]
+            fn v4_task_refusal_has_no_fabricated_observation() {
+                let outcome = TaskOutcome {
+                    task: task("double"),
+                    state: TerminalState::Refused {
+                        class: FailureClass::Tooling,
+                        detail: Diagnostic::bounded("runner setup refused"),
+                    },
+                };
+                let rendered = Run::new(
+                    Selector::parse("HEAD").expect("the fixture selector must parse"),
+                    options(),
+                    RunSummary::from_outcomes(snapshot('a'), Mode::Test, vec![outcome])
+                        .expect("the refused outcome must record"),
                 )
                 .with_schema_version_for_test(SchemaVersion::V4)
                 .render()
-                .expect("the combined V4 evidence composes");
+                .expect("the refused V4 evidence must compose");
+                let task = rendered.lines().next().expect("one task event must exist");
 
-            assert!(rendered.contains(
-                "\"cleanup\":{\"failure\":{\"class\":\"repository\",\"detail\":\"retention could not be proven\"},\"state\":\"unverified\"}"
-            ));
-            assert!(rendered.contains(
-                "\"execution\":{\"failure\":{\"class\":\"tooling\",\"detail\":\"report collection refused\"},\"state\":\"refused\"}"
-            ));
-            assert!(rendered.contains(
-                "\"postflight\":{\"failure\":{\"class\":\"repository\",\"detail\":\"checkout drifted\"},\"state\":\"refused\"}"
-            ));
-            assert!(rendered.contains("\"termination\":\"indeterminate\""));
-            assert!(!rendered.contains("retained_artifacts"));
-        }
-
-        #[test]
-        fn v4_cleanup_refusal_names_only_the_proven_retained_root() {
-            let retained =
-                AbsolutePath::parse("/tmp/retained").expect("the fixture path must parse");
-            let rendered = run("HEAD", 'a', &[])
-                .after_cleanup_refusal(RunTermination::Interrupted, retained)
-                .with_schema_version_for_test(SchemaVersion::V4)
-                .render()
-                .expect("the retained V4 evidence composes");
-
-            assert!(rendered.contains(
-                "\"cleanup\":{\"retained_artifacts\":[\"/tmp/retained\"],\"state\":\"retained\"}"
-            ));
-            assert!(rendered.contains("\"termination\":\"interrupted\""));
-        }
-
-        #[test]
-        fn v4_task_refusal_has_no_fabricated_observation() {
-            let outcome = TaskOutcome {
-                task: task("double"),
-                state: TerminalState::Refused {
-                    class: FailureClass::Tooling,
-                    detail: Diagnostic::bounded("runner setup refused"),
-                },
-            };
-            let rendered = Run::new(
-                Selector::parse("HEAD").expect("the fixture selector must parse"),
-                options(),
-                RunSummary::from_outcomes(snapshot('a'), Mode::Test, vec![outcome])
-                    .expect("the refused outcome must record"),
-            )
-            .with_schema_version_for_test(SchemaVersion::V4)
-            .render()
-            .expect("the refused V4 evidence must compose");
-            let task = rendered.lines().next().expect("one task event must exist");
-
-            assert!(task.contains("\"state\":\"refused\""));
-            assert!(task.contains(
+                assert!(task.contains("\"state\":\"refused\""));
+                assert!(task.contains(
                 "\"failure\":{\"class\":\"tooling\",\"detail\":\"runner setup refused\",\"kind\":\"runner-failure\"}"
             ));
-            assert!(!task.contains("\"observation\""));
-        }
+                assert!(!task.contains("\"observation\""));
+            }
 
-        #[test]
-        fn v5_signal_failure_renders_exact_task_and_completed_summary() {
-            let outcome = TaskOutcome {
-                task: task("double"),
-                state: TerminalState::Failed {
-                    observation: Observation::blank(),
-                    failure: TaskFailure::ChildExit {
-                        exit: FailedExit::Signal {
-                            signal: NonZeroU8::new(9).expect("nine is non-zero"),
+            #[test]
+            fn v5_signal_failure_renders_exact_task_and_completed_summary() {
+                let outcome = TaskOutcome {
+                    task: task("double"),
+                    state: TerminalState::Failed {
+                        observation: Observation::blank(),
+                        failure: TaskFailure::ChildExit {
+                            exit: FailedExit::Signal {
+                                signal: NonZeroU8::new(9).expect("nine is non-zero"),
+                            },
                         },
                     },
-                },
-            };
-            let evidence = Run::new(
-                Selector::parse("HEAD").expect("the fixture selector must parse"),
-                options(),
-                RunSummary::from_outcomes(snapshot('a'), Mode::Test, vec![outcome])
-                    .expect("the signal outcome must record"),
-            )
-            .with_schema_version_for_test(SchemaVersion::V5);
+                };
+                let evidence = Run::new(
+                    Selector::parse("HEAD").expect("the fixture selector must parse"),
+                    options(),
+                    RunSummary::from_outcomes(snapshot('a'), Mode::Test, vec![outcome])
+                        .expect("the signal outcome must record"),
+                )
+                .with_schema_version_for_test(SchemaVersion::V5);
 
-            let rendered = evidence.render().expect("the signal evidence must compose");
+                let rendered = evidence.render().expect("the signal evidence must compose");
 
-            assert_eq!(
-                rendered,
-                "{\"cargo_execution_inputs\":{\"configuration_graph\":\
+                assert_eq!(
+                    rendered,
+                    "{\"cargo_execution_inputs\":{\"configuration_graph\":\
                  \"8c121cb567651155f759653fc335d179\",\
                  \"inherited_environment\":\"82f61284d5625258e773499164e98352\",\
                  \"source_lock\":\"a4f4f7aaae161e43e4ed7536ad8f9be2\"},\
@@ -7636,43 +7632,43 @@ mod tests {
                  \"task_kind\":\"test\"}],\"termination\":\"completed\",\
                  \"tools\":[{\"name\":\"rustc\",\"version\":\"1.97.0\"}],\
                  \"verdict\":\"failed\"}\n"
-            );
-        }
+                );
+            }
 
-        #[test]
-        fn v6_task_failure_names_the_exact_command_and_corrective_context() {
-            let observation = Observation::blank().with_command(ExternalCommand::new(
-                "cargo".to_owned(),
-                vec![
-                    "nextest".to_owned(),
-                    "run".to_owned(),
-                    "--locked".to_owned(),
-                ],
-            ));
-            let outcome = TaskOutcome {
-                task: task("double"),
-                state: TerminalState::Failed {
-                    observation,
-                    failure: TaskFailure::ChildExit {
-                        exit: FailedExit::Signal {
-                            signal: NonZeroU8::new(9).expect("nine is non-zero"),
+            #[test]
+            fn v6_task_failure_names_the_exact_command_and_corrective_context() {
+                let observation = Observation::blank().with_command(ExternalCommand::new(
+                    "cargo".to_owned(),
+                    vec![
+                        "nextest".to_owned(),
+                        "run".to_owned(),
+                        "--locked".to_owned(),
+                    ],
+                ));
+                let outcome = TaskOutcome {
+                    task: task("double"),
+                    state: TerminalState::Failed {
+                        observation,
+                        failure: TaskFailure::ChildExit {
+                            exit: FailedExit::Signal {
+                                signal: NonZeroU8::new(9).expect("nine is non-zero"),
+                            },
                         },
                     },
-                },
-            };
-            let events = Run::new(
-                Selector::parse("HEAD").expect("the fixture selector must parse"),
-                options(),
-                RunSummary::from_outcomes(snapshot('a'), Mode::Test, vec![outcome])
-                    .expect("the signal outcome must record"),
-            )
-            .with_schema_version_for_test(SchemaVersion::V6)
-            .events()
-            .expect("the V6 evidence must compose");
-            let task = events.first().expect("one task event must exist");
-            assert_eq!(
-                field(task, "failure"),
-                "{\"checked\":\"the selected external verification command completed \
+                };
+                let events = Run::new(
+                    Selector::parse("HEAD").expect("the fixture selector must parse"),
+                    options(),
+                    RunSummary::from_outcomes(snapshot('a'), Mode::Test, vec![outcome])
+                        .expect("the signal outcome must record"),
+                )
+                .with_schema_version_for_test(SchemaVersion::V6)
+                .events()
+                .expect("the V6 evidence must compose");
+                let task = events.first().expect("one task event must exist");
+                assert_eq!(
+                    field(task, "failure"),
+                    "{\"checked\":\"the selected external verification command completed \
                  successfully\",\"class\":\"verification\",\"command\":{\"arguments\":\
                  [\"nextest\",\"run\",\"--locked\"],\"program\":\"cargo\",\"state\":\
                  \"attempted\"},\"exit\":\"signal 9\",\"found\":\"signal 9\",\"kind\":\
@@ -7680,483 +7676,483 @@ mod tests {
                  selected tests or invocation, and rerun this exact task\",\"target\":\
                  \"model::double\",\"task_kind\":\"test\",\"tools\":[{\"name\":\"rustc\",\
                  \"version\":\"1.97.0\"}]}"
-            );
-        }
-
-        #[test]
-        fn v6_task_refusal_states_that_no_command_was_observed() {
-            let outcome = TaskOutcome {
-                task: task("double"),
-                state: TerminalState::Refused {
-                    class: FailureClass::Tooling,
-                    detail: Diagnostic::bounded("runner setup refused"),
-                },
-            };
-            let events = Run::new(
-                Selector::parse("HEAD").expect("the fixture selector must parse"),
-                options(),
-                RunSummary::from_outcomes(snapshot('a'), Mode::Test, vec![outcome])
-                    .expect("the refusal must record"),
-            )
-            .with_schema_version_for_test(SchemaVersion::V6)
-            .events()
-            .expect("the V6 refusal must compose");
-            let task = events.first().expect("one task event must exist");
-            let failure: serde_json::Value = serde_json::from_str(&field(task, "failure"))
-                .expect("the failure object must parse");
-
-            assert_eq!(
-                failure
-                    .pointer("/command/state")
-                    .and_then(serde_json::Value::as_str),
-                Some("not-observed")
-            );
-            assert_eq!(
-                failure
-                    .pointer("/checked")
-                    .and_then(serde_json::Value::as_str),
-                Some("the task runner reached an observable child result")
-            );
-            assert_eq!(
-                failure
-                    .pointer("/found")
-                    .and_then(serde_json::Value::as_str),
-                Some("runner setup refused")
-            );
-            assert_eq!(
-                failure
-                    .pointer("/target")
-                    .and_then(serde_json::Value::as_str),
-                Some("model::double")
-            );
-            assert_eq!(
-                failure
-                    .pointer("/task_kind")
-                    .and_then(serde_json::Value::as_str),
-                Some("test")
-            );
-            assert!(failure.pointer("/tools/0/version").is_some());
-            assert!(failure.pointer("/remedy").is_some());
-        }
-
-        #[test]
-        fn v7_failure_contains_structured_function_and_contract_identity() {
-            let outcome = TaskOutcome {
-                task: task("double"),
-                state: TerminalState::Refused {
-                    class: FailureClass::Tooling,
-                    detail: Diagnostic::bounded("runner setup refused"),
-                },
-            };
-            let events = Run::new(
-                Selector::parse("HEAD").expect("the fixture selector must parse"),
-                options(),
-                RunSummary::from_outcomes(snapshot('a'), Mode::Test, vec![outcome])
-                    .expect("the refusal must record"),
-            )
-            .with_schema_version_for_test(SchemaVersion::V7)
-            .events()
-            .expect("the V7 refusal must compose");
-            let failure: serde_json::Value = serde_json::from_str(&field(
-                events.first().expect("one task event must exist"),
-                "failure",
-            ))
-            .expect("the V7 failure must parse");
-
-            assert_eq!(
-                failure
-                    .pointer("/target_detail/package")
-                    .and_then(serde_json::Value::as_str),
-                Some("rust-test-isolator")
-            );
-            assert_eq!(
-                failure
-                    .pointer("/target_detail/cargo_target")
-                    .and_then(serde_json::Value::as_str),
-                Some("rust-test-isolator")
-            );
-            assert_eq!(
-                failure
-                    .pointer("/contracts/0/class")
-                    .and_then(serde_json::Value::as_str),
-                Some("unit")
-            );
-            assert_eq!(
-                failure
-                    .pointer("/contracts/1/class")
-                    .and_then(serde_json::Value::as_str),
-                Some("property")
-            );
-        }
-
-        #[test]
-        fn v6_skipped_tests_state_the_counted_fact_and_remedy() {
-            let outcome = TaskOutcome {
-                task: task("double"),
-                state: TerminalState::Failed {
-                    observation: Observation::blank(),
-                    failure: TaskFailure::SkippedRequiredTests {
-                        count: NonZeroU32::new(2).expect("two skipped tests is non-zero"),
-                    },
-                },
-            };
-            let events = Run::new(
-                Selector::parse("HEAD").expect("the fixture selector must parse"),
-                options(),
-                RunSummary::from_outcomes(snapshot('a'), Mode::Test, vec![outcome])
-                    .expect("the skipped outcome must record"),
-            )
-            .with_schema_version_for_test(SchemaVersion::V6)
-            .events()
-            .expect("the V6 failure must compose");
-            let task = events.first().expect("one task event must exist");
-            let failure: serde_json::Value = serde_json::from_str(&field(task, "failure"))
-                .expect("the failure object must parse");
-
-            assert_eq!(
-                failure
-                    .pointer("/checked")
-                    .and_then(serde_json::Value::as_str),
-                Some("every required selected test executed")
-            );
-            assert_eq!(
-                failure
-                    .pointer("/found")
-                    .and_then(serde_json::Value::as_str),
-                Some("2 required selected tests were skipped")
-            );
-            assert_eq!(
-                failure
-                    .pointer("/remedy")
-                    .and_then(serde_json::Value::as_str),
-                Some(
-                    "remove the skip or ignore condition so every required selected test executes"
-                )
-            );
-        }
-
-        #[test]
-        fn terminal_phases_appear_only_on_the_run_summary() {
-            let events = run("HEAD", 'a', &["double"])
-                .events()
-                .expect("the fixture evidence composes");
-            let task = events.first().expect("the task event must exist");
-            let summary = events.last().expect("the summary event must exist");
-            let termination = Key::parse("termination").expect("the key must parse");
-            let cleanup = Key::parse("cleanup").expect("the key must parse");
-
-            assert_eq!(task.object().get(&termination), None);
-            assert_eq!(task.object().get(&cleanup), None);
-            assert_eq!(
-                summary.object().get(&termination).map(Value::render),
-                Some("\"completed\"".to_owned())
-            );
-            assert_eq!(
-                summary.object().get(&cleanup).map(Value::render),
-                Some("{\"state\":\"removed\"}".to_owned())
-            );
-        }
-
-        #[test]
-        fn an_empty_plan_renders_only_the_summary() {
-            let rendered = lines("HEAD", 'a', &[]);
-            assert_eq!(rendered.len(), 1);
-            assert!(
-                rendered
-                    .concat()
-                    .contains("\"verdict\":\"empty_selection\"")
-            );
-        }
-
-        #[test]
-        fn exposes_its_schema_and_composed_events() {
-            let composed = run("HEAD", 'a', &["double"]);
-            let events = composed.events().expect("the fixed schema must compose");
-            assert_eq!(composed.schema_version(), SchemaVersion::CURRENT);
-            assert_eq!(events.len(), 2);
-            assert!(
-                !events
-                    .first()
-                    .expect("one task event must exist")
-                    .object()
-                    .is_empty()
-            );
-        }
-
-        #[test]
-        fn renders_each_non_default_contract_scope() {
-            let function = key("double");
-            let cases = [
-                (
-                    Mode::Coverage,
-                    TaskScope::CoverageUnit {
-                        unit: contracts::<Unit>(&function),
-                    },
-                ),
-                (
-                    Mode::Coverage,
-                    TaskScope::CoverageProperty {
-                        property: contracts::<Property>(&function),
-                    },
-                ),
-                (
-                    Mode::Mutation,
-                    TaskScope::MutationUnit {
-                        unit: contracts::<Unit>(&function),
-                    },
-                ),
-                (
-                    Mode::Mutation,
-                    TaskScope::MutationProperty {
-                        property: contracts::<Property>(&function),
-                    },
-                ),
-            ];
-            for (mode, scope) in cases {
-                let state = if mode == Mode::Coverage {
-                    TerminalState::Passed {
-                        observation: Observation::blank().with_coverage_claim(claim()),
-                    }
-                } else {
-                    TerminalState::NotApplicable {
-                        reason: MutationApplicability::NoGeneratedMutants,
-                    }
-                };
-                assert!(rendered_task(mode, scope, state).contains("\"contracts\""));
+                );
             }
-        }
 
-        #[test]
-        fn renders_failed_and_withheld_tasks() {
-            let function = key("double");
-            let failed = rendered_task(
-                Mode::Test,
-                TaskScope::TestUnitAndProperty {
-                    unit: contracts::<Unit>(&function),
-                    property: contracts::<Property>(&function),
-                },
-                TerminalState::Failed {
-                    observation: observation(),
-                    failure: TaskFailure::ZeroTestsSelected,
-                },
-            );
-            let withheld = rendered_task(
-                Mode::Test,
-                TaskScope::TestUnitAndProperty {
-                    unit: contracts::<Unit>(&function),
-                    property: contracts::<Property>(&function),
-                },
-                TerminalState::Withheld {
-                    reason: Withheld::Cancelled,
-                },
-            );
-            assert!(failed.contains("\"failure\""));
-            assert!(withheld.contains("\"state\":\"cancelled\""));
-        }
-
-        #[test]
-        fn every_planned_task_gets_one_observation_line() {
-            assert_eq!(lines("HEAD", 'a', &["double", "triple"]).len(), 3);
-        }
-
-        #[test]
-        fn the_summary_is_the_last_line() {
-            let rendered = lines("HEAD", 'a', &["double"]);
-            let last = rendered.last().expect("a run renders at least one line");
-            assert!(last.contains("\"event\":\"run_summary\""));
-        }
-
-        #[test]
-        fn every_line_carries_the_schema_version() {
-            let expected = format!("\"schema_version\":{}", SchemaVersion::CURRENT.number());
-            assert!(
-                lines("HEAD", 'a', &["double"])
-                    .iter()
-                    .all(|line| line.contains(&expected))
-            );
-        }
-
-        #[test]
-        fn every_line_carries_the_head_and_the_selector() {
-            let rendered = lines("main..", 'a', &["double"]);
-            assert!(
-                rendered
-                    .iter()
-                    .all(|line| line.contains("\"selector\":\"main..\""))
-            );
-            assert!(rendered.iter().all(|line| line.contains("\"head\":\"aaaa")));
-        }
-
-        #[test]
-        fn every_line_carries_the_pinned_tool_versions() {
-            assert!(
-                lines("HEAD", 'a', &["double"])
-                    .iter()
-                    .all(|line| line.contains("{\"name\":\"rustc\",\"version\":\"1.97.0\"}"))
-            );
-        }
-
-        #[test]
-        fn observations_precede_the_summary_in_canonical_plan_order() {
-            let rendered = lines("HEAD", 'a', &["beta", "alpha"]);
-            let first = rendered.first().expect("a run renders its first task");
-            assert!(first.contains("\"task_id\":\"model::alpha#test\""));
-        }
-
-        #[test]
-        fn a_permuted_plan_renders_identically() {
-            assert_eq!(
-                lines("HEAD", 'a', &["alpha", "beta"]),
-                lines("HEAD", 'a', &["beta", "alpha"])
-            );
-        }
-
-        #[test]
-        fn every_line_is_a_single_line_object() {
-            assert!(
-                lines("HEAD", 'a', &["double"])
-                    .iter()
-                    .all(|line| line.starts_with('{') && line.ends_with('}'))
-            );
-        }
-
-        #[test]
-        fn a_passing_plan_reports_a_passing_verdict() {
-            let rendered = lines("HEAD", 'a', &["double"]);
-            let last = rendered.last().expect("a run renders at least one line");
-            assert!(last.contains("\"verdict\":\"passed\""));
-        }
-        #[test]
-        fn a_pre_observation_refusal_is_named_as_a_runner_failure() {
-            let failure = TaskFailure::RunnerFailure {
-                class: FailureClass::Tooling,
-                detail: Diagnostic::bounded("cargo-nextest could not start"),
-            };
-
-            let rendered = failed(&failure).render();
-
-            assert_eq!(
-                rendered,
-                "{\"class\":\"tooling\",\"detail\":\"cargo-nextest could not start\",\
-                 \"kind\":\"runner-failure\"}"
-            );
-        }
-
-        #[test]
-        fn default_mode_omits_the_coverage_claim() {
-            let events = run("HEAD", 'a', &["double"])
+            #[test]
+            fn v6_task_refusal_states_that_no_command_was_observed() {
+                let outcome = TaskOutcome {
+                    task: task("double"),
+                    state: TerminalState::Refused {
+                        class: FailureClass::Tooling,
+                        detail: Diagnostic::bounded("runner setup refused"),
+                    },
+                };
+                let events = Run::new(
+                    Selector::parse("HEAD").expect("the fixture selector must parse"),
+                    options(),
+                    RunSummary::from_outcomes(snapshot('a'), Mode::Test, vec![outcome])
+                        .expect("the refusal must record"),
+                )
+                .with_schema_version_for_test(SchemaVersion::V6)
                 .events()
-                .expect("the fixture evidence must compose");
-            let task = events.first().expect("the task event must exist");
-            let summary = events.last().expect("the summary event must exist");
-            let claim = Key::parse("coverage_claim").expect("the claim key must parse");
+                .expect("the V6 refusal must compose");
+                let task = events.first().expect("one task event must exist");
+                let failure: serde_json::Value = serde_json::from_str(&field(task, "failure"))
+                    .expect("the failure object must parse");
 
-            assert_eq!(task.object().get(&claim), None);
-            assert_eq!(
-                field(summary, "tasks"),
-                "[{\"state\":\"passed\",\"task_id\":\"model::double#test\",\
+                assert_eq!(
+                    failure
+                        .pointer("/command/state")
+                        .and_then(serde_json::Value::as_str),
+                    Some("not-observed")
+                );
+                assert_eq!(
+                    failure
+                        .pointer("/checked")
+                        .and_then(serde_json::Value::as_str),
+                    Some("the task runner reached an observable child result")
+                );
+                assert_eq!(
+                    failure
+                        .pointer("/found")
+                        .and_then(serde_json::Value::as_str),
+                    Some("runner setup refused")
+                );
+                assert_eq!(
+                    failure
+                        .pointer("/target")
+                        .and_then(serde_json::Value::as_str),
+                    Some("model::double")
+                );
+                assert_eq!(
+                    failure
+                        .pointer("/task_kind")
+                        .and_then(serde_json::Value::as_str),
+                    Some("test")
+                );
+                assert!(failure.pointer("/tools/0/version").is_some());
+                assert!(failure.pointer("/remedy").is_some());
+            }
+
+            #[test]
+            fn v7_failure_contains_structured_function_and_contract_identity() {
+                let outcome = TaskOutcome {
+                    task: task("double"),
+                    state: TerminalState::Refused {
+                        class: FailureClass::Tooling,
+                        detail: Diagnostic::bounded("runner setup refused"),
+                    },
+                };
+                let events = Run::new(
+                    Selector::parse("HEAD").expect("the fixture selector must parse"),
+                    options(),
+                    RunSummary::from_outcomes(snapshot('a'), Mode::Test, vec![outcome])
+                        .expect("the refusal must record"),
+                )
+                .with_schema_version_for_test(SchemaVersion::V7)
+                .events()
+                .expect("the V7 refusal must compose");
+                let failure: serde_json::Value = serde_json::from_str(&field(
+                    events.first().expect("one task event must exist"),
+                    "failure",
+                ))
+                .expect("the V7 failure must parse");
+
+                assert_eq!(
+                    failure
+                        .pointer("/target_detail/package")
+                        .and_then(serde_json::Value::as_str),
+                    Some("rust-test-isolator")
+                );
+                assert_eq!(
+                    failure
+                        .pointer("/target_detail/cargo_target")
+                        .and_then(serde_json::Value::as_str),
+                    Some("rust-test-isolator")
+                );
+                assert_eq!(
+                    failure
+                        .pointer("/contracts/0/class")
+                        .and_then(serde_json::Value::as_str),
+                    Some("unit")
+                );
+                assert_eq!(
+                    failure
+                        .pointer("/contracts/1/class")
+                        .and_then(serde_json::Value::as_str),
+                    Some("property")
+                );
+            }
+
+            #[test]
+            fn v6_skipped_tests_state_the_counted_fact_and_remedy() {
+                let outcome = TaskOutcome {
+                    task: task("double"),
+                    state: TerminalState::Failed {
+                        observation: Observation::blank(),
+                        failure: TaskFailure::SkippedRequiredTests {
+                            count: NonZeroU32::new(2).expect("two skipped tests is non-zero"),
+                        },
+                    },
+                };
+                let events = Run::new(
+                    Selector::parse("HEAD").expect("the fixture selector must parse"),
+                    options(),
+                    RunSummary::from_outcomes(snapshot('a'), Mode::Test, vec![outcome])
+                        .expect("the skipped outcome must record"),
+                )
+                .with_schema_version_for_test(SchemaVersion::V6)
+                .events()
+                .expect("the V6 failure must compose");
+                let task = events.first().expect("one task event must exist");
+                let failure: serde_json::Value = serde_json::from_str(&field(task, "failure"))
+                    .expect("the failure object must parse");
+
+                assert_eq!(
+                    failure
+                        .pointer("/checked")
+                        .and_then(serde_json::Value::as_str),
+                    Some("every required selected test executed")
+                );
+                assert_eq!(
+                    failure
+                        .pointer("/found")
+                        .and_then(serde_json::Value::as_str),
+                    Some("2 required selected tests were skipped")
+                );
+                assert_eq!(
+                    failure
+                        .pointer("/remedy")
+                        .and_then(serde_json::Value::as_str),
+                    Some(
+                        "remove the skip or ignore condition so every required selected test executes"
+                    )
+                );
+            }
+
+            #[test]
+            fn terminal_phases_appear_only_on_the_run_summary() {
+                let events = run("HEAD", 'a', &["double"])
+                    .events()
+                    .expect("the fixture evidence composes");
+                let task = events.first().expect("the task event must exist");
+                let summary = events.last().expect("the summary event must exist");
+                let termination = Key::parse("termination").expect("the key must parse");
+                let cleanup = Key::parse("cleanup").expect("the key must parse");
+
+                assert_eq!(task.object().get(&termination), None);
+                assert_eq!(task.object().get(&cleanup), None);
+                assert_eq!(
+                    summary.object().get(&termination).map(Value::render),
+                    Some("\"completed\"".to_owned())
+                );
+                assert_eq!(
+                    summary.object().get(&cleanup).map(Value::render),
+                    Some("{\"state\":\"removed\"}".to_owned())
+                );
+            }
+
+            #[test]
+            fn an_empty_plan_renders_only_the_summary() {
+                let rendered = lines("HEAD", 'a', &[]);
+                assert_eq!(rendered.len(), 1);
+                assert!(
+                    rendered
+                        .concat()
+                        .contains("\"verdict\":\"empty_selection\"")
+                );
+            }
+
+            #[test]
+            fn exposes_its_schema_and_composed_events() {
+                let composed = run("HEAD", 'a', &["double"]);
+                let events = composed.events().expect("the fixed schema must compose");
+                assert_eq!(composed.schema_version(), SchemaVersion::CURRENT);
+                assert_eq!(events.len(), 2);
+                assert!(
+                    !events
+                        .first()
+                        .expect("one task event must exist")
+                        .object()
+                        .is_empty()
+                );
+            }
+
+            #[test]
+            fn renders_each_non_default_contract_scope() {
+                let function = key("double");
+                let cases = [
+                    (
+                        Mode::Coverage,
+                        TaskScope::CoverageUnit {
+                            unit: contracts::<Unit>(&function),
+                        },
+                    ),
+                    (
+                        Mode::Coverage,
+                        TaskScope::CoverageProperty {
+                            property: contracts::<Property>(&function),
+                        },
+                    ),
+                    (
+                        Mode::Mutation,
+                        TaskScope::MutationUnit {
+                            unit: contracts::<Unit>(&function),
+                        },
+                    ),
+                    (
+                        Mode::Mutation,
+                        TaskScope::MutationProperty {
+                            property: contracts::<Property>(&function),
+                        },
+                    ),
+                ];
+                for (mode, scope) in cases {
+                    let state = if mode == Mode::Coverage {
+                        TerminalState::Passed {
+                            observation: Observation::blank().with_coverage_claim(claim()),
+                        }
+                    } else {
+                        TerminalState::NotApplicable {
+                            reason: MutationApplicability::NoGeneratedMutants,
+                        }
+                    };
+                    assert!(rendered_task(mode, scope, state).contains("\"contracts\""));
+                }
+            }
+
+            #[test]
+            fn renders_failed_and_withheld_tasks() {
+                let function = key("double");
+                let failed = rendered_task(
+                    Mode::Test,
+                    TaskScope::TestUnitAndProperty {
+                        unit: contracts::<Unit>(&function),
+                        property: contracts::<Property>(&function),
+                    },
+                    TerminalState::Failed {
+                        observation: observation(),
+                        failure: TaskFailure::ZeroTestsSelected,
+                    },
+                );
+                let withheld = rendered_task(
+                    Mode::Test,
+                    TaskScope::TestUnitAndProperty {
+                        unit: contracts::<Unit>(&function),
+                        property: contracts::<Property>(&function),
+                    },
+                    TerminalState::Withheld {
+                        reason: Withheld::Cancelled,
+                    },
+                );
+                assert!(failed.contains("\"failure\""));
+                assert!(withheld.contains("\"state\":\"cancelled\""));
+            }
+
+            #[test]
+            fn every_planned_task_gets_one_observation_line() {
+                assert_eq!(lines("HEAD", 'a', &["double", "triple"]).len(), 3);
+            }
+
+            #[test]
+            fn the_summary_is_the_last_line() {
+                let rendered = lines("HEAD", 'a', &["double"]);
+                let last = rendered.last().expect("a run renders at least one line");
+                assert!(last.contains("\"event\":\"run_summary\""));
+            }
+
+            #[test]
+            fn every_line_carries_the_schema_version() {
+                let expected = format!("\"schema_version\":{}", SchemaVersion::CURRENT.number());
+                assert!(
+                    lines("HEAD", 'a', &["double"])
+                        .iter()
+                        .all(|line| line.contains(&expected))
+                );
+            }
+
+            #[test]
+            fn every_line_carries_the_head_and_the_selector() {
+                let rendered = lines("main..", 'a', &["double"]);
+                assert!(
+                    rendered
+                        .iter()
+                        .all(|line| line.contains("\"selector\":\"main..\""))
+                );
+                assert!(rendered.iter().all(|line| line.contains("\"head\":\"aaaa")));
+            }
+
+            #[test]
+            fn every_line_carries_the_pinned_tool_versions() {
+                assert!(
+                    lines("HEAD", 'a', &["double"])
+                        .iter()
+                        .all(|line| line.contains("{\"name\":\"rustc\",\"version\":\"1.97.0\"}"))
+                );
+            }
+
+            #[test]
+            fn observations_precede_the_summary_in_canonical_plan_order() {
+                let rendered = lines("HEAD", 'a', &["beta", "alpha"]);
+                let first = rendered.first().expect("a run renders its first task");
+                assert!(first.contains("\"task_id\":\"model::alpha#test\""));
+            }
+
+            #[test]
+            fn a_permuted_plan_renders_identically() {
+                assert_eq!(
+                    lines("HEAD", 'a', &["alpha", "beta"]),
+                    lines("HEAD", 'a', &["beta", "alpha"])
+                );
+            }
+
+            #[test]
+            fn every_line_is_a_single_line_object() {
+                assert!(
+                    lines("HEAD", 'a', &["double"])
+                        .iter()
+                        .all(|line| line.starts_with('{') && line.ends_with('}'))
+                );
+            }
+
+            #[test]
+            fn a_passing_plan_reports_a_passing_verdict() {
+                let rendered = lines("HEAD", 'a', &["double"]);
+                let last = rendered.last().expect("a run renders at least one line");
+                assert!(last.contains("\"verdict\":\"passed\""));
+            }
+            #[test]
+            fn a_pre_observation_refusal_is_named_as_a_runner_failure() {
+                let failure = TaskFailure::RunnerFailure {
+                    class: FailureClass::Tooling,
+                    detail: Diagnostic::bounded("cargo-nextest could not start"),
+                };
+
+                let rendered = failed(&failure).render();
+
+                assert_eq!(
+                    rendered,
+                    "{\"class\":\"tooling\",\"detail\":\"cargo-nextest could not start\",\
+                 \"kind\":\"runner-failure\"}"
+                );
+            }
+
+            #[test]
+            fn default_mode_omits_the_coverage_claim() {
+                let events = run("HEAD", 'a', &["double"])
+                    .events()
+                    .expect("the fixture evidence must compose");
+                let task = events.first().expect("the task event must exist");
+                let summary = events.last().expect("the summary event must exist");
+                let claim = Key::parse("coverage_claim").expect("the claim key must parse");
+
+                assert_eq!(task.object().get(&claim), None);
+                assert_eq!(
+                    field(summary, "tasks"),
+                    "[{\"state\":\"passed\",\"task_id\":\"model::double#test\",\
                  \"task_kind\":\"test\"}]"
-            );
-        }
+                );
+            }
 
-        #[test]
-        fn propagates_a_task_claim_composition_refusal() {
-            let mut refuse = |_claim| {
-                Err(Error::IntegerOutOfRange {
-                    domain: "generated function count",
-                    value: 2,
-                })
-            };
-
-            let error = coverage_pass()
-                .composed_events(&mut refuse)
-                .expect_err("a task claim refusal must propagate");
-
-            assert!(matches!(error, Error::IntegerOutOfRange { .. }));
-        }
-
-        #[test]
-        fn propagates_a_summary_claim_composition_refusal() {
-            let mut calls: u8 = 0;
-            let mut refuse_second = |claim| {
-                calls = calls.wrapping_add(1);
-                if calls == 1 {
-                    coverage_claim(claim)
-                } else {
+            #[test]
+            fn propagates_a_task_claim_composition_refusal() {
+                let mut refuse = |_claim| {
                     Err(Error::IntegerOutOfRange {
                         domain: "generated function count",
                         value: 2,
                     })
-                }
-            };
+                };
 
-            let error = coverage_pass()
-                .composed_events(&mut refuse_second)
-                .expect_err("a summary claim refusal must propagate");
+                let error = coverage_pass()
+                    .composed_events(&mut refuse)
+                    .expect_err("a task claim refusal must propagate");
 
-            assert!(matches!(error, Error::IntegerOutOfRange { .. }));
-        }
+                assert!(matches!(error, Error::IntegerOutOfRange { .. }));
+            }
 
-        #[test]
-        fn rendering_propagates_a_claim_composition_refusal() {
-            let mut refuse = |_claim| {
-                Err(Error::IntegerOutOfRange {
-                    domain: "generated function count",
-                    value: 2,
-                })
-            };
+            #[test]
+            fn propagates_a_summary_claim_composition_refusal() {
+                let mut calls: u8 = 0;
+                let mut refuse_second = |claim| {
+                    calls = calls.wrapping_add(1);
+                    if calls == 1 {
+                        coverage_claim(claim)
+                    } else {
+                        Err(Error::IntegerOutOfRange {
+                            domain: "generated function count",
+                            value: 2,
+                        })
+                    }
+                };
 
-            let error = coverage_pass()
-                .render_with(&mut refuse)
-                .expect_err("a rendering refusal must propagate");
+                let error = coverage_pass()
+                    .composed_events(&mut refuse_second)
+                    .expect_err("a summary claim refusal must propagate");
 
-            assert!(matches!(error, Error::IntegerOutOfRange { .. }));
-        }
+                assert!(matches!(error, Error::IntegerOutOfRange { .. }));
+            }
 
-        #[test]
-        fn mutation_scopes_render_their_exact_contract_class() {
-            let function = key("double");
-            let unit = super::super::contracts(
-                SchemaVersion::CURRENT,
-                &TaskScope::MutationUnit {
-                    unit: contracts::<Unit>(&function),
-                },
-            )
-            .render();
-            let property = super::super::contracts(
-                SchemaVersion::CURRENT,
-                &TaskScope::MutationProperty {
-                    property: contracts::<Property>(&function),
-                },
-            )
-            .render();
+            #[test]
+            fn rendering_propagates_a_claim_composition_refusal() {
+                let mut refuse = |_claim| {
+                    Err(Error::IntegerOutOfRange {
+                        domain: "generated function count",
+                        value: 2,
+                    })
+                };
 
-            assert_eq!(
-                (unit, property),
-                (
-                    "[{\"class\":\"unit\",\"prefix\":\"model::tests::double\",\
-                     \"test_count\":1}]"
-                        .to_owned(),
-                    "[{\"class\":\"property\",\"prefix\":\"model::proptests::double\",\
-                     \"test_count\":1}]"
-                        .to_owned(),
+                let error = coverage_pass()
+                    .render_with(&mut refuse)
+                    .expect_err("a rendering refusal must propagate");
+
+                assert!(matches!(error, Error::IntegerOutOfRange { .. }));
+            }
+
+            #[test]
+            fn mutation_scopes_render_their_exact_contract_class() {
+                let function = key("double");
+                let unit = super::super::super::contracts(
+                    SchemaVersion::CURRENT,
+                    &TaskScope::MutationUnit {
+                        unit: contracts::<Unit>(&function),
+                    },
                 )
-            );
-        }
+                .render();
+                let property = super::super::super::contracts(
+                    SchemaVersion::CURRENT,
+                    &TaskScope::MutationProperty {
+                        property: contracts::<Property>(&function),
+                    },
+                )
+                .render();
 
-        #[test]
-        fn mutation_verdict_evidence_is_identical_in_task_and_summary() {
-            let events = mutation_run()
-                .events()
-                .expect("the mutation evidence must compose");
-            let task = events.first().expect("the mutation task event must exist");
-            let summary = events
-                .last()
-                .expect("the mutation summary event must exist");
-            let key = Key::parse("mutation_evidence").expect("the evidence key must parse");
-            let evidence = task.object().get(&key).map(Value::render);
-            let tasks = field(summary, "tasks");
-            let expected_evidence = "{\"caught\":{\"count\":1,\"items\":[{\"file\":\
+                assert_eq!(
+                    (unit, property),
+                    (
+                        "[{\"class\":\"unit\",\"prefix\":\"model::tests::double\",\
+                     \"test_count\":1}]"
+                            .to_owned(),
+                        "[{\"class\":\"property\",\"prefix\":\"model::proptests::double\",\
+                     \"test_count\":1}]"
+                            .to_owned(),
+                    )
+                );
+            }
+
+            #[test]
+            fn mutation_verdict_evidence_is_identical_in_task_and_summary() {
+                let events = mutation_run()
+                    .events()
+                    .expect("the mutation evidence must compose");
+                let task = events.first().expect("the mutation task event must exist");
+                let summary = events
+                    .last()
+                    .expect("the mutation summary event must exist");
+                let key = Key::parse("mutation_evidence").expect("the evidence key must parse");
+                let evidence = task.object().get(&key).map(Value::render);
+                let tasks = field(summary, "tasks");
+                let expected_evidence = "{\"caught\":{\"count\":1,\"items\":[{\"file\":\
                 \"alpha/src/lib.rs\",\"function\":\"double\",\"function_span\":{\
                 \"end_exclusive\":{\"column\":2,\"line\":9},\"start\":{\"column\":1,\
                 \"line\":1}},\"genre\":\"FnValue\",\"mutation_span\":{\"end_exclusive\":{\
@@ -8169,506 +8165,521 @@ mod tests {
                 \"mutation_span\":{\"end_exclusive\":{\"column\":6,\"line\":3},\
                 \"start\":{\"column\":5,\"line\":3}},\"name\":\"unviable\",\
                 \"package\":\"alpha\",\"replacement\":\"0\",\"return_type\":\"-> u64\"}]}}";
-            let expected_tasks = format!(
-                "[{{\"mutation_evidence\":{expected_evidence},\"state\":\"passed\",\
+                let expected_tasks = format!(
+                    "[{{\"mutation_evidence\":{expected_evidence},\"state\":\"passed\",\
                  \"task_id\":\"model::double#mutation-unit\",\
                  \"task_kind\":\"mutation-unit\"}}]"
-            );
+                );
 
-            assert_eq!(
-                (evidence, tasks),
-                (Some(expected_evidence.to_owned()), expected_tasks)
-            );
-        }
+                assert_eq!(
+                    (evidence, tasks),
+                    (Some(expected_evidence.to_owned()), expected_tasks)
+                );
+            }
 
-        #[test]
-        fn mutation_candidate_counts_and_order_are_preserved() {
-            let run = mutation_pass(
-                vec![mutant("caught-second", 4), mutant("caught-first", 2)],
-                vec![mutant("unviable-second", 5), mutant("unviable-first", 3)],
-            );
+            #[test]
+            fn mutation_candidate_counts_and_order_are_preserved() {
+                let run = mutation_pass(
+                    vec![mutant("caught-second", 4), mutant("caught-first", 2)],
+                    vec![mutant("unviable-second", 5), mutant("unviable-first", 3)],
+                );
 
-            let events = run.events().expect("the mutation evidence must compose");
-            let task = events.first().expect("the mutation task event must exist");
-            let summary = events
-                .last()
-                .expect("the mutation summary event must exist");
-            let task_evidence: serde_json::Value =
-                serde_json::from_str(&field(task, "mutation_evidence"))
-                    .expect("the task evidence must parse");
-            let summary_tasks: serde_json::Value = serde_json::from_str(&field(summary, "tasks"))
-                .expect("the summary tasks must parse");
-            let summary_evidence = summary_tasks
-                .pointer("/0/mutation_evidence")
-                .expect("the summary evidence must exist");
-            let expected_count: u64 = 2;
-            let observed = (
-                task_evidence
-                    .pointer("/caught/count")
-                    .and_then(serde_json::Value::as_u64),
-                task_evidence
-                    .pointer("/caught/items/0/name")
-                    .and_then(serde_json::Value::as_str),
-                task_evidence
-                    .pointer("/caught/items/1/name")
-                    .and_then(serde_json::Value::as_str),
-                task_evidence
-                    .pointer("/unviable/count")
-                    .and_then(serde_json::Value::as_u64),
-                task_evidence
-                    .pointer("/unviable/items/0/name")
-                    .and_then(serde_json::Value::as_str),
-                task_evidence
-                    .pointer("/unviable/items/1/name")
-                    .and_then(serde_json::Value::as_str),
-                summary_evidence == &task_evidence,
-            );
+                let events = run.events().expect("the mutation evidence must compose");
+                let task = events.first().expect("the mutation task event must exist");
+                let summary = events
+                    .last()
+                    .expect("the mutation summary event must exist");
+                let task_evidence: serde_json::Value =
+                    serde_json::from_str(&field(task, "mutation_evidence"))
+                        .expect("the task evidence must parse");
+                let summary_tasks: serde_json::Value =
+                    serde_json::from_str(&field(summary, "tasks"))
+                        .expect("the summary tasks must parse");
+                let summary_evidence = summary_tasks
+                    .pointer("/0/mutation_evidence")
+                    .expect("the summary evidence must exist");
+                let expected_count: u64 = 2;
+                let observed = (
+                    task_evidence
+                        .pointer("/caught/count")
+                        .and_then(serde_json::Value::as_u64),
+                    task_evidence
+                        .pointer("/caught/items/0/name")
+                        .and_then(serde_json::Value::as_str),
+                    task_evidence
+                        .pointer("/caught/items/1/name")
+                        .and_then(serde_json::Value::as_str),
+                    task_evidence
+                        .pointer("/unviable/count")
+                        .and_then(serde_json::Value::as_u64),
+                    task_evidence
+                        .pointer("/unviable/items/0/name")
+                        .and_then(serde_json::Value::as_str),
+                    task_evidence
+                        .pointer("/unviable/items/1/name")
+                        .and_then(serde_json::Value::as_str),
+                    summary_evidence == &task_evidence,
+                );
 
-            assert_eq!(
-                observed,
-                (
-                    Some(expected_count),
-                    Some("caught-second"),
-                    Some("caught-first"),
-                    Some(expected_count),
-                    Some("unviable-second"),
-                    Some("unviable-first"),
-                    true,
-                )
-            );
-        }
+                assert_eq!(
+                    observed,
+                    (
+                        Some(expected_count),
+                        Some("caught-second"),
+                        Some("caught-first"),
+                        Some(expected_count),
+                        Some("unviable-second"),
+                        Some("unviable-first"),
+                        true,
+                    )
+                );
+            }
 
-        #[test]
-        fn no_generated_mutants_is_explicit_in_task_and_summary_evidence() {
-            let events = mutation_run_with(TerminalState::NotApplicable {
-                reason: MutationApplicability::NoGeneratedMutants,
-            })
-            .events()
-            .expect("the mutation applicability evidence must compose");
-            let task = events.first().expect("the mutation task event must exist");
-            let summary = events.last().expect("the mutation summary must exist");
-            let expected = "{\"candidate_count\":0,\"reason\":\"no_generated_mutants\",\
+            #[test]
+            fn no_generated_mutants_is_explicit_in_task_and_summary_evidence() {
+                let events = mutation_run_with(TerminalState::NotApplicable {
+                    reason: MutationApplicability::NoGeneratedMutants,
+                })
+                .events()
+                .expect("the mutation applicability evidence must compose");
+                let task = events.first().expect("the mutation task event must exist");
+                let summary = events.last().expect("the mutation summary must exist");
+                let expected = "{\"candidate_count\":0,\"reason\":\"no_generated_mutants\",\
                 \"status\":\"not_applicable\"}";
 
-            assert_eq!(field(task, "mutation_applicability"), expected);
-            assert_eq!(field(task, "state"), "\"not_applicable\"");
-            assert_eq!(field(summary, "verdict"), "\"not_applicable\"");
-            assert_eq!(
-                field(summary, "tasks"),
-                format!(
-                    "[{{\"mutation_applicability\":{expected},\"state\":\"not_applicable\",\
+                assert_eq!(field(task, "mutation_applicability"), expected);
+                assert_eq!(field(task, "state"), "\"not_applicable\"");
+                assert_eq!(field(summary, "verdict"), "\"not_applicable\"");
+                assert_eq!(
+                    field(summary, "tasks"),
+                    format!(
+                        "[{{\"mutation_applicability\":{expected},\"state\":\"not_applicable\",\
                      \"task_id\":\"model::double#mutation-unit\",\
                      \"task_kind\":\"mutation-unit\"}}]"
-                )
-            );
-        }
+                    )
+                );
+            }
 
-        #[test]
-        fn v9_projects_no_generated_mutants_to_its_frozen_empty_verdict() {
-            let run = mutation_run_with(TerminalState::NotApplicable {
-                reason: MutationApplicability::NoGeneratedMutants,
-            })
-            .with_schema_version_for_test(SchemaVersion::V9);
-            let rendered = run
-                .render()
-                .expect("the complete legacy JSONL document must render");
-            let events = run
-                .events()
-                .expect("the legacy mutation applicability projection must compose");
-            let task = events.first().expect("the mutation task event must exist");
-            let summary = events.last().expect("the mutation summary must exist");
-            let empty_evidence = "{\"caught\":{\"count\":0,\"items\":[]},\"unviable\":{\
+            #[test]
+            fn v9_projects_no_generated_mutants_to_its_frozen_empty_verdict() {
+                let run = mutation_run_with(TerminalState::NotApplicable {
+                    reason: MutationApplicability::NoGeneratedMutants,
+                })
+                .with_schema_version_for_test(SchemaVersion::V9);
+                let rendered = run
+                    .render()
+                    .expect("the complete legacy JSONL document must render");
+                let events = run
+                    .events()
+                    .expect("the legacy mutation applicability projection must compose");
+                let task = events.first().expect("the mutation task event must exist");
+                let summary = events.last().expect("the mutation summary must exist");
+                let empty_evidence = "{\"caught\":{\"count\":0,\"items\":[]},\"unviable\":{\
                 \"count\":0,\"items\":[]}}";
 
-            assert_eq!(field(task, "schema_version"), "9");
-            assert_eq!(field(task, "state"), "\"passed\"");
-            assert_eq!(
-                field(task, "observation"),
-                "{\"stderr\":{\"retained\":\"\",\"total_bytes\":0,\"truncated\":false},\
+                assert_eq!(field(task, "schema_version"), "9");
+                assert_eq!(field(task, "state"), "\"passed\"");
+                assert_eq!(
+                    field(task, "observation"),
+                    "{\"stderr\":{\"retained\":\"\",\"total_bytes\":0,\"truncated\":false},\
                  \"stdout\":{\"retained\":\"\",\"total_bytes\":0,\"truncated\":false}}"
-            );
-            assert_eq!(field(task, "mutation_evidence"), empty_evidence);
-            assert_eq!(field(summary, "verdict"), "\"passed\"");
-            assert_eq!(
-                field(summary, "tasks"),
-                format!(
-                    "[{{\"mutation_evidence\":{empty_evidence},\"state\":\"passed\",\
+                );
+                assert_eq!(field(task, "mutation_evidence"), empty_evidence);
+                assert_eq!(field(summary, "verdict"), "\"passed\"");
+                assert_eq!(
+                    field(summary, "tasks"),
+                    format!(
+                        "[{{\"mutation_evidence\":{empty_evidence},\"state\":\"passed\",\
                      \"task_id\":\"model::double#mutation-unit\",\
                      \"task_kind\":\"mutation-unit\"}}]"
-                )
-            );
-            let applicability =
-                Key::parse("mutation_applicability").expect("the applicability key must parse");
-            assert_eq!(task.object().get(&applicability), None);
-            assert!(!field(summary, "tasks").contains("mutation_applicability"));
-            assert_eq!(
-                (
-                    rendered.len(),
-                    Digest::of_bytes(rendered.as_bytes()).to_string()
-                ),
-                (2302, "0dfa456358c032555b225bb6b0b96685".to_owned()),
-                "the complete canonical schema-V9 JSONL bytes must stay frozen"
-            );
-        }
+                    )
+                );
+                let applicability =
+                    Key::parse("mutation_applicability").expect("the applicability key must parse");
+                assert_eq!(task.object().get(&applicability), None);
+                assert!(!field(summary, "tasks").contains("mutation_applicability"));
+                assert_eq!(
+                    (
+                        rendered.len(),
+                        Digest::of_bytes(rendered.as_bytes()).to_string()
+                    ),
+                    (2302, "0dfa456358c032555b225bb6b0b96685".to_owned()),
+                    "the complete canonical schema-V9 JSONL bytes must stay frozen"
+                );
+            }
 
-        #[test]
-        fn mutation_failure_retains_gating_and_non_gating_evidence() {
-            let finding = MutationFailure {
-                candidate: mutant("survivor", 4),
-                kind: MutationFailureKind::Surviving,
-            };
-            let run = mutation_run_with(TerminalState::Failed {
-                observation: Observation::blank().with_mutation_evidence(MutationEvidence::new(
-                    vec![mutant("caught", 2)],
-                    vec![mutant("unviable", 3)],
-                )),
-                failure: TaskFailure::MutationFailures {
-                    findings: Box::new(MutationFailures::new(finding, Vec::new())),
-                },
-            });
+            #[test]
+            fn mutation_failure_retains_gating_and_non_gating_evidence() {
+                let finding = MutationFailure {
+                    candidate: mutant("survivor", 4),
+                    kind: MutationFailureKind::Surviving,
+                };
+                let run = mutation_run_with(TerminalState::Failed {
+                    observation: Observation::blank().with_mutation_evidence(
+                        MutationEvidence::new(
+                            vec![mutant("caught", 2)],
+                            vec![mutant("unviable", 3)],
+                        ),
+                    ),
+                    failure: TaskFailure::MutationFailures {
+                        findings: Box::new(MutationFailures::new(finding, Vec::new())),
+                    },
+                });
 
-            let events = run.events().expect("the mutation failure must compose");
-            let task = events.first().expect("the mutation task event must exist");
-            let summary = events
-                .last()
-                .expect("the mutation summary event must exist");
-            let evidence = field(task, "mutation_evidence");
-            let rendered_failure = field(task, "failure");
-            let tasks = field(summary, "tasks");
-            let failure: serde_json::Value =
-                serde_json::from_str(&rendered_failure).expect("the failure object must parse");
+                let events = run.events().expect("the mutation failure must compose");
+                let task = events.first().expect("the mutation task event must exist");
+                let summary = events
+                    .last()
+                    .expect("the mutation summary event must exist");
+                let evidence = field(task, "mutation_evidence");
+                let rendered_failure = field(task, "failure");
+                let tasks = field(summary, "tasks");
+                let failure: serde_json::Value =
+                    serde_json::from_str(&rendered_failure).expect("the failure object must parse");
 
-            assert_eq!(
-                tasks,
-                format!(
-                    "[{{\"failure_class\":\"verification\",\"mutation_evidence\":\
+                assert_eq!(
+                    tasks,
+                    format!(
+                        "[{{\"failure_class\":\"verification\",\"mutation_evidence\":\
                      {evidence},\"state\":\"failed\",\
                      \"task_id\":\"model::double#mutation-unit\",\
                      \"task_kind\":\"mutation-unit\"}}]"
-                )
-            );
-            assert_eq!(
-                failure
-                    .pointer("/checked")
-                    .and_then(serde_json::Value::as_str),
-                Some("every planned mutant satisfied the task-class policy")
-            );
-            assert_eq!(
-                failure
-                    .pointer("/found")
-                    .and_then(serde_json::Value::as_str),
-                Some("1 planned mutants violated the task-class policy")
-            );
-            assert_eq!(
-                failure
-                    .pointer("/target")
-                    .and_then(serde_json::Value::as_str),
-                Some("model::double")
-            );
-            assert_eq!(
-                failure
-                    .pointer("/task_kind")
-                    .and_then(serde_json::Value::as_str),
-                Some("mutation-unit")
-            );
-            assert_eq!(
-                failure
-                    .pointer("/command/state")
-                    .and_then(serde_json::Value::as_str),
-                Some("not-observed")
-            );
-            assert_eq!(
-                failure
-                    .pointer("/items/0/kind")
-                    .and_then(serde_json::Value::as_str),
-                Some("surviving")
-            );
-            assert_eq!(
-                failure
-                    .pointer("/items/0/candidate/name")
-                    .and_then(serde_json::Value::as_str),
-                Some("survivor")
-            );
-            assert!(failure.pointer("/tools/0/version").is_some());
-            assert!(failure.pointer("/remedy").is_some());
-        }
+                    )
+                );
+                assert_eq!(
+                    failure
+                        .pointer("/checked")
+                        .and_then(serde_json::Value::as_str),
+                    Some("every planned mutant satisfied the task-class policy")
+                );
+                assert_eq!(
+                    failure
+                        .pointer("/found")
+                        .and_then(serde_json::Value::as_str),
+                    Some("1 planned mutants violated the task-class policy")
+                );
+                assert_eq!(
+                    failure
+                        .pointer("/target")
+                        .and_then(serde_json::Value::as_str),
+                    Some("model::double")
+                );
+                assert_eq!(
+                    failure
+                        .pointer("/task_kind")
+                        .and_then(serde_json::Value::as_str),
+                    Some("mutation-unit")
+                );
+                assert_eq!(
+                    failure
+                        .pointer("/command/state")
+                        .and_then(serde_json::Value::as_str),
+                    Some("not-observed")
+                );
+                assert_eq!(
+                    failure
+                        .pointer("/items/0/kind")
+                        .and_then(serde_json::Value::as_str),
+                    Some("surviving")
+                );
+                assert_eq!(
+                    failure
+                        .pointer("/items/0/candidate/name")
+                        .and_then(serde_json::Value::as_str),
+                    Some("survivor")
+                );
+                assert!(failure.pointer("/tools/0/version").is_some());
+                assert!(failure.pointer("/remedy").is_some());
+            }
 
-        pub(in crate::evidence) fn exercise_mutation_evidence_variants() {
-            propagates_a_task_claim_composition_refusal();
-            mutation_verdict_evidence_is_identical_in_task_and_summary();
-            mutation_failure_retains_gating_and_non_gating_evidence();
-        }
+            pub(in crate::evidence) fn exercise_mutation_evidence_variants() {
+                propagates_a_task_claim_composition_refusal();
+                mutation_verdict_evidence_is_identical_in_task_and_summary();
+                mutation_failure_retains_gating_and_non_gating_evidence();
+            }
 
-        #[test]
-        fn public_events_exercise_every_private_planless_failure_shape() {
-            super::render::exercise_planless_failure_variants();
-        }
+            #[test]
+            fn public_events_exercise_every_private_planless_failure_shape() {
+                super::super::render::exercise_planless_failure_variants();
+            }
 
-        #[test]
-        fn mutation_refusal_omits_evidence() {
-            let run = mutation_run_with(TerminalState::Failed {
-                observation: Observation::blank(),
-                failure: TaskFailure::RunnerFailure {
-                    class: FailureClass::Tooling,
-                    detail: Diagnostic::bounded("cargo-mutants could not start"),
-                },
-            });
+            #[test]
+            fn mutation_refusal_omits_evidence() {
+                let run = mutation_run_with(TerminalState::Failed {
+                    observation: Observation::blank(),
+                    failure: TaskFailure::RunnerFailure {
+                        class: FailureClass::Tooling,
+                        detail: Diagnostic::bounded("cargo-mutants could not start"),
+                    },
+                });
 
-            let events = run.events().expect("the mutation refusal must compose");
-            let task = events.first().expect("the mutation task event must exist");
-            let summary = events
-                .last()
-                .expect("the mutation summary event must exist");
-            let key = Key::parse("mutation_evidence").expect("the evidence key must parse");
-            let observed = (task.object().get(&key), field(summary, "tasks"));
+                let events = run.events().expect("the mutation refusal must compose");
+                let task = events.first().expect("the mutation task event must exist");
+                let summary = events
+                    .last()
+                    .expect("the mutation summary event must exist");
+                let key = Key::parse("mutation_evidence").expect("the evidence key must parse");
+                let observed = (task.object().get(&key), field(summary, "tasks"));
 
-            assert_eq!(
-                observed,
-                (
-                    None,
-                    "[{\"failure_class\":\"tooling\",\"state\":\"failed\",\
+                assert_eq!(
+                    observed,
+                    (
+                        None,
+                        "[{\"failure_class\":\"tooling\",\"state\":\"failed\",\
                      \"task_id\":\"model::double#mutation-unit\",\
                      \"task_kind\":\"mutation-unit\"}]"
-                        .to_owned(),
-                )
-            );
-        }
+                            .to_owned(),
+                    )
+                );
+            }
 
-        #[test]
-        fn withheld_mutation_task_omits_evidence() {
-            let run = mutation_run_with(TerminalState::Withheld {
-                reason: Withheld::Unstarted,
-            });
+            #[test]
+            fn withheld_mutation_task_omits_evidence() {
+                let run = mutation_run_with(TerminalState::Withheld {
+                    reason: Withheld::Unstarted,
+                });
 
-            let events = run.events().expect("the withheld mutation must compose");
-            let task = events.first().expect("the mutation task event must exist");
-            let summary = events
-                .last()
-                .expect("the mutation summary event must exist");
-            let key = Key::parse("mutation_evidence").expect("the evidence key must parse");
-            let observed = (task.object().get(&key), field(summary, "tasks"));
+                let events = run.events().expect("the withheld mutation must compose");
+                let task = events.first().expect("the mutation task event must exist");
+                let summary = events
+                    .last()
+                    .expect("the mutation summary event must exist");
+                let key = Key::parse("mutation_evidence").expect("the evidence key must parse");
+                let observed = (task.object().get(&key), field(summary, "tasks"));
 
-            assert_eq!(
-                observed,
-                (
-                    None,
-                    "[{\"state\":\"unstarted\",\"task_id\":\
+                assert_eq!(
+                    observed,
+                    (
+                        None,
+                        "[{\"state\":\"unstarted\",\"task_id\":\
                      \"model::double#mutation-unit\",\"task_kind\":\"mutation-unit\"}]"
-                        .to_owned(),
-                )
-            );
-        }
+                            .to_owned(),
+                    )
+                );
+            }
 
-        #[test]
-        fn nonmutation_events_omit_mutation_evidence() {
-            let default_events = run("HEAD", 'a', &["double"])
-                .events()
-                .expect("the default evidence must compose");
-            let coverage_events = coverage_pass()
-                .events()
-                .expect("the coverage evidence must compose");
-            let key = Key::parse("mutation_evidence").expect("the evidence key must parse");
+            #[test]
+            fn nonmutation_events_omit_mutation_evidence() {
+                let default_events = run("HEAD", 'a', &["double"])
+                    .events()
+                    .expect("the default evidence must compose");
+                let coverage_events = coverage_pass()
+                    .events()
+                    .expect("the coverage evidence must compose");
+                let key = Key::parse("mutation_evidence").expect("the evidence key must parse");
 
-            let observed = [
-                default_events.first().expect("the default task must exist"),
-                default_events
-                    .last()
-                    .expect("the default summary must exist"),
-                coverage_events
-                    .first()
-                    .expect("the coverage task must exist"),
-                coverage_events
-                    .last()
-                    .expect("the coverage summary must exist"),
-            ]
-            .map(|event| event.object().get(&key));
+                let observed = [
+                    default_events.first().expect("the default task must exist"),
+                    default_events
+                        .last()
+                        .expect("the default summary must exist"),
+                    coverage_events
+                        .first()
+                        .expect("the coverage task must exist"),
+                    coverage_events
+                        .last()
+                        .expect("the coverage summary must exist"),
+                ]
+                .map(|event| event.object().get(&key));
 
-            assert_eq!(observed, [None, None, None, None]);
-        }
+                assert_eq!(observed, [None, None, None, None]);
+            }
 
-        #[test]
-        fn a_coverage_failure_retains_each_item_and_its_task_provenance() {
-            let events = coverage_failure()
-                .events()
-                .expect("the fixture evidence must compose");
-            let event = events.first().expect("the task event must exist");
+            #[test]
+            fn a_coverage_failure_retains_each_item_and_its_task_provenance() {
+                let events = coverage_failure()
+                    .events()
+                    .expect("the fixture evidence must compose");
+                let event = events.first().expect("the task event must exist");
 
-            let observed = [
-                "target",
-                "task_kind",
-                "target_detail",
-                "contracts",
-                "tools",
-                "coverage_claim",
-            ]
-            .map(|name| field(event, name));
+                let observed = [
+                    "target",
+                    "task_kind",
+                    "target_detail",
+                    "contracts",
+                    "tools",
+                    "coverage_claim",
+                ]
+                .map(|name| field(event, name));
 
-            assert_eq!(
-                observed,
-                [
-                    "\"model::double\"".to_owned(),
-                    "\"coverage-unit\"".to_owned(),
-                    "{\"cargo_target\":\"rust-test-isolator\",\"file\":\"src/lib.rs\",\
+                assert_eq!(
+                    observed,
+                    [
+                        "\"model::double\"".to_owned(),
+                        "\"coverage-unit\"".to_owned(),
+                        "{\"cargo_target\":\"rust-test-isolator\",\"file\":\"src/lib.rs\",\
                      \"function_kind\":\"free-function\",\"module_path\":\"model\",\
                      \"name\":\"double\",\"owner\":{\"kind\":\"free\"},\
                      \"package\":\"rust-test-isolator\",\"span_end\":32,\"span_start\":0,\
                      \"target_kind\":\"lib\",\"visibility\":\"public\"}"
-                        .to_owned(),
-                    "[{\"class\":\"unit\",\"prefix\":\"model::tests::double\",\
+                            .to_owned(),
+                        "[{\"class\":\"unit\",\"prefix\":\"model::tests::double\",\
                      \"test_count\":1}]"
-                        .to_owned(),
-                    coverage_tools(),
-                    CLAIM_JSON.to_owned(),
-                ],
-                "one self-contained event must bind exact findings to their function and class"
-            );
-            let failure: serde_json::Value =
-                serde_json::from_str(&field(event, "failure")).expect("the failure must parse");
-            assert_eq!(
-                failure
-                    .pointer("/checked")
-                    .and_then(serde_json::Value::as_str),
-                Some("every required target coverage item executed")
-            );
-            assert_eq!(
-                failure
-                    .pointer("/found")
-                    .and_then(serde_json::Value::as_str),
-                Some("2 required coverage items were uncovered")
-            );
-            assert_eq!(
-                failure
-                    .pointer("/target")
-                    .and_then(serde_json::Value::as_str),
-                Some("model::double")
-            );
-            assert_eq!(
-                failure
-                    .pointer("/task_kind")
-                    .and_then(serde_json::Value::as_str),
-                Some("coverage-unit")
-            );
-            assert_eq!(
-                failure
-                    .pointer("/command/state")
-                    .and_then(serde_json::Value::as_str),
-                Some("not-observed")
-            );
-            assert_eq!(
-                failure
-                    .pointer("/count")
-                    .and_then(serde_json::Value::as_u64),
-                Some(2)
-            );
-            assert_eq!(
-                failure
-                    .pointer("/items/1/dimension/side")
-                    .and_then(serde_json::Value::as_str),
-                Some("not-taken")
-            );
-            assert_eq!(
-                failure.pointer("/tools"),
-                Some(
-                    &serde_json::from_str(&coverage_tools())
-                        .expect("the exact tool evidence must parse")
-                )
-            );
-            assert!(failure.pointer("/remedy").is_some());
-        }
+                            .to_owned(),
+                        coverage_tools(),
+                        CLAIM_JSON.to_owned(),
+                    ],
+                    "one self-contained event must bind exact findings to their function and class"
+                );
+                let failure: serde_json::Value =
+                    serde_json::from_str(&field(event, "failure")).expect("the failure must parse");
+                assert_eq!(
+                    failure
+                        .pointer("/checked")
+                        .and_then(serde_json::Value::as_str),
+                    Some("every required target coverage item executed")
+                );
+                assert_eq!(
+                    failure
+                        .pointer("/found")
+                        .and_then(serde_json::Value::as_str),
+                    Some("2 required coverage items were uncovered")
+                );
+                assert_eq!(
+                    failure
+                        .pointer("/target")
+                        .and_then(serde_json::Value::as_str),
+                    Some("model::double")
+                );
+                assert_eq!(
+                    failure
+                        .pointer("/task_kind")
+                        .and_then(serde_json::Value::as_str),
+                    Some("coverage-unit")
+                );
+                assert_eq!(
+                    failure
+                        .pointer("/command/state")
+                        .and_then(serde_json::Value::as_str),
+                    Some("not-observed")
+                );
+                assert_eq!(
+                    failure
+                        .pointer("/count")
+                        .and_then(serde_json::Value::as_u64),
+                    Some(2)
+                );
+                assert_eq!(
+                    failure
+                        .pointer("/items/1/dimension/side")
+                        .and_then(serde_json::Value::as_str),
+                    Some("not-taken")
+                );
+                assert_eq!(
+                    failure.pointer("/tools"),
+                    Some(
+                        &serde_json::from_str(&coverage_tools())
+                            .expect("the exact tool evidence must parse")
+                    )
+                );
+                assert!(failure.pointer("/remedy").is_some());
+            }
 
-        #[test]
-        fn mutation_failure_evidence_retains_all_exact_kinds_in_order() {
-            let expected = [
-                ("survivor", 2, MutationFailureKind::Surviving),
-                ("timeout", 3, MutationFailureKind::TimedOut),
-                ("missing", 4, MutationFailureKind::Unaccounted),
-            ];
-            let items = expected.map(|(name, line, kind)| MutationFailure {
-                candidate: mutant(name, line),
-                kind,
-            });
-            let [first, second, third] = items;
-            let failure = TaskFailure::MutationFailures {
-                findings: Box::new(MutationFailures::new(first, vec![second, third])),
-            };
-
-            let rendered = failed(&failure).render();
-            let document: serde_json::Value =
-                serde_json::from_str(&rendered).expect("the evidence must parse");
-
-            assert_eq!(
-                document
-                    .pointer("/count")
-                    .and_then(serde_json::Value::as_u64),
-                Some(3)
-            );
-            for (index, (name, line, kind)) in expected.into_iter().enumerate() {
-                let field = |suffix: &str| format!("/items/{index}/{suffix}");
-                let text = |suffix: &str| {
-                    document
-                        .pointer(&field(suffix))
-                        .and_then(serde_json::Value::as_str)
+            #[test]
+            fn mutation_failure_evidence_retains_all_exact_kinds_in_order() {
+                let expected = [
+                    ("survivor", 2, MutationFailureKind::Surviving),
+                    ("timeout", 3, MutationFailureKind::TimedOut),
+                    ("missing", 4, MutationFailureKind::Unaccounted),
+                ];
+                let items = expected.map(|(name, line, kind)| MutationFailure {
+                    candidate: mutant(name, line),
+                    kind,
+                });
+                let [first, second, third] = items;
+                let failure = TaskFailure::MutationFailures {
+                    findings: Box::new(MutationFailures::new(first, vec![second, third])),
                 };
-                assert_eq!(text("kind"), Some(kind.name()));
-                assert_eq!(text("candidate/name"), Some(name));
-                assert_eq!(text("candidate/package"), Some("alpha"));
-                assert_eq!(text("candidate/file"), Some("alpha/src/lib.rs"));
-                assert_eq!(text("candidate/function"), Some("double"));
-                assert_eq!(text("candidate/replacement"), Some("0"));
-                assert_eq!(text("candidate/return_type"), Some("-> u64"));
+
+                let rendered = failed(&failure).render();
+                let document: serde_json::Value =
+                    serde_json::from_str(&rendered).expect("the evidence must parse");
+
                 assert_eq!(
                     document
-                        .pointer(&field("candidate/mutation_span/start/line"))
+                        .pointer("/count")
                         .and_then(serde_json::Value::as_u64),
-                    Some(line)
+                    Some(3)
                 );
+                for (index, (name, line, kind)) in expected.into_iter().enumerate() {
+                    let field = |suffix: &str| format!("/items/{index}/{suffix}");
+                    let text = |suffix: &str| {
+                        document
+                            .pointer(&field(suffix))
+                            .and_then(serde_json::Value::as_str)
+                    };
+                    assert_eq!(text("kind"), Some(kind.name()));
+                    assert_eq!(text("candidate/name"), Some(name));
+                    assert_eq!(text("candidate/package"), Some("alpha"));
+                    assert_eq!(text("candidate/file"), Some("alpha/src/lib.rs"));
+                    assert_eq!(text("candidate/function"), Some("double"));
+                    assert_eq!(text("candidate/replacement"), Some("0"));
+                    assert_eq!(text("candidate/return_type"), Some("-> u64"));
+                    assert_eq!(
+                        document
+                            .pointer(&field("candidate/mutation_span/start/line"))
+                            .and_then(serde_json::Value::as_u64),
+                        Some(line)
+                    );
+                }
             }
-        }
 
-        #[test]
-        fn a_passing_coverage_task_and_summary_retain_the_same_claim() {
-            let events = coverage_pass()
-                .events()
-                .expect("the fixture evidence must compose");
-            let task = events.first().expect("the task event must exist");
-            let summary = events.last().expect("the summary event must exist");
+            #[test]
+            fn a_passing_coverage_task_and_summary_retain_the_same_claim() {
+                let events = coverage_pass()
+                    .events()
+                    .expect("the fixture evidence must compose");
+                let task = events.first().expect("the task event must exist");
+                let summary = events.last().expect("the summary event must exist");
 
-            assert_eq!(field(task, "coverage_claim"), CLAIM_JSON);
-            assert_eq!(
-                field(summary, "tasks"),
-                "[{\"coverage_claim\":{\"boundary\":\
+                assert_eq!(field(task, "coverage_claim"), CLAIM_JSON);
+                assert_eq!(
+                    field(summary, "tasks"),
+                    "[{\"coverage_claim\":{\"boundary\":\
                  \"task-target-owned-source-span\",\"generated_function_count\":2,\
                  \"kind\":\"source-level-union\"},\"state\":\"passed\",\
                  \"task_id\":\"model::double#coverage-unit\",\
                  \"task_kind\":\"coverage-unit\"}]"
-            );
-        }
+                );
+            }
 
-        #[test]
-        fn every_event_retains_the_exact_coverage_probe_identity() {
-            let events = coverage_failure()
-                .events()
-                .expect("the fixture evidence must compose");
-            let expected = coverage_tools();
+            #[test]
+            fn every_event_retains_the_exact_coverage_probe_identity() {
+                let events = coverage_failure()
+                    .events()
+                    .expect("the fixture evidence must compose");
+                let expected = coverage_tools();
 
-            assert!(events.iter().all(|event| field(event, "tools") == expected));
-        }
+                assert!(events.iter().all(|event| field(event, "tools") == expected));
+            }
 
-        #[test]
-        fn the_summary_retains_each_actual_failure_class() {
-            let events = coverage_failure()
-                .events()
-                .expect("the fixture evidence must compose");
-            let summary = events.last().expect("the summary event must exist");
+            #[test]
+            fn the_summary_retains_each_actual_failure_class() {
+                let events = coverage_failure()
+                    .events()
+                    .expect("the fixture evidence must compose");
+                let summary = events.last().expect("the summary event must exist");
 
-            assert_eq!(
-                field(summary, "tasks"),
-                "[{\"coverage_claim\":{\"boundary\":\"task-target-owned-source-span\",\
+                assert_eq!(
+                    field(summary, "tasks"),
+                    "[{\"coverage_claim\":{\"boundary\":\"task-target-owned-source-span\",\
                  \"generated_function_count\":2,\"kind\":\"source-level-union\"},\
                  \"failure_class\":\"verification\",\"state\":\"failed\",\
                  \"task_id\":\"model::double#coverage-unit\",\
                  \"task_kind\":\"coverage-unit\"}]"
-            );
+                );
+            }
+        }
+
+        /// The `Run::render` contract.
+        mod render {
+            #[test]
+            fn preserves_legacy_generic_owner_identity_and_order() {
+                super::super::assert_legacy_generic_order();
+                super::super::assert_every_owner_shape_renders("process::Error");
+                super::super::assert_every_task_scope_renders();
+                super::super::assert_composed_event_refusals_propagate();
+            }
         }
     }
 }
@@ -8679,26 +8690,6 @@ mod tests {
     reason = "property contracts stay inline with the production function they verify"
 )]
 mod proptests {
-    mod run {
-        mod render {
-            use proptest::prelude::{ProptestConfig, proptest};
-
-            proptest! {
-                #![proptest_config(ProptestConfig::with_cases(16))]
-
-                #[test]
-                fn renders_every_supported_generic_owner_argument(
-                    argument in "[A-Za-z][A-Za-z0-9_]{0,7}",
-                ) {
-                    super::super::super::tests::assert_legacy_generic_order();
-                    super::super::super::tests::assert_every_owner_shape_renders(&argument);
-                    super::super::super::tests::assert_every_task_scope_renders();
-                    super::super::super::tests::assert_composed_event_refusals_propagate();
-                }
-            }
-        }
-    }
-
     #[expect(
         clippy::expect_used,
         reason = "the generated boundary witness must construct every closed evidence state"
@@ -9018,318 +9009,340 @@ mod proptests {
         }
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "the generated schema witness must construct only valid fixture states"
-    )]
-    mod events {
-        use super::super::tests::{
-            contracts, events::exercise_mutation_evidence_variants, key, options,
-            render::exercise_planless_failure_variants, snapshot, target, task, task_with_owner,
-        };
-        use crate::cli::Mode;
-        use crate::evidence::{Error, Run, SchemaVersion, coverage_claim};
-        use crate::failure::FailureClass;
-        use crate::model::contract::Unit;
-        use crate::model::function::{Owner, TraitPath, TypePath};
-        use crate::model::selector::Selector;
-        use crate::model::task::{
-            CoverageClaim, Diagnostic, MutationApplicability, Observation, RunSummary, Task,
-            TaskFailure, TaskOutcome, TaskScope, TerminalState, Withheld,
-        };
-        use core::num::NonZeroUsize;
-        use proptest::prelude::*;
+    mod run {
+        #[expect(
+            clippy::expect_used,
+            reason = "the generated schema witness must construct only valid fixture states"
+        )]
+        mod events {
+            use super::super::super::tests::{
+                contracts, key, options, render::exercise_planless_failure_variants,
+                run::events::exercise_mutation_evidence_variants, snapshot, target, task,
+                task_with_owner,
+            };
+            use crate::cli::Mode;
+            use crate::evidence::{Error, Run, SchemaVersion, coverage_claim};
+            use crate::failure::FailureClass;
+            use crate::model::contract::Unit;
+            use crate::model::function::{Owner, TraitPath, TypePath};
+            use crate::model::selector::Selector;
+            use crate::model::task::{
+                CoverageClaim, Diagnostic, MutationApplicability, Observation, RunSummary, Task,
+                TaskFailure, TaskOutcome, TaskScope, TerminalState, Withheld,
+            };
+            use core::num::NonZeroUsize;
+            use proptest::prelude::*;
 
-        /// One run in the given mode over exact generated outcomes.
-        fn run(mode: Mode, outcomes: Vec<TaskOutcome>) -> Run {
-            Run::new(
-                Selector::parse("HEAD").expect("the fixture selector must parse"),
-                options(),
-                RunSummary::from_outcomes(snapshot('a'), mode, outcomes)
-                    .expect("the generated outcomes must record"),
-            )
-        }
-
-        /// One coverage task carrying the source-level union claim.
-        fn coverage_outcome() -> TaskOutcome {
-            let function = key("covered");
-            TaskOutcome {
-                task: Task::new(
-                    target("covered"),
-                    TaskScope::CoverageUnit {
-                        unit: contracts::<Unit>(&function),
-                    },
+            /// One run in the given mode over exact generated outcomes.
+            fn run(mode: Mode, outcomes: Vec<TaskOutcome>) -> Run {
+                Run::new(
+                    Selector::parse("HEAD").expect("the fixture selector must parse"),
+                    options(),
+                    RunSummary::from_outcomes(snapshot('a'), mode, outcomes)
+                        .expect("the generated outcomes must record"),
                 )
-                .expect("the coverage scope must build"),
-                state: TerminalState::Passed {
-                    observation: Observation::blank()
-                        .with_coverage_claim(CoverageClaim::source_level_union(NonZeroUsize::MIN)),
-                },
-            }
-        }
-
-        /// One mutation task whose exact projection generated no candidate.
-        fn mutation_outcome() -> TaskOutcome {
-            let function = key("mutated");
-            TaskOutcome {
-                task: Task::new(
-                    target("mutated"),
-                    TaskScope::MutationUnit {
-                        unit: contracts::<Unit>(&function),
-                    },
-                )
-                .expect("the mutation scope must build"),
-                state: TerminalState::NotApplicable {
-                    reason: MutationApplicability::NoGeneratedMutants,
-                },
-            }
-        }
-
-        proptest! {
-            #[test]
-            fn v7_distinguishes_every_same_named_inherent_and_trait_method_in_failures_and_refusals(
-                name in "[a-z]{1,24}",
-                type_name in "[A-Z][a-z]{0,12}",
-                trait_name in "[A-Z][a-z]{0,12}",
-                detail in "[a-z]{1,24}",
-            ) {
-                let type_path = TypePath::parse(&type_name)
-                    .expect("the generated type path must parse");
-                let trait_path = TraitPath::parse(&trait_name)
-                    .expect("the generated trait path must parse");
-                let tasks = [
-                    task_with_owner(
-                        &name,
-                        Owner::Inherent {
-                            type_path: type_path.clone(),
-                        },
-                    ),
-                    task_with_owner(
-                        &name,
-                        Owner::Trait {
-                            trait_path,
-                            type_path,
-                        },
-                    ),
-                ];
-                let failed = tasks.clone().map(|task| TaskOutcome {
-                    task,
-                    state: TerminalState::Failed {
-                        observation: Observation::blank(),
-                        failure: TaskFailure::ZeroTestsSelected,
-                    },
-                });
-                let refused = tasks.map(|task| TaskOutcome {
-                    task,
-                    state: TerminalState::Refused {
-                        class: FailureClass::Tooling,
-                        detail: Diagnostic::bounded(&detail),
-                    },
-                });
-
-                let events = [
-                    run(Mode::Test, Vec::from(failed))
-                        .with_schema_version_for_test(SchemaVersion::V7)
-                        .events()
-                        .expect("the generated failures must compose"),
-                    run(Mode::Test, Vec::from(refused))
-                        .with_schema_version_for_test(SchemaVersion::V7)
-                        .events()
-                        .expect("the generated refusals must compose"),
-                ];
-                let observed = events
-                    .iter()
-                    .flat_map(|run_events| run_events.iter().take(2))
-                    .map(|event| {
-                        let parsed: serde_json::Value = serde_json::from_str(&event.render())
-                            .expect("the generated terminal event must parse");
-                        [
-                            "/failure/target_detail/name",
-                            "/failure/target_detail/owner/kind",
-                            "/failure/target_detail/owner/type_path",
-                            "/failure/target_detail/owner/trait_path",
-                        ]
-                        .map(|pointer| {
-                            parsed
-                                .pointer(pointer)
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_owned)
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                let identities = [
-                    [
-                        Some(name.clone()),
-                        Some("inherent".to_owned()),
-                        Some(type_name.clone()),
-                        None,
-                    ],
-                    [
-                        Some(name),
-                        Some("trait".to_owned()),
-                        Some(type_name),
-                        Some(trait_name),
-                    ],
-                ];
-                let expected = [identities.clone(), identities].concat();
-
-                prop_assert_eq!(observed, expected);
             }
 
-            #[test]
-            fn renders_every_schema_and_terminal_state(detail in "[a-z]{1,24}") {
-                exercise_planless_failure_variants();
-                exercise_mutation_evidence_variants();
-                let versions = [
-                    SchemaVersion::V1,
-                    SchemaVersion::V2,
-                    SchemaVersion::V3,
-                    SchemaVersion::V4,
-                    SchemaVersion::V5,
-                    SchemaVersion::V6,
-                    SchemaVersion::V7,
-                    SchemaVersion::V8,
-                    SchemaVersion::V9,
-                    SchemaVersion::V10,
-                    SchemaVersion::V11,
-                ];
-                for version in versions {
-                    let outcomes = vec![
-                        TaskOutcome {
-                            task: task("passed"),
-                            state: TerminalState::Passed {
-                                observation: Observation::blank(),
-                            },
+            /// One coverage task carrying the source-level union claim.
+            fn coverage_outcome() -> TaskOutcome {
+                let function = key("covered");
+                TaskOutcome {
+                    task: Task::new(
+                        target("covered"),
+                        TaskScope::CoverageUnit {
+                            unit: contracts::<Unit>(&function),
                         },
-                        TaskOutcome {
-                            task: task("failed"),
-                            state: TerminalState::Failed {
-                                observation: Observation::blank(),
-                                failure: TaskFailure::ZeroTestsSelected,
-                            },
+                    )
+                    .expect("the coverage scope must build"),
+                    state: TerminalState::Passed {
+                        observation: Observation::blank().with_coverage_claim(
+                            CoverageClaim::source_level_union(NonZeroUsize::MIN),
+                        ),
+                    },
+                }
+            }
+
+            /// One mutation task whose exact projection generated no candidate.
+            fn mutation_outcome() -> TaskOutcome {
+                let function = key("mutated");
+                TaskOutcome {
+                    task: Task::new(
+                        target("mutated"),
+                        TaskScope::MutationUnit {
+                            unit: contracts::<Unit>(&function),
                         },
-                        TaskOutcome {
-                            task: task("refused"),
-                            state: TerminalState::Refused {
-                                class: FailureClass::Tooling,
-                                detail: Diagnostic::bounded(&detail),
+                    )
+                    .expect("the mutation scope must build"),
+                    state: TerminalState::NotApplicable {
+                        reason: MutationApplicability::NoGeneratedMutants,
+                    },
+                }
+            }
+
+            proptest! {
+                #[test]
+                fn v7_distinguishes_every_same_named_inherent_and_trait_method_in_failures_and_refusals(
+                    name in "[a-z]{1,24}",
+                    type_name in "[A-Z][a-z]{0,12}",
+                    trait_name in "[A-Z][a-z]{0,12}",
+                    detail in "[a-z]{1,24}",
+                ) {
+                    let type_path = TypePath::parse(&type_name)
+                        .expect("the generated type path must parse");
+                    let trait_path = TraitPath::parse(&trait_name)
+                        .expect("the generated trait path must parse");
+                    let tasks = [
+                        task_with_owner(
+                            &name,
+                            Owner::Inherent {
+                                type_path: type_path.clone(),
                             },
-                        },
-                        TaskOutcome {
-                            task: task("withheld"),
-                            state: TerminalState::Withheld {
-                                reason: Withheld::Cancelled,
+                        ),
+                        task_with_owner(
+                            &name,
+                            Owner::Trait {
+                                trait_path,
+                                type_path,
                             },
-                        },
+                        ),
                     ];
-                    let rendered = run(Mode::Test, outcomes)
-                        .with_schema_version_for_test(version)
-                        .render()
-                        .expect("every generated schema must compose");
+                    let failed = tasks.clone().map(|task| TaskOutcome {
+                        task,
+                        state: TerminalState::Failed {
+                            observation: Observation::blank(),
+                            failure: TaskFailure::ZeroTestsSelected,
+                        },
+                    });
+                    let refused = tasks.map(|task| TaskOutcome {
+                        task,
+                        state: TerminalState::Refused {
+                            class: FailureClass::Tooling,
+                            detail: Diagnostic::bounded(&detail),
+                        },
+                    });
 
-                    let events = rendered
-                        .lines()
-                        .map(|line| {
-                            serde_json::from_str::<serde_json::Value>(line)
-                                .expect("every generated event must parse")
+                    let events = [
+                        run(Mode::Test, Vec::from(failed))
+                            .with_schema_version_for_test(SchemaVersion::V7)
+                            .events()
+                            .expect("the generated failures must compose"),
+                        run(Mode::Test, Vec::from(refused))
+                            .with_schema_version_for_test(SchemaVersion::V7)
+                            .events()
+                            .expect("the generated refusals must compose"),
+                    ];
+                    let observed = events
+                        .iter()
+                        .flat_map(|run_events| run_events.iter().take(2))
+                        .map(|event| {
+                            let parsed: serde_json::Value = serde_json::from_str(&event.render())
+                                .expect("the generated terminal event must parse");
+                            [
+                                "/failure/target_detail/name",
+                                "/failure/target_detail/owner/kind",
+                                "/failure/target_detail/owner/type_path",
+                                "/failure/target_detail/owner/trait_path",
+                            ]
+                            .map(|pointer| {
+                                parsed
+                                    .pointer(pointer)
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_owned)
+                            })
                         })
                         .collect::<Vec<_>>();
-                    let failed = events
-                        .iter()
-                        .find(|event| event["state"] == "failed")
-                        .and_then(|event| event.get("failure"))
-                        .expect("the failed task must carry failure evidence");
-                    let refused = events
-                        .iter()
-                        .find(|event| event["state"] == "refused")
-                        .and_then(|event| event.get("failure"))
-                        .expect("the refused task must carry failure evidence");
-                    let extended = matches!(
-                        version,
-                        SchemaVersion::V6
-                            | SchemaVersion::V7
-                            | SchemaVersion::V8
-                            | SchemaVersion::V9
-                            | SchemaVersion::V10
-                            | SchemaVersion::V11
-                    );
-                    let structured = matches!(
-                        version,
-                        SchemaVersion::V7
-                            | SchemaVersion::V8
-                            | SchemaVersion::V9
-                            | SchemaVersion::V10
-                            | SchemaVersion::V11
-                    );
+                    let identities = [
+                        [
+                            Some(name.clone()),
+                            Some("inherent".to_owned()),
+                            Some(type_name.clone()),
+                            None,
+                        ],
+                        [
+                            Some(name),
+                            Some("trait".to_owned()),
+                            Some(type_name),
+                            Some(trait_name),
+                        ],
+                    ];
+                    let expected = [identities.clone(), identities].concat();
 
-                    for failure in [failed, refused] {
-                        prop_assert_eq!(failure.get("checked").is_some(), extended);
-                        prop_assert_eq!(failure.get("target_detail").is_some(), structured);
-                        prop_assert_eq!(failure.get("contracts").is_some(), structured);
-                        let target_detail = failure.get("target_detail");
-                        prop_assert_eq!(
-                            target_detail
-                                .and_then(|identity| identity.get("name"))
-                                .is_some(),
-                            structured
-                        );
-                        prop_assert_eq!(
-                            target_detail
-                                .and_then(|identity| identity.get("owner"))
-                                .is_some(),
-                            structured
-                        );
-                    }
-
-                    prop_assert!(rendered.contains(&detail));
-                    prop_assert!(rendered.contains("\"state\":\"passed\""));
-                    prop_assert!(rendered.contains("\"state\":\"failed\""));
-                    prop_assert!(rendered.contains("\"state\":\"refused\""));
-                    prop_assert!(rendered.contains("\"state\":\"cancelled\""));
-
-                    let mutation = run(Mode::Mutation, vec![mutation_outcome()])
-                        .with_schema_version_for_test(version)
-                        .render()
-                        .expect("every mutation-applicability schema must compose");
-                    if version >= SchemaVersion::V10 {
-                        prop_assert!(mutation.contains("\"state\":\"not_applicable\""));
-                        prop_assert!(mutation.contains("\"verdict\":\"not_applicable\""));
-                        prop_assert!(mutation.contains("\"mutation_applicability\""));
-                    } else {
-                        prop_assert!(mutation.contains("\"state\":\"passed\""));
-                        prop_assert!(mutation.contains("\"verdict\":\"passed\""));
-                        prop_assert!(mutation.contains("\"mutation_evidence\""));
-                        prop_assert!(!mutation.contains("\"mutation_applicability\""));
-                    }
+                    prop_assert_eq!(observed, expected);
                 }
 
-                let coverage = run(Mode::Coverage, vec![coverage_outcome()])
-                    .render()
-                    .expect("the generated coverage evidence must compose");
-                let mutation = run(Mode::Mutation, vec![mutation_outcome()])
-                    .render()
-                    .expect("the generated mutation evidence must compose");
-                prop_assert!(coverage.contains("\"coverage_claim\""));
-                prop_assert!(mutation.contains("\"mutation_applicability\""));
-                prop_assert!(mutation.contains("\"reason\":\"no_generated_mutants\""));
+                #[test]
+                fn renders_every_schema_and_terminal_state(detail in "[a-z]{1,24}") {
+                    exercise_planless_failure_variants();
+                    exercise_mutation_evidence_variants();
+                    let versions = [
+                        SchemaVersion::V1,
+                        SchemaVersion::V2,
+                        SchemaVersion::V3,
+                        SchemaVersion::V4,
+                        SchemaVersion::V5,
+                        SchemaVersion::V6,
+                        SchemaVersion::V7,
+                        SchemaVersion::V8,
+                        SchemaVersion::V9,
+                        SchemaVersion::V10,
+                        SchemaVersion::V11,
+                    ];
+                    for version in versions {
+                        let outcomes = vec![
+                            TaskOutcome {
+                                task: task("passed"),
+                                state: TerminalState::Passed {
+                                    observation: Observation::blank(),
+                                },
+                            },
+                            TaskOutcome {
+                                task: task("failed"),
+                                state: TerminalState::Failed {
+                                    observation: Observation::blank(),
+                                    failure: TaskFailure::ZeroTestsSelected,
+                                },
+                            },
+                            TaskOutcome {
+                                task: task("refused"),
+                                state: TerminalState::Refused {
+                                    class: FailureClass::Tooling,
+                                    detail: Diagnostic::bounded(&detail),
+                                },
+                            },
+                            TaskOutcome {
+                                task: task("withheld"),
+                                state: TerminalState::Withheld {
+                                    reason: Withheld::Cancelled,
+                                },
+                            },
+                        ];
+                        let rendered = run(Mode::Test, outcomes)
+                            .with_schema_version_for_test(version)
+                            .render()
+                            .expect("every generated schema must compose");
 
-                let mut calls: u8 = 0;
-                let mut refuse_summary = |claim| {
-                    calls = calls.wrapping_add(1);
-                    if calls == 1 {
-                        coverage_claim(claim)
-                    } else {
-                        Err(Error::IntegerOutOfRange {
-                            domain: "generated function count",
-                            value: 2,
-                        })
+                        let events = rendered
+                            .lines()
+                            .map(|line| {
+                                serde_json::from_str::<serde_json::Value>(line)
+                                    .expect("every generated event must parse")
+                            })
+                            .collect::<Vec<_>>();
+                        let failed = events
+                            .iter()
+                            .find(|event| event["state"] == "failed")
+                            .and_then(|event| event.get("failure"))
+                            .expect("the failed task must carry failure evidence");
+                        let refused = events
+                            .iter()
+                            .find(|event| event["state"] == "refused")
+                            .and_then(|event| event.get("failure"))
+                            .expect("the refused task must carry failure evidence");
+                        let extended = matches!(
+                            version,
+                            SchemaVersion::V6
+                                | SchemaVersion::V7
+                                | SchemaVersion::V8
+                                | SchemaVersion::V9
+                                | SchemaVersion::V10
+                                | SchemaVersion::V11
+                        );
+                        let structured = matches!(
+                            version,
+                            SchemaVersion::V7
+                                | SchemaVersion::V8
+                                | SchemaVersion::V9
+                                | SchemaVersion::V10
+                                | SchemaVersion::V11
+                        );
+
+                        for failure in [failed, refused] {
+                            prop_assert_eq!(failure.get("checked").is_some(), extended);
+                            prop_assert_eq!(failure.get("target_detail").is_some(), structured);
+                            prop_assert_eq!(failure.get("contracts").is_some(), structured);
+                            let target_detail = failure.get("target_detail");
+                            prop_assert_eq!(
+                                target_detail
+                                    .and_then(|identity| identity.get("name"))
+                                    .is_some(),
+                                structured
+                            );
+                            prop_assert_eq!(
+                                target_detail
+                                    .and_then(|identity| identity.get("owner"))
+                                    .is_some(),
+                                structured
+                            );
+                        }
+
+                        prop_assert!(rendered.contains(&detail));
+                        prop_assert!(rendered.contains("\"state\":\"passed\""));
+                        prop_assert!(rendered.contains("\"state\":\"failed\""));
+                        prop_assert!(rendered.contains("\"state\":\"refused\""));
+                        prop_assert!(rendered.contains("\"state\":\"cancelled\""));
+
+                        let mutation = run(Mode::Mutation, vec![mutation_outcome()])
+                            .with_schema_version_for_test(version)
+                            .render()
+                            .expect("every mutation-applicability schema must compose");
+                        if version >= SchemaVersion::V10 {
+                            prop_assert!(mutation.contains("\"state\":\"not_applicable\""));
+                            prop_assert!(mutation.contains("\"verdict\":\"not_applicable\""));
+                            prop_assert!(mutation.contains("\"mutation_applicability\""));
+                        } else {
+                            prop_assert!(mutation.contains("\"state\":\"passed\""));
+                            prop_assert!(mutation.contains("\"verdict\":\"passed\""));
+                            prop_assert!(mutation.contains("\"mutation_evidence\""));
+                            prop_assert!(!mutation.contains("\"mutation_applicability\""));
+                        }
                     }
-                };
-                let refusal = run(Mode::Coverage, vec![coverage_outcome()])
-                    .composed_events(&mut refuse_summary)
-                    .expect_err("the generated summary refusal must propagate");
-                let is_integer_refusal = matches!(refusal, Error::IntegerOutOfRange { .. });
-                prop_assert!(is_integer_refusal);
+
+                    let coverage = run(Mode::Coverage, vec![coverage_outcome()])
+                        .render()
+                        .expect("the generated coverage evidence must compose");
+                    let mutation = run(Mode::Mutation, vec![mutation_outcome()])
+                        .render()
+                        .expect("the generated mutation evidence must compose");
+                    prop_assert!(coverage.contains("\"coverage_claim\""));
+                    prop_assert!(mutation.contains("\"mutation_applicability\""));
+                    prop_assert!(mutation.contains("\"reason\":\"no_generated_mutants\""));
+
+                    let mut calls: u8 = 0;
+                    let mut refuse_summary = |claim| {
+                        calls = calls.wrapping_add(1);
+                        if calls == 1 {
+                            coverage_claim(claim)
+                        } else {
+                            Err(Error::IntegerOutOfRange {
+                                domain: "generated function count",
+                                value: 2,
+                            })
+                        }
+                    };
+                    let refusal = run(Mode::Coverage, vec![coverage_outcome()])
+                        .composed_events(&mut refuse_summary)
+                        .expect_err("the generated summary refusal must propagate");
+                    let is_integer_refusal = matches!(refusal, Error::IntegerOutOfRange { .. });
+                    prop_assert!(is_integer_refusal);
+                }
+            }
+        }
+
+        mod render {
+            use proptest::prelude::{ProptestConfig, proptest};
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(16))]
+
+                #[test]
+                fn renders_every_supported_generic_owner_argument(
+                    argument in "[A-Za-z][A-Za-z0-9_]{0,7}",
+                ) {
+                    super::super::super::tests::assert_legacy_generic_order();
+                    super::super::super::tests::assert_every_owner_shape_renders(&argument);
+                    super::super::super::tests::assert_every_task_scope_renders();
+                    super::super::super::tests::assert_composed_event_refusals_propagate();
+                }
             }
         }
     }
