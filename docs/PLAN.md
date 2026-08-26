@@ -869,6 +869,16 @@ Current migration checkpoint:
   property witnesses under their exact owner paths; each focused default run
   passed one task, and each focused coverage and mutation run passed both
   contract-class tasks;
+- On 2026-08-26, the clean Symbiote Simple branch
+  `dkubb/fix/rti-owner-qualified-test-layout` at exact base `8367607`, head
+  `30fcb7d`, and tree `e8e4159` moved only existing unit and property modules
+  beneath their `Invocation` owner. Published RTI `0685d88`, tree `cff31fc`,
+  binary SHA-256 `45e6d73bcc5410417348a582a20a7ea1f5b6a5b2794bf1e8edf5fee10239f1da`,
+  independently passed the exact `8367607^..HEAD` consumer range: default
+  passed three tasks, coverage passed six, and mutation satisfied six tasks:
+  four passed and two were `not_applicable/no_generated_mutants`; its aggregate
+  verdict was `passed`. Both repositories retained exact clean postflights. The
+  branch is pushed but not merged and no pull request exists;
 - dogfooding added two real `Repo::init` failure witnesses and strengthened the
   `Selector::parse` property family until both coverage classes and mutation
   passed independently;
