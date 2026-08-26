@@ -3846,6 +3846,14 @@ mod tests {
                 an_observed_failed_task_supplies_its_failure_class();
             }
         }
+
+        /// The `RunSummary::first_failure_class` contract.
+        mod first_failure_class {
+            #[test]
+            fn selects_only_observed_failures_in_canonical_order() {
+                super::from_outcomes::exercise_first_failure_class_contract();
+            }
+        }
     }
 
     /// The `RunSummary::verdict` contract.
@@ -3853,14 +3861,6 @@ mod tests {
         #[test]
         fn derives_every_aggregate_disposition() {
             super::run_summary::from_outcomes::exercise_verdict_contract();
-        }
-    }
-
-    /// The `RunSummary::first_failure_class` contract.
-    mod first_failure_class {
-        #[test]
-        fn selects_only_observed_failures_in_canonical_order() {
-            super::run_summary::from_outcomes::exercise_first_failure_class_contract();
         }
     }
 }
@@ -3949,6 +3949,18 @@ mod proptests {
             }
             }
         }
+
+        mod first_failure_class {
+            use crate::model::task::tests::run_summary::from_outcomes::exercise_first_failure_class_contract;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn selects_every_failure_shape_for_every_generated_rotation(_rotate in any::<bool>()) {
+                    exercise_first_failure_class_contract();
+                }
+            }
+        }
     }
 
     mod verdict {
@@ -3959,18 +3971,6 @@ mod proptests {
             #[test]
             fn derives_every_disposition_for_every_generated_rotation(_rotate in any::<bool>()) {
                 exercise_verdict_contract();
-            }
-        }
-    }
-
-    mod first_failure_class {
-        use crate::model::task::tests::run_summary::from_outcomes::exercise_first_failure_class_contract;
-        use proptest::prelude::*;
-
-        proptest! {
-            #[test]
-            fn selects_every_failure_shape_for_every_generated_rotation(_rotate in any::<bool>()) {
-                exercise_first_failure_class_contract();
             }
         }
     }
