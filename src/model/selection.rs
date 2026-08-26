@@ -635,16 +635,18 @@ mod tests {
         (state >> INGRESS_COUNT_SHIFT, state & INGRESS_TOTAL_MASK)
     }
 
-    mod new {
-        use super::{FunctionQueryIngress, ingress_state};
+    mod function_query_ingress {
+        mod new {
+            use super::super::{FunctionQueryIngress, ingress_state};
 
-        #[test]
-        fn creates_an_empty_ingress_budget() {
-            let ingress = FunctionQueryIngress::new();
+            #[test]
+            fn creates_an_empty_ingress_budget() {
+                let ingress = FunctionQueryIngress::new();
 
-            let state = ingress_state(&ingress);
+                let state = ingress_state(&ingress);
 
-            assert_eq!(state, (0, 0));
+                assert_eq!(state, (0, 0));
+            }
         }
     }
 

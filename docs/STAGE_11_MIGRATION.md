@@ -53,7 +53,8 @@ Status has the following meaning:
 | 32 | `src/model/selection.rs` | `Error` / `fmt::Display` | `fmt` | 1 | 1 | 1 | 1 | preserved |
 | 33 | `src/model/selection.rs` | `FunctionQueries` | `parse_queries` | 1 | 5 | 1 | 5 | preserved |
 | 34 | `src/model/selection.rs` | `FunctionQuery` | `parse_query` | 1 | 7 | 1 | 9 | preserved |
-| 35 | `src/model/selection.rs` | `FunctionQueryIngress` | `accept`, `new` | 2 | 6 | 1 | 5 | pending |
+| 35a | `src/model/selection.rs` | `FunctionQueryIngress` | `new` | 1 | 1 | 0 | 0 | preserved |
+| 35b | `src/model/selection.rs` | `FunctionQueryIngress` | `accept` | 1 | 5 | 1 | 5 | pending |
 | 36 | `src/model/selection.rs` | `TargetSelection` | `parse_selection` | 1 | 4 | 1 | 3 | pending |
 | 37 | `src/model/selector.rs` | `Dispatch` | `after_snapshot`, `before_snapshot`, `dispatch_name`, `follows`, `head` | 5 | 15 | 5 | 5 | pending |
 | 38 | `src/model/selector.rs` | `ResolvedChange` | `compose` | 1 | 5 | 1 | 1 | pending |
@@ -63,11 +64,11 @@ Status has the following meaning:
 | 42 | `src/model/task.rs` | `TerminalState` | `state_name`, `terminal_coverage_claim`, `terminal_mutation_evidence` | 3 | 3 | 3 | 3 | pending |
 | 43 | `src/source/intersect.rs` | `Lines` | `byte_range` | 1 | 10 | 1 | 2 | pending |
 |  | **Mandatory total** |  |  | **66** | **269** | **62** | **143** |  |
-|  | **Preserved** |  |  | **48** | **202** | **45** | **119** |  |
-|  | **Pending** |  |  | **18** | **67** | **17** | **24** |  |
+|  | **Preserved** |  |  | **49** | **203** | **45** | **119** |  |
+|  | **Pending** |  |  | **17** | **66** | **17** | **24** |  |
 
 The mandatory total is therefore 128 prefixes and 412 legacy leaves. The
-preserved contracts account for 93 prefixes and 321 legacy leaves. The former
+preserved contracts account for 94 prefixes and 322 legacy leaves. The former
 collision row contains two distinct Rust implementations:
 
 - `impl From<process::Error> for Error`; and
