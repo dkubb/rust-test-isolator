@@ -1758,57 +1758,57 @@ mod tests {
                 assert_eq!(range_dispatch().head(), commit_tree('b'));
             }
         }
-    }
 
-    /// The `Dispatch::follows` contract.
-    mod follows {
-        use super::{commit_tree, object_id, range_dispatch};
-        use crate::model::selector::{Dispatch, RevisionExpression, SelectorKind};
+        /// The `Dispatch::follows` contract.
+        mod follows {
+            use super::super::{commit_tree, object_id, range_dispatch};
+            use crate::model::selector::{Dispatch, RevisionExpression, SelectorKind};
 
-        /// One explicit-range selector kind.
-        fn range() -> SelectorKind {
-            SelectorKind::BaseToHead {
-                start: RevisionExpression::parse("base")
-                    .expect("the fixture expression must parse"),
+            /// One explicit-range selector kind.
+            fn range() -> SelectorKind {
+                SelectorKind::BaseToHead {
+                    start: RevisionExpression::parse("base")
+                        .expect("the fixture expression must parse"),
+                }
             }
-        }
 
-        #[test]
-        fn current_change_rules_follow_only_the_shorthand() {
-            let current = SelectorKind::CurrentChange;
-            let range = range();
-            let dispatches = [
-                Dispatch::PendingCheckout {
-                    head: commit_tree('b'),
-                    checkout: object_id('c'),
-                },
-                Dispatch::FirstParent {
-                    parent: commit_tree('a'),
-                    head: commit_tree('b'),
-                },
-                Dispatch::Root {
-                    head: commit_tree('b'),
-                },
-            ];
-            for dispatch in dispatches {
-                assert!(dispatch.follows(&current));
-                assert!(!dispatch.follows(&range));
+            #[test]
+            fn current_change_rules_follow_only_the_shorthand() {
+                let current = SelectorKind::CurrentChange;
+                let range = range();
+                let dispatches = [
+                    Dispatch::PendingCheckout {
+                        head: commit_tree('b'),
+                        checkout: object_id('c'),
+                    },
+                    Dispatch::FirstParent {
+                        parent: commit_tree('a'),
+                        head: commit_tree('b'),
+                    },
+                    Dispatch::Root {
+                        head: commit_tree('b'),
+                    },
+                ];
+                for dispatch in dispatches {
+                    assert!(dispatch.follows(&current));
+                    assert!(!dispatch.follows(&range));
+                }
             }
-        }
 
-        #[test]
-        fn range_rules_follow_only_an_explicit_range() {
-            let current = SelectorKind::CurrentChange;
-            let range = range();
-            let dispatches = [
-                Dispatch::EmptyTreeRange {
-                    head: commit_tree('b'),
-                },
-                range_dispatch(),
-            ];
-            for dispatch in dispatches {
-                assert!(dispatch.follows(&range));
-                assert!(!dispatch.follows(&current));
+            #[test]
+            fn range_rules_follow_only_an_explicit_range() {
+                let current = SelectorKind::CurrentChange;
+                let range = range();
+                let dispatches = [
+                    Dispatch::EmptyTreeRange {
+                        head: commit_tree('b'),
+                    },
+                    range_dispatch(),
+                ];
+                for dispatch in dispatches {
+                    assert!(dispatch.follows(&range));
+                    assert!(!dispatch.follows(&current));
+                }
             }
         }
     }
@@ -2108,36 +2108,36 @@ mod proptests {
                 }
             }
         }
-    }
 
-    /// The `Dispatch::follows` contract.
-    mod follows {
-        use super::dispatch;
-        use crate::model::selector::{Dispatch, RevisionExpression, SelectorKind};
-        use proptest::prelude::{Strategy as _, prop_assert_eq, prop_oneof, proptest};
-        use proptest::strategy::Just;
-        use proptest::string::string_regex;
+        /// The `Dispatch::follows` contract.
+        mod follows {
+            use super::super::dispatch;
+            use crate::model::selector::{Dispatch, RevisionExpression, SelectorKind};
+            use proptest::prelude::{Strategy as _, prop_assert_eq, prop_oneof, proptest};
+            use proptest::strategy::Just;
+            use proptest::string::string_regex;
 
-        proptest! {
-            #[test]
-            fn accepts_exactly_the_selector_family_owned_by_the_rule(
-                dispatch in dispatch(),
-                kind in prop_oneof![
-                    Just(SelectorKind::CurrentChange),
-                    string_regex("[a-z][a-z0-9]{0,15}")
-                        .expect("the pattern must compile")
-                        .prop_map(|start| SelectorKind::BaseToHead {
-                            start: RevisionExpression::parse(&start)
-                                .expect("the generated expression must parse"),
-                        }),
-                ],
-            ) {
-                let range_rule = matches!(
-                    dispatch,
-                    Dispatch::EmptyTreeRange { .. } | Dispatch::Range { .. }
-                );
-                let range_selector = matches!(kind, SelectorKind::BaseToHead { .. });
-                prop_assert_eq!(dispatch.follows(&kind), range_rule == range_selector);
+            proptest! {
+                #[test]
+                fn accepts_exactly_the_selector_family_owned_by_the_rule(
+                    dispatch in dispatch(),
+                    kind in prop_oneof![
+                        Just(SelectorKind::CurrentChange),
+                        string_regex("[a-z][a-z0-9]{0,15}")
+                            .expect("the pattern must compile")
+                            .prop_map(|start| SelectorKind::BaseToHead {
+                                start: RevisionExpression::parse(&start)
+                                    .expect("the generated expression must parse"),
+                            }),
+                    ],
+                ) {
+                    let range_rule = matches!(
+                        dispatch,
+                        Dispatch::EmptyTreeRange { .. } | Dispatch::Range { .. }
+                    );
+                    let range_selector = matches!(kind, SelectorKind::BaseToHead { .. });
+                    prop_assert_eq!(dispatch.follows(&kind), range_rule == range_selector);
+                }
             }
         }
     }

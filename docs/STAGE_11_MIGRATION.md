@@ -60,7 +60,7 @@ Status has the following meaning:
 | 37b | `src/model/selector.rs` | `Dispatch` | `before_snapshot` | 1 | 5 | 1 | 1 | preserved |
 | 37c | `src/model/selector.rs` | `Dispatch` | `after_snapshot` | 1 | 2 | 1 | 1 | preserved |
 | 37d | `src/model/selector.rs` | `Dispatch` | `head` | 1 | 5 | 1 | 1 | preserved |
-| 37e | `src/model/selector.rs` | `Dispatch` | `follows` | 1 | 2 | 1 | 1 | pending |
+| 37e | `src/model/selector.rs` | `Dispatch` | `follows` | 1 | 2 | 1 | 1 | preserved |
 | 38 | `src/model/selector.rs` | `ResolvedChange` | `compose` | 1 | 5 | 1 | 1 | pending |
 | 39 | `src/model/task.rs` | `AggregateVerdict` | `verdict_name` | 1 | 1 | 1 | 1 | pending |
 | 40 | `src/model/task.rs` | `RunSummary` | `first_failure_class`, `from_outcomes`, `verdict` | 3 | 22 | 3 | 3 | pending |
@@ -68,11 +68,11 @@ Status has the following meaning:
 | 42 | `src/model/task.rs` | `TerminalState` | `state_name`, `terminal_coverage_claim`, `terminal_mutation_evidence` | 3 | 3 | 3 | 3 | pending |
 | 43 | `src/source/intersect.rs` | `Lines` | `byte_range` | 1 | 10 | 1 | 2 | pending |
 |  | **Mandatory total** |  |  | **66** | **269** | **62** | **143** |  |
-|  | **Preserved** |  |  | **55** | **225** | **51** | **131** |  |
-|  | **Pending** |  |  | **11** | **44** | **11** | **12** |  |
+|  | **Preserved** |  |  | **56** | **227** | **52** | **132** |  |
+|  | **Pending** |  |  | **10** | **42** | **10** | **11** |  |
 
 The mandatory total is therefore 128 prefixes and 412 legacy leaves. The
-preserved contracts account for 106 prefixes and 356 legacy leaves. The former
+preserved contracts account for 108 prefixes and 359 legacy leaves. The former
 collision row contains two distinct Rust implementations:
 
 - `impl From<process::Error> for Error`; and
