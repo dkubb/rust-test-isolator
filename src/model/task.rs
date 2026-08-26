@@ -2588,22 +2588,24 @@ mod tests {
         }
     }
 
-    /// The `TaskState::name` contract.
-    pub(super) mod task_state_name {
-        use super::passed;
-        use crate::model::task::{PendingState, TaskState};
+    pub(super) mod task_state {
+        /// The `TaskState::name` contract.
+        pub(in crate::model::task) mod task_state_name {
+            use super::super::passed;
+            use crate::model::task::{PendingState, TaskState};
 
-        pub(in crate::model::task) fn exercise() {
-            assert_eq!(
-                TaskState::Pending(PendingState::Running).task_state_name(),
-                "running"
-            );
-            assert_eq!(TaskState::Terminal(passed()).task_state_name(), "passed");
-        }
+            pub(in crate::model::task) fn exercise() {
+                assert_eq!(
+                    TaskState::Pending(PendingState::Running).task_state_name(),
+                    "running"
+                );
+                assert_eq!(TaskState::Terminal(passed()).task_state_name(), "passed");
+            }
 
-        #[test]
-        fn names_pending_and_terminal_states() {
-            exercise();
+            #[test]
+            fn names_pending_and_terminal_states() {
+                exercise();
+            }
         }
     }
 
@@ -3911,14 +3913,16 @@ mod proptests {
         }
     }
 
-    mod task_state_name {
-        use crate::model::task::tests::task_state_name::exercise;
-        use proptest::prelude::*;
+    mod task_state {
+        mod task_state_name {
+            use crate::model::task::tests::task_state::task_state_name::exercise;
+            use proptest::prelude::*;
 
-        proptest! {
+            proptest! {
             #[test]
             fn names_both_state_families_for_every_generated_rotation(_rotate in any::<bool>()) {
                 exercise();
+            }
             }
         }
     }

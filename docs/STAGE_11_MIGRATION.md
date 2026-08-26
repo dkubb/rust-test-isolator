@@ -66,15 +66,15 @@ Status has the following meaning:
 | 40a | `src/model/task.rs` | `RunSummary` | `from_outcomes` | 1 | 20 | 1 | 1 | preserved |
 | 40b | `src/model/task.rs` | `RunSummary` | `first_failure_class` | 1 | 1 | 1 | 1 | preserved |
 | 40c | `src/model/task.rs` | `RunSummary` | `verdict` | 1 | 1 | 1 | 1 | preserved |
-| 41 | `src/model/task.rs` | `TaskState` | `task_state_name` | 1 | 1 | 1 | 1 | pending |
+| 41 | `src/model/task.rs` | `TaskState` | `task_state_name` | 1 | 1 | 1 | 1 | preserved |
 | 42 | `src/model/task.rs` | `TerminalState` | `state_name`, `terminal_coverage_claim`, `terminal_mutation_evidence` | 3 | 3 | 3 | 3 | pending |
 | 43 | `src/source/intersect.rs` | `Lines` | `byte_range` | 1 | 10 | 1 | 2 | pending |
 |  | **Mandatory total** |  |  | **66** | **269** | **62** | **143** |  |
-|  | **Preserved** |  |  | **61** | **255** | **57** | **137** |  |
-|  | **Pending** |  |  | **5** | **14** | **5** | **6** |  |
+|  | **Preserved** |  |  | **62** | **256** | **58** | **138** |  |
+|  | **Pending** |  |  | **4** | **13** | **4** | **5** |  |
 
 The mandatory total is therefore 128 prefixes and 412 legacy leaves. The
-preserved contracts account for 118 prefixes and 392 legacy leaves. The former
+preserved contracts account for 120 prefixes and 394 legacy leaves. The former
 collision row contains two distinct Rust implementations:
 
 - `impl From<process::Error> for Error`; and
