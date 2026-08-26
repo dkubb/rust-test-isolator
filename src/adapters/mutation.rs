@@ -6695,11 +6695,13 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    mod terminal {
-        #[test]
-        fn projects_every_sealed_analysis_disposition() {
-            super::plan_mutation::exercise_terminal(false);
+    mod analysis {
+        #[cfg(unix)]
+        mod terminal {
+            #[test]
+            fn projects_every_sealed_analysis_disposition() {
+                super::super::plan_mutation::exercise_terminal(false);
+            }
         }
     }
 
@@ -10932,17 +10934,19 @@ mod proptests {
         }
     }
 
-    #[cfg(unix)]
-    mod terminal {
-        use crate::adapters::mutation::tests::plan_mutation::exercise_terminal;
-        use proptest::prelude::*;
+    mod analysis {
+        #[cfg(unix)]
+        mod terminal {
+            use crate::adapters::mutation::tests::plan_mutation::exercise_terminal;
+            use proptest::prelude::*;
 
-        proptest! {
-            #![proptest_config(ProptestConfig::with_cases(2))]
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(2))]
 
-            #[test]
-            fn projects_every_analysis_shape_in_every_generated_order(reverse in any::<bool>()) {
-                exercise_terminal(reverse);
+                #[test]
+                fn projects_every_analysis_shape_in_every_generated_order(reverse in any::<bool>()) {
+                    exercise_terminal(reverse);
+                }
             }
         }
     }

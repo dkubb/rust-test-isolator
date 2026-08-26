@@ -29,7 +29,7 @@ Status has the following meaning:
 | 10 | `src/adapters/coverage.rs` | `Error` / `fmt::Display` | `fmt` | 1 | 6 | 1 | 1 | preserved |
 | 11 | `src/adapters/coverage.rs` | `Error` / `From` | `from` | 1 | 1 | 1 | 1 | preserved |
 | 12 | `src/adapters/coverage.rs` | `TaskReport` | `command`, `path` | 2 | 2 | 2 | 2 | preserved |
-| 13 | `src/adapters/mutation.rs` | `Analysis` | `terminal` | 1 | 1 | 1 | 1 | pending |
+| 13 | `src/adapters/mutation.rs` | `Analysis` | `terminal` | 1 | 1 | 1 | 1 | preserved |
 | 14 | `src/adapters/mutation.rs` | `Selection` | `global_proof`, `global_regex` | 2 | 2 | 2 | 2 | pending |
 | 15 | `src/adapters/mutation.rs` | `TargetSelections` | `require_executor` | 1 | 1 | 1 | 1 | pending |
 | 16 | `src/adapters/mutation.rs` | `TaskReport` | `human` | 1 | 1 | 1 | 1 | pending |
@@ -61,11 +61,11 @@ Status has the following meaning:
 | 42 | `src/model/task.rs` | `TerminalState` | `state_name`, `terminal_coverage_claim`, `terminal_mutation_evidence` | 3 | 3 | 3 | 3 | pending |
 | 43 | `src/source/intersect.rs` | `Lines` | `byte_range` | 1 | 10 | 1 | 2 | pending |
 |  | **Mandatory total** |  |  | **66** | **269** | **62** | **143** |  |
-|  | **Preserved** |  |  | **25** | **69** | **22** | **39** |  |
-|  | **Pending** |  |  | **41** | **200** | **40** | **104** |  |
+|  | **Preserved** |  |  | **26** | **70** | **23** | **40** |  |
+|  | **Pending** |  |  | **40** | **199** | **39** | **103** |  |
 
 The mandatory total is therefore 128 prefixes and 412 legacy leaves. The
-preserved rows account for 47 prefixes and 108 legacy leaves. The former
+preserved rows account for 49 prefixes and 110 legacy leaves. The former
 collision row contains two distinct Rust implementations:
 
 - `impl From<process::Error> for Error`; and
