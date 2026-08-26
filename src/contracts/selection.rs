@@ -245,53 +245,55 @@ fn single_package<'set>(tests: &[&'set TestId]) -> Result<&'set PackageName, Err
     reason = "tests fail by panicking; the harness reports the message"
 )]
 mod tests {
-    mod class {
-        use crate::contracts::selection::Error;
-        use crate::failure::FailureClass;
+    mod error {
+        mod class {
+            use crate::contracts::selection::Error;
+            use crate::failure::FailureClass;
 
-        #[test]
-        fn classifies_every_selection_refusal_as_a_contract_failure() {
-            let errors = [
-                Error::EmptySelection,
-                Error::MixedPackages {
-                    packages: vec!["alpha".to_owned(), "beta".to_owned()],
-                },
-                Error::Projection {
-                    missing: vec!["alpha::missing".to_owned()],
-                    extra: vec!["alpha::extra".to_owned()],
-                },
-            ];
+            #[test]
+            fn classifies_every_selection_refusal_as_a_contract_failure() {
+                let errors = [
+                    Error::EmptySelection,
+                    Error::MixedPackages {
+                        packages: vec!["alpha".to_owned(), "beta".to_owned()],
+                    },
+                    Error::Projection {
+                        missing: vec!["alpha::missing".to_owned()],
+                        extra: vec!["alpha::extra".to_owned()],
+                    },
+                ];
 
-            let observed: Vec<FailureClass> = errors.iter().map(Error::class).collect();
+                let observed: Vec<FailureClass> = errors.iter().map(Error::class).collect();
 
-            assert_eq!(observed, vec![FailureClass::Contract; errors.len()]);
+                assert_eq!(observed, vec![FailureClass::Contract; errors.len()]);
+            }
         }
-    }
 
-    mod remedy {
-        use crate::contracts::selection::Error;
+        mod remedy {
+            use crate::contracts::selection::Error;
 
-        #[test]
-        fn gives_every_selection_refusal_its_exact_remedy() {
-            let errors = [
-                Error::EmptySelection,
-                Error::MixedPackages {
-                    packages: vec!["alpha".to_owned(), "beta".to_owned()],
-                },
-                Error::Projection {
-                    missing: vec!["alpha::missing".to_owned()],
-                    extra: vec!["alpha::extra".to_owned()],
-                },
-            ];
-            let remedies = [
-                "add at least one contract test for the target function",
-                "verify one package's contracts per task",
-                "re-run after the reported tests are added, renamed, or un-ignored",
-            ];
+            #[test]
+            fn gives_every_selection_refusal_its_exact_remedy() {
+                let errors = [
+                    Error::EmptySelection,
+                    Error::MixedPackages {
+                        packages: vec!["alpha".to_owned(), "beta".to_owned()],
+                    },
+                    Error::Projection {
+                        missing: vec!["alpha::missing".to_owned()],
+                        extra: vec!["alpha::extra".to_owned()],
+                    },
+                ];
+                let remedies = [
+                    "add at least one contract test for the target function",
+                    "verify one package's contracts per task",
+                    "re-run after the reported tests are added, renamed, or un-ignored",
+                ];
 
-            let observed: Vec<&str> = errors.iter().map(Error::remedy).collect();
+                let observed: Vec<&str> = errors.iter().map(Error::remedy).collect();
 
-            assert_eq!(observed, remedies);
+                assert_eq!(observed, remedies);
+            }
         }
     }
 
@@ -676,40 +678,42 @@ mod proptests {
         }
     }
 
-    mod class {
-        use super::*;
+    mod error {
+        mod class {
+            use super::super::*;
 
-        proptest! {
-            #[test]
-            fn classifies_every_generated_refusal_as_contract(error in errors()) {
-                let observed = error.class();
+            proptest! {
+                #[test]
+                fn classifies_every_generated_refusal_as_contract(error in errors()) {
+                    let observed = error.class();
 
-                prop_assert_eq!(observed, FailureClass::Contract);
+                    prop_assert_eq!(observed, FailureClass::Contract);
+                }
             }
         }
-    }
 
-    mod remedy {
-        use super::*;
+        mod remedy {
+            use super::super::*;
 
-        proptest! {
-            #[test]
-            fn maps_every_generated_refusal_to_its_exact_remedy(error in errors()) {
-                let expected = match &error {
-                    Error::EmptySelection => {
-                        "add at least one contract test for the target function"
-                    }
-                    Error::MixedPackages { .. } => {
-                        "verify one package's contracts per task"
-                    }
-                    Error::Projection { .. } => {
-                        "re-run after the reported tests are added, renamed, or un-ignored"
-                    }
-                };
+            proptest! {
+                #[test]
+                fn maps_every_generated_refusal_to_its_exact_remedy(error in errors()) {
+                    let expected = match &error {
+                        Error::EmptySelection => {
+                            "add at least one contract test for the target function"
+                        }
+                        Error::MixedPackages { .. } => {
+                            "verify one package's contracts per task"
+                        }
+                        Error::Projection { .. } => {
+                            "re-run after the reported tests are added, renamed, or un-ignored"
+                        }
+                    };
 
-                let observed = error.remedy();
+                    let observed = error.remedy();
 
-                prop_assert_eq!(observed, expected);
+                    prop_assert_eq!(observed, expected);
+                }
             }
         }
     }
