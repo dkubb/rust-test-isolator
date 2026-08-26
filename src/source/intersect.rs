@@ -149,7 +149,11 @@ impl Lines {
             };
             return Ok(point..point);
         }
-        let start = *self.starts.get(first).ok_or(out_of_bounds)?;
+        let start = *self
+            .starts
+            .get(first)
+            .filter(|_| first < lines)
+            .ok_or(out_of_bounds)?;
         let last = first.checked_add(count).ok_or(out_of_bounds)?;
         if last > lines {
             return Err(Error::OutOfBounds { line: last });
@@ -224,70 +228,78 @@ mod tests {
         }
     }
 
-    mod byte_range {
-        use super::super::{Error, Lines};
+    mod lines {
+        mod byte_range {
+            use super::super::super::{Error, Lines};
 
-        #[test]
-        fn covers_the_first_line_including_its_newline() {
-            let lines = Lines::new("ab\ncd\n");
-            assert_eq!(lines.byte_range(1, 1), Ok(0..3));
-        }
+            #[test]
+            fn covers_the_first_line_including_its_newline() {
+                let lines = Lines::new("ab\ncd\n");
+                assert_eq!(lines.byte_range(1, 1), Ok(0..3));
+            }
 
-        #[test]
-        fn covers_a_multi_line_run() {
-            let lines = Lines::new("ab\ncd\nef\n");
-            assert_eq!(lines.byte_range(2, 2), Ok(3..9));
-        }
+            #[test]
+            fn covers_a_multi_line_run() {
+                let lines = Lines::new("ab\ncd\nef\n");
+                assert_eq!(lines.byte_range(2, 2), Ok(3..9));
+            }
 
-        #[test]
-        fn covers_the_last_line_without_a_trailing_newline() {
-            let lines = Lines::new("ab\ncd");
-            assert_eq!(lines.byte_range(2, 1), Ok(3..5));
-        }
+            #[test]
+            fn covers_the_last_line_without_a_trailing_newline() {
+                let lines = Lines::new("ab\ncd");
+                assert_eq!(lines.byte_range(2, 1), Ok(3..5));
+            }
 
-        #[test]
-        fn a_zero_count_names_the_line_start_as_a_point() {
-            let lines = Lines::new("ab\ncd\n");
-            assert_eq!(lines.byte_range(2, 0), Ok(3..3));
-        }
+            #[test]
+            fn a_zero_count_names_the_line_start_as_a_point() {
+                let lines = Lines::new("ab\ncd\n");
+                assert_eq!(lines.byte_range(2, 0), Ok(3..3));
+            }
 
-        #[test]
-        fn a_zero_count_may_name_the_end_of_text_insertion_point() {
-            let lines = Lines::new("ab\ncd\n");
-            assert_eq!(lines.byte_range(3, 0), Ok(6..6));
-        }
+            #[test]
+            fn a_zero_count_may_name_the_end_of_text_insertion_point() {
+                let lines = Lines::new("ab\ncd\n");
+                assert_eq!(lines.byte_range(3, 0), Ok(6..6));
+            }
 
-        #[test]
-        fn refuses_line_zero() {
-            let lines = Lines::new("ab\n");
-            assert_eq!(lines.byte_range(0, 1), Err(Error::OutOfBounds { line: 0 }));
-        }
+            #[test]
+            fn refuses_line_zero() {
+                let lines = Lines::new("ab\n");
+                assert_eq!(lines.byte_range(0, 1), Err(Error::OutOfBounds { line: 0 }));
+            }
 
-        #[test]
-        fn refuses_a_start_past_the_end() {
-            let lines = Lines::new("ab\n");
-            assert_eq!(lines.byte_range(2, 1), Err(Error::OutOfBounds { line: 2 }));
-        }
+            #[test]
+            fn refuses_a_start_past_the_end() {
+                let lines = Lines::new("ab\n");
+                assert_eq!(lines.byte_range(2, 1), Err(Error::OutOfBounds { line: 2 }));
+            }
 
-        #[test]
-        fn refuses_a_run_past_the_end() {
-            let lines = Lines::new("ab\ncd\n");
-            assert_eq!(lines.byte_range(2, 2), Err(Error::OutOfBounds { line: 3 }));
-        }
+            #[test]
+            fn refuses_a_nonzero_range_in_empty_text() {
+                let lines = Lines::new("");
+                assert_eq!(lines.byte_range(1, 2), Err(Error::OutOfBounds { line: 1 }));
+            }
 
-        #[test]
-        fn refuses_a_zero_count_start_past_the_insertion_point() {
-            let lines = Lines::new("ab\ncd\n");
-            assert_eq!(lines.byte_range(4, 0), Err(Error::OutOfBounds { line: 4 }));
-        }
+            #[test]
+            fn refuses_a_run_past_the_end() {
+                let lines = Lines::new("ab\ncd\n");
+                assert_eq!(lines.byte_range(2, 2), Err(Error::OutOfBounds { line: 3 }));
+            }
 
-        #[test]
-        fn refuses_a_count_that_overflows_the_line_space() {
-            let lines = Lines::new("ab\ncd\n");
-            assert_eq!(
-                lines.byte_range(2, usize::MAX),
-                Err(Error::OutOfBounds { line: 2 })
-            );
+            #[test]
+            fn refuses_a_zero_count_start_past_the_insertion_point() {
+                let lines = Lines::new("ab\ncd\n");
+                assert_eq!(lines.byte_range(4, 0), Err(Error::OutOfBounds { line: 4 }));
+            }
+
+            #[test]
+            fn refuses_a_count_that_overflows_the_line_space() {
+                let lines = Lines::new("ab\ncd\n");
+                assert_eq!(
+                    lines.byte_range(2, usize::MAX),
+                    Err(Error::OutOfBounds { line: 2 })
+                );
+            }
         }
     }
 
@@ -365,12 +377,14 @@ mod proptests {
         }
     }
 
-    mod byte_range {
-        use super::super::Lines;
-        use proptest::collection::vec;
-        use proptest::prelude::{any, prop_assert_eq, proptest};
+    mod lines {
+        mod byte_range {
+            use super::super::super::{Error, Lines};
+            use core::ops::Range;
+            use proptest::collection::vec;
+            use proptest::prelude::{any, prop_assert_eq, proptest};
 
-        proptest! {
+            proptest! {
             #[test]
             fn line_ranges_tile_the_text(
                 pieces in vec("[a-z]{0,3}", 0..6),
@@ -408,6 +422,57 @@ mod proptests {
                         .expect("an indexed line must convert");
                     prop_assert_eq!(text.get(range), Some(*segment));
                 }
+            }
+
+            #[test]
+            fn matches_the_coordinate_grid_against_the_line_model(
+                pieces in vec("[a-z]{0,3}", 0..6),
+                trailing in any::<bool>(),
+            ) {
+                let mut text = pieces.join("\n");
+                if trailing {
+                    text.push('\n');
+                }
+                let table = Lines::new(&text);
+                let mut starts = Vec::new();
+                let mut cursor = 0;
+                for segment in text.split_inclusive('\n') {
+                    starts.push(cursor);
+                    cursor += segment.len();
+                }
+                let lines = starts.len();
+                let start_lines: Range<usize> = 0..8;
+                for start_line in start_lines {
+                    for count in (0..8).chain([usize::MAX]) {
+                        let expected = match start_line.checked_sub(1) {
+                            None => Err(Error::OutOfBounds { line: start_line }),
+                            Some(first) if count == 0 && first == lines => {
+                                Ok(text.len()..text.len())
+                            }
+                            Some(first) if count == 0 => starts
+                                .get(first)
+                                .copied()
+                                .map(|point| point..point)
+                                .ok_or(Error::OutOfBounds { line: start_line }),
+                            Some(first) => starts.get(first).copied().map_or(
+                                Err(Error::OutOfBounds { line: start_line }),
+                                |start| match first.checked_add(count) {
+                                    None => Err(Error::OutOfBounds { line: start_line }),
+                                    Some(last) if last > lines => {
+                                        Err(Error::OutOfBounds { line: last })
+                                    }
+                                    Some(last) => {
+                                        let end = starts.get(last).copied().unwrap_or(text.len());
+                                        Ok(start..end)
+                                    }
+                                },
+                            ),
+                        };
+
+                        prop_assert_eq!(table.byte_range(start_line, count), expected);
+                    }
+                }
+            }
             }
         }
     }

@@ -70,14 +70,14 @@ Status has the following meaning:
 | 42a | `src/model/task.rs` | `TerminalState` | `state_name` | 1 | 1 | 1 | 1 | preserved |
 | 42b | `src/model/task.rs` | `TerminalState` | `terminal_coverage_claim` | 1 | 1 | 1 | 1 | preserved |
 | 42c | `src/model/task.rs` | `TerminalState` | `terminal_mutation_evidence` | 1 | 1 | 1 | 1 | preserved |
-| 43 | `src/source/intersect.rs` | `Lines` | `byte_range` | 1 | 10 | 1 | 2 | pending |
+| 43 | `src/source/intersect.rs` | `Lines` | `byte_range` | 1 | 10 | 1 | 2 | preserved |
 |  | **Mandatory total** |  |  | **66** | **269** | **62** | **143** |  |
-|  | **Preserved** |  |  | **65** | **259** | **61** | **141** |  |
-|  | **Pending** |  |  | **1** | **10** | **1** | **2** |  |
+|  | **Preserved** |  |  | **66** | **269** | **62** | **143** |  |
+|  | **Pending** |  |  | **0** | **0** | **0** | **0** |  |
 
 The mandatory total is therefore 128 prefixes and 412 legacy leaves. The
-preserved contracts account for 126 prefixes and 400 legacy leaves. The former
-collision row contains two distinct Rust implementations:
+preserved contracts account for all 128 prefixes and 412 legacy leaves. The
+former collision row contains two distinct Rust implementations:
 
 - `impl From<process::Error> for Error`; and
 - `impl From<selection::Error> for Error`.
