@@ -1599,13 +1599,6 @@ impl MutationDispatch {
     }
 }
 
-/// Projects one completed mutation invocation without opening a new authority.
-#[inline]
-#[must_use]
-pub(crate) fn mutation_dispatch(run: MutationRun) -> MutationDispatch {
-    MutationDispatch::completed(run)
-}
-
 /// Validates one mutation projection while retaining its affine dispatch.
 #[inline]
 #[cfg(test)]
@@ -4393,9 +4386,9 @@ fn prepared_mutation_runner(
 /// Seals one completed mutation attempt without discarding collected outcomes.
 fn finish_mutation_attempt(result: Result<MutationRun, MutationRunFailure>) -> DispatchAttempt {
     match result {
-        Ok(completed) => {
-            DispatchAttempt::completed(ModeDispatch::Mutation(mutation_dispatch(completed)))
-        }
+        Ok(completed) => DispatchAttempt::completed(ModeDispatch::Mutation(
+            MutationDispatch::completed(completed),
+        )),
         Err(failure) => {
             let (outcomes, source) = failure.into_parts();
             DispatchAttempt::refused(Mode::Mutation, outcomes, mutation_reports_error(source))
@@ -4416,7 +4409,7 @@ const fn mutation_error(source: mutation_adapter::Error) -> Error {
 /// Completes one attempted mutation run as a dispatch.
 #[cfg(test)]
 fn mutation_run(run: Result<MutationRun, MutationRunFailure>) -> Result<MutationDispatch, Error> {
-    run.map(mutation_dispatch).map_err(|failure| {
+    run.map(MutationDispatch::completed).map_err(|failure| {
         let (_outcomes, source) = failure.into_parts();
         mutation_reports_error(source)
     })

@@ -6766,7 +6766,7 @@ mod tests {
             MutationApplicability, MutationFailureKind, Observation, RunSummary, Task,
             TaskDiscriminator, TaskFailure, TaskId, TaskOutcome, TerminalState, Withheld,
         };
-        use crate::pipeline::{mutation_dispatch, summarize_mutation};
+        use crate::pipeline::{MutationDispatch, summarize_mutation};
         use crate::plan::{MutationPlan, plan_default, task_root_name};
         use crate::process::{
             ArtifactCause, ArtifactExecutor as _, ArtifactRequest, Cancellation, ChildExecution,
@@ -7191,7 +7191,7 @@ mod tests {
                 } => panic!("the selected task must retain completed evidence"),
             };
 
-            let dispatch = mutation_dispatch(run);
+            let dispatch = MutationDispatch::Completed { run: Box::new(run) };
             let expected_outcomes = dispatch.outcomes().to_vec();
             let expected_reports = dispatch.reports();
 
@@ -7990,7 +7990,7 @@ mod tests {
                     ))
                     .exists()
             );
-            let dispatch = mutation_dispatch(run);
+            let dispatch = MutationDispatch::Completed { run: Box::new(run) };
             let expected_human = format!(
                 "rust-test-isolator: mutation after tree {expected_tree} produced 1 report(s) for 2 task(s)\n{}",
                 reports
@@ -8064,7 +8064,7 @@ mod tests {
                     .collect::<Vec<_>>(),
                 expected.iter().collect::<Vec<_>>()
             );
-            let dispatch = mutation_dispatch(run);
+            let dispatch = MutationDispatch::Completed { run: Box::new(run) };
             let reports = dispatch.reports();
             let expected_human = format!(
                 "rust-test-isolator: mutation after tree {expected_tree} produced 2 report(s) for 2 task(s)\n{}",
