@@ -1088,29 +1088,6 @@ mod tests {
         }
     }
 
-    mod module_functions {
-        use super::*;
-
-        #[test]
-        fn projects_only_proven_active_cfg_exclusive_definitions() {
-            let current = library(
-                "#[cfg(feature = \"extra\")] pub fn value(input: u8) { let _ = input; }\n\
-                 #[cfg(not(feature = \"extra\"))] pub fn value() {}\n\
-                 #[cfg(custom)] pub fn unknown() {}\n",
-            );
-            let functions = current
-                .module_functions()
-                .into_iter()
-                .map(|(key, visibility, inputs)| (key.qualified(), visibility.name(), inputs))
-                .collect::<Vec<_>>();
-
-            assert_eq!(
-                functions,
-                [("value".to_owned(), "public", ExplicitInputs::None)]
-            );
-        }
-    }
-
     mod inventory_contract {
         use super::*;
 
@@ -1259,6 +1236,29 @@ mod tests {
     }
 
     mod current_functions {
+        mod module_functions {
+            use super::super::*;
+
+            #[test]
+            fn projects_only_proven_active_cfg_exclusive_definitions() {
+                let current = library(
+                    "#[cfg(feature = \"extra\")] pub fn value(input: u8) { let _ = input; }\n\
+                     #[cfg(not(feature = \"extra\"))] pub fn value() {}\n\
+                     #[cfg(custom)] pub fn unknown() {}\n",
+                );
+                let functions = current
+                    .module_functions()
+                    .into_iter()
+                    .map(|(key, visibility, inputs)| (key.qualified(), visibility.name(), inputs))
+                    .collect::<Vec<_>>();
+
+                assert_eq!(
+                    functions,
+                    [("value".to_owned(), "public", ExplicitInputs::None)]
+                );
+            }
+        }
+
         mod resolve {
             use super::super::*;
 
@@ -2057,57 +2057,6 @@ mod proptests {
         }
     }
 
-    mod module_functions {
-        use super::{fixture, inventory, source};
-        use crate::model::function::{ExplicitInputs, TargetKind};
-        use proptest::prelude::*;
-
-        proptest! {
-            #[test]
-            fn projects_each_generated_cfg_twin_only_when_proven_active(
-                name in "function_[a-z][a-z0-9_]{0,15}",
-                active_has_inputs in any::<bool>(),
-            ) {
-                let no_inputs = "() {}";
-                let inputs = "(input: u8) { let _ = input; }";
-                let (active, inactive) = if active_has_inputs {
-                    (inputs, no_inputs)
-                } else {
-                    (no_inputs, inputs)
-                };
-                let source_text = format!(
-                    "#[cfg(feature = \"extra\")] pub fn {name}{inactive}\n\
-                     #[cfg(not(feature = \"extra\"))] pub fn {name}{active}\n"
-                );
-                let (index, sources, configurations) = fixture(
-                    vec![source("alpha", "alpha", TargetKind::Library, "src/lib.rs")],
-                    &[("src/lib.rs", &source_text)],
-                );
-                let current = inventory(&index, &sources, &configurations)
-                    .expect("the generated cfg twins must inventory");
-
-                let functions = current
-                    .module_functions()
-                    .into_iter()
-                    .map(|(key, visibility, explicit_inputs)| {
-                        (key.qualified(), visibility.name(), explicit_inputs)
-                    })
-                    .collect::<Vec<_>>();
-                let expected_inputs = if active_has_inputs {
-                    ExplicitInputs::Present
-                } else {
-                    ExplicitInputs::None
-                };
-
-                prop_assert_eq!(
-                    functions,
-                    [(name, "public", expected_inputs)],
-                    "only the proven-active cfg twin must define the contract",
-                );
-            }
-        }
-    }
-
     proptest! {
         #[test]
         fn every_generated_unique_exact_query_resolves(
@@ -2183,6 +2132,57 @@ mod proptests {
     }
 
     mod current_functions {
+        mod module_functions {
+            use super::super::{fixture, inventory, source};
+            use crate::model::function::{ExplicitInputs, TargetKind};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn projects_each_generated_cfg_twin_only_when_proven_active(
+                    name in "function_[a-z][a-z0-9_]{0,15}",
+                    active_has_inputs in any::<bool>(),
+                ) {
+                    let no_inputs = "() {}";
+                    let inputs = "(input: u8) { let _ = input; }";
+                    let (active, inactive) = if active_has_inputs {
+                        (inputs, no_inputs)
+                    } else {
+                        (no_inputs, inputs)
+                    };
+                    let source_text = format!(
+                        "#[cfg(feature = \"extra\")] pub fn {name}{inactive}\n\
+                         #[cfg(not(feature = \"extra\"))] pub fn {name}{active}\n"
+                    );
+                    let (index, sources, configurations) = fixture(
+                        vec![source("alpha", "alpha", TargetKind::Library, "src/lib.rs")],
+                        &[("src/lib.rs", &source_text)],
+                    );
+                    let current = inventory(&index, &sources, &configurations)
+                        .expect("the generated cfg twins must inventory");
+
+                    let functions = current
+                        .module_functions()
+                        .into_iter()
+                        .map(|(key, visibility, explicit_inputs)| {
+                            (key.qualified(), visibility.name(), explicit_inputs)
+                        })
+                        .collect::<Vec<_>>();
+                    let expected_inputs = if active_has_inputs {
+                        ExplicitInputs::Present
+                    } else {
+                        ExplicitInputs::None
+                    };
+
+                    prop_assert_eq!(
+                        functions,
+                        [(name, "public", expected_inputs)],
+                        "only the proven-active cfg twin must define the contract",
+                    );
+                }
+            }
+        }
+
         mod resolve {
             use super::super::{
                 Configurations, Error, PackageName, fixture, inventory, queries, source,
