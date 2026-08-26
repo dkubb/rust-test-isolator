@@ -568,20 +568,41 @@ Post-delivery sequence:
    expand its unit and generated contracts until the recorded 70-task coverage
    and mutation comparisons pass; do not weaken this tool's class-independent
    claims to make adoption easier.
-3. Continue adding missing unit and property contracts one function at a time.
-   For each test-only atom, run focused coverage, focused mutation, and clean
-   `just ci`, then repeat the canonical empty-tree sweep to measure the
-   remaining pre-plan backlog.
-4. Use exact function queries to drive every newly mapped unit and property
+3. Treat every uncovered region and surviving mutant as a data-model finding
+   before treating it as a test gap. Apply `state-space-minimization` and its
+   formal calculus: state the invariant and distinguish the representable
+   states from the contract-valid states. Prefer a constructive data type whose
+   inhabitants are exactly the valid states, or the data structure that
+   supports the required operations without intermediate conversions. Use a
+   sealed smart constructor only when Rust cannot express the invariant
+   constructively. Let the narrower representation delete defensive branches
+   and mutation sites before adding tests. Use a `formal-design` round when
+   more than one carrier or representation remains viable; skip it when
+   reviewed semantics determine one mechanical simplification.
+4. Classify each mutation against the valid state set. When the mutated form is
+   equivalent for every valid input, adopt the narrower implementation or
+   refactor the representation so the mutation cannot be generated. Add or
+   strengthen a test only when a real contract-valid input distinguishes the
+   original behavior from the mutant. Never introduce a test-only constructor
+   or recreate an impossible state for coverage.
+5. Continue preserving or adding unit and property contracts one function at a
+   time. Move an existing legacy witness without changing its behavior. For
+   genuinely uncovered valid behavior, add unit coverage first, then applicable
+   property coverage. A function with neither a receiver nor a value parameter
+   does not require an artificial property test; when such a property class is
+   authored, it remains enforced. For each atom, run focused coverage, focused
+   mutation, and clean `just ci`, then repeat the canonical empty-tree sweep to
+   measure the remaining pre-plan backlog.
+6. Use exact function queries to drive every newly mapped unit and property
    class to 100% isolated coverage without waiting for the full sweep to plan.
-5. Completed: the owner-qualified grammar resolves idiomatic same-named
+7. Completed: the owner-qualified grammar resolves idiomatic same-named
    methods without production renames. Equal or ancestor-related projected
    namespaces refuse before inventory or execution. Rename a production symbol
    only when its name is independently wrong.
-6. Classify and repair the first exact target reported by the canonical
+8. Classify and repair the first exact target reported by the canonical
    empty-tree coverage sweep, then repeat the sweep to measure the remaining
    missing contracts, legacy paths, and empty private scopes.
-7. Once the full empty-tree coverage sweep passes, begin the empty-tree
+9. Once the full empty-tree coverage sweep passes, begin the empty-tree
    mutation sweep in the same deterministic order.
 
 The 2026-08-19 workspace, lockfile, and ambient-input repairs completed the former
