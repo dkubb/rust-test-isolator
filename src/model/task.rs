@@ -2526,54 +2526,54 @@ mod tests {
                 exercise();
             }
         }
-    }
 
-    /// The `TerminalState::terminal_mutation_evidence` contract.
-    pub(super) mod terminal_mutation_evidence {
-        use super::{mutation_candidate, observation};
-        use crate::failure::FailureClass;
-        use crate::model::task::{
-            Diagnostic, MutationApplicability, MutationEvidence, TaskFailure, TerminalState,
-            Withheld,
-        };
-
-        pub(in crate::model::task) fn exercise() {
-            let observed = observation().with_mutation_evidence(MutationEvidence::new(
-                vec![mutation_candidate("caught", 2)],
-                Vec::new(),
-            ));
-            let passed = TerminalState::Passed {
-                observation: observed.clone(),
+        /// The `TerminalState::terminal_mutation_evidence` contract.
+        pub(in crate::model::task) mod terminal_mutation_evidence {
+            use super::super::{mutation_candidate, observation};
+            use crate::failure::FailureClass;
+            use crate::model::task::{
+                Diagnostic, MutationApplicability, MutationEvidence, TaskFailure, TerminalState,
+                Withheld,
             };
-            let failed = TerminalState::Failed {
-                observation: observed,
-                failure: TaskFailure::ZeroTestsSelected,
-            };
-            let absent = [
-                TerminalState::Refused {
-                    class: FailureClass::Tooling,
-                    detail: Diagnostic::bounded("fixture refusal"),
-                },
-                TerminalState::NotApplicable {
-                    reason: MutationApplicability::NoGeneratedMutants,
-                },
-                TerminalState::Withheld {
-                    reason: Withheld::Unstarted,
-                },
-            ];
 
-            assert!(passed.terminal_mutation_evidence().is_some());
-            assert!(failed.terminal_mutation_evidence().is_some());
-            assert!(
-                absent
-                    .iter()
-                    .all(|state| state.terminal_mutation_evidence().is_none())
-            );
-        }
+            pub(in crate::model::task) fn exercise() {
+                let observed = observation().with_mutation_evidence(MutationEvidence::new(
+                    vec![mutation_candidate("caught", 2)],
+                    Vec::new(),
+                ));
+                let passed = TerminalState::Passed {
+                    observation: observed.clone(),
+                };
+                let failed = TerminalState::Failed {
+                    observation: observed,
+                    failure: TaskFailure::ZeroTestsSelected,
+                };
+                let absent = [
+                    TerminalState::Refused {
+                        class: FailureClass::Tooling,
+                        detail: Diagnostic::bounded("fixture refusal"),
+                    },
+                    TerminalState::NotApplicable {
+                        reason: MutationApplicability::NoGeneratedMutants,
+                    },
+                    TerminalState::Withheld {
+                        reason: Withheld::Unstarted,
+                    },
+                ];
 
-        #[test]
-        fn projects_evidence_only_from_observed_states() {
-            exercise();
+                assert!(passed.terminal_mutation_evidence().is_some());
+                assert!(failed.terminal_mutation_evidence().is_some());
+                assert!(
+                    absent
+                        .iter()
+                        .all(|state| state.terminal_mutation_evidence().is_none())
+                );
+            }
+
+            #[test]
+            fn projects_evidence_only_from_observed_states() {
+                exercise();
+            }
         }
     }
 
@@ -3901,18 +3901,18 @@ mod proptests {
             }
             }
         }
-    }
 
-    mod terminal_mutation_evidence {
-        use crate::model::task::tests::terminal_mutation_evidence::exercise;
-        use proptest::prelude::*;
+        mod terminal_mutation_evidence {
+            use crate::model::task::tests::terminal_state::terminal_mutation_evidence::exercise;
+            use proptest::prelude::*;
 
-        proptest! {
+            proptest! {
             #[test]
             fn projects_every_evidence_carrier_for_every_generated_rotation(
                 _rotate in any::<bool>()
             ) {
                 exercise();
+            }
             }
         }
     }
