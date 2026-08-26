@@ -516,6 +516,16 @@ Current dogfood evidence:
   partitions for every input and preserves the accepted context. Focused
   default passed one task; focused coverage and mutation each passed both
   contract-class tasks.
+- The repeated canonical sweep at `88a6401` reports 1,300 targets before
+  planning: 1,175 without usable unit contracts, 122 without usable property
+  contracts, three empty private scopes, and zero namespace collisions. Its
+  next exact target, `CoverageExecution::from_snapshot`, retains all seven
+  captured-source, path, topology, and span witnesses under the exact owner
+  namespace. One generated property varies captured bytes, canonical roots,
+  and plan concurrency while independently checking success, source absence
+  and refusal, both derived-path limits, invalid topology, and stale target
+  spans. Focused default passed one task; focused coverage and mutation each
+  passed both contract-class tasks.
 - The 2026-08-19 closure replay at `7de76a5` passes clean `just ci` and all
   three exact-head modes. Default and coverage ran serially with `--jobs 1`;
   mutation passed all 56 planned tasks after its focused evidence-schema replay

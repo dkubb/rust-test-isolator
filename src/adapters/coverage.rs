@@ -3213,7 +3213,6 @@ mod tests {
             Error as ProcessError, Executor, default_execute_cancellable,
         };
         use crate::scheduler::{RunnerFailure, TaskRunner};
-        use core::error::Error as _;
         use core::fmt;
         use core::num::{NonZeroI32, NonZeroU8, NonZeroUsize};
         use std::collections::BTreeSet;
@@ -3696,190 +3695,200 @@ mod tests {
             assert_eq!(result, Err(expected));
         }
 
-        #[test]
-        fn derives_every_input_from_one_captured_after_snapshot() {
-            let owned_root = tempdir().expect("the owned root must build");
-            let owned = absolute(owned_root.path());
-            let workspace = absolute("/workspace");
-            let source = "x".repeat(32);
-            let git = Captured {
-                source: Some(source.clone()),
+        mod from_snapshot {
+            use super::{
+                Captured, CoverageExecution, Error, FailureClass, MAX_PATH_BYTES, PathBuf,
+                RefusingSource, RepositoryPath, TargetSpan, absolute, configuration, long_root,
+                plan, snapshot, task_root_name, tempdir,
             };
-            let captured = snapshot(&git);
-            let plan = plan();
+            use core::error::Error as _;
 
-            let execution = CoverageExecution::from_snapshot(
-                plan,
-                &captured,
-                &workspace,
-                &owned,
-                &configuration(),
-            )
-            .expect("captured sources must become isolated inputs");
+            #[test]
+            fn derives_every_input_from_one_captured_after_snapshot() {
+                let owned_root = tempdir().expect("the owned root must build");
+                let owned = absolute(owned_root.path());
+                let workspace = absolute("/workspace");
+                let source = "x".repeat(32);
+                let git = Captured {
+                    source: Some(source.clone()),
+                };
+                let captured = snapshot(&git);
+                let plan = plan();
 
-            assert_eq!(execution.after_tree(), captured.after_tree());
-            for task in execution.plan().plan().tasks() {
-                let (context, target) = execution
-                    .input(task.id())
-                    .expect("every planned task must retain one input");
-                let expected_target = TargetSpan::of(
-                    absolute("/workspace/src/lib.rs"),
-                    &source,
-                    task.target().id().span,
+                let execution = CoverageExecution::from_snapshot(
+                    plan,
+                    &captured,
+                    &workspace,
+                    &owned,
+                    &configuration(),
                 )
-                .expect("the expected target must build");
-                let expected_root = PathBuf::from(format!("{owned}/{}", task_root_name(task.id())));
-                assert_eq!(target, &expected_target);
-                assert_eq!(context.task_root, expected_root);
+                .expect("captured sources must become isolated inputs");
+
+                assert_eq!(execution.after_tree(), captured.after_tree());
+                for task in execution.plan().plan().tasks() {
+                    let (context, target) = execution
+                        .input(task.id())
+                        .expect("every planned task must retain one input");
+                    let expected_target = TargetSpan::of(
+                        absolute("/workspace/src/lib.rs"),
+                        &source,
+                        task.target().id().span,
+                    )
+                    .expect("the expected target must build");
+                    let expected_root =
+                        PathBuf::from(format!("{owned}/{}", task_root_name(task.id())));
+                    assert_eq!(target, &expected_target);
+                    assert_eq!(context.task_root, expected_root);
+                }
             }
-        }
 
-        #[test]
-        fn refuses_a_target_absent_from_the_captured_after_snapshot() {
-            let owned = absolute("/owned");
-            let workspace = absolute("/workspace");
-            let path = RepositoryPath::parse("src/lib.rs").expect("the path must parse");
-            let expected = Error::CapturedSource { path };
-            let git = Captured { source: None };
-            let captured = snapshot(&git);
+            #[test]
+            fn refuses_a_target_absent_from_the_captured_after_snapshot() {
+                let owned = absolute("/owned");
+                let workspace = absolute("/workspace");
+                let path = RepositoryPath::parse("src/lib.rs").expect("the path must parse");
+                let expected = Error::CapturedSource { path };
+                let git = Captured { source: None };
+                let captured = snapshot(&git);
 
-            let error = CoverageExecution::from_snapshot(
-                plan(),
-                &captured,
-                &workspace,
-                &owned,
-                &configuration(),
-            )
-            .expect_err("an absent captured target must refuse execution");
+                let error = CoverageExecution::from_snapshot(
+                    plan(),
+                    &captured,
+                    &workspace,
+                    &owned,
+                    &configuration(),
+                )
+                .expect_err("an absent captured target must refuse execution");
 
-            assert_eq!(error, expected);
-        }
+                assert_eq!(error, expected);
+            }
 
-        #[test]
-        fn retains_an_operational_captured_source_refusal() {
-            let owned = absolute("/owned");
-            let workspace = absolute("/workspace");
-            let refusing = RefusingSource;
-            let captured = snapshot(&refusing);
+            #[test]
+            fn retains_an_operational_captured_source_refusal() {
+                let owned = absolute("/owned");
+                let workspace = absolute("/workspace");
+                let refusing = RefusingSource;
+                let captured = snapshot(&refusing);
 
-            let error = CoverageExecution::from_snapshot(
-                plan(),
-                &captured,
-                &workspace,
-                &owned,
-                &configuration(),
-            )
-            .expect_err("an operational source refusal must not become absence");
+                let error = CoverageExecution::from_snapshot(
+                    plan(),
+                    &captured,
+                    &workspace,
+                    &owned,
+                    &configuration(),
+                )
+                .expect_err("an operational source refusal must not become absence");
 
-            assert_eq!(error.class(), FailureClass::Tooling);
-            assert!(error.to_string().contains("Git source lookup unavailable"));
-            assert!(error.source().is_some());
-            assert!(matches!(error, Error::CapturedSourceRead { .. }));
-        }
+                assert_eq!(error.class(), FailureClass::Tooling);
+                assert!(error.to_string().contains("Git source lookup unavailable"));
+                assert!(error.source().is_some());
+                assert!(matches!(error, Error::CapturedSourceRead { .. }));
+            }
 
-        #[test]
-        fn refuses_a_workspace_root_too_long_for_the_target_path() {
-            let workspace = long_root();
-            let owned = absolute("/owned");
-            let git = Captured {
-                source: Some("x".repeat(32)),
-            };
-            let captured = snapshot(&git);
-            let path = format!("{workspace}/src/lib.rs");
-            let expected = Error::InputPath {
-                detail: format!(
-                    "path is {} bytes, above the {MAX_PATH_BYTES}-byte limit",
-                    path.len().wrapping_sub(1)
-                ),
-                path,
-            };
+            #[test]
+            fn refuses_a_workspace_root_too_long_for_the_target_path() {
+                let workspace = long_root();
+                let owned = absolute("/owned");
+                let git = Captured {
+                    source: Some("x".repeat(32)),
+                };
+                let captured = snapshot(&git);
+                let path = format!("{workspace}/src/lib.rs");
+                let expected = Error::InputPath {
+                    detail: format!(
+                        "path is {} bytes, above the {MAX_PATH_BYTES}-byte limit",
+                        path.len().wrapping_sub(1)
+                    ),
+                    path,
+                };
 
-            let result = CoverageExecution::from_snapshot(
-                plan(),
-                &captured,
-                &workspace,
-                &owned,
-                &configuration(),
-            );
+                let result = CoverageExecution::from_snapshot(
+                    plan(),
+                    &captured,
+                    &workspace,
+                    &owned,
+                    &configuration(),
+                );
 
-            assert_eq!(result, Err(expected));
-        }
+                assert_eq!(result, Err(expected));
+            }
 
-        #[test]
-        fn refuses_an_owned_root_too_long_for_the_task_path() {
-            let workspace = absolute("/workspace");
-            let owned = long_root();
-            let git = Captured {
-                source: Some("x".repeat(32)),
-            };
-            let captured = snapshot(&git);
-            let task = plan()
-                .plan()
-                .tasks()
-                .first()
-                .expect("the plan must contain a task")
-                .clone();
-            let path = format!("{owned}/{}", task_root_name(task.id()));
-            let expected = Error::InputPath {
-                detail: format!(
-                    "path is {} bytes, above the {MAX_PATH_BYTES}-byte limit",
-                    path.len().wrapping_sub(1)
-                ),
-                path,
-            };
+            #[test]
+            fn refuses_an_owned_root_too_long_for_the_task_path() {
+                let workspace = absolute("/workspace");
+                let owned = long_root();
+                let git = Captured {
+                    source: Some("x".repeat(32)),
+                };
+                let captured = snapshot(&git);
+                let task = plan()
+                    .plan()
+                    .tasks()
+                    .first()
+                    .expect("the plan must contain a task")
+                    .clone();
+                let path = format!("{owned}/{}", task_root_name(task.id()));
+                let expected = Error::InputPath {
+                    detail: format!(
+                        "path is {} bytes, above the {MAX_PATH_BYTES}-byte limit",
+                        path.len().wrapping_sub(1)
+                    ),
+                    path,
+                };
 
-            let result = CoverageExecution::from_snapshot(
-                plan(),
-                &captured,
-                &workspace,
-                &owned,
-                &configuration(),
-            );
+                let result = CoverageExecution::from_snapshot(
+                    plan(),
+                    &captured,
+                    &workspace,
+                    &owned,
+                    &configuration(),
+                );
 
-            assert_eq!(result, Err(expected));
-        }
+                assert_eq!(result, Err(expected));
+            }
 
-        #[test]
-        fn refuses_an_owned_root_inside_the_workspace() {
-            let workspace = absolute("/workspace");
-            let git = Captured {
-                source: Some("x".repeat(32)),
-            };
-            let captured = snapshot(&git);
-            let expected = Error::InvalidTopology {
-                detail: "the task root lies inside the repository",
-            };
+            #[test]
+            fn refuses_an_owned_root_inside_the_workspace() {
+                let workspace = absolute("/workspace");
+                let git = Captured {
+                    source: Some("x".repeat(32)),
+                };
+                let captured = snapshot(&git);
+                let expected = Error::InvalidTopology {
+                    detail: "the task root lies inside the repository",
+                };
 
-            let result = CoverageExecution::from_snapshot(
-                plan(),
-                &captured,
-                &workspace,
-                &workspace,
-                &configuration(),
-            );
+                let result = CoverageExecution::from_snapshot(
+                    plan(),
+                    &captured,
+                    &workspace,
+                    &workspace,
+                    &configuration(),
+                );
 
-            assert_eq!(result, Err(expected));
-        }
+                assert_eq!(result, Err(expected));
+            }
 
-        #[test]
-        fn refuses_a_target_span_outside_its_captured_bytes() {
-            let owned = absolute("/owned");
-            let workspace = absolute("/workspace");
-            let git = Captured {
-                source: Some("x".to_owned()),
-            };
-            let captured = snapshot(&git);
+            #[test]
+            fn refuses_a_target_span_outside_its_captured_bytes() {
+                let owned = absolute("/owned");
+                let workspace = absolute("/workspace");
+                let git = Captured {
+                    source: Some("x".to_owned()),
+                };
+                let captured = snapshot(&git);
 
-            let error = CoverageExecution::from_snapshot(
-                plan(),
-                &captured,
-                &workspace,
-                &owned,
-                &configuration(),
-            )
-            .expect_err("a stale target span must refuse execution");
+                let error = CoverageExecution::from_snapshot(
+                    plan(),
+                    &captured,
+                    &workspace,
+                    &owned,
+                    &configuration(),
+                )
+                .expect_err("a stale target span must refuse execution");
 
-            assert!(matches!(error, Error::TargetSpan { .. }));
+                assert!(matches!(error, Error::TargetSpan { .. }));
+            }
         }
 
         #[test]
@@ -4326,6 +4335,310 @@ mod tests {
 )]
 mod proptests {
     pub(super) mod coverage_execution {
+        /// The `from_snapshot` contract over every captured-input scenario.
+        mod from_snapshot {
+            use super::super::super::tests::plan_with_jobs;
+            use super::super::super::{CoverageExecution, Error};
+            use crate::coverage::TargetSpan;
+            use crate::failure::FailureClass;
+            use crate::git::blob::TreeSources;
+            use crate::git::command::{Completion as GitCompletion, Error as GitError, Runner};
+            use crate::model::repository::{
+                AbsolutePath, BuildConfiguration, FeatureSelection, MAX_PATH_BYTES, ObjectId,
+                Profile, RepositoryPath, TargetTriple,
+            };
+            use crate::plan::task_root_name;
+            use core::error::Error as _;
+            use core::num::{NonZeroI32, NonZeroUsize};
+            use proptest::prelude::{any, prop_assert, prop_assert_eq, proptest};
+            use proptest::string::string_regex;
+            use proptest::test_runner::Config;
+            use std::path::{Path, PathBuf};
+
+            fn after_tree() -> ObjectId {
+                ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                    .expect("the after tree must parse")
+            }
+
+            fn absolute(path: impl AsRef<Path>) -> AbsolutePath {
+                AbsolutePath::parse(&path.as_ref().to_string_lossy())
+                    .expect("the generated absolute path must parse")
+            }
+
+            fn long_root() -> AbsolutePath {
+                let relative = "a/".repeat(2045);
+                absolute(format!("/{}", relative.trim_end_matches('/')))
+            }
+
+            #[derive(Debug)]
+            struct Captured {
+                source: Option<String>,
+            }
+
+            #[expect(
+                clippy::missing_trait_methods,
+                reason = "the generated source fixture retains the cancellable defaults"
+            )]
+            impl Runner for Captured {
+                fn run(&self, arguments: &[&str]) -> Result<GitCompletion, GitError> {
+                    if arguments.first() == Some(&"ls-tree") {
+                        return Ok(GitCompletion::Succeeded {
+                            stdout: self.source.as_ref().map_or_else(String::new, |_source| {
+                                let path = arguments
+                                    .last()
+                                    .and_then(|argument| argument.strip_prefix(":(top,literal)"))
+                                    .expect("the listing must carry a root-relative literal path");
+                                format!("100644 blob {}\t{path}\0", after_tree())
+                            }),
+                        });
+                    }
+                    self.source.as_ref().map_or_else(
+                        || {
+                            Ok(GitCompletion::Refused {
+                                code: NonZeroI32::MIN,
+                                stderr: "the generated source disappeared".to_owned(),
+                            })
+                        },
+                        |source| {
+                            Ok(GitCompletion::Succeeded {
+                                stdout: source.clone(),
+                            })
+                        },
+                    )
+                }
+
+                fn run_with_index(
+                    &self,
+                    _index_file: &Path,
+                    arguments: &[&str],
+                ) -> Result<GitCompletion, GitError> {
+                    self.run(arguments)
+                }
+            }
+
+            #[derive(Debug)]
+            struct RefusingSource;
+
+            #[expect(
+                clippy::missing_trait_methods,
+                reason = "the generated refusal fixture retains the cancellable defaults"
+            )]
+            impl Runner for RefusingSource {
+                fn run(&self, arguments: &[&str]) -> Result<GitCompletion, GitError> {
+                    Err(GitError::Spawn {
+                        arguments: arguments
+                            .iter()
+                            .map(|argument| (*argument).to_owned())
+                            .collect(),
+                        detail: "generated Git source lookup unavailable".to_owned(),
+                    })
+                }
+
+                fn run_with_index(
+                    &self,
+                    _index_file: &Path,
+                    arguments: &[&str],
+                ) -> Result<GitCompletion, GitError> {
+                    self.run(arguments)
+                }
+            }
+
+            fn snapshot(runner: &dyn Runner) -> TreeSources<'_> {
+                TreeSources::new(runner, after_tree(), after_tree())
+            }
+
+            proptest! {
+                #![proptest_config(Config::with_cases(16))]
+
+                #[test]
+                fn classifies_every_generated_captured_input_partition(
+                    source in string_regex("[a-z]{32,64}")
+                        .expect("the source pattern must compile"),
+                    short_source in string_regex("[a-z]{0,31}")
+                        .expect("the short-source pattern must compile"),
+                    workspace_name in string_regex("[a-z]{1,8}")
+                        .expect("the workspace pattern must compile"),
+                    owned_name in string_regex("[0-9]{1,8}")
+                        .expect("the owned-root pattern must compile"),
+                    high_concurrency in any::<bool>(),
+                ) {
+                    let jobs = if high_concurrency {
+                        NonZeroUsize::new(2).expect("two must be nonzero")
+                    } else {
+                        NonZeroUsize::MIN
+                    };
+                    let configuration = BuildConfiguration {
+                        target: TargetTriple::parse("x86_64-unknown-linux-gnu")
+                            .expect("the target must parse"),
+                        profile: Profile::Test,
+                        features: FeatureSelection::Default,
+                    };
+                    let valid_workspace = absolute(format!("/workspace/{workspace_name}"));
+                    let valid_owned = absolute(format!("/owned/{owned_name}"));
+                    let valid_git = Captured {
+                        source: Some(source.clone()),
+                    };
+                    let valid_captured = snapshot(&valid_git);
+
+                    let execution = CoverageExecution::from_snapshot(
+                        plan_with_jobs(jobs),
+                        &valid_captured,
+                        &valid_workspace,
+                        &valid_owned,
+                        &configuration,
+                    )
+                    .expect("every generated valid snapshot must build");
+                    let expected_plan = plan_with_jobs(jobs);
+                    prop_assert_eq!(execution.after_tree(), valid_captured.after_tree());
+                    prop_assert_eq!(execution.plan(), &expected_plan);
+                    for task in execution.plan().plan().tasks() {
+                        let (context, target) = execution
+                            .input(task.id())
+                            .expect("every generated task must retain one input");
+                        let expected_target = TargetSpan::of(
+                            absolute(format!("{valid_workspace}/src/lib.rs")),
+                            &source,
+                            task.target().id().span,
+                        )
+                        .expect("the generated target span must build");
+                        let expected_root =
+                            PathBuf::from(format!("{valid_owned}/{}", task_root_name(task.id())));
+                        prop_assert_eq!(target, &expected_target);
+                        prop_assert_eq!(
+                            &context.workspace,
+                            &PathBuf::from(valid_workspace.to_string())
+                        );
+                        prop_assert_eq!(&context.task_root, &expected_root);
+                        prop_assert_eq!(
+                            &context.lockfile,
+                            &PathBuf::from(valid_owned.to_string()).join("Cargo.lock")
+                        );
+                        prop_assert_eq!(&context.configuration, &configuration);
+                    }
+
+                    let absent = Captured { source: None };
+                    let absent_captured = snapshot(&absent);
+                    let absent_error = CoverageExecution::from_snapshot(
+                        plan_with_jobs(jobs),
+                        &absent_captured,
+                        &valid_workspace,
+                        &valid_owned,
+                        &configuration,
+                    )
+                    .expect_err("an absent generated source must refuse");
+                    prop_assert_eq!(
+                        absent_error,
+                        Error::CapturedSource {
+                            path: RepositoryPath::parse("src/lib.rs")
+                                .expect("the target path must parse"),
+                        }
+                    );
+
+                    let refusing = RefusingSource;
+                    let refusing_captured = snapshot(&refusing);
+                    let refusal_error = CoverageExecution::from_snapshot(
+                        plan_with_jobs(jobs),
+                        &refusing_captured,
+                        &valid_workspace,
+                        &valid_owned,
+                        &configuration,
+                    )
+                    .expect_err("a generated operational refusal must survive");
+                    prop_assert_eq!(refusal_error.class(), FailureClass::Tooling);
+                    prop_assert!(
+                        refusal_error
+                            .to_string()
+                            .contains("generated Git source lookup unavailable")
+                    );
+                    prop_assert!(refusal_error.source().is_some());
+                    prop_assert!(
+                        matches!(refusal_error, Error::CapturedSourceRead { .. }),
+                        "an operational refusal must retain captured-source identity"
+                    );
+
+                    let overflow_workspace = long_root();
+                    let overflow_git = Captured {
+                        source: Some(source),
+                    };
+                    let workspace_captured = snapshot(&overflow_git);
+                    let workspace_path = format!("{overflow_workspace}/src/lib.rs");
+                    let expected_workspace_error = Error::InputPath {
+                        detail: format!(
+                            "path is {} bytes, above the {MAX_PATH_BYTES}-byte limit",
+                            workspace_path.len().wrapping_sub(1)
+                        ),
+                        path: workspace_path,
+                    };
+                    let workspace_result = CoverageExecution::from_snapshot(
+                        plan_with_jobs(jobs),
+                        &workspace_captured,
+                        &overflow_workspace,
+                        &valid_owned,
+                        &configuration,
+                    );
+                    prop_assert_eq!(workspace_result, Err(expected_workspace_error));
+
+                    let owned_workspace = absolute(format!("/workspace/{workspace_name}"));
+                    let overflow_owned = long_root();
+                    let owned_captured = snapshot(&overflow_git);
+                    let first_task_id = plan_with_jobs(jobs)
+                        .plan()
+                        .tasks()
+                        .first()
+                        .expect("the generated plan must contain a task")
+                        .id()
+                        .clone();
+                    let owned_path =
+                        format!("{overflow_owned}/{}", task_root_name(&first_task_id));
+                    let expected_owned_error = Error::InputPath {
+                        detail: format!(
+                            "path is {} bytes, above the {MAX_PATH_BYTES}-byte limit",
+                            owned_path.len().wrapping_sub(1)
+                        ),
+                        path: owned_path,
+                    };
+                    let owned_result = CoverageExecution::from_snapshot(
+                        plan_with_jobs(jobs),
+                        &owned_captured,
+                        &owned_workspace,
+                        &overflow_owned,
+                        &configuration,
+                    );
+                    prop_assert_eq!(owned_result, Err(expected_owned_error));
+
+                    let topology_captured = snapshot(&overflow_git);
+                    let expected_topology_error = Error::InvalidTopology {
+                        detail: "the task root lies inside the repository",
+                    };
+                    let topology_result = CoverageExecution::from_snapshot(
+                        plan_with_jobs(jobs),
+                        &topology_captured,
+                        &owned_workspace,
+                        &owned_workspace,
+                        &configuration,
+                    );
+                    prop_assert_eq!(topology_result, Err(expected_topology_error));
+
+                    let short_git = Captured {
+                        source: Some(short_source),
+                    };
+                    let short_captured = snapshot(&short_git);
+                    let span_error = CoverageExecution::from_snapshot(
+                        plan_with_jobs(jobs),
+                        &short_captured,
+                        &owned_workspace,
+                        &absolute(format!("/owned/{owned_name}")),
+                        &configuration,
+                    )
+                    .expect_err("a generated stale target span must refuse");
+                    prop_assert!(
+                        matches!(span_error, Error::TargetSpan { .. }),
+                        "a short generated source must retain target-span identity"
+                    );
+                }
+            }
+        }
+
         /// The `after_tree` contract over generated object IDs.
         mod after_tree {
             use super::super::super::tests::coverage_execution;
