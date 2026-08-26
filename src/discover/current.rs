@@ -982,6 +982,63 @@ mod tests {
                 assert_eq!(results, expected);
             }
         }
+
+        #[expect(
+            clippy::module_inception,
+            reason = "the contract path mirrors the exact Rust source identity"
+        )]
+        mod error {
+            #[expect(
+                clippy::module_inception,
+                reason = "the contract path mirrors the exact Rust source identity"
+            )]
+            mod error {
+                mod source {
+                    use super::super::super::super::*;
+
+                    #[test]
+                    fn returns_each_nested_cause_and_no_cause_for_leaf_refusals() {
+                        let mut errors = vec![
+                            source_read_refusal("read refused"),
+                            source_projection_refusal(Error::MissingSource {
+                                path: path("src/projected.rs"),
+                            }),
+                            location_refusal(),
+                            spans_refusal(),
+                        ];
+                        errors.extend(leaf_refusals());
+
+                        let sources = errors
+                            .iter()
+                            .map(|error| error.source().map(ToString::to_string))
+                            .collect::<Vec<_>>();
+
+                        assert_eq!(
+                            sources,
+                            [
+                                Some("read refused".to_owned()),
+                                Some(
+                                    "claimed current source src/projected.rs is absent".to_owned()
+                                ),
+                                Some(
+                                    "path src/lib.rs is claimed by several targets: alpha:lib:first"
+                                        .to_owned()
+                                ),
+                                Some(
+                                    "src/lib.rs reports the unusable owned span 1..2".to_owned()
+                                ),
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                            ]
+                        );
+                    }
+                }
+            }
+        }
     }
 
     mod fmt {
@@ -1045,46 +1102,6 @@ mod tests {
                      alpha/bin:tool/run",
                     "function query \"disabled\" names alpha/lib:alpha/disabled, which is \
                      inactive",
-                ]
-            );
-        }
-    }
-
-    mod source {
-        use super::*;
-
-        #[test]
-        fn returns_each_nested_cause_and_no_cause_for_leaf_refusals() {
-            let mut errors = vec![
-                source_read_refusal("read refused"),
-                source_projection_refusal(Error::MissingSource {
-                    path: path("src/projected.rs"),
-                }),
-                location_refusal(),
-                spans_refusal(),
-            ];
-            errors.extend(leaf_refusals());
-
-            let sources = errors
-                .iter()
-                .map(|error| error.source().map(ToString::to_string))
-                .collect::<Vec<_>>();
-
-            assert_eq!(
-                sources,
-                [
-                    Some("read refused".to_owned()),
-                    Some("claimed current source src/projected.rs is absent".to_owned()),
-                    Some(
-                        "path src/lib.rs is claimed by several targets: alpha:lib:first".to_owned()
-                    ),
-                    Some("src/lib.rs reports the unusable owned span 1..2".to_owned()),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
                 ]
             );
         }
@@ -2015,6 +2032,42 @@ mod proptests {
                 }
             }
         }
+
+        #[expect(
+            clippy::module_inception,
+            reason = "the contract path mirrors the exact Rust source identity"
+        )]
+        mod error {
+            #[expect(
+                clippy::module_inception,
+                reason = "the contract path mirrors the exact Rust source identity"
+            )]
+            mod error {
+                mod source {
+                    use super::super::super::super::{ErrorShape, error_shapes};
+                    use core::error::Error as _;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn exposes_only_generated_nested_causes(shapes in error_shapes()) {
+                            let errors = shapes.iter().map(ErrorShape::error).collect::<Vec<_>>();
+                            let expected = shapes
+                                .iter()
+                                .map(ErrorShape::expected_source)
+                                .collect::<Vec<_>>();
+
+                            let sources = errors
+                                .iter()
+                                .map(|error| error.source().map(ToString::to_string))
+                                .collect::<Vec<_>>();
+
+                            prop_assert_eq!(sources, expected);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     mod fmt {
@@ -2033,30 +2086,6 @@ mod proptests {
                 let rendered = errors.iter().map(ToString::to_string).collect::<Vec<_>>();
 
                 prop_assert_eq!(rendered, expected);
-            }
-        }
-    }
-
-    mod source {
-        use super::{ErrorShape, error_shapes};
-        use core::error::Error as _;
-        use proptest::prelude::*;
-
-        proptest! {
-            #[test]
-            fn exposes_only_generated_nested_causes(shapes in error_shapes()) {
-                let errors = shapes.iter().map(ErrorShape::error).collect::<Vec<_>>();
-                let expected = shapes
-                    .iter()
-                    .map(ErrorShape::expected_source)
-                    .collect::<Vec<_>>();
-
-                let sources = errors
-                    .iter()
-                    .map(|error| error.source().map(ToString::to_string))
-                    .collect::<Vec<_>>();
-
-                prop_assert_eq!(sources, expected);
             }
         }
     }
