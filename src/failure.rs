@@ -357,82 +357,84 @@ mod tests {
     }
 
     /// The `ExitStatus::of` contract.
-    mod of {
-        use crate::failure::{ExitStatus, FailureClass, InputStability};
-        use crate::model::task::AggregateVerdict;
+    mod exit_status {
+        mod of {
+            use crate::failure::{ExitStatus, FailureClass, InputStability};
+            use crate::model::task::AggregateVerdict;
 
-        #[test]
-        fn a_passing_stable_invocation_exits_zero() {
-            assert_eq!(
-                ExitStatus::of(AggregateVerdict::Passed, InputStability::Stable).code(),
-                0
-            );
-        }
+            #[test]
+            fn a_passing_stable_invocation_exits_zero() {
+                assert_eq!(
+                    ExitStatus::of(AggregateVerdict::Passed, InputStability::Stable).code(),
+                    0
+                );
+            }
 
-        #[test]
-        fn a_stable_empty_selection_exits_zero() {
-            assert_eq!(
-                ExitStatus::of(AggregateVerdict::EmptySelection, InputStability::Stable),
-                ExitStatus::Success
-            );
-        }
+            #[test]
+            fn a_stable_empty_selection_exits_zero() {
+                assert_eq!(
+                    ExitStatus::of(AggregateVerdict::EmptySelection, InputStability::Stable),
+                    ExitStatus::Success
+                );
+            }
 
-        #[test]
-        fn a_stable_not_applicable_mutation_run_exits_zero() {
-            assert_eq!(
-                ExitStatus::of(AggregateVerdict::NotApplicable, InputStability::Stable),
-                ExitStatus::Success
-            );
-        }
+            #[test]
+            fn a_stable_not_applicable_mutation_run_exits_zero() {
+                assert_eq!(
+                    ExitStatus::of(AggregateVerdict::NotApplicable, InputStability::Stable),
+                    ExitStatus::Success
+                );
+            }
 
-        #[test]
-        fn a_failing_stable_invocation_is_a_verification_failure() {
-            assert_eq!(
-                ExitStatus::of(AggregateVerdict::Failed, InputStability::Stable),
-                ExitStatus::Failed(FailureClass::Verification)
-            );
-        }
+            #[test]
+            fn a_failing_stable_invocation_is_a_verification_failure() {
+                assert_eq!(
+                    ExitStatus::of(AggregateVerdict::Failed, InputStability::Stable),
+                    ExitStatus::Failed(FailureClass::Verification)
+                );
+            }
 
-        #[test]
-        fn drift_makes_a_passing_invocation_a_repository_failure() {
-            assert_eq!(
-                ExitStatus::of(AggregateVerdict::Passed, InputStability::Drifted),
-                ExitStatus::Failed(FailureClass::Repository)
-            );
-        }
+            #[test]
+            fn drift_makes_a_passing_invocation_a_repository_failure() {
+                assert_eq!(
+                    ExitStatus::of(AggregateVerdict::Passed, InputStability::Drifted),
+                    ExitStatus::Failed(FailureClass::Repository)
+                );
+            }
 
-        #[test]
-        fn drift_makes_an_empty_selection_a_repository_failure() {
-            assert_eq!(
-                ExitStatus::of(AggregateVerdict::EmptySelection, InputStability::Drifted),
-                ExitStatus::Failed(FailureClass::Repository)
-            );
-        }
+            #[test]
+            fn drift_makes_an_empty_selection_a_repository_failure() {
+                assert_eq!(
+                    ExitStatus::of(AggregateVerdict::EmptySelection, InputStability::Drifted),
+                    ExitStatus::Failed(FailureClass::Repository)
+                );
+            }
 
-        #[test]
-        fn drift_makes_not_applicable_a_repository_failure() {
-            assert_eq!(
-                ExitStatus::of(AggregateVerdict::NotApplicable, InputStability::Drifted),
-                ExitStatus::Failed(FailureClass::Repository)
-            );
-        }
+            #[test]
+            fn drift_makes_not_applicable_a_repository_failure() {
+                assert_eq!(
+                    ExitStatus::of(AggregateVerdict::NotApplicable, InputStability::Drifted),
+                    ExitStatus::Failed(FailureClass::Repository)
+                );
+            }
 
-        #[test]
-        fn drift_decides_over_a_failing_verdict() {
-            assert_eq!(
-                ExitStatus::of(AggregateVerdict::Failed, InputStability::Drifted),
-                ExitStatus::Failed(FailureClass::Repository)
-            );
-        }
+            #[test]
+            fn drift_decides_over_a_failing_verdict() {
+                assert_eq!(
+                    ExitStatus::of(AggregateVerdict::Failed, InputStability::Drifted),
+                    ExitStatus::Failed(FailureClass::Repository)
+                );
+            }
 
-        #[test]
-        fn only_success_exits_zero() {
-            assert!(
-                FailureClass::every()
-                    .into_iter()
-                    .all(|class| ExitStatus::Failed(class).code() != 0)
-            );
-            assert_eq!(ExitStatus::Success.code(), 0);
+            #[test]
+            fn only_success_exits_zero() {
+                assert!(
+                    FailureClass::every()
+                        .into_iter()
+                        .all(|class| ExitStatus::Failed(class).code() != 0)
+                );
+                assert_eq!(ExitStatus::Success.code(), 0);
+            }
         }
     }
 }
@@ -443,45 +445,47 @@ mod tests {
     reason = "the compact property contract stays beside the failure projection it verifies"
 )]
 mod proptests {
-    #[expect(
-        clippy::inline_modules,
-        reason = "the single property contract remains nested under its exact function name"
-    )]
-    mod of {
-        use crate::failure::{ExitStatus, FailureClass, InputStability};
-        use crate::model::task::AggregateVerdict;
-        use proptest::prelude::*;
+    mod exit_status {
+        #[expect(
+            clippy::inline_modules,
+            reason = "the single property contract remains nested under its exact function name"
+        )]
+        mod of {
+            use crate::failure::{ExitStatus, FailureClass, InputStability};
+            use crate::model::task::AggregateVerdict;
+            use proptest::prelude::*;
 
-        const CASE_COUNT: usize = 8;
+            const CASE_COUNT: usize = 8;
 
-        proptest! {
-            #[test]
-            fn maps_every_verdict_and_stability_for_every_generated_rotation(
-                rotate in 0..CASE_COUNT
-            ) {
-                let verdicts = [
-                    AggregateVerdict::Passed,
-                    AggregateVerdict::EmptySelection,
-                    AggregateVerdict::NotApplicable,
-                    AggregateVerdict::Failed,
-                ];
-                let stabilities = [InputStability::Stable, InputStability::Drifted];
-                let mut cases = verdicts
-                    .into_iter()
-                    .flat_map(|verdict| {
-                        stabilities.into_iter().map(move |stability| (verdict, stability))
-                    })
-                    .collect::<Vec<_>>();
-                cases.rotate_left(rotate);
+            proptest! {
+                #[test]
+                fn maps_every_verdict_and_stability_for_every_generated_rotation(
+                    rotate in 0..CASE_COUNT
+                ) {
+                    let verdicts = [
+                        AggregateVerdict::Passed,
+                        AggregateVerdict::EmptySelection,
+                        AggregateVerdict::NotApplicable,
+                        AggregateVerdict::Failed,
+                    ];
+                    let stabilities = [InputStability::Stable, InputStability::Drifted];
+                    let mut cases = verdicts
+                        .into_iter()
+                        .flat_map(|verdict| {
+                            stabilities.into_iter().map(move |stability| (verdict, stability))
+                        })
+                        .collect::<Vec<_>>();
+                    cases.rotate_left(rotate);
 
-                for (verdict, stability) in cases {
-                    let found = ExitStatus::of(verdict, stability);
-                    if stability == InputStability::Drifted {
-                        prop_assert_eq!(found, ExitStatus::Failed(FailureClass::Repository));
-                    } else if verdict == AggregateVerdict::Failed {
-                        prop_assert_eq!(found, ExitStatus::Failed(FailureClass::Verification));
-                    } else {
-                        prop_assert_eq!(found, ExitStatus::Success);
+                    for (verdict, stability) in cases {
+                        let found = ExitStatus::of(verdict, stability);
+                        if stability == InputStability::Drifted {
+                            prop_assert_eq!(found, ExitStatus::Failed(FailureClass::Repository));
+                        } else if verdict == AggregateVerdict::Failed {
+                            prop_assert_eq!(found, ExitStatus::Failed(FailureClass::Verification));
+                        } else {
+                            prop_assert_eq!(found, ExitStatus::Success);
+                        }
                     }
                 }
             }

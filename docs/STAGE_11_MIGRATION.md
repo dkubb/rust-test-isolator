@@ -48,7 +48,7 @@ Status has the following meaning:
 | 27 | `src/evidence.rs` | `Run` | `events` | 1 | 48 | 1 | 2 | preserved |
 | 28 | `src/evidence.rs` | `SchemaVersion` | `number`, `parse` | 2 | 16 | 2 | 3 | preserved |
 | 29 | `src/evidence/json.rs` | `Key` / `From` | `from` | 1 | 1 | 1 | 1 | preserved |
-| 30 | `src/failure.rs` | `ExitStatus` | `of` | 1 | 9 | 1 | 1 | pending |
+| 30 | `src/failure.rs` | `ExitStatus` | `of` | 1 | 9 | 1 | 1 | preserved |
 | 31 | `src/model/selection.rs` | `Error` / `error::Error` | `source` | 1 | 1 | 1 | 1 | pending |
 | 32 | `src/model/selection.rs` | `Error` / `fmt::Display` | `fmt` | 1 | 1 | 1 | 1 | pending |
 | 33 | `src/model/selection.rs` | `FunctionQueries` | `parse_queries` | 1 | 5 | 1 | 5 | pending |
@@ -63,11 +63,11 @@ Status has the following meaning:
 | 42 | `src/model/task.rs` | `TerminalState` | `state_name`, `terminal_coverage_claim`, `terminal_mutation_evidence` | 3 | 3 | 3 | 3 | pending |
 | 43 | `src/source/intersect.rs` | `Lines` | `byte_range` | 1 | 10 | 1 | 2 | pending |
 |  | **Mandatory total** |  |  | **66** | **269** | **62** | **143** |  |
-|  | **Preserved** |  |  | **44** | **186** | **41** | **111** |  |
-|  | **Pending** |  |  | **22** | **83** | **21** | **32** |  |
+|  | **Preserved** |  |  | **45** | **195** | **42** | **112** |  |
+|  | **Pending** |  |  | **21** | **74** | **20** | **31** |  |
 
 The mandatory total is therefore 128 prefixes and 412 legacy leaves. The
-preserved contracts account for 85 prefixes and 297 legacy leaves. The former
+preserved contracts account for 87 prefixes and 307 legacy leaves. The former
 collision row contains two distinct Rust implementations:
 
 - `impl From<process::Error> for Error`; and
