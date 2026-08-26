@@ -52,7 +52,7 @@ subject or a passing unit test.
 | 8 | Delivered | Self-dogfood, consumer comparisons, exact compatibility enforcement, artifact confinement, and terminal-evidence reconciliation are implemented; the clean full gate and all three exact-head modes pass, and a fresh independent audit found no remaining acceptance gap. |
 | 9 | Delivered | Bounded exact function queries, current-checkout direct selection, range intersection, schema-V9 evidence, and focused default, coverage, and mutation dogfood are implemented and tested. |
 | 10 | Delivered | Exact zero-candidate mutation projections produce explicit schema-V10 `not_applicable/no_generated_mutants` evidence, retain one task per applicable contract class, start no mutation child, and remain distinct from both `empty_selection` and mutation success. |
-| 11 | In progress | The owner-qualified mechanism, generic trait-argument identity, and equal/ancestor collision preflight are implemented. The migration ledger records 53 of 128 mandatory prefixes and 114 of 412 legacy leaves as preserved. |
+| 11 | In progress | The owner-qualified mechanism, generic trait-argument identity, and equal/ancestor collision preflight are implemented. The migration ledger records 55 of 128 mandatory prefixes and 116 of 412 legacy leaves as preserved. |
 
 Delivery checkpoint: on 2026-08-19, `just ci` passed from clean `main` at
 `19b3231`. The metadata-only rewrap at `275364e` retained the exact gated tree
@@ -860,8 +860,8 @@ Current migration checkpoint:
   `Workspace`, coverage-adapter, `FunctionQuery::parse_query`,
   `SchemaVersion::{number,parse}`, and related trait contract namespaces;
 - the [Stage 11 migration ledger](STAGE_11_MIGRATION.md) enumerates all 128
-  mandatory legacy prefixes and 412 legacy test leaves, of which 53 prefixes
-  and 114 leaves remain usable under their exact owner paths;
+  mandatory legacy prefixes and 412 legacy test leaves, of which 55 prefixes
+  and 116 leaves remain usable under their exact owner paths;
 - `Analysis::terminal` retains its existing unit and property witnesses under
   its exact owner path; focused default passed one task, and focused coverage
   and mutation each passed both contract-class tasks;
@@ -869,6 +869,9 @@ Current migration checkpoint:
   property witnesses under their exact owner paths; each focused default run
   passed one task, and each focused coverage and mutation run passed both
   contract-class tasks;
+- `TargetSelections::require_executor` retains its existing unit and property
+  witnesses under its exact owner path; focused default passed one task, and
+  focused coverage and mutation each passed both contract-class tasks;
 - On 2026-08-26, the clean Symbiote Simple branch
   `dkubb/fix/rti-owner-qualified-test-layout` at exact base `8367607`, head
   `30fcb7d`, and tree `e8e4159` moved only existing unit and property modules
@@ -938,4 +941,4 @@ require legacy contract-path migration. Stage 11 completes only after those
 167 mappings are preserved and the clean full gate and independent
 IDEA-to-ARCHITECTURE-to-PLAN audit pass. Genuinely absent contracts and empty
 private scopes remain separate hardening debt. The Stage 11 migration ledger
-reproduces the current 53-of-128-prefix and 114-of-412-leaf checkpoint.
+reproduces the current 55-of-128-prefix and 116-of-412-leaf checkpoint.

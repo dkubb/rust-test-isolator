@@ -6715,11 +6715,13 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    mod require_executor {
-        #[test]
-        fn accepts_its_owner_and_refuses_every_foreign_listing() {
-            super::plan_mutation::exercise_require_executor();
+    mod target_selections {
+        #[cfg(unix)]
+        mod require_executor {
+            #[test]
+            fn accepts_its_owner_and_refuses_every_foreign_listing() {
+                super::super::plan_mutation::exercise_require_executor();
+            }
         }
     }
 
@@ -10970,17 +10972,19 @@ mod proptests {
         }
     }
 
-    #[cfg(unix)]
-    mod require_executor {
-        use crate::adapters::mutation::tests::plan_mutation::exercise_require_executor;
-        use proptest::prelude::*;
+    mod target_selections {
+        #[cfg(unix)]
+        mod require_executor {
+            use crate::adapters::mutation::tests::plan_mutation::exercise_require_executor;
+            use proptest::prelude::*;
 
-        proptest! {
-            #![proptest_config(ProptestConfig::with_cases(1))]
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(1))]
 
-            #[test]
-            fn binds_every_listing_to_its_generated_executor(_rotate in any::<bool>()) {
-                exercise_require_executor();
+                #[test]
+                fn binds_every_listing_to_its_generated_executor(_rotate in any::<bool>()) {
+                    exercise_require_executor();
+                }
             }
         }
     }
