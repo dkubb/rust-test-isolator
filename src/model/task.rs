@@ -3854,13 +3854,13 @@ mod tests {
                 super::from_outcomes::exercise_first_failure_class_contract();
             }
         }
-    }
 
-    /// The `RunSummary::verdict` contract.
-    mod verdict {
-        #[test]
-        fn derives_every_aggregate_disposition() {
-            super::run_summary::from_outcomes::exercise_verdict_contract();
+        /// The `RunSummary::verdict` contract.
+        mod verdict {
+            #[test]
+            fn derives_every_aggregate_disposition() {
+                super::from_outcomes::exercise_verdict_contract();
+            }
         }
     }
 }
@@ -3961,16 +3961,16 @@ mod proptests {
                 }
             }
         }
-    }
 
-    mod verdict {
-        use crate::model::task::tests::run_summary::from_outcomes::exercise_verdict_contract;
-        use proptest::prelude::*;
+        mod verdict {
+            use crate::model::task::tests::run_summary::from_outcomes::exercise_verdict_contract;
+            use proptest::prelude::*;
 
-        proptest! {
-            #[test]
-            fn derives_every_disposition_for_every_generated_rotation(_rotate in any::<bool>()) {
-                exercise_verdict_contract();
+            proptest! {
+                #[test]
+                fn derives_every_disposition_for_every_generated_rotation(_rotate in any::<bool>()) {
+                    exercise_verdict_contract();
+                }
             }
         }
     }
