@@ -295,40 +295,45 @@ mod tests {
                 assert_eq!(observed, remedies);
             }
         }
-    }
 
-    mod fmt {
-        use crate::contracts::selection::Error;
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::contracts::selection::Error;
 
-        #[test]
-        fn renders_every_selection_refusal_exactly() {
-            let cases = [
-                (
-                    Error::EmptySelection,
-                    "an exact selection requires at least one test",
-                ),
-                (
-                    Error::MixedPackages {
-                        packages: vec!["alpha".to_owned(), "beta".to_owned()],
-                    },
-                    "one selection cannot span the packages alpha, beta",
-                ),
-                (
-                    Error::Projection {
-                        missing: vec!["alpha::missing".to_owned()],
-                        extra: vec!["alpha::extra".to_owned()],
-                    },
-                    "the rendered selection does not round-trip: missing [alpha::missing], unexpected [alpha::extra]",
-                ),
-            ];
+                    #[test]
+                    fn renders_every_selection_refusal_exactly() {
+                        let cases = [
+                            (
+                                Error::EmptySelection,
+                                "an exact selection requires at least one test",
+                            ),
+                            (
+                                Error::MixedPackages {
+                                    packages: vec!["alpha".to_owned(), "beta".to_owned()],
+                                },
+                                "one selection cannot span the packages alpha, beta",
+                            ),
+                            (
+                                Error::Projection {
+                                    missing: vec!["alpha::missing".to_owned()],
+                                    extra: vec!["alpha::extra".to_owned()],
+                                },
+                                "the rendered selection does not round-trip: missing [alpha::missing], unexpected [alpha::extra]",
+                            ),
+                        ];
 
-            let observed: Vec<String> = cases
-                .iter()
-                .map(|(error, _expected)| error.to_string())
-                .collect();
-            let expected: Vec<&str> = cases.iter().map(|(_error, expected)| *expected).collect();
+                        let observed: Vec<String> = cases
+                            .iter()
+                            .map(|(error, _expected)| error.to_string())
+                            .collect();
+                        let expected: Vec<&str> =
+                            cases.iter().map(|(_error, expected)| *expected).collect();
 
-            assert_eq!(observed, expected);
+                        assert_eq!(observed, expected);
+                    }
+                }
+            }
         }
     }
 
@@ -716,32 +721,36 @@ mod proptests {
                 }
             }
         }
-    }
 
-    mod fmt {
-        use super::*;
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::*;
 
-        proptest! {
-            #[test]
-            fn renders_every_generated_refusal_exactly(error in errors()) {
-                let expected = match &error {
-                    Error::EmptySelection => {
-                        "an exact selection requires at least one test".to_owned()
+                    proptest! {
+                        #[test]
+                        fn renders_every_generated_refusal_exactly(error in errors()) {
+                            let expected = match &error {
+                                Error::EmptySelection => {
+                                    "an exact selection requires at least one test".to_owned()
+                                }
+                                Error::MixedPackages { packages } => format!(
+                                    "one selection cannot span the packages {}",
+                                    packages.join(", ")
+                                ),
+                                Error::Projection { missing, extra } => format!(
+                                    "the rendered selection does not round-trip: missing [{}], unexpected [{}]",
+                                    missing.join(", "),
+                                    extra.join(", ")
+                                ),
+                            };
+
+                            let observed = error.to_string();
+
+                            prop_assert_eq!(observed, expected);
+                        }
                     }
-                    Error::MixedPackages { packages } => format!(
-                        "one selection cannot span the packages {}",
-                        packages.join(", ")
-                    ),
-                    Error::Projection { missing, extra } => format!(
-                        "the rendered selection does not round-trip: missing [{}], unexpected [{}]",
-                        missing.join(", "),
-                        extra.join(", ")
-                    ),
-                };
-
-                let observed = error.to_string();
-
-                prop_assert_eq!(observed, expected);
+                }
             }
         }
     }
