@@ -41,7 +41,7 @@ Status has the following meaning:
 | 21a | `src/discover/current.rs` | `Error` | `class` | 1 | 1 | 1 | 1 | preserved |
 | 21b | `src/discover/current.rs` | `Error` | `into_source_projection` | 1 | 4 | 1 | 1 | preserved |
 | 22 | `src/discover/current.rs` | `Error` / `error::Error` | `source` | 1 | 1 | 1 | 1 | preserved |
-| 23 | `src/discover/current.rs` | `Error` / `fmt::Display` | `fmt` | 1 | 1 | 1 | 1 | pending |
+| 23 | `src/discover/current.rs` | `Error` / `fmt::Display` | `fmt` | 1 | 1 | 1 | 1 | preserved |
 | 24 | `src/evidence.rs` | `PlanlessChildStage` | `child_planless_stage` | 1 | 1 | 1 | 1 | pending |
 | 25 | `src/evidence.rs` | `PlanlessFailure` | `child_refusal` | 1 | 1 | 1 | 1 | pending |
 | 26 | `src/evidence.rs` | `PlanlessGitStage` | `planless` | 1 | 1 | 1 | 1 | pending |
@@ -63,11 +63,11 @@ Status has the following meaning:
 | 42 | `src/model/task.rs` | `TerminalState` | `state_name`, `terminal_coverage_claim`, `terminal_mutation_evidence` | 3 | 3 | 3 | 3 | pending |
 | 43 | `src/source/intersect.rs` | `Lines` | `byte_range` | 1 | 10 | 1 | 2 | pending |
 |  | **Mandatory total** |  |  | **66** | **269** | **62** | **143** |  |
-|  | **Preserved** |  |  | **39** | **134** | **36** | **105** |  |
-|  | **Pending** |  |  | **27** | **135** | **26** | **38** |  |
+|  | **Preserved** |  |  | **40** | **135** | **37** | **106** |  |
+|  | **Pending** |  |  | **26** | **134** | **25** | **37** |  |
 
 The mandatory total is therefore 128 prefixes and 412 legacy leaves. The
-preserved contracts account for 75 prefixes and 239 legacy leaves. The former
+preserved contracts account for 77 prefixes and 241 legacy leaves. The former
 collision row contains two distinct Rust implementations:
 
 - `impl From<process::Error> for Error`; and

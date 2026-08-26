@@ -1039,71 +1039,75 @@ mod tests {
                 }
             }
         }
-    }
 
-    mod fmt {
-        use super::*;
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::*;
 
-        #[test]
-        fn renders_each_refusal_shape_exactly() {
-            let inactive = PredicateEvidence::new("feature = \"extra\"")
-                .expect("the predicate evidence must build");
-            let errors = [
-                source_read_refusal("read refused"),
-                source_projection_refusal(Error::MissingSource {
-                    path: path("src/projected.rs"),
-                }),
-                location_refusal(),
-                spans_refusal(),
-                Error::MissingSource {
-                    path: path("src/missing.rs"),
-                },
-                Error::UnconfiguredPackage {
-                    package: "alpha".to_owned(),
-                },
-                Error::MissingQuery {
-                    query: "missing".to_owned(),
-                },
-                Error::TargetMismatchQuery {
-                    query: "alpha/bin:missing/run".to_owned(),
-                    candidates: vec!["alpha/lib:alpha/run".to_owned()],
-                },
-                Error::AmbiguousQuery {
-                    query: "run".to_owned(),
-                    candidates: vec![
-                        "alpha/lib:alpha/run".to_owned(),
-                        "alpha/bin:tool/run".to_owned(),
-                    ],
-                },
-                Error::UnavailableQuery {
-                    query: "disabled".to_owned(),
-                    function: "alpha/lib:alpha/disabled".to_owned(),
-                    activity: CfgActivity::Inactive {
-                        predicate: inactive,
-                    },
-                },
-            ];
+                    #[test]
+                    fn renders_each_refusal_shape_exactly() {
+                        let inactive = PredicateEvidence::new("feature = \"extra\"")
+                            .expect("the predicate evidence must build");
+                        let errors = [
+                            source_read_refusal("read refused"),
+                            source_projection_refusal(Error::MissingSource {
+                                path: path("src/projected.rs"),
+                            }),
+                            location_refusal(),
+                            spans_refusal(),
+                            Error::MissingSource {
+                                path: path("src/missing.rs"),
+                            },
+                            Error::UnconfiguredPackage {
+                                package: "alpha".to_owned(),
+                            },
+                            Error::MissingQuery {
+                                query: "missing".to_owned(),
+                            },
+                            Error::TargetMismatchQuery {
+                                query: "alpha/bin:missing/run".to_owned(),
+                                candidates: vec!["alpha/lib:alpha/run".to_owned()],
+                            },
+                            Error::AmbiguousQuery {
+                                query: "run".to_owned(),
+                                candidates: vec![
+                                    "alpha/lib:alpha/run".to_owned(),
+                                    "alpha/bin:tool/run".to_owned(),
+                                ],
+                            },
+                            Error::UnavailableQuery {
+                                query: "disabled".to_owned(),
+                                function: "alpha/lib:alpha/disabled".to_owned(),
+                                activity: CfgActivity::Inactive {
+                                    predicate: inactive,
+                                },
+                            },
+                        ];
 
-            let rendered = errors.iter().map(ToString::to_string).collect::<Vec<_>>();
+                        let rendered = errors.iter().map(ToString::to_string).collect::<Vec<_>>();
 
-            assert_eq!(
-                rendered,
-                [
-                    "read refused",
-                    "claimed current source src/projected.rs is absent",
-                    "path src/lib.rs is claimed by several targets: alpha:lib:first",
-                    "src/lib.rs reports the unusable owned span 1..2",
-                    "claimed current source src/missing.rs is absent",
-                    "package alpha has no recorded build configuration",
-                    "function query \"missing\" has no supported current match",
-                    "function query \"alpha/bin:missing/run\" names no function in that Cargo \
+                        assert_eq!(
+                            rendered,
+                            [
+                                "read refused",
+                                "claimed current source src/projected.rs is absent",
+                                "path src/lib.rs is claimed by several targets: alpha:lib:first",
+                                "src/lib.rs reports the unusable owned span 1..2",
+                                "claimed current source src/missing.rs is absent",
+                                "package alpha has no recorded build configuration",
+                                "function query \"missing\" has no supported current match",
+                                "function query \"alpha/bin:missing/run\" names no function in that Cargo \
                      target; canonical candidates: alpha/lib:alpha/run",
-                    "function query \"run\" is ambiguous: alpha/lib:alpha/run, \
+                                "function query \"run\" is ambiguous: alpha/lib:alpha/run, \
                      alpha/bin:tool/run",
-                    "function query \"disabled\" names alpha/lib:alpha/disabled, which is \
+                                "function query \"disabled\" names alpha/lib:alpha/disabled, which is \
                      inactive",
-                ]
-            );
+                            ]
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -2068,24 +2072,28 @@ mod proptests {
                 }
             }
         }
-    }
 
-    mod fmt {
-        use super::{ErrorShape, error_shapes};
-        use proptest::prelude::*;
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::{ErrorShape, error_shapes};
+                    use proptest::prelude::*;
 
-        proptest! {
-            #[test]
-            fn renders_every_generated_refusal_exactly(shapes in error_shapes()) {
-                let errors = shapes.iter().map(ErrorShape::error).collect::<Vec<_>>();
-                let expected = shapes
-                    .iter()
-                    .map(ErrorShape::expected_display)
-                    .collect::<Vec<_>>();
+                    proptest! {
+                        #[test]
+                        fn renders_every_generated_refusal_exactly(shapes in error_shapes()) {
+                            let errors = shapes.iter().map(ErrorShape::error).collect::<Vec<_>>();
+                            let expected = shapes
+                                .iter()
+                                .map(ErrorShape::expected_display)
+                                .collect::<Vec<_>>();
 
-                let rendered = errors.iter().map(ToString::to_string).collect::<Vec<_>>();
+                            let rendered = errors.iter().map(ToString::to_string).collect::<Vec<_>>();
 
-                prop_assert_eq!(rendered, expected);
+                            prop_assert_eq!(rendered, expected);
+                        }
+                    }
+                }
             }
         }
     }
