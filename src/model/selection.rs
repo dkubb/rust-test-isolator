@@ -635,21 +635,6 @@ mod tests {
         (state >> INGRESS_COUNT_SHIFT, state & INGRESS_TOTAL_MASK)
     }
 
-    mod function_query_ingress {
-        mod new {
-            use super::super::{FunctionQueryIngress, ingress_state};
-
-            #[test]
-            fn creates_an_empty_ingress_budget() {
-                let ingress = FunctionQueryIngress::new();
-
-                let state = ingress_state(&ingress);
-
-                assert_eq!(state, (0, 0));
-            }
-        }
-    }
-
     mod reported_byte_limit {
         use super::reported_byte_limit;
 
@@ -683,101 +668,116 @@ mod tests {
         }
     }
 
-    mod accept {
-        use super::{
-            Error, FunctionQueryIngress, MAX_FUNCTION_QUERIES, MAX_FUNCTION_QUERY_BYTES,
-            MAX_FUNCTION_QUERY_TOTAL_BYTES, ingress_state, reported_byte_limit,
-            reported_query_limit, reported_size,
-        };
+    mod function_query_ingress {
+        mod accept {
+            use super::super::{
+                Error, FunctionQueryIngress, MAX_FUNCTION_QUERIES, MAX_FUNCTION_QUERY_BYTES,
+                MAX_FUNCTION_QUERY_TOTAL_BYTES, ingress_state, reported_byte_limit,
+                reported_query_limit, reported_size,
+            };
 
-        #[test]
-        fn accepts_one_query_and_records_its_budget() {
-            let ingress = FunctionQueryIngress::new();
+            #[test]
+            fn accepts_one_query_and_records_its_budget() {
+                let ingress = FunctionQueryIngress::new();
 
-            let result = ingress.accept("module::run".to_owned());
-            let state = ingress_state(&ingress);
+                let result = ingress.accept("module::run".to_owned());
+                let state = ingress_state(&ingress);
 
-            assert_eq!(result, Ok("module::run".to_owned()));
-            assert_eq!(state, (1, "module::run".len()));
+                assert_eq!(result, Ok("module::run".to_owned()));
+                assert_eq!(state, (1, "module::run".len()));
+            }
+
+            #[test]
+            fn accepts_one_query_at_the_per_query_byte_ceiling() {
+                let ingress = FunctionQueryIngress::new();
+                let text = "a".repeat(MAX_FUNCTION_QUERY_BYTES);
+
+                let result = ingress.accept(text.clone());
+                let state = ingress_state(&ingress);
+
+                assert_eq!(result, Ok(text));
+                assert_eq!(state, (1, MAX_FUNCTION_QUERY_BYTES));
+            }
+
+            #[test]
+            fn refuses_a_query_above_the_per_query_ceiling_without_mutation() {
+                let ingress = FunctionQueryIngress::new();
+                let length = MAX_FUNCTION_QUERY_BYTES.wrapping_add(1);
+
+                let result = ingress.accept("a".repeat(length));
+                let state = ingress_state(&ingress);
+
+                assert_eq!(
+                    result,
+                    Err(Error::TooLong {
+                        domain: "function query",
+                        limit: reported_byte_limit(MAX_FUNCTION_QUERY_BYTES),
+                        length: reported_size(length),
+                    })
+                );
+                assert_eq!(state, (0, 0));
+            }
+
+            #[test]
+            fn refuses_the_first_query_above_the_count_ceiling() {
+                let ingress = FunctionQueryIngress::new();
+                let texts = vec!["a".to_owned(); MAX_FUNCTION_QUERIES.wrapping_add(1)];
+                let mut expected = vec![Ok("a".to_owned()); MAX_FUNCTION_QUERIES];
+                expected.push(Err(Error::TooMany {
+                    limit: reported_query_limit(MAX_FUNCTION_QUERIES),
+                    count: reported_size(MAX_FUNCTION_QUERIES.wrapping_add(1)),
+                }));
+
+                let results = texts
+                    .into_iter()
+                    .map(|text| ingress.accept(text))
+                    .collect::<Vec<_>>();
+                let state = ingress_state(&ingress);
+
+                assert_eq!(results, expected);
+                assert_eq!(state, (MAX_FUNCTION_QUERIES, MAX_FUNCTION_QUERIES));
+            }
+
+            #[test]
+            fn refuses_the_first_byte_above_the_total_ceiling() {
+                let ingress = FunctionQueryIngress::new();
+                let mut texts = vec!["a".repeat(256); 255];
+                texts.push("a".repeat(257));
+                let mut expected = vec![Ok("a".repeat(256)); 255];
+                expected.push(Err(Error::TooLong {
+                    domain: "function queries",
+                    limit: reported_byte_limit(MAX_FUNCTION_QUERY_TOTAL_BYTES),
+                    length: reported_size(MAX_FUNCTION_QUERY_TOTAL_BYTES.wrapping_add(1)),
+                }));
+
+                let results = texts
+                    .into_iter()
+                    .map(|text| ingress.accept(text))
+                    .collect::<Vec<_>>();
+                let state = ingress_state(&ingress);
+
+                assert_eq!(results, expected);
+                assert_eq!(
+                    state,
+                    (
+                        MAX_FUNCTION_QUERIES.wrapping_sub(1),
+                        MAX_FUNCTION_QUERY_TOTAL_BYTES.wrapping_sub(256),
+                    )
+                );
+            }
         }
 
-        #[test]
-        fn accepts_one_query_at_the_per_query_byte_ceiling() {
-            let ingress = FunctionQueryIngress::new();
-            let text = "a".repeat(MAX_FUNCTION_QUERY_BYTES);
+        mod new {
+            use super::super::{FunctionQueryIngress, ingress_state};
 
-            let result = ingress.accept(text.clone());
-            let state = ingress_state(&ingress);
+            #[test]
+            fn creates_an_empty_ingress_budget() {
+                let ingress = FunctionQueryIngress::new();
 
-            assert_eq!(result, Ok(text));
-            assert_eq!(state, (1, MAX_FUNCTION_QUERY_BYTES));
-        }
+                let state = ingress_state(&ingress);
 
-        #[test]
-        fn refuses_a_query_above_the_per_query_ceiling_without_mutation() {
-            let ingress = FunctionQueryIngress::new();
-            let length = MAX_FUNCTION_QUERY_BYTES.wrapping_add(1);
-
-            let result = ingress.accept("a".repeat(length));
-            let state = ingress_state(&ingress);
-
-            assert_eq!(
-                result,
-                Err(Error::TooLong {
-                    domain: "function query",
-                    limit: reported_byte_limit(MAX_FUNCTION_QUERY_BYTES),
-                    length: reported_size(length),
-                })
-            );
-            assert_eq!(state, (0, 0));
-        }
-
-        #[test]
-        fn refuses_the_first_query_above_the_count_ceiling() {
-            let ingress = FunctionQueryIngress::new();
-            let texts = vec!["a".to_owned(); MAX_FUNCTION_QUERIES.wrapping_add(1)];
-            let mut expected = vec![Ok("a".to_owned()); MAX_FUNCTION_QUERIES];
-            expected.push(Err(Error::TooMany {
-                limit: reported_query_limit(MAX_FUNCTION_QUERIES),
-                count: reported_size(MAX_FUNCTION_QUERIES.wrapping_add(1)),
-            }));
-
-            let results = texts
-                .into_iter()
-                .map(|text| ingress.accept(text))
-                .collect::<Vec<_>>();
-            let state = ingress_state(&ingress);
-
-            assert_eq!(results, expected);
-            assert_eq!(state, (MAX_FUNCTION_QUERIES, MAX_FUNCTION_QUERIES));
-        }
-
-        #[test]
-        fn refuses_the_first_byte_above_the_total_ceiling() {
-            let ingress = FunctionQueryIngress::new();
-            let mut texts = vec!["a".repeat(256); 255];
-            texts.push("a".repeat(257));
-            let mut expected = vec![Ok("a".repeat(256)); 255];
-            expected.push(Err(Error::TooLong {
-                domain: "function queries",
-                limit: reported_byte_limit(MAX_FUNCTION_QUERY_TOTAL_BYTES),
-                length: reported_size(MAX_FUNCTION_QUERY_TOTAL_BYTES.wrapping_add(1)),
-            }));
-
-            let results = texts
-                .into_iter()
-                .map(|text| ingress.accept(text))
-                .collect::<Vec<_>>();
-            let state = ingress_state(&ingress);
-
-            assert_eq!(results, expected);
-            assert_eq!(
-                state,
-                (
-                    MAX_FUNCTION_QUERIES.wrapping_sub(1),
-                    MAX_FUNCTION_QUERY_TOTAL_BYTES.wrapping_sub(256),
-                )
-            );
+                assert_eq!(state, (0, 0));
+            }
         }
     }
 
@@ -1416,123 +1416,127 @@ mod proptests {
         }
     }
 
-    mod accept {
-        use super::*;
+    mod function_query_ingress {
+        mod accept {
+            use super::super::*;
 
-        proptest! {
-            #[test]
-            fn accepts_every_generated_bounded_stream_transactionally(
-                texts in collection::vec("[a-z]{0,64}", 0..=64),
-            ) {
-                let ingress = FunctionQueryIngress::new();
-                let expected_total = texts
-                    .iter()
-                    .fold(usize::MIN, |total, text| total.wrapping_add(text.len()));
-                let expected = texts.iter().cloned().map(Ok).collect::<Vec<_>>();
-                let expected_count = expected.len();
+            proptest! {
+                #[test]
+                fn accepts_every_generated_bounded_stream_transactionally(
+                    texts in collection::vec("[a-z]{0,64}", 0..=64),
+                ) {
+                    let ingress = FunctionQueryIngress::new();
+                    let expected_total = texts
+                        .iter()
+                        .fold(usize::MIN, |total, text| total.wrapping_add(text.len()));
+                    let expected = texts.iter().cloned().map(Ok).collect::<Vec<_>>();
+                    let expected_count = expected.len();
 
-                let results = texts
-                    .into_iter()
-                    .map(|text| ingress.accept(text))
-                    .collect::<Vec<_>>();
-                let state = ingress_state(&ingress);
+                    let results = texts
+                        .into_iter()
+                        .map(|text| ingress.accept(text))
+                        .collect::<Vec<_>>();
+                    let state = ingress_state(&ingress);
 
-                prop_assert_eq!(results, expected);
-                prop_assert_eq!(state, (expected_count, expected_total));
-            }
+                    prop_assert_eq!(results, expected);
+                    prop_assert_eq!(state, (expected_count, expected_total));
+                }
 
-            #[test]
-            fn accepts_every_generated_query_at_the_per_query_ceiling(
-                character in "[a-z]",
-            ) {
-                let ingress = FunctionQueryIngress::new();
-                let text = character.repeat(super::super::MAX_FUNCTION_QUERY_BYTES);
+                #[test]
+                fn accepts_every_generated_query_at_the_per_query_ceiling(
+                    character in "[a-z]",
+                ) {
+                    let ingress = FunctionQueryIngress::new();
+                    let text = character.repeat(super::super::super::MAX_FUNCTION_QUERY_BYTES);
 
-                let result = ingress.accept(text.clone());
-                let state = ingress_state(&ingress);
+                    let result = ingress.accept(text.clone());
+                    let state = ingress_state(&ingress);
 
-                prop_assert_eq!(result, Ok(text));
-                prop_assert_eq!(state, (1, super::super::MAX_FUNCTION_QUERY_BYTES));
-            }
+                    prop_assert_eq!(result, Ok(text));
+                    prop_assert_eq!(state, (1, super::super::super::MAX_FUNCTION_QUERY_BYTES));
+                }
 
-            #[test]
-            fn refuses_every_generated_per_query_overflow_without_mutation(
-                extra in MIN_OVERFLOW..=128,
-            ) {
-                let ingress = FunctionQueryIngress::new();
-                let length = super::super::MAX_FUNCTION_QUERY_BYTES.wrapping_add(extra);
+                #[test]
+                fn refuses_every_generated_per_query_overflow_without_mutation(
+                    extra in MIN_OVERFLOW..=128,
+                ) {
+                    let ingress = FunctionQueryIngress::new();
+                    let length = super::super::super::MAX_FUNCTION_QUERY_BYTES.wrapping_add(extra);
 
-                let result = ingress.accept("a".repeat(length));
-                let state = ingress_state(&ingress);
+                    let result = ingress.accept("a".repeat(length));
+                    let state = ingress_state(&ingress);
 
-                prop_assert_eq!(
-                    result,
-                    Err(Error::TooLong {
-                        domain: "function query",
-                        limit: reported_byte_limit(super::super::MAX_FUNCTION_QUERY_BYTES),
-                        length: reported_size(length),
-                    })
-                );
-                prop_assert_eq!(state, (0, 0));
-            }
+                    prop_assert_eq!(
+                        result,
+                        Err(Error::TooLong {
+                            domain: "function query",
+                            limit: reported_byte_limit(super::super::super::MAX_FUNCTION_QUERY_BYTES),
+                            length: reported_size(length),
+                        })
+                    );
+                    prop_assert_eq!(state, (0, 0));
+                }
 
-            #[test]
-            fn refuses_every_generated_count_overflow_without_mutating_the_ceiling(
-                extra in MIN_OVERFLOW..=32,
-            ) {
-                let ingress = FunctionQueryIngress::new();
-                let ceiling = super::super::MAX_FUNCTION_QUERIES;
-                let count = ceiling.wrapping_add(extra);
-                let texts = vec!["a".to_owned(); count];
-                let mut expected = vec![Ok("a".to_owned()); ceiling];
-                expected.extend(vec![
-                    Err(Error::TooMany {
-                        limit: reported_query_limit(ceiling),
-                        count: reported_size(ceiling.wrapping_add(1)),
-                    });
-                    extra
-                ]);
+                #[test]
+                fn refuses_every_generated_count_overflow_without_mutating_the_ceiling(
+                    extra in MIN_OVERFLOW..=32,
+                ) {
+                    let ingress = FunctionQueryIngress::new();
+                    let ceiling = super::super::super::MAX_FUNCTION_QUERIES;
+                    let count = ceiling.wrapping_add(extra);
+                    let texts = vec!["a".to_owned(); count];
+                    let mut expected = vec![Ok("a".to_owned()); ceiling];
+                    expected.extend(vec![
+                        Err(Error::TooMany {
+                            limit: reported_query_limit(ceiling),
+                            count: reported_size(ceiling.wrapping_add(1)),
+                        });
+                        extra
+                    ]);
 
-                let results = texts
-                    .into_iter()
-                    .map(|text| ingress.accept(text))
-                    .collect::<Vec<_>>();
-                let state = ingress_state(&ingress);
+                    let results = texts
+                        .into_iter()
+                        .map(|text| ingress.accept(text))
+                        .collect::<Vec<_>>();
+                    let state = ingress_state(&ingress);
 
-                prop_assert_eq!(results, expected);
-                prop_assert_eq!(state, (ceiling, ceiling));
-            }
+                    prop_assert_eq!(results, expected);
+                    prop_assert_eq!(state, (ceiling, ceiling));
+                }
 
-            #[test]
-            fn refuses_every_generated_total_overflow_transactionally(
-                extra in MIN_OVERFLOW..=128,
-            ) {
-                let ingress = FunctionQueryIngress::new();
-                let mut texts = vec!["a".repeat(256); 255];
-                texts.push("a".repeat(QUERY_CHUNK_BYTES.wrapping_add(extra)));
-                let mut expected = vec![Ok("a".repeat(256)); 255];
-                expected.push(Err(Error::TooLong {
-                    domain: "function queries",
-                    limit: reported_byte_limit(super::super::MAX_FUNCTION_QUERY_TOTAL_BYTES),
-                    length: reported_size(
-                        super::super::MAX_FUNCTION_QUERY_TOTAL_BYTES.wrapping_add(extra),
-                    ),
-                }));
+                #[test]
+                fn refuses_every_generated_total_overflow_transactionally(
+                    extra in MIN_OVERFLOW..=128,
+                ) {
+                    let ingress = FunctionQueryIngress::new();
+                    let mut texts = vec!["a".repeat(256); 255];
+                    texts.push("a".repeat(QUERY_CHUNK_BYTES.wrapping_add(extra)));
+                    let mut expected = vec![Ok("a".repeat(256)); 255];
+                    expected.push(Err(Error::TooLong {
+                        domain: "function queries",
+                        limit: reported_byte_limit(
+                            super::super::super::MAX_FUNCTION_QUERY_TOTAL_BYTES,
+                        ),
+                        length: reported_size(
+                            super::super::super::MAX_FUNCTION_QUERY_TOTAL_BYTES.wrapping_add(extra),
+                        ),
+                    }));
 
-                let results = texts
-                    .into_iter()
-                    .map(|text| ingress.accept(text))
-                    .collect::<Vec<_>>();
-                let state = ingress_state(&ingress);
+                    let results = texts
+                        .into_iter()
+                        .map(|text| ingress.accept(text))
+                        .collect::<Vec<_>>();
+                    let state = ingress_state(&ingress);
 
-                prop_assert_eq!(results, expected);
-                prop_assert_eq!(
-                    state,
-                    (
-                        super::super::MAX_FUNCTION_QUERIES.wrapping_sub(1),
-                        super::super::MAX_FUNCTION_QUERY_TOTAL_BYTES.wrapping_sub(256),
-                    )
-                );
+                    prop_assert_eq!(results, expected);
+                    prop_assert_eq!(
+                        state,
+                        (
+                            super::super::super::MAX_FUNCTION_QUERIES.wrapping_sub(1),
+                            super::super::super::MAX_FUNCTION_QUERY_TOTAL_BYTES.wrapping_sub(256),
+                        )
+                    );
+                }
             }
         }
     }
