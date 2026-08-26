@@ -2481,50 +2481,50 @@ mod tests {
                 exercise();
             }
         }
-    }
 
-    /// The `TerminalState::terminal_coverage_claim` contract.
-    pub(super) mod terminal_coverage_claim {
-        use super::{claim, observation};
-        use crate::failure::FailureClass;
-        use crate::model::task::{
-            Diagnostic, MutationApplicability, TaskFailure, TerminalState, Withheld,
-        };
-
-        pub(in crate::model::task) fn exercise() {
-            let claimed = observation().with_coverage_claim(claim());
-            let passed = TerminalState::Passed {
-                observation: claimed.clone(),
+        /// The `TerminalState::terminal_coverage_claim` contract.
+        pub(in crate::model::task) mod terminal_coverage_claim {
+            use super::super::{claim, observation};
+            use crate::failure::FailureClass;
+            use crate::model::task::{
+                Diagnostic, MutationApplicability, TaskFailure, TerminalState, Withheld,
             };
-            let failed = TerminalState::Failed {
-                observation: claimed,
-                failure: TaskFailure::ZeroTestsSelected,
-            };
-            let absent = [
-                TerminalState::Refused {
-                    class: FailureClass::Tooling,
-                    detail: Diagnostic::bounded("fixture refusal"),
-                },
-                TerminalState::NotApplicable {
-                    reason: MutationApplicability::NoGeneratedMutants,
-                },
-                TerminalState::Withheld {
-                    reason: Withheld::Unstarted,
-                },
-            ];
 
-            assert!(passed.terminal_coverage_claim().is_some());
-            assert!(failed.terminal_coverage_claim().is_some());
-            assert!(
-                absent
-                    .iter()
-                    .all(|state| state.terminal_coverage_claim().is_none())
-            );
-        }
+            pub(in crate::model::task) fn exercise() {
+                let claimed = observation().with_coverage_claim(claim());
+                let passed = TerminalState::Passed {
+                    observation: claimed.clone(),
+                };
+                let failed = TerminalState::Failed {
+                    observation: claimed,
+                    failure: TaskFailure::ZeroTestsSelected,
+                };
+                let absent = [
+                    TerminalState::Refused {
+                        class: FailureClass::Tooling,
+                        detail: Diagnostic::bounded("fixture refusal"),
+                    },
+                    TerminalState::NotApplicable {
+                        reason: MutationApplicability::NoGeneratedMutants,
+                    },
+                    TerminalState::Withheld {
+                        reason: Withheld::Unstarted,
+                    },
+                ];
 
-        #[test]
-        fn projects_claims_only_from_observed_states() {
-            exercise();
+                assert!(passed.terminal_coverage_claim().is_some());
+                assert!(failed.terminal_coverage_claim().is_some());
+                assert!(
+                    absent
+                        .iter()
+                        .all(|state| state.terminal_coverage_claim().is_none())
+                );
+            }
+
+            #[test]
+            fn projects_claims_only_from_observed_states() {
+                exercise();
+            }
         }
     }
 
@@ -3889,16 +3889,16 @@ mod proptests {
             }
             }
         }
-    }
 
-    mod terminal_coverage_claim {
-        use crate::model::task::tests::terminal_coverage_claim::exercise;
-        use proptest::prelude::*;
+        mod terminal_coverage_claim {
+            use crate::model::task::tests::terminal_state::terminal_coverage_claim::exercise;
+            use proptest::prelude::*;
 
-        proptest! {
+            proptest! {
             #[test]
             fn projects_every_claim_carrier_for_every_generated_rotation(_rotate in any::<bool>()) {
                 exercise();
+            }
             }
         }
     }
