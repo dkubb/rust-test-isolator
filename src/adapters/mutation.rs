@@ -6707,11 +6707,13 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    mod human {
-        #[test]
-        fn renders_empty_and_completed_reports() {
-            super::plan_mutation::exercise_human(false);
+    mod task_report {
+        #[cfg(unix)]
+        mod human {
+            #[test]
+            fn renders_empty_and_completed_reports() {
+                super::super::plan_mutation::exercise_human(false);
+            }
         }
     }
 
@@ -10957,17 +10959,19 @@ mod proptests {
         }
     }
 
-    #[cfg(unix)]
-    mod human {
-        use crate::adapters::mutation::tests::plan_mutation::exercise_human;
-        use proptest::prelude::*;
+    mod task_report {
+        #[cfg(unix)]
+        mod human {
+            use crate::adapters::mutation::tests::plan_mutation::exercise_human;
+            use proptest::prelude::*;
 
-        proptest! {
-            #![proptest_config(ProptestConfig::with_cases(2))]
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(2))]
 
-            #[test]
-            fn renders_every_report_shape_in_every_generated_order(reverse in any::<bool>()) {
-                exercise_human(reverse);
+                #[test]
+                fn renders_every_report_shape_in_every_generated_order(reverse in any::<bool>()) {
+                    exercise_human(reverse);
+                }
             }
         }
     }
