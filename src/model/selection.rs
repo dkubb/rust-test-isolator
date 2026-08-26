@@ -1159,65 +1159,67 @@ mod tests {
         }
     }
 
-    mod parse_selection {
-        use super::{Error, TargetSelection};
-        use core::error::Error as _;
+    mod target_selection {
+        mod parse_selection {
+            use super::super::{Error, TargetSelection};
+            use core::error::Error as _;
 
-        #[test]
-        fn constructs_each_closed_selection_shape() {
-            let function = vec!["evidence::render".to_owned()];
-            let change = TargetSelection::parse_selection(Some("HEAD"), &[])
-                .expect("a change selection must parse");
-            let functions = TargetSelection::parse_selection(None, &function)
-                .expect("a function selection must parse");
-            let intersection = TargetSelection::parse_selection(Some("HEAD"), &function)
-                .expect("an intersected selection must parse");
+            #[test]
+            fn constructs_each_closed_selection_shape() {
+                let function = vec!["evidence::render".to_owned()];
+                let change = TargetSelection::parse_selection(Some("HEAD"), &[])
+                    .expect("a change selection must parse");
+                let functions = TargetSelection::parse_selection(None, &function)
+                    .expect("a function selection must parse");
+                let intersection = TargetSelection::parse_selection(Some("HEAD"), &function)
+                    .expect("an intersected selection must parse");
 
-            assert_eq!(change.name(), "change");
-            assert!(change.selector().is_some());
-            assert!(change.functions().is_none());
-            assert_eq!(functions.name(), "functions");
-            assert!(functions.selector().is_none());
-            assert_eq!(
-                functions.functions().map(|queries| queries.queries().len()),
-                Some(1)
-            );
-            assert_eq!(intersection.name(), "changed-functions");
-            assert!(intersection.selector().is_some());
-            assert!(intersection.functions().is_some());
-        }
-
-        #[test]
-        fn refuses_an_absent_selection() {
-            let error = TargetSelection::parse_selection(None, &[])
-                .expect_err("an absent target selection must refuse");
-
-            assert_eq!(error, Error::MissingSelection);
-            assert!(error.source().is_none());
-            assert!(error.to_string().contains("at least one function"));
-        }
-
-        #[test]
-        fn retains_a_selector_refusal() {
-            let function = vec!["evidence::render".to_owned()];
-            for functions in [&[][..], function.as_slice()] {
-                let error = TargetSelection::parse_selection(Some("main...HEAD"), functions)
-                    .expect_err("an unsupported selector must refuse");
-
-                assert!(matches!(error, Error::Selector { .. }));
-                assert!(error.source().is_some());
-                assert!(error.to_string().contains("Git selector is unusable"));
+                assert_eq!(change.name(), "change");
+                assert!(change.selector().is_some());
+                assert!(change.functions().is_none());
+                assert_eq!(functions.name(), "functions");
+                assert!(functions.selector().is_none());
+                assert_eq!(
+                    functions.functions().map(|queries| queries.queries().len()),
+                    Some(1)
+                );
+                assert_eq!(intersection.name(), "changed-functions");
+                assert!(intersection.selector().is_some());
+                assert!(intersection.functions().is_some());
             }
-        }
 
-        #[test]
-        fn refuses_an_invalid_function_before_composition() {
-            let functions = vec!["evidence::*".to_owned()];
+            #[test]
+            fn refuses_an_absent_selection() {
+                let error = TargetSelection::parse_selection(None, &[])
+                    .expect_err("an absent target selection must refuse");
 
-            let error = TargetSelection::parse_selection(Some("HEAD"), &functions)
-                .expect_err("an invalid function query must refuse");
+                assert_eq!(error, Error::MissingSelection);
+                assert!(error.source().is_none());
+                assert!(error.to_string().contains("at least one function"));
+            }
 
-            assert!(matches!(error, Error::Identity { .. }));
+            #[test]
+            fn retains_a_selector_refusal() {
+                let function = vec!["evidence::render".to_owned()];
+                for functions in [&[][..], function.as_slice()] {
+                    let error = TargetSelection::parse_selection(Some("main...HEAD"), functions)
+                        .expect_err("an unsupported selector must refuse");
+
+                    assert!(matches!(error, Error::Selector { .. }));
+                    assert!(error.source().is_some());
+                    assert!(error.to_string().contains("Git selector is unusable"));
+                }
+            }
+
+            #[test]
+            fn refuses_an_invalid_function_before_composition() {
+                let functions = vec!["evidence::*".to_owned()];
+
+                let error = TargetSelection::parse_selection(Some("HEAD"), &functions)
+                    .expect_err("an invalid function query must refuse");
+
+                assert!(matches!(error, Error::Identity { .. }));
+            }
         }
     }
 }
@@ -1837,10 +1839,11 @@ mod proptests {
         }
     }
 
-    mod parse_selection {
-        use super::*;
+    mod target_selection {
+        mod parse_selection {
+            use super::super::*;
 
-        proptest! {
+            proptest! {
             #[test]
             fn chooses_the_generated_nonempty_selection_shape(
                 selector in option::of(Just("HEAD")),
@@ -1911,6 +1914,7 @@ mod proptests {
                         },
                     })
                 );
+            }
             }
         }
     }
