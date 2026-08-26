@@ -805,20 +805,31 @@ mod tests {
         }
     }
 
-    mod source {
-        use super::every_error;
-        use core::error::Error as _;
+    mod error {
+        #[expect(
+            clippy::module_inception,
+            reason = "the contract path mirrors the exact Rust source identity"
+        )]
+        mod error {
+            #[expect(
+                clippy::module_inception,
+                reason = "the contract path mirrors the exact Rust source identity"
+            )]
+            mod error {
+                mod source {
+                    use super::super::super::super::every_error;
+                    use core::error::Error as _;
 
-        #[test]
-        fn exposes_only_the_two_nested_refusals() {
-            let errors = every_error();
+                    #[test]
+                    fn exposes_only_the_two_nested_refusals() {
+                        let errors = every_error();
 
-            let sources = errors
-                .iter()
-                .map(|error| error.source().map(ToString::to_string))
-                .collect::<Vec<_>>();
+                        let sources = errors
+                            .iter()
+                            .map(|error| error.source().map(ToString::to_string))
+                            .collect::<Vec<_>>();
 
-            assert_eq!(
+                        assert_eq!(
                 sources,
                 [
                     None,
@@ -837,6 +848,9 @@ mod tests {
                     ),
                 ]
             );
+                    }
+                }
+            }
         }
     }
 
@@ -1360,18 +1374,32 @@ mod proptests {
         }
     }
 
-    mod source {
-        use super::*;
-        use core::error::Error as _;
+    mod error {
+        #[expect(
+            clippy::module_inception,
+            reason = "the contract path mirrors the exact Rust source identity"
+        )]
+        mod error {
+            #[expect(
+                clippy::module_inception,
+                reason = "the contract path mirrors the exact Rust source identity"
+            )]
+            mod error {
+                mod source {
+                    use super::super::super::super::*;
+                    use core::error::Error as _;
 
-        proptest! {
-            #[test]
-            fn exposes_the_exact_generated_nested_source(
-                (error, _rendered, expected) in error_case(),
-            ) {
-                let actual = error.source().map(ToString::to_string);
+                    proptest! {
+                        #[test]
+                        fn exposes_the_exact_generated_nested_source(
+                            (error, _rendered, expected) in error_case(),
+                        ) {
+                            let actual = error.source().map(ToString::to_string);
 
-                prop_assert_eq!(actual, expected);
+                            prop_assert_eq!(actual, expected);
+                        }
+                    }
+                }
             }
         }
     }
