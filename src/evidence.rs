@@ -5620,27 +5620,29 @@ mod tests {
     }
 
     /// The `PlanlessGitStage::planless` contract.
-    mod planless {
-        use crate::evidence::{PlanlessGitStage, PlanlessStage};
+    mod planless_git_stage {
+        mod planless {
+            use crate::evidence::{PlanlessGitStage, PlanlessStage};
 
-        #[test]
-        fn projects_each_git_stage_into_the_public_stage_domain() {
-            let stages = [
-                PlanlessGitStage::Preflight,
-                PlanlessGitStage::Resolve,
-                PlanlessGitStage::Discovery,
-            ];
+            #[test]
+            fn projects_each_git_stage_into_the_public_stage_domain() {
+                let stages = [
+                    PlanlessGitStage::Preflight,
+                    PlanlessGitStage::Resolve,
+                    PlanlessGitStage::Discovery,
+                ];
 
-            let projected = stages.map(PlanlessGitStage::planless);
+                let projected = stages.map(PlanlessGitStage::planless);
 
-            assert_eq!(
-                projected,
-                [
-                    PlanlessStage::Preflight,
-                    PlanlessStage::Resolve,
-                    PlanlessStage::Discovery,
-                ]
-            );
+                assert_eq!(
+                    projected,
+                    [
+                        PlanlessStage::Preflight,
+                        PlanlessStage::Resolve,
+                        PlanlessStage::Discovery,
+                    ]
+                );
+            }
         }
     }
 
@@ -9411,20 +9413,22 @@ mod proptests {
         }
     }
 
-    mod planless {
-        use crate::evidence::{PlanlessGitStage, PlanlessStage};
-        use proptest::prelude::*;
+    mod planless_git_stage {
+        mod planless {
+            use crate::evidence::{PlanlessGitStage, PlanlessStage};
+            use proptest::prelude::*;
 
-        proptest! {
-            #[test]
-            fn projects_every_generated_git_stage(
-                (stage, expected) in prop_oneof![
-                    Just((PlanlessGitStage::Preflight, PlanlessStage::Preflight)),
-                    Just((PlanlessGitStage::Resolve, PlanlessStage::Resolve)),
-                    Just((PlanlessGitStage::Discovery, PlanlessStage::Discovery)),
-                ],
-            ) {
-                prop_assert_eq!(stage.planless(), expected);
+            proptest! {
+                #[test]
+                fn projects_every_generated_git_stage(
+                    (stage, expected) in prop_oneof![
+                        Just((PlanlessGitStage::Preflight, PlanlessStage::Preflight)),
+                        Just((PlanlessGitStage::Resolve, PlanlessStage::Resolve)),
+                        Just((PlanlessGitStage::Discovery, PlanlessStage::Discovery)),
+                    ],
+                ) {
+                    prop_assert_eq!(stage.planless(), expected);
+                }
             }
         }
     }
