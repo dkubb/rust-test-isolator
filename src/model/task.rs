@@ -3186,572 +3186,439 @@ mod tests {
         }
     }
 
-    /// The `RunSummary::new` and `RunSummary::verdict` contracts.
-    pub(super) mod from_outcomes {
-        use super::{
-            claim, contracts, key, mutation_candidate, observation, passed, snapshot, target, task,
-        };
-        use crate::cli::Mode;
-        use crate::failure::{ExitStatus, FailureClass, InputStability};
-        use crate::model::contract::Unit;
-        use crate::model::task::{
-            AggregateVerdict, CoverageClaimMismatch, CoverageDimension, Diagnostic, Error,
-            FailedExit, MutationApplicability, MutationEvidence, MutationEvidenceMismatch,
-            MutationFailure, MutationFailureKind, MutationFailures, Observation, RunSummary,
-            SourceLocation, SourcePosition, Task, TaskFailure, TaskOutcome, TaskScope,
-            TerminalState, UncoveredItem, UncoveredItems, Withheld,
-        };
-        use core::num::NonZeroU8;
+    pub(super) mod run_summary {
+        /// The `RunSummary::new` and `RunSummary::verdict` contracts.
+        pub(in crate::model::task) mod from_outcomes {
+            use super::super::{
+                claim, contracts, key, mutation_candidate, observation, passed, snapshot, target,
+                task,
+            };
+            use crate::cli::Mode;
+            use crate::failure::{ExitStatus, FailureClass, InputStability};
+            use crate::model::contract::Unit;
+            use crate::model::task::{
+                AggregateVerdict, CoverageClaimMismatch, CoverageDimension, Diagnostic, Error,
+                FailedExit, MutationApplicability, MutationEvidence, MutationEvidenceMismatch,
+                MutationFailure, MutationFailureKind, MutationFailures, Observation, RunSummary,
+                SourceLocation, SourcePosition, Task, TaskFailure, TaskOutcome, TaskScope,
+                TerminalState, UncoveredItem, UncoveredItems, Withheld,
+            };
+            use core::num::NonZeroU8;
 
-        /// A failing terminal state carrying a non-zero count.
-        fn failed() -> TerminalState {
-            TerminalState::Failed {
-                observation: observation(),
-                failure: TaskFailure::ZeroTestsSelected,
+            /// A failing terminal state carrying a non-zero count.
+            fn failed() -> TerminalState {
+                TerminalState::Failed {
+                    observation: observation(),
+                    failure: TaskFailure::ZeroTestsSelected,
+                }
             }
-        }
 
-        /// One pre-observation failure in the given broad class.
-        fn runner_failed(class: FailureClass) -> TerminalState {
-            TerminalState::Failed {
-                observation: observation(),
-                failure: TaskFailure::RunnerFailure {
+            /// One pre-observation failure in the given broad class.
+            fn runner_failed(class: FailureClass) -> TerminalState {
+                TerminalState::Failed {
+                    observation: observation(),
+                    failure: TaskFailure::RunnerFailure {
+                        class,
+                        detail: Diagnostic::bounded("the fixture runner refused"),
+                    },
+                }
+            }
+
+            /// One pre-observation refusal in the given broad class.
+            fn refused(class: FailureClass) -> TerminalState {
+                TerminalState::Refused {
                     class,
                     detail: Diagnostic::bounded("the fixture runner refused"),
-                },
+                }
             }
-        }
 
-        /// One pre-observation refusal in the given broad class.
-        fn refused(class: FailureClass) -> TerminalState {
-            TerminalState::Refused {
-                class,
-                detail: Diagnostic::bounded("the fixture runner refused"),
+            /// A unit-class coverage task for the given name.
+            fn coverage_task(name: &str) -> Task {
+                let function = key(name);
+                Task::new(
+                    target(function.clone()),
+                    TaskScope::CoverageUnit {
+                        unit: contracts::<Unit>(&function),
+                    },
+                )
+                .expect("a coverage scope naming its own target builds a task")
             }
-        }
 
-        /// A unit-class coverage task for the given name.
-        fn coverage_task(name: &str) -> Task {
-            let function = key(name);
-            Task::new(
-                target(function.clone()),
-                TaskScope::CoverageUnit {
-                    unit: contracts::<Unit>(&function),
-                },
-            )
-            .expect("a coverage scope naming its own target builds a task")
-        }
+            /// A unit-class mutation task for the given name.
+            fn mutation_task(name: &str) -> Task {
+                let function = key(name);
+                Task::new(
+                    target(function.clone()),
+                    TaskScope::MutationUnit {
+                        unit: contracts::<Unit>(&function),
+                    },
+                )
+                .expect("a mutation scope naming its own target builds a task")
+            }
 
-        /// A unit-class mutation task for the given name.
-        fn mutation_task(name: &str) -> Task {
-            let function = key(name);
-            Task::new(
-                target(function.clone()),
-                TaskScope::MutationUnit {
-                    unit: contracts::<Unit>(&function),
-                },
-            )
-            .expect("a mutation scope naming its own target builds a task")
-        }
+            /// One observation carrying the canonical source-level union.
+            fn claimed() -> Observation {
+                observation().with_coverage_claim(claim())
+            }
 
-        /// One observation carrying the canonical source-level union.
-        fn claimed() -> Observation {
-            observation().with_coverage_claim(claim())
-        }
+            /// One observation accounting for a caught mutation candidate.
+            fn mutation_observed() -> Observation {
+                observation().with_mutation_evidence(MutationEvidence::new(
+                    vec![mutation_candidate("caught", 2)],
+                    Vec::new(),
+                ))
+            }
 
-        /// One observation accounting for a caught mutation candidate.
-        fn mutation_observed() -> Observation {
-            observation().with_mutation_evidence(MutationEvidence::new(
-                vec![mutation_candidate("caught", 2)],
-                Vec::new(),
-            ))
-        }
+            /// One observation accounting for an unviable mutation candidate.
+            fn mutation_unviable_observed() -> Observation {
+                observation().with_mutation_evidence(MutationEvidence::new(
+                    Vec::new(),
+                    vec![mutation_candidate("unviable", 2)],
+                ))
+            }
 
-        /// One observation accounting for an unviable mutation candidate.
-        fn mutation_unviable_observed() -> Observation {
-            observation().with_mutation_evidence(MutationEvidence::new(
-                Vec::new(),
-                vec![mutation_candidate("unviable", 2)],
-            ))
-        }
+            /// One mutation-policy failure with the given observation.
+            fn mutation_failed(observation: Observation) -> TerminalState {
+                TerminalState::Failed {
+                    observation,
+                    failure: TaskFailure::MutationFailures {
+                        findings: Box::new(MutationFailures::new(
+                            MutationFailure {
+                                candidate: mutation_candidate("surviving", 2),
+                                kind: MutationFailureKind::Surviving,
+                            },
+                            Vec::new(),
+                        )),
+                    },
+                }
+            }
 
-        /// One mutation-policy failure with the given observation.
-        fn mutation_failed(observation: Observation) -> TerminalState {
-            TerminalState::Failed {
-                observation,
-                failure: TaskFailure::MutationFailures {
-                    findings: Box::new(MutationFailures::new(
-                        MutationFailure {
-                            candidate: mutation_candidate("surviving", 2),
-                            kind: MutationFailureKind::Surviving,
+            /// One uncovered-items verdict with the given observation.
+            fn uncovered(observation: Observation) -> TerminalState {
+                let start = SourcePosition::new(3, 1).expect("the start must build");
+                let end = SourcePosition::new(4, 1).expect("the end must build");
+                TerminalState::Failed {
+                    observation,
+                    failure: TaskFailure::UncoveredItems {
+                        findings: UncoveredItems::new(
+                            UncoveredItem {
+                                dimension: CoverageDimension::Function,
+                                location: SourceLocation::new(start, end)
+                                    .expect("the location must build"),
+                            },
+                            Vec::new(),
+                        ),
+                    },
+                }
+            }
+
+            #[test]
+            fn accepts_exactly_the_truthful_coverage_states() {
+                let states = [
+                    TerminalState::Passed {
+                        observation: claimed(),
+                    },
+                    uncovered(claimed()),
+                    runner_failed(FailureClass::Tooling),
+                    refused(FailureClass::Tooling),
+                    TerminalState::Withheld {
+                        reason: Withheld::Unstarted,
+                    },
+                ];
+                for (index, state) in states.into_iter().enumerate() {
+                    let task = coverage_task(&format!("coverage{index}"));
+                    RunSummary::from_outcomes(
+                        snapshot(),
+                        Mode::Coverage,
+                        vec![TaskOutcome { task, state }],
+                    )
+                    .expect("a truthful coverage state must record");
+                }
+            }
+
+            #[test]
+            fn rejects_every_coverage_claim_mismatch() {
+                let cases = [
+                    (
+                        task("noncoverage"),
+                        TerminalState::Passed {
+                            observation: claimed(),
                         },
-                        Vec::new(),
-                    )),
-                },
-            }
-        }
-
-        /// One uncovered-items verdict with the given observation.
-        fn uncovered(observation: Observation) -> TerminalState {
-            let start = SourcePosition::new(3, 1).expect("the start must build");
-            let end = SourcePosition::new(4, 1).expect("the end must build");
-            TerminalState::Failed {
-                observation,
-                failure: TaskFailure::UncoveredItems {
-                    findings: UncoveredItems::new(
-                        UncoveredItem {
-                            dimension: CoverageDimension::Function,
-                            location: SourceLocation::new(start, end)
-                                .expect("the location must build"),
-                        },
-                        Vec::new(),
+                        Mode::Test,
+                        CoverageClaimMismatch::NonCoverageTask { mode: Mode::Test },
                     ),
-                },
-            }
-        }
-
-        #[test]
-        fn accepts_exactly_the_truthful_coverage_states() {
-            let states = [
-                TerminalState::Passed {
-                    observation: claimed(),
-                },
-                uncovered(claimed()),
-                runner_failed(FailureClass::Tooling),
-                refused(FailureClass::Tooling),
-                TerminalState::Withheld {
-                    reason: Withheld::Unstarted,
-                },
-            ];
-            for (index, state) in states.into_iter().enumerate() {
-                let task = coverage_task(&format!("coverage{index}"));
-                RunSummary::from_outcomes(
-                    snapshot(),
-                    Mode::Coverage,
-                    vec![TaskOutcome { task, state }],
-                )
-                .expect("a truthful coverage state must record");
-            }
-        }
-
-        #[test]
-        fn rejects_every_coverage_claim_mismatch() {
-            let cases = [
-                (
-                    task("noncoverage"),
-                    TerminalState::Passed {
-                        observation: claimed(),
-                    },
-                    Mode::Test,
-                    CoverageClaimMismatch::NonCoverageTask { mode: Mode::Test },
-                ),
-                (
-                    coverage_task("passed"),
-                    passed(),
-                    Mode::Coverage,
-                    CoverageClaimMismatch::MissingFromPassed,
-                ),
-                (
-                    coverage_task("uncovered"),
-                    uncovered(observation()),
-                    Mode::Coverage,
-                    CoverageClaimMismatch::MissingFromUncoveredItems,
-                ),
-                (
-                    coverage_task("refused"),
-                    TerminalState::Failed {
-                        observation: claimed(),
-                        failure: TaskFailure::RunnerFailure {
-                            class: FailureClass::Tooling,
-                            detail: Diagnostic::bounded("the fixture runner refused"),
+                    (
+                        coverage_task("passed"),
+                        passed(),
+                        Mode::Coverage,
+                        CoverageClaimMismatch::MissingFromPassed,
+                    ),
+                    (
+                        coverage_task("uncovered"),
+                        uncovered(observation()),
+                        Mode::Coverage,
+                        CoverageClaimMismatch::MissingFromUncoveredItems,
+                    ),
+                    (
+                        coverage_task("refused"),
+                        TerminalState::Failed {
+                            observation: claimed(),
+                            failure: TaskFailure::RunnerFailure {
+                                class: FailureClass::Tooling,
+                                detail: Diagnostic::bounded("the fixture runner refused"),
+                            },
                         },
-                    },
-                    Mode::Coverage,
-                    CoverageClaimMismatch::UnexpectedForRefusal,
-                ),
-            ];
+                        Mode::Coverage,
+                        CoverageClaimMismatch::UnexpectedForRefusal,
+                    ),
+                ];
 
-            for (task, state, mode, mismatch) in cases {
-                let name = task.id().to_string();
-                assert_eq!(
-                    RunSummary::from_outcomes(snapshot(), mode, vec![TaskOutcome { task, state }]),
-                    Err(Error::CoverageClaim {
-                        task: name,
-                        mismatch,
-                    })
-                );
+                for (task, state, mode, mismatch) in cases {
+                    let name = task.id().to_string();
+                    assert_eq!(
+                        RunSummary::from_outcomes(
+                            snapshot(),
+                            mode,
+                            vec![TaskOutcome { task, state }]
+                        ),
+                        Err(Error::CoverageClaim {
+                            task: name,
+                            mismatch,
+                        })
+                    );
+                }
             }
-        }
 
-        #[test]
-        fn accepts_exactly_the_truthful_mutation_states() {
-            let states = [
-                TerminalState::Passed {
-                    observation: mutation_observed(),
-                },
-                mutation_failed(mutation_observed()),
-                mutation_failed(
-                    observation()
-                        .with_mutation_evidence(MutationEvidence::new(Vec::new(), Vec::new())),
-                ),
-                TerminalState::Passed {
-                    observation: mutation_unviable_observed(),
-                },
-                TerminalState::NotApplicable {
-                    reason: MutationApplicability::NoGeneratedMutants,
-                },
-                runner_failed(FailureClass::Tooling),
-                refused(FailureClass::Tooling),
-                TerminalState::Withheld {
-                    reason: Withheld::Unstarted,
-                },
-            ];
-
-            for (index, state) in states.into_iter().enumerate() {
-                let task = mutation_task(&format!("mutation{index}"));
-                RunSummary::from_outcomes(
-                    snapshot(),
-                    Mode::Mutation,
-                    vec![TaskOutcome { task, state }],
-                )
-                .expect("a truthful mutation state must record");
-            }
-        }
-
-        #[test]
-        fn rejects_every_mutation_evidence_mismatch() {
-            let cases = [
-                (
-                    task("test"),
+            #[test]
+            fn accepts_exactly_the_truthful_mutation_states() {
+                let states = [
                     TerminalState::Passed {
                         observation: mutation_observed(),
                     },
-                    Mode::Test,
-                    MutationEvidenceMismatch::NonMutationTask { mode: Mode::Test },
-                ),
-                (
-                    coverage_task("coverage"),
-                    TerminalState::Passed {
-                        observation: claimed()
+                    mutation_failed(mutation_observed()),
+                    mutation_failed(
+                        observation()
                             .with_mutation_evidence(MutationEvidence::new(Vec::new(), Vec::new())),
-                    },
-                    Mode::Coverage,
-                    MutationEvidenceMismatch::NonMutationTask {
-                        mode: Mode::Coverage,
-                    },
-                ),
-                (
-                    mutation_task("passed"),
-                    passed(),
-                    Mode::Mutation,
-                    MutationEvidenceMismatch::MissingFromVerdict,
-                ),
-                (
-                    mutation_task("failed"),
-                    mutation_failed(observation()),
-                    Mode::Mutation,
-                    MutationEvidenceMismatch::MissingFromVerdict,
-                ),
-                (
-                    mutation_task("vacuous_passed"),
+                    ),
                     TerminalState::Passed {
-                        observation: observation()
-                            .with_mutation_evidence(MutationEvidence::new(Vec::new(), Vec::new())),
+                        observation: mutation_unviable_observed(),
                     },
-                    Mode::Mutation,
-                    MutationEvidenceMismatch::MissingFromVerdict,
-                ),
-                (
-                    mutation_task("refused"),
-                    TerminalState::Failed {
-                        observation: mutation_observed(),
-                        failure: TaskFailure::RunnerFailure {
-                            class: FailureClass::Tooling,
-                            detail: Diagnostic::bounded("the fixture runner refused"),
-                        },
-                    },
-                    Mode::Mutation,
-                    MutationEvidenceMismatch::UnexpectedForRefusal,
-                ),
-            ];
-
-            for (task, state, mode, mismatch) in cases {
-                let name = task.id().to_string();
-                assert_eq!(
-                    RunSummary::from_outcomes(snapshot(), mode, vec![TaskOutcome { task, state }]),
-                    Err(Error::MutationEvidence {
-                        task: name,
-                        mismatch,
-                    })
-                );
-            }
-        }
-
-        #[test]
-        fn renders_every_mutation_evidence_mismatch() {
-            let cases = [
-                (
-                    MutationEvidenceMismatch::NonMutationTask { mode: Mode::Test },
-                    "the test task task cannot carry mutation evidence",
-                ),
-                (
-                    MutationEvidenceMismatch::MissingFromVerdict,
-                    "the mutation verdict for task task has no evidence",
-                ),
-                (
-                    MutationEvidenceMismatch::UnexpectedForRefusal,
-                    "the mutation task task carried evidence without a mutation verdict",
-                ),
-            ];
-
-            for (mismatch, expected) in cases {
-                let error = Error::MutationEvidence {
-                    task: "task".to_owned(),
-                    mismatch,
-                };
-
-                assert_eq!(error.to_string(), expected);
-            }
-        }
-
-        #[test]
-        fn an_empty_plan_reports_an_empty_selection() {
-            let summary = RunSummary::from_outcomes(snapshot(), Mode::Test, Vec::new())
-                .expect("an empty plan records");
-            assert_eq!(summary.verdict(), AggregateVerdict::EmptySelection);
-        }
-
-        #[test]
-        fn a_plan_whose_tasks_all_passed_reports_a_pass() {
-            let summary = RunSummary::from_outcomes(
-                snapshot(),
-                Mode::Test,
-                vec![TaskOutcome {
-                    task: task("double"),
-                    state: passed(),
-                }],
-            )
-            .expect("one passing task records");
-            assert_eq!(summary.snapshot().root().to_string(), "/home/user/repo");
-            assert_eq!(summary.mode(), Mode::Test);
-            assert_eq!(summary.count(), 1);
-            assert_eq!(summary.verdict(), AggregateVerdict::Passed);
-        }
-
-        #[test]
-        fn mutation_tasks_with_no_generated_mutants_report_not_applicable() {
-            let summary = RunSummary::from_outcomes(
-                snapshot(),
-                Mode::Mutation,
-                vec![TaskOutcome {
-                    task: mutation_task("nodes"),
-                    state: TerminalState::NotApplicable {
+                    TerminalState::NotApplicable {
                         reason: MutationApplicability::NoGeneratedMutants,
                     },
-                }],
-            )
-            .expect("one proven non-applicable mutation task records");
-
-            assert_eq!(summary.verdict(), AggregateVerdict::NotApplicable);
-        }
-
-        #[test]
-        fn non_mutation_tasks_cannot_be_not_applicable_to_mutation_generation() {
-            let task = task("nodes");
-            let result = RunSummary::from_outcomes(
-                snapshot(),
-                Mode::Test,
-                vec![TaskOutcome {
-                    task,
-                    state: TerminalState::NotApplicable {
-                        reason: MutationApplicability::NoGeneratedMutants,
+                    runner_failed(FailureClass::Tooling),
+                    refused(FailureClass::Tooling),
+                    TerminalState::Withheld {
+                        reason: Withheld::Unstarted,
                     },
-                }],
-            );
+                ];
 
-            assert_eq!(
-                result,
-                Err(Error::ForeignMode {
-                    summary: Mode::Test,
-                    task: Mode::Mutation,
-                })
-            );
-        }
+                for (index, state) in states.into_iter().enumerate() {
+                    let task = mutation_task(&format!("mutation{index}"));
+                    RunSummary::from_outcomes(
+                        snapshot(),
+                        Mode::Mutation,
+                        vec![TaskOutcome { task, state }],
+                    )
+                    .expect("a truthful mutation state must record");
+                }
+            }
 
-        #[test]
-        fn passed_and_non_applicable_mutation_tasks_report_a_pass() {
-            let summary = RunSummary::from_outcomes(
-                snapshot(),
-                Mode::Mutation,
-                vec![
-                    TaskOutcome {
-                        task: mutation_task("double"),
-                        state: TerminalState::Passed {
+            #[test]
+            fn rejects_every_mutation_evidence_mismatch() {
+                let cases = [
+                    (
+                        task("test"),
+                        TerminalState::Passed {
                             observation: mutation_observed(),
                         },
-                    },
-                    TaskOutcome {
+                        Mode::Test,
+                        MutationEvidenceMismatch::NonMutationTask { mode: Mode::Test },
+                    ),
+                    (
+                        coverage_task("coverage"),
+                        TerminalState::Passed {
+                            observation: claimed().with_mutation_evidence(MutationEvidence::new(
+                                Vec::new(),
+                                Vec::new(),
+                            )),
+                        },
+                        Mode::Coverage,
+                        MutationEvidenceMismatch::NonMutationTask {
+                            mode: Mode::Coverage,
+                        },
+                    ),
+                    (
+                        mutation_task("passed"),
+                        passed(),
+                        Mode::Mutation,
+                        MutationEvidenceMismatch::MissingFromVerdict,
+                    ),
+                    (
+                        mutation_task("failed"),
+                        mutation_failed(observation()),
+                        Mode::Mutation,
+                        MutationEvidenceMismatch::MissingFromVerdict,
+                    ),
+                    (
+                        mutation_task("vacuous_passed"),
+                        TerminalState::Passed {
+                            observation: observation().with_mutation_evidence(
+                                MutationEvidence::new(Vec::new(), Vec::new()),
+                            ),
+                        },
+                        Mode::Mutation,
+                        MutationEvidenceMismatch::MissingFromVerdict,
+                    ),
+                    (
+                        mutation_task("refused"),
+                        TerminalState::Failed {
+                            observation: mutation_observed(),
+                            failure: TaskFailure::RunnerFailure {
+                                class: FailureClass::Tooling,
+                                detail: Diagnostic::bounded("the fixture runner refused"),
+                            },
+                        },
+                        Mode::Mutation,
+                        MutationEvidenceMismatch::UnexpectedForRefusal,
+                    ),
+                ];
+
+                for (task, state, mode, mismatch) in cases {
+                    let name = task.id().to_string();
+                    assert_eq!(
+                        RunSummary::from_outcomes(
+                            snapshot(),
+                            mode,
+                            vec![TaskOutcome { task, state }]
+                        ),
+                        Err(Error::MutationEvidence {
+                            task: name,
+                            mismatch,
+                        })
+                    );
+                }
+            }
+
+            #[test]
+            fn renders_every_mutation_evidence_mismatch() {
+                let cases = [
+                    (
+                        MutationEvidenceMismatch::NonMutationTask { mode: Mode::Test },
+                        "the test task task cannot carry mutation evidence",
+                    ),
+                    (
+                        MutationEvidenceMismatch::MissingFromVerdict,
+                        "the mutation verdict for task task has no evidence",
+                    ),
+                    (
+                        MutationEvidenceMismatch::UnexpectedForRefusal,
+                        "the mutation task task carried evidence without a mutation verdict",
+                    ),
+                ];
+
+                for (mismatch, expected) in cases {
+                    let error = Error::MutationEvidence {
+                        task: "task".to_owned(),
+                        mismatch,
+                    };
+
+                    assert_eq!(error.to_string(), expected);
+                }
+            }
+
+            #[test]
+            fn an_empty_plan_reports_an_empty_selection() {
+                let summary = RunSummary::from_outcomes(snapshot(), Mode::Test, Vec::new())
+                    .expect("an empty plan records");
+                assert_eq!(summary.verdict(), AggregateVerdict::EmptySelection);
+            }
+
+            #[test]
+            fn a_plan_whose_tasks_all_passed_reports_a_pass() {
+                let summary = RunSummary::from_outcomes(
+                    snapshot(),
+                    Mode::Test,
+                    vec![TaskOutcome {
+                        task: task("double"),
+                        state: passed(),
+                    }],
+                )
+                .expect("one passing task records");
+                assert_eq!(summary.snapshot().root().to_string(), "/home/user/repo");
+                assert_eq!(summary.mode(), Mode::Test);
+                assert_eq!(summary.count(), 1);
+                assert_eq!(summary.verdict(), AggregateVerdict::Passed);
+            }
+
+            #[test]
+            fn mutation_tasks_with_no_generated_mutants_report_not_applicable() {
+                let summary = RunSummary::from_outcomes(
+                    snapshot(),
+                    Mode::Mutation,
+                    vec![TaskOutcome {
                         task: mutation_task("nodes"),
                         state: TerminalState::NotApplicable {
                             reason: MutationApplicability::NoGeneratedMutants,
                         },
-                    },
-                ],
-            )
-            .expect("applicable and non-applicable mutation tasks record");
+                    }],
+                )
+                .expect("one proven non-applicable mutation task records");
 
-            assert_eq!(summary.verdict(), AggregateVerdict::Passed);
-        }
+                assert_eq!(summary.verdict(), AggregateVerdict::NotApplicable);
+            }
 
-        #[test]
-        fn one_failing_task_fails_the_aggregate() {
-            let summary = RunSummary::from_outcomes(
-                snapshot(),
-                Mode::Test,
-                vec![
-                    TaskOutcome {
-                        task: task("double"),
-                        state: passed(),
-                    },
-                    TaskOutcome {
-                        task: task("triple"),
-                        state: failed(),
-                    },
-                ],
-            )
-            .expect("two tasks record");
-            assert_eq!(summary.verdict(), AggregateVerdict::Failed);
-        }
-
-        #[test]
-        fn a_cancelled_task_fails_the_aggregate() {
-            let summary = RunSummary::from_outcomes(
-                snapshot(),
-                Mode::Test,
-                vec![TaskOutcome {
-                    task: task("double"),
-                    state: TerminalState::Withheld {
-                        reason: Withheld::Cancelled,
-                    },
-                }],
-            )
-            .expect("one withheld task records");
-            assert_eq!(summary.verdict(), AggregateVerdict::Failed);
-        }
-
-        #[test]
-        fn an_unstarted_task_fails_the_aggregate() {
-            let summary = RunSummary::from_outcomes(
-                snapshot(),
-                Mode::Test,
-                vec![TaskOutcome {
-                    task: task("double"),
-                    state: TerminalState::Withheld {
-                        reason: Withheld::Unstarted,
-                    },
-                }],
-            )
-            .expect("one withheld task records");
-            assert_eq!(summary.verdict(), AggregateVerdict::Failed);
-        }
-
-        #[test]
-        fn orders_outcomes_canonically_regardless_of_input_order() {
-            let build = |outcomes: Vec<TaskOutcome>| {
-                RunSummary::from_outcomes(snapshot(), Mode::Test, outcomes)
-                    .expect("two tasks record")
-            };
-            let first = TaskOutcome {
-                task: task("alpha"),
-                state: passed(),
-            };
-            let second = TaskOutcome {
-                task: task("beta"),
-                state: passed(),
-            };
-            let forward = build(vec![first.clone(), second.clone()]);
-            let reversed = build(vec![second, first]);
-            assert_eq!(
-                forward.outcomes().collect::<Vec<&TaskOutcome>>(),
-                reversed.outcomes().collect::<Vec<&TaskOutcome>>()
-            );
-        }
-
-        #[test]
-        fn selects_the_first_actual_failure_in_canonical_plan_order() {
-            let summary = RunSummary::from_outcomes(
-                snapshot(),
-                Mode::Test,
-                vec![
-                    TaskOutcome {
-                        task: task("zeta"),
-                        state: runner_failed(FailureClass::Internal),
-                    },
-                    TaskOutcome {
-                        task: task("middle"),
-                        state: TerminalState::Withheld {
-                            reason: Withheld::Cancelled,
+            #[test]
+            fn non_mutation_tasks_cannot_be_not_applicable_to_mutation_generation() {
+                let task = task("nodes");
+                let result = RunSummary::from_outcomes(
+                    snapshot(),
+                    Mode::Test,
+                    vec![TaskOutcome {
+                        task,
+                        state: TerminalState::NotApplicable {
+                            reason: MutationApplicability::NoGeneratedMutants,
                         },
-                    },
-                    TaskOutcome {
-                        task: task("alpha"),
-                        state: refused(FailureClass::Tooling),
-                    },
-                ],
-            )
-            .expect("the permuted fixture outcomes must record");
+                    }],
+                );
 
-            assert_eq!(summary.first_failure_class(), Some(FailureClass::Tooling));
-            assert_eq!(
-                ExitStatus::of_summary(&summary, InputStability::Stable),
-                ExitStatus::Failed(FailureClass::Tooling)
-            );
-            assert_eq!(
-                ExitStatus::of_summary(&summary, InputStability::Drifted),
-                ExitStatus::Failed(FailureClass::Repository)
-            );
-        }
+                assert_eq!(
+                    result,
+                    Err(Error::ForeignMode {
+                        summary: Mode::Test,
+                        task: Mode::Mutation,
+                    })
+                );
+            }
 
-        #[test]
-        fn withheld_only_work_has_no_actual_failure_class() {
-            let summary = RunSummary::from_outcomes(
-                snapshot(),
-                Mode::Test,
-                vec![TaskOutcome {
-                    task: task("alpha"),
-                    state: TerminalState::Withheld {
-                        reason: Withheld::Unstarted,
-                    },
-                }],
-            )
-            .expect("the withheld fixture outcome must record");
+            #[test]
+            fn passed_and_non_applicable_mutation_tasks_report_a_pass() {
+                let summary = RunSummary::from_outcomes(
+                    snapshot(),
+                    Mode::Mutation,
+                    vec![
+                        TaskOutcome {
+                            task: mutation_task("double"),
+                            state: TerminalState::Passed {
+                                observation: mutation_observed(),
+                            },
+                        },
+                        TaskOutcome {
+                            task: mutation_task("nodes"),
+                            state: TerminalState::NotApplicable {
+                                reason: MutationApplicability::NoGeneratedMutants,
+                            },
+                        },
+                    ],
+                )
+                .expect("applicable and non-applicable mutation tasks record");
 
-            assert_eq!(summary.first_failure_class(), None);
-            assert_eq!(
-                ExitStatus::of_summary(&summary, InputStability::Stable),
-                ExitStatus::Failed(FailureClass::Verification)
-            );
-        }
+                assert_eq!(summary.verdict(), AggregateVerdict::Passed);
+            }
 
-        #[test]
-        fn an_observed_failed_task_supplies_its_failure_class() {
-            let summary = RunSummary::from_outcomes(
-                snapshot(),
-                Mode::Test,
-                vec![TaskOutcome {
-                    task: task("alpha"),
-                    state: runner_failed(FailureClass::Internal),
-                }],
-            )
-            .expect("the failed fixture outcome must record");
-
-            assert_eq!(summary.first_failure_class(), Some(FailureClass::Internal));
-        }
-
-        #[test]
-        fn rejects_two_outcomes_for_one_task() {
-            assert_eq!(
-                RunSummary::from_outcomes(
+            #[test]
+            fn one_failing_task_fails_the_aggregate() {
+                let summary = RunSummary::from_outcomes(
                     snapshot(),
                     Mode::Test,
                     vec![
@@ -3760,77 +3627,224 @@ mod tests {
                             state: passed(),
                         },
                         TaskOutcome {
-                            task: task("double"),
+                            task: task("triple"),
                             state: failed(),
                         },
                     ],
-                ),
-                Err(Error::DuplicateTask {
-                    task: "model::double#test".to_owned(),
-                })
-            );
-        }
+                )
+                .expect("two tasks record");
+                assert_eq!(summary.verdict(), AggregateVerdict::Failed);
+            }
 
-        #[test]
-        fn rejects_a_task_planned_under_another_mode() {
-            let function = key("double");
-            let mutation = Task::new(
-                target(function.clone()),
-                TaskScope::MutationUnit {
-                    unit: contracts::<Unit>(&function),
-                },
-            )
-            .expect("a scope naming its own target builds a task");
-            assert_eq!(
-                RunSummary::from_outcomes(
+            #[test]
+            fn a_cancelled_task_fails_the_aggregate() {
+                let summary = RunSummary::from_outcomes(
                     snapshot(),
                     Mode::Test,
                     vec![TaskOutcome {
-                        task: mutation,
-                        state: passed(),
+                        task: task("double"),
+                        state: TerminalState::Withheld {
+                            reason: Withheld::Cancelled,
+                        },
                     }],
-                ),
-                Err(Error::ForeignMode {
-                    summary: Mode::Test,
-                    task: Mode::Mutation,
-                })
-            );
-        }
+                )
+                .expect("one withheld task records");
+                assert_eq!(summary.verdict(), AggregateVerdict::Failed);
+            }
 
-        #[test]
-        fn a_child_exit_failure_carries_a_non_zero_status() {
-            let failure = TaskFailure::ChildExit {
-                exit: FailedExit::Code {
-                    code: NonZeroU8::new(101).expect("one hundred and one is positive"),
-                },
-            };
-            assert_eq!(failure.name(), "child-exit");
-        }
+            #[test]
+            fn an_unstarted_task_fails_the_aggregate() {
+                let summary = RunSummary::from_outcomes(
+                    snapshot(),
+                    Mode::Test,
+                    vec![TaskOutcome {
+                        task: task("double"),
+                        state: TerminalState::Withheld {
+                            reason: Withheld::Unstarted,
+                        },
+                    }],
+                )
+                .expect("one withheld task records");
+                assert_eq!(summary.verdict(), AggregateVerdict::Failed);
+            }
 
-        pub(in crate::model::task) fn exercise_constructor_contract() {
-            accepts_exactly_the_truthful_coverage_states();
-            rejects_every_coverage_claim_mismatch();
-            accepts_exactly_the_truthful_mutation_states();
-            rejects_every_mutation_evidence_mismatch();
-            non_mutation_tasks_cannot_be_not_applicable_to_mutation_generation();
-            rejects_two_outcomes_for_one_task();
-            rejects_a_task_planned_under_another_mode();
-        }
+            #[test]
+            fn orders_outcomes_canonically_regardless_of_input_order() {
+                let build = |outcomes: Vec<TaskOutcome>| {
+                    RunSummary::from_outcomes(snapshot(), Mode::Test, outcomes)
+                        .expect("two tasks record")
+                };
+                let first = TaskOutcome {
+                    task: task("alpha"),
+                    state: passed(),
+                };
+                let second = TaskOutcome {
+                    task: task("beta"),
+                    state: passed(),
+                };
+                let forward = build(vec![first.clone(), second.clone()]);
+                let reversed = build(vec![second, first]);
+                assert_eq!(
+                    forward.outcomes().collect::<Vec<&TaskOutcome>>(),
+                    reversed.outcomes().collect::<Vec<&TaskOutcome>>()
+                );
+            }
 
-        pub(in crate::model::task) fn exercise_verdict_contract() {
-            an_empty_plan_reports_an_empty_selection();
-            a_plan_whose_tasks_all_passed_reports_a_pass();
-            mutation_tasks_with_no_generated_mutants_report_not_applicable();
-            passed_and_non_applicable_mutation_tasks_report_a_pass();
-            one_failing_task_fails_the_aggregate();
-            a_cancelled_task_fails_the_aggregate();
-            an_unstarted_task_fails_the_aggregate();
-        }
+            #[test]
+            fn selects_the_first_actual_failure_in_canonical_plan_order() {
+                let summary = RunSummary::from_outcomes(
+                    snapshot(),
+                    Mode::Test,
+                    vec![
+                        TaskOutcome {
+                            task: task("zeta"),
+                            state: runner_failed(FailureClass::Internal),
+                        },
+                        TaskOutcome {
+                            task: task("middle"),
+                            state: TerminalState::Withheld {
+                                reason: Withheld::Cancelled,
+                            },
+                        },
+                        TaskOutcome {
+                            task: task("alpha"),
+                            state: refused(FailureClass::Tooling),
+                        },
+                    ],
+                )
+                .expect("the permuted fixture outcomes must record");
 
-        pub(in crate::model::task) fn exercise_first_failure_class_contract() {
-            selects_the_first_actual_failure_in_canonical_plan_order();
-            withheld_only_work_has_no_actual_failure_class();
-            an_observed_failed_task_supplies_its_failure_class();
+                assert_eq!(summary.first_failure_class(), Some(FailureClass::Tooling));
+                assert_eq!(
+                    ExitStatus::of_summary(&summary, InputStability::Stable),
+                    ExitStatus::Failed(FailureClass::Tooling)
+                );
+                assert_eq!(
+                    ExitStatus::of_summary(&summary, InputStability::Drifted),
+                    ExitStatus::Failed(FailureClass::Repository)
+                );
+            }
+
+            #[test]
+            fn withheld_only_work_has_no_actual_failure_class() {
+                let summary = RunSummary::from_outcomes(
+                    snapshot(),
+                    Mode::Test,
+                    vec![TaskOutcome {
+                        task: task("alpha"),
+                        state: TerminalState::Withheld {
+                            reason: Withheld::Unstarted,
+                        },
+                    }],
+                )
+                .expect("the withheld fixture outcome must record");
+
+                assert_eq!(summary.first_failure_class(), None);
+                assert_eq!(
+                    ExitStatus::of_summary(&summary, InputStability::Stable),
+                    ExitStatus::Failed(FailureClass::Verification)
+                );
+            }
+
+            #[test]
+            fn an_observed_failed_task_supplies_its_failure_class() {
+                let summary = RunSummary::from_outcomes(
+                    snapshot(),
+                    Mode::Test,
+                    vec![TaskOutcome {
+                        task: task("alpha"),
+                        state: runner_failed(FailureClass::Internal),
+                    }],
+                )
+                .expect("the failed fixture outcome must record");
+
+                assert_eq!(summary.first_failure_class(), Some(FailureClass::Internal));
+            }
+
+            #[test]
+            fn rejects_two_outcomes_for_one_task() {
+                assert_eq!(
+                    RunSummary::from_outcomes(
+                        snapshot(),
+                        Mode::Test,
+                        vec![
+                            TaskOutcome {
+                                task: task("double"),
+                                state: passed(),
+                            },
+                            TaskOutcome {
+                                task: task("double"),
+                                state: failed(),
+                            },
+                        ],
+                    ),
+                    Err(Error::DuplicateTask {
+                        task: "model::double#test".to_owned(),
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_a_task_planned_under_another_mode() {
+                let function = key("double");
+                let mutation = Task::new(
+                    target(function.clone()),
+                    TaskScope::MutationUnit {
+                        unit: contracts::<Unit>(&function),
+                    },
+                )
+                .expect("a scope naming its own target builds a task");
+                assert_eq!(
+                    RunSummary::from_outcomes(
+                        snapshot(),
+                        Mode::Test,
+                        vec![TaskOutcome {
+                            task: mutation,
+                            state: passed(),
+                        }],
+                    ),
+                    Err(Error::ForeignMode {
+                        summary: Mode::Test,
+                        task: Mode::Mutation,
+                    })
+                );
+            }
+
+            #[test]
+            fn a_child_exit_failure_carries_a_non_zero_status() {
+                let failure = TaskFailure::ChildExit {
+                    exit: FailedExit::Code {
+                        code: NonZeroU8::new(101).expect("one hundred and one is positive"),
+                    },
+                };
+                assert_eq!(failure.name(), "child-exit");
+            }
+
+            pub(in crate::model::task) fn exercise_constructor_contract() {
+                accepts_exactly_the_truthful_coverage_states();
+                rejects_every_coverage_claim_mismatch();
+                accepts_exactly_the_truthful_mutation_states();
+                rejects_every_mutation_evidence_mismatch();
+                non_mutation_tasks_cannot_be_not_applicable_to_mutation_generation();
+                rejects_two_outcomes_for_one_task();
+                rejects_a_task_planned_under_another_mode();
+            }
+
+            pub(in crate::model::task) fn exercise_verdict_contract() {
+                an_empty_plan_reports_an_empty_selection();
+                a_plan_whose_tasks_all_passed_reports_a_pass();
+                mutation_tasks_with_no_generated_mutants_report_not_applicable();
+                passed_and_non_applicable_mutation_tasks_report_a_pass();
+                one_failing_task_fails_the_aggregate();
+                a_cancelled_task_fails_the_aggregate();
+                an_unstarted_task_fails_the_aggregate();
+            }
+
+            pub(in crate::model::task) fn exercise_first_failure_class_contract() {
+                selects_the_first_actual_failure_in_canonical_plan_order();
+                withheld_only_work_has_no_actual_failure_class();
+                an_observed_failed_task_supplies_its_failure_class();
+            }
         }
     }
 
@@ -3838,7 +3852,7 @@ mod tests {
     mod verdict {
         #[test]
         fn derives_every_aggregate_disposition() {
-            super::from_outcomes::exercise_verdict_contract();
+            super::run_summary::from_outcomes::exercise_verdict_contract();
         }
     }
 
@@ -3846,7 +3860,7 @@ mod tests {
     mod first_failure_class {
         #[test]
         fn selects_only_observed_failures_in_canonical_order() {
-            super::from_outcomes::exercise_first_failure_class_contract();
+            super::run_summary::from_outcomes::exercise_first_failure_class_contract();
         }
     }
 }
@@ -3923,20 +3937,22 @@ mod proptests {
         }
     }
 
-    mod from_outcomes {
-        use crate::model::task::tests::from_outcomes::exercise_constructor_contract;
-        use proptest::prelude::*;
+    mod run_summary {
+        mod from_outcomes {
+            use crate::model::task::tests::run_summary::from_outcomes::exercise_constructor_contract;
+            use proptest::prelude::*;
 
-        proptest! {
+            proptest! {
             #[test]
             fn enforces_every_summary_invariant_for_every_generated_rotation(_rotate in any::<bool>()) {
                 exercise_constructor_contract();
+            }
             }
         }
     }
 
     mod verdict {
-        use crate::model::task::tests::from_outcomes::exercise_verdict_contract;
+        use crate::model::task::tests::run_summary::from_outcomes::exercise_verdict_contract;
         use proptest::prelude::*;
 
         proptest! {
@@ -3948,7 +3964,7 @@ mod proptests {
     }
 
     mod first_failure_class {
-        use crate::model::task::tests::from_outcomes::exercise_first_failure_class_contract;
+        use crate::model::task::tests::run_summary::from_outcomes::exercise_first_failure_class_contract;
         use proptest::prelude::*;
 
         proptest! {
