@@ -504,6 +504,18 @@ Current dogfood evidence:
   each next target must be classified before editing: add genuinely absent
   coverage first; otherwise move the existing witness under its exact owner
   namespace and then prove it with focused coverage and mutation.
+- On 2026-08-26, the canonical empty-tree coverage sweep at `e776384` passed
+  the collision preflight after the redundant free `mutation_dispatch`
+  projection was removed in favor of its existing `MutationDispatch` owner.
+  The sweep then reported 1,301 targets before planning: 1,176 without usable
+  unit contracts, 122 without usable property contracts, three empty private
+  scopes, and zero namespace collisions.
+- The first exact hardening target from that sweep, `Context::new`, retains all
+  four existing unit leaves under `tests::context::new`. One generated
+  property checks the equal, descendant, ancestor, and disjoint topology
+  partitions for every input and preserves the accepted context. Focused
+  default passed one task; focused coverage and mutation each passed both
+  contract-class tasks.
 - The 2026-08-19 closure replay at `7de76a5` passes clean `just ci` and all
   three exact-head modes. Default and coverage ran serially with `--jobs 1`;
   mutation passed all 56 planned tasks after its focused evidence-schema replay

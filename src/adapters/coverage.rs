@@ -1194,6 +1194,97 @@ mod tests {
     }
 
     pub(super) mod context {
+        /// The `new` contract.
+        mod new {
+            use super::super::super::Error;
+            use super::super::Context;
+            use super::super::{absolute, configuration};
+            use std::path::{Path, PathBuf};
+
+            #[test]
+            fn derives_sibling_artifacts_from_one_valid_task_root() {
+                let workspace = PathBuf::from("/workspace");
+                let task_root = PathBuf::from("/owned/task");
+
+                let context = Context::new(
+                    &absolute(workspace),
+                    &absolute(&task_root),
+                    Path::new("/owned/Cargo.lock"),
+                    &configuration(),
+                )
+                .expect("the disjoint context must build");
+                let expected = (
+                    task_root.join("target"),
+                    task_root.join("report"),
+                    task_root.join("report/coverage.json"),
+                );
+                let actual = (
+                    context.target_directory(),
+                    context.report_directory(),
+                    context.report_path(),
+                );
+
+                assert_eq!(actual, expected);
+            }
+
+            #[test]
+            fn refuses_an_equal_workspace_and_task_root() {
+                let workspace = PathBuf::from("/workspace");
+                let task_root = workspace.clone();
+                let expected = Error::InvalidTopology {
+                    detail: "the workspace and task root are equal",
+                };
+
+                let error = Context::new(
+                    &absolute(workspace),
+                    &absolute(task_root),
+                    Path::new("/owned/Cargo.lock"),
+                    &configuration(),
+                )
+                .expect_err("equal repository and artifact roots must be refused");
+
+                assert_eq!(error, expected);
+            }
+
+            #[test]
+            fn refuses_a_repository_internal_task_root() {
+                let workspace = PathBuf::from("/workspace");
+                let task_root = workspace.join(".rust-test-isolator/task");
+                let expected = Error::InvalidTopology {
+                    detail: "the task root lies inside the repository",
+                };
+
+                let error = Context::new(
+                    &absolute(workspace),
+                    &absolute(task_root),
+                    Path::new("/owned/Cargo.lock"),
+                    &configuration(),
+                )
+                .expect_err("a repository-internal task root must be refused");
+
+                assert_eq!(error, expected);
+            }
+
+            #[test]
+            fn refuses_a_task_root_containing_the_repository() {
+                let task_root = PathBuf::from("/owned");
+                let workspace = task_root.join("repository");
+                let expected = Error::InvalidTopology {
+                    detail: "the task root contains the repository",
+                };
+
+                let error = Context::new(
+                    &absolute(workspace),
+                    &absolute(task_root),
+                    Path::new("/owned/Cargo.lock"),
+                    &configuration(),
+                )
+                .expect_err("a task root containing the repository must be refused");
+
+                assert_eq!(error, expected);
+            }
+        }
+
         /// The `environment` contract.
         mod environment {
             use super::super::{BRANCH_TOOLCHAIN, TOOLCHAIN_VARIABLE, context};
@@ -3043,95 +3134,6 @@ mod tests {
         }
     }
 
-    mod new {
-        use super::super::{Context, Error};
-        use super::{absolute, configuration};
-        use std::path::{Path, PathBuf};
-
-        #[test]
-        fn derives_sibling_artifacts_from_one_valid_task_root() {
-            let workspace = PathBuf::from("/workspace");
-            let task_root = PathBuf::from("/owned/task");
-
-            let context = Context::new(
-                &absolute(workspace),
-                &absolute(&task_root),
-                Path::new("/owned/Cargo.lock"),
-                &configuration(),
-            )
-            .expect("the disjoint context must build");
-            let expected = (
-                task_root.join("target"),
-                task_root.join("report"),
-                task_root.join("report/coverage.json"),
-            );
-            let actual = (
-                context.target_directory(),
-                context.report_directory(),
-                context.report_path(),
-            );
-
-            assert_eq!(actual, expected);
-        }
-
-        #[test]
-        fn refuses_an_equal_workspace_and_task_root() {
-            let workspace = PathBuf::from("/workspace");
-            let task_root = workspace.clone();
-            let expected = Error::InvalidTopology {
-                detail: "the workspace and task root are equal",
-            };
-
-            let error = Context::new(
-                &absolute(workspace),
-                &absolute(task_root),
-                Path::new("/owned/Cargo.lock"),
-                &configuration(),
-            )
-            .expect_err("equal repository and artifact roots must be refused");
-
-            assert_eq!(error, expected);
-        }
-
-        #[test]
-        fn refuses_a_repository_internal_task_root() {
-            let workspace = PathBuf::from("/workspace");
-            let task_root = workspace.join(".rust-test-isolator/task");
-            let expected = Error::InvalidTopology {
-                detail: "the task root lies inside the repository",
-            };
-
-            let error = Context::new(
-                &absolute(workspace),
-                &absolute(task_root),
-                Path::new("/owned/Cargo.lock"),
-                &configuration(),
-            )
-            .expect_err("a repository-internal task root must be refused");
-
-            assert_eq!(error, expected);
-        }
-
-        #[test]
-        fn refuses_a_task_root_containing_the_repository() {
-            let task_root = PathBuf::from("/owned");
-            let workspace = task_root.join("repository");
-            let expected = Error::InvalidTopology {
-                detail: "the task root contains the repository",
-            };
-
-            let error = Context::new(
-                &absolute(workspace),
-                &absolute(task_root),
-                Path::new("/owned/Cargo.lock"),
-                &configuration(),
-            )
-            .expect_err("a task root containing the repository must be refused");
-
-            assert_eq!(error, expected);
-        }
-    }
-
     mod input_path {
         use super::super::{Error, input_path};
         use super::absolute;
@@ -4396,6 +4398,91 @@ mod proptests {
     }
 
     pub(super) mod context {
+        /// The `new` contract over every topology relationship.
+        mod new {
+            use super::super::super::{Context, Error};
+            use crate::model::repository::{
+                AbsolutePath, BuildConfiguration, FeatureSelection, Profile, TargetTriple,
+            };
+            use proptest::prelude::{prop_assert_eq, proptest};
+            use proptest::string::string_regex;
+            use std::path::{Path, PathBuf};
+
+            fn absolute(path: &Path) -> AbsolutePath {
+                AbsolutePath::parse(&path.to_string_lossy())
+                    .expect("the generated absolute path must parse")
+            }
+
+            proptest! {
+                #[test]
+                fn classifies_every_generated_topology(
+                    workspace_name in string_regex("[a-z]{1,8}")
+                        .expect("the workspace pattern must compile"),
+                    task_name in string_regex("[0-9]{1,8}")
+                        .expect("the task pattern must compile"),
+                ) {
+                    let workspace = PathBuf::from(format!("/workspace/{workspace_name}"));
+                    let internal_task = workspace.join("task");
+                    let containing_task = PathBuf::from(format!("/owned/{task_name}"));
+                    let contained_workspace = containing_task.join("repository");
+                    let disjoint_task = containing_task.join("task");
+                    let lockfile = Path::new("/owned/Cargo.lock");
+                    let configuration = BuildConfiguration {
+                        target: TargetTriple::parse("x86_64-unknown-linux-gnu")
+                            .expect("the target must parse"),
+                        profile: Profile::Test,
+                        features: FeatureSelection::Default,
+                    };
+
+                    let actual = [
+                        Context::new(
+                            &absolute(&workspace),
+                            &absolute(&workspace),
+                            lockfile,
+                            &configuration,
+                        ),
+                        Context::new(
+                            &absolute(&workspace),
+                            &absolute(&internal_task),
+                            lockfile,
+                            &configuration,
+                        ),
+                        Context::new(
+                            &absolute(&contained_workspace),
+                            &absolute(&containing_task),
+                            lockfile,
+                            &configuration,
+                        ),
+                        Context::new(
+                            &absolute(&workspace),
+                            &absolute(&disjoint_task),
+                            lockfile,
+                            &configuration,
+                        ),
+                    ];
+                    let expected = [
+                        Err(Error::InvalidTopology {
+                            detail: "the workspace and task root are equal",
+                        }),
+                        Err(Error::InvalidTopology {
+                            detail: "the task root lies inside the repository",
+                        }),
+                        Err(Error::InvalidTopology {
+                            detail: "the task root contains the repository",
+                        }),
+                        Ok(Context {
+                            workspace,
+                            task_root: disjoint_task,
+                            lockfile: lockfile.to_path_buf(),
+                            configuration,
+                        }),
+                    ];
+
+                    prop_assert_eq!(actual, expected);
+                }
+            }
+        }
+
         /// The `environment` contract over generated task roots.
         mod environment {
             use super::super::super::tests::context;
