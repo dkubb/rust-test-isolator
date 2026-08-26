@@ -1695,872 +1695,882 @@ mod tests {
         }
     }
 
-    mod from_sources {
-        use super::super::Error;
-        use super::{
-            Configuration, ModuleIndex, PackageName, TargetKind, graph, long_path, path, resolved,
-            source,
-        };
-        use crate::failure::FailureClass;
-        use crate::git::blob::{AcquiredSource, AcquiredSourceCalls};
-        use crate::model::function::MAX_PATH_COMPONENTS;
-        use crate::model::repository::RepositoryPath;
-        use core::error::Error as _;
-        use std::collections::BTreeMap;
-
-        #[test]
-        fn resolves_the_current_graph_without_a_historical_reader() {
-            let sources = BTreeMap::from([
-                ("src/lib.rs".to_owned(), "mod model;".to_owned()),
-                ("src/model.rs".to_owned(), "pub fn current() {}".to_owned()),
-            ]);
-            let configuration =
-                Configuration::new(&["unix"], &[], &[]).expect("the configuration must build");
-            let read = |file: &RepositoryPath| sources.get(&file.to_string()).cloned();
-            let configured = |_package: &PackageName| Some(&configuration);
-
-            let index = ModuleIndex::from_current_sources(
-                vec![source("alpha", TargetKind::Library, "src/lib.rs")],
-                &read,
-                &configured,
-            )
-            .expect("the current graph must resolve");
-            let paths = index
-                .source_locations()
-                .map(|location| {
-                    location
-                        .map(|(source_path, _location)| source_path.to_string())
-                        .expect("every current source must locate")
-                })
-                .collect::<Vec<_>>();
-
-            assert_eq!(paths, ["src/lib.rs", "src/model.rs"]);
-        }
-
-        #[test]
-        fn current_graph_ambiguity_retains_one_current_acquisition() {
-            let configuration =
-                Configuration::new(&["unix"], &[], &[]).expect("the configuration must build");
-            let read = |source_path: &RepositoryPath| {
-                Some(AcquiredSource::unobserved(
-                    source_path.clone(),
-                    Some("pub fn current() {}".to_owned()),
-                ))
+    mod module_index {
+        mod from_sources {
+            use super::super::super::Error;
+            use super::super::{
+                Configuration, ModuleIndex, PackageName, TargetKind, graph, long_path, path,
+                resolved, source,
             };
-            let configured = |_package: &PackageName| Some(&configuration);
-            let index = ModuleIndex::from_current_acquired_sources(
-                vec![
-                    source("first", TargetKind::Library, "src/lib.rs"),
-                    source("second", TargetKind::Library, "src/lib.rs"),
-                ],
-                &read,
-                &configured,
-            )
-            .expect("distinct targets may jointly claim one current source");
+            use crate::failure::FailureClass;
+            use crate::git::blob::{AcquiredSource, AcquiredSourceCalls};
+            use crate::model::function::MAX_PATH_COMPONENTS;
+            use crate::model::repository::RepositoryPath;
+            use core::error::Error as _;
+            use std::collections::BTreeMap;
 
-            let error = index
-                .locate(&path("src/lib.rs"))
-                .expect_err("the current source must remain ambiguous");
-            let projection = error
-                .into_source_projection()
-                .expect("the ambiguity must retain the current acquisition");
+            #[test]
+            fn resolves_the_current_graph_without_a_historical_reader() {
+                let sources = BTreeMap::from([
+                    ("src/lib.rs".to_owned(), "mod model;".to_owned()),
+                    ("src/model.rs".to_owned(), "pub fn current() {}".to_owned()),
+                ]);
+                let configuration =
+                    Configuration::new(&["unix"], &[], &[]).expect("the configuration must build");
+                let read = |file: &RepositoryPath| sources.get(&file.to_string()).cloned();
+                let configured = |_package: &PackageName| Some(&configuration);
 
-            assert_eq!(projection.acquisitions().iter().count(), 1);
-            assert_eq!(
-                projection
+                let index = ModuleIndex::from_current_sources(
+                    vec![source("alpha", TargetKind::Library, "src/lib.rs")],
+                    &read,
+                    &configured,
+                )
+                .expect("the current graph must resolve");
+                let paths = index
+                    .source_locations()
+                    .map(|location| {
+                        location
+                            .map(|(source_path, _location)| source_path.to_string())
+                            .expect("every current source must locate")
+                    })
+                    .collect::<Vec<_>>();
+
+                assert_eq!(paths, ["src/lib.rs", "src/model.rs"]);
+            }
+
+            #[test]
+            fn current_graph_ambiguity_retains_one_current_acquisition() {
+                let configuration =
+                    Configuration::new(&["unix"], &[], &[]).expect("the configuration must build");
+                let read = |source_path: &RepositoryPath| {
+                    Some(AcquiredSource::unobserved(
+                        source_path.clone(),
+                        Some("pub fn current() {}".to_owned()),
+                    ))
+                };
+                let configured = |_package: &PackageName| Some(&configuration);
+                let index = ModuleIndex::from_current_acquired_sources(
+                    vec![
+                        source("first", TargetKind::Library, "src/lib.rs"),
+                        source("second", TargetKind::Library, "src/lib.rs"),
+                    ],
+                    &read,
+                    &configured,
+                )
+                .expect("distinct targets may jointly claim one current source");
+
+                let error = index
+                    .locate(&path("src/lib.rs"))
+                    .expect_err("the current source must remain ambiguous");
+                let projection = error
+                    .into_source_projection()
+                    .expect("the ambiguity must retain the current acquisition");
+
+                assert_eq!(projection.acquisitions().iter().count(), 1);
+                assert_eq!(
+                    projection
+                        .acquisitions()
+                        .as_single()
+                        .expect("one acquisition must remain")
+                        .text(),
+                    Some("pub fn current() {}")
+                );
+            }
+
+            #[test]
+            fn retains_each_root_context_refusal() {
+                let target = source("alpha", TargetKind::Library, "src/lib.rs");
+                let read = |_path: &RepositoryPath| Some("pub fn value() {}".to_owned());
+                let no_configuration = |_package: &PackageName| None;
+                let missing_configuration = ModuleIndex::from_sources(
+                    vec![target.clone()],
+                    &read,
+                    &read,
+                    &no_configuration,
+                )
+                .expect_err("a package without configuration must refuse");
+                assert!(
+                    missing_configuration
+                        .to_string()
+                        .contains("no effective configuration")
+                );
+
+                let configuration =
+                    Configuration::new(&["unix"], &[], &[]).expect("the configuration must build");
+                let configured = |_package: &PackageName| Some(&configuration);
+                let absent = |_path: &RepositoryPath| None;
+                let missing_current =
+                    ModuleIndex::from_sources(vec![target.clone()], &absent, &absent, &configured)
+                        .expect_err("a missing current root must refuse");
+                assert!(missing_current.to_string().contains("current root"));
+
+                let duplicate = ModuleIndex::from_sources(
+                    vec![target.clone(), target],
+                    &read,
+                    &read,
+                    &configured,
+                )
+                .expect_err("duplicate target identities must refuse");
+                assert!(matches!(duplicate, Error::DuplicateTarget { .. }));
+
+                let valid = |_path: &RepositoryPath| Some("pub fn value() {}".to_owned());
+                let invalid = |_path: &RepositoryPath| Some("fn {".to_owned());
+                let current_graph = ModuleIndex::from_sources(
+                    vec![source("alpha", TargetKind::Library, "src/lib.rs")],
+                    &valid,
+                    &invalid,
+                    &configured,
+                )
+                .expect_err("a malformed current graph must refuse");
+                assert!(current_graph.to_string().contains("did not parse"));
+            }
+
+            #[test]
+            fn retains_each_root_graph_refusal() {
+                let malformed = graph(&[("src/lib.rs", "fn {"), ("src/main.rs", "fn main() {}")])
+                    .expect_err("a malformed root must refuse");
+                assert!(
+                    malformed
+                        .to_string()
+                        .contains("root src/lib.rs did not parse")
+                );
+
+                let no_module_directory = super::super::resolved(
+                    vec![source("alpha", TargetKind::Library, "src/lib.txt")],
+                    &[("src/lib.txt", "pub fn value() {}")],
+                )
+                .expect_err("a non-Rust target root has no module directory");
+                assert!(
+                    no_module_directory
+                        .to_string()
+                        .contains("no module directory")
+                );
+            }
+
+            #[test]
+            fn resolves_repository_root_library_modules_and_nested_children() {
+                let index = super::super::resolved(
+                    vec![source("alpha", TargetKind::Library, "lib.rs")],
+                    &[
+                        ("lib.rs", "mod child; #[path = \"shared.rs\"] mod shared;"),
+                        ("child.rs", "mod nested; pub fn value() {}"),
+                        ("child/nested.rs", "pub fn nested() {}"),
+                        ("shared.rs", "pub fn shared() {}"),
+                    ],
+                )
+                .expect("a repository-root library graph must resolve");
+
+                let child = index
+                    .locate(&path("child.rs"))
+                    .expect("the child path must locate")
+                    .expect("the child module must be claimed");
+                let nested = index
+                    .locate(&path("child/nested.rs"))
+                    .expect("the nested path must locate")
+                    .expect("the nested module must be claimed");
+                let shared = index
+                    .locate(&path("shared.rs"))
+                    .expect("the shared path must locate")
+                    .expect("the shared module must be claimed");
+
+                assert_eq!(child.module.to_string(), "child");
+                assert_eq!(nested.module.to_string(), "child::nested");
+                assert_eq!(shared.module.to_string(), "shared");
+            }
+
+            #[test]
+            fn resolves_an_attributed_module_from_src_to_the_repository_root() {
+                let index = super::super::resolved(
+                    vec![source("alpha", TargetKind::Library, "src/lib.rs")],
+                    &[
+                        ("src/lib.rs", "#[path = \"../shared.rs\"] mod shared;"),
+                        ("shared.rs", "pub fn value() {}"),
+                    ],
+                )
+                .expect("a root-relative attributed module must resolve");
+
+                let shared = index
+                    .locate(&path("shared.rs"))
+                    .expect("the shared path must locate")
+                    .expect("the shared module must be claimed");
+
+                assert_eq!(shared.module.to_string(), "shared");
+            }
+
+            #[test]
+            fn retains_the_exact_acquired_root_rejected_by_parsing() {
+                let target = source("alpha", TargetKind::Library, "src/lib.rs");
+                let configuration =
+                    Configuration::new(&["unix"], &[], &[]).expect("the configuration must build");
+                let before = |_path: &RepositoryPath| None;
+                let after = |path: &RepositoryPath| {
+                    Some(AcquiredSource::unobserved(
+                        path.clone(),
+                        Some("fn {".to_owned()),
+                    ))
+                };
+                let configured = |_package: &PackageName| Some(&configuration);
+
+                let error =
+                    ModuleIndex::from_acquired_sources(vec![target], &before, &after, &configured)
+                        .expect_err("the malformed root must refuse");
+
+                assert_eq!(error.class(), FailureClass::Discovery);
+                assert!(error.source().is_some());
+                assert!(error.to_string().contains("root src/lib.rs did not parse"));
+                let projection = error
+                    .into_source_projection()
+                    .expect("the malformed root must retain its acquisition");
+                let acquisition = projection
                     .acquisitions()
                     .as_single()
-                    .expect("one acquisition must remain")
-                    .text(),
-                Some("pub fn current() {}")
-            );
-        }
+                    .expect("a root parse refusal has one acquisition");
+                assert_eq!(acquisition.path(), &path("src/lib.rs"));
+                assert_eq!(acquisition.text(), Some("fn {"));
+                assert!(matches!(projection.cause(), Error::ModuleGraph { .. }));
+            }
 
-        #[test]
-        fn retains_each_root_context_refusal() {
-            let target = source("alpha", TargetKind::Library, "src/lib.rs");
-            let read = |_path: &RepositoryPath| Some("pub fn value() {}".to_owned());
-            let no_configuration = |_package: &PackageName| None;
-            let missing_configuration =
-                ModuleIndex::from_sources(vec![target.clone()], &read, &read, &no_configuration)
-                    .expect_err("a package without configuration must refuse");
-            assert!(
-                missing_configuration
-                    .to_string()
-                    .contains("no effective configuration")
-            );
+            #[test]
+            fn retains_the_exact_acquired_external_module_rejected_by_parsing() {
+                let target = source("alpha", TargetKind::Library, "src/lib.rs");
+                let configuration =
+                    Configuration::new(&["unix"], &[], &[]).expect("the configuration must build");
+                let before = |_path: &RepositoryPath| None;
+                let files = BTreeMap::from([
+                    ("src/lib.rs".to_owned(), "mod child;".to_owned()),
+                    ("src/child.rs".to_owned(), "fn {".to_owned()),
+                ]);
+                let after = |source_path: &RepositoryPath| {
+                    Some(AcquiredSource::unobserved(
+                        source_path.clone(),
+                        files.get(&source_path.to_string()).cloned(),
+                    ))
+                };
+                let configured = |_package: &PackageName| Some(&configuration);
 
-            let configuration =
-                Configuration::new(&["unix"], &[], &[]).expect("the configuration must build");
-            let configured = |_package: &PackageName| Some(&configuration);
-            let absent = |_path: &RepositoryPath| None;
-            let missing_current =
-                ModuleIndex::from_sources(vec![target.clone()], &absent, &absent, &configured)
-                    .expect_err("a missing current root must refuse");
-            assert!(missing_current.to_string().contains("current root"));
+                let error =
+                    ModuleIndex::from_acquired_sources(vec![target], &before, &after, &configured)
+                        .expect_err("the malformed external module must refuse");
+                let projection = error
+                    .into_source_projection()
+                    .expect("the malformed external module must retain its acquisition");
+                let acquisition = projection
+                    .acquisitions()
+                    .as_single()
+                    .expect("an external parse refusal has one acquisition");
 
-            let duplicate =
-                ModuleIndex::from_sources(vec![target.clone(), target], &read, &read, &configured)
-                    .expect_err("duplicate target identities must refuse");
-            assert!(matches!(duplicate, Error::DuplicateTarget { .. }));
+                assert_eq!(acquisition.path(), &path("src/child.rs"));
+                assert_eq!(acquisition.text(), Some("fn {"));
+                assert!(matches!(
+                    acquisition.calls(),
+                    AcquiredSourceCalls::Unobserved
+                ));
+                assert!(matches!(projection.cause(), Error::ModuleGraph { .. }));
+            }
 
-            let valid = |_path: &RepositoryPath| Some("pub fn value() {}".to_owned());
-            let invalid = |_path: &RepositoryPath| Some("fn {".to_owned());
-            let current_graph = ModuleIndex::from_sources(
-                vec![source("alpha", TargetKind::Library, "src/lib.rs")],
-                &valid,
-                &invalid,
-                &configured,
-            )
-            .expect_err("a malformed current graph must refuse");
-            assert!(current_graph.to_string().contains("did not parse"));
-        }
+            #[test]
+            fn retains_an_explicit_module_source_boundary_refusal_as_an_ordinary_error() {
+                let root = path("src/lib.rs");
+                let target = source("alpha", TargetKind::Library, "src/lib.rs");
+                let configuration =
+                    Configuration::new(&["unix"], &[], &[]).expect("the configuration must build");
+                let before = |_path: &RepositoryPath| None;
+                let after = |candidate: &RepositoryPath| {
+                    (candidate == &root).then(|| {
+                        AcquiredSource::unobserved(
+                            candidate.clone(),
+                            Some("#[path = \"missing.rs\"] mod shared;".to_owned()),
+                        )
+                    })
+                };
+                let configured = |_package: &PackageName| Some(&configuration);
 
-        #[test]
-        fn retains_each_root_graph_refusal() {
-            let malformed = graph(&[("src/lib.rs", "fn {"), ("src/main.rs", "fn main() {}")])
-                .expect_err("a malformed root must refuse");
-            assert!(
-                malformed
-                    .to_string()
-                    .contains("root src/lib.rs did not parse")
-            );
+                let error =
+                    ModuleIndex::from_acquired_sources(vec![target], &before, &after, &configured)
+                        .expect_err("a refused explicit source read must refuse the graph");
 
-            let no_module_directory = super::resolved(
-                vec![source("alpha", TargetKind::Library, "src/lib.txt")],
-                &[("src/lib.txt", "pub fn value() {}")],
-            )
-            .expect_err("a non-Rust target root has no module directory");
-            assert!(
-                no_module_directory
-                    .to_string()
-                    .contains("no module directory")
-            );
-        }
+                assert_eq!(
+                    error,
+                    Error::ModuleGraph {
+                        target: "alpha:lib:alpha".to_owned(),
+                        detail: "module shared does not resolve to src/missing.rs".to_owned(),
+                    }
+                );
+                assert!(error.source().is_none());
+            }
 
-        #[test]
-        fn resolves_repository_root_library_modules_and_nested_children() {
-            let index = super::resolved(
-                vec![source("alpha", TargetKind::Library, "lib.rs")],
-                &[
-                    ("lib.rs", "mod child; #[path = \"shared.rs\"] mod shared;"),
-                    ("child.rs", "mod nested; pub fn value() {}"),
-                    ("child/nested.rs", "pub fn nested() {}"),
-                    ("shared.rs", "pub fn shared() {}"),
-                ],
-            )
-            .expect("a repository-root library graph must resolve");
+            #[test]
+            fn retains_a_conventional_candidate_boundary_refusal_as_an_ordinary_error() {
+                let root = path("src/lib.rs");
+                let target = source("alpha", TargetKind::Library, "src/lib.rs");
+                let configuration =
+                    Configuration::new(&["unix"], &[], &[]).expect("the configuration must build");
+                let before = |_path: &RepositoryPath| None;
+                let after = |candidate: &RepositoryPath| match candidate.to_string().as_str() {
+                    "src/lib.rs" => Some(AcquiredSource::unobserved(
+                        root.clone(),
+                        Some("mod child;".to_owned()),
+                    )),
+                    "src/child.rs" => None,
+                    _ => Some(AcquiredSource::unobserved(candidate.clone(), None)),
+                };
+                let configured = |_package: &PackageName| Some(&configuration);
 
-            let child = index
-                .locate(&path("child.rs"))
-                .expect("the child path must locate")
-                .expect("the child module must be claimed");
-            let nested = index
-                .locate(&path("child/nested.rs"))
-                .expect("the nested path must locate")
-                .expect("the nested module must be claimed");
-            let shared = index
-                .locate(&path("shared.rs"))
-                .expect("the shared path must locate")
-                .expect("the shared module must be claimed");
+                let error =
+                    ModuleIndex::from_acquired_sources(vec![target], &before, &after, &configured)
+                        .expect_err("an unobserved candidate must refuse uniqueness");
 
-            assert_eq!(child.module.to_string(), "child");
-            assert_eq!(nested.module.to_string(), "child::nested");
-            assert_eq!(shared.module.to_string(), "shared");
-        }
+                assert!(matches!(error, Error::ModuleGraph { .. }));
+                assert!(error.to_string().contains("resolves to neither"));
+            }
 
-        #[test]
-        fn resolves_an_attributed_module_from_src_to_the_repository_root() {
-            let index = super::resolved(
-                vec![source("alpha", TargetKind::Library, "src/lib.rs")],
-                &[
-                    ("src/lib.rs", "#[path = \"../shared.rs\"] mod shared;"),
-                    ("shared.rs", "pub fn value() {}"),
-                ],
-            )
-            .expect("a root-relative attributed module must resolve");
+            #[test]
+            fn propagates_an_overlong_attributed_module_directory() {
+                let override_path = format!("{}/f.rs", long_path(4087));
+                let module_path = format!("src/{override_path}");
+                let root = format!("#[path = \"{override_path}\"] mod longleaf;");
+                let files = [
+                    ("src/lib.rs", root.as_str()),
+                    ("src/main.rs", "fn main() {}"),
+                    (module_path.as_str(), "pub fn value() {}"),
+                ];
 
-            let shared = index
-                .locate(&path("shared.rs"))
-                .expect("the shared path must locate")
-                .expect("the shared module must be claimed");
-
-            assert_eq!(shared.module.to_string(), "shared");
-        }
-
-        #[test]
-        fn retains_the_exact_acquired_root_rejected_by_parsing() {
-            let target = source("alpha", TargetKind::Library, "src/lib.rs");
-            let configuration =
-                Configuration::new(&["unix"], &[], &[]).expect("the configuration must build");
-            let before = |_path: &RepositoryPath| None;
-            let after = |path: &RepositoryPath| {
-                Some(AcquiredSource::unobserved(
-                    path.clone(),
-                    Some("fn {".to_owned()),
-                ))
-            };
-            let configured = |_package: &PackageName| Some(&configuration);
-
-            let error =
-                ModuleIndex::from_acquired_sources(vec![target], &before, &after, &configured)
-                    .expect_err("the malformed root must refuse");
-
-            assert_eq!(error.class(), FailureClass::Discovery);
-            assert!(error.source().is_some());
-            assert!(error.to_string().contains("root src/lib.rs did not parse"));
-            let projection = error
-                .into_source_projection()
-                .expect("the malformed root must retain its acquisition");
-            let acquisition = projection
-                .acquisitions()
-                .as_single()
-                .expect("a root parse refusal has one acquisition");
-            assert_eq!(acquisition.path(), &path("src/lib.rs"));
-            assert_eq!(acquisition.text(), Some("fn {"));
-            assert!(matches!(projection.cause(), Error::ModuleGraph { .. }));
-        }
-
-        #[test]
-        fn retains_the_exact_acquired_external_module_rejected_by_parsing() {
-            let target = source("alpha", TargetKind::Library, "src/lib.rs");
-            let configuration =
-                Configuration::new(&["unix"], &[], &[]).expect("the configuration must build");
-            let before = |_path: &RepositoryPath| None;
-            let files = BTreeMap::from([
-                ("src/lib.rs".to_owned(), "mod child;".to_owned()),
-                ("src/child.rs".to_owned(), "fn {".to_owned()),
-            ]);
-            let after = |source_path: &RepositoryPath| {
-                Some(AcquiredSource::unobserved(
-                    source_path.clone(),
-                    files.get(&source_path.to_string()).cloned(),
-                ))
-            };
-            let configured = |_package: &PackageName| Some(&configuration);
-
-            let error =
-                ModuleIndex::from_acquired_sources(vec![target], &before, &after, &configured)
-                    .expect_err("the malformed external module must refuse");
-            let projection = error
-                .into_source_projection()
-                .expect("the malformed external module must retain its acquisition");
-            let acquisition = projection
-                .acquisitions()
-                .as_single()
-                .expect("an external parse refusal has one acquisition");
-
-            assert_eq!(acquisition.path(), &path("src/child.rs"));
-            assert_eq!(acquisition.text(), Some("fn {"));
-            assert!(matches!(
-                acquisition.calls(),
-                AcquiredSourceCalls::Unobserved
-            ));
-            assert!(matches!(projection.cause(), Error::ModuleGraph { .. }));
-        }
-
-        #[test]
-        fn retains_an_explicit_module_source_boundary_refusal_as_an_ordinary_error() {
-            let root = path("src/lib.rs");
-            let target = source("alpha", TargetKind::Library, "src/lib.rs");
-            let configuration =
-                Configuration::new(&["unix"], &[], &[]).expect("the configuration must build");
-            let before = |_path: &RepositoryPath| None;
-            let after = |candidate: &RepositoryPath| {
-                (candidate == &root).then(|| {
-                    AcquiredSource::unobserved(
-                        candidate.clone(),
-                        Some("#[path = \"missing.rs\"] mod shared;".to_owned()),
-                    )
-                })
-            };
-            let configured = |_package: &PackageName| Some(&configuration);
-
-            let error =
-                ModuleIndex::from_acquired_sources(vec![target], &before, &after, &configured)
-                    .expect_err("a refused explicit source read must refuse the graph");
-
-            assert_eq!(
-                error,
-                Error::ModuleGraph {
-                    target: "alpha:lib:alpha".to_owned(),
-                    detail: "module shared does not resolve to src/missing.rs".to_owned(),
-                }
-            );
-            assert!(error.source().is_none());
-        }
-
-        #[test]
-        fn retains_a_conventional_candidate_boundary_refusal_as_an_ordinary_error() {
-            let root = path("src/lib.rs");
-            let target = source("alpha", TargetKind::Library, "src/lib.rs");
-            let configuration =
-                Configuration::new(&["unix"], &[], &[]).expect("the configuration must build");
-            let before = |_path: &RepositoryPath| None;
-            let after = |candidate: &RepositoryPath| match candidate.to_string().as_str() {
-                "src/lib.rs" => Some(AcquiredSource::unobserved(
-                    root.clone(),
-                    Some("mod child;".to_owned()),
-                )),
-                "src/child.rs" => None,
-                _ => Some(AcquiredSource::unobserved(candidate.clone(), None)),
-            };
-            let configured = |_package: &PackageName| Some(&configuration);
-
-            let error =
-                ModuleIndex::from_acquired_sources(vec![target], &before, &after, &configured)
-                    .expect_err("an unobserved candidate must refuse uniqueness");
-
-            assert!(matches!(error, Error::ModuleGraph { .. }));
-            assert!(error.to_string().contains("resolves to neither"));
-        }
-
-        #[test]
-        fn propagates_an_overlong_attributed_module_directory() {
-            let override_path = format!("{}/f.rs", long_path(4087));
-            let module_path = format!("src/{override_path}");
-            let root = format!("#[path = \"{override_path}\"] mod longleaf;");
-            let files = [
-                ("src/lib.rs", root.as_str()),
-                ("src/main.rs", "fn main() {}"),
-                (module_path.as_str(), "pub fn value() {}"),
-            ];
-
-            let error = graph(&files)
-                .expect_err("an overlong attributed child directory must refuse the graph");
-
-            assert!(error.to_string().contains("module path"));
-        }
-
-        #[test]
-        fn refuses_a_missing_explicit_module_source() {
-            let error = graph(&[
-                ("src/lib.rs", "#[path = \"missing.rs\"] mod shared;"),
-                ("src/main.rs", "fn main() {}"),
-            ])
-            .expect_err("a missing explicit module source must refuse");
-
-            assert!(error.to_string().contains("does not resolve to"));
-        }
-
-        #[test]
-        fn refuses_each_overlong_conventional_module_projection() {
-            let cases = [
-                (TargetKind::Binary, format!("{}/a.rs", long_path(4091))),
-                (TargetKind::Library, format!("{}/lib.rs", long_path(4089))),
-                (TargetKind::Library, format!("{}/lib.rs", long_path(4086))),
-            ];
-
-            for (kind, root) in cases {
-                let files = [(root.as_str(), "mod leaf;")];
-                let error = resolved(vec![source("alpha", kind, &root)], &files)
-                    .expect_err("an overlong conventional path must refuse");
+                let error = graph(&files)
+                    .expect_err("an overlong attributed child directory must refuse the graph");
 
                 assert!(error.to_string().contains("module path"));
             }
-        }
 
-        #[test]
-        fn refuses_an_overlong_inline_module_directory() {
-            let root = format!("{}/a.rs", long_path(4091));
-            let files = [(root.as_str(), "mod leaf {}")];
+            #[test]
+            fn refuses_a_missing_explicit_module_source() {
+                let error = graph(&[
+                    ("src/lib.rs", "#[path = \"missing.rs\"] mod shared;"),
+                    ("src/main.rs", "fn main() {}"),
+                ])
+                .expect_err("a missing explicit module source must refuse");
 
-            let error = resolved(vec![source("alpha", TargetKind::Binary, &root)], &files)
-                .expect_err("an overlong inline module directory must refuse");
+                assert!(error.to_string().contains("does not resolve to"));
+            }
 
-            assert!(error.to_string().contains("module path"));
-        }
+            #[test]
+            fn refuses_each_overlong_conventional_module_projection() {
+                let cases = [
+                    (TargetKind::Binary, format!("{}/a.rs", long_path(4091))),
+                    (TargetKind::Library, format!("{}/lib.rs", long_path(4089))),
+                    (TargetKind::Library, format!("{}/lib.rs", long_path(4086))),
+                ];
 
-        #[test]
-        fn retains_an_overdeep_logical_module_its_descendant_and_supported_sibling() {
-            let depth = MAX_PATH_COMPONENTS + 1;
-            let root_text = format!(
-                "mod ordinary; {}mod leaf;{}",
-                "mod nested {".repeat(depth),
-                "}".repeat(depth)
-            );
-            let leaf_path = format!("src/{}leaf.rs", "nested/".repeat(depth));
-            let child_path = format!("src/{}leaf/child.rs", "nested/".repeat(depth));
-            let files = [
-                ("src/lib.rs", root_text.as_str()),
-                ("src/ordinary.rs", "pub fn ordinary() {}"),
-                (leaf_path.as_str(), "mod child;"),
-                (child_path.as_str(), "pub fn value() {}"),
-            ];
+                for (kind, root) in cases {
+                    let files = [(root.as_str(), "mod leaf;")];
+                    let error = resolved(vec![source("alpha", kind, &root)], &files)
+                        .expect_err("an overlong conventional path must refuse");
 
-            let index = resolved(
-                vec![source("alpha", TargetKind::Library, "src/lib.rs")],
-                &files,
-            )
-            .expect("an overdeep logical identity must not stop graph traversal");
-            let ordinary = index
-                .locate(&path("src/ordinary.rs"))
-                .expect("the supported sibling must locate")
-                .expect("the supported sibling must be claimed");
-            let leaf = index
-                .locate(&path(&leaf_path))
-                .expect("the overdeep module must locate")
-                .expect("the overdeep module must be claimed");
-            let child = index
-                .locate(&path(&child_path))
-                .expect("the overdeep descendant must locate")
-                .expect("the overdeep descendant must be claimed");
+                    assert!(error.to_string().contains("module path"));
+                }
+            }
 
-            assert_eq!(ordinary.module.to_string(), "ordinary");
-            assert!(ordinary.module.supported().is_some());
-            assert_eq!(
-                leaf.module
-                    .unsupported()
-                    .expect("the overdeep logical module must be unsupported")
-                    .components()
-                    .len(),
-                depth + 1
-            );
-            assert_eq!(
-                child
-                    .module
-                    .unsupported()
-                    .expect("the descendant must retain unsupported ownership")
-                    .components()
-                    .len(),
-                depth + 2
-            );
-        }
+            #[test]
+            fn refuses_an_overlong_inline_module_directory() {
+                let root = format!("{}/a.rs", long_path(4091));
+                let files = [(root.as_str(), "mod leaf {}")];
 
-        #[test]
-        fn gives_a_library_only_module_to_the_library() {
-            let index = graph(&[
-                ("src/lib.rs", "mod shared;"),
-                ("src/main.rs", "fn main() {}"),
-                ("src/shared.rs", "pub fn value() {}"),
-            ])
-            .expect("the module graphs must resolve");
+                let error = resolved(vec![source("alpha", TargetKind::Binary, &root)], &files)
+                    .expect_err("an overlong inline module directory must refuse");
 
-            let location = index
-                .locate(&path("src/shared.rs"))
-                .expect("the module must locate")
-                .expect("the library must own the module");
+                assert!(error.to_string().contains("module path"));
+            }
 
-            assert_eq!(location.target.kind, TargetKind::Library);
-            assert_eq!(location.module.to_string(), "shared");
-        }
+            #[test]
+            fn retains_an_overdeep_logical_module_its_descendant_and_supported_sibling() {
+                let depth = MAX_PATH_COMPONENTS + 1;
+                let root_text = format!(
+                    "mod ordinary; {}mod leaf;{}",
+                    "mod nested {".repeat(depth),
+                    "}".repeat(depth)
+                );
+                let leaf_path = format!("src/{}leaf.rs", "nested/".repeat(depth));
+                let child_path = format!("src/{}leaf/child.rs", "nested/".repeat(depth));
+                let files = [
+                    ("src/lib.rs", root_text.as_str()),
+                    ("src/ordinary.rs", "pub fn ordinary() {}"),
+                    (leaf_path.as_str(), "mod child;"),
+                    (child_path.as_str(), "pub fn value() {}"),
+                ];
 
-        #[test]
-        fn gives_a_binary_only_module_to_the_binary() {
-            let index = graph(&[
-                ("src/lib.rs", "pub fn value() {}"),
-                ("src/main.rs", "mod command; fn main() {}"),
-                ("src/command.rs", "pub fn run() {}"),
-            ])
-            .expect("the module graphs must resolve");
+                let index = resolved(
+                    vec![source("alpha", TargetKind::Library, "src/lib.rs")],
+                    &files,
+                )
+                .expect("an overdeep logical identity must not stop graph traversal");
+                let ordinary = index
+                    .locate(&path("src/ordinary.rs"))
+                    .expect("the supported sibling must locate")
+                    .expect("the supported sibling must be claimed");
+                let leaf = index
+                    .locate(&path(&leaf_path))
+                    .expect("the overdeep module must locate")
+                    .expect("the overdeep module must be claimed");
+                let child = index
+                    .locate(&path(&child_path))
+                    .expect("the overdeep descendant must locate")
+                    .expect("the overdeep descendant must be claimed");
 
-            let location = index
-                .locate(&path("src/command.rs"))
-                .expect("the module must locate")
-                .expect("the binary must own the module");
-
-            assert_eq!(location.target.kind, TargetKind::Binary);
-            assert_eq!(location.module.to_string(), "command");
-        }
-
-        #[test]
-        fn refuses_a_module_both_targets_declare() {
-            let index = graph(&[
-                ("src/lib.rs", "mod shared;"),
-                ("src/main.rs", "mod shared; fn main() {}"),
-                ("src/shared.rs", "pub fn value() {}"),
-            ])
-            .expect("the module graphs must resolve");
-
-            let error = index
-                .locate(&path("src/shared.rs"))
-                .expect_err("multi-owned source must refuse");
-
-            assert_eq!(error.class(), FailureClass::Discovery);
-            assert!(error.to_string().contains("claimed by several targets"));
-        }
-
-        #[test]
-        fn gives_each_root_to_its_exact_target() {
-            let index = graph(&[
-                ("src/lib.rs", "pub fn value() {}"),
-                ("src/main.rs", "fn main() {}"),
-            ])
-            .expect("the module graphs must resolve");
-
-            let library = index
-                .locate(&path("src/lib.rs"))
-                .expect("the root must locate")
-                .expect("the library must own its root");
-            let binary = index
-                .locate(&path("src/main.rs"))
-                .expect("the root must locate")
-                .expect("the binary must own its root");
-
-            assert_eq!(library.target.kind, TargetKind::Library);
-            assert_eq!(binary.target.kind, TargetKind::Binary);
-            assert!(library.module.is_root());
-            assert!(binary.module.is_root());
-        }
-
-        #[test]
-        fn follows_nested_out_of_file_modules() {
-            let index = graph(&[
-                ("src/lib.rs", "mod domain;"),
-                ("src/main.rs", "fn main() {}"),
-                ("src/domain.rs", "mod account;"),
-                ("src/domain/account.rs", "pub fn id() {}"),
-            ])
-            .expect("the nested graph must resolve");
-
-            let location = index
-                .locate(&path("src/domain/account.rs"))
-                .expect("the nested module must locate")
-                .expect("the library must own the nested module");
-
-            assert_eq!(location.target.kind, TargetKind::Library);
-            assert_eq!(location.module.to_string(), "domain::account");
-        }
-
-        #[test]
-        fn ignores_an_inactive_missing_module() {
-            let index = graph(&[
-                ("src/lib.rs", "#[cfg(windows)] mod windows_only;"),
-                ("src/main.rs", "fn main() {}"),
-            ])
-            .expect("the inactive declaration must impose no source");
-
-            assert_eq!(
-                index
-                    .locate(&path("src/windows_only.rs"))
-                    .expect("the absent path must be unowned"),
-                None
-            );
-        }
-
-        #[test]
-        fn refuses_an_unresolved_active_module() {
-            let error = graph(&[
-                ("src/lib.rs", "mod missing;"),
-                ("src/main.rs", "fn main() {}"),
-            ])
-            .expect_err("an unresolved declaration must refuse");
-            let projection = error
-                .into_source_projection()
-                .expect("the unresolved module must retain every acquisition");
-            let paths: Vec<_> = projection
-                .acquisitions()
-                .iter()
-                .map(|acquisition| acquisition.path().to_string())
-                .collect();
-
-            assert!(
-                projection
-                    .cause()
-                    .to_string()
-                    .contains("resolves to neither")
-            );
-            assert_eq!(
-                paths,
-                ["src/lib.rs", "src/missing.rs", "src/missing/mod.rs"]
-            );
-        }
-
-        #[test]
-        fn retains_the_external_declarer_and_candidates_for_a_nested_refusal() {
-            let error = graph(&[
-                ("src/lib.rs", "mod outer;"),
-                ("src/main.rs", "fn main() {}"),
-                ("src/outer.rs", "mod missing;"),
-            ])
-            .expect_err("an unresolved external descendant must refuse");
-            let projection = error
-                .into_source_projection()
-                .expect("the nested refusal must retain exact acquisitions");
-            let paths: Vec<_> = projection
-                .acquisitions()
-                .iter()
-                .map(|acquisition| acquisition.path().to_string())
-                .collect();
-
-            assert_eq!(
-                paths,
-                [
-                    "src/outer.rs",
-                    "src/outer/missing.rs",
-                    "src/outer/missing/mod.rs",
-                ]
-            );
-        }
-
-        #[test]
-        fn resolves_a_path_overridden_module() {
-            let index = graph(&[
-                ("src/lib.rs", "#[path = \"./elsewhere.rs\"] mod shared;"),
-                ("src/main.rs", "fn main() {}"),
-                ("src/elsewhere.rs", "pub fn value() {}"),
-            ])
-            .expect("an explicit module path must resolve");
-
-            let location = index
-                .locate(&path("src/elsewhere.rs"))
-                .expect("the explicit path must locate")
-                .expect("the library must own the explicit module");
-            assert_eq!(location.module.to_string(), "shared");
-        }
-
-        #[test]
-        fn resolves_an_active_cfg_attr_path_override() {
-            let index = graph(&[
-                (
-                    "src/lib.rs",
-                    "#[cfg_attr(unix, path = \"elsewhere.rs\")] mod shared;",
-                ),
-                ("src/main.rs", "fn main() {}"),
-                ("src/elsewhere.rs", "pub fn value() {}"),
-            ])
-            .expect("an active path override must resolve");
-
-            assert!(
-                index
-                    .locate(&path("src/elsewhere.rs"))
-                    .expect("the explicit path must locate")
-                    .is_some()
-            );
-        }
-
-        #[test]
-        fn resolves_a_path_relative_to_the_declaring_source_file() {
-            let index = graph(&[
-                ("src/lib.rs", "mod model;"),
-                ("src/main.rs", "fn main() {}"),
-                (
-                    "src/model.rs",
-                    "#[path = \"model/witness.rs\"] mod witness;",
-                ),
-                ("src/model/witness.rs", "pub fn value() {}"),
-            ])
-            .expect("the declaring source directory must anchor the explicit path");
-
-            let location = index
-                .locate(&path("src/model/witness.rs"))
-                .expect("the explicit path must locate")
-                .expect("the library must own the explicit module");
-            assert_eq!(location.module.to_string(), "model::witness");
-        }
-
-        #[test]
-        fn normalizes_a_parent_component_inside_the_repository() {
-            let index = graph(&[
-                (
-                    "src/lib.rs",
-                    "#[path = \"model\"] mod nested { #[path = \"../shared.rs\"] mod shared; }",
-                ),
-                ("src/main.rs", "fn main() {}"),
-                ("src/shared.rs", "pub fn value() {}"),
-            ])
-            .expect("an attributed path may move within the repository");
-
-            assert!(
-                index
-                    .locate(&path("src/shared.rs"))
-                    .expect("the normalized path must locate")
-                    .is_some()
-            );
-        }
-
-        #[test]
-        fn resolves_a_path_inside_an_inline_module() {
-            let index = graph(&[
-                (
-                    "src/lib.rs",
-                    "#[path = \"thread_files\"] mod thread { mod local; }",
-                ),
-                ("src/main.rs", "fn main() {}"),
-                ("src/thread_files/local.rs", "pub fn value() {}"),
-            ])
-            .expect("an inline module path must anchor its descendants");
-
-            let location = index
-                .locate(&path("src/thread_files/local.rs"))
-                .expect("the nested path must locate")
-                .expect("the library must own the nested module");
-            assert_eq!(location.module.to_string(), "thread::local");
-        }
-
-        #[test]
-        fn refuses_unusable_and_unknown_module_gates() {
-            let unusable = graph(&[
-                ("src/lib.rs", "#[cfg(custom(unix))] mod shared;"),
-                ("src/main.rs", "fn main() {}"),
-            ])
-            .expect_err("an unsupported gate must refuse");
-            let unusable_projection = unusable
-                .into_source_projection()
-                .expect("the gate refusal must retain its declaring source");
-            assert!(
-                unusable_projection
-                    .cause()
-                    .to_string()
-                    .contains("unusable gate")
-            );
-            assert_eq!(
-                unusable_projection
-                    .acquisitions()
-                    .as_single()
-                    .expect("the gate has one declaring source")
-                    .path(),
-                &path("src/lib.rs")
-            );
-
-            let unknown = graph(&[
-                ("src/lib.rs", "#[cfg(custom)] mod shared;"),
-                ("src/main.rs", "fn main() {}"),
-            ])
-            .expect_err("an unknown gate must refuse");
-            assert!(unknown.to_string().contains("undecidable gate"));
-
-            let cfg_attr = graph(&[
-                ("src/lib.rs", "#[cfg_attr] mod shared;"),
-                ("src/main.rs", "fn main() {}"),
-            ])
-            .expect_err("an unusable path gate must refuse");
-            assert!(cfg_attr.to_string().contains("unusable cfg_attr"));
-
-            let attributed = graph(&[
-                ("src/lib.rs", "#[path] mod shared;"),
-                ("src/main.rs", "fn main() {}"),
-            ])
-            .expect_err("an unusable path attribute must refuse through the graph");
-            assert!(attributed.to_string().contains("path attribute"));
-        }
-
-        #[test]
-        fn reports_a_malformed_path_override_at_its_exact_boundary() {
-            let error = graph(&[
-                ("src/lib.rs", "#[cfg_attr()] mod shared;"),
-                ("src/main.rs", "fn main() {}"),
-            ])
-            .expect_err("an empty path override must refuse");
-
-            assert!(
-                error.to_string().contains("empty cfg_attr"),
-                "path override refusal must be specific: {error}"
-            );
-        }
-
-        #[test]
-        fn reports_every_other_path_override_refusal_through_the_graph() {
-            let cases = [
-                (
-                    "#[path = \"one.rs\"] #[path = \"two.rs\"] mod shared;",
-                    "several active path overrides",
-                ),
-                ("#[cfg_attr] mod shared;", "unusable cfg_attr"),
-                (
-                    "#[cfg_attr(custom(unix), path = \"elsewhere.rs\")] mod shared;",
-                    "unusable cfg_attr",
-                ),
-                (
-                    "#[cfg_attr(custom, path = \"elsewhere.rs\")] mod shared;",
-                    "undecidable cfg_attr",
-                ),
-                (
-                    "#[path = \"one.rs\"] #[cfg_attr(unix, allow(dead_code), path = \"two.rs\")] mod shared;",
-                    "several active path overrides",
-                ),
-                ("#[path] mod shared;", "path attribute"),
-                (
-                    "#[path = concat!(\"elsewhere\", \".rs\")] mod shared;",
-                    "path attribute",
-                ),
-                ("#[path = 1] mod shared;", "path attribute"),
-                ("#[cfg_attr(unix, path = 1)] mod shared;", "path attribute"),
-            ];
-
-            for (declaration, detail) in cases {
-                let error = graph(&[("src/lib.rs", declaration), ("src/main.rs", "fn main() {}")])
-                    .expect_err("an unusable path override must refuse");
-
-                assert!(
-                    error.to_string().contains(detail),
-                    "the refusal lost {detail:?}: {error}"
+                assert_eq!(ordinary.module.to_string(), "ordinary");
+                assert!(ordinary.module.supported().is_some());
+                assert_eq!(
+                    leaf.module
+                        .unsupported()
+                        .expect("the overdeep logical module must be unsupported")
+                        .components()
+                        .len(),
+                    depth + 1
+                );
+                assert_eq!(
+                    child
+                        .module
+                        .unsupported()
+                        .expect("the descendant must retain unsupported ownership")
+                        .components()
+                        .len(),
+                    depth + 2
                 );
             }
-        }
 
-        #[test]
-        fn follows_inline_modules_and_refuses_ambiguous_or_malformed_sources() {
-            let inline = graph(&[
-                ("src/lib.rs", "mod domain { pub fn value() {} }"),
-                ("src/main.rs", "fn main() {}"),
-            ])
-            .expect("an inline module needs no external source");
-            assert!(
-                inline
+            #[test]
+            fn gives_a_library_only_module_to_the_library() {
+                let index = graph(&[
+                    ("src/lib.rs", "mod shared;"),
+                    ("src/main.rs", "fn main() {}"),
+                    ("src/shared.rs", "pub fn value() {}"),
+                ])
+                .expect("the module graphs must resolve");
+
+                let location = index
+                    .locate(&path("src/shared.rs"))
+                    .expect("the module must locate")
+                    .expect("the library must own the module");
+
+                assert_eq!(location.target.kind, TargetKind::Library);
+                assert_eq!(location.module.to_string(), "shared");
+            }
+
+            #[test]
+            fn gives_a_binary_only_module_to_the_binary() {
+                let index = graph(&[
+                    ("src/lib.rs", "pub fn value() {}"),
+                    ("src/main.rs", "mod command; fn main() {}"),
+                    ("src/command.rs", "pub fn run() {}"),
+                ])
+                .expect("the module graphs must resolve");
+
+                let location = index
+                    .locate(&path("src/command.rs"))
+                    .expect("the module must locate")
+                    .expect("the binary must own the module");
+
+                assert_eq!(location.target.kind, TargetKind::Binary);
+                assert_eq!(location.module.to_string(), "command");
+            }
+
+            #[test]
+            fn refuses_a_module_both_targets_declare() {
+                let index = graph(&[
+                    ("src/lib.rs", "mod shared;"),
+                    ("src/main.rs", "mod shared; fn main() {}"),
+                    ("src/shared.rs", "pub fn value() {}"),
+                ])
+                .expect("the module graphs must resolve");
+
+                let error = index
+                    .locate(&path("src/shared.rs"))
+                    .expect_err("multi-owned source must refuse");
+
+                assert_eq!(error.class(), FailureClass::Discovery);
+                assert!(error.to_string().contains("claimed by several targets"));
+            }
+
+            #[test]
+            fn gives_each_root_to_its_exact_target() {
+                let index = graph(&[
+                    ("src/lib.rs", "pub fn value() {}"),
+                    ("src/main.rs", "fn main() {}"),
+                ])
+                .expect("the module graphs must resolve");
+
+                let library = index
                     .locate(&path("src/lib.rs"))
                     .expect("the root must locate")
-                    .is_some()
-            );
+                    .expect("the library must own its root");
+                let binary = index
+                    .locate(&path("src/main.rs"))
+                    .expect("the root must locate")
+                    .expect("the binary must own its root");
 
-            let ambiguous = graph(&[
-                ("src/lib.rs", "mod shared;"),
-                ("src/main.rs", "fn main() {}"),
-                ("src/shared.rs", "pub fn flat() {}"),
-                ("src/shared/mod.rs", "pub fn rooted() {}"),
-            ])
-            .expect_err("two conventional sources must refuse");
-            let ambiguous_projection = ambiguous
-                .into_source_projection()
-                .expect("ambiguity must retain the declarer and both candidates");
-            let ambiguous_paths: Vec<_> = ambiguous_projection
-                .acquisitions()
-                .iter()
-                .map(|acquisition| acquisition.path().to_string())
-                .collect();
-            assert!(
-                ambiguous_projection
-                    .cause()
-                    .to_string()
-                    .contains("resolves to both")
-            );
-            assert_eq!(
-                ambiguous_paths,
-                ["src/lib.rs", "src/shared.rs", "src/shared/mod.rs"]
-            );
+                assert_eq!(library.target.kind, TargetKind::Library);
+                assert_eq!(binary.target.kind, TargetKind::Binary);
+                assert!(library.module.is_root());
+                assert!(binary.module.is_root());
+            }
 
-            let malformed = graph(&[
-                ("src/lib.rs", "mod shared;"),
-                ("src/main.rs", "fn main() {}"),
-                ("src/shared.rs", "fn {"),
-            ])
-            .expect_err("a malformed module source must refuse");
-            assert!(malformed.to_string().contains("did not parse"));
+            #[test]
+            fn follows_nested_out_of_file_modules() {
+                let index = graph(&[
+                    ("src/lib.rs", "mod domain;"),
+                    ("src/main.rs", "fn main() {}"),
+                    ("src/domain.rs", "mod account;"),
+                    ("src/domain/account.rs", "pub fn id() {}"),
+                ])
+                .expect("the nested graph must resolve");
 
-            let nested_failure = graph(&[
-                ("src/lib.rs", "mod outer { mod missing; }"),
-                ("src/main.rs", "fn main() {}"),
-            ])
-            .expect_err("an unresolved inline descendant must refuse");
-            assert!(nested_failure.to_string().contains("resolves to neither"));
+                let location = index
+                    .locate(&path("src/domain/account.rs"))
+                    .expect("the nested module must locate")
+                    .expect("the library must own the nested module");
 
-            let raw = graph(&[
-                ("src/lib.rs", "mod r#type { pub fn value() {} }"),
-                ("src/main.rs", "fn main() {}"),
-            ])
-            .expect("a valid raw inline module must remain traversable");
-            let unicode = graph(&[
-                ("src/lib.rs", "mod caf\u{e9} { pub fn value() {} }"),
-                ("src/main.rs", "fn main() {}"),
-            ])
-            .expect("a valid Unicode inline module must remain traversable");
-            assert!(matches!(raw.locate(&path("src/lib.rs")), Ok(Some(_))));
-            assert!(matches!(unicode.locate(&path("src/lib.rs")), Ok(Some(_))));
-        }
+                assert_eq!(location.target.kind, TargetKind::Library);
+                assert_eq!(location.module.to_string(), "domain::account");
+            }
 
-        #[test]
-        fn retains_unsupported_logical_ownership_while_following_physical_modules() {
-            let index = graph(&[
+            #[test]
+            fn ignores_an_inactive_missing_module() {
+                let index = graph(&[
+                    ("src/lib.rs", "#[cfg(windows)] mod windows_only;"),
+                    ("src/main.rs", "fn main() {}"),
+                ])
+                .expect("the inactive declaration must impose no source");
+
+                assert_eq!(
+                    index
+                        .locate(&path("src/windows_only.rs"))
+                        .expect("the absent path must be unowned"),
+                    None
+                );
+            }
+
+            #[test]
+            fn refuses_an_unresolved_active_module() {
+                let error = graph(&[
+                    ("src/lib.rs", "mod missing;"),
+                    ("src/main.rs", "fn main() {}"),
+                ])
+                .expect_err("an unresolved declaration must refuse");
+                let projection = error
+                    .into_source_projection()
+                    .expect("the unresolved module must retain every acquisition");
+                let paths: Vec<_> = projection
+                    .acquisitions()
+                    .iter()
+                    .map(|acquisition| acquisition.path().to_string())
+                    .collect();
+
+                assert!(
+                    projection
+                        .cause()
+                        .to_string()
+                        .contains("resolves to neither")
+                );
+                assert_eq!(
+                    paths,
+                    ["src/lib.rs", "src/missing.rs", "src/missing/mod.rs"]
+                );
+            }
+
+            #[test]
+            fn retains_the_external_declarer_and_candidates_for_a_nested_refusal() {
+                let error = graph(&[
+                    ("src/lib.rs", "mod outer;"),
+                    ("src/main.rs", "fn main() {}"),
+                    ("src/outer.rs", "mod missing;"),
+                ])
+                .expect_err("an unresolved external descendant must refuse");
+                let projection = error
+                    .into_source_projection()
+                    .expect("the nested refusal must retain exact acquisitions");
+                let paths: Vec<_> = projection
+                    .acquisitions()
+                    .iter()
+                    .map(|acquisition| acquisition.path().to_string())
+                    .collect();
+
+                assert_eq!(
+                    paths,
+                    [
+                        "src/outer.rs",
+                        "src/outer/missing.rs",
+                        "src/outer/missing/mod.rs",
+                    ]
+                );
+            }
+
+            #[test]
+            fn resolves_a_path_overridden_module() {
+                let index = graph(&[
+                    ("src/lib.rs", "#[path = \"./elsewhere.rs\"] mod shared;"),
+                    ("src/main.rs", "fn main() {}"),
+                    ("src/elsewhere.rs", "pub fn value() {}"),
+                ])
+                .expect("an explicit module path must resolve");
+
+                let location = index
+                    .locate(&path("src/elsewhere.rs"))
+                    .expect("the explicit path must locate")
+                    .expect("the library must own the explicit module");
+                assert_eq!(location.module.to_string(), "shared");
+            }
+
+            #[test]
+            fn resolves_an_active_cfg_attr_path_override() {
+                let index = graph(&[
+                    (
+                        "src/lib.rs",
+                        "#[cfg_attr(unix, path = \"elsewhere.rs\")] mod shared;",
+                    ),
+                    ("src/main.rs", "fn main() {}"),
+                    ("src/elsewhere.rs", "pub fn value() {}"),
+                ])
+                .expect("an active path override must resolve");
+
+                assert!(
+                    index
+                        .locate(&path("src/elsewhere.rs"))
+                        .expect("the explicit path must locate")
+                        .is_some()
+                );
+            }
+
+            #[test]
+            fn resolves_a_path_relative_to_the_declaring_source_file() {
+                let index = graph(&[
+                    ("src/lib.rs", "mod model;"),
+                    ("src/main.rs", "fn main() {}"),
+                    (
+                        "src/model.rs",
+                        "#[path = \"model/witness.rs\"] mod witness;",
+                    ),
+                    ("src/model/witness.rs", "pub fn value() {}"),
+                ])
+                .expect("the declaring source directory must anchor the explicit path");
+
+                let location = index
+                    .locate(&path("src/model/witness.rs"))
+                    .expect("the explicit path must locate")
+                    .expect("the library must own the explicit module");
+                assert_eq!(location.module.to_string(), "model::witness");
+            }
+
+            #[test]
+            fn normalizes_a_parent_component_inside_the_repository() {
+                let index = graph(&[
+                    (
+                        "src/lib.rs",
+                        "#[path = \"model\"] mod nested { #[path = \"../shared.rs\"] mod shared; }",
+                    ),
+                    ("src/main.rs", "fn main() {}"),
+                    ("src/shared.rs", "pub fn value() {}"),
+                ])
+                .expect("an attributed path may move within the repository");
+
+                assert!(
+                    index
+                        .locate(&path("src/shared.rs"))
+                        .expect("the normalized path must locate")
+                        .is_some()
+                );
+            }
+
+            #[test]
+            fn resolves_a_path_inside_an_inline_module() {
+                let index = graph(&[
+                    (
+                        "src/lib.rs",
+                        "#[path = \"thread_files\"] mod thread { mod local; }",
+                    ),
+                    ("src/main.rs", "fn main() {}"),
+                    ("src/thread_files/local.rs", "pub fn value() {}"),
+                ])
+                .expect("an inline module path must anchor its descendants");
+
+                let location = index
+                    .locate(&path("src/thread_files/local.rs"))
+                    .expect("the nested path must locate")
+                    .expect("the library must own the nested module");
+                assert_eq!(location.module.to_string(), "thread::local");
+            }
+
+            #[test]
+            fn refuses_unusable_and_unknown_module_gates() {
+                let unusable = graph(&[
+                    ("src/lib.rs", "#[cfg(custom(unix))] mod shared;"),
+                    ("src/main.rs", "fn main() {}"),
+                ])
+                .expect_err("an unsupported gate must refuse");
+                let unusable_projection = unusable
+                    .into_source_projection()
+                    .expect("the gate refusal must retain its declaring source");
+                assert!(
+                    unusable_projection
+                        .cause()
+                        .to_string()
+                        .contains("unusable gate")
+                );
+                assert_eq!(
+                    unusable_projection
+                        .acquisitions()
+                        .as_single()
+                        .expect("the gate has one declaring source")
+                        .path(),
+                    &path("src/lib.rs")
+                );
+
+                let unknown = graph(&[
+                    ("src/lib.rs", "#[cfg(custom)] mod shared;"),
+                    ("src/main.rs", "fn main() {}"),
+                ])
+                .expect_err("an unknown gate must refuse");
+                assert!(unknown.to_string().contains("undecidable gate"));
+
+                let cfg_attr = graph(&[
+                    ("src/lib.rs", "#[cfg_attr] mod shared;"),
+                    ("src/main.rs", "fn main() {}"),
+                ])
+                .expect_err("an unusable path gate must refuse");
+                assert!(cfg_attr.to_string().contains("unusable cfg_attr"));
+
+                let attributed = graph(&[
+                    ("src/lib.rs", "#[path] mod shared;"),
+                    ("src/main.rs", "fn main() {}"),
+                ])
+                .expect_err("an unusable path attribute must refuse through the graph");
+                assert!(attributed.to_string().contains("path attribute"));
+            }
+
+            #[test]
+            fn reports_a_malformed_path_override_at_its_exact_boundary() {
+                let error = graph(&[
+                    ("src/lib.rs", "#[cfg_attr()] mod shared;"),
+                    ("src/main.rs", "fn main() {}"),
+                ])
+                .expect_err("an empty path override must refuse");
+
+                assert!(
+                    error.to_string().contains("empty cfg_attr"),
+                    "path override refusal must be specific: {error}"
+                );
+            }
+
+            #[test]
+            fn reports_every_other_path_override_refusal_through_the_graph() {
+                let cases = [
+                    (
+                        "#[path = \"one.rs\"] #[path = \"two.rs\"] mod shared;",
+                        "several active path overrides",
+                    ),
+                    ("#[cfg_attr] mod shared;", "unusable cfg_attr"),
+                    (
+                        "#[cfg_attr(custom(unix), path = \"elsewhere.rs\")] mod shared;",
+                        "unusable cfg_attr",
+                    ),
+                    (
+                        "#[cfg_attr(custom, path = \"elsewhere.rs\")] mod shared;",
+                        "undecidable cfg_attr",
+                    ),
+                    (
+                        "#[path = \"one.rs\"] #[cfg_attr(unix, allow(dead_code), path = \"two.rs\")] mod shared;",
+                        "several active path overrides",
+                    ),
+                    ("#[path] mod shared;", "path attribute"),
+                    (
+                        "#[path = concat!(\"elsewhere\", \".rs\")] mod shared;",
+                        "path attribute",
+                    ),
+                    ("#[path = 1] mod shared;", "path attribute"),
+                    ("#[cfg_attr(unix, path = 1)] mod shared;", "path attribute"),
+                ];
+
+                for (declaration, detail) in cases {
+                    let error =
+                        graph(&[("src/lib.rs", declaration), ("src/main.rs", "fn main() {}")])
+                            .expect_err("an unusable path override must refuse");
+
+                    assert!(
+                        error.to_string().contains(detail),
+                        "the refusal lost {detail:?}: {error}"
+                    );
+                }
+            }
+
+            #[test]
+            fn follows_inline_modules_and_refuses_ambiguous_or_malformed_sources() {
+                let inline = graph(&[
+                    ("src/lib.rs", "mod domain { pub fn value() {} }"),
+                    ("src/main.rs", "fn main() {}"),
+                ])
+                .expect("an inline module needs no external source");
+                assert!(
+                    inline
+                        .locate(&path("src/lib.rs"))
+                        .expect("the root must locate")
+                        .is_some()
+                );
+
+                let ambiguous = graph(&[
+                    ("src/lib.rs", "mod shared;"),
+                    ("src/main.rs", "fn main() {}"),
+                    ("src/shared.rs", "pub fn flat() {}"),
+                    ("src/shared/mod.rs", "pub fn rooted() {}"),
+                ])
+                .expect_err("two conventional sources must refuse");
+                let ambiguous_projection = ambiguous
+                    .into_source_projection()
+                    .expect("ambiguity must retain the declarer and both candidates");
+                let ambiguous_paths: Vec<_> = ambiguous_projection
+                    .acquisitions()
+                    .iter()
+                    .map(|acquisition| acquisition.path().to_string())
+                    .collect();
+                assert!(
+                    ambiguous_projection
+                        .cause()
+                        .to_string()
+                        .contains("resolves to both")
+                );
+                assert_eq!(
+                    ambiguous_paths,
+                    ["src/lib.rs", "src/shared.rs", "src/shared/mod.rs"]
+                );
+
+                let malformed = graph(&[
+                    ("src/lib.rs", "mod shared;"),
+                    ("src/main.rs", "fn main() {}"),
+                    ("src/shared.rs", "fn {"),
+                ])
+                .expect_err("a malformed module source must refuse");
+                assert!(malformed.to_string().contains("did not parse"));
+
+                let nested_failure = graph(&[
+                    ("src/lib.rs", "mod outer { mod missing; }"),
+                    ("src/main.rs", "fn main() {}"),
+                ])
+                .expect_err("an unresolved inline descendant must refuse");
+                assert!(nested_failure.to_string().contains("resolves to neither"));
+
+                let raw = graph(&[
+                    ("src/lib.rs", "mod r#type { pub fn value() {} }"),
+                    ("src/main.rs", "fn main() {}"),
+                ])
+                .expect("a valid raw inline module must remain traversable");
+                let unicode = graph(&[
+                    ("src/lib.rs", "mod caf\u{e9} { pub fn value() {} }"),
+                    ("src/main.rs", "fn main() {}"),
+                ])
+                .expect("a valid Unicode inline module must remain traversable");
+                assert!(matches!(raw.locate(&path("src/lib.rs")), Ok(Some(_))));
+                assert!(matches!(unicode.locate(&path("src/lib.rs")), Ok(Some(_))));
+            }
+
+            #[test]
+            fn retains_unsupported_logical_ownership_while_following_physical_modules() {
+                let index = graph(&[
                 (
                     "src/lib.rs",
                     "mod r#type; mod caf\u{e9}; mod outer { mod r#match; mod \u{6771}\u{4eac}; } \
@@ -2578,119 +2588,121 @@ mod tests {
             ])
             .expect("valid unsupported logical identities must not refuse the graph");
 
-            for (physical, logical) in [
-                ("src/type.rs", "r#type"),
-                ("src/type/child.rs", "r#type::child"),
-                ("src/caf\u{e9}.rs", "caf\u{e9}"),
-                ("src/outer/match.rs", "outer::r#match"),
-                ("src/outer/\u{6771}\u{4eac}.rs", "outer::\u{6771}\u{4eac}"),
-                ("src/literal-r#async.rs", "r#async"),
-                ("src/literal-unicode.rs", "\u{e9}l\u{e8}ve"),
-            ] {
-                let location = index
-                    .locate(&path(physical))
-                    .expect("the physical source must locate")
-                    .expect("the module must claim its physical source");
-                let unsupported = location
-                    .module
-                    .unsupported()
-                    .expect("the logical identity must remain explicitly unsupported");
+                for (physical, logical) in [
+                    ("src/type.rs", "r#type"),
+                    ("src/type/child.rs", "r#type::child"),
+                    ("src/caf\u{e9}.rs", "caf\u{e9}"),
+                    ("src/outer/match.rs", "outer::r#match"),
+                    ("src/outer/\u{6771}\u{4eac}.rs", "outer::\u{6771}\u{4eac}"),
+                    ("src/literal-r#async.rs", "r#async"),
+                    ("src/literal-unicode.rs", "\u{e9}l\u{e8}ve"),
+                ] {
+                    let location = index
+                        .locate(&path(physical))
+                        .expect("the physical source must locate")
+                        .expect("the module must claim its physical source");
+                    let unsupported = location
+                        .module
+                        .unsupported()
+                        .expect("the logical identity must remain explicitly unsupported");
 
-                assert_eq!(unsupported.to_string(), logical);
-                assert!(location.module.supported().is_none());
+                    assert_eq!(unsupported.to_string(), logical);
+                    assert!(location.module.supported().is_none());
+                }
             }
-        }
 
-        #[test]
-        fn conventional_ambiguity_uses_supported_and_unraw_physical_names() {
-            let cases = [
-                ("mod shared;", "src/shared.rs", "src/shared/mod.rs"),
-                ("mod r#type;", "src/type.rs", "src/type/mod.rs"),
-                ("mod caf\u{e9};", "src/caf\u{e9}.rs", "src/caf\u{e9}/mod.rs"),
-            ];
+            #[test]
+            fn conventional_ambiguity_uses_supported_and_unraw_physical_names() {
+                let cases = [
+                    ("mod shared;", "src/shared.rs", "src/shared/mod.rs"),
+                    ("mod r#type;", "src/type.rs", "src/type/mod.rs"),
+                    ("mod caf\u{e9};", "src/caf\u{e9}.rs", "src/caf\u{e9}/mod.rs"),
+                ];
 
-            for (declaration, flat, rooted) in cases {
-                let error = graph(&[
-                    ("src/lib.rs", declaration),
+                for (declaration, flat, rooted) in cases {
+                    let error = graph(&[
+                        ("src/lib.rs", declaration),
+                        ("src/main.rs", "fn main() {}"),
+                        (flat, "pub fn flat() {}"),
+                        (rooted, "pub fn rooted() {}"),
+                    ])
+                    .expect_err("both physical conventions must remain ambiguous");
+                    let projection = error
+                        .into_source_projection()
+                        .expect("the ambiguity must retain its exact acquisitions");
+                    let physical: Vec<_> = projection
+                        .acquisitions()
+                        .iter()
+                        .skip(1)
+                        .map(|acquisition| acquisition.path().to_string())
+                        .collect();
+
+                    assert_eq!(physical, [flat, rooted]);
+                    assert!(projection.cause().to_string().contains("resolves to both"));
+                }
+            }
+
+            #[test]
+            fn ignores_an_unrelated_module_attribute() {
+                graph(&[
+                    ("src/lib.rs", "#[allow(dead_code)] mod shared;"),
                     ("src/main.rs", "fn main() {}"),
-                    (flat, "pub fn flat() {}"),
-                    (rooted, "pub fn rooted() {}"),
+                    ("src/shared.rs", "pub fn value() {}"),
                 ])
-                .expect_err("both physical conventions must remain ambiguous");
-                let projection = error
-                    .into_source_projection()
-                    .expect("the ambiguity must retain its exact acquisitions");
-                let physical: Vec<_> = projection
-                    .acquisitions()
-                    .iter()
-                    .skip(1)
-                    .map(|acquisition| acquisition.path().to_string())
-                    .collect();
-
-                assert_eq!(physical, [flat, rooted]);
-                assert!(projection.cause().to_string().contains("resolves to both"));
+                .expect("an unrelated attribute must preserve conventional resolution");
             }
-        }
 
-        #[test]
-        fn ignores_an_unrelated_module_attribute() {
-            graph(&[
-                ("src/lib.rs", "#[allow(dead_code)] mod shared;"),
-                ("src/main.rs", "fn main() {}"),
-                ("src/shared.rs", "pub fn value() {}"),
-            ])
-            .expect("an unrelated attribute must preserve conventional resolution");
-        }
+            #[test]
+            fn ignores_an_inactive_cfg_attr_path_override() {
+                let index = graph(&[
+                    (
+                        "src/lib.rs",
+                        "#[cfg_attr(windows, path = \"elsewhere.rs\")] mod shared;",
+                    ),
+                    ("src/main.rs", "fn main() {}"),
+                    ("src/shared.rs", "pub fn value() {}"),
+                ])
+                .expect("an inactive override must preserve conventional resolution");
 
-        #[test]
-        fn ignores_an_inactive_cfg_attr_path_override() {
-            let index = graph(&[
-                (
-                    "src/lib.rs",
-                    "#[cfg_attr(windows, path = \"elsewhere.rs\")] mod shared;",
-                ),
-                ("src/main.rs", "fn main() {}"),
-                ("src/shared.rs", "pub fn value() {}"),
-            ])
-            .expect("an inactive override must preserve conventional resolution");
+                let location = index
+                    .locate(&path("src/shared.rs"))
+                    .expect("the module must locate")
+                    .expect("the library must own the module");
 
-            let location = index
-                .locate(&path("src/shared.rs"))
-                .expect("the module must locate")
-                .expect("the library must own the module");
-
-            assert_eq!(location.target.kind, TargetKind::Library);
-        }
-
-        #[test]
-        fn refuses_an_attributed_path_outside_the_supported_repository_surface() {
-            for declaration in [
-                "#[path = \"/outside.rs\"] mod shared;",
-                r#"#[path = "else\\where.rs"] mod shared;"#,
-                "#[path = \"../../outside.rs\"] mod shared;",
-                "#[path = \"../\"] mod shared;",
-            ] {
-                let error = graph(&[("src/lib.rs", declaration), ("src/main.rs", "fn main() {}")])
-                    .expect_err("a path outside the repository source model must refuse");
-                assert!(error.to_string().contains("module path"));
+                assert_eq!(location.target.kind, TargetKind::Library);
             }
-        }
 
-        #[test]
-        fn resolves_an_attributed_module_source_at_the_repository_root() {
-            let index = graph(&[
-                ("src/lib.rs", "#[path = \"../shared.rs\"] mod shared;"),
-                ("src/main.rs", "fn main() {}"),
-                ("shared.rs", "pub fn value() {}"),
-            ])
-            .expect("a repository-root module source must resolve");
+            #[test]
+            fn refuses_an_attributed_path_outside_the_supported_repository_surface() {
+                for declaration in [
+                    "#[path = \"/outside.rs\"] mod shared;",
+                    r#"#[path = "else\\where.rs"] mod shared;"#,
+                    "#[path = \"../../outside.rs\"] mod shared;",
+                    "#[path = \"../\"] mod shared;",
+                ] {
+                    let error =
+                        graph(&[("src/lib.rs", declaration), ("src/main.rs", "fn main() {}")])
+                            .expect_err("a path outside the repository source model must refuse");
+                    assert!(error.to_string().contains("module path"));
+                }
+            }
 
-            assert!(
-                index
-                    .locate(&path("shared.rs"))
-                    .expect("the shared path must locate")
-                    .is_some()
-            );
+            #[test]
+            fn resolves_an_attributed_module_source_at_the_repository_root() {
+                let index = graph(&[
+                    ("src/lib.rs", "#[path = \"../shared.rs\"] mod shared;"),
+                    ("src/main.rs", "fn main() {}"),
+                    ("shared.rs", "pub fn value() {}"),
+                ])
+                .expect("a repository-root module source must resolve");
+
+                assert!(
+                    index
+                        .locate(&path("shared.rs"))
+                        .expect("the shared path must locate")
+                        .is_some()
+                );
+            }
         }
     }
 
@@ -2885,10 +2897,11 @@ mod proptests {
         }
     }
 
-    mod from_sources {
-        use super::*;
+    mod module_index {
+        mod from_sources {
+            use super::super::*;
 
-        proptest! {
+            proptest! {
             #[test]
             fn current_only_and_absent_historical_graphs_are_identical(
                 value in u8::MIN..=31,
@@ -3973,6 +3986,7 @@ mod proptests {
                 });
 
                 prop_assert_eq!(observed, Ok(expected));
+            }
             }
         }
     }
