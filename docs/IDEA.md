@@ -152,7 +152,10 @@ The adopted test convention is:
 - unit tests live below `mod tests`;
 - property tests live below `mod proptests`;
 - each class groups tests by the public function or method contract, such as
-  `tests::try_new::...` and `proptests::try_new::...`;
+  `tests::parse::...` for a free function and
+  `proptests::request::try_new::...` for an inherent `Request::try_new`, while
+  `<fmt::Display for Error>::fmt` uses
+  `tests::error::fmt::display::fmt::...`;
 - a public function's tests are scoped to its own contract module; and
 - a private function is tested only through public contracts in its source
   module, never through a direct private-function test surface.
