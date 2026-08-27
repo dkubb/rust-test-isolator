@@ -1034,8 +1034,9 @@ Current migration checkpoint:
   independently passed the exact `8367607^..HEAD` consumer range: default
   passed three tasks, coverage passed six, and mutation satisfied six tasks:
   four passed and two were `not_applicable/no_generated_mutants`; its aggregate
-  verdict was `passed`. Both repositories retained exact clean postflights. The
-  branch is pushed but not merged and no pull request exists;
+  verdict was `passed`. Both repositories retained exact clean postflights. At
+  that checkpoint, the branch was pushed but not merged and no pull request
+  existed;
 - dogfooding added two real `Repo::init` failure witnesses and strengthened the
   `Selector::parse` property family until both coverage classes and mutation
   passed independently;
