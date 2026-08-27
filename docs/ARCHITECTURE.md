@@ -581,6 +581,11 @@ accepts a receiver or value parameter. For a function with no such input,
 property tests are optional; when present, they remain part of the enforced
 contract.
 
+The public mapper constructs only this one exact prefix per class. It never
+adds a sibling public function's prefix, even when that sibling's tests call
+the target, so default, coverage, and mutation tasks cannot borrow incidental
+credit from another public contract.
+
 Discovery projects this owner-qualified namespace for every relevant public
 function before test inventory is acquired. If distinct source functions
 project to one prefix, such as owners `Url` and `URL` both projecting to `url`,
@@ -592,12 +597,36 @@ a direct function query selected only one member of the conflicting group.
 ### 8.3. Private Functions
 
 A private function does not map to `tests::<private_name>`. The mapper finds
-all public contract modules in the same production source module. Unit scope
-is always required. Property scope is required when any public contract in the
+all production-active public provider functions in the same production source
+module that are eligible for contract mapping and maps their contract modules.
+Section 7.2's activity projection removes `cfg(test)` and excludes every
+otherwise inactive function before this scope is constructed. Unit scope is
+always required. Property scope is required when any public contract in the
 module accepts an explicit runtime input and optional when all accept none.
 Authored optional properties are still enforced. Default tasks combine the
 applicable sets; coverage and mutation modes isolate each applicable class.
-Empty public scope is a contract failure.
+Empty public scope is a contract failure: it means production discovery found
+no eligible production-active public provider function in the module. Missing
+tests below an existing provider's prefix are instead a missing-class refusal
+and are repaired only below that provider's exact owner-qualified namespace.
+
+A test module or leaf below the private function's own projected name is not a
+contract and does not enter either class. If the private function is
+unreachable through any genuine production same-module public interface, the
+corrective path is to prove that impossibility and then remove it or refactor
+it behind a genuine production public contract, never to expose a test-only
+public API or admit a direct private-function contract module.
+
+An empty eligible-provider scope is a structural refusal, not proof of dead
+code. If the private function is reachable only through a genuine production
+same-module public interface that is not eligible as a provider, it must be
+refactored behind an eligible provider and that provider's exact contract must
+be authored.
+
+If an eligible provider can reach the private function with a genuine
+production-valid input but its current exact contract does not, that
+provider's exact contract must be strengthened to witness the reachable
+behavior.
 
 The mapping alone proves only convention scope, not dynamic reachability.
 Coverage and mutation observations supply that proof: the private function must
@@ -714,6 +743,11 @@ Function names in the export are mangled; attribution uses file names and
 region spans. Task isolation needs no profile-variable juggling: disjoint
 per-task `CARGO_TARGET_DIR` and report paths keep concurrent tasks fully
 separate, proven by concurrent-run fixtures.
+
+For a public target, the nextest filter contains only that target's exact
+owner-qualified leaves; sibling public leaves never execute in the task and
+therefore cannot contribute incidental coverage. Private targets instead use
+the mapper-proven eligible production-active same-module public contract set.
 
 The adapter parses files, functions, regions, lines, and branches, normalizes
 paths, and intersects coverage locations with the target function's current

@@ -373,23 +373,51 @@ signature accepts an explicit runtime input: a receiver or one or more value
 parameters. Type and const generic parameters are compile-time parameters and
 do not count as explicit runtime inputs.
 
+Each public target function MUST select only its own exact owner-qualified
+contract set in each applicable class. A sibling public function's contract
+MUST NOT enter that set or supply default, coverage, or mutation credit, even
+when executing the sibling contract happens to call the target function.
+
 For a public target function with no receiver and no value parameters, the
 property contract set is OPTIONAL. If matching property tests exist, the tool
 MUST select and enforce them exactly as it would a required property class. If
 none exist, the tool MUST represent the class as not applicable and MUST NOT
 construct an empty contract set or a vacuous property task.
 
-For a private target function, the tool MUST select the containing source
-module's public contract tests according to the adopted review convention. A
-property class is required when at least one public contract in that scope
-accepts an explicit runtime input; it is optional when every public contract
-in the scope accepts none. An optional property class that exists MUST still
-be selected and enforced. The tool MUST refuse before execution when that
-public-contract scope is empty or cannot
-be proven structurally. Coverage and mutation modes MUST then prove dynamic
-reachability through their respective observations; failure to reach the
-private function is a verification failure. Default mode proves only that the
-selected public contracts pass and MUST NOT make a dynamic-reachability claim.
+For a private target function, the tool MUST select contract tests owned by
+production-active public provider functions in the containing source module
+that are eligible for contract mapping under the adopted review convention.
+Production-active means active under the effective production build
+configuration from Section 5.2; a `cfg(test)` or otherwise inactive function
+cannot provide scope. A property class is required when at least one public
+contract in that scope accepts an explicit runtime input; it is optional when
+every public contract in the scope accepts none. An optional property class
+that exists MUST still be selected and enforced. The tool MUST refuse before
+execution when the eligible-provider scope is empty or cannot be proven
+structurally. When an eligible provider exists but a required contract class is
+absent below its exact prefix, the tool MUST instead issue a missing-class
+refusal; that class is repaired only below the provider's exact owner-qualified
+namespace. Coverage and mutation modes MUST then prove dynamic reachability
+through their respective observations; failure to reach the private function
+is a verification failure. Default mode proves only that the selected public
+contracts pass and MUST NOT make a dynamic-reachability claim.
+
+A test module or leaf below the private function's own projected name MUST NOT
+become a contract surface. When a private function is unreachable through any
+genuine production same-module public interface, the repository owner MUST
+first prove that reachability is impossible, then remove it or refactor it
+behind a genuine production public contract. The tool MUST NOT recommend a
+test-only public API or a direct private-function contract as an escape hatch.
+An empty eligible-provider scope is a structural refusal, not proof that the
+private function is dead code. If the function is reachable only through a
+genuine production same-module public interface that is not eligible as a
+provider, the repository owner MUST refactor it behind an eligible provider
+and author that provider's exact contract.
+
+If an eligible provider can reach the private function with a genuine
+production-valid input but its current exact contract does not, the repository
+owner MUST strengthen that provider's exact contract to witness the reachable
+behavior.
 
 Public contracts MUST use this structural namespace grammar, mirrored below
 `proptests` for the property class:
@@ -448,6 +476,10 @@ empty function-filter intersection.
 Coverage mode MUST create one unit task per target function and one property
 task when a property contract set exists. Each task contains only one class.
 Profiles and reports from different tasks MUST NOT be merged.
+
+For a public target, each task MUST run only that target's own exact
+owner-qualified contract set. Execution through a sibling public contract
+MUST NOT contribute to the target's coverage profile or verdict.
 
 Coverage MUST use machine-readable LLVM coverage output with branch coverage
 enabled. The tool MUST evaluate every current target location that intersects
@@ -513,10 +545,15 @@ is a miss in that test class, because incidental mutation coverage is not
 permitted.
 
 For a private target function, each task MUST test in-scope mutants through the
-containing source module's public contract sets for that task's test class. A
-private function that cannot be reached and killed through a public contract is
-either unsupported or dead code; the tool MUST NOT create a direct private-test
-convention to make it pass.
+containing source module's eligible production-active public contract sets for
+that task's test class. A private function that cannot be reached through those
+contracts is a weak-contract, design, or dead-code signal: after proving it is
+unreachable through any genuine production same-module public interface, the
+repository owner MUST remove it or refactor it behind a genuine production
+public contract. The tool MUST NOT create a direct private-test convention or
+recommend a test-only public API to make it pass. A reachable surviving mutant
+remains a mutation failure under the ordinary policy below; this disposition
+does not excuse it.
 
 Within each test class, every in-scope mutant MUST be accounted for as caught,
 unviable, timed out, or surviving according to an explicit policy. Surviving

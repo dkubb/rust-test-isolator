@@ -342,8 +342,16 @@ Acceptance:
 - a receiver or value parameter requires at least one property test, while a
   function with neither may omit the property class;
 - authored optional property tests remain selected and enforced;
-- private targets select public contract sets in their source module and never
-  invent a private contract module;
+- public targets select only their own exact owner-qualified contracts; a
+  sibling public contract cannot provide default, coverage, or mutation
+  credit;
+- private targets select contract sets owned by eligible production-active
+  public provider functions in their source module and never invent a private
+  contract module;
+- when a private target is unreachable through any genuine production
+  same-module public interface, the repository owner proves that impossibility
+  and removes it or refactors it behind a genuine production public contract
+  instead of adding a test-only public API or direct private contract;
 - same-named ambiguous methods refuse;
 - default and ignored filters cannot silently remove a required test; and
 - zero matches is detected before execution.
@@ -403,6 +411,12 @@ Acceptance:
 
 - one unit coverage task exists per target and one property task exists when a
   property contract set is present;
+- each public-target task runs only the target's own exact owner-qualified
+  contract set for that class; sibling public contracts cannot contribute
+  coverage;
+- each private-target task runs the mapper-proven eligible production-active
+  same-module public contracts for that class, never a direct private-function
+  contract;
 - unit and property profiles, target directories, and reports never merge;
 - functions, lines, regions, and branches are checked by absolute zero count;
 - every uncovered item carries file, location, function, class, and count;
@@ -435,7 +449,8 @@ Acceptance:
   never merge;
 - each execution projection round-trips to exactly the planned mutant set;
 - public targets use only their own matching unit or property contracts;
-- private targets use same-module public contracts of the matching test class;
+- private targets use eligible production-active same-module public contracts
+  of the matching test class;
 - every planned mutant has exactly one terminal outcome in each test class;
 - every planned test class independently has zero survivors and zero
   unaccounted mutants;
@@ -1099,9 +1114,29 @@ self-dogfood, complete exact own-tree evidence for every Rust-affecting commit
 retained in the Stage 11 range, and an independent
 IDEA-to-ARCHITECTURE-to-PLAN audit pass. Genuinely absent contracts and empty
 private scopes are separate post-migration hardening debt; they do not gate
-Stage 11 delivery. The Stage 11 migration ledger records the preserved subset
-of 128 prefixes and 412 leaves; the retained range also includes mechanism,
-support, and post-ledger hardening commits whose own-tree evidence remains part
-of Stage 11 acceptance. Exact aggregate mechanism self-dogfood, complete exact
-own-tree evidence for that retained Rust history, and the independent audit
-remain before Stage 11 delivery.
+Stage 11 delivery. A missing class below an existing eligible
+production-active public provider is repaired only beneath its exact
+owner-qualified namespace; it is not an empty private scope. An empty private
+scope means production discovery found no eligible production-active
+same-module public provider. That structural refusal is not proof that the
+private function is dead code. If the function is unreachable through every
+genuine production same-module public interface, the repository owner proves
+that impossibility and then removes it or refactors it behind a genuine
+production public contract. If the function is reachable only through an
+interface that is not eligible as a provider, the owner refactors it behind an
+eligible provider and authors that provider's exact contract. A direct private
+contract or test-only public API is not a repair.
+
+If an eligible provider can reach the function with a genuine production-valid
+input but its current exact contract does not, the owner strengthens that
+provider's exact contract to witness the reachable behavior.
+
+The owner-credit additions to the Stage 4, Stage 6, and Stage 7 acceptance
+lists are current Stage 11 requirements, not claims about the historical
+`275364e` audit; Stage 11 closure must bind them to the implementation, exact
+aggregate evidence, and an independent audit. The Stage 11 migration ledger
+records the preserved subset of 128 prefixes and 412 leaves; the retained
+range also includes mechanism, support, and post-ledger hardening commits whose
+own-tree evidence remains part of Stage 11 acceptance. Exact aggregate
+mechanism self-dogfood, complete exact own-tree evidence for that retained Rust
+history, and the independent audit remain before Stage 11 delivery.
