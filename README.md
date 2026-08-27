@@ -55,7 +55,7 @@ rust-test-isolator --coverage --function evidence::render
 # Verify the function only when it also belongs to the selected change.
 rust-test-isolator --coverage --function evidence::render -- HEAD^1..HEAD
 
-# Verify every commit after main through the current HEAD with mutation.
+# Verify the aggregate change from main through the current HEAD with mutation.
 rust-test-isolator --mutate main..
 
 # Treat every current production function as added and audit its coverage.
