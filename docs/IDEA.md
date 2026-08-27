@@ -2,11 +2,13 @@
 
 Status of This Memo
 
-This document is an internal project specification written in an RFC-style
-Markdown form. It is authoritative for the Rust Test Isolator project's goals,
-scope, non-goals, and invariants. The companion `ARCHITECTURE.md` document is
-authoritative for concrete architecture and technology choices only when those
-choices preserve this document's requirements.
+This document is an internal experimental project specification written in an
+RFC-style Markdown form. It is authoritative for the Rust Test Isolator
+project's current goals, scope, non-goals, and invariants; it does not claim
+that the desired long-term behavior is settled. The companion
+`ARCHITECTURE.md` document is authoritative for current concrete architecture
+and technology choices only when those choices preserve this document's
+requirements.
 
 Abstract
 

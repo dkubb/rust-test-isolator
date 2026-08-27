@@ -387,16 +387,17 @@ immediate consumption of a retained reader.
 
 ## Project Documents
 
-Read the project documents in authority order:
+Read the current experimental project documents in authority order:
 
-1. [docs/IDEA.md](docs/IDEA.md) defines product intent, scope, invariants, and
-   non-goals.
+1. [docs/IDEA.md](docs/IDEA.md) defines current product intent, scope,
+   invariants, and non-goals.
 2. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) derives the concrete discovery,
    planning, execution, and reporting model.
 3. [docs/PLAN.md](docs/PLAN.md) derives the gate-green implementation sequence.
 
-When the documents conflict, the earlier document is authoritative and the
-later document must be revised or the earlier decision must change explicitly.
+For the current implementation, the earlier document is authoritative when
+the documents conflict. The later document must be revised, or consumer
+experience must justify an explicit change to the earlier decision.
 
 ## Development
 
