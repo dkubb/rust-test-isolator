@@ -35,7 +35,7 @@ Table of Contents
 - [Section 12: Module Shape](#12-module-shape)
 - [Section 13: Testing Architecture](#13-testing-architecture)
 - [Section 14: Reliability and Security](#14-reliability-and-security)
-- [Section 15: Open Issues and Proof Spikes](#15-open-issues-and-proof-spikes)
+- [Section 15: Ratified Proof-Spike Decisions](#15-ratified-proof-spike-decisions)
 - [Section 16: References](#16-references)
 
 ## 1. Architecture Goals
@@ -1052,9 +1052,9 @@ A mismatch overrides otherwise passing tasks because their evidence no longer
 describes a stable invocation. Dirty initial state is valid; concurrent input
 drift is not.
 
-## 15. Open Issues and Proof Spikes
+## 15. Ratified Proof-Spike Decisions
 
-The following are blockers, ordered before broad implementation:
+The following decisions retain their original pre-implementation risk order:
 
 1. **Selector mechanics.** RATIFIED by the Stage 0.3 spike and Stage 2
    production fixtures: dirty and clean `HEAD` dispatch, checkout snapshot
