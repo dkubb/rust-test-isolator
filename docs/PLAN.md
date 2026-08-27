@@ -579,8 +579,9 @@ Current dogfood evidence:
   class, source location, and mutation operator; the strict failure therefore
   agrees with the coverage diagnosis.
 - `README.md` publishes the exact stable and coverage toolchains, Cargo-tool
-  pins, supported report schema, schema-V8 document shapes, stable exit table,
-  mode claims, cleanup behavior, and trust boundary.
+  pins, supported report schema, schema-V11 document shapes, V1 through V10
+  compatibility guarantees, stable exit table, mode claims, cleanup behavior,
+  and trust boundary.
 
 Post-delivery sequence:
 
