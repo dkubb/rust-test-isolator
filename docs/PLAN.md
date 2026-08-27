@@ -52,7 +52,7 @@ subject or a passing unit test.
 | 8 | Delivered | Self-dogfood, consumer comparisons, exact compatibility enforcement, artifact confinement, and terminal-evidence reconciliation are implemented; the clean full gate and all three exact-head modes pass, and a fresh independent audit found no remaining acceptance gap. |
 | 9 | Delivered | Bounded exact function queries, current-checkout direct selection, range intersection, schema-V9 evidence, and focused default, coverage, and mutation dogfood are implemented and tested. |
 | 10 | Delivered | Exact zero-candidate mutation projections produce explicit schema-V10 `not_applicable/no_generated_mutants` evidence, retain one task per applicable contract class, start no mutation child, and remain distinct from both `empty_selection` and mutation success. |
-| 11 | In progress | The owner-qualified mechanism, generic trait-argument identity, and equal/ancestor collision preflight are implemented. The migration ledger records all 128 mandatory prefixes and 412 legacy leaves as preserved; final self-dogfood and independent completeness audit remain. |
+| 11 | In progress | The owner-qualified mechanism, generic trait-argument identity, and equal/ancestor collision preflight are implemented. The migration ledger records all 128 mandatory prefixes and 412 legacy leaves as preserved; final exact aggregate self-dogfood of the Stage 11 mechanism, complete exact own-tree evidence for every Rust-affecting commit retained in the Stage 11 range, and an independent completeness audit remain. |
 
 Delivery checkpoint: on 2026-08-19, `just ci` passed from clean `main` at
 `19b3231`. The metadata-only rewrap at `275364e` retained the exact gated tree
@@ -1094,8 +1094,14 @@ collision refusal, direct-selection witness, same-named owner fixture, focused
 self-coverage, and focused self-mutation pass. The adoption audit found 66
 formerly usable public mappings and 101 dependent private mappings that
 required legacy contract-path migration. Stage 11 completes only after those
-167 mappings are preserved and the clean full gate and independent
+167 mappings are preserved, the clean full gate, exact aggregate mechanism
+self-dogfood, complete exact own-tree evidence for every Rust-affecting commit
+retained in the Stage 11 range, and an independent
 IDEA-to-ARCHITECTURE-to-PLAN audit pass. Genuinely absent contracts and empty
-private scopes remain separate hardening debt. The Stage 11 migration ledger
-records all 128 prefixes and 412 leaves as preserved; final self-dogfood and
-independent IDEA-to-ARCHITECTURE-to-PLAN audit remain before Stage 11 delivery.
+private scopes are separate post-migration hardening debt; they do not gate
+Stage 11 delivery. The Stage 11 migration ledger records the preserved subset
+of 128 prefixes and 412 leaves; the retained range also includes mechanism,
+support, and post-ledger hardening commits whose own-tree evidence remains part
+of Stage 11 acceptance. Exact aggregate mechanism self-dogfood, complete exact
+own-tree evidence for that retained Rust history, and the independent audit
+remain before Stage 11 delivery.
