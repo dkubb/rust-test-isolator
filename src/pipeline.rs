@@ -93,6 +93,8 @@ use crate::model::task::{
     self, Diagnostic, JobLimit, RunSummary, Task, TaskFailure, TaskId, TaskOutcome, TerminalState,
 };
 use crate::plan::{self, CoveragePlan, Plan, plan_default, task_root_name};
+#[cfg(unix)]
+use crate::process::artifact_mode_value;
 use crate::process::{
     ArtifactCancellation, ArtifactCancellationEvidence, ArtifactCause, Cancellation,
     CancellationCause, CancellationSnapshot, CancelledChild, ChildExecution, ChildRequest,
@@ -182,9 +184,10 @@ impl From<OwnedRootRetentionError> for CleanupRetentionReason {
                 Self::WrongOwner { expected, actual }
             }
             #[cfg(unix)]
-            OwnedRootRetentionError::WrongMode { expected, actual } => {
-                Self::WrongMode { expected, actual }
-            }
+            OwnedRootRetentionError::WrongMode { expected, actual } => Self::WrongMode {
+                expected: artifact_mode_value(expected),
+                actual: artifact_mode_value(actual),
+            },
             #[cfg(unix)]
             OwnedRootRetentionError::Inspection { detail } => Self::Inspection { detail },
             #[cfg(not(unix))]
@@ -17871,18 +17874,23 @@ mod proptests {
                     use crate::pipeline::CleanupRetentionReason;
                     use crate::process::OwnedRootRetentionError;
                     #[cfg(unix)]
+                    use crate::process::artifact_mode_value;
+                    #[cfg(unix)]
                     use core::ops::Range;
                     use proptest::prelude::*;
-
+                    #[cfg(unix)]
+                    use rustix::fs::RawMode;
                     #[cfg(unix)]
                     proptest! {
                         #[test]
                         fn preserves_every_generated_refusal(
                             kind in Range::<u8> { start: 0, end: 6 },
-                            expected_mode in any::<u16>(),
-                            actual in any::<u16>(),
+                            expected_bits in any::<u16>(),
+                            actual_bits in any::<u16>(),
                             detail in "[a-z ]{1,32}",
                         ) {
+                            let expected_mode = RawMode::from(expected_bits & 0o7777);
+                            let actual = RawMode::from(actual_bits & 0o7777);
                             let source = match kind {
                                 0 => OwnedRootRetentionError::Missing,
                                 1 => OwnedRootRetentionError::Replaced,
@@ -17890,12 +17898,12 @@ mod proptests {
                                     actual: "regular file",
                                 },
                                 3 => OwnedRootRetentionError::WrongOwner {
-                                    expected: u32::from(expected_mode),
-                                    actual: u32::from(actual),
+                                    expected: artifact_mode_value(expected_mode),
+                                    actual: artifact_mode_value(actual),
                                 },
                                 4 => OwnedRootRetentionError::WrongMode {
-                                    expected: expected_mode.into(),
-                                    actual: actual.into(),
+                                    expected: expected_mode,
+                                    actual,
                                 },
                                 _ => OwnedRootRetentionError::Inspection {
                                     detail: detail.clone(),
@@ -17911,12 +17919,12 @@ mod proptests {
                                     actual: "regular file",
                                 },
                                 3 => CleanupRetentionReason::WrongOwner {
-                                    expected: u32::from(expected_mode),
-                                    actual: u32::from(actual),
+                                    expected: artifact_mode_value(expected_mode),
+                                    actual: artifact_mode_value(actual),
                                 },
                                 4 => CleanupRetentionReason::WrongMode {
-                                    expected: u32::from(expected_mode),
-                                    actual: u32::from(actual),
+                                    expected: artifact_mode_value(expected_mode),
+                                    actual: artifact_mode_value(actual),
                                 },
                                 _ => CleanupRetentionReason::Inspection { detail },
                             };

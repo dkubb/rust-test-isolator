@@ -73,8 +73,8 @@ use std::thread;
 use rustix::fd::OwnedFd;
 #[cfg(unix)]
 use rustix::fs::{
-    AtFlags, CWD, FileType, Mode, OFlags, Stat, fchmod, fstat, lstat, major, minor, mkdirat, open,
-    openat, statat, unlinkat,
+    AtFlags, CWD, FileType, Mode, OFlags, RawMode, Stat, fchmod, fstat, lstat, major, minor,
+    mkdirat, open, openat, statat, unlinkat,
 };
 #[cfg(unix)]
 use rustix::io::{Errno, FdFlags, fcntl_getfd};
@@ -109,11 +109,18 @@ pub(crate) fn wait_for_process_identity(
 
 /// The exact owner-only mode of an artifact directory.
 #[cfg(unix)]
-const ARTIFACT_DIRECTORY_MODE: u16 = 0o700;
+const ARTIFACT_DIRECTORY_MODE: RawMode = 0o700;
 
 /// The exact owner-only mode of an artifact file.
 #[cfg(unix)]
-const ARTIFACT_FILE_MODE: u16 = 0o600;
+const ARTIFACT_FILE_MODE: RawMode = 0o600;
+
+/// The complete no-follow capability set for opening an owned directory.
+#[cfg(unix)]
+const OWNED_DIRECTORY_OPEN_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
 
 /// The deterministic prefix of one configured child's complete-output root.
 #[cfg(unix)]
@@ -859,7 +866,7 @@ pub(crate) struct OwnedRootIdentity {
     identity: ArtifactIdentity,
     /// The exact owner-only mode captured before cleanup.
     #[cfg(unix)]
-    mode: u32,
+    mode: RawMode,
     /// The next unique complete-output child below this invocation root.
     #[cfg(unix)]
     next_child: AtomicU64,
@@ -895,9 +902,9 @@ pub(crate) enum OwnedRootRetentionError {
     #[cfg(unix)]
     WrongMode {
         /// The owner-only mode captured before cleanup.
-        expected: u32,
+        expected: RawMode,
         /// The mode observed after cleanup refused.
-        actual: u32,
+        actual: RawMode,
     },
     /// Root revalidation itself refused.
     #[cfg(unix)]
@@ -915,8 +922,7 @@ impl OwnedRootIdentity {
     #[cfg(unix)]
     pub(crate) fn capture(path: AbsolutePath) -> Result<Self, ArtifactCause> {
         let display = PathBuf::from(path.to_string());
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        open(&display, flags, Mode::empty())
+        open(&display, OWNED_DIRECTORY_OPEN_FLAGS, Mode::empty())
             .map_err(|source| root_open_cause(&display, source))
             .and_then(|directory| verify_cloexec(&directory, &display).map(|()| directory))
             .and_then(|directory| {
@@ -925,7 +931,7 @@ impl OwnedRootIdentity {
                     .map(|stat| (directory, stat))
             })
             .and_then(|(directory, stat)| {
-                verify_directory(&display, &stat, u32::from(ARTIFACT_DIRECTORY_MODE))
+                verify_directory(&display, &stat, ARTIFACT_DIRECTORY_MODE)
                     .map(|()| (directory, stat))
             })
             .map(|(directory, stat)| Self {
@@ -1055,7 +1061,7 @@ impl OwnedRootIdentity {
         if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink {
             return Err(ArtifactCause::Symlink { path });
         }
-        verify_directory(&path, &stat, u32::from(ARTIFACT_DIRECTORY_MODE))?;
+        verify_directory(&path, &stat, ARTIFACT_DIRECTORY_MODE)?;
         if artifact_identity(&stat) == self.identity {
             Ok(())
         } else {
@@ -1284,7 +1290,7 @@ impl OwnedArtifactRoot {
         restrict(&directory, Mode::from_raw_mode(ARTIFACT_DIRECTORY_MODE))
             .map_err(configured_root_restriction_cause)?;
         let after = inspect_after(&directory).map_err(configured_root_reinspection_cause)?;
-        verify_directory(&display, &after, u32::from(ARTIFACT_DIRECTORY_MODE))?;
+        verify_directory(&display, &after, ARTIFACT_DIRECTORY_MODE)?;
         if artifact_identity(&after) != expected_identity {
             return Err(ArtifactCause::IdentityChanged { path: display });
         }
@@ -1321,15 +1327,14 @@ impl OwnedArtifactRoot {
         inspect_root: &mut dyn FnMut(&OwnedFd) -> Result<Stat, Errno>,
     ) -> Result<Self, ArtifactCause> {
         let display = PathBuf::from(path.to_string());
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let directory = open(&display, flags, Mode::empty())
+        let directory = open(&display, OWNED_DIRECTORY_OPEN_FLAGS, Mode::empty())
             .map_err(|source| root_open_cause(&display, source))?;
         inspect_flags(&directory, &display)?;
         let stat = inspect_root(&directory).map_err(|source| ArtifactCause::Io {
             operation: "inspect artifact root",
             detail: source.to_string(),
         })?;
-        verify_directory(&display, &stat, u32::from(ARTIFACT_DIRECTORY_MODE))?;
+        verify_directory(&display, &stat, ARTIFACT_DIRECTORY_MODE)?;
         let identity = artifact_identity(&stat);
         Ok(Self {
             path,
@@ -1910,28 +1915,24 @@ impl<'root> PreparedArtifactParent<'root> {
         self.revalidate_authorities()?;
         self.relative_parent.push(segment);
         self.display_parent.push(segment);
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let descriptor = open_parent(self.current_parent(), segment, flags).map_err(|source| {
-            component_open_cause(
-                self.current_parent(),
-                segment,
-                &self.display_parent,
-                "open child-created artifact parent",
-                ArtifactComponent::Parent,
-                source,
-            )
-        })?;
+        let descriptor = open_parent(self.current_parent(), segment, OWNED_DIRECTORY_OPEN_FLAGS)
+            .map_err(|source| {
+                component_open_cause(
+                    self.current_parent(),
+                    segment,
+                    &self.display_parent,
+                    "open child-created artifact parent",
+                    ArtifactComponent::Parent,
+                    source,
+                )
+            })?;
         verify_cloexec(&descriptor, &self.display_parent)?;
         let stat = inspect(&descriptor).map_err(|source| ArtifactCause::Io {
             operation: "inspect child-created artifact parent",
             detail: source.to_string(),
         })?;
         let identity = artifact_identity(&stat);
-        verify_directory(
-            &self.display_parent,
-            &stat,
-            u32::from(ARTIFACT_DIRECTORY_MODE),
-        )?;
+        verify_directory(&self.display_parent, &stat, ARTIFACT_DIRECTORY_MODE)?;
         self.root.pin_parent(
             &self.relative_parent,
             &self.display_parent,
@@ -2212,11 +2213,7 @@ impl<'root> PreparedArtifactParent<'root> {
             operation: "reinspect artifact parent",
             detail: source.to_string(),
         })?;
-        verify_directory(
-            &self.display_parent,
-            &after,
-            u32::from(ARTIFACT_DIRECTORY_MODE),
-        )?;
+        verify_directory(&self.display_parent, &after, ARTIFACT_DIRECTORY_MODE)?;
         if artifact_identity(&after) != identity {
             return Err(ArtifactCause::IdentityChanged {
                 path: self.display_parent.clone(),
@@ -2594,8 +2591,37 @@ fn artifact_identity(stat: &Stat) -> ArtifactIdentity {
 
 /// The permission bits from one descriptor snapshot.
 #[cfg(unix)]
-fn artifact_mode(stat: &Stat) -> u32 {
-    u32::from(Mode::from_raw_mode(stat.st_mode).as_raw_mode())
+const fn artifact_mode(stat: &Stat) -> RawMode {
+    Mode::from_raw_mode(stat.st_mode).as_raw_mode()
+}
+
+/// Converts one target-dependent artifact integer without loss.
+#[cfg(unix)]
+#[expect(
+    clippy::expect_used,
+    reason = "artifact metadata conversions are bounded by the native Unix integer widths"
+)]
+fn artifact_integer<Target, Source>(value: Source, message: &str) -> Target
+where
+    Target: TryFrom<Source>,
+    <Target as TryFrom<Source>>::Error: fmt::Debug,
+{
+    Target::try_from(value).expect(message)
+}
+
+/// Converts native permission bits to their stable diagnostic representation.
+#[cfg(unix)]
+pub(crate) fn artifact_mode_value(mode: RawMode) -> u32 {
+    artifact_integer(mode, "native Unix permission bits must fit u32")
+}
+
+/// The link count from one descriptor snapshot.
+#[cfg(unix)]
+fn artifact_link_count(stat: &Stat) -> u64 {
+    artifact_integer(
+        stat.st_nlink,
+        "native Unix link counts must be non-negative",
+    )
 }
 
 /// The filesystem kind named by one descriptor snapshot.
@@ -2635,7 +2661,7 @@ fn verify_directory_owner(path: &Path, stat: &Stat) -> Result<(), ArtifactCause>
 
 /// Verifies one opened directory's complete owner-only contract.
 #[cfg(unix)]
-fn verify_directory(path: &Path, stat: &Stat, mode: u32) -> Result<(), ArtifactCause> {
+fn verify_directory(path: &Path, stat: &Stat, mode: RawMode) -> Result<(), ArtifactCause> {
     verify_directory_owner(path, stat)?;
     verify_mode(path, artifact_mode(stat), mode)
 }
@@ -2668,7 +2694,7 @@ fn verify_directory_capability_with_inspection(
         operation: "reinspect artifact directory capability",
         detail: source.to_string(),
     })?;
-    verify_directory(path, &stat, u32::from(ARTIFACT_DIRECTORY_MODE))?;
+    verify_directory(path, &stat, ARTIFACT_DIRECTORY_MODE)?;
     if artifact_identity(&stat) == expected_identity {
         Ok(())
     } else {
@@ -2693,8 +2719,8 @@ fn verify_leaf(
         });
     }
     verify_owner(path, stat.st_uid, geteuid().as_raw())?;
-    verify_mode(path, artifact_mode(stat), u32::from(ARTIFACT_FILE_MODE))?;
-    verify_link_count(path, u64::from(stat.st_nlink), 1)?;
+    verify_mode(path, artifact_mode(stat), ARTIFACT_FILE_MODE)?;
+    verify_link_count(path, artifact_link_count(stat), 1)?;
     if artifact_identity(stat) != expected_identity {
         return Err(ArtifactCause::IdentityChanged {
             path: path.to_path_buf(),
@@ -2745,14 +2771,14 @@ fn verify_owner(path: &Path, actual: u32, expected: u32) -> Result<(), ArtifactC
 
 /// Verifies one exact owner-only permission mode.
 #[cfg(unix)]
-fn verify_mode(path: &Path, actual: u32, expected: u32) -> Result<(), ArtifactCause> {
+fn verify_mode(path: &Path, actual: RawMode, expected: RawMode) -> Result<(), ArtifactCause> {
     if actual == expected {
         Ok(())
     } else {
         Err(ArtifactCause::WrongMode {
             path: path.to_path_buf(),
-            expected,
-            actual,
+            expected: artifact_mode_value(expected),
+            actual: artifact_mode_value(actual),
         })
     }
 }
@@ -7052,13 +7078,28 @@ mod tests {
     }
 
     #[cfg(unix)]
+    mod artifact_mode_value {
+        use crate::process::artifact_mode_value;
+        use rustix::fs::RawMode;
+
+        #[test]
+        fn preserves_owner_only_permissions() {
+            let mode: RawMode = 0o700;
+
+            let stable = artifact_mode_value(mode);
+
+            assert_eq!(stable, 0o700);
+        }
+    }
+
+    #[cfg(unix)]
     pub(in crate::process) mod artifact_creation {
         use super::request;
         use crate::model::repository::{AbsolutePath, MAX_PATH_BYTES, RepositoryPath};
         use crate::process::{
-            ARTIFACT_DIRECTORY_MODE, ARTIFACT_FILE_MODE, ArtifactCause, ArtifactComponent,
-            ArtifactIdentity, ArtifactParentOpening, ArtifactRollbackRefusal,
-            CONFIGURED_ARTIFACT_LIMIT_BYTES, CONFIGURED_ARTIFACT_ROOT_PREFIX, CreatedArtifactEntry,
+            ARTIFACT_DIRECTORY_MODE, ArtifactCause, ArtifactComponent, ArtifactIdentity,
+            ArtifactParentOpening, ArtifactRollbackRefusal, CONFIGURED_ARTIFACT_LIMIT_BYTES,
+            CONFIGURED_ARTIFACT_ROOT_PREFIX, CreatedArtifactEntry, OWNED_DIRECTORY_OPEN_FLAGS,
             OwnedArtifactRoot, OwnedRootIdentity, ParentCapability, PreparedArtifactParent,
             ProcessArtifactExecutor, artifact_identity, artifact_kind, component_open_cause,
             configured_artifact_path, push_rollback_refusal, root_open_cause, verify_cloexec,
@@ -7095,6 +7136,14 @@ mod tests {
         fn absolute(path: &Path) -> AbsolutePath {
             AbsolutePath::parse(path.to_str().expect("the owned root path must be UTF-8"))
                 .expect("the owned root must be absolute")
+        }
+
+        #[test]
+        fn owned_directory_open_flags_require_every_capability() {
+            assert_eq!(
+                OWNED_DIRECTORY_OPEN_FLAGS,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+            );
         }
 
         fn target(root: &OwnedArtifactRoot, path: &str) -> super::super::OwnedArtifactPath {
@@ -7583,7 +7632,7 @@ mod tests {
                 error,
                 ArtifactCause::WrongMode {
                     path: directory.path().to_path_buf(),
-                    expected: u32::from(ARTIFACT_DIRECTORY_MODE),
+                    expected: 0o700,
                     actual: 0o755,
                 }
             );
@@ -7679,7 +7728,7 @@ mod tests {
                 wrong_mode_error,
                 ArtifactCause::WrongMode {
                     path: wrong_mode,
-                    expected: u32::from(ARTIFACT_DIRECTORY_MODE),
+                    expected: 0o700,
                     actual: 0o755,
                 }
             );
@@ -7730,7 +7779,7 @@ mod tests {
                     .permissions()
                     .mode()
                     & 0o777,
-                u32::from(ARTIFACT_DIRECTORY_MODE)
+                0o700
             );
             assert_eq!(
                 file.metadata()
@@ -7738,7 +7787,7 @@ mod tests {
                     .permissions()
                     .mode()
                     & 0o777,
-                u32::from(ARTIFACT_FILE_MODE)
+                0o600
             );
             assert!(
                 fcntl_getfd(&file)
@@ -7975,7 +8024,7 @@ mod tests {
                 error,
                 ArtifactCause::WrongMode {
                     path: directory.path().to_path_buf(),
-                    expected: u32::from(ARTIFACT_DIRECTORY_MODE),
+                    expected: 0o700,
                     actual: 0o755,
                 }
             );
@@ -7996,7 +8045,7 @@ mod tests {
                 error,
                 ArtifactCause::WrongMode {
                     path: directory.path().to_path_buf(),
-                    expected: u32::from(ARTIFACT_DIRECTORY_MODE),
+                    expected: 0o700,
                     actual: 0o755,
                 }
             );
@@ -8113,7 +8162,7 @@ mod tests {
                 error,
                 ArtifactCause::WrongMode {
                     path: parent,
-                    expected: u32::from(ARTIFACT_DIRECTORY_MODE),
+                    expected: 0o700,
                     actual: 0o755,
                 }
             );
@@ -8393,6 +8442,19 @@ mod tests {
                 &mut |_descriptor| Err(Errno::BADF),
             )
             .expect_err("an injected capability inspection failure must be retained");
+            let non_cloexec = root
+                .directory
+                .try_clone()
+                .expect("the retained root descriptor must clone");
+            fcntl_setfd(&non_cloexec, FdFlags::empty())
+                .expect("the cloned descriptor flags must clear");
+            let capability_flag_error = verify_directory_capability_with_inspection(
+                &non_cloexec,
+                root.identity,
+                directory.path(),
+                &mut |descriptor| fstat(descriptor),
+            )
+            .expect_err("a capability without close-on-exec must refuse");
             let descriptor_flags_error = verify_cloexec_with_inspection(
                 &root.directory,
                 directory.path(),
@@ -8404,6 +8466,12 @@ mod tests {
                 flag_error,
                 ArtifactCause::MissingCloseOnExec { .. }
             ));
+            assert_eq!(
+                capability_flag_error,
+                ArtifactCause::MissingCloseOnExec {
+                    path: directory.path().to_path_buf()
+                }
+            );
             for (error, operation) in [
                 (stat_error, "inspect artifact root"),
                 (capability_error, "reinspect artifact directory capability"),
@@ -10410,8 +10478,10 @@ mod tests {
                 .root
                 .prepare_before_child_parent(&output)
                 .expect("the fourth prefix must build");
-            fs::create_dir_all(directory.path().join("fourth/generated"))
-                .expect("the wide delegated parent must build");
+            let wide = directory.path().join("fourth/generated");
+            fs::create_dir_all(&wide).expect("the wide delegated parent must build");
+            fs::set_permissions(&wide, fs::Permissions::from_mode(0o755))
+                .expect("the delegated parent mode must widen");
             let mode_error = prepared
                 .open_generated_parent(&segment)
                 .expect_err("a wide delegated parent must refuse");
@@ -16736,6 +16806,29 @@ mod tests {
     reason = "property contracts stay inline with the production function they verify"
 )]
 mod proptests {
+    #[cfg(unix)]
+    mod artifact_mode_value {
+        use crate::process::artifact_mode_value;
+        use proptest::prelude::*;
+        use rustix::fs::RawMode;
+
+        proptest! {
+            #[test]
+            fn preserves_every_artifact_permission(
+                case in prop_oneof![
+                    Just::<(RawMode, u32)>((0o600, 0o600)),
+                    Just::<(RawMode, u32)>((0o700, 0o700)),
+                ],
+            ) {
+                let (mode, expected) = case;
+
+                let stable = artifact_mode_value(mode);
+
+                prop_assert_eq!(stable, expected);
+            }
+        }
+    }
+
     #[cfg(unix)]
     mod owned_root_identity {
         #[expect(
