@@ -111,15 +111,17 @@ scheduling and cancellation, not the definition of a passing task.
 `--verbose` renders deterministically ordered skipped-construct diagnostics to
 standard error; without it, those diagnostics are silent.
 
-The first release has no implicit configuration file and accepts no Cargo
-feature, target-triple, profile, or package-selection overrides. Preflight
-records each logical program boundary, exact reported tool identity, and the
-fingerprint of the inherited environment that resolves it. The first release
-does not separately claim a resolved executable pathname or file digest.
-The validated effective configuration uses default features, the host target,
-the test profile, and the Cargo package and target that own each changed
-function. Default-filter mechanics remain open only insofar as they cannot
-remove an IDEA-required test.
+The first release reads no Rust Test Isolator configuration file and accepts no
+Cargo feature, target-triple, profile, or package-selection overrides.
+Preflight records each logical program boundary, exact reported tool identity,
+and the fingerprint of the inherited environment that resolves it. The first
+release does not separately claim a resolved executable pathname or file
+digest. The validated effective configuration uses default features, the host
+target, the test profile, and the Cargo package and target that own each
+changed function. Every nextest inventory, relist, and execution boundary uses
+the invocation-owned nextest configuration and passes
+`--ignore-default-filter`, so repository or user runner policy cannot remove an
+IDEA-required test.
 
 Standard output is reserved for JSONL. Standard error carries progress and a
 human summary. A future `--output-format` may add another structured format,
