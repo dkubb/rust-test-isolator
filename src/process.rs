@@ -6893,7 +6893,9 @@ mod tests {
         use core::num::NonZeroU64;
         use core::panic::AssertUnwindSafe;
         use core::sync::atomic::Ordering;
-        use rustix::fs::{AtFlags, FileType, Mode, OFlags, fchmod, fstat, mkdirat, open, statat};
+        use rustix::fs::{
+            AtFlags, CWD, FileType, Mode, OFlags, fchmod, fstat, mkdirat, open, statat,
+        };
         use rustix::io::{Errno, FdFlags, fcntl_getfd, fcntl_setfd};
         use std::fs;
         use std::io::{Error as IoError, Seek as _, SeekFrom, Write as _, read_to_string};
@@ -7064,17 +7066,16 @@ mod tests {
             let expected_absolute = absolute(&expected);
             let root_stat =
                 fstat(&executor.root.directory).expect("the child root identity must remain");
+            let path_stat = statat(CWD, &expected, AtFlags::SYMLINK_NOFOLLOW)
+                .expect("the child root lexical identity must remain");
             let metadata = expected
                 .metadata()
                 .expect("the configured child root must remain");
             assert_eq!(executor.root.path, expected_absolute);
             assert_eq!(executor.root.identity, artifact_identity(&root_stat));
+            assert_eq!(executor.root.identity, artifact_identity(&path_stat));
             assert!(metadata.is_dir());
             assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
-            assert_eq!(
-                metadata.dev(),
-                u64::try_from(root_stat.st_dev).expect("the device number must fit u64")
-            );
             assert_eq!(metadata.ino(), root_stat.st_ino);
             assert!(
                 fcntl_getfd(&executor.root.directory)
