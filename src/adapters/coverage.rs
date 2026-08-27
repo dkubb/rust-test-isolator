@@ -2760,6 +2760,67 @@ mod tests {
     }
 
     pub(super) mod coverage_runner {
+        pub(in crate::adapters::coverage) mod new {
+            use super::super::super::{CoverageExecution, CoverageRunner};
+            use super::super::{absolute, context, plan_with_jobs};
+            use crate::coverage::TargetSpan;
+            use crate::model::repository::ObjectId;
+            use core::num::NonZeroUsize;
+            use std::path::Path;
+            use tempfile::tempdir;
+
+            /// Builds the same valid execution topology under one owned root.
+            fn execution(root: &Path, concurrency: NonZeroUsize) -> CoverageExecution {
+                let plan = plan_with_jobs(concurrency);
+                let entries = plan
+                    .plan()
+                    .tasks()
+                    .iter()
+                    .zip([root.join("property"), root.join("unit")])
+                    .map(|(task, task_root)| {
+                        let file = absolute("/workspace/src/lib.rs");
+                        let target = TargetSpan::of(file, &"x".repeat(32), task.target().id().span)
+                            .expect("the target span must build");
+                        (task.id().clone(), context(task_root), target)
+                    })
+                    .collect();
+                let after_tree = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                    .expect("the after tree must parse");
+                CoverageExecution::new(after_tree, plan, entries).expect("the execution must build")
+            }
+
+            /// Proves construction retains its exact inputs and excludes reports.
+            pub(in crate::adapters::coverage) fn preserves_inputs_and_empty_reports(
+                expected_executor: u8,
+                concurrency: NonZeroUsize,
+            ) {
+                let root = tempdir().expect("the temporary root must build");
+                let expected_execution = execution(root.path(), concurrency);
+                let input_execution = execution(root.path(), concurrency);
+
+                let runner = CoverageRunner::new(input_execution, expected_executor);
+                let CoverageRunner {
+                    execution,
+                    executor,
+                    reports,
+                } = runner;
+
+                assert_eq!(execution, expected_execution);
+                assert_eq!(executor, expected_executor);
+                assert!(
+                    reports
+                        .into_inner()
+                        .expect("the new report collection must be usable")
+                        .is_empty()
+                );
+            }
+
+            #[test]
+            fn retains_the_execution_and_executor_with_no_reports() {
+                preserves_inputs_and_empty_reports(7, NonZeroUsize::MIN);
+            }
+        }
+
         pub(in crate::adapters::coverage) mod reports {
             use super::super::super::{CoverageExecution, CoverageRunner, TaskReport};
             use super::super::{absolute, context, plan};
@@ -5116,6 +5177,29 @@ mod proptests {
     }
 
     pub(super) mod coverage_runner {
+        /// The runner-construction contract over generated executor and concurrency inputs.
+        mod new {
+            use super::super::super::tests::coverage_runner::new::preserves_inputs_and_empty_reports;
+            use core::num::NonZeroUsize;
+            use proptest::prelude::{any, proptest};
+
+            proptest! {
+                #[test]
+                fn preserves_every_generated_input_with_no_reports(
+                    executor in any::<u8>(),
+                    high_concurrency in any::<bool>(),
+                ) {
+                    let concurrency = if high_concurrency {
+                        NonZeroUsize::new(2).expect("two jobs must be valid")
+                    } else {
+                        NonZeroUsize::MIN
+                    };
+
+                    preserves_inputs_and_empty_reports(executor, concurrency);
+                }
+            }
+        }
+
         /// The runner `reports` contract over successful and poisoned reads.
         mod reports {
             use super::super::super::tests::coverage_runner::reports::scenario_matrix;
