@@ -49,12 +49,13 @@ use crate::git::blob::SourceProjectionFailure;
 use crate::model::function::CfgActivity;
 use crate::model::repository::RepositoryPath;
 use crate::model::selector::{ChangeKind, FileChange};
-use crate::source::config::Configuration;
+use crate::source::config::{Activity, Configuration};
 use crate::source::index::{Entry, Function, Identity};
 use crate::source::intersect::{Lines, selects};
-use crate::source::mapping::{Outcome as MappingOutcome, map_function};
+use crate::source::mapping::{ExactCarriers, Outcome as MappingOutcome, map_function};
 use core::error;
 use core::fmt;
+use core::iter::once;
 use core::ops::Range;
 
 /// One failure while mapping a historical function.
@@ -449,15 +450,17 @@ fn related(historical: &Function, current: Option<&FileIndex>) -> Result<Related
             qualified: historical.identity.qualified(),
             candidates: candidates.iter().map(Identity::qualified).collect(),
         }),
-        MappingOutcome::Mapped {
-            current: identity, ..
-        } => mapped(file, historical, &identity),
+        MappingOutcome::Mapped { carriers, .. } => mapped(file, historical, &carriers),
     }
 }
 
 /// Projects one mapping-proven current identity into its exact current state.
-fn mapped(file: &FileIndex, historical: &Function, identity: &Identity) -> Result<Related, Error> {
-    let candidate = unique_candidate(file, historical, identity)?;
+fn mapped(
+    file: &FileIndex,
+    historical: &Function,
+    carriers: &ExactCarriers,
+) -> Result<Related, Error> {
+    let candidate = unique_candidate(historical, carriers)?;
     match file.projection(candidate)? {
         FunctionProjection::Lifted(found) => match found.activity {
             CfgActivity::Active => Ok(Related::Mapped(Box::new(found.clone()))),
@@ -479,29 +482,41 @@ fn mapped(file: &FileIndex, historical: &Function, identity: &Identity) -> Resul
     }
 }
 
-/// Requires the raw candidate promised by a unique mapping outcome.
+/// Selects the sole raw carrier of a mapping-proven current identity.
+///
+/// A singleton is already structurally unique and retains downstream inactive
+/// and unsupported skip behavior. When cfg-exclusive declarations share the
+/// identity, only proven-inactive carriers are excluded; zero or several
+/// remaining carriers refuse with every candidate's activity as evidence.
 fn unique_candidate<'index>(
-    file: &'index FileIndex,
     historical: &Function,
-    identity: &Identity,
+    carriers: &'index ExactCarriers,
 ) -> Result<&'index Function, Error> {
-    let candidates: Vec<&Function> = file
-        .raw()
-        .functions()
-        .into_iter()
-        .filter(|candidate| candidate.identity == *identity)
+    let (first, rest) = carriers.split();
+    if rest.is_empty() {
+        return Ok(first);
+    }
+    let candidates = once(first).chain(rest.iter());
+    let viable: Vec<&Function> = candidates
+        .clone()
+        .filter(|candidate| candidate.activity != Activity::Inactive)
         .collect();
-    let [candidate] = candidates.as_slice() else {
-        return Err(Error::Spans {
-            source: spans::Error::Correspondence {
-                file: file.file().clone(),
-                span: historical.span.clone(),
-                raw_matches: candidates.len(),
-                projected_matches: 0,
-            },
-        });
-    };
-    Ok(candidate)
+    if let [candidate] = viable.as_slice() {
+        return Ok(candidate);
+    }
+    Err(Error::Unmapped {
+        qualified: historical.identity.qualified(),
+        candidates: candidates
+            .map(|candidate| {
+                let activity = match candidate.activity {
+                    Activity::Active => "active",
+                    Activity::Inactive => "inactive",
+                    Activity::Unknown => "unknown",
+                };
+                format!("{} ({activity})", candidate.identity.qualified())
+            })
+            .collect(),
+    })
 }
 
 #[cfg(test)]
@@ -511,11 +526,143 @@ fn unique_candidate<'index>(
     clippy::expect_used,
     reason = "tests fail by panicking; the harness reports the message"
 )]
+#[expect(
+    clippy::panic,
+    reason = "let-else destructuring in tests refuses with a panic by design"
+)]
 mod tests {
+    pub(in crate::discover::history) mod support {
+        use crate::cargo::{ModuleIndex, SourceTarget};
+        use crate::discover::spans::FileIndex;
+        use crate::model::function::{CargoTarget, PackageName, TargetKind, TargetName};
+        use crate::model::repository::RepositoryPath;
+        use crate::model::selector::{ChangeKind, FileChange, Hunk, LineSpan};
+        use crate::source::config::Configuration;
+        use core::num::NonZeroU32;
+
+        pub(in crate::discover::history) const HISTORICAL_PLATFORM: &str =
+            "fn platform() -> u8 {\n    0\n}\n";
+        pub(in crate::discover::history) const UNIX_PLATFORM: &str =
+            "#[cfg(unix)]\nfn platform() -> u8 {\n    1\n}\n";
+        pub(in crate::discover::history) const NON_UNIX_PLATFORM: &str =
+            "#[cfg(not(unix))]\nfn platform() -> u8 {\n    2\n}\n";
+
+        /// One canonical repository path.
+        fn path(text: &str) -> RepositoryPath {
+            RepositoryPath::parse(text).expect("the fixed path must parse")
+        }
+
+        /// An evaluation set choosing the requested side of `cfg(unix)`.
+        pub(in crate::discover::history) fn platform_configuration(unix: bool) -> Configuration {
+            let names: &[&str] = if unix { &["unix"] } else { &[] };
+            Configuration::new(names, &[], &[]).expect("the platform configuration must build")
+        }
+
+        /// The library target owning the cfg-carrier fixture.
+        pub(in crate::discover::history) fn targets(configuration: &Configuration) -> ModuleIndex {
+            let target = SourceTarget {
+                target: CargoTarget {
+                    package: PackageName::parse("alpha").expect("the package must parse"),
+                    name: TargetName::parse("alpha").expect("the target must parse"),
+                    kind: TargetKind::Library,
+                },
+                root: path("src/lib.rs"),
+            };
+            let source = |file: &RepositoryPath| match file.to_string().as_str() {
+                "src/lib.rs" => Some("mod model;".to_owned()),
+                "src/model.rs" => Some(String::new()),
+                _ => None,
+            };
+            let configured = |_package: &PackageName| Some(configuration);
+            ModuleIndex::from_sources(vec![target], &source, &source, &configured)
+                .expect("the fixture graph must resolve")
+        }
+
+        /// The parsed current file under one explicit cfg evaluation set.
+        pub(in crate::discover::history) fn current_with_configuration(
+            text: &str,
+            configuration: &Configuration,
+        ) -> FileIndex {
+            let index = targets(configuration);
+            let file = path("src/model.rs");
+            FileIndex::parse(
+                text,
+                file.clone(),
+                index
+                    .locate(&file)
+                    .expect("the path must locate")
+                    .expect("the library must claim the path"),
+                configuration,
+            )
+            .expect("the current file must index")
+        }
+
+        /// A current file whose parser-valid raw module path is outside the
+        /// supported identity model.
+        pub(in crate::discover::history) fn unsupported_current_with_configuration(
+            text: &str,
+            configuration: &Configuration,
+        ) -> FileIndex {
+            let target = SourceTarget {
+                target: CargoTarget {
+                    package: PackageName::parse("alpha").expect("the package must parse"),
+                    name: TargetName::parse("alpha").expect("the target must parse"),
+                    kind: TargetKind::Library,
+                },
+                root: path("src/lib.rs"),
+            };
+            let source = |file: &RepositoryPath| match file.to_string().as_str() {
+                "src/lib.rs" => Some("mod r#model;".to_owned()),
+                "src/model.rs" => Some(text.to_owned()),
+                _ => None,
+            };
+            let configured = |_package: &PackageName| Some(configuration);
+            let index = ModuleIndex::from_sources(vec![target], &source, &source, &configured)
+                .expect("the extended module graph must resolve");
+            let file = path("src/model.rs");
+            FileIndex::parse(
+                text,
+                file.clone(),
+                index
+                    .locate(&file)
+                    .expect("the path must locate")
+                    .expect("the library must claim the path"),
+                configuration,
+            )
+            .expect("the unsupported current file must index")
+        }
+
+        /// The cfg-exclusive current carriers in the requested source order.
+        pub(in crate::discover::history) fn platform_twins(reverse: bool) -> String {
+            if reverse {
+                format!("{NON_UNIX_PLATFORM}{UNIX_PLATFORM}")
+            } else {
+                format!("{UNIX_PLATFORM}{NON_UNIX_PLATFORM}")
+            }
+        }
+
+        /// The before-side body change used by every platform-carrier case.
+        pub(in crate::discover::history) fn platform_change() -> FileChange {
+            let side = LineSpan::Present {
+                start: NonZeroU32::new(2).expect("the body line is positive"),
+                count: NonZeroU32::new(1).expect("the hunk touches one line"),
+            };
+            FileChange::new(
+                ChangeKind::Modified(path("src/model.rs")),
+                vec![Hunk::new(side, side).expect("the hunk must build")],
+            )
+            .expect("the change must build")
+        }
+    }
+
     mod map {
         use crate::cargo::{self, ModuleIndex, SourceTarget};
         use crate::discover::classify::{self, Skipped};
-        use crate::discover::history::{Error, Mapping, map, map_hunks, mapped};
+        use crate::discover::history::tests::support::{
+            HISTORICAL_PLATFORM, NON_UNIX_PLATFORM, UNIX_PLATFORM, current_with_configuration,
+            platform_change, platform_configuration, platform_twins, targets as platform_targets,
+        };
+        use crate::discover::history::{Error, Mapping, map, map_hunks};
         use crate::discover::spans::{self, FileIndex};
         use crate::failure::FailureClass;
         use crate::model::function::{CargoTarget, PackageName, TargetKind, TargetName};
@@ -706,6 +853,148 @@ mod tests {
         }
 
         #[test]
+        fn cfg_exclusive_twins_select_the_current_platform_carrier() {
+            let change = platform_change();
+            for unix in [true, false] {
+                let configuration = platform_configuration(unix);
+                let after = platform_twins(false);
+
+                let mapped = map(
+                    &change,
+                    &platform_targets(&configuration),
+                    Some(HISTORICAL_PLATFORM),
+                    Some(&current_with_configuration(&after, &configuration)),
+                    &configuration,
+                )
+                .expect("the sole current-platform carrier must map");
+
+                let [selected] = mapped.functions.as_slice() else {
+                    panic!("exactly one platform carrier must map: {mapped:?}");
+                };
+                assert_eq!(selected.id.key.qualified(), "model::platform");
+                assert_eq!(
+                    after.get(selected.span.clone()),
+                    Some(if unix {
+                        UNIX_PLATFORM.trim_end()
+                    } else {
+                        NON_UNIX_PLATFORM.trim_end()
+                    })
+                );
+            }
+        }
+
+        #[test]
+        fn cfg_twins_with_no_viable_carrier_refuse_with_activity_evidence() {
+            let configuration = platform_configuration(false);
+            let after = "#[cfg(unix)]\nfn platform() -> u8 { 1 }\n\
+                         #[cfg(windows)]\nfn platform() -> u8 { 2 }\n";
+            let change = platform_change();
+
+            let error = map(
+                &change,
+                &platform_targets(&configuration),
+                Some(HISTORICAL_PLATFORM),
+                Some(&current_with_configuration(after, &configuration)),
+                &configuration,
+            )
+            .expect_err("two proven-inactive carriers must refuse");
+
+            assert_eq!(
+                error,
+                Error::Unmapped {
+                    qualified: "platform".to_owned(),
+                    candidates: vec![
+                        "platform (inactive)".to_owned(),
+                        "platform (inactive)".to_owned(),
+                    ],
+                }
+            );
+        }
+
+        #[test]
+        fn cfg_twins_with_several_viable_carriers_refuse_with_activity_evidence() {
+            let configuration = platform_configuration(true);
+            let after = "fn platform() -> u8 { 1 }\nfn platform() -> u8 { 2 }\n";
+            let change = platform_change();
+
+            let error = map(
+                &change,
+                &platform_targets(&configuration),
+                Some(HISTORICAL_PLATFORM),
+                Some(&current_with_configuration(after, &configuration)),
+                &configuration,
+            )
+            .expect_err("two active carriers must refuse");
+
+            assert_eq!(
+                error,
+                Error::Unmapped {
+                    qualified: "platform".to_owned(),
+                    candidates: vec![
+                        "platform (active)".to_owned(),
+                        "platform (active)".to_owned(),
+                    ],
+                }
+            );
+        }
+
+        #[test]
+        fn an_unknown_cfg_carrier_remains_ambiguous_beside_an_active_carrier() {
+            let configuration = platform_configuration(true);
+            let after = "#[cfg(unix)]\nfn platform() -> u8 { 1 }\n\
+                         #[cfg(has_vendored_ssl)]\nfn platform() -> u8 { 2 }\n";
+            let change = platform_change();
+
+            let error = map(
+                &change,
+                &platform_targets(&configuration),
+                Some(HISTORICAL_PLATFORM),
+                Some(&current_with_configuration(after, &configuration)),
+                &configuration,
+            )
+            .expect_err("unknown remains viable and must preserve ambiguity");
+
+            assert_eq!(
+                error,
+                Error::Unmapped {
+                    qualified: "platform".to_owned(),
+                    candidates: vec![
+                        "platform (active)".to_owned(),
+                        "platform (unknown)".to_owned(),
+                    ],
+                }
+            );
+        }
+
+        #[test]
+        fn a_sole_unknown_cfg_carrier_remains_a_non_targeting_skip() {
+            let configuration = platform_configuration(false);
+            let after = "#[cfg(windows)]\nfn platform() -> u8 { 1 }\n\
+                         #[cfg(has_vendored_ssl)]\nfn platform() -> u8 { 2 }\n";
+
+            let mapped = map(
+                &platform_change(),
+                &platform_targets(&configuration),
+                Some(HISTORICAL_PLATFORM),
+                Some(&current_with_configuration(after, &configuration)),
+                &configuration,
+            )
+            .expect("the sole not-excluded unknown carrier remains non-targeting");
+
+            assert_eq!(
+                mapped,
+                Mapping {
+                    functions: Vec::new(),
+                    skipped: vec![Skipped {
+                        description: "function model::platform is of undecidable activity"
+                            .to_owned(),
+                        span: 0..HISTORICAL_PLATFORM.trim_end().len(),
+                    }],
+                }
+            );
+        }
+
+        #[test]
         fn deduplicates_a_function_touched_by_several_hunks() {
             let source = Assembly::new().with(FREE_FUNCTION).text();
             let change = modified(vec![
@@ -887,32 +1176,6 @@ mod tests {
                     },
                 })
             );
-        }
-
-        #[test]
-        fn refuses_a_missing_candidate_after_a_unique_mapping() {
-            let historical_file = current("fn run() {}\n");
-            let historical = historical_file
-                .raw()
-                .functions()
-                .into_iter()
-                .next()
-                .expect("one historical function must index");
-            let current_file = current("fn other() {}\n");
-
-            let result = mapped(&current_file, historical, &historical.identity);
-
-            assert!(matches!(
-                result,
-                Err(Error::Spans {
-                    source: spans::Error::Correspondence {
-                        file: observed_file,
-                        span,
-                        raw_matches: 0,
-                        projected_matches: 0,
-                    },
-                }) if observed_file == path("src/model.rs") && span == historical.span
-            ));
         }
 
         #[test]
@@ -1328,6 +1591,430 @@ mod tests {
 
             assert!(mapped.skipped.is_empty());
             assert_eq!(qualified(&mapped), vec!["model::double".to_owned()]);
+        }
+    }
+}
+
+#[cfg(test)]
+/// Property contracts for historical mapping, grouped by public function.
+#[expect(
+    clippy::expect_used,
+    reason = "property fixtures fail by panicking; the harness reports the message"
+)]
+mod proptests {
+    mod map {
+        use crate::discover::classify::Skipped;
+        use crate::discover::history::tests::support::{
+            HISTORICAL_PLATFORM, NON_UNIX_PLATFORM, UNIX_PLATFORM, current_with_configuration,
+            platform_change, platform_configuration, platform_twins, targets,
+            unsupported_current_with_configuration,
+        };
+        use crate::discover::history::{Error, Mapping, map as map_history};
+        use crate::discover::spans;
+        use crate::model::repository::RepositoryPath;
+        use core::fmt::Write as _;
+        use core::ops::Range;
+        use proptest::collection;
+        use proptest::prelude::*;
+
+        const MIN_SELECTION_CARRIERS: usize = 2;
+        const MAX_SELECTION_CARRIERS: usize = 5;
+
+        proptest! {
+            #[test]
+            fn one_active_carrier_preserves_platform_mapping(unix in any::<bool>()) {
+                let configuration = platform_configuration(unix);
+                let current_source = if unix {
+                    UNIX_PLATFORM
+                } else {
+                    NON_UNIX_PLATFORM
+                };
+                let current = current_with_configuration(current_source, &configuration);
+
+                let mapped = map_history(
+                    &platform_change(),
+                    &targets(&configuration),
+                    Some(HISTORICAL_PLATFORM),
+                    Some(&current),
+                    &configuration,
+                )
+                .expect("one exact active carrier must map");
+
+                let [selected] = mapped.functions.as_slice() else {
+                    return Err(TestCaseError::fail(format!(
+                        "exactly one carrier must map: {mapped:?}"
+                    )));
+                };
+                prop_assert_eq!(selected.id.key.qualified(), "model::platform");
+                prop_assert_eq!(
+                    current_source.get(selected.span.clone()),
+                    Some(current_source.trim_end())
+                );
+            }
+
+            #[test]
+            fn deleted_functions_skip_with_or_without_a_current_file(
+                suffix in "[a-z]{1,8}",
+                has_current_file in any::<bool>(),
+            ) {
+                let configuration = platform_configuration(false);
+                let historical_source = format!(
+                    "fn removed_{suffix}() -> u8 {{\n    0\n}}\n"
+                );
+                let current_source = format!(
+                    "fn retained_{suffix}() -> u8 {{\n    1\n}}\n"
+                );
+                let current = has_current_file.then(|| {
+                    current_with_configuration(&current_source, &configuration)
+                });
+
+                let mapped = map_history(
+                    &platform_change(),
+                    &targets(&configuration),
+                    Some(&historical_source),
+                    current.as_ref(),
+                    &configuration,
+                )
+                .expect("a missing current identity must be a deletion skip");
+
+                prop_assert_eq!(
+                    mapped,
+                    Mapping {
+                        functions: Vec::new(),
+                        skipped: vec![Skipped {
+                            description: format!("deleted function removed_{suffix}"),
+                            span: 0..historical_source.trim_end().len(),
+                        }],
+                    }
+                );
+            }
+
+            #[test]
+            fn in_file_module_moves_refuse_with_candidate_evidence(
+                suffix in "[a-z]{1,8}",
+            ) {
+                let configuration = platform_configuration(false);
+                let before = format!(
+                    "mod old_{suffix} {{\n    fn run() {{}}\n}}\n"
+                );
+                let after = format!(
+                    "mod new_{suffix} {{\n    fn run() {{}}\n}}\n"
+                );
+                let current = current_with_configuration(&after, &configuration);
+
+                let moved = map_history(
+                    &platform_change(),
+                    &targets(&configuration),
+                    Some(&before),
+                    Some(&current),
+                    &configuration,
+                );
+
+                prop_assert_eq!(
+                    moved,
+                    Err(Error::Unmapped {
+                        qualified: format!("old_{suffix}::run"),
+                        candidates: vec![format!("new_{suffix}::run")],
+                    })
+                );
+            }
+
+            #[test]
+            fn one_inactive_current_carrier_remains_nontargeting(unix in any::<bool>()) {
+                let configuration = platform_configuration(false);
+                let gate = if unix { "unix" } else { "windows" };
+                let current_source = format!(
+                    "#[cfg({gate})]\nfn platform() -> u8 {{\n    1\n}}\n"
+                );
+                let current = current_with_configuration(&current_source, &configuration);
+
+                let mapped = map_history(
+                    &platform_change(),
+                    &targets(&configuration),
+                    Some(HISTORICAL_PLATFORM),
+                    Some(&current),
+                    &configuration,
+                )
+                .expect("one inactive current carrier must be a skip");
+
+                prop_assert_eq!(
+                    mapped,
+                    Mapping {
+                        functions: Vec::new(),
+                        skipped: vec![Skipped {
+                            description: "function model::platform is inactive".to_owned(),
+                            span: 0..HISTORICAL_PLATFORM.trim_end().len(),
+                        }],
+                    }
+                );
+            }
+
+            #[test]
+            fn an_unsupported_current_module_remains_nontargeting(
+                suffix in "[a-z]{1,8}",
+            ) {
+                let configuration = platform_configuration(false);
+                let source = format!("fn run_{suffix}() {{\n}}\n");
+                let current =
+                    unsupported_current_with_configuration(&source, &configuration);
+
+                let mapped = map_history(
+                    &platform_change(),
+                    &targets(&configuration),
+                    Some(&source),
+                    Some(&current),
+                    &configuration,
+                )
+                .expect("an unsupported current module must be a skip");
+
+                prop_assert_eq!(
+                    mapped,
+                    Mapping {
+                        functions: Vec::new(),
+                        skipped: vec![Skipped {
+                            description:
+                                "logical module r#model has an unsupported identity".to_owned(),
+                            span: 0..source.trim_end().len(),
+                        }],
+                    }
+                );
+            }
+
+            #[test]
+            fn current_projection_corruption_refuses_with_exact_evidence(
+                suffix in "[a-z]{1,8}",
+            ) {
+                let configuration = platform_configuration(false);
+                let source = format!("fn corrupt_{suffix}() {{\n}}\n");
+                let current = current_with_configuration(&source, &configuration)
+                    .without_lifted_functions();
+
+                let corrupt = map_history(
+                    &platform_change(),
+                    &targets(&configuration),
+                    Some(&source),
+                    Some(&current),
+                    &configuration,
+                );
+
+                prop_assert_eq!(
+                    corrupt,
+                    Err(Error::Spans {
+                        source: spans::Error::Correspondence {
+                            file: RepositoryPath::parse("src/model.rs")
+                                .expect("the fixed path must parse"),
+                            span: 0..source.trim_end().len(),
+                            raw_matches: 1,
+                            projected_matches: 0,
+                        },
+                    })
+                );
+            }
+
+            #[test]
+            fn cfg_carrier_selection_is_platform_and_order_invariant(
+                unix in any::<bool>(),
+                reverse in any::<bool>(),
+            ) {
+                let configuration = platform_configuration(unix);
+                let current_source = platform_twins(reverse);
+                let current = current_with_configuration(&current_source, &configuration);
+
+                let mapped = map_history(
+                    &platform_change(),
+                    &targets(&configuration),
+                    Some(HISTORICAL_PLATFORM),
+                    Some(&current),
+                    &configuration,
+                )
+                .expect("the sole viable carrier must map");
+
+                let [selected] = mapped.functions.as_slice() else {
+                    return Err(TestCaseError::fail(format!(
+                        "exactly one carrier must map: {mapped:?}"
+                    )));
+                };
+                prop_assert_eq!(selected.id.key.qualified(), "model::platform");
+                prop_assert_eq!(
+                    current_source.get(selected.span.clone()),
+                    Some(if unix {
+                        UNIX_PLATFORM.trim_end()
+                    } else {
+                        NON_UNIX_PLATFORM.trim_end()
+                    })
+                );
+            }
+
+            #[test]
+            fn cfg_carrier_selection_accounts_for_every_carrier(
+                viability in collection::vec(
+                    any::<bool>(),
+                    MIN_SELECTION_CARRIERS..=MAX_SELECTION_CARRIERS,
+                ),
+            ) {
+                let configuration = platform_configuration(true);
+                let (current_source, spans) = viability.iter().enumerate().fold(
+                    (String::new(), Vec::<Range<usize>>::new()),
+                    |(mut source, mut spans), (position, active)| {
+                        let start = source.len();
+                        let gate = if *active { "unix" } else { "windows" };
+                        writeln!(
+                            source,
+                            "#[cfg({gate})]\nfn platform() -> u8 {{\n    {position}\n}}"
+                        )
+                        .expect("writing to a String cannot fail");
+                        let end = source
+                            .len()
+                            .checked_sub(1)
+                            .expect("the generated carrier ends before its newline");
+                        spans.push(start..end);
+                        (source, spans)
+                    },
+                );
+                let current = current_with_configuration(&current_source, &configuration);
+
+                let selection = map_history(
+                    &platform_change(),
+                    &targets(&configuration),
+                    Some(HISTORICAL_PLATFORM),
+                    Some(&current),
+                    &configuration,
+                );
+
+                let active_positions: Vec<usize> = viability
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(position, active)| active.then_some(position))
+                    .collect();
+                if let [position] = active_positions.as_slice() {
+                    let mapped = selection.map_err(|error| {
+                        TestCaseError::fail(format!(
+                            "the sole active carrier must map: {error:?}"
+                        ))
+                    })?;
+                    let [selected] = mapped.functions.as_slice() else {
+                        return Err(TestCaseError::fail(format!(
+                            "exactly one carrier must map: {mapped:?}"
+                        )));
+                    };
+                    let expected_span = spans
+                        .get(*position)
+                        .expect("the active position must name a generated carrier");
+                    prop_assert!(mapped.skipped.is_empty());
+                    prop_assert_eq!(selected.id.key.qualified(), "model::platform");
+                    prop_assert_eq!(&selected.span, expected_span);
+                } else {
+                    let candidates = viability
+                        .iter()
+                        .map(|active| {
+                            if *active {
+                                "platform (active)".to_owned()
+                            } else {
+                                "platform (inactive)".to_owned()
+                            }
+                        })
+                        .collect();
+                    prop_assert_eq!(
+                        selection,
+                        Err(Error::Unmapped {
+                            qualified: "platform".to_owned(),
+                            candidates,
+                        })
+                    );
+                }
+            }
+
+            #[test]
+            fn all_inactive_carriers_refuse_independent_of_order(reverse in any::<bool>()) {
+                let configuration = platform_configuration(false);
+                let unix = "#[cfg(unix)]\nfn platform() -> u8 { 1 }\n";
+                let windows = "#[cfg(windows)]\nfn platform() -> u8 { 2 }\n";
+                let current_source = if reverse {
+                    format!("{windows}{unix}")
+                } else {
+                    format!("{unix}{windows}")
+                };
+                let current = current_with_configuration(&current_source, &configuration);
+
+                let inactive = map_history(
+                    &platform_change(),
+                    &targets(&configuration),
+                    Some(HISTORICAL_PLATFORM),
+                    Some(&current),
+                    &configuration,
+                );
+
+                prop_assert_eq!(
+                    inactive,
+                    Err(Error::Unmapped {
+                        qualified: "platform".to_owned(),
+                        candidates: vec![
+                            "platform (inactive)".to_owned(),
+                            "platform (inactive)".to_owned(),
+                        ],
+                    })
+                );
+            }
+
+            #[test]
+            fn missing_historical_source_refuses_for_every_platform(unix in any::<bool>()) {
+                let configuration = platform_configuration(unix);
+
+                let missing = map_history(
+                    &platform_change(),
+                    &targets(&configuration),
+                    None,
+                    None,
+                    &configuration,
+                );
+
+                prop_assert!(
+                    matches!(missing, Err(Error::MissingSource { .. })),
+                    "missing source must retain its refusal"
+                );
+            }
+
+            #[test]
+            fn active_and_unknown_carriers_refuse_independent_of_order(
+                reverse in any::<bool>(),
+            ) {
+                let configuration = platform_configuration(true);
+                let active = "#[cfg(unix)]\nfn platform() -> u8 { 1 }\n";
+                let unknown =
+                    "#[cfg(has_vendored_ssl)]\nfn platform() -> u8 { 2 }\n";
+                let current_source = if reverse {
+                    format!("{unknown}{active}")
+                } else {
+                    format!("{active}{unknown}")
+                };
+                let current = current_with_configuration(&current_source, &configuration);
+
+                let ambiguous = map_history(
+                    &platform_change(),
+                    &targets(&configuration),
+                    Some(HISTORICAL_PLATFORM),
+                    Some(&current),
+                    &configuration,
+                );
+
+                prop_assert_eq!(
+                    ambiguous,
+                    Err(Error::Unmapped {
+                        qualified: "platform".to_owned(),
+                        candidates: if reverse {
+                            vec![
+                                "platform (unknown)".to_owned(),
+                                "platform (active)".to_owned(),
+                            ]
+                        } else {
+                            vec![
+                                "platform (active)".to_owned(),
+                                "platform (unknown)".to_owned(),
+                            ]
+                        },
+                    })
+                );
+            }
         }
     }
 }

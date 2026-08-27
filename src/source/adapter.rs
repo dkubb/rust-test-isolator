@@ -622,6 +622,23 @@ mod tests {
         }
 
         #[test]
+        fn historical_exclusive_twins_map_through_the_active_current_carrier() {
+            let text = Assembly::new().with(CFG_TWINS).text();
+            let change = Change {
+                before: &text,
+                after: &text,
+                before_hunks: vec![range_of(&text, "    1\n")],
+                after_hunks: Vec::new(),
+                renames: Vec::new(),
+            };
+
+            let selection = discover(&change, &unix_configuration())
+                .expect("the historical twin must map through its active carrier");
+
+            assert_eq!(qualified_targets(&selection), vec!["twin".to_owned()]);
+        }
+
+        #[test]
         fn twins_with_an_undecidable_gate_refuse_as_ambiguous() {
             let text = Assembly::new().with(CFG_UNKNOWN_TWINS).text();
             let change = current_change(&text, vec![range_of(&text, "    1\n")]);
