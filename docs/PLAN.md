@@ -1039,8 +1039,9 @@ Current migration checkpoint:
 - dogfooding added two real `Repo::init` failure witnesses and strengthened the
   `Selector::parse` property family until both coverage classes and mutation
   passed independently;
-- all 18 coverage-adapter methods pass focused coverage and mutation, and
-  every committed migration atom passes the clean full gate; and
+- all 18 coverage-adapter methods in the frozen Stage 11 legacy migration
+  denominator pass focused coverage and mutation, and every committed
+  migration atom passes the clean full gate; and
 - `impl From<process::Error> for Error` and
   `impl From<selection::Error> for Error` now retain distinct canonical
   identities and exact `::`-only contract namespaces.
@@ -1090,8 +1091,8 @@ Stage 11 is not yet delivered. Its owner-qualified unit and property
 namespaces, exact case-sensitive leaf matching, early equal-or-ancestor prefix
 collision refusal, direct-selection witness, same-named owner fixture, focused
 self-coverage, and focused self-mutation pass. The adoption audit found 66
-formerly usable public mappings and 101 dependent private mappings that now
-require legacy contract-path migration. Stage 11 completes only after those
+formerly usable public mappings and 101 dependent private mappings that
+required legacy contract-path migration. Stage 11 completes only after those
 167 mappings are preserved and the clean full gate and independent
 IDEA-to-ARCHITECTURE-to-PLAN audit pass. Genuinely absent contracts and empty
 private scopes remain separate hardening debt. The Stage 11 migration ledger
