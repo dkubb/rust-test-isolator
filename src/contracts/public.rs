@@ -107,9 +107,11 @@ impl Error {
     pub const fn remedy(&self) -> &'static str {
         match *self {
             Self::MissingClass { .. } => "add at least one test below the reported contract prefix",
-            Self::EmptyPublicScope { .. } => {
-                "expose a public contract in the module, or delete the unreachable private function"
-            }
+            Self::EmptyPublicScope { .. } => concat!(
+                "prove the private function unreachable through every genuine production ",
+                "same-module public interface, ",
+                "then remove it or refactor it behind a genuine production public contract",
+            ),
             Self::IgnoredRequired { .. } => {
                 "remove the ignore attribute from the required contract test"
             }
@@ -384,7 +386,7 @@ mod tests {
         use core::error::Error as _;
 
         #[test]
-        fn error_variants_retain_their_class_sources_renderings_and_remedies() {
+        fn error_variants_retain_their_class_sources_and_renderings() {
             let errors = [
                 Error::MissingClass {
                     qualified: "model::run".to_owned(),
@@ -403,17 +405,53 @@ mod tests {
                     domain: "contract set",
                 }),
             ];
-            let remedies = [
-                "add at least one test below the reported contract prefix",
-                "expose a public contract in the module, or delete the unreachable private function",
-                "remove the ignore attribute from the required contract test",
-                "correct the test convention the reported contract violates",
-            ];
-            for (position, (error, remedy)) in errors.into_iter().zip(remedies).enumerate() {
+            for (position, error) in errors.into_iter().enumerate() {
                 assert_eq!(error.class(), FailureClass::Contract);
                 assert_eq!(error.source().is_some(), position == 3);
-                assert_eq!(error.remedy(), remedy);
                 assert!(!error.to_string().is_empty());
+            }
+        }
+    }
+
+    mod error {
+        mod remedy {
+            use crate::contracts::public::Error;
+            use crate::model::contract::{self, TestClass};
+
+            #[test]
+            fn gives_every_refusal_its_exact_remedy() {
+                let errors = [
+                    Error::MissingClass {
+                        qualified: "model::run".to_owned(),
+                        class: TestClass::Unit,
+                        prefix: "tests::run".to_owned(),
+                    },
+                    Error::EmptyPublicScope {
+                        qualified: "model::private".to_owned(),
+                        module: "model".to_owned(),
+                    },
+                    Error::IgnoredRequired {
+                        qualified: "model::run".to_owned(),
+                        test: "alpha::tests::run::works".to_owned(),
+                    },
+                    Error::from(contract::Error::Empty {
+                        domain: "contract set",
+                    }),
+                ];
+                let expected = [
+                    "add at least one test below the reported contract prefix",
+                    concat!(
+                        "prove the private function unreachable through every genuine production ",
+                        "same-module public interface, ",
+                        "then remove it or refactor it behind a genuine production public contract",
+                    ),
+                    "remove the ignore attribute from the required contract test",
+                    "correct the test convention the reported contract violates",
+                ];
+
+                let observed = errors.each_ref().map(Error::remedy);
+
+                assert_eq!(observed, expected);
             }
         }
     }
@@ -725,19 +763,6 @@ mod tests {
         }
 
         #[test]
-        fn carries_a_contract_remedy() {
-            let inventory = inventory();
-
-            let error = map_public(&target("alpha", "absent_function"), &inventory)
-                .expect_err("a missing class must refuse");
-
-            assert_eq!(
-                error.remedy(),
-                "add at least one test below the reported contract prefix"
-            );
-        }
-
-        #[test]
         fn retains_a_contract_set_model_failure() {
             let inventory = inventory();
             let target = target("beta", "describe");
@@ -884,6 +909,76 @@ mod proptests {
             &CfgActivity::Active,
         )
         .expect("the active function must become a target")
+    }
+
+    mod error {
+        mod remedy {
+            use crate::contracts::public::Error;
+            use crate::model::contract::{self, TestClass};
+            use proptest::prelude::*;
+
+            fn errors() -> impl Strategy<Value = Error> {
+                prop_oneof![
+                    (
+                        any::<String>(),
+                        prop_oneof![Just(TestClass::Unit), Just(TestClass::Property)],
+                        any::<String>(),
+                    )
+                        .prop_map(|(qualified, class, prefix)| {
+                            Error::MissingClass {
+                                qualified,
+                                class,
+                                prefix,
+                            }
+                        }),
+                    (any::<String>(), any::<String>()).prop_map(|(qualified, module)| {
+                        Error::EmptyPublicScope { qualified, module }
+                    }),
+                    (any::<String>(), any::<String>())
+                        .prop_map(|(qualified, test)| Error::IgnoredRequired { qualified, test }),
+                    prop_oneof![
+                        Just(contract::Error::Empty {
+                            domain: "generated contract",
+                        }),
+                        any::<String>().prop_map(|detail| contract::Error::Malformed {
+                            domain: "generated contract",
+                            detail,
+                        }),
+                    ]
+                    .prop_map(Error::from),
+                ]
+            }
+
+            fn expected(error: &Error) -> &'static str {
+                match error {
+                    Error::MissingClass { .. } => {
+                        "add at least one test below the reported contract prefix"
+                    }
+                    Error::EmptyPublicScope { .. } => concat!(
+                        "prove the private function unreachable through every genuine production ",
+                        "same-module public interface, ",
+                        "then remove it or refactor it behind a genuine production public contract",
+                    ),
+                    Error::IgnoredRequired { .. } => {
+                        "remove the ignore attribute from the required contract test"
+                    }
+                    Error::Model { .. } => {
+                        "correct the test convention the reported contract violates"
+                    }
+                }
+            }
+
+            proptest! {
+                #[test]
+                fn maps_every_generated_refusal_to_its_exact_remedy(error in errors()) {
+                    let expected = expected(&error);
+
+                    let observed = error.remedy();
+
+                    prop_assert_eq!(observed, expected);
+                }
+            }
+        }
     }
 
     mod prefix_of {
