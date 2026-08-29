@@ -9706,6 +9706,264 @@ mod tests {
                 assert_eq!(owned_result, Ok(()));
             }
         }
+
+        mod execute_generated {
+            use crate::model::repository::{AbsolutePath, RepositoryPath};
+            use crate::process::{
+                ArtifactCause, ChildRequest, Error, OwnedRootIdentity, ProcessArtifactExecutor,
+                StdoutCapture,
+            };
+            use core::num::NonZeroU64;
+            use std::fs;
+            use std::os::unix::fs::PermissionsExt as _;
+            use std::path::PathBuf;
+
+            #[test]
+            fn executes_one_leaf_below_a_child_created_parent() {
+                let directory = tempfile::tempdir().expect("the invocation root must exist");
+                fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                    .expect("the invocation root must be owner-only");
+                let root = AbsolutePath::parse(
+                    directory
+                        .path()
+                        .to_str()
+                        .expect("the invocation root path must be UTF-8"),
+                )
+                .expect("the invocation root must be absolute");
+                let capability = OwnedRootIdentity::capture(root)
+                    .expect("the invocation root capability must open");
+                let configured = capability
+                    .create_artifact_executor()
+                    .expect("the configured artifact root must open");
+                let child_root = configured.root.path;
+                let child_directory = child_root.to_string().into();
+                let output = RepositoryPath::parse("prepared/generated/outcomes.json")
+                    .expect("the generated path must parse");
+                let limit = NonZeroU64::new(128).expect("the artifact limit must be non-zero");
+                let executor = ProcessArtifactExecutor::new(child_root, limit)
+                    .expect("the configured artifact root must reopen");
+                let generated = executor
+                    .child_parent_generated_request_with(output, limit, |_output| {
+                        Ok::<_, ()>(ChildRequest {
+                            program: "sh".to_owned(),
+                            arguments: vec![
+                                "-c".to_owned(),
+                                "mkdir -m 700 prepared/generated; umask 077; printf data > \
+                                 prepared/generated/outcomes.json"
+                                    .to_owned(),
+                            ],
+                            directory: child_directory,
+                            environment: Vec::new(),
+                            stdout_capture: StdoutCapture::Diagnostic,
+                        })
+                    })
+                    .expect("the generated child must build");
+
+                let outcome = executor.execute_generated(generated);
+
+                let result = outcome.expect("the child-created parent must reopen");
+
+                assert_eq!(result.artifact().total_bytes(), 4);
+                assert_eq!(
+                    result.request().output().relative().to_string(),
+                    "prepared/generated/outcomes.json"
+                );
+            }
+
+            #[test]
+            fn refuses_an_existing_delegated_parent() {
+                let directory = tempfile::tempdir().expect("the invocation root must exist");
+                fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                    .expect("the invocation root must be owner-only");
+                let root = AbsolutePath::parse(
+                    directory
+                        .path()
+                        .to_str()
+                        .expect("the invocation root path must be UTF-8"),
+                )
+                .expect("the invocation root must be absolute");
+                let capability = OwnedRootIdentity::capture(root)
+                    .expect("the invocation root capability must open");
+                let configured = capability
+                    .create_artifact_executor()
+                    .expect("the configured artifact root must open");
+                let child_root = configured.root.path;
+                let child_directory = PathBuf::from(child_root.to_string());
+                let output = RepositoryPath::parse("prepared/generated/outcomes.json")
+                    .expect("the generated path must parse");
+                let limit = NonZeroU64::new(128).expect("the artifact limit must be non-zero");
+                let executor = ProcessArtifactExecutor::new(child_root, limit)
+                    .expect("the configured artifact root must reopen");
+                let seed = executor.root.bind(
+                    RepositoryPath::parse("prepared/seed").expect("the seed path must parse"),
+                );
+                drop(
+                    executor
+                        .root
+                        .create_new(&seed)
+                        .expect("the prepared prefix must be invocation-owned"),
+                );
+                fs::create_dir_all(child_directory.join("prepared/generated"))
+                    .expect("the conflicting delegated parent must exist");
+                fs::set_permissions(
+                    child_directory.join("prepared/generated"),
+                    fs::Permissions::from_mode(0o700),
+                )
+                .expect("the conflicting delegated parent must be owner-only");
+                let generated = executor
+                    .child_parent_generated_request_with(output, limit, |_output| {
+                        Ok::<_, ()>(ChildRequest {
+                            program: "true".to_owned(),
+                            arguments: Vec::new(),
+                            directory: child_directory,
+                            environment: Vec::new(),
+                            stdout_capture: StdoutCapture::Diagnostic,
+                        })
+                    })
+                    .expect("the generated child must build");
+
+                let outcome = executor.execute_generated(generated);
+
+                let error = outcome.expect_err("the existing delegated parent must refuse");
+
+                let Error::GeneratedArtifactSetup { cause, .. } = error else {
+                    panic!("unexpected generated artifact refusal: {error}");
+                };
+                assert!(matches!(cause, ArtifactCause::Existing { .. }));
+            }
+
+            #[test]
+            fn creates_one_missing_parent_before_starting_the_child() {
+                let directory = tempfile::tempdir().expect("the invocation root must exist");
+                fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                    .expect("the invocation root must be owner-only");
+                let root = AbsolutePath::parse(
+                    directory
+                        .path()
+                        .to_str()
+                        .expect("the invocation root path must be UTF-8"),
+                )
+                .expect("the invocation root must be absolute");
+                let executor = ProcessArtifactExecutor::new(
+                    root,
+                    NonZeroU64::new(128).expect("the artifact limit must be non-zero"),
+                )
+                .expect("the artifact root must open");
+                let child = ChildRequest {
+                    program: "sh".to_owned(),
+                    arguments: vec![
+                        "-c".to_owned(),
+                        "umask 077; printf data > generated/outcomes.json".to_owned(),
+                    ],
+                    directory: directory.path().to_path_buf(),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                };
+                let generated = executor.generated_request(
+                    child,
+                    RepositoryPath::parse("generated/outcomes.json")
+                        .expect("the generated path must parse"),
+                    NonZeroU64::new(128).expect("the artifact limit must be non-zero"),
+                );
+
+                let outcome = executor.execute_generated(generated);
+
+                let result = outcome.expect("the missing parent must be created before spawn");
+
+                assert_eq!(result.artifact().total_bytes(), 4);
+                assert!(directory.path().join("generated").is_dir());
+            }
+
+            #[test]
+            fn reuses_one_parent_owned_by_an_earlier_execution() {
+                let directory = tempfile::tempdir().expect("the invocation root must exist");
+                fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                    .expect("the invocation root must be owner-only");
+                let root = AbsolutePath::parse(
+                    directory
+                        .path()
+                        .to_str()
+                        .expect("the invocation root path must be UTF-8"),
+                )
+                .expect("the invocation root must be absolute");
+                let limit = NonZeroU64::new(128).expect("the artifact limit must be non-zero");
+                let executor =
+                    ProcessArtifactExecutor::new(root, limit).expect("the artifact root must open");
+                let child = |name: &str| ChildRequest {
+                    program: "sh".to_owned(),
+                    arguments: vec![
+                        "-c".to_owned(),
+                        format!("umask 077; printf data > generated/{name}"),
+                    ],
+                    directory: directory.path().to_path_buf(),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                };
+                let first = executor.generated_request(
+                    child("first.json"),
+                    RepositoryPath::parse("generated/first.json")
+                        .expect("the first generated path must parse"),
+                    limit,
+                );
+                executor
+                    .execute_generated(first)
+                    .expect("the first execution must own its parent");
+                let second = executor.generated_request(
+                    child("second.json"),
+                    RepositoryPath::parse("generated/second.json")
+                        .expect("the second generated path must parse"),
+                    limit,
+                );
+
+                let outcome = executor.execute_generated(second);
+
+                let result = outcome.expect("the owned parent must reopen");
+
+                assert_eq!(result.artifact().total_bytes(), 4);
+                assert!(directory.path().join("generated/first.json").is_file());
+                assert!(directory.path().join("generated/second.json").is_file());
+            }
+
+            #[test]
+            fn refuses_a_non_directory_parent_before_starting_the_child() {
+                let directory = tempfile::tempdir().expect("the invocation root must exist");
+                fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                    .expect("the invocation root must be owner-only");
+                fs::write(directory.path().join("blocked"), b"not a directory")
+                    .expect("the blocking file must exist");
+                let root = AbsolutePath::parse(
+                    directory
+                        .path()
+                        .to_str()
+                        .expect("the invocation root path must be UTF-8"),
+                )
+                .expect("the invocation root must be absolute");
+                let limit = NonZeroU64::new(128).expect("the artifact limit must be non-zero");
+                let executor =
+                    ProcessArtifactExecutor::new(root, limit).expect("the artifact root must open");
+                let generated = executor.generated_request(
+                    ChildRequest {
+                        program: "true".to_owned(),
+                        arguments: Vec::new(),
+                        directory: directory.path().to_path_buf(),
+                        environment: Vec::new(),
+                        stdout_capture: StdoutCapture::Diagnostic,
+                    },
+                    RepositoryPath::parse("blocked/outcomes.json")
+                        .expect("the blocked generated path must parse"),
+                    limit,
+                );
+
+                let outcome = executor.execute_generated(generated);
+
+                let error = outcome.expect_err("a file parent must refuse before spawn");
+
+                let Error::GeneratedArtifactSetup { cause, .. } = error else {
+                    panic!("unexpected generated artifact refusal: {error}");
+                };
+                assert!(matches!(cause, ArtifactCause::NotDirectory { .. }));
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -9930,28 +10188,6 @@ mod tests {
         }
 
         #[test]
-        fn executes_one_leaf_below_a_child_created_parent() {
-            let (directory, _root, executor) = executor(128);
-            let generated = child_parent_request(
-                &executor,
-                directory.path(),
-                "mkdir -m 700 prepared/generated; umask 077; printf data > \
-                 prepared/generated/outcomes.json",
-                "prepared/generated/outcomes.json",
-            );
-
-            let result = executor
-                .execute_generated(generated)
-                .expect("the child-created parent must reopen");
-
-            assert_eq!(result.artifact().total_bytes(), 4);
-            assert_eq!(
-                result.request().output().relative().to_string(),
-                "prepared/generated/outcomes.json"
-            );
-        }
-
-        #[test]
         fn refuses_a_child_created_parent_for_a_root_leaf() {
             let (directory, _root, executor) = executor(128);
             let generated =
@@ -10128,39 +10364,6 @@ mod tests {
                 .expect_err("a foreign delegated path must refuse");
 
             assert!(matches!(foreign_error, ArtifactCause::ForeignRoot { .. }));
-
-            let (directory, _root, existing_executor) = executor(128);
-            let seed = existing_executor
-                .root
-                .bind(RepositoryPath::parse("prepared/seed").expect("the seed path must parse"));
-            drop(
-                existing_executor
-                    .root
-                    .create_new(&seed)
-                    .expect("the prepared prefix must be invocation-owned"),
-            );
-            fs::create_dir_all(directory.path().join("prepared/generated"))
-                .expect("the conflicting delegated parent must build");
-            fs::set_permissions(
-                directory.path().join("prepared/generated"),
-                fs::Permissions::from_mode(0o700),
-            )
-            .expect("the conflicting parent must be owner-only");
-            let generated = child_parent_request(
-                &existing_executor,
-                directory.path(),
-                "true",
-                "prepared/generated/outcomes.json",
-            );
-
-            let setup_error = existing_executor
-                .execute_generated(generated)
-                .expect_err("an existing delegated parent must refuse setup");
-
-            assert!(matches!(
-                generated_setup(setup_error).1,
-                ArtifactCause::Existing { .. }
-            ));
 
             let (directory, _root, descriptor_executor) = executor(128);
             let output = descriptor_executor.root.bind(
@@ -16668,6 +16871,208 @@ mod proptests {
                     });
 
                     prop_assert_eq!(actual, expected);
+                }
+            }
+        }
+
+        #[expect(
+            clippy::expect_used,
+            clippy::verbose_file_reads,
+            reason = "property setup must panic on an invalid fixture and the retained descriptor, not its replaceable path, is the read authority"
+        )]
+        mod execute_generated {
+            use crate::model::repository::{AbsolutePath, RepositoryPath};
+            use crate::process::{
+                ArtifactCause, ChildRequest, Error, OwnedRootIdentity, ProcessArtifactExecutor,
+                StdoutCapture,
+            };
+            use core::num::NonZeroU64;
+            use proptest::prelude::*;
+            use std::fs;
+            use std::io::Read as _;
+            use std::os::unix::fs::PermissionsExt as _;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn preserves_every_generated_payload(payload in "[a-z0-9]{1,32}") {
+                    let directory = tempfile::tempdir().expect("the invocation root must exist");
+                    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                        .expect("the invocation root must be owner-only");
+                    let root = AbsolutePath::parse(
+                        directory
+                            .path()
+                            .to_str()
+                            .expect("the invocation root path must be UTF-8"),
+                    )
+                    .expect("the invocation root must be absolute");
+                    let capability = OwnedRootIdentity::capture(root)
+                        .expect("the invocation root capability must open");
+                    let configured = capability
+                        .create_artifact_executor()
+                        .expect("the configured artifact root must open");
+                    let child_root = configured.root.path;
+                    let child_directory = child_root.to_string().into();
+                    let output = RepositoryPath::parse("generated/outcomes.txt")
+                        .expect("the generated path must parse");
+                    let limit = NonZeroU64::new(64).expect("the artifact limit must be non-zero");
+                    let executor = ProcessArtifactExecutor::new(child_root, limit)
+                        .expect("the configured artifact root must reopen");
+                    let expected = payload.clone();
+                    let generated = executor
+                        .child_parent_generated_request_with(output, limit, |_output| {
+                            Ok::<_, ()>(ChildRequest {
+                                program: "sh".to_owned(),
+                                arguments: vec![
+                                    "-c".to_owned(),
+                                    concat!(
+                                        "mkdir -m 700 generated; umask 077; ",
+                                        "printf %s \"$1\" > generated/outcomes.txt",
+                                    )
+                                    .to_owned(),
+                                    "rust-test-isolator".to_owned(),
+                                    payload,
+                                ],
+                                directory: child_directory,
+                                environment: Vec::new(),
+                                stdout_capture: StdoutCapture::Diagnostic,
+                            })
+                        })
+                        .expect("the generated child must build");
+
+                    let outcome = executor.execute_generated(generated);
+
+                    let result = outcome.expect("the generated child must complete");
+                    let mut reader = result
+                        .artifact()
+                        .reader()
+                        .try_clone()
+                        .expect("the generated artifact reader must clone");
+                    let mut actual = String::new();
+                    reader
+                        .read_to_string(&mut actual)
+                        .expect("the generated artifact must remain readable");
+                    let expected_bytes = u64::try_from(expected.len())
+                        .expect("the bounded generated payload length must fit u64");
+                    prop_assert_eq!(result.artifact().total_bytes(), expected_bytes);
+                    prop_assert_eq!(actual, expected);
+                }
+
+                #[test]
+                fn reuses_every_generated_parent_name(
+                    parent in "[a-z][a-z0-9]{0,15}",
+                    payload in "[a-z0-9]{1,32}",
+                ) {
+                    let directory = tempfile::tempdir().expect("the invocation root must exist");
+                    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                        .expect("the invocation root must be owner-only");
+                    let root = AbsolutePath::parse(
+                        directory
+                            .path()
+                            .to_str()
+                            .expect("the invocation root path must be UTF-8"),
+                    )
+                    .expect("the invocation root must be absolute");
+                    let limit = NonZeroU64::new(128).expect("the artifact limit must be non-zero");
+                    let executor = ProcessArtifactExecutor::new(root, limit)
+                        .expect("the artifact root must open");
+                    let first_path = format!("{parent}/first.txt");
+                    let first_script = format!("umask 077; printf seed > {first_path}");
+                    let first = executor.generated_request(
+                        ChildRequest {
+                            program: "sh".to_owned(),
+                            arguments: vec!["-c".to_owned(), first_script],
+                            directory: directory.path().to_path_buf(),
+                            environment: Vec::new(),
+                            stdout_capture: StdoutCapture::Diagnostic,
+                        },
+                        RepositoryPath::parse(&first_path)
+                            .expect("the first generated path must parse"),
+                        limit,
+                    );
+                    executor
+                        .execute_generated(first)
+                        .expect("the first execution must own its parent");
+                    let second_path = format!("{parent}/second.txt");
+                    let second_script = format!(
+                        "umask 077; printf %s \"$1\" > {second_path}"
+                    );
+                    let expected = payload.clone();
+                    let second = executor.generated_request(
+                        ChildRequest {
+                            program: "sh".to_owned(),
+                            arguments: vec![
+                                "-c".to_owned(),
+                                second_script,
+                                "rust-test-isolator".to_owned(),
+                                payload,
+                            ],
+                            directory: directory.path().to_path_buf(),
+                            environment: Vec::new(),
+                            stdout_capture: StdoutCapture::Diagnostic,
+                        },
+                        RepositoryPath::parse(&second_path)
+                            .expect("the second generated path must parse"),
+                        limit,
+                    );
+
+                    let outcome = executor.execute_generated(second);
+
+                    let result = outcome.expect("the owned generated parent must reopen");
+
+                    let expected_bytes = u64::try_from(expected.len())
+                        .expect("the bounded generated payload length must fit u64");
+                    prop_assert_eq!(result.artifact().total_bytes(), expected_bytes);
+                    prop_assert!(directory.path().join(first_path).is_file());
+                    prop_assert!(directory.path().join(second_path).is_file());
+                }
+
+                #[test]
+                fn refuses_every_non_directory_parent_name(
+                    parent in "[a-z][a-z0-9]{0,15}",
+                ) {
+                    let directory = tempfile::tempdir().expect("the invocation root must exist");
+                    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                        .expect("the invocation root must be owner-only");
+                    fs::write(directory.path().join(&parent), b"not a directory")
+                        .expect("the blocking file must exist");
+                    let root = AbsolutePath::parse(
+                        directory
+                            .path()
+                            .to_str()
+                            .expect("the invocation root path must be UTF-8"),
+                    )
+                    .expect("the invocation root must be absolute");
+                    let limit = NonZeroU64::new(128).expect("the artifact limit must be non-zero");
+                    let executor = ProcessArtifactExecutor::new(root, limit)
+                        .expect("the artifact root must open");
+                    let output = format!("{parent}/outcomes.json");
+                    let generated = executor.generated_request(
+                        ChildRequest {
+                            program: "true".to_owned(),
+                            arguments: Vec::new(),
+                            directory: directory.path().to_path_buf(),
+                            environment: Vec::new(),
+                            stdout_capture: StdoutCapture::Diagnostic,
+                        },
+                        RepositoryPath::parse(&output)
+                            .expect("the blocked generated path must parse"),
+                        limit,
+                    );
+
+                    let outcome = executor.execute_generated(generated);
+
+                    let error = outcome.expect_err("a file parent must refuse before spawn");
+
+                    let is_not_directory = matches!(
+                        error,
+                        Error::GeneratedArtifactSetup {
+                            cause: ArtifactCause::NotDirectory { .. },
+                            ..
+                        }
+                    );
+                    prop_assert!(is_not_directory);
                 }
             }
         }
