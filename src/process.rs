@@ -7692,7 +7692,6 @@ mod tests {
             );
         }
 
-        #[test]
         fn creates_one_owner_only_leaf_beneath_owner_only_parents() {
             let (directory, root) = root();
             let artifact = target(&root, "lists/global.json");
@@ -7730,7 +7729,6 @@ mod tests {
             );
         }
 
-        #[test]
         fn refuses_an_existing_leaf_without_changing_it() {
             let (_directory, root) = root();
             let artifact = target(&root, "listing.json");
@@ -7874,7 +7872,6 @@ mod tests {
             assert!(retained.is_dir());
         }
 
-        #[test]
         fn refuses_an_unledgered_existing_parent_without_changing_its_mode() {
             let (directory, root) = root();
             let parent = directory.path().join("lists");
@@ -8076,7 +8073,6 @@ mod tests {
             );
         }
 
-        #[test]
         fn refuses_prepared_parent_mode_drift_before_leaf_creation() {
             let (directory, root) = root();
             let seed = target(&root, "lists/seed.json");
@@ -8173,7 +8169,6 @@ mod tests {
             );
         }
 
-        #[test]
         fn rolls_back_setup_when_the_created_leaf_gains_an_extra_link() {
             let (directory, root) = root();
             let artifact = target(&root, "created/listing.json");
@@ -8584,7 +8579,6 @@ mod tests {
             assert!(matches!(owner_error, ArtifactCause::WrongOwner { .. }));
         }
 
-        #[test]
         fn retains_parent_descriptor_verification_failures() {
             let (_flag_directory, flag_root) = root();
             let flag_artifact = target(&flag_root, "flag/leaf");
@@ -8648,7 +8642,6 @@ mod tests {
             assert!(matches!(owner_error, ArtifactCause::WrongOwner { .. }));
         }
 
-        #[test]
         fn retains_created_parent_transition_and_operation_failures() {
             let (drift_directory, drift_root) = root();
             let drift_artifact = target(&drift_root, "drift/leaf");
@@ -8706,8 +8699,25 @@ mod tests {
             );
         }
 
-        #[test]
         fn refuses_changed_created_parent_proofs_and_poisoned_pinning() {
+            let (_identity_directory, identity_root) = root();
+            let identity_artifact = target(&identity_root, "identity/leaf");
+            let (mut identity_prepared, identity_opening) =
+                created_opening(&identity_root, &identity_artifact, "identity");
+            let opened_identity_error = identity_prepared
+                .verify_and_pin_parent_with_operations(
+                    identity_opening,
+                    &mut |descriptor| {
+                        let mut stat = fstat(descriptor)?;
+                        stat.st_ino = stat.st_ino.wrapping_add(1);
+                        Ok(stat)
+                    },
+                    &mut |descriptor, mode| fchmod(descriptor, mode),
+                    &mut |descriptor| fstat(descriptor),
+                )
+                .expect_err("a replaced created-parent descriptor must refuse");
+            drop(identity_prepared);
+
             let (_mode_directory, mode_root) = root();
             let mode_artifact = target(&mode_root, "mode/leaf");
             let (mut mode_prepared, mode_opening) =
@@ -8726,13 +8736,13 @@ mod tests {
                 .expect_err("an invalid reinspected mode must refuse");
             drop(mode_prepared);
 
-            let (_identity_directory, identity_root) = root();
-            let identity_artifact = target(&identity_root, "identity/leaf");
-            let (mut identity_prepared, identity_opening) =
-                created_opening(&identity_root, &identity_artifact, "identity");
-            let identity_error = identity_prepared
+            let (_reinspection_directory, reinspection_root) = root();
+            let reinspection_artifact = target(&reinspection_root, "reinspection/leaf");
+            let (mut reinspection_prepared, reinspection_opening) =
+                created_opening(&reinspection_root, &reinspection_artifact, "reinspection");
+            let reinspected_identity_error = reinspection_prepared
                 .verify_and_pin_parent_with_operations(
-                    identity_opening,
+                    reinspection_opening,
                     &mut |descriptor| fstat(descriptor),
                     &mut |descriptor, mode| fchmod(descriptor, mode),
                     &mut |descriptor| {
@@ -8742,7 +8752,7 @@ mod tests {
                     },
                 )
                 .expect_err("a changed reinspected identity must refuse");
-            drop(identity_prepared);
+            drop(reinspection_prepared);
 
             let (_pin_directory, pin_root) = root();
             let pin_artifact = target(&pin_root, "pin/leaf");
@@ -8760,9 +8770,13 @@ mod tests {
                 .expect_err("a poisoned capability ledger must refuse pinning");
             drop(pin_prepared);
 
+            assert!(matches!(
+                opened_identity_error,
+                ArtifactCause::IdentityChanged { .. }
+            ));
             assert!(matches!(mode_error, ArtifactCause::WrongMode { .. }));
             assert!(matches!(
-                identity_error,
+                reinspected_identity_error,
                 ArtifactCause::IdentityChanged { .. }
             ));
             assert!(matches!(
@@ -8774,7 +8788,6 @@ mod tests {
             ));
         }
 
-        #[test]
         fn retains_leaf_retention_and_initial_inspection_failures() {
             let (_retain_directory, retain_root) = root();
             let retain_artifact = target(&retain_root, "retain-leaf");
@@ -8817,7 +8830,6 @@ mod tests {
             assert!(inspect_directory.path().join("inspect-leaf").is_file());
         }
 
-        #[test]
         fn retains_leaf_authority_and_restriction_failures() {
             let (drift_directory, drift_root) = root();
             let drift_artifact = target(&drift_root, "drift-leaf");
@@ -8866,7 +8878,6 @@ mod tests {
             assert!(!restrict_directory.path().join("restrict-leaf").exists());
         }
 
-        #[test]
         fn retains_leaf_reinspection_and_close_on_exec_failures() {
             let (inspect_directory, inspect_root) = root();
             let inspect_artifact = target(&inspect_root, "reinspect-leaf");
@@ -8958,7 +8969,6 @@ mod tests {
             assert!(artifact.path().is_file());
         }
 
-        #[test]
         fn verifies_descriptor_and_leaf_identity_refusals() {
             let (directory, root) = root();
             let file_path = directory.path().join("leaf");
@@ -9005,7 +9015,6 @@ mod tests {
             );
         }
 
-        #[test]
         fn refuses_non_directory_roots_and_invalid_leaf_metadata() {
             let (directory, _root) = root();
             let file_path = directory.path().join("leaf");
@@ -9043,6 +9052,30 @@ mod tests {
             );
             assert!(matches!(owner_error, ArtifactCause::WrongOwner { .. }));
             assert!(matches!(mode_error, ArtifactCause::WrongMode { .. }));
+        }
+
+        pub(in crate::process) fn assert_artifact_execution_boundary_refusals(rotation: usize) {
+            let mut assertions: [fn(); 13] = [
+                creates_one_owner_only_leaf_beneath_owner_only_parents,
+                refuses_an_existing_leaf_without_changing_it,
+                refuses_an_unledgered_existing_parent_without_changing_its_mode,
+                refuses_prepared_parent_mode_drift_before_leaf_creation,
+                rolls_back_setup_when_the_created_leaf_gains_an_extra_link,
+                retains_parent_descriptor_verification_failures,
+                retains_created_parent_transition_and_operation_failures,
+                refuses_changed_created_parent_proofs_and_poisoned_pinning,
+                retains_leaf_retention_and_initial_inspection_failures,
+                retains_leaf_authority_and_restriction_failures,
+                retains_leaf_reinspection_and_close_on_exec_failures,
+                verifies_descriptor_and_leaf_identity_refusals,
+                refuses_non_directory_roots_and_invalid_leaf_metadata,
+            ];
+            let assertion_count = assertions.len();
+            assert!(rotation < assertion_count);
+            assertions.rotate_left(rotation);
+            for assertion in assertions {
+                assertion();
+            }
         }
 
         #[test]
@@ -9969,6 +10002,17 @@ mod tests {
                     panic!("unexpected generated artifact refusal: {error}");
                 };
                 assert!(matches!(cause, ArtifactCause::NotDirectory { .. }));
+            }
+        }
+
+        mod artifact_executor {
+            mod execute_artifact {
+                use crate::process::tests::artifact_creation;
+
+                #[test]
+                fn preserves_every_filesystem_boundary_refusal() {
+                    artifact_creation::assert_artifact_execution_boundary_refusals(0);
+                }
             }
         }
     }
@@ -17087,6 +17131,25 @@ mod proptests {
                         }
                     );
                     prop_assert!(is_not_directory);
+                }
+            }
+        }
+
+        mod artifact_executor {
+            mod execute_artifact {
+                use crate::process::tests::artifact_creation;
+                use core::ops::Range;
+                use proptest::prelude::*;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig::with_cases(8))]
+
+                    #[test]
+                    fn preserves_every_filesystem_boundary_refusal_under_reordering(
+                        rotation in Range::<usize> { start: 0, end: 13 },
+                    ) {
+                        artifact_creation::assert_artifact_execution_boundary_refusals(rotation);
+                    }
                 }
             }
         }
