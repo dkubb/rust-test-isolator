@@ -6830,6 +6830,92 @@ mod tests {
             }
         }
 
+        mod create_artifact_executor {
+            use crate::model::repository::AbsolutePath;
+            use crate::process::{ArtifactCause, OwnedRootIdentity};
+            use core::sync::atomic::Ordering;
+            use std::fs;
+            use std::os::unix::fs::PermissionsExt as _;
+            use std::path::PathBuf;
+
+            fn capability() -> (tempfile::TempDir, OwnedRootIdentity) {
+                let directory = tempfile::tempdir().expect("the invocation root must exist");
+                fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                    .expect("the invocation root must be owner-only");
+                let path = AbsolutePath::parse(
+                    directory
+                        .path()
+                        .to_str()
+                        .expect("the invocation root path must be UTF-8"),
+                )
+                .expect("the invocation root must be absolute");
+                let capability = OwnedRootIdentity::capture(path)
+                    .expect("the invocation root capability must open");
+                (directory, capability)
+            }
+
+            #[test]
+            fn creates_one_owner_only_child_root() {
+                let (directory, capability) = capability();
+
+                let executor = capability
+                    .create_artifact_executor()
+                    .expect("the configured child root must open");
+
+                let child = PathBuf::from(executor.root.path.to_string());
+                assert!(child.starts_with(directory.path()));
+                assert_eq!(
+                    fs::metadata(child)
+                        .expect("the configured child root must inspect")
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o700
+                );
+            }
+
+            #[test]
+            fn refuses_a_drifted_root_mode() {
+                let (directory, capability) = capability();
+                fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o755))
+                    .expect("the invocation root mode must drift");
+
+                let error = capability
+                    .create_artifact_executor()
+                    .expect_err("the drifted invocation root must refuse");
+
+                assert!(matches!(error, ArtifactCause::WrongMode { .. }));
+            }
+
+            #[test]
+            fn refuses_a_missing_lexical_root() {
+                let (directory, capability) = capability();
+                let removed = directory.path().with_extension("removed");
+                fs::rename(directory.path(), &removed)
+                    .expect("the lexical invocation root must move");
+
+                let error = capability
+                    .create_artifact_executor()
+                    .expect_err("the missing lexical invocation root must refuse");
+                fs::rename(&removed, directory.path())
+                    .expect("the lexical invocation root must restore for cleanup");
+
+                assert!(matches!(error, ArtifactCause::Io { .. }));
+            }
+
+            #[test]
+            fn refuses_an_exhausted_child_sequence() {
+                let (_directory, capability) = capability();
+                capability.next_child.store(u64::MAX, Ordering::Release);
+
+                let error = capability
+                    .create_artifact_executor()
+                    .expect_err("the exhausted child sequence must refuse");
+
+                assert!(matches!(error, ArtifactCause::Io { .. }));
+            }
+        }
+
         #[test]
         fn classifies_root_inspection_refusal() {
             let inspection = root_inspection_cause(Errno::BADF);
@@ -16400,6 +16486,55 @@ mod proptests {
                         };
                         prop_assert_eq!(capture_outcome(captured), expected);
                     }
+                }
+            }
+        }
+
+        #[expect(
+            clippy::expect_used,
+            reason = "property setup must panic rather than discard an invalid filesystem fixture"
+        )]
+        mod create_artifact_executor {
+            use crate::model::repository::AbsolutePath;
+            use crate::process::OwnedRootIdentity;
+            use alloc::collections::BTreeSet;
+            use core::iter::repeat_with;
+            use core::ops::Range;
+            use proptest::prelude::*;
+            use std::fs;
+            use std::os::unix::fs::PermissionsExt as _;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn allocates_every_generated_child_sequence(
+                    name in "[a-z][a-z0-9]{0,15}",
+                    count in Range::<u8> { start: 1, end: 9 },
+                ) {
+                    let parent = tempfile::tempdir().expect("the fixture parent must exist");
+                    let path = parent.path().join(name);
+                    fs::create_dir_all(&path).expect("the generated root must exist");
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+                        .expect("the generated root must be owner-only");
+                    let absolute = AbsolutePath::parse(
+                        path.to_str().expect("the generated root path must be UTF-8"),
+                    )
+                    .expect("the generated root must be absolute");
+                    let capability = OwnedRootIdentity::capture(absolute)
+                        .expect("the generated root capability must open");
+
+                    let roots = repeat_with(|| {
+                            capability
+                                .create_artifact_executor()
+                                .map(|executor| executor.root.path.to_string())
+                        })
+                        .take(usize::from(count))
+                        .collect::<Result<Vec<_>, _>>()
+                        .expect("the bounded child sequence must allocate");
+
+                    prop_assert_eq!(roots.len(), usize::from(count));
+                    prop_assert_eq!(roots.iter().collect::<BTreeSet<_>>().len(), roots.len());
                 }
             }
         }
