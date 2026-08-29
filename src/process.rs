@@ -6831,11 +6831,16 @@ mod tests {
         }
 
         #[test]
-        fn classifies_inspection_refusals() {
+        fn classifies_root_inspection_refusal() {
             let inspection = root_inspection_cause(Errno::BADF);
-            let retention = root_retention_inspection(Errno::BADF);
 
             assert!(matches!(inspection, ArtifactCause::Io { .. }));
+        }
+
+        #[test]
+        fn classifies_root_retention_inspection_refusal() {
+            let retention = root_retention_inspection(Errno::BADF);
+
             assert!(matches!(
                 retention,
                 OwnedRootRetentionError::Inspection { .. }
