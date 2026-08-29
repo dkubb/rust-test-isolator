@@ -9646,6 +9646,69 @@ mod tests {
     }
 
     #[cfg(unix)]
+    mod process_artifact_executor {
+        mod new {
+            use crate::model::repository::AbsolutePath;
+            use crate::process::{ArtifactCause, Errno, ProcessArtifactExecutor};
+            use core::num::NonZeroU64;
+            use std::fs;
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+            use std::path::Path;
+
+            #[test]
+            fn classifies_every_root_shape() {
+                let parent = tempfile::tempdir().expect("the fixture parent must exist");
+                let missing = parent.path().join("missing");
+                let file = parent.path().join("file");
+                fs::File::create(&file).expect("the file root must exist");
+                let wide = parent.path().join("wide");
+                fs::create_dir_all(&wide).expect("the wide root must exist");
+                fs::set_permissions(&wide, fs::Permissions::from_mode(0o755))
+                    .expect("the wide root mode must be set");
+                let linked = parent.path().join("linked");
+                symlink(&wide, &linked).expect("the linked root must exist");
+                let owned = parent.path().join("owned");
+                fs::create_dir_all(&owned).expect("the owned root must exist");
+                fs::set_permissions(&owned, fs::Permissions::from_mode(0o700))
+                    .expect("the owned root mode must be set");
+                let limit = NonZeroU64::new(64).expect("the limit must be non-zero");
+                let absolute = |path: &Path| {
+                    AbsolutePath::parse(path.to_str().expect("the root path must be UTF-8"))
+                        .expect("the root path must be absolute")
+                };
+
+                let [
+                    missing_result,
+                    file_result,
+                    wide_result,
+                    linked_result,
+                    owned_result,
+                ] = [&missing, &file, &wide, &linked, &owned]
+                    .map(|path| ProcessArtifactExecutor::new(absolute(path), limit).map(|_| ()));
+
+                assert_eq!(
+                    missing_result,
+                    Err(ArtifactCause::Io {
+                        operation: "open artifact root",
+                        detail: Errno::NOENT.to_string(),
+                    })
+                );
+                assert_eq!(file_result, Err(ArtifactCause::NotDirectory { path: file }));
+                assert_eq!(
+                    wide_result,
+                    Err(ArtifactCause::WrongMode {
+                        path: wide,
+                        expected: 0o700,
+                        actual: 0o755,
+                    })
+                );
+                assert_eq!(linked_result, Err(ArtifactCause::Symlink { path: linked }));
+                assert_eq!(owned_result, Ok(()));
+            }
+        }
+    }
+
+    #[cfg(unix)]
     #[expect(
         clippy::shadow_unrelated,
         reason = "the refusal matrix uses independent exact filesystem scenarios"
@@ -16535,6 +16598,76 @@ mod proptests {
 
                     prop_assert_eq!(roots.len(), usize::from(count));
                     prop_assert_eq!(roots.iter().collect::<BTreeSet<_>>().len(), roots.len());
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    mod process_artifact_executor {
+        #[expect(
+            clippy::expect_used,
+            reason = "property setup must panic rather than discard an invalid filesystem fixture"
+        )]
+        mod new {
+            use crate::model::repository::AbsolutePath;
+            use crate::process::{ArtifactCause, Errno, ProcessArtifactExecutor};
+            use core::num::NonZeroU64;
+            use proptest::prelude::*;
+            use std::fs;
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+            use std::path::Path;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn classifies_every_generated_root_shape(name in "[a-z][a-z0-9]{0,15}") {
+                    let parent = tempfile::tempdir().expect("the fixture parent must exist");
+                    let target = parent.path().join("target");
+                    fs::create_dir_all(&target).expect("the symlink target must exist");
+                    fs::set_permissions(&target, fs::Permissions::from_mode(0o700))
+                        .expect("the symlink target must be owner-only");
+                    let missing = parent.path().join(format!("{name}-missing"));
+                    let file = parent.path().join(format!("{name}-file"));
+                    fs::File::create(&file).expect("the generated file root must exist");
+                    let wide = parent.path().join(format!("{name}-wide"));
+                    fs::create_dir_all(&wide).expect("the generated wide root must exist");
+                    fs::set_permissions(&wide, fs::Permissions::from_mode(0o755))
+                        .expect("the generated wide root mode must be set");
+                    let linked = parent.path().join(format!("{name}-linked"));
+                    symlink(&target, &linked).expect("the generated symlink root must exist");
+                    let owned = parent.path().join(format!("{name}-owned"));
+                    fs::create_dir_all(&owned).expect("the generated owned root must exist");
+                    fs::set_permissions(&owned, fs::Permissions::from_mode(0o700))
+                        .expect("the generated owned root mode must be set");
+                    let limit = NonZeroU64::new(64).expect("the limit must be non-zero");
+                    let absolute = |path: &Path| {
+                        AbsolutePath::parse(
+                            path.to_str().expect("the generated root path must be UTF-8"),
+                        )
+                        .expect("the generated root must be absolute")
+                    };
+                    let expected = [
+                        Err(ArtifactCause::Io {
+                            operation: "open artifact root",
+                            detail: Errno::NOENT.to_string(),
+                        }),
+                        Err(ArtifactCause::NotDirectory { path: file.clone() }),
+                        Err(ArtifactCause::WrongMode {
+                            path: wide.clone(),
+                            expected: 0o700,
+                            actual: 0o755,
+                        }),
+                        Err(ArtifactCause::Symlink { path: linked.clone() }),
+                        Ok(()),
+                    ];
+
+                    let actual = [&missing, &file, &wide, &linked, &owned].map(|path| {
+                        ProcessArtifactExecutor::new(absolute(path), limit).map(|_| ())
+                    });
+
+                    prop_assert_eq!(actual, expected);
                 }
             }
         }
