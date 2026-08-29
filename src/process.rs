@@ -6914,6 +6914,11 @@ mod tests {
 
                 assert!(matches!(error, ArtifactCause::Io { .. }));
             }
+
+            #[test]
+            fn classifies_every_created_root_setup_refusal() {
+                super::super::artifact_creation::assert_created_root_setup_refusals(0);
+            }
         }
 
         #[test]
@@ -7047,7 +7052,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    mod artifact_creation {
+    pub(in crate::process) mod artifact_creation {
         use super::request;
         use crate::model::repository::{AbsolutePath, MAX_PATH_BYTES, RepositoryPath};
         use crate::process::{
@@ -7270,9 +7275,8 @@ mod tests {
             assert!(!reopened.owns(bound.stdout()));
         }
 
-        #[test]
-        fn classifies_every_created_root_setup_refusal() {
-            let cases = [
+        pub(in crate::process) fn assert_created_root_setup_refusals(rotation: usize) {
+            let mut cases = [
                 (CreatedRootScenario::Flags, "must be close-on-exec"),
                 (
                     CreatedRootScenario::InspectBefore,
@@ -7297,6 +7301,9 @@ mod tests {
                     "changed filesystem identity",
                 ),
             ];
+            let case_count = cases.len();
+            assert!(rotation < case_count);
+            cases.rotate_left(rotation);
 
             for (scenario, expected) in cases {
                 let error = created_root_result(scenario)
@@ -16762,7 +16769,7 @@ mod proptests {
         )]
         mod create_artifact_executor {
             use crate::model::repository::AbsolutePath;
-            use crate::process::OwnedRootIdentity;
+            use crate::process::{OwnedRootIdentity, tests::artifact_creation};
             use alloc::collections::BTreeSet;
             use core::iter::repeat_with;
             use core::ops::Range;
@@ -16801,6 +16808,13 @@ mod proptests {
 
                     prop_assert_eq!(roots.len(), usize::from(count));
                     prop_assert_eq!(roots.iter().collect::<BTreeSet<_>>().len(), roots.len());
+                }
+
+                #[test]
+                fn preserves_every_created_root_refusal_under_reordering(
+                    rotation in Range::<usize> { start: 0, end: 8 },
+                ) {
+                    artifact_creation::assert_created_root_setup_refusals(rotation);
                 }
             }
         }
