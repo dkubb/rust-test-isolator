@@ -9751,12 +9751,17 @@ mod tests {
             use crate::model::repository::{AbsolutePath, RepositoryPath};
             use crate::process::{
                 ArtifactCause, ChildRequest, Error, OwnedRootIdentity, ProcessArtifactExecutor,
-                StdoutCapture,
+                StdoutCapture, tests::generated_artifact_execution,
             };
             use core::num::NonZeroU64;
             use std::fs;
             use std::os::unix::fs::PermissionsExt as _;
             use std::path::PathBuf;
+
+            #[test]
+            fn preserves_every_generated_artifact_boundary_refusal() {
+                generated_artifact_execution::assert_generated_artifact_boundary_refusals(0);
+            }
 
             #[test]
             fn executes_one_leaf_below_a_child_created_parent() {
@@ -10022,7 +10027,7 @@ mod tests {
         clippy::shadow_unrelated,
         reason = "the refusal matrix uses independent exact filesystem scenarios"
     )]
-    mod generated_artifact_execution {
+    pub(in crate::process) mod generated_artifact_execution {
         use super::request;
         use crate::failure::FailureClass;
         use crate::model::repository::{AbsolutePath, RepositoryPath};
@@ -10526,7 +10531,6 @@ mod tests {
             ));
         }
 
-        #[test]
         fn refuses_a_missing_completed_child_parent() {
             let (_directory, _root, executor) = executor(128);
             let output = executor.root.bind(
@@ -10846,7 +10850,6 @@ mod tests {
             );
         }
 
-        #[test]
         #[expect(
             clippy::significant_drop_tightening,
             reason = "the open probes intentionally retain generated-parent authority"
@@ -12015,7 +12018,6 @@ mod tests {
             assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
         }
 
-        #[test]
         fn refuses_a_child_generated_leaf_symlink_without_following_it() {
             let (directory, _root, executor) = executor(64);
             let outside = tempfile::NamedTempFile::new().expect("the outside sentinel must exist");
@@ -12051,7 +12053,6 @@ mod tests {
             assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
         }
 
-        #[test]
         fn refuses_a_nonregular_generated_leaf_with_reaped_evidence() {
             let (directory, _root, executor) = executor(64);
             let generated = generated_request(
@@ -12081,7 +12082,6 @@ mod tests {
             assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
         }
 
-        #[test]
         fn refuses_a_hard_linked_generated_leaf() {
             let (directory, _root, executor) = executor(64);
             let generated = generated_request(
@@ -12112,7 +12112,6 @@ mod tests {
             assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
         }
 
-        #[test]
         fn refuses_a_generated_leaf_with_a_wider_mode() {
             let (directory, _root, executor) = executor(64);
             let generated = generated_request(
@@ -12140,7 +12139,6 @@ mod tests {
             assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
         }
 
-        #[test]
         fn retains_reaped_evidence_when_the_generated_leaf_is_missing() {
             let (directory, _root, executor) = executor(64);
             let generated = generated_request(
@@ -12218,7 +12216,6 @@ mod tests {
             assert_eq!(executor.budget.used.load(Ordering::Acquire), 4);
         }
 
-        #[test]
         fn refuses_the_first_byte_beyond_the_local_limit_without_charge() {
             let (directory, _root, executor) = executor(8);
             let generated = generated_request(
@@ -12273,7 +12270,6 @@ mod tests {
             assert_eq!(executor.budget.used.load(Ordering::Acquire), 6);
         }
 
-        #[test]
         fn refuses_an_aggregate_crossing_without_mutating_prior_charge() {
             let (directory, _root, executor) = executor(6);
             let first = generated_request(
@@ -12309,7 +12305,6 @@ mod tests {
             assert_eq!(executor.budget.used.load(Ordering::Acquire), 4);
         }
 
-        #[test]
         #[expect(
             clippy::significant_drop_tightening,
             reason = "the drift seam intentionally retains its setup guard through finalization"
@@ -12361,7 +12356,6 @@ mod tests {
             assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
         }
 
-        #[test]
         #[expect(
             clippy::significant_drop_tightening,
             reason = "the drift seam intentionally retains its setup guard through finalization"
@@ -12413,6 +12407,29 @@ mod tests {
                 }
             );
             assert_eq!(executor.budget.used.load(Ordering::Acquire), 0);
+        }
+
+        pub(in crate::process) fn assert_generated_artifact_boundary_refusals(rotation: usize) {
+            let mut assertions: [fn(); 12] = [
+                refuses_a_missing_completed_child_parent,
+                retains_generated_leaf_open_operation_refusals,
+                refuses_a_child_generated_leaf_symlink_without_following_it,
+                refuses_a_nonregular_generated_leaf_with_reaped_evidence,
+                refuses_a_hard_linked_generated_leaf,
+                refuses_a_generated_leaf_with_a_wider_mode,
+                retains_reaped_evidence_when_the_generated_leaf_is_missing,
+                refuses_the_first_byte_beyond_the_local_limit_without_charge,
+                refuses_an_aggregate_crossing_without_mutating_prior_charge,
+                refunds_after_every_generated_finalization_operation_refusal,
+                refunds_a_reservation_when_size_drifts_between_checks,
+                refunds_a_reservation_when_the_retained_descriptor_is_substituted,
+            ];
+            let assertion_count = assertions.len();
+            assert!(rotation < assertion_count);
+            assertions.rotate_left(rotation);
+            for assertion in assertions {
+                assertion();
+            }
         }
 
         #[test]
@@ -16942,9 +16959,10 @@ mod proptests {
             use crate::model::repository::{AbsolutePath, RepositoryPath};
             use crate::process::{
                 ArtifactCause, ChildRequest, Error, OwnedRootIdentity, ProcessArtifactExecutor,
-                StdoutCapture,
+                StdoutCapture, tests::generated_artifact_execution,
             };
             use core::num::NonZeroU64;
+            use core::ops::Range;
             use proptest::prelude::*;
             use std::fs;
             use std::io::Read as _;
@@ -16952,6 +16970,15 @@ mod proptests {
 
             proptest! {
                 #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn preserves_every_generated_artifact_boundary_refusal_under_reordering(
+                    rotation in Range::<usize> { start: 0, end: 12 },
+                ) {
+                    generated_artifact_execution::assert_generated_artifact_boundary_refusals(
+                        rotation,
+                    );
+                }
 
                 #[test]
                 fn preserves_every_generated_payload(payload in "[a-z0-9]{1,32}") {
