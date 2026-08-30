@@ -109,11 +109,11 @@ pub(crate) fn wait_for_process_identity(
 
 /// The exact owner-only mode of an artifact directory.
 #[cfg(unix)]
-const ARTIFACT_DIRECTORY_MODE: u16 = 0o700;
+const ARTIFACT_DIRECTORY_MODE: Mode = Mode::RWXU;
 
 /// The exact owner-only mode of an artifact file.
 #[cfg(unix)]
-const ARTIFACT_FILE_MODE: u16 = 0o600;
+const ARTIFACT_FILE_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
 
 /// The deterministic prefix of one configured child's complete-output root.
 #[cfg(unix)]
@@ -925,7 +925,7 @@ impl OwnedRootIdentity {
                     .map(|stat| (directory, stat))
             })
             .and_then(|(directory, stat)| {
-                verify_directory(&display, &stat, u32::from(ARTIFACT_DIRECTORY_MODE))
+                verify_directory(&display, &stat, artifact_mode_bits(ARTIFACT_DIRECTORY_MODE))
                     .map(|()| (directory, stat))
             })
             .map(|(directory, stat)| Self {
@@ -1005,12 +1005,7 @@ impl OwnedRootIdentity {
         let name = format!("{CONFIGURED_ARTIFACT_ROOT_PREFIX}{index}");
         let path = compose(&self.path, &name)?;
         let display = PathBuf::from(path.to_string());
-        mkdirat(
-            &self.directory,
-            &name,
-            Mode::from_raw_mode(ARTIFACT_DIRECTORY_MODE),
-        )
-        .map_err(|source| {
+        mkdirat(&self.directory, &name, ARTIFACT_DIRECTORY_MODE).map_err(|source| {
             component_open_cause(
                 self.directory.as_fd(),
                 &name,
@@ -1055,7 +1050,7 @@ impl OwnedRootIdentity {
         if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink {
             return Err(ArtifactCause::Symlink { path });
         }
-        verify_directory(&path, &stat, u32::from(ARTIFACT_DIRECTORY_MODE))?;
+        verify_directory(&path, &stat, artifact_mode_bits(ARTIFACT_DIRECTORY_MODE))?;
         if artifact_identity(&stat) == self.identity {
             Ok(())
         } else {
@@ -1281,10 +1276,13 @@ impl OwnedArtifactRoot {
             return Err(ArtifactCause::IdentityChanged { path: display });
         }
         verify_directory_owner(&display, &before)?;
-        restrict(&directory, Mode::from_raw_mode(ARTIFACT_DIRECTORY_MODE))
-            .map_err(configured_root_restriction_cause)?;
+        restrict(&directory, ARTIFACT_DIRECTORY_MODE).map_err(configured_root_restriction_cause)?;
         let after = inspect_after(&directory).map_err(configured_root_reinspection_cause)?;
-        verify_directory(&display, &after, u32::from(ARTIFACT_DIRECTORY_MODE))?;
+        verify_directory(
+            &display,
+            &after,
+            artifact_mode_bits(ARTIFACT_DIRECTORY_MODE),
+        )?;
         if artifact_identity(&after) != expected_identity {
             return Err(ArtifactCause::IdentityChanged { path: display });
         }
@@ -1329,7 +1327,7 @@ impl OwnedArtifactRoot {
             operation: "inspect artifact root",
             detail: source.to_string(),
         })?;
-        verify_directory(&display, &stat, u32::from(ARTIFACT_DIRECTORY_MODE))?;
+        verify_directory(&display, &stat, artifact_mode_bits(ARTIFACT_DIRECTORY_MODE))?;
         let identity = artifact_identity(&stat);
         Ok(Self {
             path,
@@ -1930,7 +1928,7 @@ impl<'root> PreparedArtifactParent<'root> {
         verify_directory(
             &self.display_parent,
             &stat,
-            u32::from(ARTIFACT_DIRECTORY_MODE),
+            artifact_mode_bits(ARTIFACT_DIRECTORY_MODE),
         )?;
         self.root.pin_parent(
             &self.relative_parent,
@@ -2105,11 +2103,7 @@ impl<'root> PreparedArtifactParent<'root> {
         self.revalidate_authorities()?;
         let (rollback_parent, parent_identity, parent_display) =
             self.retain_current_parent_with(retain)?;
-        let created = match create(
-            self.current_parent(),
-            segment,
-            Mode::from_raw_mode(ARTIFACT_DIRECTORY_MODE),
-        ) {
+        let created = match create(self.current_parent(), segment, ARTIFACT_DIRECTORY_MODE) {
             Ok(()) => {
                 self.created.push(CreatedArtifactEntry {
                     parent: rollback_parent,
@@ -2193,12 +2187,10 @@ impl<'root> PreparedArtifactParent<'root> {
                 });
             }
             self.revalidate_authorities()?;
-            restrict(&descriptor, Mode::from_raw_mode(ARTIFACT_DIRECTORY_MODE)).map_err(
-                |source| ArtifactCause::Io {
-                    operation: "restrict artifact parent",
-                    detail: source.to_string(),
-                },
-            )?;
+            restrict(&descriptor, ARTIFACT_DIRECTORY_MODE).map_err(|source| ArtifactCause::Io {
+                operation: "restrict artifact parent",
+                detail: source.to_string(),
+            })?;
         } else {
             self.root.pin_parent(
                 &self.relative_parent,
@@ -2215,7 +2207,7 @@ impl<'root> PreparedArtifactParent<'root> {
         verify_directory(
             &self.display_parent,
             &after,
-            u32::from(ARTIFACT_DIRECTORY_MODE),
+            artifact_mode_bits(ARTIFACT_DIRECTORY_MODE),
         )?;
         if artifact_identity(&after) != identity {
             return Err(ArtifactCause::IdentityChanged {
@@ -2284,12 +2276,7 @@ impl<'root> PreparedArtifactParent<'root> {
                 Ok(parent) => parent,
                 Err(primary) => return Err(self.rollback(primary)),
             };
-        let descriptor = match openat(
-            self.current_parent(),
-            &leaf,
-            flags,
-            Mode::from_raw_mode(ARTIFACT_FILE_MODE),
-        ) {
+        let descriptor = match openat(self.current_parent(), &leaf, flags, ARTIFACT_FILE_MODE) {
             Ok(descriptor) => descriptor,
             Err(source) => {
                 let primary = component_open_cause(
@@ -2330,7 +2317,7 @@ impl<'root> PreparedArtifactParent<'root> {
         if let Err(primary) = self.revalidate_authorities() {
             return Err(self.rollback(primary));
         }
-        if let Err(source) = restrict(&descriptor, Mode::from_raw_mode(ARTIFACT_FILE_MODE)) {
+        if let Err(source) = restrict(&descriptor, ARTIFACT_FILE_MODE) {
             return Err(self.rollback(ArtifactCause::Io {
                 operation: "restrict artifact leaf",
                 detail: source.to_string(),
@@ -2594,8 +2581,28 @@ fn artifact_identity(stat: &Stat) -> ArtifactIdentity {
 
 /// The permission bits from one descriptor snapshot.
 #[cfg(unix)]
+#[expect(
+    clippy::expect_used,
+    reason = "rustix exposes Unix RawMode as u16 or u32, both of which fit u32"
+)]
+fn artifact_mode_bits(mode: Mode) -> u32 {
+    u32::try_from(u128::from(mode.as_raw_mode())).expect("Unix mode bits must fit u32")
+}
+
+/// The permission bits from one descriptor snapshot.
+#[cfg(unix)]
 fn artifact_mode(stat: &Stat) -> u32 {
-    u32::from(Mode::from_raw_mode(stat.st_mode).as_raw_mode())
+    artifact_mode_bits(Mode::from_raw_mode(stat.st_mode))
+}
+
+/// The link count from one descriptor snapshot.
+#[cfg(unix)]
+#[expect(
+    clippy::expect_used,
+    reason = "rustix exposes Unix link counts as u32 or u64, both of which fit u64"
+)]
+fn artifact_link_count(stat: &Stat) -> u64 {
+    u64::try_from(u128::from(stat.st_nlink)).expect("Unix link counts must fit u64")
 }
 
 /// The filesystem kind named by one descriptor snapshot.
@@ -2668,7 +2675,7 @@ fn verify_directory_capability_with_inspection(
         operation: "reinspect artifact directory capability",
         detail: source.to_string(),
     })?;
-    verify_directory(path, &stat, u32::from(ARTIFACT_DIRECTORY_MODE))?;
+    verify_directory(path, &stat, artifact_mode_bits(ARTIFACT_DIRECTORY_MODE))?;
     if artifact_identity(&stat) == expected_identity {
         Ok(())
     } else {
@@ -2693,8 +2700,12 @@ fn verify_leaf(
         });
     }
     verify_owner(path, stat.st_uid, geteuid().as_raw())?;
-    verify_mode(path, artifact_mode(stat), u32::from(ARTIFACT_FILE_MODE))?;
-    verify_link_count(path, u64::from(stat.st_nlink), 1)?;
+    verify_mode(
+        path,
+        artifact_mode(stat),
+        artifact_mode_bits(ARTIFACT_FILE_MODE),
+    )?;
+    verify_link_count(path, artifact_link_count(stat), 1)?;
     if artifact_identity(stat) != expected_identity {
         return Err(ArtifactCause::IdentityChanged {
             path: path.to_path_buf(),
@@ -6883,11 +6894,11 @@ mod tests {
             ArtifactIdentity, ArtifactParentOpening, ArtifactRollbackRefusal,
             CONFIGURED_ARTIFACT_LIMIT_BYTES, CONFIGURED_ARTIFACT_ROOT_PREFIX, CreatedArtifactEntry,
             OwnedArtifactRoot, OwnedRootIdentity, ParentCapability, PreparedArtifactParent,
-            ProcessArtifactExecutor, artifact_identity, artifact_kind, component_open_cause,
-            configured_artifact_path, push_rollback_refusal, root_open_cause, verify_cloexec,
-            verify_cloexec_with_inspection, verify_directory, verify_directory_capability,
-            verify_directory_capability_with_inspection, verify_leaf, verify_link_count,
-            verify_owner,
+            ProcessArtifactExecutor, artifact_identity, artifact_kind, artifact_mode_bits,
+            component_open_cause, configured_artifact_path, push_rollback_refusal, root_open_cause,
+            verify_cloexec, verify_cloexec_with_inspection, verify_directory,
+            verify_directory_capability, verify_directory_capability_with_inspection, verify_leaf,
+            verify_link_count, verify_owner,
         };
         use alloc::sync::Arc;
         use core::num::NonZeroU64;
@@ -7073,7 +7084,8 @@ mod tests {
             assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
             assert_eq!(
                 metadata.dev(),
-                u64::try_from(root_stat.st_dev).expect("the device number must fit u64")
+                u64::try_from(i128::from(root_stat.st_dev))
+                    .expect("the device number must fit u64")
             );
             assert_eq!(metadata.ino(), root_stat.st_ino);
             assert!(
@@ -7401,7 +7413,7 @@ mod tests {
                 error,
                 ArtifactCause::WrongMode {
                     path: directory.path().to_path_buf(),
-                    expected: u32::from(ARTIFACT_DIRECTORY_MODE),
+                    expected: artifact_mode_bits(ARTIFACT_DIRECTORY_MODE),
                     actual: 0o755,
                 }
             );
@@ -7482,7 +7494,7 @@ mod tests {
                 wrong_mode_error,
                 ArtifactCause::WrongMode {
                     path: wrong_mode,
-                    expected: u32::from(ARTIFACT_DIRECTORY_MODE),
+                    expected: artifact_mode_bits(ARTIFACT_DIRECTORY_MODE),
                     actual: 0o755,
                 }
             );
@@ -7533,7 +7545,7 @@ mod tests {
                     .permissions()
                     .mode()
                     & 0o777,
-                u32::from(ARTIFACT_DIRECTORY_MODE)
+                artifact_mode_bits(ARTIFACT_DIRECTORY_MODE)
             );
             assert_eq!(
                 file.metadata()
@@ -7541,7 +7553,7 @@ mod tests {
                     .permissions()
                     .mode()
                     & 0o777,
-                u32::from(ARTIFACT_FILE_MODE)
+                artifact_mode_bits(ARTIFACT_FILE_MODE)
             );
             assert!(
                 fcntl_getfd(&file)
@@ -7780,7 +7792,7 @@ mod tests {
                 error,
                 ArtifactCause::WrongMode {
                     path: directory.path().to_path_buf(),
-                    expected: u32::from(ARTIFACT_DIRECTORY_MODE),
+                    expected: artifact_mode_bits(ARTIFACT_DIRECTORY_MODE),
                     actual: 0o755,
                 }
             );
@@ -7801,7 +7813,7 @@ mod tests {
                 error,
                 ArtifactCause::WrongMode {
                     path: directory.path().to_path_buf(),
-                    expected: u32::from(ARTIFACT_DIRECTORY_MODE),
+                    expected: artifact_mode_bits(ARTIFACT_DIRECTORY_MODE),
                     actual: 0o755,
                 }
             );
@@ -7919,7 +7931,7 @@ mod tests {
                 error,
                 ArtifactCause::WrongMode {
                     path: parent,
-                    expected: u32::from(ARTIFACT_DIRECTORY_MODE),
+                    expected: artifact_mode_bits(ARTIFACT_DIRECTORY_MODE),
                     actual: 0o755,
                 }
             );
@@ -8118,10 +8130,7 @@ mod tests {
             drop(prepared);
 
             assert!(flags.contains(FdFlags::CLOEXEC));
-            assert_eq!(
-                Mode::from_raw_mode(ARTIFACT_DIRECTORY_MODE).as_raw_mode(),
-                ARTIFACT_DIRECTORY_MODE
-            );
+            assert_eq!(artifact_mode_bits(ARTIFACT_DIRECTORY_MODE), 0o700);
         }
 
         #[test]
