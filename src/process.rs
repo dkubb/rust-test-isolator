@@ -7313,6 +7313,8 @@ mod tests {
                     "{error} must contain {expected:?}"
                 );
             }
+
+            refuses_missing_replaced_or_linked_lexical_invocation_roots();
         }
 
         #[test]
@@ -7595,8 +7597,7 @@ mod tests {
             );
         }
 
-        #[test]
-        fn refuses_missing_or_replaced_lexical_invocation_roots() {
+        fn refuses_missing_replaced_or_linked_lexical_invocation_roots() {
             let parent = tempfile::tempdir().expect("the fixture parent must exist");
             let missing = parent.path().join("missing");
             let retained_missing = parent.path().join("retained-missing");
@@ -7647,6 +7648,22 @@ mod tests {
                 .create_artifact_executor()
                 .expect_err("a wrong-mode lexical replacement must refuse");
 
+            let linked = parent.path().join("linked");
+            let retained_linked = parent.path().join("retained-linked");
+            fs::create_dir_all(&linked).expect("the linked fixture root must exist initially");
+            fs::set_permissions(&linked, fs::Permissions::from_mode(0o700))
+                .expect("the linked fixture root must be owner-only");
+            let linked_capability = OwnedRootIdentity::capture(absolute(&linked))
+                .expect("the linked fixture capability must open");
+            fs::rename(&linked, &retained_linked)
+                .expect("the original linked fixture must move out of place");
+            symlink(&retained_linked, &linked)
+                .expect("the lexical replacement must be a symbolic link");
+
+            let linked_error = linked_capability
+                .create_artifact_executor()
+                .expect_err("a symbolic-link lexical replacement must refuse");
+
             assert!(matches!(
                 missing_error,
                 ArtifactCause::Io {
@@ -7666,6 +7683,7 @@ mod tests {
                     actual: 0o755,
                 }
             );
+            assert_eq!(linked_error, ArtifactCause::Symlink { path: linked });
         }
 
         #[test]
@@ -8349,7 +8367,6 @@ mod tests {
             );
         }
 
-        #[test]
         fn retains_injected_root_and_descriptor_inspection_failures() {
             let (directory, root) = root();
             let path = absolute(directory.path());
@@ -9055,12 +9072,13 @@ mod tests {
         }
 
         pub(in crate::process) fn assert_artifact_execution_boundary_refusals(rotation: usize) {
-            let mut assertions: [fn(); 13] = [
+            let mut assertions: [fn(); 14] = [
                 creates_one_owner_only_leaf_beneath_owner_only_parents,
                 refuses_an_existing_leaf_without_changing_it,
                 refuses_an_unledgered_existing_parent_without_changing_its_mode,
                 refuses_prepared_parent_mode_drift_before_leaf_creation,
                 rolls_back_setup_when_the_created_leaf_gains_an_extra_link,
+                retains_injected_root_and_descriptor_inspection_failures,
                 retains_parent_descriptor_verification_failures,
                 retains_created_parent_transition_and_operation_failures,
                 refuses_changed_created_parent_proofs_and_poisoned_pinning,
@@ -10316,7 +10334,6 @@ mod tests {
             ));
         }
 
-        #[test]
         fn refuses_delegated_parent_revalidation_and_open_operations() {
             let (directory, _root, executor) = executor(128);
             let output = executor.root.bind(
@@ -10401,7 +10418,6 @@ mod tests {
             assert!(matches!(mode_error, ArtifactCause::WrongMode { .. }));
         }
 
-        #[test]
         #[expect(
             clippy::too_many_lines,
             reason = "one ordered refusal matrix shares a single descriptor-authority fixture"
@@ -12410,8 +12426,10 @@ mod tests {
         }
 
         pub(in crate::process) fn assert_generated_artifact_boundary_refusals(rotation: usize) {
-            let mut assertions: [fn(); 12] = [
+            let mut assertions: [fn(); 14] = [
                 refuses_a_missing_completed_child_parent,
+                refuses_delegated_parent_revalidation_and_open_operations,
+                propagates_delegated_parent_authority_refusals,
                 retains_generated_leaf_open_operation_refusals,
                 refuses_a_child_generated_leaf_symlink_without_following_it,
                 refuses_a_nonregular_generated_leaf_with_reaped_evidence,
@@ -16973,7 +16991,7 @@ mod proptests {
 
                 #[test]
                 fn preserves_every_generated_artifact_boundary_refusal_under_reordering(
-                    rotation in Range::<usize> { start: 0, end: 12 },
+                    rotation in Range::<usize> { start: 0, end: 14 },
                 ) {
                     generated_artifact_execution::assert_generated_artifact_boundary_refusals(
                         rotation,
@@ -17173,7 +17191,7 @@ mod proptests {
 
                     #[test]
                     fn preserves_every_filesystem_boundary_refusal_under_reordering(
-                        rotation in Range::<usize> { start: 0, end: 13 },
+                        rotation in Range::<usize> { start: 0, end: 14 },
                     ) {
                         artifact_creation::assert_artifact_execution_boundary_refusals(rotation);
                     }
