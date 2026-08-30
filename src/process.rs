@@ -6762,17 +6762,79 @@ mod tests {
             (directory, identity)
         }
 
-        #[test]
-        fn classifies_capture_and_inspection_refusals() {
-            let parent = tempfile::tempdir().expect("the fixture parent must exist");
-            let missing = parent.path().join("missing");
+        mod capture {
+            use super::*;
+            use std::os::unix::fs::symlink;
 
-            let capture = OwnedRootIdentity::capture(absolute(&missing))
-                .expect_err("a missing root cannot yield identity authority");
+            #[test]
+            fn refuses_a_missing_root() {
+                let parent = tempfile::tempdir().expect("the fixture parent must exist");
+                let missing = parent.path().join("missing");
+
+                let capture = OwnedRootIdentity::capture(absolute(&missing))
+                    .expect_err("a missing root cannot yield identity authority");
+
+                assert!(matches!(capture, ArtifactCause::Io { .. }));
+            }
+
+            #[test]
+            fn captures_an_owner_only_directory() {
+                let directory = tempfile::tempdir().expect("the root must exist");
+                fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                    .expect("the root must be owner-only");
+                let expected = absolute(directory.path());
+
+                let identity = OwnedRootIdentity::capture(expected.clone())
+                    .expect("the root identity must be captured");
+
+                assert_eq!(identity.path(), &expected);
+            }
+
+            #[test]
+            fn refuses_a_nondirectory_root() {
+                let parent = tempfile::tempdir().expect("the fixture parent must exist");
+                let file = parent.path().join("file");
+                fs::File::create(&file).expect("the file root must exist");
+
+                let error = OwnedRootIdentity::capture(absolute(&file))
+                    .expect_err("a file cannot yield identity authority");
+
+                assert!(matches!(error, ArtifactCause::NotDirectory { .. }));
+            }
+
+            #[test]
+            fn refuses_a_symbolic_link_root() {
+                let parent = tempfile::tempdir().expect("the fixture parent must exist");
+                let link = parent.path().join("link");
+                symlink(parent.path(), &link).expect("the symbolic-link root must exist");
+                let expected = link.clone();
+
+                let error = OwnedRootIdentity::capture(absolute(&link))
+                    .expect_err("a symbolic link cannot yield identity authority");
+
+                assert_eq!(error, ArtifactCause::Symlink { path: expected });
+            }
+
+            #[test]
+            fn refuses_a_wide_root() {
+                let parent = tempfile::tempdir().expect("the fixture parent must exist");
+                let wide = parent.path().join("wide");
+                fs::create_dir_all(&wide).expect("the wide root must exist");
+                fs::set_permissions(&wide, fs::Permissions::from_mode(0o755))
+                    .expect("the wide root mode must be set");
+
+                let error = OwnedRootIdentity::capture(absolute(&wide))
+                    .expect_err("a wide root cannot yield identity authority");
+
+                assert!(matches!(error, ArtifactCause::WrongMode { .. }));
+            }
+        }
+
+        #[test]
+        fn classifies_inspection_refusals() {
             let inspection = root_inspection_cause(Errno::BADF);
             let retention = root_retention_inspection(Errno::BADF);
 
-            assert!(matches!(capture, ArtifactCause::Io { .. }));
             assert!(matches!(inspection, ArtifactCause::Io { .. }));
             assert!(matches!(
                 retention,
@@ -6845,6 +6907,25 @@ mod tests {
                 replacement_identity.revalidate(),
                 Err(OwnedRootRetentionError::Replaced)
             );
+        }
+    }
+
+    #[cfg(not(unix))]
+    mod owned_root_identity {
+        mod capture {
+            use crate::model::repository::AbsolutePath;
+            use crate::process::OwnedRootIdentity;
+
+            #[test]
+            fn retains_the_exact_portable_marker_path() {
+                let expected = AbsolutePath::parse("/owned/root")
+                    .expect("the portable root path must be absolute");
+
+                let identity = OwnedRootIdentity::capture(expected.clone())
+                    .expect("the portable root marker must be captured");
+
+                assert_eq!(identity.path(), &expected);
+            }
         }
     }
 
@@ -16202,6 +16283,152 @@ mod tests {
                 result.observation.stdout().retained().len() <= MAX_CAPTURE_BYTES,
                 "the bound always holds"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::inline_modules,
+    reason = "property contracts stay inline with the production function they verify"
+)]
+mod proptests {
+    #[cfg(unix)]
+    mod owned_root_identity {
+        #[expect(
+            clippy::expect_used,
+            reason = "property setup must panic rather than discard an invalid filesystem fixture"
+        )]
+        mod capture {
+            use crate::model::repository::AbsolutePath;
+            use crate::process::{ArtifactCause, OwnedRootIdentity};
+            use proptest::prelude::*;
+            use std::fs;
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            #[derive(Clone, Copy)]
+            enum RootShape {
+                Missing,
+                NotDirectory,
+                WrongMode,
+                OwnerOnlyDirectory,
+                Symlink,
+            }
+
+            impl RootShape {
+                const ALL: [Self; 5] = [
+                    Self::Missing,
+                    Self::NotDirectory,
+                    Self::WrongMode,
+                    Self::OwnerOnlyDirectory,
+                    Self::Symlink,
+                ];
+            }
+
+            #[derive(Debug, PartialEq, Eq)]
+            enum CaptureOutcome {
+                Io,
+                NotDirectory,
+                WrongMode,
+                Captured(AbsolutePath),
+                Symlink,
+                Unexpected(ArtifactCause),
+            }
+
+            fn capture_outcome(
+                captured: Result<OwnedRootIdentity, ArtifactCause>,
+            ) -> CaptureOutcome {
+                match captured {
+                    Err(ArtifactCause::Io { .. }) => CaptureOutcome::Io,
+                    Err(ArtifactCause::NotDirectory { .. }) => CaptureOutcome::NotDirectory,
+                    Err(ArtifactCause::WrongMode { .. }) => CaptureOutcome::WrongMode,
+                    Ok(identity) => CaptureOutcome::Captured(identity.path().clone()),
+                    Err(ArtifactCause::Symlink { .. }) => CaptureOutcome::Symlink,
+                    Err(error) => CaptureOutcome::Unexpected(error),
+                }
+            }
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn classifies_every_generated_root_shape(name in "[a-z][a-z0-9]{0,15}") {
+                    let parent = tempfile::tempdir().expect("the fixture parent must exist");
+                    for (index, shape) in RootShape::ALL.into_iter().enumerate() {
+                        let path = parent.path().join(format!("{name}-{index}"));
+                        match shape {
+                            RootShape::NotDirectory => {
+                                fs::File::create(&path)
+                                    .expect("the generated file root must exist");
+                            }
+                            RootShape::WrongMode => {
+                                fs::create_dir_all(&path).expect("the generated root must exist");
+                                fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                                    .expect("the generated root mode must be set");
+                            }
+                            RootShape::OwnerOnlyDirectory => {
+                                fs::create_dir_all(&path).expect("the generated root must exist");
+                                fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+                                    .expect("the generated root mode must be set");
+                            }
+                            RootShape::Symlink => {
+                                symlink(parent.path(), &path)
+                                    .expect("the generated symbolic-link root must exist");
+                            }
+                            RootShape::Missing => {}
+                        }
+                        let absolute = AbsolutePath::parse(
+                            path.to_str().expect("the generated root path must be UTF-8"),
+                        )
+                        .expect("the generated root must be absolute");
+
+                        let captured = OwnedRootIdentity::capture(absolute.clone());
+
+                        let expected = match shape {
+                            RootShape::Missing => CaptureOutcome::Io,
+                            RootShape::NotDirectory => CaptureOutcome::NotDirectory,
+                            RootShape::WrongMode => CaptureOutcome::WrongMode,
+                            RootShape::OwnerOnlyDirectory => {
+                                CaptureOutcome::Captured(absolute)
+                            }
+                            RootShape::Symlink => CaptureOutcome::Symlink,
+                        };
+                        prop_assert_eq!(capture_outcome(captured), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    mod owned_root_identity {
+        #[expect(
+            clippy::expect_used,
+            reason = "generated canonical paths are a property-test fixture invariant"
+        )]
+        mod capture {
+            use crate::model::repository::AbsolutePath;
+            use crate::process::OwnedRootIdentity;
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn preserves_every_generated_canonical_path(
+                    leaf in "[a-z][a-z0-9]{0,15}"
+                ) {
+                    let expected = AbsolutePath::parse(&format!("/owned/{leaf}"))
+                        .expect("the generated portable root path must be absolute");
+
+                    let captured = OwnedRootIdentity::capture(expected.clone());
+
+                    prop_assert_eq!(
+                        captured.map(|identity| identity.path().clone()),
+                        Ok(expected)
+                    );
+                }
+            }
         }
     }
 }
