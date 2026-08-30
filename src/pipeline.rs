@@ -3009,14 +3009,14 @@ fn before_report_listing_with(
 }
 
 /// Projects one mutation-listing phase into the taskless wire vocabulary.
-fn listing_presentation(kind: mutation_adapter::ListingKind) -> evidence::ListingKindPresentation {
+const fn listing_presentation(
+    kind: mutation_adapter::ListingKind,
+) -> evidence::ListingKindPresentation {
     match kind {
         mutation_adapter::ListingKind::Initial => evidence::ListingKindPresentation::Initial,
         mutation_adapter::ListingKind::Global => evidence::ListingKindPresentation::Global,
         mutation_adapter::ListingKind::Target { index } => {
-            evidence::ListingKindPresentation::Target {
-                index: u64::from(index),
-            }
+            evidence::ListingKindPresentation::Target { index }
         }
     }
 }
@@ -10347,16 +10347,28 @@ fn main() {
         return;
     }
     if arguments.iter().any(|argument| argument == "--list") {
-        fs::OpenOptions::new()
+        let mut ledger = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
             .open(".cargo/listing-runs")
-            .expect("the listing ledger must open")
+            .expect("the listing ledger must open");
+        ledger
             .write_all(b"run\n")
             .expect("the listing ledger must be writable");
+        drop(ledger);
+        let run = fs::read_to_string(".cargo/listing-runs")
+            .expect("the listing ledger must be readable")
+            .lines()
+            .count();
+        let numbered = format!(".cargo/listing-{run}.json");
+        let listing = if Path::new(&numbered).exists() {
+            numbered.as_str()
+        } else {
+            ".cargo/listing.json"
+        };
         io::stdout()
-            .write_all(&fs::read(".cargo/listing.json").expect("the listing must be readable"))
+            .write_all(&fs::read(listing).expect("the listing must be readable"))
             .expect("the listing must be writable");
         return;
     }
@@ -11007,6 +11019,11 @@ fn main() {
 
         #[test]
         fn projects_each_listing_kind_and_cancellation_cause() {
+            let target_index = u64::from(u32::MAX)
+                .checked_add(1)
+                .expect("the first unbounded target index must fit u64");
+            let target_listing_json =
+                format!(r#""listing":{{"kind":"target","target_index":{target_index}}}"#);
             let cases = [
                 (
                     ListingKind::Initial,
@@ -11021,10 +11038,12 @@ fn main() {
                     "\"listing\":{\"kind\":\"global\"}",
                 ),
                 (
-                    ListingKind::Target { index: 2 },
+                    ListingKind::Target {
+                        index: target_index,
+                    },
                     ListingCancellationCause::Poisoned,
                     "\"cause\":\"poisoned\"",
-                    "\"listing\":{\"kind\":\"target\",\"target_index\":2}",
+                    target_listing_json.as_str(),
                 ),
             ];
 
@@ -13912,7 +13931,10 @@ fn main() {
 
         /// Runs one real fixture with a stable test-runtime toolchain even
         /// when the enclosing compiler is the pinned coverage nightly.
-        pub(super) fn run(request: &Request, directory: &Path) -> Result<Report, Error> {
+        pub(in crate::pipeline) fn run(
+            request: &Request,
+            directory: &Path,
+        ) -> Result<Report, Error> {
             if env::var("RUSTUP_TOOLCHAIN")
                 .is_ok_and(|toolchain| toolchain.starts_with("nightly-2026-06-01"))
             {
@@ -14785,6 +14807,51 @@ fn main() {
 
         #[cfg(unix)]
         #[test]
+        fn presents_initial_listing_refusal_through_public_mutation() {
+            let (repo, expected) = listing_failure_witness(1);
+
+            let result = run(&mutation_request(), repo.path());
+
+            let error = result.expect_err("the initial listing must refuse");
+            let report = error
+                .terminal_report()
+                .expect("the initial listing refusal must retain terminal evidence");
+
+            assert!(report.events.contains(expected), "{}", report.events);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn presents_global_listing_refusal_through_public_mutation() {
+            let (repo, expected) = listing_failure_witness(2);
+
+            let result = run(&mutation_request(), repo.path());
+
+            let error = result.expect_err("the global listing must refuse");
+            let report = error
+                .terminal_report()
+                .expect("the global listing refusal must retain terminal evidence");
+
+            assert!(report.events.contains(expected), "{}", report.events);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn presents_target_listing_refusal_through_public_mutation() {
+            let (repo, expected) = listing_failure_witness(3);
+
+            let result = run(&mutation_request(), repo.path());
+
+            let error = result.expect_err("the target listing must refuse");
+            let report = error
+                .terminal_report()
+                .expect("the target listing refusal must retain terminal evidence");
+
+            assert!(report.events.contains(expected), "{}", report.events);
+        }
+
+        #[cfg(unix)]
+        #[test]
         fn runs_zero_input_mutation_without_a_property_task() {
             let repo = zero_input_mutation_witness();
             write(
@@ -15214,13 +15281,42 @@ fn main() {
 
         /// The mutation-mode request used by the public wiring witness.
         #[cfg(unix)]
-        fn mutation_request() -> Request {
+        pub(in crate::pipeline) fn mutation_request() -> Request {
+            mutation_request_with_jobs(2)
+        }
+
+        /// Arranges one mutation-mode request with the generated job limit.
+        #[cfg(unix)]
+        pub(in crate::pipeline) fn mutation_request_with_jobs(jobs: usize) -> Request {
             Request {
                 mode: Mode::Mutation,
-                jobs: JobLimit::new(NonZeroUsize::new(2).expect("two mutation jobs must be valid"))
-                    .expect("two mutation jobs must fit the scheduler"),
+                jobs: JobLimit::new(
+                    NonZeroUsize::new(jobs).expect("the mutation jobs must be non-zero"),
+                )
+                .expect("the mutation jobs must fit the scheduler"),
                 ..request()
             }
+        }
+
+        /// Arranges one public mutation whose selected listing phase is
+        /// malformed.
+        #[cfg(unix)]
+        pub(in crate::pipeline) fn listing_failure_witness(phase: u8) -> (Repo, &'static str) {
+            const EXPECTED: [&str; 3] = [
+                "\"listing\":{\"kind\":\"initial\"}",
+                "\"listing\":{\"kind\":\"global\"}",
+                "\"listing\":{\"kind\":\"target\",\"target_index\":0}",
+            ];
+            let expected = phase
+                .checked_sub(1)
+                .and_then(|index| EXPECTED.get(usize::from(index)))
+                .copied()
+                .expect("the listing phase must be between one and three");
+            let repo = mutation_witness();
+            write(&repo, &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE));
+            repo.write_file(&format!(".cargo/listing-{phase}.json"), "{")
+                .expect("the malformed listing must be writable");
+            (repo, expected)
         }
 
         #[test]
@@ -18060,6 +18156,10 @@ mod proptests {
         use crate::failure::ExitStatus;
         use crate::model::selection::{Error as SelectionError, MAX_FUNCTION_QUERY_BYTES};
         use crate::model::task::JobLimit;
+        #[cfg(unix)]
+        use crate::pipeline::tests::run::{
+            listing_failure_witness, mutation_request_with_jobs, run as stable_run,
+        };
         use crate::pipeline::tests::{
             property_function_runs, property_run, run::exercise_private_render_contract,
             run::property_contract_scenario_matrix,
@@ -18078,6 +18178,10 @@ mod proptests {
         const MAX_JOBS: u8 = 2;
         const MIN_REPEATS: u8 = 1;
         const MAX_REPEATS: u8 = 5;
+        #[cfg(unix)]
+        const MIN_MUTATION_JOBS: usize = 1;
+        #[cfg(unix)]
+        const MAX_MUTATION_JOBS: usize = 2;
 
         fn request(functions: Vec<String>) -> Request {
             Request {
@@ -18229,6 +18333,59 @@ mod proptests {
                 );
             }
 
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(1))]
+
+            #[test]
+            fn presents_initial_listing_refusal_for_generated_job_limits(
+                jobs in MIN_MUTATION_JOBS..=MAX_MUTATION_JOBS,
+            ) {
+                let (repo, expected) = listing_failure_witness(1);
+
+                let result = stable_run(&mutation_request_with_jobs(jobs), repo.path());
+
+                let error = result.expect_err("the generated initial listing must refuse");
+                let report = error
+                    .terminal_report()
+                    .expect("the initial listing refusal must retain terminal evidence");
+
+                prop_assert!(report.events.contains(expected), "{}", report.events);
+            }
+
+            #[test]
+            fn presents_global_listing_refusal_for_generated_job_limits(
+                jobs in MIN_MUTATION_JOBS..=MAX_MUTATION_JOBS,
+            ) {
+                let (repo, expected) = listing_failure_witness(2);
+
+                let result = stable_run(&mutation_request_with_jobs(jobs), repo.path());
+
+                let error = result.expect_err("the generated global listing must refuse");
+                let report = error
+                    .terminal_report()
+                    .expect("the global listing refusal must retain terminal evidence");
+
+                prop_assert!(report.events.contains(expected), "{}", report.events);
+            }
+
+            #[test]
+            fn presents_target_listing_refusal_for_generated_job_limits(
+                jobs in MIN_MUTATION_JOBS..=MAX_MUTATION_JOBS,
+            ) {
+                let (repo, expected) = listing_failure_witness(3);
+
+                let result = stable_run(&mutation_request_with_jobs(jobs), repo.path());
+
+                let error = result.expect_err("the generated target listing must refuse");
+                let report = error
+                    .terminal_report()
+                    .expect("the target listing refusal must retain terminal evidence");
+
+                prop_assert!(report.events.contains(expected), "{}", report.events);
+            }
         }
 
         proptest! {

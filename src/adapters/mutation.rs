@@ -2204,18 +2204,10 @@ pub fn attribute(
 pub(crate) enum ListingKind {
     Initial,
     Global,
-    Target { index: u32 },
+    Target { index: u64 },
 }
 
 impl ListingKind {
-    /// Narrows a machine-sized target position before any side effect.
-    fn target(index: usize) -> Result<Self, Error> {
-        let narrowed = u32::try_from(index).map_err(|source| Error::ArtifactPath {
-            detail: format!("target listing index {index} is invalid: {source}"),
-        })?;
-        Ok(Self::Target { index: narrowed })
-    }
-
     /// Projects one closed kind into its canonical relative path.
     fn relative(self) -> Result<RepositoryPath, Error> {
         let path = match self {
@@ -2567,7 +2559,7 @@ fn prove_targets_with_cancellation(
         }
     }
     let mut proven = Vec::with_capacity(targets.len());
-    for (target_index, target) in targets.iter().enumerate() {
+    for (target_index, target) in (0..).zip(targets) {
         let intended = source
             .attributed()
             .candidates()
@@ -2607,8 +2599,10 @@ fn prove_targets_with_cancellation(
             environment: Vec::new(),
             stdout_capture: StdoutCapture::Diagnostic,
         };
-        let proof = ListingKind::target(target_index)
-            .and_then(|kind| acquire_cancellable(executor, child, kind, cancellation))?;
+        let listing_kind = ListingKind::Target {
+            index: target_index,
+        };
+        let proof = acquire_cancellable(executor, child, listing_kind, cancellation)?;
         let projected = proof
             .candidates()
             .iter()
@@ -4441,23 +4435,6 @@ mod tests {
             );
         }
 
-        #[cfg(target_pointer_width = "64")]
-        #[test]
-        fn refuses_an_unrepresentable_target_index_before_request_or_spawn() {
-            let index = usize::try_from(u64::from(u32::MAX) + 1)
-                .expect("the refused index must fit this target");
-            let executor = Fake::new(JSON);
-
-            let result = super::super::ListingKind::target(index);
-
-            assert!(matches!(
-                result,
-                Err(MutationError::ArtifactPath { detail })
-                    if detail.contains("target listing index 4294967296 is invalid")
-            ));
-            assert!(executor.requests.borrow().is_empty());
-        }
-
         #[test]
         fn refuses_reusing_the_same_create_new_listing_path() {
             let executor = Fake::new(JSON);
@@ -4635,13 +4612,28 @@ mod tests {
 
         #[test]
         fn retains_parse_refusals_for_every_completed_listing_phase() {
+            let target_index = u64::from(u32::MAX)
+                .checked_add(1)
+                .expect("the first unbounded target index must fit u64");
+            let target_path = format!("mutation/listings/target-{target_index}.json");
             let cases = [
-                super::super::ListingKind::Initial,
-                super::super::ListingKind::Global,
-                super::super::ListingKind::Target { index: 7 },
+                (
+                    super::super::ListingKind::Initial,
+                    "mutation/listings/initial.json",
+                ),
+                (
+                    super::super::ListingKind::Global,
+                    "mutation/listings/global.json",
+                ),
+                (
+                    super::super::ListingKind::Target {
+                        index: target_index,
+                    },
+                    target_path.as_str(),
+                ),
             ];
 
-            for kind in cases {
+            for (kind, expected_path) in cases {
                 let executor = Fake::new("{");
                 let expected = child();
                 let error = super::super::acquire(&executor, expected.clone(), kind)
@@ -4652,6 +4644,10 @@ mod tests {
 
                 assert_eq!(failure.kind(), kind);
                 assert_eq!(failure.request().child(), &expected);
+                assert_eq!(
+                    failure.request().stdout().relative().to_string(),
+                    expected_path
+                );
                 assert_eq!(failure.result().stdout().total_bytes(), 1);
                 assert!(matches!(failure.source(), MutationError::Parse { .. }));
             }
