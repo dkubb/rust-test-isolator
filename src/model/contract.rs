@@ -619,6 +619,23 @@ impl<Class: ClassTag> ContractPrefix<Class> {
         }
     }
 
+    /// Projects this exact current namespace into the frozen legacy
+    /// contract-prefix carrier.
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::single_call_fn,
+        reason = "legacy scope and evidence preflight share this typed projection boundary"
+    )]
+    pub(crate) fn legacy_projection(&self) -> LegacyContractPrefix<Class> {
+        LegacyContractPrefix {
+            module_path: self.module_path.clone(),
+            owner_path: self.legacy_owner_path.clone(),
+            contract: self.contract.clone(),
+            class: PhantomData,
+        }
+    }
+
     /// Whether this namespace is equal to or a structural ancestor of
     /// another namespace in the same module and class.
     #[inline]
@@ -688,6 +705,36 @@ impl<Class: ClassTag> fmt::Display for ContractPrefix<Class> {
             write!(f, "::{suffix}")?;
         }
         Ok(())
+    }
+}
+
+/// One contract prefix after frozen legacy owner projection.
+///
+/// This carrier cannot accidentally retain a current-only suffix or
+/// substitute a current owner path for the legacy owner path.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct LegacyContractPrefix<Class: ClassTag> {
+    /// The source module the contract's tests live in.
+    module_path: ModulePath,
+    /// The owner namespace frozen schemas retain.
+    owner_path: Vec<Identifier>,
+    /// The public contract's function name.
+    contract: Identifier,
+    /// The class this prefix belongs to.
+    class: PhantomData<Class>,
+}
+
+impl<Class: ClassTag> fmt::Display for LegacyContractPrefix<Class> {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.module_path.is_root() {
+            write!(f, "{}::", self.module_path)?;
+        }
+        write!(f, "{}", Class::CLASS.module_name())?;
+        for owner in &self.owner_path {
+            write!(f, "::{owner}")?;
+        }
+        write!(f, "::{}", self.contract)
     }
 }
 
@@ -812,17 +859,7 @@ impl<Class: ClassTag> ContractSet<Class> {
         let projected = self
             .prefixes
             .iter()
-            .map(|prefix| {
-                let owner_path = prefix.legacy_owner_path.clone();
-                ContractPrefix::<Class> {
-                    module_path: prefix.module_path.clone(),
-                    owner_path: owner_path.clone(),
-                    suffix_path: Vec::new(),
-                    legacy_owner_path: owner_path,
-                    contract: prefix.contract.clone(),
-                    class: PhantomData,
-                }
-            })
+            .map(ContractPrefix::legacy_projection)
             .collect::<BTreeSet<_>>();
         rendered_scope(&projected)
     }
@@ -856,13 +893,13 @@ impl<Class: ClassTag> ContractSet<Class> {
 }
 
 /// The rendered list of one contract scope's prefixes.
-fn rendered_scope<Class>(scope: &BTreeSet<ContractPrefix<Class>>) -> String
+fn rendered_scope<Prefix>(scope: &BTreeSet<Prefix>) -> String
 where
-    Class: ClassTag,
+    Prefix: Ord + fmt::Display,
 {
     scope
         .iter()
-        .map(ContractPrefix::to_string)
+        .map(ToString::to_string)
         .collect::<Vec<String>>()
         .join(", ")
 }
@@ -1639,6 +1676,30 @@ mod tests {
                 }
             }
         }
+
+        /// The private `ContractPrefix::legacy_projection` carrier boundary.
+        mod legacy_projection {
+            use super::super::key;
+            use crate::model::contract::{ContractPrefix, Unit};
+            use crate::model::function::{Owner, TraitPath, TypePath};
+
+            #[test]
+            fn projects_the_frozen_owner_without_the_current_suffix() {
+                let mut function = key("", "from");
+                function.owner = Owner::Trait {
+                    trait_path: TraitPath::parse("From<Alpha>")
+                        .expect("the generic trait path must parse"),
+                    type_path: TypePath::parse("Error")
+                        .expect("the implementing type path must parse"),
+                };
+                let current = ContractPrefix::<Unit>::for_function(&function)
+                    .expect("the current prefix must project");
+
+                let projected = current.legacy_projection();
+
+                assert_eq!(projected.to_string(), "tests::error::from::from");
+            }
+        }
     }
 
     /// The `TestName::parse` contract.
@@ -1778,6 +1839,80 @@ mod tests {
         fn does_not_cover_a_name_that_stops_at_the_class_module() {
             let scope = prefix::<Unit>("model", "try_new");
             assert!(!scope.covers(&test_name("model::tests")));
+        }
+    }
+
+    /// The typed legacy-prefix projection and widening contracts.
+    pub(super) mod legacy_contract_prefix {
+        use super::{RefusingWriter, key};
+        use crate::model::contract::{ContractPrefix, Unit};
+        use crate::model::function::{Owner, TraitPath, TypePath};
+        use core::fmt::{Error as FmtError, Write as _};
+
+        pub(super) fn generic_prefix(argument: &str) -> ContractPrefix<Unit> {
+            let mut function = key("", "from");
+            function.owner = Owner::Trait {
+                trait_path: TraitPath::parse(&format!("From<{argument}>"))
+                    .expect("the generic trait path must parse"),
+                type_path: TypePath::parse("Error").expect("the implementing type path must parse"),
+            };
+            ContractPrefix::for_function(&function).expect("the generic trait prefix must project")
+        }
+
+        #[test]
+        fn projects_only_the_frozen_owner_and_contract_components() {
+            let current = generic_prefix("Alpha");
+
+            let projected = current.legacy_projection();
+
+            assert_eq!(current.to_string(), "tests::error::from::alpha");
+            assert_eq!(projected.to_string(), "tests::error::from::from");
+        }
+
+        #[test]
+        fn refuses_each_fallible_legacy_prefix_write() {
+            let mut nested_function = key("model", "from");
+            nested_function.owner = Owner::Trait {
+                trait_path: TraitPath::parse("From<Alpha>")
+                    .expect("the generic trait path must parse"),
+                type_path: TypePath::parse("Error").expect("the implementing type path must parse"),
+            };
+            let nested = ContractPrefix::<Unit>::for_function(&nested_function)
+                .expect("the nested prefix must project")
+                .legacy_projection();
+            let root = generic_prefix("Alpha").legacy_projection();
+
+            for (prefix, accepted) in [(&nested, 0), (&root, 0), (&root, 1)] {
+                let mut sink = RefusingWriter { accepted };
+                assert_eq!(write!(sink, "{prefix}"), Err(FmtError));
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::RefusingWriter;
+                    use crate::model::function::ModulePath;
+                    use core::fmt::{self, Write as _};
+
+                    #[test]
+                    fn renders_every_component_and_propagates_each_write_refusal() {
+                        let root_current = super::super::super::generic_prefix("Alpha");
+                        let root = root_current.legacy_projection();
+                        let mut nested_current = root_current;
+                        nested_current.module_path =
+                            ModulePath::parse("model").expect("the nested module must parse");
+                        let nested = nested_current.legacy_projection();
+
+                        assert_eq!(root.to_string(), "tests::error::from::from");
+                        assert_eq!(nested.to_string(), "model::tests::error::from::from");
+                        for accepted in 0..5 {
+                            let mut sink = RefusingWriter { accepted };
+                            assert_eq!(write!(sink, "{nested}"), Err(fmt::Error));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2085,6 +2220,41 @@ mod tests {
     reason = "generated values and fixed fixture identities must satisfy their constructors"
 )]
 mod proptests {
+    use crate::model::contract::{ContractPrefix, Unit};
+    use crate::model::function::{
+        CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+        TargetName, TraitPath, TypePath,
+    };
+
+    #[expect(
+        clippy::single_call_fn,
+        reason = "the projection atom has one generic fixture caller before widening adds more"
+    )]
+    fn legacy_prefix(owner: Owner, name: &str) -> ContractPrefix<Unit> {
+        let function = FunctionKey {
+            target: CargoTarget {
+                package: PackageName::parse("witness").expect("the package must parse"),
+                name: TargetName::parse("witness").expect("the target must parse"),
+                kind: TargetKind::Library,
+            },
+            module_path: ModulePath::default(),
+            owner,
+            name: Identifier::parse(name).expect("the function name must parse"),
+        };
+        ContractPrefix::for_function(&function).expect("the contract prefix must project")
+    }
+
+    fn legacy_generic_prefix(argument: &str) -> ContractPrefix<Unit> {
+        legacy_prefix(
+            Owner::Trait {
+                trait_path: TraitPath::parse(&format!("From<{argument}>"))
+                    .expect("the generated trait path must parse"),
+                type_path: TypePath::parse("Error").expect("the implementing type path must parse"),
+            },
+            "from",
+        )
+    }
+
     /// Properties of `ContractPrefix::for_function`.
     mod contract_prefix {
         mod new {
@@ -2568,6 +2738,84 @@ mod proptests {
                             prop_assert_eq!(failures.first(), Some(&true));
                             prop_assert!(generic_failures.iter().any(|failed| *failed));
                             prop_assert!(root_failure);
+                        }
+                    }
+                }
+            }
+        }
+
+        mod legacy_projection {
+            use proptest::prelude::{ProptestConfig, prop_assert_eq, proptest};
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(16))]
+
+                #[test]
+                fn projects_every_bounded_generic_owner_to_the_frozen_prefix(
+                    argument in "[A-Z][A-Za-z0-9_]{0,7}",
+                ) {
+                    let projected = super::super::legacy_generic_prefix(&argument)
+                        .legacy_projection();
+
+                    prop_assert_eq!(projected.to_string(), "tests::error::from::from");
+                }
+            }
+        }
+    }
+
+    mod legacy_contract_prefix {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::function::ModulePath;
+                    use core::fmt::{self, Write as _};
+                    use proptest::prelude::{
+                        ProptestConfig, prop_assert, prop_assert_eq, proptest,
+                    };
+
+                    struct RefusingWriter {
+                        accepted: usize,
+                    }
+
+                    #[expect(
+                        clippy::missing_trait_methods,
+                        reason = "the provided defaults for the remaining methods route through write_str"
+                    )]
+                    impl fmt::Write for RefusingWriter {
+                        fn write_str(&mut self, _text: &str) -> fmt::Result {
+                            let Some(remaining) = self.accepted.checked_sub(1) else {
+                                return Err(fmt::Error);
+                            };
+                            self.accepted = remaining;
+                            Ok(())
+                        }
+                    }
+
+                    proptest! {
+                        #![proptest_config(ProptestConfig::with_cases(16))]
+
+                        #[test]
+                        fn renders_every_bounded_frozen_projection(
+                            argument in "[A-Z][A-Za-z0-9_]{0,7}",
+                        ) {
+                            let root_current =
+                                super::super::super::super::legacy_generic_prefix(&argument);
+                            let projected = root_current.legacy_projection();
+                            let mut nested_current = root_current;
+                            nested_current.module_path = ModulePath::parse("model")
+                                .expect("the nested module must parse");
+                            let nested = nested_current.legacy_projection();
+                            let all_writes_refused = (0..5).all(|accepted| {
+                                let mut sink = RefusingWriter { accepted };
+                                write!(sink, "{nested}") == Err(fmt::Error)
+                            });
+
+                            prop_assert_eq!(projected.to_string(), "tests::error::from::from");
+                            prop_assert_eq!(
+                                nested.to_string(),
+                                "model::tests::error::from::from"
+                            );
+                            prop_assert!(all_writes_refused);
                         }
                     }
                 }
