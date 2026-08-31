@@ -1218,7 +1218,9 @@ mod tests {
         /// The `ContractPrefix::for_function` contract.
         mod for_function {
             use super::super::{key, module_path};
-            use crate::model::contract::{ContractPrefix, Error, MAX_NAME_COMPONENTS, Unit};
+            use crate::model::contract::{
+                ContractPrefix, Error, MAX_NAME_COMPONENTS, Property, Unit,
+            };
             use crate::model::function::{Error as FunctionError, Owner, TraitPath, TypePath};
 
             #[test]
@@ -1278,6 +1280,39 @@ mod tests {
                     prefix.to_string(),
                     "adapters::coverage::tests::error::from::process::error::from"
                 );
+            }
+
+            #[test]
+            fn projects_nested_generic_trait_arguments_in_recursive_preorder() {
+                let cases = [
+                    (
+                        "TryFrom<Dag<NestedWorkflow<T>>>",
+                        "workflow::tests::workflow::try_from::dag::nested_workflow::t::try_from",
+                    ),
+                    (
+                        "TryFrom<RawWorkflow<T>>",
+                        "workflow::tests::workflow::try_from::raw_workflow::t::try_from",
+                    ),
+                ];
+
+                for (trait_path, expected) in cases {
+                    let mut function = key("workflow", "try_from");
+                    function.owner = Owner::Trait {
+                        trait_path: TraitPath::parse(trait_path)
+                            .expect("the nested trait path must parse"),
+                        type_path: TypePath::parse("Workflow")
+                            .expect("the implementing type path must parse"),
+                    };
+
+                    let unit = ContractPrefix::<Unit>::for_function(&function)
+                        .expect("the nested generic unit owner must project");
+                    let property = ContractPrefix::<Property>::for_function(&function)
+                        .expect("the nested generic property owner must project");
+                    let expected_property = expected.replacen("::tests::", "::proptests::", 1);
+
+                    assert_eq!(unit.to_string(), expected);
+                    assert_eq!(property.to_string(), expected_property);
+                }
             }
 
             #[test]

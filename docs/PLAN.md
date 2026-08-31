@@ -54,6 +54,7 @@ subject or a passing unit test.
 | 10 | Delivered | Exact zero-candidate mutation projections produce explicit schema-V10 `not_applicable/no_generated_mutants` evidence, retain one task per applicable contract class, start no mutation child, and remain distinct from both `empty_selection` and mutation success. |
 | 11 | In progress | The owner-qualified mechanism, generic trait-argument identity, and equal/ancestor collision preflight are implemented. The migration ledger records all 128 mandatory prefixes and 412 legacy leaves as preserved; final exact aggregate self-dogfood of the Stage 11 mechanism, complete exact own-tree evidence for every Rust-affecting commit retained in the Stage 11 range, and an independent completeness audit remain. |
 | 12 | Delivered | Legacy evidence composition proves task-identity projection is injective and refuses the complete document before emission when distinct current generic owners collapse under schemas V1 through V10. |
+| 13 | Delivered | Nested generic trait arguments are retained as a bounded recursive nominal forest in source discovery, canonical function queries, owner-qualified contracts, and V11 evidence; legacy projection remains fail closed. |
 
 Delivery checkpoint: on 2026-08-19, `just ci` passed from clean `main` at
 `19b3231`. The metadata-only rewrap at `275364e` retained the exact gated tree
@@ -1089,6 +1090,46 @@ Acceptance:
 This stage changes neither trait parsing nor the supported owner domain. The
 separate nested-generic trait-owner stage depends on this refusal so expanding
 the V11 identity domain cannot make legacy evidence silently lossy.
+
+## Stage 13: Retain Nested Generic Trait Owners
+
+Goal: identify public trait methods whose trait arguments contain nested
+nominal generic paths without substituting caller or private-helper credit.
+
+Status: Delivered.
+
+Acceptance:
+
+- the supported trait-argument grammar is an ordered recursive nominal forest
+  whose generic arguments attach only to each path's final segment;
+- model parsing consumes one aggregate 16-node budget before each retained
+  child allocation, while source projection validates the complete forest into
+  a typed carrier before rendering that bounded carrier without further
+  refusal states;
+- source discovery, `FunctionQuery`, `FunctionKey`, contract projection, task
+  identity, run identity, and every V11 structured owner coordinate retain the
+  exact recursive owner;
+- `<TryFrom<Dag<NestedWorkflow<T>>> for Workflow>::try_from` maps to
+  `tests::workflow::try_from::dag::nested_workflow::t::try_from`, and
+  `<TryFrom<RawWorkflow<T>> for Workflow>::try_from` maps to
+  `tests::workflow::try_from::raw_workflow::t::try_from`, with property
+  contracts mirrored below `proptests`;
+- lifetime, syntactically explicit const, associated-constraint,
+  parenthesized, qualified-self, reference, tuple and other non-path arguments,
+  plus generics on non-final path segments, remain explicitly non-targeting;
+- parser-only discovery treats a bare single-segment argument whose spelling
+  matches an impl const parameter or a const item declared in the current or an
+  enclosing inline module as non-targeting namespace ambiguity, even when a
+  same-spelled type exists and rustc would resolve that program to the type;
+- other bare paths inhabit the nominal source grammar without claiming that
+  parser-only discovery resolved their semantic namespace;
+- recursive structures that flatten to the same contract prefix refuse during
+  collision preflight before inventory or execution;
+- V1 through V10 erase the entire recursive forest only after proving the
+  projected task set injective, so a collision refuses the whole document;
+  and
+- exact owner-qualified unit/property witnesses, full repository gates, and
+  default, coverage, and mutation self-dogfood pass on the committed tree.
 
 ## Deferred Work
 

@@ -572,6 +572,41 @@ mod tests {
         }
 
         #[test]
+        fn refuses_distinct_recursive_trait_structures_that_flatten_to_one_prefix() {
+            let nested_arguments = key_with(
+                "beta",
+                "from",
+                Owner::Trait {
+                    trait_path: TraitPath::parse("Convert<Outer<Inner>>")
+                        .expect("the nested arguments must parse"),
+                    type_path: TypePath::parse("Error").expect("the type path must parse"),
+                },
+            );
+            let sibling_arguments = key_with(
+                "beta",
+                "from",
+                Owner::Trait {
+                    trait_path: TraitPath::parse("Convert<Outer,Inner>")
+                        .expect("the sibling arguments must parse"),
+                    type_path: TypePath::parse("Error").expect("the type path must parse"),
+                },
+            );
+            let module = [nested_arguments.clone(), sibling_arguments]
+                .map(|key| (key, Visibility::PublicContract, ExplicitInputs::Present));
+
+            let error = preflight(&[public(nested_arguments)], &module)
+                .expect_err("a recursively flattened collision must refuse before execution");
+            let rendering = error.to_string();
+
+            assert!(
+                rendering.contains("tests::error::convert::outer::inner::from")
+                    && rendering.contains("<Convert<Outer<Inner>> for Error>::from")
+                    && rendering.contains("<Convert<Outer,Inner> for Error>::from"),
+                "unexpected collision: {rendering}"
+            );
+        }
+
+        #[test]
         fn names_both_identities_in_an_ancestor_namespace_collision() {
             let free = key_with("beta", "url", Owner::Free);
             let method = key_with(
@@ -1072,8 +1107,8 @@ mod proptests {
         use super::{key, key_with, target};
         use crate::contracts::map::preflight;
         use crate::model::function::{
-            CargoTarget, ExplicitInputs, FunctionKey, ModulePath, Owner, PackageName, TypePath,
-            Visibility,
+            CargoTarget, ExplicitInputs, FunctionKey, ModulePath, Owner, PackageName, TraitPath,
+            TypePath, Visibility,
         };
         use proptest::prelude::{ProptestConfig, any, prop_assert, proptest};
 
@@ -1335,6 +1370,67 @@ mod proptests {
                 prop_assert!(unprojectable.is_err());
                 prop_assert!(ignores_irrelevant.is_ok());
                 prop_assert!(empty.is_ok());
+            }
+
+            #[test]
+            fn recursive_ancestor_collision_refusal_is_order_invariant_for_direct_selection(
+                reverse in any::<bool>(),
+            ) {
+                let recursive = key_with(
+                    "beta",
+                    "from",
+                    Owner::Trait {
+                        trait_path: TraitPath::parse("Convert<Outer<Inner>>")
+                            .expect("the recursive trait must parse"),
+                        type_path: TypePath::parse("Error")
+                            .expect("the implementing type must parse"),
+                    },
+                );
+                let descendant = key_with(
+                    "beta",
+                    "child",
+                    Owner::Trait {
+                        trait_path: TraitPath::parse("From")
+                            .expect("the descendant trait must parse"),
+                        type_path: TypePath::parse("Error::Convert::Outer::Inner")
+                            .expect("the descendant type must parse"),
+                    },
+                );
+                let mut module = vec![
+                    (
+                        recursive.clone(),
+                        Visibility::PublicContract,
+                        ExplicitInputs::Present,
+                    ),
+                    (
+                        descendant,
+                        Visibility::PublicContract,
+                        ExplicitInputs::Present,
+                    ),
+                ];
+                if reverse {
+                    module.reverse();
+                }
+
+                let error = preflight(
+                    &[target(recursive, Visibility::PublicContract)],
+                    &module,
+                )
+                .expect_err("a direct query must retain the recursive ancestor collision");
+                let rendered = error.to_string();
+
+                prop_assert!(rendered.contains(
+                    "tests::error::convert::outer::inner::from"
+                ));
+                prop_assert!(rendered.contains(
+                    "tests::error::convert::outer::inner::from::child"
+                ));
+                prop_assert!(rendered.contains(
+                    "<Convert<Outer<Inner>> for Error>::from"
+                ));
+                prop_assert!(rendered.contains(
+                    "<From for Error::Convert::Outer::Inner>::child"
+                ));
             }
         }
     }

@@ -988,6 +988,7 @@ mod tests {
                 MAX_TRAIT_ARGUMENTS, Visibility,
             };
             use crate::model::repository::RepositoryPath;
+            use crate::source::index::Entry;
             use fixture_harness::source::{
                 ALPHA_IMPL, FREE_FUNCTION, GENERIC_FUNCTION, NESTED_MODULE, SPEAK_IMPL,
                 TEST_MODULE, TYPE_ITEMS,
@@ -1173,6 +1174,34 @@ mod tests {
             }
 
             #[test]
+            fn lifts_each_exact_nested_generic_trait_owner() {
+                let source = "impl<T> TryFrom<Dag<NestedWorkflow<T>>> for Workflow<T> {\n\
+                                  type Error = Error;\n\
+                                  fn try_from(_: Dag<NestedWorkflow<T>>) -> Result<Self, Self::Error> { todo!() }\n\
+                              }\n\
+                              impl<T> TryFrom<RawWorkflow<T>> for Workflow<T> {\n\
+                                  type Error = Error;\n\
+                                  fn try_from(_: RawWorkflow<T>) -> Result<Self, Self::Error> { todo!() }\n\
+                              }\n";
+
+                let index = FileIndex::parse(
+                    source,
+                    RepositoryPath::parse("src/model.rs").expect("the path must parse"),
+                    location(),
+                    &configuration(),
+                )
+                .expect("the nested generic owners must lift");
+
+                assert_eq!(
+                    qualified(&index),
+                    [
+                        "model::<TryFrom<Dag<NestedWorkflow<T>>> for Workflow>::try_from",
+                        "model::<TryFrom<RawWorkflow<T>> for Workflow>::try_from",
+                    ]
+                );
+            }
+
+            #[test]
             fn keeps_a_generic_signature_in_one_owned_span() {
                 let assembly = Assembly::new().with(GENERIC_FUNCTION);
                 let text = assembly.text();
@@ -1221,18 +1250,23 @@ mod tests {
                     &configuration(),
                 )
                 .expect("the excessive generic trait identity must not refuse its file");
-                let excessive = index
+                let unsupported = index
                     .raw()
-                    .functions()
-                    .into_iter()
-                    .find(|function| function.identity.name == "excessive")
-                    .expect("the excessive function must remain in the raw index");
-                let FunctionProjection::Unsupported(unsupported) = index
-                    .projection(excessive)
-                    .expect("the excessive function must retain one projection")
-                else {
-                    panic!("the excessive generic trait identity must not lift");
-                };
+                    .entries()
+                    .iter()
+                    .find_map(|entry| match entry {
+                        Entry::ModuleLevel { description, .. }
+                            if description.contains("trait generic argument count") =>
+                        {
+                            Some(description)
+                        }
+                        Entry::Function(_)
+                        | Entry::TestModule { .. }
+                        | Entry::ModuleIdentity { .. }
+                        | Entry::ModuleLevel { .. }
+                        | Entry::Macro { .. } => None,
+                    })
+                    .expect("the excessive impl must retain its exact bounded refusal");
 
                 assert_eq!(
                     qualified(&index),
@@ -1242,10 +1276,8 @@ mod tests {
                 );
                 assert!(
                     unsupported
-                        .description
                         .contains("trait generic argument count is 17, above the limit of 16"),
-                    "unexpected unsupported description: {}",
-                    unsupported.description
+                    "unexpected unsupported description: {unsupported}"
                 );
             }
 

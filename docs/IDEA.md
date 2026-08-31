@@ -312,15 +312,28 @@ body in its owned source span. A hunk that intersects several functions MUST
 target all of them.
 
 A supported trait owner MUST retain its base trait path and every ordered
-generic argument when each argument is a non-generic type path. Thus
-`impl From<process::Error> for Error` owns the canonical display projection
-`<From<process::Error> for Error>::from`, distinct from the corresponding
-`selection::Error` implementation. References, const arguments, associated
-bindings, parenthesized trait arguments, and nested generic arguments remain
-outside the supported exact identity grammar and are non-targeting. Generic
-arguments on the implementing type remain outside owner identity; otherwise
-identical implementations distinguished only by those arguments still
-collide and refuse as ambiguous.
+generic argument when each argument is a bounded recursive nominal type path.
+Each nominal argument may carry the same argument form only on its final path
+segment. Thus `impl From<process::Error> for Error` owns the canonical display
+projection `<From<process::Error> for Error>::from`, while
+`impl TryFrom<Dag<NestedWorkflow<T>>> for Workflow<T>` owns
+`<TryFrom<Dag<NestedWorkflow<T>>> for Workflow>::try_from`. The recursively
+nested argument forest is bounded to 16 nodes before its model or source
+rendering is allocated. References, lifetimes, syntactically explicit const
+arguments, associated bindings or constraints, parenthesized arguments,
+qualified-self paths, non-path types, and generic arguments on non-final path
+segments remain outside the supported exact identity grammar and are
+non-targeting. Source discovery is parser-only and cannot perform Rust
+type/value namespace resolution. Syn represents a bare const name as a type
+path, so a single-segment argument whose spelling matches either an impl const
+parameter or a const item declared in the current or an enclosing inline module
+is also non-targeting as syntactically ambiguous. This refusal is conservative
+even when a same-spelled type exists and Rust would resolve that particular
+program to the type. Other bare paths inhabit the nominal source grammar; their
+acceptance is a syntax projection, not a claim that parser-only discovery has
+proved their semantic namespace. Generic arguments on the implementing type
+remain outside owner identity; otherwise identical implementations
+distinguished only by those arguments still collide and refuse as ambiguous.
 
 The production current-schema structured owner evidence MUST retain that full
 generic trait identity. Compatibility renderers MUST preserve every published
@@ -432,11 +445,14 @@ Public contracts MUST use this structural namespace grammar, mirrored below
 - a trait-associated function or method uses
   `tests::<type-path>::<trait-path>::<function>::<test-name>`.
 
-When a supported trait path carries generic type-path arguments, each argument
-is inserted after the trait path in source order. For example,
+When a supported trait path carries recursive nominal type-path arguments,
+each argument and its descendants are inserted after the trait path in
+recursive preorder. For example,
 `<From<process::Error> for Error>::from` uses
 `tests::error::from::process::error::from::<test-name>`. Angle brackets,
 commas, spaces, and other non-identifier syntax never become module names.
+`<TryFrom<Dag<NestedWorkflow<T>>> for Workflow>::try_from` therefore uses
+`tests::workflow::try_from::dag::nested_workflow::t::try_from::<test-name>`.
 
 Every component of a type path, trait path, or supported trait argument MUST
 be projected to Rust's snake-case module spelling, while preserving component

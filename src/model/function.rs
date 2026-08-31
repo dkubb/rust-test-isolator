@@ -369,61 +369,180 @@ impl fmt::Display for TypePath {
     }
 }
 
-/// One trait path with zero or more non-generic type-path arguments.
+/// One nominal path whose generic arguments attach only to its final segment.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct NominalPath {
+    /// The path before its final segment's generic arguments.
+    path: TypePath,
+    /// The recursively nested nominal arguments in source order.
+    arguments: Vec<Self>,
+}
+
+impl NominalPath {
+    /// Parses one nominal path while consuming the shared argument budget.
+    fn parse(text: &str, argument_count: &mut usize) -> Result<Self, Error> {
+        let (path_text, optional_arguments) = nominal_path_parts(text)?;
+        let path = TypePath::parse(path_text)?;
+        let mut arguments = Vec::new();
+        if let Some(raw_arguments) = optional_arguments {
+            let mut cursor = Some(raw_arguments);
+            while let Some(next_argument) = next_nominal_argument(&mut cursor)? {
+                let length = argument_count.wrapping_add(1);
+                if length > MAX_TRAIT_ARGUMENTS {
+                    return Err(Error::TooLong {
+                        domain: "trait generic argument count",
+                        limit: MAX_TRAIT_ARGUMENTS,
+                        length,
+                    });
+                }
+                *argument_count = length;
+                arguments.push(Self::parse(next_argument, argument_count)?);
+            }
+        }
+        Ok(Self { path, arguments })
+    }
+
+    /// Appends this node's identifier components in recursive preorder.
+    fn append_segments<'path>(&'path self, segments: &mut Vec<&'path Identifier>) {
+        segments.extend(self.path.segments());
+        for argument in &self.arguments {
+            argument.append_segments(segments);
+        }
+    }
+}
+
+/// Splits one canonical nominal path into its base and raw argument text.
+fn nominal_path_parts(text: &str) -> Result<(&str, Option<&str>), Error> {
+    let Some((path_text, raw_arguments)) = text.split_once('<') else {
+        return Ok((text, None));
+    };
+    let argument_text = raw_arguments
+        .strip_suffix('>')
+        .ok_or_else(|| Error::Malformed {
+            domain: "trait path",
+            detail: "generic arguments end with `>`".to_owned(),
+        })?;
+    if argument_text.is_empty() {
+        return Err(Error::Empty {
+            domain: "trait generic arguments",
+        });
+    }
+    Ok((path_text, Some(argument_text)))
+}
+
+/// Yields the next top-level nominal argument without allocating a child.
+fn next_nominal_argument<'text>(
+    cursor: &mut Option<&'text str>,
+) -> Result<Option<&'text str>, Error> {
+    let Some(remainder) = cursor.take() else {
+        return Ok(None);
+    };
+    let mut depth: usize = 0;
+    for (relative_offset, character) in remainder.char_indices() {
+        match character {
+            '<' => depth = depth.wrapping_add(1),
+            '>' => {
+                let Some(outer_depth) = depth.checked_sub(1) else {
+                    return Err(Error::Malformed {
+                        domain: "trait path",
+                        detail: "generic argument delimiters are balanced".to_owned(),
+                    });
+                };
+                depth = outer_depth;
+            }
+            ',' if depth == 0 => {
+                let (argument, after_argument) = remainder.split_at(relative_offset);
+                let (_delimiter, remaining) = after_argument.split_at(character.len_utf8());
+                if argument.is_empty() {
+                    return Err(Error::Empty {
+                        domain: "trait generic arguments",
+                    });
+                }
+                *cursor = Some(remaining);
+                return Ok(Some(argument));
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(Error::Malformed {
+            domain: "trait path",
+            detail: "generic argument delimiters are balanced".to_owned(),
+        });
+    }
+    if remainder.is_empty() {
+        return Err(Error::Empty {
+            domain: "trait generic arguments",
+        });
+    }
+    Ok(Some(remainder))
+}
+
+/// Renders one validated nominal path.
+fn write_nominal_path(
+    formatter: &mut fmt::Formatter<'_>,
+    path: &TypePath,
+    arguments: &[NominalPath],
+) -> fmt::Result {
+    write!(formatter, "{path}")?;
+    let mut remaining_arguments = arguments.iter();
+    if let Some(first) = remaining_arguments.next() {
+        write!(formatter, "<")?;
+        write_nominal_path(formatter, &first.path, &first.arguments)?;
+        for argument in remaining_arguments {
+            write!(formatter, ",")?;
+            write_nominal_path(formatter, &argument.path, &argument.arguments)?;
+        }
+        write!(formatter, ">")?;
+    }
+    Ok(())
+}
+
+/// One trait path with zero or more bounded recursive nominal arguments.
 ///
-/// The base path and every argument remain structurally separate even though
-/// contract namespaces project all of their identifier components through
-/// ordinary `::` module boundaries. Distinct structures that flatten to the
-/// same contract prefix are refused by the projection preflight.
+/// The base path and every recursive argument remain structurally separate
+/// even though contract namespaces project all of their identifier components
+/// through ordinary `::` module boundaries. Distinct structures that flatten
+/// to the same contract prefix are refused by the projection preflight.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TraitPath {
     /// The trait's own path.
     path: TypePath,
-    /// The trait's generic type-path arguments in source order.
-    arguments: Vec<TypePath>,
+    /// The trait's recursive nominal arguments in source order.
+    arguments: Vec<NominalPath>,
 }
 
 impl TraitPath {
-    /// Parses a trait path with optional non-generic type-path arguments.
+    /// Parses a trait path with optional bounded recursive nominal arguments.
     ///
     /// # Errors
     ///
     /// Returns an error when the base path or an argument is invalid, an
-    /// argument is empty or nested, the closing delimiter is absent, or the
-    /// argument count exceeds [`MAX_TRAIT_ARGUMENTS`].
+    /// argument is empty, delimiters are malformed, or the recursive argument
+    /// count exceeds [`MAX_TRAIT_ARGUMENTS`].
     #[inline]
     pub fn parse(text: &str) -> Result<Self, Error> {
-        let Some((path_text, raw_arguments)) = text.split_once('<') else {
-            return Ok(Self {
-                path: TypePath::parse(text)?,
-                arguments: Vec::new(),
-            });
-        };
-        let argument_text = raw_arguments
-            .strip_suffix('>')
-            .ok_or_else(|| Error::Malformed {
-                domain: "trait path",
-                detail: "generic arguments end with `>`".to_owned(),
-            })?;
-        if argument_text.is_empty() {
-            return Err(Error::Empty {
-                domain: "trait generic arguments",
-            });
-        }
-        let parsed_arguments = argument_text
-            .split(',')
-            .map(TypePath::parse)
-            .collect::<Result<Vec<_>, _>>()?;
-        if parsed_arguments.len() > MAX_TRAIT_ARGUMENTS {
-            return Err(Error::TooLong {
-                domain: "trait generic argument count",
-                limit: MAX_TRAIT_ARGUMENTS,
-                length: parsed_arguments.len(),
-            });
+        let (path_text, optional_arguments) = nominal_path_parts(text)?;
+        let mut argument_count: usize = 0;
+        let mut arguments = Vec::new();
+        if let Some(raw_arguments) = optional_arguments {
+            let mut cursor = Some(raw_arguments);
+            while let Some(next_argument) = next_nominal_argument(&mut cursor)? {
+                let length = argument_count.wrapping_add(1);
+                if length > MAX_TRAIT_ARGUMENTS {
+                    return Err(Error::TooLong {
+                        domain: "trait generic argument count",
+                        limit: MAX_TRAIT_ARGUMENTS,
+                        length,
+                    });
+                }
+                argument_count = length;
+                arguments.push(NominalPath::parse(next_argument, &mut argument_count)?);
+            }
         }
         Ok(Self {
             path: TypePath::parse(path_text)?,
-            arguments: parsed_arguments,
+            arguments,
         })
     }
 
@@ -431,9 +550,11 @@ impl TraitPath {
     /// order.
     #[inline]
     pub fn segments(&self) -> impl Iterator<Item = &Identifier> {
-        self.path
-            .segments()
-            .chain(self.arguments.iter().flat_map(TypePath::segments))
+        let mut segments = self.path.segments().collect::<Vec<_>>();
+        for argument in &self.arguments {
+            argument.append_segments(&mut segments);
+        }
+        segments.into_iter()
     }
 
     /// The base trait identifier segments, excluding generic arguments.
@@ -456,16 +577,7 @@ impl TraitPath {
 impl fmt::Display for TraitPath {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.path)?;
-        let mut arguments = self.arguments.iter();
-        if let Some(first) = arguments.next() {
-            write!(f, "<{first}")?;
-            for argument in arguments {
-                write!(f, ",{argument}")?;
-            }
-            write!(f, ">")?;
-        }
-        Ok(())
+        write_nominal_path(f, &self.path, &self.arguments)
     }
 }
 
@@ -1599,14 +1711,118 @@ mod tests {
             }
 
             #[test]
-            fn rejects_a_nested_generic_argument() {
-                assert!(matches!(
-                    TraitPath::parse("From<Vec<u8>>"),
-                    Err(Error::Malformed {
-                        domain: "identifier",
-                        ..
+            fn rejects_every_unbalanced_recursive_delimiter_direction() {
+                for text in ["From<Outer<Error>>>>", "From<Outer<Error>"] {
+                    assert!(matches!(
+                        TraitPath::parse(text),
+                        Err(Error::Malformed {
+                            domain: "trait path",
+                            ..
+                        })
+                    ));
+                }
+            }
+
+            #[test]
+            fn rejects_empty_leading_and_trailing_arguments() {
+                for text in ["Convert<,Error>", "Convert<Error,>", "From<Outer<A,,B>>"] {
+                    assert_eq!(
+                        TraitPath::parse(text),
+                        Err(Error::Empty {
+                            domain: "trait generic arguments"
+                        })
+                    );
+                }
+            }
+
+            #[test]
+            fn retains_nested_generic_arguments() {
+                let cases = [
+                    "TryFrom<Dag<NestedWorkflow<T>>>",
+                    "TryFrom<RawWorkflow<T>>",
+                    "Convert<Result<A,B>,Option<C>>",
+                ];
+
+                let rendered = cases.map(|text| {
+                    TraitPath::parse(text)
+                        .expect("a supported nested trait path must parse")
+                        .to_string()
+                });
+
+                assert_eq!(rendered, cases);
+            }
+
+            #[test]
+            fn counts_the_complete_recursive_argument_forest() {
+                let mut ceiling = "Leaf".to_owned();
+                for index in 1..MAX_TRAIT_ARGUMENTS {
+                    ceiling = format!("Node{index}<{ceiling}>");
+                }
+                let accepted = format!("Convert<{ceiling}>");
+                let excessive = format!("Convert<Outer<{ceiling}>>");
+
+                let rendered = TraitPath::parse(&accepted)
+                    .expect("the complete recursive node ceiling must parse")
+                    .to_string();
+                let refusal = TraitPath::parse(&excessive);
+
+                assert_eq!(rendered, accepted);
+                assert_eq!(
+                    refusal,
+                    Err(Error::TooLong {
+                        domain: "trait generic argument count",
+                        limit: MAX_TRAIT_ARGUMENTS,
+                        length: MAX_TRAIT_ARGUMENTS.wrapping_add(1),
                     })
-                ));
+                );
+            }
+
+            #[test]
+            fn rejects_a_lifetime_argument() {
+                TraitPath::parse("Borrow<'a>")
+                    .expect_err("a lifetime is outside the nominal argument grammar");
+            }
+
+            #[test]
+            fn rejects_a_const_argument() {
+                TraitPath::parse("Array<3>")
+                    .expect_err("a const is outside the nominal argument grammar");
+            }
+
+            #[test]
+            fn rejects_an_associated_constraint() {
+                TraitPath::parse("Iterator<Item=u8>")
+                    .expect_err("an associated constraint is outside the nominal argument grammar");
+            }
+
+            #[test]
+            fn rejects_parenthesized_arguments() {
+                TraitPath::parse("Fn()")
+                    .expect_err("parenthesized arguments are outside the nominal path grammar");
+            }
+
+            #[test]
+            fn rejects_a_qualified_self_argument() {
+                TraitPath::parse("From<<T as Trait>::Associated>")
+                    .expect_err("qualified self is outside the nominal argument grammar");
+            }
+
+            #[test]
+            fn rejects_a_reference_argument() {
+                TraitPath::parse("From<&u8>")
+                    .expect_err("a reference is outside the nominal argument grammar");
+            }
+
+            #[test]
+            fn rejects_a_tuple_argument() {
+                TraitPath::parse("From<(u8,u8)>")
+                    .expect_err("a tuple is outside the nominal argument grammar");
+            }
+
+            #[test]
+            fn rejects_generics_on_a_non_final_path_segment() {
+                TraitPath::parse("From<Outer<T>::Inner>")
+                    .expect_err("only the final nominal path segment may carry arguments");
             }
 
             #[test]
@@ -1697,14 +1913,23 @@ mod tests {
 
             #[test]
             fn projects_base_and_argument_segments_in_order() {
-                let path = TraitPath::parse("convert::From<process::Error,target::Error>")
-                    .expect("the generic trait path must parse");
+                let path =
+                    TraitPath::parse("convert::TryFrom<Dag<NestedWorkflow<T>>,target::Error>")
+                        .expect("the generic trait path must parse");
 
                 let segments = path.segments().map(ToString::to_string).collect::<Vec<_>>();
 
                 assert_eq!(
                     segments,
-                    ["convert", "From", "process", "Error", "target", "Error"]
+                    [
+                        "convert",
+                        "TryFrom",
+                        "Dag",
+                        "NestedWorkflow",
+                        "T",
+                        "target",
+                        "Error",
+                    ]
                 );
             }
         }
@@ -1725,6 +1950,29 @@ mod tests {
                             .expect("the non-generic trait path must parse");
 
                         assert_eq!(path.to_string(), "fmt::Display");
+                    }
+
+                    #[test]
+                    fn renders_nested_arguments_in_exact_source_order() {
+                        let text = "Convert<Result<A,B>,Option<C>>";
+                        let path = TraitPath::parse(text)
+                            .expect("the recursive nominal trait path must parse");
+
+                        assert_eq!(path.to_string(), text);
+                    }
+
+                    #[test]
+                    fn propagates_every_recursive_write_boundary() {
+                        let text = "TryFrom<Dag<NestedWorkflow<T>>>";
+                        let path =
+                            TraitPath::parse(text).expect("the recursive trait path must parse");
+
+                        for accepted in 0..10 {
+                            let mut sink = RefusingWriter { accepted };
+
+                            assert_eq!(write!(sink, "{path}"), Err(fmt::Error));
+                        }
+                        assert_eq!(path.to_string(), text);
                     }
 
                     #[test]
@@ -1754,6 +2002,17 @@ mod tests {
                         let path = TraitPath::parse("Convert<Source,Target>")
                             .expect("the generic trait path must parse");
                         let mut sink = RefusingWriter { accepted: 3 };
+
+                        let result = write!(sink, "{path}");
+
+                        assert_eq!(result, Err(fmt::Error));
+                    }
+
+                    #[test]
+                    fn refuses_inside_the_second_generic_argument() {
+                        let path = TraitPath::parse("Convert<Source,Target>")
+                            .expect("the generic trait path must parse");
+                        let mut sink = RefusingWriter { accepted: 4 };
 
                         let result = write!(sink, "{path}");
 
@@ -2359,20 +2618,31 @@ mod tests {
     reason = "generated fixtures fail by panicking; the harness reports the message"
 )]
 mod proptests {
+    use crate::model::function::MAX_TRAIT_ARGUMENTS;
     use proptest::{collection, prelude::*};
 
     fn type_path() -> impl Strategy<Value = String> {
         collection::vec("[A-Za-z][A-Za-z0-9_]{0,7}", 1..=4).prop_map(|segments| segments.join("::"))
     }
 
-    fn trait_path() -> impl Strategy<Value = String> {
-        (type_path(), collection::vec(type_path(), 0..=4)).prop_map(|(path, arguments)| {
-            if arguments.is_empty() {
-                path
-            } else {
-                format!("{path}<{}>", arguments.join(","))
-            }
-        })
+    fn trait_path() -> BoxedStrategy<String> {
+        let max_size = u32::try_from(MAX_TRAIT_ARGUMENTS)
+            .expect("the fixed recursive node ceiling must fit the strategy carrier");
+        type_path()
+            .prop_recursive(max_size, max_size, 4, |inner| {
+                (type_path(), collection::vec(inner, 1..=MAX_TRAIT_ARGUMENTS))
+                    .prop_map(|(path, arguments)| format!("{path}<{}>", arguments.join(",")))
+            })
+            .prop_filter(
+                "the recursive argument forest fits the model ceiling",
+                |text| {
+                    text.bytes()
+                        .filter(|byte| matches!(*byte, b'<' | b','))
+                        .count()
+                        <= MAX_TRAIT_ARGUMENTS
+                },
+            )
+            .boxed()
     }
 
     mod type_path {
@@ -2534,8 +2804,22 @@ mod proptests {
                         "0Trait".to_owned(),
                         "From<>".to_owned(),
                         "From<Error".to_owned(),
+                        "Convert<,Error>".to_owned(),
+                        "Convert<Error,>".to_owned(),
+                        "Convert<Outer<Error>".to_owned(),
+                        "Convert<Error>>".to_owned(),
+                        "Convert<Outer<,Error>>".to_owned(),
+                        "Convert<Outer<Error,>>".to_owned(),
+                        "Convert<Outer<0Error>>".to_owned(),
                         "From<0Error>".to_owned(),
-                        "From<Vec<u8>>".to_owned(),
+                        "Borrow<'a>".to_owned(),
+                        "Array<3>".to_owned(),
+                        "Iterator<Item=u8>".to_owned(),
+                        "Fn()".to_owned(),
+                        "From<<T as Trait>::Associated>".to_owned(),
+                        "From<&u8>".to_owned(),
+                        "From<(u8,u8)>".to_owned(),
+                        "From<Outer<T>::Inner>".to_owned(),
                         "0Trait<Error>".to_owned(),
                         format!("Convert<{excessive}>"),
                     ];
@@ -2550,6 +2834,17 @@ mod proptests {
                     let overflow = TraitPath::parse(&format!("Convert<{excessive}>"));
                     prop_assert_eq!(
                         overflow,
+                        Err(Error::TooLong {
+                            domain: "trait generic argument count",
+                            limit: MAX_TRAIT_ARGUMENTS,
+                            length: MAX_TRAIT_ARGUMENTS + 1,
+                        })
+                    );
+
+                    let nested_overflow =
+                        TraitPath::parse(&format!("Convert<Outer<{excessive}>>"));
+                    prop_assert_eq!(
+                        nested_overflow,
                         Err(Error::TooLong {
                             domain: "trait generic argument count",
                             limit: MAX_TRAIT_ARGUMENTS,
@@ -2595,6 +2890,34 @@ mod proptests {
                     });
 
                     prop_assert_eq!(valid, true);
+                }
+
+                #[test]
+                fn preserves_recursive_sibling_order(
+                    left in "[A-Z][A-Za-z0-9_]{0,7}",
+                    right in "[A-Z][A-Za-z0-9_]{0,7}",
+                ) {
+                    prop_assume!(left != right);
+                    let forward_text = format!("Convert<Outer<{left}>,Outer<{right}>>");
+                    let reverse_text = format!("Convert<Outer<{right}>,Outer<{left}>>");
+                    let forward = TraitPath::parse(&forward_text)
+                        .expect("the forward recursive siblings must parse");
+                    let reverse = TraitPath::parse(&reverse_text)
+                        .expect("the reversed recursive siblings must parse");
+
+                    let forward_segments = forward
+                        .segments()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>();
+                    let reverse_segments = reverse
+                        .segments()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>();
+
+                    prop_assert_ne!(&forward, &reverse);
+                    prop_assert_ne!(forward_segments, reverse_segments);
+                    prop_assert_eq!(forward_text, forward.to_string());
+                    prop_assert_eq!(reverse_text, reverse.to_string());
                 }
             }
         }
@@ -2673,7 +2996,7 @@ mod proptests {
                                 "Convert{suffix}<Source,Target>"
                             ))
                             .expect("the generated generic trait must parse");
-                            for accepted in 0..=3 {
+                            for accepted in 0..=5 {
                                 let mut sink = RefusingWriter { accepted };
                                 let result = write!(sink, "{generic}");
                                 prop_assert_eq!(result, Err(fmt::Error));

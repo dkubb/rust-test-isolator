@@ -918,6 +918,21 @@ mod tests {
             }
 
             #[test]
+            fn accepts_nested_generic_trait_owner_projections() {
+                let projections = [
+                    "workflow::<TryFrom<Dag<NestedWorkflow<T>>> for Workflow>::try_from",
+                    "workflow::<TryFrom<RawWorkflow<T>> for Workflow>::try_from",
+                ];
+
+                for projection in projections {
+                    let query = FunctionQuery::parse_query(projection)
+                        .expect("an exact nested generic trait owner projection must parse");
+
+                    assert_eq!(query.projection(), projection);
+                }
+            }
+
+            #[test]
             fn refuses_empty_and_non_exact_queries() {
                 for text in [
                     "",
@@ -1546,6 +1561,10 @@ mod proptests {
     mod function_query {
         mod parse_query {
             use super::super::*;
+            use crate::model::function::{
+                CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+                TargetName, TraitPath, TypePath,
+            };
 
             proptest! {
                 #[test]
@@ -1582,6 +1601,38 @@ mod proptests {
                     prop_assert_eq!(query.original(), text.as_str());
                     prop_assert_eq!(query.projection(), format!("{module}::{function}"));
                     prop_assert_eq!(query.target().map(|value| value.kind.name()), Some(kind));
+                }
+
+                #[test]
+                fn every_generated_recursive_identity_round_trips_through_query_projection(
+                    suffix in "[A-Z][A-Za-z0-9_]{0,7}",
+                ) {
+                    let trait_path = format!("TryFrom<Outer{suffix}<Inner{suffix}>>");
+                    let key = FunctionKey {
+                        target: CargoTarget {
+                            package: PackageName::parse("witness")
+                                .expect("the package must parse"),
+                            name: TargetName::parse("witness")
+                                .expect("the target must parse"),
+                            kind: TargetKind::Library,
+                        },
+                        module_path: ModulePath::parse("workflow")
+                            .expect("the module must parse"),
+                        owner: Owner::Trait {
+                            trait_path: TraitPath::parse(&trait_path)
+                                .expect("the recursive trait path must parse"),
+                            type_path: TypePath::parse("Workflow")
+                                .expect("the implementing type must parse"),
+                        },
+                        name: Identifier::parse("try_from")
+                            .expect("the function name must parse"),
+                    };
+                    let projection = key.qualified();
+
+                    let query = FunctionQuery::parse_query(&projection)
+                        .expect("the generated canonical identity must parse as a query");
+
+                    prop_assert_eq!(query.projection(), projection);
                 }
 
                 #[test]

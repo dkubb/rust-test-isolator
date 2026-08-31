@@ -5677,6 +5677,66 @@ mod tests {
         }
 
         #[test]
+        fn v11_retains_nested_trait_identity_across_selection_and_run_identity() {
+            let case = |trait_path: &str| {
+                let target = task_with_owner(
+                    "try_from",
+                    Owner::Trait {
+                        trait_path: TraitPath::parse(trait_path)
+                            .expect("the nested trait path must parse"),
+                        type_path: TypePath::parse("Workflow")
+                            .expect("the implementing type path must parse"),
+                    },
+                )
+                .target()
+                .clone();
+                let query = format!("model::<{trait_path} for Workflow>::try_from");
+                FunctionSelection::for_test(
+                    Discovery::from_current(
+                        TargetSet::new(vec![target.clone()]).expect("one nested target must build"),
+                        Vec::new(),
+                    ),
+                    vec![(
+                        FunctionQuery::parse_query(&query)
+                            .expect("the nested trait query must parse"),
+                        target,
+                        FunctionDisposition::Selected,
+                    )],
+                )
+            };
+            let dag = case("TryFrom<Dag<NestedWorkflow<T>>>");
+            let raw = case("TryFrom<RawWorkflow<T>>");
+            let selector = || Selector::parse("HEAD").expect("the selector must parse");
+
+            let dag_v10 = run(RunSelection::changed_functions(selector(), &dag))
+                .with_schema_version_for_test(SchemaVersion::V10);
+            let raw_v10 = run(RunSelection::changed_functions(selector(), &raw))
+                .with_schema_version_for_test(SchemaVersion::V10);
+            let dag_v11 = run(RunSelection::changed_functions(selector(), &dag))
+                .with_schema_version_for_test(SchemaVersion::V11);
+            let raw_v11 = run(RunSelection::changed_functions(selector(), &raw))
+                .with_schema_version_for_test(SchemaVersion::V11);
+
+            assert_eq!(dag_v10.run_id(), raw_v10.run_id());
+            assert_ne!(dag_v11.run_id(), raw_v11.run_id());
+
+            let rendered = dag_v11.render().expect("the nested selection must render");
+            let summary: serde_json::Value = serde_json::from_str(
+                rendered
+                    .lines()
+                    .last()
+                    .expect("the summary event must exist"),
+            )
+            .expect("the summary must parse");
+            assert_eq!(
+                summary.pointer("/selection/queries/0/target/owner/trait_path"),
+                Some(&serde_json::Value::String(
+                    "TryFrom<Dag<NestedWorkflow<T>>>".to_owned()
+                ))
+            );
+        }
+
+        #[test]
         #[expect(
             clippy::too_many_lines,
             reason = "one exact V10/V11 golden keeps every schema-sensitive coordinate together"
@@ -7560,6 +7620,24 @@ mod tests {
                     SchemaVersion::V10,
                     "process::Error",
                     "selection::Error",
+                );
+            }
+
+            #[test]
+            fn refuses_nested_generic_tasks_that_share_one_legacy_identity() {
+                let run = super::super::legacy_owner_collision(
+                    SchemaVersion::V10,
+                    "Dag<NestedWorkflow<T>>",
+                    "RawWorkflow<T>",
+                );
+
+                let error = run.events().expect_err("the lossy schema must refuse");
+
+                super::super::assert_legacy_owner_collision(
+                    &error,
+                    SchemaVersion::V10,
+                    "Dag<NestedWorkflow<T>>",
+                    "RawWorkflow<T>",
                 );
             }
 
@@ -9679,10 +9757,11 @@ mod proptests {
             proptest! {
                 #[test]
                 fn refuses_every_generated_distinct_legacy_owner_pair(
-                    first in "[a-z][a-z0-9_]{0,7}::Error",
-                    second in "[a-z][a-z0-9_]{0,7}::Error",
+                    first_leaf in "[A-Z][A-Za-z0-9_]{0,7}",
+                    second_leaf in "[A-Z][A-Za-z0-9_]{0,7}",
                 ) {
-                    prop_assume!(first != second);
+                    let first = format!("Dag<NestedWorkflow<{first_leaf}>>");
+                    let second = format!("RawWorkflow<{second_leaf}>");
                     for version in super::super::super::tests::LEGACY_SCHEMAS {
                         let run = super::super::super::tests::legacy_owner_collision(
                             version,
@@ -9954,17 +10033,18 @@ mod proptests {
             reason = "the generated schema witness must construct only valid fixture states"
         )]
         mod render {
-            use proptest::prelude::{ProptestConfig, prop_assume, proptest};
+            use proptest::prelude::{ProptestConfig, proptest};
 
             proptest! {
                 #![proptest_config(ProptestConfig::with_cases(16))]
 
                 #[test]
                 fn refuses_every_generated_document_with_a_legacy_owner_collision(
-                    first in "[a-z][a-z0-9_]{0,7}::Error",
-                    second in "[a-z][a-z0-9_]{0,7}::Error",
+                    first_leaf in "[A-Z][A-Za-z0-9_]{0,7}",
+                    second_leaf in "[A-Z][A-Za-z0-9_]{0,7}",
                 ) {
-                    prop_assume!(first != second);
+                    let first = format!("Dag<NestedWorkflow<{first_leaf}>>");
+                    let second = format!("RawWorkflow<{second_leaf}>");
                     for version in super::super::super::tests::LEGACY_SCHEMAS {
                         let run = super::super::super::tests::legacy_owner_collision(
                             version,

@@ -161,8 +161,8 @@ API.
 - `ParsedFile`: logical module, bytes, syntax tree, and indexed owned spans.
 - `FunctionId`: package, target, module path, optional owner identity, function
   name, current file, and current source span.
-- `TraitPath`: base trait path plus zero or more ordered, non-generic type-path
-  arguments.
+- `TraitPath`: base trait path plus a bounded ordered forest of recursive
+  nominal type paths whose arguments attach only to each final path segment.
 - `FunctionKind`: free function, inherent method, or supported trait method.
 - `ExplicitInputs`: no receiver or value parameter, or at least one such
   runtime input; type and const generics do not count.
@@ -565,8 +565,9 @@ uses `tests::run_id::try_new`, while `<fmt::Display for RunId>::fmt` uses
 component boundaries, with each owner component projected to Rust's snake-case
 module spelling. Function names remain exact and case-sensitive.
 
-A supported generic trait argument is a non-generic type path retained in
-canonical identity and projected immediately after the trait path. Therefore
+A supported generic trait argument is a bounded recursive nominal type path
+retained in canonical identity and projected in recursive preorder immediately
+after the trait path. Therefore
 `<From<process::Error> for Error>::from` uses
 `tests::error::from::process::error::from`, while the `selection::Error`
 implementation substitutes `selection` for `process`. The structured
@@ -574,6 +575,27 @@ implementation substitutes `selection` for `process`. The structured
 contains only ordinary `::` components. If different structures flatten to an
 equal or ancestor-related prefix, the ordinary projection preflight refuses
 them before inventory.
+
+For a nested example,
+`<TryFrom<Dag<NestedWorkflow<T>>> for Workflow>::try_from` uses
+`tests::workflow::try_from::dag::nested_workflow::t::try_from`. Model ingress
+consumes the shared node budget before allocating each retained child. Source
+indexing validates and counts the complete recursive argument forest into a
+typed carrier without allocating its textual rendering, then renders that
+bounded carrier without further refusal states. Both refuse the first node
+above the shared 16-node ceiling. The model parser is the public
+construction boundary; the private legacy projection that removes arguments
+preserves a valid already-constructed value. Lifetime, syntactically explicit
+const, associated-constraint, parenthesized, qualified-self, reference, tuple
+and other non-path arguments, and generics on non-final path segments remain
+non-targeting. Source indexing does not perform Rust namespace resolution, and
+Syn represents a bare const name as a type path. A bare single-segment argument
+whose spelling matches an impl const parameter or a const item declared in the
+current or an enclosing inline module therefore also remains non-targeting as
+syntactically ambiguous. This refusal is conservative even when a same-spelled
+type exists and rustc would resolve that particular program to the type. Other
+bare paths are accepted as nominal source syntax, not as evidence that the
+parser resolved their semantic namespace.
 
 Exactly one test-function name MUST follow the prefix. At least one exact unit
 leaf is required. At least one property leaf is required when the function
@@ -883,7 +905,7 @@ byte-compatible: their compatibility renderers project this state onto the
 prior `passed` task with blank observation and explicit empty mutation evidence
 and the prior `passed` aggregate verdict.
 
-Schema V11 adds supported generic trait arguments to structured owner identity
+Schema V11 adds supported recursive nominal trait arguments to structured owner identity
 without changing any non-colliding V1-through-V10 document. V7 through V10
 project such an owner to the base trait path they historically carried; V11
 retains the ordered generic type-path arguments. The versioned projection is
@@ -1125,11 +1147,13 @@ The following decisions retain their original pre-implementation risk order:
    0.4 spike and revised by Stage 11: canonical identity is (module path,
    owner, name), with display projections `mod::Type::name` and
    `mod::<Trait for Type>::name` proven distinct for same-named methods.
-   Ordered non-generic type-path arguments on the trait participate in owner
-   identity and contract projection. Other generic trait-argument shapes are
-   non-targeting; implementing types distinguished only by generic arguments
-   still collide and refuse as ambiguous. Cfg-exclusive twins verify through
-   the sole not-provably-excluded carrier.
+   Ordered bounded recursive nominal type-path arguments on the trait
+   participate in owner identity and contract projection. Lifetime, const,
+   associated-constraint, parenthesized, qualified-self, non-path, and
+   non-final-segment generic shapes are non-targeting; implementing types
+   distinguished only by generic arguments still collide and refuse as
+   ambiguous. Cfg-exclusive twins verify through the sole
+   not-provably-excluded carrier.
 5. **Nextest exactness.** RATIFIED by the Stage 0.5 spike (Section 8.1):
    version-pinned schema, filter-match-based matching, mandatory
    `--ignore-default-filter`, ignored-test refusal, fail-closed mismatch

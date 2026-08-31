@@ -38,6 +38,7 @@
     reason = "the walker factors one helper per classification concern for readability"
 )]
 
+use crate::model::function::MAX_TRAIT_ARGUMENTS;
 use crate::source::config::{self, Activity, Configuration, attribute_activity};
 use core::error;
 use core::fmt;
@@ -419,6 +420,7 @@ impl Index {
         walk_items(
             &file.items,
             &[],
+            &[],
             &Gate::active(),
             configuration,
             &mut entries,
@@ -454,12 +456,25 @@ impl Index {
 fn walk_items(
     items: &[Item],
     module_path: &[String],
+    inherited_const_names: &[String],
     ancestors: &Gate,
     configuration: &Configuration,
     entries: &mut Vec<Entry>,
 ) -> Result<(), Error> {
+    let mut const_names = inherited_const_names.to_vec();
+    const_names.extend(items.iter().filter_map(|item| match item {
+        Item::Const(constant) => Some(constant.ident.to_string()),
+        _ => None,
+    }));
     for item in items {
-        walk_item(item, module_path, ancestors, configuration, entries)?;
+        walk_item(
+            item,
+            module_path,
+            &const_names,
+            ancestors,
+            configuration,
+            entries,
+        )?;
     }
     Ok(())
 }
@@ -468,6 +483,7 @@ fn walk_items(
 fn walk_item(
     item: &Item,
     module_path: &[String],
+    const_names: &[String],
     ancestors: &Gate,
     configuration: &Configuration,
     entries: &mut Vec<Entry>,
@@ -493,8 +509,22 @@ fn walk_item(
             }));
             Ok(())
         }
-        Item::Mod(module) => walk_module(module, module_path, ancestors, configuration, entries),
-        Item::Impl(block) => walk_impl(block, module_path, ancestors, configuration, entries),
+        Item::Mod(module) => walk_module(
+            module,
+            module_path,
+            const_names,
+            ancestors,
+            configuration,
+            entries,
+        ),
+        Item::Impl(block) => walk_impl(
+            block,
+            module_path,
+            const_names,
+            ancestors,
+            configuration,
+            entries,
+        ),
         Item::Macro(invocation) => {
             entries.push(Entry::Macro {
                 span: invocation.span().byte_range(),
@@ -517,6 +547,7 @@ fn walk_item(
 fn walk_module(
     module: &ItemMod,
     module_path: &[String],
+    const_names: &[String],
     ancestors: &Gate,
     configuration: &Configuration,
     entries: &mut Vec<Entry>,
@@ -537,7 +568,7 @@ fn walk_module(
             span: module.ident.span().byte_range(),
             description: format!("inline module {} declaration", module.ident),
         });
-        walk_items(items, &extended, &gate, configuration, entries)
+        walk_items(items, &extended, const_names, &gate, configuration, entries)
     } else {
         entries.push(Entry::ModuleLevel {
             span: module.span().byte_range(),
@@ -553,6 +584,7 @@ fn walk_module(
 fn walk_impl(
     block: &ItemImpl,
     module_path: &[String],
+    const_names: &[String],
     ancestors: &Gate,
     configuration: &Configuration,
     entries: &mut Vec<Entry>,
@@ -574,12 +606,24 @@ fn walk_impl(
     let owner = match &block.trait_ {
         None => Owner::Inherent { type_name },
         Some((path, _)) => {
-            let Some(trait_name) = trait_path_text(path) else {
-                entries.push(Entry::ModuleLevel {
-                    span: block.span().byte_range(),
-                    description: "impl block with an unsupported trait path".to_owned(),
-                });
-                return Ok(());
+            let trait_name = match trait_path_projection(path, &block.generics, const_names) {
+                TraitPathProjection::Supported(trait_name) => trait_name,
+                TraitPathProjection::Unsupported => {
+                    entries.push(Entry::ModuleLevel {
+                        span: block.span().byte_range(),
+                        description: "impl block with an unsupported trait path".to_owned(),
+                    });
+                    return Ok(());
+                }
+                TraitPathProjection::TooManyArguments { length } => {
+                    entries.push(Entry::ModuleLevel {
+                        span: block.span().byte_range(),
+                        description: format!(
+                            "impl block with trait generic argument count is {length}, above the limit of {MAX_TRAIT_ARGUMENTS}"
+                        ),
+                    });
+                    return Ok(());
+                }
             };
             Owner::Trait {
                 trait_name,
@@ -661,39 +705,141 @@ fn path_text(path: &syn::Path) -> String {
         .join("::")
 }
 
-/// The canonical text of one supported trait path.
-///
-/// Generic arguments are retained when each is a non-generic type path. Other
-/// valid Rust argument forms remain outside the exact identity grammar and
-/// make their impl block non-targeting.
-fn trait_path_text(path: &syn::Path) -> Option<String> {
-    let mut rendered = Vec::with_capacity(path.segments.len());
-    for segment in &path.segments {
-        let arguments = match &segment.arguments {
-            PathArguments::None => String::new(),
-            PathArguments::AngleBracketed(arguments) => {
-                let rendered_arguments = arguments
-                    .args
-                    .iter()
-                    .map(|generic_argument| match generic_argument {
-                        GenericArgument::Type(Type::Path(type_argument))
-                            if type_argument.qself.is_none()
-                                && type_argument.path.segments.iter().all(|path_segment| {
-                                    matches!(path_segment.arguments, PathArguments::None)
-                                }) =>
-                        {
-                            Some(path_text(&type_argument.path))
-                        }
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                format!("<{}>", rendered_arguments.join(","))
+/// One bounded parser-origin trait projection.
+enum TraitPathProjection {
+    /// The complete supported canonical text.
+    Supported(String),
+    /// A syntactic category outside the exact identity grammar.
+    Unsupported,
+    /// The first recursive argument node above the shared ceiling.
+    TooManyArguments {
+        /// The refused aggregate recursive node count.
+        length: usize,
+    },
+}
+
+/// One fully validated nominal source path ready for infallible rendering.
+struct NominalProjection<'syntax> {
+    /// The parser-origin path whose final generic arguments were validated.
+    path: &'syntax syn::Path,
+    /// The validated recursive arguments in source order.
+    arguments: Vec<Self>,
+}
+
+/// Validates the recursive argument domain before allocating its rendering.
+fn trait_path_projection(
+    path: &syn::Path,
+    generics: &syn::Generics,
+    const_names: &[String],
+) -> TraitPathProjection {
+    let mut argument_count: usize = 0;
+    let projection = match validate_nominal_path(path, generics, const_names, &mut argument_count) {
+        Ok(projection) => projection,
+        Err(refusal) => return refusal,
+    };
+
+    let mut rendered = String::new();
+    render_nominal_projection(&projection, &mut rendered);
+    TraitPathProjection::Supported(rendered)
+}
+
+/// Validates one nominal path while consuming its shared recursive-node budget.
+fn validate_nominal_path<'syntax>(
+    path: &'syntax syn::Path,
+    generics: &syn::Generics,
+    const_names: &[String],
+    argument_count: &mut usize,
+) -> Result<NominalProjection<'syntax>, TraitPathProjection> {
+    let final_index = path.segments.len().wrapping_sub(1);
+    let mut projected_arguments = Vec::new();
+    for (index, segment) in path.segments.iter().enumerate() {
+        let unsupported_position =
+            index != final_index && !matches!(segment.arguments, PathArguments::None);
+        if unsupported_position {
+            return Err(TraitPathProjection::Unsupported);
+        }
+        if index != final_index {
+            continue;
+        }
+        // `syn::parse_file` rejects parenthesized impl-trait owners before
+        // indexing; the public parser-boundary witness pins that invariant.
+        match &segment.arguments {
+            PathArguments::None => {}
+            PathArguments::Parenthesized(_) => {
+                return Err(TraitPathProjection::Unsupported);
             }
-            PathArguments::Parenthesized(_) => return None,
-        };
-        rendered.push(format!("{}{arguments}", segment.ident));
+            PathArguments::AngleBracketed(arguments) => {
+                if arguments.args.is_empty() {
+                    return Err(TraitPathProjection::Unsupported);
+                }
+                for generic_argument in &arguments.args {
+                    let GenericArgument::Type(Type::Path(type_argument)) = generic_argument else {
+                        return Err(TraitPathProjection::Unsupported);
+                    };
+                    if type_argument.qself.is_some() {
+                        return Err(TraitPathProjection::Unsupported);
+                    }
+                    if has_ambiguous_const_spelling(&type_argument.path, generics, const_names) {
+                        return Err(TraitPathProjection::Unsupported);
+                    }
+                    let length = argument_count.wrapping_add(1);
+                    if length > MAX_TRAIT_ARGUMENTS {
+                        return Err(TraitPathProjection::TooManyArguments { length });
+                    }
+                    *argument_count = length;
+                    projected_arguments.push(validate_nominal_path(
+                        &type_argument.path,
+                        generics,
+                        const_names,
+                        argument_count,
+                    )?);
+                }
+            }
+        }
     }
-    Some(rendered.join("::"))
+    Ok(NominalProjection {
+        path,
+        arguments: projected_arguments,
+    })
+}
+
+/// Whether parser-only identity recognizes an ambiguous const spelling.
+fn has_ambiguous_const_spelling(
+    path: &syn::Path,
+    generics: &syn::Generics,
+    const_names: &[String],
+) -> bool {
+    if path.leading_colon.is_some() || path.segments.len() != 1 {
+        return false;
+    }
+    path.segments.iter().any(|segment| {
+        matches!(segment.arguments, PathArguments::None)
+            && (generics
+                .const_params()
+                .any(|parameter| parameter.ident == segment.ident)
+                || const_names
+                    .iter()
+                    .any(|name| segment.ident == name.as_str()))
+    })
+}
+
+/// Renders one validated nominal source path without further refusal states.
+fn render_nominal_projection(projection: &NominalProjection<'_>, rendered: &mut String) {
+    for (index, segment) in projection.path.segments.iter().enumerate() {
+        if index > 0 {
+            rendered.push_str("::");
+        }
+        rendered.push_str(&segment.ident.to_string());
+    }
+    if let Some((first, remaining)) = projection.arguments.split_first() {
+        rendered.push('<');
+        render_nominal_projection(first, rendered);
+        for argument in remaining {
+            rendered.push(',');
+            render_nominal_projection(argument, rendered);
+        }
+        rendered.push('>');
+    }
 }
 
 /// Whether a `::`-separated parser-origin path contains a raw or
@@ -798,12 +944,41 @@ mod tests {
             .expect("the owned span must lie inside the source text")
     }
 
+    /// Verifies one syntactically valid but unsupported trait owner shape.
+    fn assert_trait_path_non_targeting(text: &str) {
+        let source = format!("struct Target; impl {text} for Target {{ fn convert() {{}} }}");
+        assert_trait_source_non_targeting(&source);
+    }
+
+    /// Verifies one complete impl with an unsupported trait owner shape.
+    fn assert_trait_source_non_targeting(source: &str) {
+        let index = Index::parse(source, &unix_configuration())
+            .expect("the unsupported trait path must remain valid Rust syntax");
+        let descriptions = index
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                super::Entry::ModuleLevel { description, .. }
+                    if description == "impl block with an unsupported trait path" =>
+                {
+                    Some(description.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        assert!(index.functions().is_empty());
+        assert_eq!(descriptions, ["impl block with an unsupported trait path"]);
+    }
+
     mod index {
         mod parse {
-            use super::super::super::{Activity, Entry, Error, ExplicitInputs, Owner};
+            use super::super::super::{
+                Activity, Entry, Error, ExplicitInputs, MAX_TRAIT_ARGUMENTS, Owner,
+                TraitPathProjection, has_ambiguous_const_spelling, trait_path_projection,
+            };
             use super::super::{Assembly, Index, function, owned_text, parse, unix_configuration};
             use crate::source::config::{self, Configuration};
-            use crate::source::index::trait_path_text;
             use fixture_harness::source::{
                 ALPHA_IMPL, BETA_IMPL, CFG_ANY_UNKNOWN_FUNCTION, CFG_ATTR_CUSTOM_FUNCTION,
                 CFG_ATTR_FUNCTION, CFG_CUSTOM_FUNCTION, CFG_CUSTOM_MODULE, CFG_FEATURE_FUNCTION,
@@ -811,6 +986,8 @@ mod tests {
                 FREE_FUNCTION, GENERIC_FUNCTION, INNER_ATTRIBUTES, LINE_COMMENT, MACRO_DEFINITION,
                 MACRO_INVOCATION, MODULE_ITEMS, NESTED_MODULE, SPEAK_IMPL, TEST_MODULE, TYPE_ITEMS,
             };
+            use syn::punctuated::Punctuated;
+            use syn::token::Paren;
 
             #[test]
             fn a_free_function_owns_attributes_through_body_exactly() {
@@ -947,6 +1124,9 @@ mod tests {
                           }\n\
                           impl From<selection::Error> for Failure {\n\
                               fn from(_: selection::Error) -> Self { Self }\n\
+                          }\n\
+                          impl Convert<process::Error, selection::Error> for Failure {\n\
+                              fn convert() -> Self { Self }\n\
                           }\n";
 
                 let index = Index::parse(source, &unix_configuration())
@@ -962,61 +1142,270 @@ mod tests {
                     [
                         "<From<process::Error> for Failure>::from",
                         "<From<selection::Error> for Failure>::from",
+                        "<Convert<process::Error,selection::Error> for Failure>::convert",
                     ]
                 );
             }
 
             #[test]
-            fn nested_trait_arguments_are_non_targeting() {
-                let source = "pub struct Failure;\n\
-                          impl From<Vec<u8>> for Failure {\n\
-                              fn from(_: Vec<u8>) -> Self { Self }\n\
-                          }\n";
+            fn nested_trait_arguments_retain_canonical_owner_identity() {
+                let source = "impl<T> TryFrom<Dag<NestedWorkflow<T>>> for Workflow<T> {\n\
+                                  type Error = Error;\n\
+                                  fn try_from(_: Dag<NestedWorkflow<T>>) -> Result<Self, Self::Error> { todo!() }\n\
+                              }\n\
+                              impl<T> TryFrom<RawWorkflow<T>> for Workflow<T> {\n\
+                                  type Error = Error;\n\
+                                  fn try_from(_: RawWorkflow<T>) -> Result<Self, Self::Error> { todo!() }\n\
+                              }\n";
 
                 let index = Index::parse(source, &unix_configuration())
-                    .expect("a valid unsupported identity must still index");
-                let descriptions = index
-                    .entries()
-                    .iter()
-                    .filter_map(|entry| match entry {
-                        Entry::ModuleLevel { description, .. } => Some(description.as_str()),
-                        _ => None,
-                    })
+                    .expect("supported nested identities must index");
+                let identities = index
+                    .functions()
+                    .into_iter()
+                    .map(|function| function.identity.qualified())
                     .collect::<Vec<_>>();
 
-                assert_eq!(index.functions().len(), 0);
                 assert_eq!(
-                    descriptions,
+                    identities,
                     [
-                        "struct definition",
-                        "impl block with an unsupported trait path"
+                        "<TryFrom<Dag<NestedWorkflow<T>>> for Workflow>::try_from",
+                        "<TryFrom<RawWorkflow<T>> for Workflow>::try_from",
                     ]
                 );
-            }
-
-            #[test]
-            fn parenthesized_trait_arguments_are_non_targeting() {
-                let parsed = syn::parse_str::<syn::TypeParamBound>("Fn()")
-                    .expect("the parenthesized trait bound must parse");
-                assert!(matches!(&parsed, syn::TypeParamBound::Trait(_)));
-                let syn::TypeParamBound::Trait(trait_bound) = parsed else {
-                    return;
-                };
-
-                assert_eq!(trait_path_text(&trait_bound.path), None);
             }
 
             #[test]
             fn qualified_self_trait_arguments_are_non_targeting() {
-                let parsed =
-                    syn::parse_str::<syn::TypeParamBound>("From<<Type as Trait>::Associated>")
-                        .expect("the qualified-self trait bound must parse");
-                assert!(matches!(&parsed, syn::TypeParamBound::Trait(_)));
-                let syn::TypeParamBound::Trait(trait_bound) = parsed else {
-                    return;
+                super::super::assert_trait_path_non_targeting("From<<Type as Trait>::Associated>");
+            }
+
+            #[test]
+            fn lifetime_trait_arguments_are_non_targeting() {
+                super::super::assert_trait_path_non_targeting("Borrow<'a>");
+            }
+
+            #[test]
+            fn const_trait_arguments_are_non_targeting() {
+                super::super::assert_trait_path_non_targeting("Array<3>");
+            }
+
+            #[test]
+            fn nested_const_parameter_trait_arguments_are_non_targeting() {
+                super::super::assert_trait_source_non_targeting(
+                    "struct Target;\n\
+                     impl<const N: usize> Convert<Outer<N>> for Target {\n\
+                         fn convert() {}\n\
+                     }\n",
+                );
+            }
+
+            #[test]
+            fn bare_module_const_trait_arguments_are_non_targeting() {
+                super::super::assert_trait_source_non_targeting(
+                    "const C: usize = 1;\n\
+                     struct Target;\n\
+                     impl Convert<Outer<C>> for Target {\n\
+                         fn convert() {}\n\
+                     }\n",
+                );
+            }
+
+            #[test]
+            fn enclosing_inline_module_consts_are_non_targeting() {
+                super::super::assert_trait_source_non_targeting(
+                    "mod outer {\n\
+                         const C: usize = 1;\n\
+                         trait Convert<T> { fn convert(); }\n\
+                         struct Wrapper<const VALUE: usize>;\n\
+                         mod inner {\n\
+                             use super::{C, Convert, Wrapper};\n\
+                             struct Target;\n\
+                             impl Convert<Wrapper<C>> for Target {\n\
+                                 fn convert() {}\n\
+                             }\n\
+                         }\n\
+                     }\n",
+                );
+            }
+
+            #[test]
+            fn same_spelled_type_and_const_parameter_are_non_targeting_without_resolution() {
+                super::super::assert_trait_source_non_targeting(
+                    "type N = u8;\n\
+                     struct Target<const VALUE: usize>;\n\
+                     impl<const N: usize> Convert<N> for Target<{ N }> {\n\
+                         fn convert() {}\n\
+                     }\n",
+                );
+            }
+
+            #[test]
+            fn const_parameter_discrimination_preserves_distinct_type_paths() {
+                let block = syn::parse_str::<syn::ItemImpl>(
+                    "impl<T, const N: usize> Convert<T> for Target {}",
+                )
+                .expect("the generic impl must parse");
+                let path = |text| {
+                    syn::parse_str::<syn::TypePath>(text)
+                        .expect("the type path must parse")
+                        .path
                 };
 
-                assert_eq!(trait_path_text(&trait_bound.path), None);
+                assert!(has_ambiguous_const_spelling(
+                    &path("N"),
+                    &block.generics,
+                    &[],
+                ));
+                for distinct_type in ["T", "Other", "::N", "module::N", "N<T>"] {
+                    assert!(!has_ambiguous_const_spelling(
+                        &path(distinct_type),
+                        &block.generics,
+                        &[],
+                    ));
+                }
+                assert!(has_ambiguous_const_spelling(
+                    &path("C"),
+                    &block.generics,
+                    &["C".to_owned()],
+                ));
+            }
+
+            #[test]
+            fn associated_trait_constraints_are_non_targeting() {
+                super::super::assert_trait_path_non_targeting("Iterator<Item = u8>");
+            }
+
+            #[test]
+            fn empty_trait_argument_lists_are_non_targeting() {
+                super::super::assert_trait_path_non_targeting("From<>");
+            }
+
+            #[test]
+            fn reference_trait_arguments_are_non_targeting() {
+                super::super::assert_trait_path_non_targeting("From<&u8>");
+            }
+
+            #[test]
+            fn tuple_trait_arguments_are_non_targeting() {
+                super::super::assert_trait_path_non_targeting("From<(u8, u8)>");
+            }
+
+            #[test]
+            fn non_final_generic_path_segments_are_non_targeting() {
+                super::super::assert_trait_path_non_targeting("From<Outer<T>::Inner>");
+            }
+
+            #[test]
+            fn parenthesized_trait_arguments_are_rejected_before_indexing() {
+                let error = Index::parse(
+                    "struct Target; impl Fn() for Target {}",
+                    &unix_configuration(),
+                )
+                .expect_err("the Rust file parser must reject this impl owner shape");
+
+                assert!(matches!(error, Error::Parse { .. }));
+            }
+
+            #[test]
+            fn nested_parenthesized_trait_arguments_fail_closed_at_parser_boundary() {
+                let error = Index::parse(
+                    "#![allow(bare_trait_objects)]\n\
+                     struct Target;\n\
+                     trait Convert<T: ?Sized> { fn convert(); }\n\
+                     impl Convert<Fn(u8)> for Target {\n\
+                         fn convert() {}\n\
+                     }\n\
+                     impl Convert<Fn(u16)> for Target {\n\
+                         fn convert() {}\n\
+                     }\n",
+                    &unix_configuration(),
+                );
+                assert!(matches!(error, Err(Error::Parse { .. })));
+            }
+
+            #[test]
+            fn recursive_projection_rejects_a_parenthesized_path_node() {
+                let mut path = syn::parse_str::<syn::Path>("Convert<Fn>")
+                    .expect("the nominal scaffold must parse");
+                let outer = path.segments.last_mut().expect("Convert must exist");
+                if let syn::PathArguments::AngleBracketed(arguments) = &mut outer.arguments
+                    && let Some(syn::GenericArgument::Type(syn::Type::Path(argument))) =
+                        arguments.args.first_mut()
+                {
+                    let mut inputs = Punctuated::new();
+                    inputs.push(syn::NamedArg {
+                        attrs: Vec::new(),
+                        name: None,
+                        ty: syn::parse_str("u8").expect("the input type must parse"),
+                    });
+                    argument
+                        .path
+                        .segments
+                        .last_mut()
+                        .expect("Fn must exist")
+                        .arguments =
+                        syn::PathArguments::Parenthesized(syn::ParenthesizedGenericArguments {
+                            paren_token: Paren::default(),
+                            inputs,
+                            output: syn::ReturnType::Default,
+                        });
+                }
+
+                assert!(matches!(
+                    trait_path_projection(&path, &syn::Generics::default(), &[]),
+                    TraitPathProjection::Unsupported
+                ));
+            }
+
+            #[test]
+            fn recursive_argument_count_is_bounded_before_source_rendering() {
+                let nested = |nodes: usize| {
+                    (1..nodes).fold("T".to_owned(), |inner, index| {
+                        format!("Node{index}<{inner}>")
+                    })
+                };
+                let accepted_trait = format!("Convert<{}>", nested(MAX_TRAIT_ARGUMENTS));
+                let accepted_source = format!(
+                    "struct Target; impl {accepted_trait} for Target {{ fn convert() {{}} }}"
+                );
+                let accepted = Index::parse(&accepted_source, &unix_configuration())
+                    .expect("the recursive argument-count ceiling must index");
+
+                assert_eq!(
+                    function(
+                        &accepted,
+                        &format!("<{accepted_trait} for Target>::convert")
+                    )
+                    .identity
+                    .qualified(),
+                    format!("<{accepted_trait} for Target>::convert")
+                );
+
+                let refused_source = format!(
+                    "struct Target; impl Convert<{}> for Target {{ fn convert() {{}} }}",
+                    nested(MAX_TRAIT_ARGUMENTS + 1)
+                );
+                let refused = Index::parse(&refused_source, &unix_configuration())
+                    .expect("the over-bound trait path remains valid Rust syntax");
+                let descriptions = refused
+                    .entries()
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        Entry::ModuleLevel { description, .. }
+                            if description.contains("trait generic argument count") =>
+                        {
+                            Some(description.as_str())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+
+                assert!(refused.functions().is_empty());
+                assert_eq!(
+                    descriptions,
+                    ["impl block with trait generic argument count is 17, above the limit of 16"]
+                );
             }
 
             #[test]
@@ -1767,12 +2156,78 @@ mod tests {
 mod proptests {
     mod index {
         mod parse {
+            use crate::model::function::{MAX_TRAIT_ARGUMENTS, TraitPath};
             use crate::source::config::Configuration;
             use crate::source::index::{
-                Index, has_extended_identifier, trait_path_text, type_path_text,
+                Index, TraitPathProjection, has_ambiguous_const_spelling, has_extended_identifier,
+                trait_path_projection, type_path_text,
             };
-            use proptest::prelude::*;
-            use syn::{Path, Type, TypeParamBound};
+            use core::slice;
+            use proptest::{collection, prelude::*};
+            use syn::Type;
+            use syn::punctuated::Punctuated;
+            use syn::token::Paren;
+
+            fn source_type_path() -> impl Strategy<Value = String> {
+                collection::vec("[A-Z][A-Za-z0-9_]{0,7}", 1..=4)
+                    .prop_map(|segments| segments.join("::"))
+            }
+
+            fn source_nominal_path() -> BoxedStrategy<String> {
+                let max_depth = u32::try_from(MAX_TRAIT_ARGUMENTS)
+                    .expect("the source argument ceiling must fit the strategy depth");
+                source_type_path()
+                    .prop_recursive(max_depth, max_depth, 3, |inner| {
+                        (
+                            source_type_path(),
+                            collection::vec(inner, 1..=MAX_TRAIT_ARGUMENTS),
+                        )
+                            .prop_map(|(path, arguments)| {
+                                format!("{path}<{}>", arguments.join(","))
+                            })
+                    })
+                    .prop_filter(
+                        "the recursive argument forest fits the source ceiling",
+                        |text| {
+                            text.bytes()
+                                .filter(|byte| matches!(*byte, b'<' | b','))
+                                .count()
+                                <= MAX_TRAIT_ARGUMENTS
+                        },
+                    )
+                    .boxed()
+            }
+
+            fn unsupported_trait_path() -> BoxedStrategy<String> {
+                prop_oneof![
+                    Just("Borrow<'a>".to_owned()),
+                    Just("From<>".to_owned()),
+                    (0..=u16::MAX).prop_map(|value| format!("Array<{value}>")),
+                    "[A-Z][A-Za-z0-9_]{0,7}".prop_map(|name| format!("Iterator<Item={name}>")),
+                    Just("From<<Type as Trait>::Associated>".to_owned()),
+                    "[A-Z][A-Za-z0-9_]{0,7}".prop_map(|name| format!("From<&{name}>")),
+                    Just("From<[u8;3]>".to_owned()),
+                    Just("From<*const u8>".to_owned()),
+                    Just("From<[u8]>".to_owned()),
+                    Just("From<fn()>".to_owned()),
+                    Just("From<dyn Trait>".to_owned()),
+                    ("[A-Z][A-Za-z0-9_]{0,7}", "[A-Z][A-Za-z0-9_]{0,7}")
+                        .prop_map(|(left, right)| format!("From<({left},{right})>")),
+                    "[A-Z][A-Za-z0-9_]{0,7}".prop_map(|name| format!("From<Outer<{name}>::Inner>")),
+                ]
+                .boxed()
+            }
+
+            fn indexed_trait_projection(text: &str) -> Option<String> {
+                let source =
+                    format!("struct Target; impl {text} for Target {{ fn convert() {{}} }}");
+                let index = Index::parse(&source, &unix_configuration())
+                    .expect("the generated trait path must remain valid Rust syntax");
+                index
+                    .functions()
+                    .first()
+                    .map(|function| function.identity.qualified())
+            }
 
             fn unix_configuration() -> Configuration {
                 Configuration::new(
@@ -1785,6 +2240,185 @@ mod proptests {
 
             proptest! {
                 #[test]
+                fn every_generated_source_nominal_path_round_trips_through_the_model(
+                    text in source_nominal_path(),
+                ) {
+                    let projected = indexed_trait_projection(&text)
+                        .expect("the bounded nominal source path must index");
+                    let expected = format!("<{text} for Target>::convert");
+                    let modeled = TraitPath::parse(&text)
+                        .expect("the source projection must inhabit the model grammar");
+
+                    prop_assert_eq!(projected, expected);
+                    prop_assert_eq!(modeled.to_string(), text);
+                }
+
+                #[test]
+                fn every_generated_excluded_source_shape_is_non_targeting(
+                    text in unsupported_trait_path(),
+                ) {
+                    prop_assert_eq!(indexed_trait_projection(&text), None);
+                }
+
+                #[test]
+                fn every_generated_const_parameter_ambiguity_fails_closed(
+                    suffix in "[A-Za-z0-9]{0,7}",
+                ) {
+                    let const_name = format!("Const{suffix}");
+                    let type_name = format!("Type{suffix}");
+                    let block = syn::parse_str::<syn::ItemImpl>(&format!(
+                        "impl<const {const_name}: usize> Convert<{type_name}> for Target {{}}"
+                    ))
+                    .expect("the generated generic impl must parse");
+                    let path = |text: &str| {
+                        syn::parse_str::<syn::TypePath>(text)
+                            .expect("the generated type path must parse")
+                            .path
+                    };
+
+                    prop_assert!(has_ambiguous_const_spelling(
+                        &path(&const_name),
+                        &block.generics,
+                        &[],
+                    ));
+                    prop_assert!(has_ambiguous_const_spelling(
+                        &path(&const_name),
+                        &syn::Generics::default(),
+                        slice::from_ref(&const_name),
+                    ));
+                    for distinct_type in [
+                        type_name,
+                        format!("::{const_name}"),
+                        format!("module::{const_name}"),
+                        format!("{const_name}<Type>"),
+                    ] {
+                        prop_assert!(!has_ambiguous_const_spelling(
+                            &path(&distinct_type),
+                            &block.generics,
+                            &[],
+                        ));
+                    }
+
+                    let source = format!(
+                        "type {const_name}=u8; struct Target<const VALUE: usize>; \
+                         impl<const {const_name}: usize> Convert<{const_name}> \
+                         for Target<{{ {const_name} }}> {{ fn convert() {{}} }}"
+                    );
+                    let index = Index::parse(&source, &unix_configuration())
+                        .expect("the generated const-parameter trait path must parse");
+                    prop_assert!(index.functions().is_empty());
+                }
+
+                #[test]
+                fn every_generated_parenthesized_path_node_fails_closed(
+                    suffix in "[A-Za-z0-9]{0,7}",
+                ) {
+                    let mut path = syn::parse_str::<syn::Path>("Convert<Fn>")
+                        .expect("the nominal scaffold must parse");
+                    let outer = path.segments.last_mut().expect("Convert must exist");
+                    if let syn::PathArguments::AngleBracketed(arguments) = &mut outer.arguments
+                        && let Some(syn::GenericArgument::Type(syn::Type::Path(argument))) =
+                            arguments.args.first_mut()
+                    {
+                        let mut inputs = Punctuated::new();
+                        inputs.push(syn::NamedArg {
+                            attrs: Vec::new(),
+                            name: None,
+                            ty: syn::parse_str(&format!("Type{suffix}"))
+                                .expect("the generated input type must parse"),
+                        });
+                        argument
+                            .path
+                            .segments
+                            .last_mut()
+                            .expect("Fn must exist")
+                            .arguments = syn::PathArguments::Parenthesized(
+                            syn::ParenthesizedGenericArguments {
+                                paren_token: Paren::default(),
+                                inputs,
+                                output: syn::ReturnType::Default,
+                            },
+                        );
+                    }
+
+                    prop_assert!(matches!(
+                        trait_path_projection(&path, &syn::Generics::default(), &[]),
+                        TraitPathProjection::Unsupported
+                    ));
+                }
+
+                #[test]
+                fn every_generated_module_shape_preserves_parser_only_refusal(
+                    suffix in "[A-Za-z0-9]{0,7}",
+                ) {
+                    let module_name = format!("module_{suffix}");
+                    let invalid = format!("fn broken_{suffix}(");
+                    prop_assert!(Index::parse(&invalid, &unix_configuration()).is_err());
+                    for unsupported_gate in [
+                        format!(
+                            "#[cfg(version(\"1.70\"))] fn gated_{suffix}() {{}}"
+                        ),
+                        format!(
+                            "#[cfg(version(\"1.70\"))] mod gated_{suffix} {{}}"
+                        ),
+                    ] {
+                        prop_assert!(
+                            Index::parse(&unsupported_gate, &unix_configuration()).is_err()
+                        );
+                    }
+
+                    let source = format!(
+                        "#![allow(dead_code)]\n\
+                         macro_rules! marker {{ () => {{}} }}\n\
+                         marker!();\n\
+                         #[cfg(test)] mod tests {{}}\n\
+                         mod external;\n\
+                         const OUTER: usize = 1;\n\
+                         mod {module_name} {{\n\
+                             use super::OUTER;\n\
+                             fn free() {{}}\n\
+                             struct Target;\n\
+                             impl Convert<Outer<OUTER>> for Target {{\n\
+                                 fn convert() {{}}\n\
+                             }}\n\
+                         }}"
+                    );
+                    let index = Index::parse(&source, &unix_configuration())
+                        .expect("the generated module matrix must parse");
+                    let identities = index
+                        .functions()
+                        .into_iter()
+                        .map(|function| function.identity.qualified())
+                        .collect::<Vec<_>>();
+                    prop_assert_eq!(identities, [format!("{module_name}::free")]);
+                }
+
+                #[test]
+                fn every_generated_sibling_pair_retains_source_order(
+                    left in "[A-Z][A-Za-z0-9_]{0,7}",
+                    right in "[A-Z][A-Za-z0-9_]{0,7}",
+                ) {
+                    let text = format!("Convert<{left},{right}>");
+
+                    prop_assert_eq!(
+                        indexed_trait_projection(&text),
+                        Some(format!("<{text} for Target>::convert")),
+                    );
+                }
+
+                #[test]
+                fn every_generated_node_above_the_ceiling_is_non_targeting(
+                    suffix in "[A-Z][A-Za-z0-9_]{0,7}",
+                ) {
+                    let nested = (1..=MAX_TRAIT_ARGUMENTS).fold(suffix, |inner, index| {
+                        format!("Node{index}<{inner}>")
+                    });
+                    let text = format!("Convert<{nested}>");
+
+                    prop_assert_eq!(indexed_trait_projection(&text), None);
+                }
+
+                #[test]
                 fn exercises_every_impl_owner_and_path_boundary(
                     suffix in "[A-Z][A-Za-z0-9]{0,7}",
                 ) {
@@ -1792,25 +2426,25 @@ mod proptests {
                         ("From", Some("From")),
                         ("From<process::Error>", Some("From<process::Error>")),
                         ("Convert<source::Error,target::Error>", Some("Convert<source::Error,target::Error>")),
-                        ("From<Vec<u8>>", None),
+                        ("From<Vec<u8>>", Some("From<Vec<u8>>")),
+                        (
+                            "TryFrom<Dag<NestedWorkflow<T>>>",
+                            Some("TryFrom<Dag<NestedWorkflow<T>>>")
+                        ),
                         ("From<<Type as Trait>::Assoc>", None),
                         ("Borrow<'a>", None),
+                        ("Array<3>", None),
+                        ("Iterator<Item = u8>", None),
+                        ("From<&u8>", None),
+                        ("From<(u8,u8)>", None),
+                        ("From<Outer<T>::Inner>", None),
                     ];
                     for (text, expected) in path_cases {
-                        let path = syn::parse_str::<Path>(text)
-                            .expect("the fixed trait path must parse");
-                        let rendered = trait_path_text(&path);
-                        prop_assert_eq!(rendered.as_deref(), expected);
+                        let rendered = indexed_trait_projection(text);
+                        let expected_identity =
+                            expected.map(|path| format!("<{path} for Target>::convert"));
+                        prop_assert_eq!(rendered, expected_identity);
                     }
-                    let parsed_parenthesized = syn::parse_str::<TypeParamBound>("Fn()")
-                        .expect("the fixed parenthesized trait bound must parse");
-                    let TypeParamBound::Trait(parenthesized_bound) = parsed_parenthesized else {
-                        return Err(TestCaseError::fail(
-                            "the fixed parenthesized bound must be a trait",
-                        ));
-                    };
-                    prop_assert_eq!(trait_path_text(&parenthesized_bound.path), None);
-
                     let supported = syn::parse_str::<Type>(&format!("model::Type{suffix}"))
                         .expect("the generated type path must parse");
                     prop_assert_eq!(

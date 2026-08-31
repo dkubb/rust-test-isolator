@@ -491,7 +491,7 @@ mod tests {
     mod map_public {
         use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
         use crate::contracts::public::{Contracts, Error, class_set_with, map_public, prefix_of};
-        use crate::model::contract::{self, ContractSet, Property, TestId, Unit};
+        use crate::model::contract::{self, ContractPrefix, ContractSet, Property, TestId, Unit};
         use crate::model::function::{
             CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
             ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName,
@@ -580,6 +580,42 @@ mod tests {
                 ],
                 "owner-qualified contract prefixes must preserve structured owners"
             );
+        }
+
+        #[test]
+        fn projects_nested_generic_trait_owners_to_exact_contract_namespaces() {
+            let cases = [
+                (
+                    "TryFrom<Dag<NestedWorkflow<T>>>",
+                    "tests::workflow::try_from::dag::nested_workflow::t::try_from",
+                ),
+                (
+                    "TryFrom<RawWorkflow<T>>",
+                    "tests::workflow::try_from::raw_workflow::t::try_from",
+                ),
+            ];
+
+            for (trait_path, expected) in cases {
+                let mut key = target("beta", "try_from").key().clone();
+                key.owner = Owner::Trait {
+                    trait_path: TraitPath::parse(trait_path)
+                        .expect("the nested trait path must parse"),
+                    type_path: TypePath::parse("Workflow")
+                        .expect("the implementing type path must parse"),
+                };
+
+                let observed = [
+                    prefix_of::<Unit>(&key)
+                        .expect("the nested unit owner must project")
+                        .to_string(),
+                    ContractPrefix::<Property>::for_function(&key)
+                        .expect("the nested property owner must project")
+                        .to_string(),
+                ];
+                let expected_property = expected.replacen("tests::", "proptests::", 1);
+
+                assert_eq!(observed, [expected.to_owned(), expected_property]);
+            }
         }
 
         #[test]
