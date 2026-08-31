@@ -323,16 +323,20 @@ identical implementations distinguished only by those arguments still
 collide and refuse as ambiguous.
 
 The production current-schema structured owner evidence MUST retain that full
-generic trait identity. Compatibility renderers MUST NOT rewrite an already
-published schema: schemas V7 through V10 project a supported generic trait to
-the base trait path they historically carried, while the current schema
-retains its ordered arguments. That projection applies to every
+generic trait identity. Compatibility renderers MUST preserve every published
+non-colliding schema value: schemas V7 through V10 project a supported generic
+trait to the base trait path they historically carried, while the current
+schema retains its ordered arguments. That projection applies to every
 identity-bearing coordinate, including run identity, normalized selection,
 task and target displays, structured failure identity, and contract prefixes.
 Canonical identity, task, and contract-scope sets MUST be ordered and
-deduplicated after projection into the selected schema, preserving the
-published legacy order as well as its values. The normalized selection query
-array MUST retain caller order.
+deduplicated after projection into the selected schema only when every
+distinct current task retains a distinct projected task identity. If two
+distinct current tasks project to one legacy task identity, the renderer MUST
+refuse the complete document before emitting any event; it MUST NOT merge,
+deduplicate, or aggregate their outcomes. Non-colliding documents preserve the
+published legacy order and values. The normalized selection query array MUST
+retain caller order.
 
 Every syntactically valid selected Rust change MUST be admissible. Recognized
 non-targeting constructs — including structure definitions and fields,

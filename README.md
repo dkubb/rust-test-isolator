@@ -267,19 +267,23 @@ a non-empty `acquisitions` array. Each acquisition names its path and present-
 or-absent state and contains a non-empty `calls` array: present source has the
 successful exact-path `ls-tree` call followed by `cat-file`, while proven
 absence has only the successful listing. Unobserved seams never fabricate a
-call. V1 through V10 rendering remains byte-compatible. V7 through V10 project
-a supported generic trait owner to its base trait path, while V11 retains its
-ordered arguments in run identity, selection, task and target identity,
-failure detail, and contract prefixes. V1 through V9 compatibility renderers
-project proven candidate absence onto the prior `passed` task with a blank
-observation and explicit empty mutation evidence. Production emits only V11;
-consumers that implement only older versions must reject it.
+call. Non-colliding V1 through V10 rendering remains byte-compatible. If two
+distinct current tasks project to one legacy identity, the complete legacy
+document is refused with a typed collision before any event is composed. V7
+through V10 project a supported generic trait owner to its base trait path,
+while V11 retains its ordered arguments in run identity, selection, task and
+target identity, failure detail, and contract prefixes. V1 through V9
+compatibility renderers project proven candidate absence onto the prior
+`passed` task with a blank observation and explicit empty mutation evidence.
+Production emits only V11; consumers that implement only older versions must
+reject it.
 
-Every schema-sensitive identity, task, and contract-scope set is canonically
-ordered and deduplicated after that projection. Legacy run IDs and task arrays
+Every non-colliding schema-sensitive identity, task, and contract-scope set is
+canonically ordered after that projection. Legacy run IDs and task arrays
 therefore retain their published order even when V11 generic arguments would
-sort the source targets differently. The `selection.queries` array continues
-to retain caller-query order.
+sort the source targets differently. A colliding projection is never silently
+deduplicated. The `selection.queries` array continues to retain caller-query
+order.
 
 During an active CLI invocation, Ctrl-C requests cooperative interruption.
 Cancellation before admission starts no child. An admitted child is stopped at

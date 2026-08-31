@@ -111,6 +111,76 @@ pub enum Error {
         /// The exact repository-path composition refusal.
         source: RepositoryError,
     },
+    /// A legacy schema would erase owner detail from distinct current tasks.
+    LegacyTaskIdentityCollision {
+        /// The checked legacy projection collision.
+        collision: LegacyTaskIdentityCollision,
+    },
+}
+
+/// Proof that one legacy schema projects two distinct current tasks onto one
+/// task identity.
+///
+/// Its fields are private so callers cannot construct a current-schema
+/// collision, repeat one current identity, or attach an unrelated projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyTaskIdentityCollision {
+    /// The checked lossy legacy schema.
+    schema_version: SchemaVersion,
+    /// The first checked distinct current identity.
+    first: Box<TaskId>,
+    /// The second checked distinct current identity.
+    second: Box<TaskId>,
+    /// The checked equal legacy projection.
+    projected: Box<TaskId>,
+}
+
+impl LegacyTaskIdentityCollision {
+    /// Builds the proof exactly when the two distinct current tasks collide
+    /// under a legacy projection.
+    fn new(schema_version: SchemaVersion, first: &Task, second: &Task) -> Option<Self> {
+        if schema_version >= SchemaVersion::V11 || first.id() == second.id() {
+            return None;
+        }
+        let projected = wire_task_key(schema_version, first);
+        if projected != wire_task_key(schema_version, second) {
+            return None;
+        }
+        Some(Self {
+            schema_version,
+            first: Box::new(first.id().clone()),
+            second: Box::new(second.id().clone()),
+            projected: Box::new(projected),
+        })
+    }
+
+    /// The lossy legacy schema.
+    #[inline]
+    #[must_use]
+    pub const fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
+
+    /// The first distinct current task identity.
+    #[inline]
+    #[must_use]
+    pub fn first(&self) -> &TaskId {
+        &self.first
+    }
+
+    /// The second distinct current task identity.
+    #[inline]
+    #[must_use]
+    pub fn second(&self) -> &TaskId {
+        &self.second
+    }
+
+    /// The one legacy task identity both current tasks project to.
+    #[inline]
+    #[must_use]
+    pub fn projected(&self) -> &TaskId {
+        &self.projected
+    }
 }
 
 impl fmt::Display for Error {
@@ -138,6 +208,14 @@ impl fmt::Display for Error {
                     "artifact presentation path could not be composed: {source}"
                 )
             }
+            Self::LegacyTaskIdentityCollision { collision } => write!(
+                f,
+                "evidence schema {} projects distinct tasks {} and {} to {}",
+                collision.schema_version(),
+                collision.first(),
+                collision.second(),
+                collision.projected()
+            ),
         }
     }
 }
@@ -152,7 +230,9 @@ impl error::Error for Error {
         match self {
             Self::Json { source } => Some(source),
             Self::ArtifactPath { source } => Some(source),
-            Self::UnsupportedSchemaVersion { .. } | Self::IntegerOutOfRange { .. } => None,
+            Self::UnsupportedSchemaVersion { .. }
+            | Self::IntegerOutOfRange { .. }
+            | Self::LegacyTaskIdentityCollision { .. } => None,
         }
     }
 }
@@ -2321,18 +2401,26 @@ impl Run {
     /// Every event after the fixed schema has composed its known keys.
     fn composed_events(&self, compose_claim: &mut ClaimComposer<'_>) -> Result<Vec<Event>, Error> {
         let mut events: Vec<Event> = Vec::new();
-        for outcome in self.wire_outcomes() {
+        let outcomes = self.wire_outcomes()?;
+        for outcome in &outcomes {
             events.push(self.task_event(outcome, compose_claim)?);
         }
-        events.push(self.summary_event(compose_claim)?);
+        events.push(self.summary_event(&outcomes, compose_claim)?);
         Ok(events)
     }
 
-    /// Every outcome in the selected schema's canonical task order.
-    fn wire_outcomes(&self) -> Vec<&TaskOutcome> {
+    /// Every outcome in one injective selected-schema task order.
+    fn wire_outcomes(&self) -> Result<Vec<&TaskOutcome>, Error> {
         let mut outcomes = self.summary.outcomes().collect::<Vec<_>>();
         outcomes.sort_by_key(|outcome| wire_task_key(self.schema_version, &outcome.task));
-        outcomes
+        for (first, second) in outcomes.iter().zip(outcomes.iter().skip(1)) {
+            if let Some(collision) =
+                LegacyTaskIdentityCollision::new(self.schema_version, &first.task, &second.task)
+            {
+                return Err(Error::LegacyTaskIdentityCollision { collision });
+            }
+        }
+        Ok(outcomes)
     }
 
     /// The complete JSONL document, one event per line.
@@ -2509,7 +2597,11 @@ impl Run {
     }
 
     /// The run summary event.
-    fn summary_event(&self, compose_claim: &mut ClaimComposer<'_>) -> Result<Event, Error> {
+    fn summary_event(
+        &self,
+        outcomes: &[&TaskOutcome],
+        compose_claim: &mut ClaimComposer<'_>,
+    ) -> Result<Event, Error> {
         let mut entries = self.common("run_summary");
         entries.push((
             KnownKey::Verdict.into(),
@@ -2558,7 +2650,7 @@ impl Run {
             }
         }
         let mut tasks: Vec<Value> = Vec::new();
-        for outcome in self.wire_outcomes() {
+        for outcome in outcomes {
             let mut task = vec![
                 (
                     KnownKey::TaskId.into(),
@@ -4108,7 +4200,7 @@ mod tests {
     use crate::cli::Mode;
     use crate::discover::current::{FunctionDisposition, FunctionSelection};
     use crate::discover::targets::Discovery;
-    use crate::evidence::{Run, RunOptions, RunSelection, SchemaVersion};
+    use crate::evidence::{Error, Run, RunOptions, RunSelection, SchemaVersion};
     use crate::failure::FailureClass;
     use crate::model::contract::{
         BinaryKind, ClassTag, ContractPrefix, ContractSet, Property, RunnerBinaryId, TestBinaryId,
@@ -4135,6 +4227,20 @@ mod tests {
     use core::iter;
     use core::num::NonZeroUsize;
     use std::collections::BTreeSet;
+
+    /// Every legacy schema that erases supported generic trait arguments.
+    pub(super) const LEGACY_SCHEMAS: [SchemaVersion; 10] = [
+        SchemaVersion::V1,
+        SchemaVersion::V2,
+        SchemaVersion::V3,
+        SchemaVersion::V4,
+        SchemaVersion::V5,
+        SchemaVersion::V6,
+        SchemaVersion::V7,
+        SchemaVersion::V8,
+        SchemaVersion::V9,
+        SchemaVersion::V10,
+    ];
 
     /// The fixture repository snapshot with the given excluded roots.
     fn snapshot_with_roots(
@@ -4279,6 +4385,161 @@ mod tests {
         let mut function = key(name);
         function.owner = owner;
         task_with_function(&function)
+    }
+
+    /// One generic-trait task for a supported owner argument.
+    pub(super) fn generic_trait_task(argument: &str) -> Task {
+        task_with_owner(
+            "from",
+            Owner::Trait {
+                trait_path: TraitPath::parse(&format!("From<{argument}>"))
+                    .expect("the generic trait path must parse"),
+                type_path: TypePath::parse("Error").expect("the implementing type path must parse"),
+            },
+        )
+    }
+
+    /// One legacy-schema run whose distinct current owners collapse to one task identity.
+    pub(super) fn legacy_owner_collision(
+        schema_version: SchemaVersion,
+        first_argument: &str,
+        second_argument: &str,
+    ) -> Run {
+        Run::new(
+            Selector::parse("HEAD").expect("the selector must parse"),
+            options(),
+            RunSummary::from_outcomes(
+                snapshot('a'),
+                Mode::Test,
+                vec![
+                    TaskOutcome {
+                        task: task("alpha"),
+                        state: passed(),
+                    },
+                    TaskOutcome {
+                        task: generic_trait_task(first_argument),
+                        state: passed(),
+                    },
+                    TaskOutcome {
+                        task: generic_trait_task(second_argument),
+                        state: TerminalState::Refused {
+                            class: FailureClass::Verification,
+                            detail: Diagnostic::bounded("the second task refused"),
+                        },
+                    },
+                ],
+            )
+            .expect("the distinct current outcomes must summarize"),
+        )
+        .with_schema_version_for_test(schema_version)
+    }
+
+    /// Verifies the complete typed payload of one legacy projection refusal.
+    pub(super) fn assert_legacy_owner_collision(
+        error: &Error,
+        schema_version: SchemaVersion,
+        first_argument: &str,
+        second_argument: &str,
+    ) {
+        assert!(matches!(error, Error::LegacyTaskIdentityCollision { .. }));
+        if let Error::LegacyTaskIdentityCollision { collision } = error {
+            let mut observed = [
+                collision.first().to_string(),
+                collision.second().to_string(),
+            ];
+            observed.sort_unstable();
+            let mut expected = [
+                format!("model::<From<{first_argument}> for Error>::from#test"),
+                format!("model::<From<{second_argument}> for Error>::from#test"),
+            ];
+            expected.sort_unstable();
+            assert_eq!(collision.schema_version(), schema_version);
+            assert!(collision.first() < collision.second());
+            assert_eq!(observed, expected);
+            assert_eq!(
+                collision.projected().to_string(),
+                "model::<From for Error>::from#test"
+            );
+        }
+    }
+
+    mod legacy_task_identity_collision {
+        use crate::evidence::{Error, LegacyTaskIdentityCollision, SchemaVersion};
+
+        fn assert_repeated_task_is_refused() {
+            let repeated = super::generic_trait_task("Alpha");
+            assert_eq!(
+                LegacyTaskIdentityCollision::new(SchemaVersion::V10, &repeated, &repeated,),
+                None
+            );
+        }
+
+        fn collision() -> Result<LegacyTaskIdentityCollision, Error> {
+            assert_repeated_task_is_refused();
+            let error = super::legacy_owner_collision(SchemaVersion::V10, "Alpha", "Beta")
+                .events()
+                .expect_err("the lossy legacy projection must refuse");
+            match error {
+                Error::LegacyTaskIdentityCollision { collision } => Ok(collision),
+                other @ (Error::Json { .. }
+                | Error::UnsupportedSchemaVersion { .. }
+                | Error::IntegerOutOfRange { .. }
+                | Error::ArtifactPath { .. }) => Err(other),
+            }
+        }
+
+        mod schema_version {
+            use super::SchemaVersion;
+
+            #[test]
+            fn exposes_the_checked_legacy_schema() {
+                assert_eq!(
+                    super::collision()
+                        .expect("the fixture must produce a collision")
+                        .schema_version(),
+                    SchemaVersion::V10
+                );
+            }
+        }
+
+        mod first {
+            #[test]
+            fn exposes_the_first_distinct_current_identity() {
+                assert_eq!(
+                    super::collision()
+                        .expect("the fixture must produce a collision")
+                        .first()
+                        .to_string(),
+                    "model::<From<Alpha> for Error>::from#test"
+                );
+            }
+        }
+
+        mod second {
+            #[test]
+            fn exposes_the_second_distinct_current_identity() {
+                assert_eq!(
+                    super::collision()
+                        .expect("the fixture must produce a collision")
+                        .second()
+                        .to_string(),
+                    "model::<From<Beta> for Error>::from#test"
+                );
+            }
+        }
+
+        mod projected {
+            #[test]
+            fn exposes_the_shared_legacy_projection() {
+                assert_eq!(
+                    super::collision()
+                        .expect("the fixture must produce a collision")
+                        .projected()
+                        .to_string(),
+                    "model::<From for Error>::from#test"
+                );
+            }
+        }
     }
 
     /// A default-mode task for one exact fixture function key.
@@ -4870,6 +5131,135 @@ mod tests {
         }
     }
 
+    /// The owner-qualified `Error` contracts added after the Stage 11 ledger.
+    mod error {
+        /// The `fmt::Display for Error` owner.
+        mod fmt {
+            /// The `Display` trait component.
+            mod display {
+                /// The `fmt` function contract.
+                mod fmt {
+                    use crate::evidence::json;
+                    use crate::evidence::{Error, SchemaVersion};
+                    use crate::model::repository::Error as RepositoryError;
+
+                    #[test]
+                    fn renders_every_error_variant() {
+                        let collision = super::super::super::super::legacy_owner_collision(
+                            SchemaVersion::V10,
+                            "process::Error",
+                            "selection::Error",
+                        )
+                        .events()
+                        .expect_err("the lossy schema must refuse");
+
+                        assert_eq!(
+                            Error::from(json::Error::EmptyKey).to_string(),
+                            "evidence could not be composed: an object key must not be empty"
+                        );
+                        assert_eq!(
+                            Error::UnsupportedSchemaVersion {
+                                version: "12".to_owned(),
+                            }
+                            .to_string(),
+                            "evidence schema version \"12\" is not supported by this build"
+                        );
+                        assert_eq!(
+                            Error::IntegerOutOfRange {
+                                domain: "generated function count",
+                                value: 1,
+                            }
+                            .to_string(),
+                            "generated function count 1 cannot fit the evidence integer carrier"
+                        );
+                        assert_eq!(
+                            Error::ArtifactPath {
+                                source: RepositoryError::TooLong {
+                                    domain: "path",
+                                    limit: 4,
+                                    length: 5,
+                                },
+                            }
+                            .to_string(),
+                            "artifact presentation path could not be composed: path is 5 bytes, above the 4-byte limit"
+                        );
+                        assert_eq!(
+                            collision.to_string(),
+                            "evidence schema 10 projects distinct tasks \
+                             model::<From<process::Error> for Error>::from#test and \
+                             model::<From<selection::Error> for Error>::from#test to \
+                             model::<From for Error>::from#test"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// The `error::Error for Error` owner.
+        #[expect(
+            clippy::module_inception,
+            reason = "the contract path mirrors the exact Rust source identity"
+        )]
+        mod error {
+            /// The trait's `Error` component.
+            #[expect(
+                clippy::module_inception,
+                reason = "the contract path mirrors the exact Rust source identity"
+            )]
+            mod error {
+                /// The `source` function contract.
+                mod source {
+                    use crate::evidence::json;
+                    use crate::evidence::{Error, SchemaVersion};
+                    use crate::model::repository::Error as RepositoryError;
+                    use core::error::Error as _;
+
+                    #[test]
+                    fn exposes_only_underlying_error_sources() {
+                        let collision = super::super::super::super::legacy_owner_collision(
+                            SchemaVersion::V10,
+                            "process::Error",
+                            "selection::Error",
+                        )
+                        .events()
+                        .expect_err("the lossy schema must refuse");
+
+                        let observed = [
+                            Error::from(json::Error::EmptyKey),
+                            Error::ArtifactPath {
+                                source: RepositoryError::TooLong {
+                                    domain: "path",
+                                    limit: 4,
+                                    length: 5,
+                                },
+                            },
+                            Error::UnsupportedSchemaVersion {
+                                version: "12".to_owned(),
+                            },
+                            Error::IntegerOutOfRange {
+                                domain: "generated function count",
+                                value: 1,
+                            },
+                            collision,
+                        ]
+                        .map(|error| error.source().map(ToString::to_string));
+
+                        assert_eq!(
+                            observed,
+                            [
+                                Some("an object key must not be empty".to_owned()),
+                                Some("path is 5 bytes, above the 4-byte limit".to_owned()),
+                                None,
+                                None,
+                                None,
+                            ]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// The `SchemaVersion` contracts.
     mod schema_version {
         /// The `SchemaVersion::parse` contract.
@@ -5042,9 +5432,11 @@ mod tests {
 
         /// Renders only the closed selection object from one summary event.
         fn rendered_at(schema_version: SchemaVersion, selection: RunSelection) -> String {
-            run(selection)
-                .with_schema_version_for_test(schema_version)
-                .summary_event(&mut coverage_claim)
+            let run = run(selection).with_schema_version_for_test(schema_version);
+            let outcomes = run
+                .wire_outcomes()
+                .expect("the empty selection has an injective task order");
+            run.summary_event(&outcomes, &mut coverage_claim)
                 .expect("the selection summary must compose")
                 .object()
                 .get(&Key::from(KnownKey::Selection))
@@ -6777,9 +7169,12 @@ mod tests {
         #[test]
         fn renders_the_terminal_identity_and_empty_verdict() {
             let run = run("HEAD", 'a', &[]);
+            let outcomes = run
+                .wire_outcomes()
+                .expect("the empty run has an injective task order");
 
             let event = run
-                .summary_event(&mut coverage_claim)
+                .summary_event(&outcomes, &mut coverage_claim)
                 .expect("the summary fixture must compose");
             let observed = ["event", "verdict", "task_count", "termination"].map(|name| {
                 event
@@ -7149,6 +7544,24 @@ mod tests {
             /// Canonical JSON for the source-level union boundary.
             const CLAIM_JSON: &str = "{\"boundary\":\"task-target-owned-source-span\",\
              \"generated_function_count\":2,\"kind\":\"source-level-union\"}";
+
+            #[test]
+            fn refuses_distinct_tasks_that_share_one_legacy_identity() {
+                let run = super::super::legacy_owner_collision(
+                    SchemaVersion::V10,
+                    "process::Error",
+                    "selection::Error",
+                );
+
+                let error = run.events().expect_err("the lossy schema must refuse");
+
+                super::super::assert_legacy_owner_collision(
+                    &error,
+                    SchemaVersion::V10,
+                    "process::Error",
+                    "selection::Error",
+                );
+            }
 
             /// Renders one task with the given mode, scope, and state.
             fn rendered_task(mode: Mode, scope: TaskScope, state: TerminalState) -> String {
@@ -8673,12 +9086,79 @@ mod tests {
 
         /// The `Run::render` contract.
         mod render {
+            use crate::evidence::SchemaVersion;
+
             #[test]
             fn preserves_legacy_generic_owner_identity_and_order() {
                 super::super::assert_legacy_generic_order();
                 super::super::assert_every_owner_shape_renders("process::Error");
                 super::super::assert_every_task_scope_renders();
                 super::super::assert_composed_event_refusals_propagate();
+            }
+
+            #[test]
+            fn refuses_a_document_with_colliding_legacy_task_identities() {
+                let run = super::super::legacy_owner_collision(
+                    SchemaVersion::V10,
+                    "process::Error",
+                    "selection::Error",
+                );
+
+                let _error = run
+                    .render()
+                    .expect_err("the lossy legacy document must refuse");
+            }
+
+            #[test]
+            fn retains_both_distinct_tasks_in_the_current_schema() {
+                let run = super::super::legacy_owner_collision(
+                    SchemaVersion::V11,
+                    "process::Error",
+                    "selection::Error",
+                );
+
+                let rendered = run
+                    .render()
+                    .expect("the current schema must retain both task identities");
+                let events = rendered
+                    .lines()
+                    .map(|line| {
+                        serde_json::from_str::<serde_json::Value>(line)
+                            .expect("every evidence event must parse")
+                    })
+                    .collect::<Vec<_>>();
+                let expected_ids = [
+                    "model::alpha#test",
+                    "model::<From<process::Error> for Error>::from#test",
+                    "model::<From<selection::Error> for Error>::from#test",
+                ];
+                let observed_events = events
+                    .iter()
+                    .take(3)
+                    .map(|event| event["task_id"].as_str())
+                    .collect::<Vec<_>>();
+                let summary = events.last().expect("the summary event must exist");
+                let summary_ids = summary["tasks"]
+                    .as_array()
+                    .expect("the summary task array must exist")
+                    .iter()
+                    .map(|task| task["task_id"].as_str())
+                    .collect::<Vec<_>>();
+                let summary_states = summary["tasks"]
+                    .as_array()
+                    .expect("the summary task array must exist")
+                    .iter()
+                    .map(|task| task["state"].as_str())
+                    .collect::<Vec<_>>();
+
+                assert_eq!(events.len(), 4);
+                assert_eq!(observed_events, expected_ids.map(Some));
+                assert_eq!(summary_ids, expected_ids.map(Some));
+                assert_eq!(
+                    summary_states,
+                    [Some("passed"), Some("passed"), Some("refused")]
+                );
+                assert!(!rendered.contains("<From for Error>"));
             }
         }
     }
@@ -8690,6 +9170,123 @@ mod tests {
     reason = "property contracts stay inline with the production function they verify"
 )]
 mod proptests {
+    #[expect(
+        clippy::expect_used,
+        reason = "the generated accessor witnesses require one valid checked collision"
+    )]
+    mod legacy_task_identity_collision {
+        use crate::evidence::{Error, LegacyTaskIdentityCollision, SchemaVersion};
+        use proptest::prelude::*;
+
+        fn assert_repeated_task_is_refused(argument: &str) {
+            let repeated = super::super::tests::generic_trait_task(argument);
+            assert_eq!(
+                LegacyTaskIdentityCollision::new(SchemaVersion::V10, &repeated, &repeated,),
+                None
+            );
+        }
+
+        fn collision(first: &str, second: &str) -> Result<LegacyTaskIdentityCollision, Error> {
+            assert_repeated_task_is_refused(first);
+            let error =
+                super::super::tests::legacy_owner_collision(SchemaVersion::V10, first, second)
+                    .events()
+                    .expect_err("the generated lossy legacy projection must refuse");
+            match error {
+                Error::LegacyTaskIdentityCollision { collision } => Ok(collision),
+                other @ (Error::Json { .. }
+                | Error::UnsupportedSchemaVersion { .. }
+                | Error::IntegerOutOfRange { .. }
+                | Error::ArtifactPath { .. }) => Err(other),
+            }
+        }
+
+        mod schema_version {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn exposes_the_checked_legacy_schema_for_every_distinct_pair(
+                    first in "[a-z][a-z0-9_]{0,7}::Error",
+                    second in "[a-z][a-z0-9_]{0,7}::Error",
+                ) {
+                    prop_assume!(first != second);
+                    prop_assert_eq!(
+                        super::collision(&first, &second)
+                            .expect("the generated fixture must produce a collision")
+                            .schema_version(),
+                        SchemaVersion::V10
+                    );
+                }
+            }
+        }
+
+        mod first {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn exposes_every_first_distinct_current_identity(
+                    first in "[a-z][a-z0-9_]{0,7}::Error",
+                    second in "[a-z][a-z0-9_]{0,7}::Error",
+                ) {
+                    prop_assume!(first != second);
+                    let expected = [
+                        format!("model::<From<{first}> for Error>::from#test"),
+                        format!("model::<From<{second}> for Error>::from#test"),
+                    ];
+                    let collision = super::collision(&first, &second)
+                        .expect("the generated fixture must produce a collision");
+                    prop_assert!(collision.first() < collision.second());
+                    prop_assert!(expected.contains(&collision.first().to_string()));
+                }
+            }
+        }
+
+        mod second {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn exposes_every_second_distinct_current_identity(
+                    first in "[a-z][a-z0-9_]{0,7}::Error",
+                    second in "[a-z][a-z0-9_]{0,7}::Error",
+                ) {
+                    prop_assume!(first != second);
+                    let expected = [
+                        format!("model::<From<{first}> for Error>::from#test"),
+                        format!("model::<From<{second}> for Error>::from#test"),
+                    ];
+                    let collision = super::collision(&first, &second)
+                        .expect("the generated fixture must produce a collision");
+                    prop_assert!(collision.first() < collision.second());
+                    prop_assert!(expected.contains(&collision.second().to_string()));
+                }
+            }
+        }
+
+        mod projected {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn exposes_the_shared_projection_for_every_distinct_pair(
+                    first in "[a-z][a-z0-9_]{0,7}::Error",
+                    second in "[a-z][a-z0-9_]{0,7}::Error",
+                ) {
+                    prop_assume!(first != second);
+                    prop_assert_eq!(
+                        super::collision(&first, &second)
+                            .expect("the generated fixture must produce a collision")
+                            .projected()
+                            .to_string(),
+                        "model::<From for Error>::from#test"
+                    );
+                }
+            }
+        }
+    }
+
     #[expect(
         clippy::expect_used,
         reason = "the generated boundary witness must construct every closed evidence state"
@@ -9081,6 +9678,30 @@ mod proptests {
 
             proptest! {
                 #[test]
+                fn refuses_every_generated_distinct_legacy_owner_pair(
+                    first in "[a-z][a-z0-9_]{0,7}::Error",
+                    second in "[a-z][a-z0-9_]{0,7}::Error",
+                ) {
+                    prop_assume!(first != second);
+                    for version in super::super::super::tests::LEGACY_SCHEMAS {
+                        let run = super::super::super::tests::legacy_owner_collision(
+                            version,
+                            &first,
+                            &second,
+                        );
+                        let error = run.events()
+                            .expect_err("every lossy legacy projection must refuse");
+
+                        super::super::super::tests::assert_legacy_owner_collision(
+                            &error,
+                            version,
+                            &first,
+                            &second,
+                        );
+                    }
+                }
+
+                #[test]
                 fn v7_distinguishes_every_same_named_inherent_and_trait_method_in_failures_and_refusals(
                     name in "[a-z]{1,24}",
                     type_name in "[A-Z][a-z]{0,12}",
@@ -9328,11 +9949,39 @@ mod proptests {
             }
         }
 
+        #[expect(
+            clippy::expect_used,
+            reason = "the generated schema witness must construct only valid fixture states"
+        )]
         mod render {
-            use proptest::prelude::{ProptestConfig, proptest};
+            use proptest::prelude::{ProptestConfig, prop_assume, proptest};
 
             proptest! {
                 #![proptest_config(ProptestConfig::with_cases(16))]
+
+                #[test]
+                fn refuses_every_generated_document_with_a_legacy_owner_collision(
+                    first in "[a-z][a-z0-9_]{0,7}::Error",
+                    second in "[a-z][a-z0-9_]{0,7}::Error",
+                ) {
+                    prop_assume!(first != second);
+                    for version in super::super::super::tests::LEGACY_SCHEMAS {
+                        let run = super::super::super::tests::legacy_owner_collision(
+                            version,
+                            &first,
+                            &second,
+                        );
+                        let error = run.render()
+                            .expect_err("every lossy legacy document must refuse");
+
+                        super::super::super::tests::assert_legacy_owner_collision(
+                            &error,
+                            version,
+                            &first,
+                            &second,
+                        );
+                    }
+                }
 
                 #[test]
                 fn renders_every_supported_generic_owner_argument(
@@ -9342,6 +9991,193 @@ mod proptests {
                     super::super::super::tests::assert_every_owner_shape_renders(&argument);
                     super::super::super::tests::assert_every_task_scope_renders();
                     super::super::super::tests::assert_composed_event_refusals_propagate();
+                }
+            }
+        }
+    }
+
+    mod error {
+        mod fmt {
+            mod display {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "the generated refusal must expose its exact display contract"
+                )]
+                mod fmt {
+                    use crate::evidence::json;
+                    use crate::evidence::{Error, SchemaVersion};
+                    use crate::model::repository::Error as RepositoryError;
+                    use proptest::prelude::*;
+
+                    const ARTIFACT_BOUNDARY: usize = 1024;
+                    const ARTIFACT_END: usize = 2048;
+
+                    proptest! {
+                        #[test]
+                        fn renders_every_generated_error_variant(
+                            first in "[a-z][a-z0-9_]{0,7}::Error",
+                            second in "[a-z][a-z0-9_]{0,7}::Error",
+                            version in "[A-Za-z0-9]{1,8}",
+                            value in any::<usize>(),
+                            limit in 0..ARTIFACT_BOUNDARY,
+                            length in ARTIFACT_BOUNDARY..ARTIFACT_END,
+                        ) {
+                            prop_assume!(first != second);
+                            let collision = super::super::super::super::super::tests::legacy_owner_collision(
+                                SchemaVersion::V10,
+                                &first,
+                                &second,
+                            )
+                            .events()
+                            .expect_err("the lossy schema must refuse");
+                            let unsupported_rendered = format!(
+                                "evidence schema version {version:?} is not supported by this build"
+                            );
+                            let integer_rendered = format!(
+                                "generated function count {value} cannot fit the evidence integer carrier"
+                            );
+                            let artifact_rendered = format!(
+                                "artifact presentation path could not be composed: path is {length} bytes, above the {limit}-byte limit"
+                            );
+                            let Error::LegacyTaskIdentityCollision {
+                                collision: collision_proof,
+                            } = &collision else {
+                                return Err(TestCaseError::fail(format!(
+                                    "expected a legacy collision, observed {collision:?}"
+                                )));
+                            };
+                            prop_assert_eq!(
+                                collision_proof.schema_version(),
+                                SchemaVersion::V10
+                            );
+                            prop_assert!(collision_proof.first() < collision_proof.second());
+                            let collision_rendered = format!(
+                                "evidence schema {} projects distinct tasks {} and {} to {}",
+                                collision_proof.schema_version(),
+                                collision_proof.first(),
+                                collision_proof.second(),
+                                collision_proof.projected()
+                            );
+                            let observed = [
+                                Error::from(json::Error::EmptyKey),
+                                Error::UnsupportedSchemaVersion { version },
+                                Error::IntegerOutOfRange {
+                                    domain: "generated function count",
+                                    value,
+                                },
+                                Error::ArtifactPath {
+                                    source: RepositoryError::TooLong {
+                                        domain: "path",
+                                        limit,
+                                        length,
+                                    },
+                                },
+                                collision,
+                            ]
+                            .map(|error| error.to_string());
+
+                            prop_assert_eq!(
+                                observed,
+                                [
+                                    "evidence could not be composed: an object key must not be empty".to_owned(),
+                                    unsupported_rendered,
+                                    integer_rendered,
+                                    artifact_rendered,
+                                    collision_rendered,
+                                ]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        #[expect(
+            clippy::module_inception,
+            reason = "the contract path mirrors the exact Rust source identity"
+        )]
+        mod error {
+            #[expect(
+                clippy::module_inception,
+                reason = "the contract path mirrors the exact Rust source identity"
+            )]
+            mod error {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "the generated refusal must expose its exact source contract"
+                )]
+                mod source {
+                    use crate::evidence::json;
+                    use crate::evidence::{Error, SchemaVersion};
+                    use crate::model::repository::Error as RepositoryError;
+                    use core::error::Error as _;
+                    use proptest::prelude::*;
+
+                    const ARTIFACT_BOUNDARY: usize = 1024;
+                    const ARTIFACT_END: usize = 2048;
+
+                    proptest! {
+                        #[test]
+                        fn exposes_only_generated_underlying_error_sources(
+                            version in prop_oneof![
+                                Just(SchemaVersion::V1),
+                                Just(SchemaVersion::V2),
+                                Just(SchemaVersion::V3),
+                                Just(SchemaVersion::V4),
+                                Just(SchemaVersion::V5),
+                                Just(SchemaVersion::V6),
+                                Just(SchemaVersion::V7),
+                                Just(SchemaVersion::V8),
+                                Just(SchemaVersion::V9),
+                                Just(SchemaVersion::V10),
+                            ],
+                            unsupported in "[A-Za-z0-9]{1,8}",
+                            value in any::<usize>(),
+                            limit in 0..ARTIFACT_BOUNDARY,
+                            length in ARTIFACT_BOUNDARY..ARTIFACT_END,
+                        ) {
+                            let collision = super::super::super::super::super::tests::legacy_owner_collision(
+                                version,
+                                "process::Error",
+                                "selection::Error",
+                            )
+                            .events()
+                            .expect_err("the lossy schema must refuse");
+
+                            let observed = [
+                                Error::from(json::Error::EmptyKey),
+                                Error::ArtifactPath {
+                                    source: RepositoryError::TooLong {
+                                        domain: "path",
+                                        limit,
+                                        length,
+                                    },
+                                },
+                                Error::UnsupportedSchemaVersion {
+                                    version: unsupported,
+                                },
+                                Error::IntegerOutOfRange {
+                                    domain: "generated function count",
+                                    value,
+                                },
+                                collision,
+                            ]
+                            .map(|error| error.source().map(ToString::to_string));
+
+                            prop_assert_eq!(
+                                observed,
+                                [
+                                    Some("an object key must not be empty".to_owned()),
+                                    Some(format!(
+                                        "path is {length} bytes, above the {limit}-byte limit"
+                                    )),
+                                    None,
+                                    None,
+                                    None,
+                                ]
+                            );
+                        }
+                    }
                 }
             }
         }

@@ -884,15 +884,20 @@ prior `passed` task with blank observation and explicit empty mutation evidence
 and the prior `passed` aggregate verdict.
 
 Schema V11 adds supported generic trait arguments to structured owner identity
-without changing any V1-through-V10 document. V7 through V10 project such an
-owner to the base trait path they historically carried; V11 retains the
-ordered generic type-path arguments. The versioned projection is shared by run
-identity, normalized selection, task and target displays, nested failure and
-refusal evidence, structured owner detail, and contract prefixes. Production
-emits only V11. Canonical identity, task, and contract-scope sets are ordered
-and deduplicated after this versioned projection, so a V11 argument cannot
-reorder a V1-through-V10 run identity, task event, summary entry, or contract
-scope. The normalized selection array retains caller-query order.
+without changing any non-colliding V1-through-V10 document. V7 through V10
+project such an owner to the base trait path they historically carried; V11
+retains the ordered generic type-path arguments. The versioned projection is
+shared by run identity, normalized selection, task and target displays, nested
+failure and refusal evidence, structured owner detail, and contract prefixes.
+Production emits only V11. Canonical identity, task, and contract-scope sets
+are ordered after this versioned projection. Before a legacy document is
+composed, the renderer proves that the projection is injective over the
+current task set. Two distinct current tasks that project to one legacy task
+identity refuse the whole document before any event is emitted; their terminal
+outcomes are never merged, deduplicated, or aggregated. Non-colliding
+projection preserves the published V1-through-V10 run identity, task-event,
+summary-entry, and contract-scope order. The normalized selection array retains
+caller-query order.
 
 An adapter cannot discard that observation during a later projection:
 nextest listing retains it through inventory parsing and selection round-trip,

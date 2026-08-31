@@ -53,6 +53,7 @@ subject or a passing unit test.
 | 9 | Delivered | Bounded exact function queries, current-checkout direct selection, range intersection, schema-V9 evidence, and focused default, coverage, and mutation dogfood are implemented and tested. |
 | 10 | Delivered | Exact zero-candidate mutation projections produce explicit schema-V10 `not_applicable/no_generated_mutants` evidence, retain one task per applicable contract class, start no mutation child, and remain distinct from both `empty_selection` and mutation success. |
 | 11 | In progress | The owner-qualified mechanism, generic trait-argument identity, and equal/ancestor collision preflight are implemented. The migration ledger records all 128 mandatory prefixes and 412 legacy leaves as preserved; final exact aggregate self-dogfood of the Stage 11 mechanism, complete exact own-tree evidence for every Rust-affecting commit retained in the Stage 11 range, and an independent completeness audit remain. |
+| 12 | Delivered | Legacy evidence composition proves task-identity projection is injective and refuses the complete document before emission when distinct current generic owners collapse under schemas V1 through V10. |
 
 Delivery checkpoint: on 2026-08-19, `just ci` passed from clean `main` at
 `19b3231`. The metadata-only rewrap at `275364e` retained the exact gated tree
@@ -1061,6 +1062,33 @@ Current migration checkpoint:
 - `impl From<process::Error> for Error` and
   `impl From<selection::Error> for Error` now retain distinct canonical
   identities and exact `::`-only contract namespaces.
+
+## Stage 12: Refuse Lossy Legacy Owner Projection
+
+Goal: prevent compatibility rendering from merging distinct current task
+outcomes after an older schema erases generic trait-owner arguments.
+
+Status: Delivered.
+
+Acceptance:
+
+- schemas V1 through V10 project the complete current task set before
+  composing any event;
+- two distinct current task identities that project to one legacy task
+  identity produce a typed refusal naming the schema, both current tasks, and
+  the shared projected task;
+- no task observation or summary is emitted for a refused document;
+- schemas V1 through V10 remain byte-compatible for every non-colliding
+  document;
+- schema V11 retains each supported generic owner and remains injective for
+  the same task set; and
+- exact unit and property witnesses cover every legacy schema using the
+  already-supported pair `<From<process::Error> for Error>::from` and
+  `<From<selection::Error> for Error>::from`.
+
+This stage changes neither trait parsing nor the supported owner domain. The
+separate nested-generic trait-owner stage depends on this refusal so expanding
+the V11 identity domain cannot make legacy evidence silently lossy.
 
 ## Deferred Work
 
