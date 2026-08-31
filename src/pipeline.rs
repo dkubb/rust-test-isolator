@@ -8798,7 +8798,7 @@ mod tests {
             CapturedDiscovery, CleanupEvidence, CleanupRefusal, CleanupRetentionReason,
             DiscoveryContext, DispatchAttempt, Error, ModeAttempt, ModeDispatch,
             PrePlanCancellationCause, Request, ResolvedTargetSelection, RetainedCleanupRefusal,
-            RunControl, RunFailure, before_report, cargo_configuration_inputs,
+            RunControl, RunFailure, before_report, build_configuration, cargo_configuration_inputs,
             coverage_from_attempt, current_functions_from_inputs, discovered, discovered_for_run,
             dispatch_mode, fixture_source_target, mode_attempt_for_run, mode_summary,
             prepare_cargo_lockfile, render, selected_discovery_for_run, verified,
@@ -8829,9 +8829,8 @@ mod tests {
             TargetSet, TypePath, Visibility,
         };
         use crate::model::repository::{
-            AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile, RepositoryPath,
-            RepositorySnapshot, Subdirectory, TargetTriple, ToolName, ToolProbe, ToolVersions,
-            Version, fixture_cargo_execution_inputs,
+            AbsolutePath, ObjectId, RepositoryPath, RepositorySnapshot, Subdirectory, ToolName,
+            ToolProbe, ToolVersions, Version, fixture_cargo_execution_inputs,
         };
         use crate::model::selection::{FunctionQueries, FunctionQuery};
         use crate::model::selector::Selector;
@@ -9578,17 +9577,15 @@ mod tests {
             checkout: ObjectId,
             owned: &AbsolutePath,
         ) -> RepositorySnapshot {
+            let directory = PathBuf::from(root.to_string());
+            let build = build_configuration(&ProcessExecutor, &directory, &Cancellation::new())
+                .expect("the fixture host configuration must probe");
             RepositorySnapshot::new(
                 root.clone(),
                 checkout,
                 checkout,
                 Subdirectory::Root,
-                BuildConfiguration {
-                    target: TargetTriple::parse("aarch64-apple-darwin")
-                        .expect("the target triple must parse"),
-                    profile: Profile::Test,
-                    features: FeatureSelection::Default,
-                },
+                build,
                 fixture_cargo_execution_inputs(),
                 BTreeSet::from([owned.clone()]),
                 versions(),
