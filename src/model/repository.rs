@@ -2655,8 +2655,16 @@ mod proptests {
     mod absolute_path {
         /// The `AbsolutePath::join` contract.
         mod join {
-            use crate::model::repository::{AbsolutePath, RepositoryPath};
+            use crate::model::repository::{AbsolutePath, Error, MAX_PATH_BYTES, RepositoryPath};
             use proptest::prelude::{prop_assert_eq, proptest};
+
+            /// Builds one canonical path with sixteen full fixture components.
+            fn boundary_relative(final_length: usize) -> RepositoryPath {
+                let mut components = vec!["a".repeat(254); 16];
+                components.push("a".repeat(final_length));
+                RepositoryPath::parse(&components.join("/"))
+                    .expect("the bounded fixture path must parse")
+            }
 
             proptest! {
                 #[test]
@@ -2674,6 +2682,21 @@ mod proptests {
                         .expect("the bounded generated path must compose");
 
                     prop_assert_eq!(joined.to_string(), format!("/{root}/{relative}"));
+
+                    let boundary_root = AbsolutePath::parse("/a")
+                        .expect("the boundary root must parse");
+                    let exact = boundary_root
+                        .join(&boundary_relative(14))
+                        .expect("the exact aggregate path limit must compose");
+                    prop_assert_eq!(exact.relative().to_string().len(), MAX_PATH_BYTES);
+                    prop_assert_eq!(
+                        boundary_root.join(&boundary_relative(15)),
+                        Err(Error::TooLong {
+                            domain: "path",
+                            limit: MAX_PATH_BYTES,
+                            length: MAX_PATH_BYTES + 1,
+                        })
+                    );
                 }
             }
         }
