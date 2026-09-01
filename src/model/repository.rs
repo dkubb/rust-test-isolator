@@ -2651,6 +2651,34 @@ mod tests {
     reason = "property tests fail by panicking; the harness reports the message"
 )]
 mod proptests {
+    /// The `AbsolutePath` contracts.
+    mod absolute_path {
+        /// The `AbsolutePath::join` contract.
+        mod join {
+            use crate::model::repository::{AbsolutePath, RepositoryPath};
+            use proptest::prelude::{prop_assert_eq, proptest};
+
+            proptest! {
+                #[test]
+                fn appends_every_bounded_relative_path(
+                    root in "[a-z]{1,8}",
+                    relative in "[a-z]{1,8}(/[a-z]{1,8}){0,3}",
+                ) {
+                    let absolute = AbsolutePath::parse(&format!("/{root}"))
+                        .expect("the generated root must parse");
+                    let relative_path = RepositoryPath::parse(&relative)
+                        .expect("the generated relative path must parse");
+
+                    let joined = absolute
+                        .join(&relative_path)
+                        .expect("the bounded generated path must compose");
+
+                    prop_assert_eq!(joined.to_string(), format!("/{root}/{relative}"));
+                }
+            }
+        }
+    }
+
     /// The `ObjectId::parse` contract.
     mod object_id_parse {
         use crate::model::repository::{OBJECT_ID_BYTES, ObjectId};
