@@ -1400,22 +1400,20 @@ mod tests {
                 /// The `process::Error` type path.
                 mod error {
                     /// The `From<process::Error>::from` contract.
-                    mod from {
-                        use super::super::super::super::super::super::Error;
-                        use crate::process::Error as ProcessError;
+                    use super::super::super::super::super::Error;
+                    use crate::process::Error as ProcessError;
 
-                        #[test]
-                        fn retains_the_typed_source() {
-                            let source = ProcessError::Spawn {
-                                command: "cargo llvm-cov".to_owned(),
-                                detail: "injected".to_owned(),
-                            };
+                    #[test]
+                    fn retains_the_typed_source() {
+                        let source = ProcessError::Spawn {
+                            command: "cargo llvm-cov".to_owned(),
+                            detail: "injected".to_owned(),
+                        };
 
-                            let error = Error::from(source.clone());
-                            let expected = Error::Child { source };
+                        let error = Error::from(source.clone());
+                        let expected = Error::Child { source };
 
-                            assert_eq!(error, expected);
-                        }
+                        assert_eq!(error, expected);
                     }
                 }
             }
@@ -1425,22 +1423,20 @@ mod tests {
                 /// The `selection::Error` type path.
                 mod error {
                     /// The `From<selection::Error>::from` contract.
-                    mod from {
-                        use super::super::super::super::super::super::Error;
-                        use crate::contracts::selection;
+                    use super::super::super::super::super::Error;
+                    use crate::contracts::selection;
 
-                        #[test]
-                        fn retains_the_typed_source() {
-                            let source = selection::Error::Projection {
-                                missing: vec!["alpha::tests::unit".to_owned()],
-                                extra: vec!["alpha::tests::foreign".to_owned()],
-                            };
+                    #[test]
+                    fn retains_the_typed_source() {
+                        let source = selection::Error::Projection {
+                            missing: vec!["alpha::tests::unit".to_owned()],
+                            extra: vec!["alpha::tests::foreign".to_owned()],
+                        };
 
-                            let error = Error::from(source.clone());
-                            let expected = Error::Selection { source };
+                        let error = Error::from(source.clone());
+                        let expected = Error::Selection { source };
 
-                            assert_eq!(error, expected);
-                        }
+                        assert_eq!(error, expected);
                     }
                 }
             }
@@ -5116,27 +5112,25 @@ mod proptests {
             mod process {
                 mod error {
                     /// The `From<process::Error>::from` property contract.
-                    mod from {
-                        use super::super::super::super::super::super::Error;
-                        use crate::process::Error as ProcessError;
-                        use proptest::prelude::{prop_assert_eq, proptest};
-                        use proptest::string::string_regex;
+                    use super::super::super::super::super::Error;
+                    use crate::process::Error as ProcessError;
+                    use proptest::prelude::{prop_assert_eq, proptest};
+                    use proptest::string::string_regex;
 
-                        proptest! {
-                            #[test]
-                            fn retains_every_generated_typed_source(
-                                command in string_regex("[a-z][a-z0-9 -]{0,31}")
-                                    .expect("the command pattern must compile"),
-                                detail in string_regex("[a-z][a-z0-9 -]{0,31}")
-                                    .expect("the detail pattern must compile"),
-                            ) {
-                                let source = ProcessError::Spawn { command, detail };
+                    proptest! {
+                        #[test]
+                        fn retains_every_generated_typed_source(
+                            command in string_regex("[a-z][a-z0-9 -]{0,31}")
+                                .expect("the command pattern must compile"),
+                            detail in string_regex("[a-z][a-z0-9 -]{0,31}")
+                                .expect("the detail pattern must compile"),
+                        ) {
+                            let source = ProcessError::Spawn { command, detail };
 
-                                let error = Error::from(source.clone());
-                                let expected = Error::Child { source };
+                            let error = Error::from(source.clone());
+                            let expected = Error::Child { source };
 
-                                prop_assert_eq!(error, expected);
-                            }
+                            prop_assert_eq!(error, expected);
                         }
                     }
                 }
@@ -5145,30 +5139,28 @@ mod proptests {
             mod selection {
                 mod error {
                     /// The `From<selection::Error>::from` property contract.
-                    mod from {
-                        use super::super::super::super::super::super::Error;
-                        use crate::contracts::selection;
-                        use proptest::prelude::{prop_assert_eq, proptest};
-                        use proptest::string::string_regex;
+                    use super::super::super::super::super::Error;
+                    use crate::contracts::selection;
+                    use proptest::prelude::{prop_assert_eq, proptest};
+                    use proptest::string::string_regex;
 
-                        proptest! {
-                            #[test]
-                            fn retains_every_generated_typed_source(
-                                missing in string_regex("[a-z][a-z0-9_:]{0,31}")
-                                    .expect("the missing-test pattern must compile"),
-                                extra in string_regex("[a-z][a-z0-9_:]{0,31}")
-                                    .expect("the extra-test pattern must compile"),
-                            ) {
-                                let source = selection::Error::Projection {
-                                    missing: vec![missing],
-                                    extra: vec![extra],
-                                };
+                    proptest! {
+                        #[test]
+                        fn retains_every_generated_typed_source(
+                            missing in string_regex("[a-z][a-z0-9_:]{0,31}")
+                                .expect("the missing-test pattern must compile"),
+                            extra in string_regex("[a-z][a-z0-9_:]{0,31}")
+                                .expect("the extra-test pattern must compile"),
+                        ) {
+                            let source = selection::Error::Projection {
+                                missing: vec![missing],
+                                extra: vec![extra],
+                            };
 
-                                let error = Error::from(source.clone());
-                                let expected = Error::Selection { source };
+                            let error = Error::from(source.clone());
+                            let expected = Error::Selection { source };
 
-                                prop_assert_eq!(error, expected);
-                            }
+                            prop_assert_eq!(error, expected);
                         }
                     }
                 }

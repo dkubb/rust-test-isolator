@@ -500,10 +500,10 @@ fn write_nominal_path(
 
 /// One trait path with zero or more bounded recursive nominal arguments.
 ///
-/// The base path and every recursive argument remain structurally separate
-/// even though contract namespaces project all of their identifier components
-/// through ordinary `::` module boundaries. Distinct structures that flatten
-/// to the same contract prefix are refused by the projection preflight.
+/// The base path and every recursive argument remain structurally separate.
+/// Contract namespaces project the base and each top-level argument carrier;
+/// nested arguments remain only in this exact identity. Distinct identities
+/// with equal or ancestor-related projections are refused before execution.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TraitPath {
     /// The trait's own path.
@@ -546,8 +546,8 @@ impl TraitPath {
         })
     }
 
-    /// The base and argument identifier segments in namespace-projection
-    /// order.
+    /// The base and recursive argument identifier segments in structured
+    /// identity order.
     #[inline]
     pub fn segments(&self) -> impl Iterator<Item = &Identifier> {
         let mut segments = self.path.segments().collect::<Vec<_>>();
@@ -561,6 +561,18 @@ impl TraitPath {
     #[inline]
     pub(crate) fn base_segments(&self) -> impl Iterator<Item = &Identifier> {
         self.path.segments()
+    }
+
+    /// The nominal carrier path of each top-level generic argument.
+    ///
+    /// Nested arguments remain part of this trait's exact structured
+    /// identity. Contract namespaces project only these carrier roots; the
+    /// collision preflight refuses distinct owners when that projection is
+    /// equal or ancestor-related.
+    pub(crate) fn argument_carrier_segments(&self) -> impl Iterator<Item = &Identifier> {
+        self.arguments
+            .iter()
+            .flat_map(|argument| argument.path.segments())
     }
 
     /// The same trait path with every generic argument projected away.
@@ -1907,12 +1919,30 @@ mod tests {
             }
         }
 
+        /// The `TraitPath::argument_carrier_segments` contract.
+        mod argument_carrier_segments {
+            use crate::model::function::TraitPath;
+
+            #[test]
+            fn reports_each_top_level_carrier_path_without_nested_arguments() {
+                let path = TraitPath::parse("TryFrom<Dag<NestedWorkflow<T>>,raw::RawWorkflow<T>>")
+                    .expect("the nested generic trait path must parse");
+
+                let observed = path
+                    .argument_carrier_segments()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>();
+
+                assert_eq!(observed, ["Dag", "raw", "RawWorkflow"]);
+            }
+        }
+
         /// The `TraitPath::segments` contract.
         mod segments {
             use crate::model::function::TraitPath;
 
             #[test]
-            fn projects_base_and_argument_segments_in_order() {
+            fn retains_base_and_recursive_argument_segments_in_identity_order() {
                 let path =
                     TraitPath::parse("convert::TryFrom<Dag<NestedWorkflow<T>>,target::Error>")
                         .expect("the generic trait path must parse");
@@ -2625,17 +2655,30 @@ mod proptests {
         collection::vec("[A-Za-z][A-Za-z0-9_]{0,7}", 1..=4).prop_map(|segments| segments.join("::"))
     }
 
-    fn trait_path() -> BoxedStrategy<String> {
+    fn nominal_path() -> BoxedStrategy<(String, Vec<String>)> {
         let max_size = u32::try_from(MAX_TRAIT_ARGUMENTS)
             .expect("the fixed recursive node ceiling must fit the strategy carrier");
         type_path()
+            .prop_map(|path| {
+                let carrier = path.split("::").map(str::to_owned).collect();
+                (path, carrier)
+            })
             .prop_recursive(max_size, max_size, 4, |inner| {
-                (type_path(), collection::vec(inner, 1..=MAX_TRAIT_ARGUMENTS))
-                    .prop_map(|(path, arguments)| format!("{path}<{}>", arguments.join(",")))
+                (type_path(), collection::vec(inner, 1..=MAX_TRAIT_ARGUMENTS)).prop_map(
+                    |(path, arguments)| {
+                        let rendered_arguments = arguments
+                            .iter()
+                            .map(|(text, _carrier)| text.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let carrier = path.split("::").map(str::to_owned).collect();
+                        (format!("{path}<{rendered_arguments}>"), carrier)
+                    },
+                )
             })
             .prop_filter(
                 "the recursive argument forest fits the model ceiling",
-                |text| {
+                |(text, _carrier)| {
                     text.bytes()
                         .filter(|byte| matches!(*byte, b'<' | b','))
                         .count()
@@ -2643,6 +2686,10 @@ mod proptests {
                 },
             )
             .boxed()
+    }
+
+    fn trait_path() -> BoxedStrategy<String> {
+        nominal_path().prop_map(|(text, _carrier)| text).boxed()
     }
 
     mod type_path {
@@ -2771,6 +2818,56 @@ mod proptests {
 
                     let observed = path
                         .base_segments()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>();
+
+                    prop_assert_eq!(observed, expected);
+                }
+            }
+        }
+
+        mod argument_carrier_segments {
+            use super::super::nominal_path;
+            use crate::model::function::{MAX_TRAIT_ARGUMENTS, TraitPath};
+            use proptest::{collection, prelude::*};
+
+            proptest! {
+                #[test]
+                fn preserves_every_top_level_carrier_path_in_order(
+                    arguments in collection::vec(nominal_path(), 0..=4).prop_filter(
+                        "the complete top-level argument forest fits the model ceiling",
+                        |arguments| {
+                            arguments
+                                .iter()
+                                .map(|(text, _carrier)| {
+                                    text.bytes()
+                                        .filter(|byte| matches!(*byte, b'<' | b','))
+                                        .count()
+                                        .wrapping_add(1)
+                                })
+                                .sum::<usize>()
+                                <= MAX_TRAIT_ARGUMENTS
+                        },
+                    ),
+                ) {
+                    let rendered_arguments = arguments
+                        .iter()
+                        .map(|(text, _carrier)| text.as_str())
+                        .collect::<Vec<_>>();
+                    let text = if rendered_arguments.is_empty() {
+                        "Convert".to_owned()
+                    } else {
+                        format!("Convert<{}>", rendered_arguments.join(","))
+                    };
+                    let path = TraitPath::parse(&text)
+                        .expect("the generated trait path must parse");
+                    let expected = arguments
+                        .iter()
+                        .flat_map(|(_text, carrier)| carrier.iter().cloned())
+                        .collect::<Vec<_>>();
+
+                    let observed = path
+                        .argument_carrier_segments()
                         .map(ToString::to_string)
                         .collect::<Vec<_>>();
 

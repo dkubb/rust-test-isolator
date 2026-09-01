@@ -866,10 +866,11 @@ Acceptance:
 - inherent functions map to
   `tests::<type-path>::<function>::<test-name>`;
 - trait-associated functions map to
-  `tests::<type-path>::<trait-path>::<function>::<test-name>`;
-- supported non-generic type-path arguments on a trait follow the trait path
-  in source order, so `<From<process::Error> for Error>::from` maps to
-  `tests::error::from::process::error::from::<test-name>`;
+  `tests::<type-path>::<trait-path>::<function>::<carrier-paths>::<test-name>`,
+  with one shared segment when the final trait component equals the function;
+- supported top-level type-path argument carriers follow the function in
+  source order, so `<From<process::Error> for Error>::from` maps to
+  `tests::error::from::process::error::<test-name>`;
 - property contracts mirror the same structure below `proptests`;
 - type and trait path components use snake-case Rust module spelling and retain
   real `::` boundaries, while function and test names remain exact and
@@ -1110,9 +1111,9 @@ Acceptance:
   identity, run identity, and every V11 structured owner coordinate retain the
   exact recursive owner;
 - `<TryFrom<Dag<NestedWorkflow<T>>> for Workflow>::try_from` maps to
-  `tests::workflow::try_from::dag::nested_workflow::t::try_from`, and
+  `tests::workflow::try_from::dag`, and
   `<TryFrom<RawWorkflow<T>> for Workflow>::try_from` maps to
-  `tests::workflow::try_from::raw_workflow::t::try_from`, with property
+  `tests::workflow::try_from::raw_workflow`, with property
   contracts mirrored below `proptests`;
 - lifetime, syntactically explicit const, associated-constraint,
   parenthesized, qualified-self, reference, tuple and other non-path arguments,

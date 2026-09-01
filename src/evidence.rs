@@ -5842,8 +5842,8 @@ mod tests {
                     "model::<From<process::Error> for Error>::from#test",
                     "model::<From<process::Error> for Error>::from",
                     "From<process::Error>",
-                    "model::tests::error::from::process::error::from",
-                    "model::proptests::error::from::process::error::from",
+                    "model::tests::error::from::process::error",
+                    "model::proptests::error::from::process::error",
                     "model::<From<process::Error> for Error>::from#test",
                 ]
             );
@@ -6023,8 +6023,8 @@ mod tests {
             assert_eq!(
                 v11.6,
                 [
-                    "model::tests::z::from::a::error::from",
-                    "model::tests::a::from::z::error::from"
+                    "model::tests::z::from::a::error",
+                    "model::tests::a::from::z::error"
                 ]
             );
         }

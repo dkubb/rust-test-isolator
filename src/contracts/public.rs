@@ -587,11 +587,11 @@ mod tests {
             let cases = [
                 (
                     "TryFrom<Dag<NestedWorkflow<T>>>",
-                    "tests::workflow::try_from::dag::nested_workflow::t::try_from",
+                    "tests::workflow::try_from::dag",
                 ),
                 (
                     "TryFrom<RawWorkflow<T>>",
-                    "tests::workflow::try_from::raw_workflow::t::try_from",
+                    "tests::workflow::try_from::raw_workflow",
                 ),
             ];
 

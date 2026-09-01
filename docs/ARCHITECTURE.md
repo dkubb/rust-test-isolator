@@ -566,19 +566,20 @@ component boundaries, with each owner component projected to Rust's snake-case
 module spelling. Function names remain exact and case-sensitive.
 
 A supported generic trait argument is a bounded recursive nominal type path
-retained in canonical identity and projected in recursive preorder immediately
-after the trait path. Therefore
+retained in canonical identity. Its top-level carrier path is projected after
+the function; nested arguments remain in identity and make a lossy equal or
+ancestor-related namespace projection refuse before inventory. Therefore
 `<From<process::Error> for Error>::from` uses
-`tests::error::from::process::error::from`, while the `selection::Error`
+`tests::error::from::process::error`, while the `selection::Error`
 implementation substitutes `selection` for `process`. The structured
-`TraitPath` retains argument boundaries even though the Rust module projection
-contains only ordinary `::` components. If different structures flatten to an
-equal or ancestor-related prefix, the ordinary projection preflight refuses
-them before inventory.
+`TraitPath` retains the complete recursive argument forest even though the
+Rust module projection contains only ordinary top-level carrier components.
+If different structures project to an equal or ancestor-related prefix, the
+ordinary projection preflight refuses them before inventory.
 
 For a nested example,
 `<TryFrom<Dag<NestedWorkflow<T>>> for Workflow>::try_from` uses
-`tests::workflow::try_from::dag::nested_workflow::t::try_from`. Model ingress
+`tests::workflow::try_from::dag`. Model ingress
 consumes the shared node budget before allocating each retained child. Source
 indexing validates and counts the complete recursive argument forest into a
 typed carrier without allocating its textual rendering, then renders that

@@ -564,7 +564,7 @@ mod tests {
             let rendering = error.to_string();
 
             assert!(
-                rendering.contains("tests::error::convert::a::b::from")
+                rendering.contains("tests::error::convert::from::a::b")
                     && rendering.contains("<Convert<a::b> for Error>::from")
                     && rendering.contains("<Convert<a,b> for Error>::from"),
                 "unexpected collision: {rendering}"
@@ -599,7 +599,7 @@ mod tests {
             let rendering = error.to_string();
 
             assert!(
-                rendering.contains("tests::error::convert::outer::inner::from")
+                rendering.contains("tests::error::convert::from::outer")
                     && rendering.contains("<Convert<Outer<Inner>> for Error>::from")
                     && rendering.contains("<Convert<Outer,Inner> for Error>::from"),
                 "unexpected collision: {rendering}"
@@ -1389,10 +1389,8 @@ mod proptests {
                 let descendant = key_with(
                     "beta",
                     "child",
-                    Owner::Trait {
-                        trait_path: TraitPath::parse("From")
-                            .expect("the descendant trait must parse"),
-                        type_path: TypePath::parse("Error::Convert::Outer::Inner")
+                    Owner::Inherent {
+                        type_path: TypePath::parse("Error::Convert::From::Outer")
                             .expect("the descendant type must parse"),
                     },
                 );
@@ -1420,16 +1418,16 @@ mod proptests {
                 let rendered = error.to_string();
 
                 prop_assert!(rendered.contains(
-                    "tests::error::convert::outer::inner::from"
+                    "tests::error::convert::from::outer"
                 ));
                 prop_assert!(rendered.contains(
-                    "tests::error::convert::outer::inner::from::child"
+                    "tests::error::convert::from::outer::child"
                 ));
                 prop_assert!(rendered.contains(
                     "<Convert<Outer<Inner>> for Error>::from"
                 ));
                 prop_assert!(rendered.contains(
-                    "<From for Error::Convert::Outer::Inner>::child"
+                    "Error::Convert::From::Outer::child"
                 ));
             }
         }

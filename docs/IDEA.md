@@ -443,22 +443,27 @@ Public contracts MUST use this structural namespace grammar, mirrored below
 - an inherent associated function or method uses
   `tests::<type-path>::<function>::<test-name>`; and
 - a trait-associated function or method uses
-  `tests::<type-path>::<trait-path>::<function>::<test-name>`.
+  `tests::<type-path>::<trait-path>::<function>::<carrier-paths>::<test-name>`.
+  When the trait's final component projects to the function name, that
+  component and the function share one module instead of being repeated.
 
 When a supported trait path carries recursive nominal type-path arguments,
-each argument and its descendants are inserted after the trait path in
-recursive preorder. For example,
+each top-level argument's carrier path follows the function. Nested arguments
+remain in exact structured identity; if omitting them makes two contract
+projections equal or ancestor-related, preflight refuses both before any
+runner. For example,
 `<From<process::Error> for Error>::from` uses
-`tests::error::from::process::error::from::<test-name>`. Angle brackets,
+`tests::error::from::process::error::<test-name>`. Angle brackets,
 commas, spaces, and other non-identifier syntax never become module names.
 `<TryFrom<Dag<NestedWorkflow<T>>> for Workflow>::try_from` therefore uses
-`tests::workflow::try_from::dag::nested_workflow::t::try_from::<test-name>`.
+`tests::workflow::try_from::dag::<test-name>`.
 
-Every component of a type path, trait path, or supported trait argument MUST
-be projected to Rust's snake-case module spelling, while preserving component
-boundaries as `::`. Function and test names MUST retain their exact case. The
-final `<test-name>` is exactly one test-function leaf; descendants below that
-leaf are not part of the contract.
+Every component of the implementing type path, trait base path, and each
+top-level argument carrier path MUST be projected to Rust's snake-case module
+spelling while preserving component boundaries as `::`. Nested argument
+components remain only in exact structured identity. Function and test names
+MUST retain their exact case. The final `<test-name>` is exactly one
+test-function leaf; descendants below that leaf are not part of the contract.
 
 After discovery and before acquiring test inventory, the tool MUST project the
 contract prefixes of the selected target's relevant public-contract scope. If

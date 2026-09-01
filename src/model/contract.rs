@@ -459,6 +459,8 @@ pub struct ContractPrefix<Class: ClassTag> {
     module_path: ModulePath,
     /// The owner-qualified namespace between the class and function.
     owner_path: Vec<Identifier>,
+    /// The top-level trait carriers after the public function name.
+    suffix_path: Vec<Identifier>,
     /// The pre-generic-owner namespace retained for frozen evidence schemas.
     legacy_owner_path: Vec<Identifier>,
     /// The public contract's function name.
@@ -475,6 +477,7 @@ impl<Class: ClassTag> ContractPrefix<Class> {
         Self {
             module_path,
             owner_path: Vec::new(),
+            suffix_path: Vec::new(),
             legacy_owner_path: Vec::new(),
             contract,
             class: PhantomData,
@@ -514,34 +517,42 @@ impl<Class: ClassTag> ContractPrefix<Class> {
             }
             Identifier::parse(&projected)
         };
-        let (owner_path, legacy_owner_path) = match &key.owner {
-            Owner::Free => (Vec::new(), Vec::new()),
+        let (owner_path, suffix_path, legacy_owner_path) = match &key.owner {
+            Owner::Free => (Vec::new(), Vec::new(), Vec::new()),
             Owner::Inherent { type_path } => {
                 let path = type_path
                     .segments()
                     .map(snake_case)
                     .collect::<Result<Vec<_>, _>>()?;
-                (path.clone(), path)
+                (path.clone(), Vec::new(), path)
             }
             Owner::Trait {
                 trait_path,
                 type_path,
             } => {
-                let legacy_depth = type_path
+                let type_components = type_path
                     .segments()
-                    .count()
-                    .wrapping_add(trait_path.base_segments().count());
-                let current = type_path
-                    .segments()
-                    .chain(trait_path.segments())
                     .map(snake_case)
                     .collect::<Result<Vec<_>, _>>()?;
-                let legacy = current
-                    .iter()
-                    .take(legacy_depth)
-                    .cloned()
-                    .collect::<Vec<_>>();
-                (current, legacy)
+                let trait_components = trait_path
+                    .base_segments()
+                    .map(snake_case)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let suffix = trait_path
+                    .argument_carrier_segments()
+                    .map(snake_case)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut legacy = type_components.clone();
+                legacy.extend(trait_components.iter().cloned());
+                let mut current = type_components;
+                let matching_trait_method = trait_components.last() == Some(&key.name);
+                let retained_trait_depth = if matching_trait_method {
+                    trait_components.len().wrapping_sub(1)
+                } else {
+                    trait_components.len()
+                };
+                current.extend(trait_components.iter().take(retained_trait_depth).cloned());
+                (current, suffix, legacy)
             }
         };
         let prefix_depth = key
@@ -550,7 +561,8 @@ impl<Class: ClassTag> ContractPrefix<Class> {
             .len()
             .wrapping_add(1)
             .wrapping_add(owner_path.len())
-            .wrapping_add(1);
+            .wrapping_add(1)
+            .wrapping_add(suffix_path.len());
         let test_depth = prefix_depth.wrapping_add(1);
         if test_depth > MAX_NAME_COMPONENTS {
             return Err(Error::TooLong {
@@ -562,6 +574,7 @@ impl<Class: ClassTag> ContractPrefix<Class> {
         Ok(Self {
             module_path: key.module_path.clone(),
             owner_path,
+            suffix_path,
             legacy_owner_path,
             contract: key.name.clone(),
             class: PhantomData,
@@ -599,6 +612,7 @@ impl<Class: ClassTag> ContractPrefix<Class> {
         ContractPrefix {
             module_path: self.module_path.clone(),
             owner_path: self.owner_path.clone(),
+            suffix_path: self.suffix_path.clone(),
             legacy_owner_path: self.legacy_owner_path.clone(),
             contract: self.contract.clone(),
             class: PhantomData,
@@ -613,10 +627,15 @@ impl<Class: ClassTag> ContractPrefix<Class> {
         if self.module_path != other.module_path {
             return false;
         }
-        let mut other_components = other.owner_path.iter().chain(iter::once(&other.contract));
+        let mut other_components = other
+            .owner_path
+            .iter()
+            .chain(iter::once(&other.contract))
+            .chain(other.suffix_path.iter());
         self.owner_path
             .iter()
             .chain(iter::once(&self.contract))
+            .chain(self.suffix_path.iter())
             .all(|component| other_components.next() == Some(component))
     }
 
@@ -642,9 +661,15 @@ impl<Class: ClassTag> ContractPrefix<Class> {
                 return false;
             }
         }
-        components.next() == Some(&self.contract)
-            && components.next().is_some()
-            && components.next().is_none()
+        if components.next() != Some(&self.contract) {
+            return false;
+        }
+        for expected in &self.suffix_path {
+            if components.next() != Some(expected) {
+                return false;
+            }
+        }
+        components.next().is_some() && components.next().is_none()
     }
 }
 
@@ -658,7 +683,11 @@ impl<Class: ClassTag> fmt::Display for ContractPrefix<Class> {
         for owner in &self.owner_path {
             write!(f, "::{owner}")?;
         }
-        write!(f, "::{}", self.contract)
+        write!(f, "::{}", self.contract)?;
+        for suffix in &self.suffix_path {
+            write!(f, "::{suffix}")?;
+        }
+        Ok(())
     }
 }
 
@@ -788,6 +817,7 @@ impl<Class: ClassTag> ContractSet<Class> {
                 ContractPrefix::<Class> {
                     module_path: prefix.module_path.clone(),
                     owner_path: owner_path.clone(),
+                    suffix_path: Vec::new(),
                     legacy_owner_path: owner_path,
                     contract: prefix.contract.clone(),
                     class: PhantomData,
@@ -1221,7 +1251,21 @@ mod tests {
             use crate::model::contract::{
                 ContractPrefix, Error, MAX_NAME_COMPONENTS, Property, Unit,
             };
-            use crate::model::function::{Error as FunctionError, Owner, TraitPath, TypePath};
+            use crate::model::function::{
+                Error as FunctionError, FunctionKey, Owner, TraitPath, TypePath,
+            };
+
+            fn trait_carrier_function(carrier_depth: usize) -> FunctionKey {
+                let carrier = vec!["Carrier"; carrier_depth].join("::");
+                let mut function = key("", "try_from");
+                function.owner = Owner::Trait {
+                    trait_path: TraitPath::parse(&format!("TryFrom<{carrier}>"))
+                        .expect("the bounded top-level carrier path must parse"),
+                    type_path: TypePath::parse("Workflow")
+                        .expect("the implementing type path must parse"),
+                };
+                function
+            }
 
             #[test]
             fn projects_inherent_and_trait_owner_paths() {
@@ -1265,7 +1309,7 @@ mod tests {
             }
 
             #[test]
-            fn projects_generic_trait_arguments_as_module_components() {
+            fn projects_generic_trait_carriers_after_the_contract_method() {
                 let mut function = key("adapters::coverage", "from");
                 function.owner = Owner::Trait {
                     trait_path: TraitPath::parse("From<process::Error>")
@@ -1278,20 +1322,20 @@ mod tests {
 
                 assert_eq!(
                     prefix.to_string(),
-                    "adapters::coverage::tests::error::from::process::error::from"
+                    "adapters::coverage::tests::error::from::process::error"
                 );
             }
 
             #[test]
-            fn projects_nested_generic_trait_arguments_in_recursive_preorder() {
+            fn projects_nested_generic_trait_owners_by_top_level_carrier() {
                 let cases = [
                     (
                         "TryFrom<Dag<NestedWorkflow<T>>>",
-                        "workflow::tests::workflow::try_from::dag::nested_workflow::t::try_from",
+                        "workflow::tests::workflow::try_from::dag",
                     ),
                     (
                         "TryFrom<RawWorkflow<T>>",
-                        "workflow::tests::workflow::try_from::raw_workflow::t::try_from",
+                        "workflow::tests::workflow::try_from::raw_workflow",
                     ),
                 ];
 
@@ -1350,6 +1394,69 @@ mod tests {
                     .expect_err("the expanded trait must refuse");
 
                 assert!(matches!(error, Error::Identity { .. }));
+            }
+
+            #[test]
+            fn rejects_a_trait_implementing_type_above_the_identifier_bound() {
+                let owner = format!("{}a", "aA".repeat(127));
+                let mut function = key("", "from");
+                function.owner = Owner::Trait {
+                    trait_path: TraitPath::parse("From").expect("the source trait must parse"),
+                    type_path: TypePath::parse(&owner).expect("the source type must parse"),
+                };
+
+                let error = ContractPrefix::<Unit>::for_function(&function)
+                    .expect_err("the expanded implementing type must refuse");
+
+                assert!(matches!(error, Error::Identity { .. }));
+            }
+
+            #[test]
+            fn rejects_a_trait_carrier_above_the_identifier_bound() {
+                let carrier = format!("{}a", "aA".repeat(127));
+                let mut function = key("", "from");
+                function.owner = Owner::Trait {
+                    trait_path: TraitPath::parse(&format!("From<{carrier}>"))
+                        .expect("the source trait must parse"),
+                    type_path: TypePath::parse("Error").expect("the source type must parse"),
+                };
+
+                let error = ContractPrefix::<Unit>::for_function(&function)
+                    .expect_err("the expanded trait carrier must refuse");
+
+                assert!(matches!(error, Error::Identity { .. }));
+            }
+
+            #[test]
+            fn accepts_the_deepest_trait_carrier_that_leaves_one_test_leaf() {
+                let carrier_depth = MAX_NAME_COMPONENTS.wrapping_sub(4);
+                let function = trait_carrier_function(carrier_depth);
+
+                let prefix = ContractPrefix::<Unit>::for_function(&function)
+                    .expect("the carrier that leaves one test leaf must project");
+
+                assert_eq!(
+                    prefix.to_string().split("::").count(),
+                    MAX_NAME_COMPONENTS.wrapping_sub(1)
+                );
+            }
+
+            #[test]
+            fn rejects_the_first_trait_carrier_that_leaves_no_test_leaf() {
+                let carrier_depth = MAX_NAME_COMPONENTS.wrapping_sub(3);
+                let function = trait_carrier_function(carrier_depth);
+
+                let error = ContractPrefix::<Unit>::for_function(&function)
+                    .expect_err("the carrier that leaves no test leaf must refuse");
+
+                assert_eq!(
+                    error,
+                    Error::TooLong {
+                        domain: "projected test name depth",
+                        limit: MAX_NAME_COMPONENTS,
+                        length: MAX_NAME_COMPONENTS.wrapping_add(1),
+                    }
+                );
             }
 
             #[test]
@@ -1428,7 +1535,7 @@ mod tests {
         mod covers {
             use super::super::{key, prefix, test_name};
             use crate::model::contract::{ContractPrefix, Property, Unit};
-            use crate::model::function::{Owner, TypePath};
+            use crate::model::function::{Owner, TraitPath, TypePath};
 
             #[test]
             fn accepts_only_one_exact_leaf_below_the_structured_prefix() {
@@ -1439,6 +1546,15 @@ mod tests {
                 };
                 let owned = ContractPrefix::<Unit>::for_function(&function)
                     .expect("the owner must project");
+                let mut generic_function = key("model", "try_from");
+                generic_function.owner = Owner::Trait {
+                    trait_path: TraitPath::parse("TryFrom<raw::RawWorkflow<T>>")
+                        .expect("the trait path must parse"),
+                    type_path: TypePath::parse("Workflow")
+                        .expect("the implementing type must parse"),
+                };
+                let generic = ContractPrefix::<Unit>::for_function(&generic_function)
+                    .expect("the generic owner must project");
 
                 let observed = [
                     free.covers(&test_name("model::tests::parse::round_trips")),
@@ -1449,13 +1565,21 @@ mod tests {
                     free.covers(&test_name("model::tests::parse::nested::round_trips")),
                     owned.covers(&test_name("model::tests::other::parse::round_trips")),
                     owned.covers(&test_name("model::tests::run_id::parse::round_trips")),
+                    generic.covers(&test_name(
+                        "model::tests::workflow::try_from::raw::raw_workflow::round_trips",
+                    )),
+                    generic.covers(&test_name(
+                        "model::tests::workflow::try_from::other::round_trips",
+                    )),
                     free.for_class::<Property>()
                         .covers(&test_name("model::proptests::parse::round_trips")),
                 ];
 
                 assert_eq!(
                     observed,
-                    [true, false, false, false, false, false, false, true, true]
+                    [
+                        true, false, false, false, false, false, false, true, true, false, true,
+                    ]
                 );
             }
         }
@@ -1479,6 +1603,15 @@ mod tests {
                         };
                         let owned = ContractPrefix::<Unit>::for_function(&function)
                             .expect("the owner must project");
+                        let mut generic_function = key("model", "from");
+                        generic_function.owner = Owner::Trait {
+                            trait_path: TraitPath::parse("From<process::Error>")
+                                .expect("the generic trait path must parse"),
+                            type_path: TypePath::parse("Error")
+                                .expect("the implementing type must parse"),
+                        };
+                        let generic = ContractPrefix::<Unit>::for_function(&generic_function)
+                            .expect("the generic owner must project");
                         let root = prefix::<Unit>("", "parse");
 
                         let rendered = owned.to_string();
@@ -1487,10 +1620,20 @@ mod tests {
                             let mut sink = RefusingWriter { accepted };
                             has_failure |= write!(sink, "{owned}") == Err(fmt::Error);
                         }
+                        let mut generic_has_failure = false;
+                        for accepted in 0..=12 {
+                            let mut sink = RefusingWriter { accepted };
+                            generic_has_failure |= write!(sink, "{generic}") == Err(fmt::Error);
+                        }
                         let mut root_sink = RefusingWriter { accepted: 0 };
 
                         assert_eq!(rendered, "model::tests::run_id::fmt::display::fmt");
+                        assert_eq!(
+                            generic.to_string(),
+                            "model::tests::error::from::process::error"
+                        );
                         assert!(has_failure);
+                        assert!(generic_has_failure);
                         assert_eq!(write!(root_sink, "{root}"), Err(fmt::Error));
                     }
                 }
@@ -1922,8 +2065,8 @@ mod tests {
                     key("model", "helper"),
                     vec![selection, process],
                     vec![
-                        test("model::tests::error::from::process::error::from::works"),
-                        test("model::tests::error::from::selection::error::from::works"),
+                        test("model::tests::error::from::process::error::works"),
+                        test("model::tests::error::from::selection::error::works"),
                     ],
                 )
                 .expect("the current generic scopes must build");
@@ -2049,6 +2192,37 @@ mod proptests {
                         },
                         ..free.clone()
                     };
+                    let unprojectable_trait_type = FunctionKey {
+                        owner: Owner::Trait {
+                            trait_path: TraitPath::parse("fmt::Display")
+                                .expect("the source trait must parse"),
+                            type_path: TypePath::parse(&long_owner)
+                                .expect("the source owner must parse"),
+                        },
+                        ..free.clone()
+                    };
+                    let unprojectable_carrier = FunctionKey {
+                        owner: Owner::Trait {
+                            trait_path: TraitPath::parse(&format!("TryFrom<{long_owner}>") )
+                                .expect("the source trait must parse"),
+                            type_path: TypePath::parse("Workflow")
+                                .expect("the source owner must parse"),
+                        },
+                        name: Identifier::parse("try_from")
+                            .expect("the function name must parse"),
+                        ..free.clone()
+                    };
+                    let matching_generic_trait = FunctionKey {
+                        owner: Owner::Trait {
+                            trait_path: TraitPath::parse("TryFrom<raw::RawWorkflow<T>>")
+                                .expect("the source trait must parse"),
+                            type_path: TypePath::parse("Workflow")
+                                .expect("the source owner must parse"),
+                        },
+                        name: Identifier::parse("try_from")
+                            .expect("the function name must parse"),
+                        ..free.clone()
+                    };
 
                     let free_prefix = ContractPrefix::<Unit>::for_function(&free);
                     let trait_prefix = ContractPrefix::<Unit>::for_function(&trait_method);
@@ -2058,6 +2232,12 @@ mod proptests {
                     let refused_prefix = ContractPrefix::<Unit>::for_function(&unprojectable);
                     let refused_trait =
                         ContractPrefix::<Unit>::for_function(&unprojectable_trait);
+                    let refused_trait_type =
+                        ContractPrefix::<Unit>::for_function(&unprojectable_trait_type);
+                    let refused_carrier =
+                        ContractPrefix::<Unit>::for_function(&unprojectable_carrier);
+                    let matching_generic =
+                        ContractPrefix::<Unit>::for_function(&matching_generic_trait);
 
                     prop_assert!(prefix
                         .split("::")
@@ -2079,6 +2259,14 @@ mod proptests {
                     prop_assert!(deep_prefix.is_err());
                     prop_assert!(refused_prefix.is_err());
                     prop_assert!(refused_trait.is_err());
+                    prop_assert!(refused_trait_type.is_err());
+                    prop_assert!(refused_carrier.is_err());
+                    prop_assert!(matches!(
+                        matching_generic.as_ref().map(ToString::to_string),
+                        Ok(rendered)
+                            if rendered
+                                == "tests::workflow::try_from::raw::raw_workflow"
+                    ));
                 }
             }
         }
@@ -2168,7 +2356,7 @@ mod proptests {
             use crate::model::contract::{ContractPrefix, Property, TestName, Unit};
             use crate::model::function::{
                 CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
-                TargetName, TypePath,
+                TargetName, TraitPath, TypePath,
             };
             use proptest::prelude::{ProptestConfig, prop_assert_eq, proptest};
 
@@ -2231,6 +2419,27 @@ mod proptests {
                         "tests::other::{function}::{case}"
                     ))
                     .expect("the other-owner test must parse");
+                    let generic_key = FunctionKey {
+                        owner: Owner::Trait {
+                            trait_path: TraitPath::parse("TryFrom<raw::RawWorkflow<T>>")
+                                .expect("the trait path must parse"),
+                            type_path: TypePath::parse("Workflow")
+                                .expect("the implementing type must parse"),
+                        },
+                        name: Identifier::parse("try_from")
+                            .expect("the function name must parse"),
+                        ..owner_key
+                    };
+                    let generic_prefix = ContractPrefix::<Unit>::for_function(&generic_key)
+                        .expect("the generic owner must project");
+                    let generic_exact = TestName::parse(&format!(
+                        "tests::workflow::try_from::raw::raw_workflow::{case}"
+                    ))
+                    .expect("the generic test must parse");
+                    let generic_mismatch = TestName::parse(&format!(
+                        "tests::workflow::try_from::other::{case}"
+                    ))
+                    .expect("the mismatched generic test must parse");
 
                     let observed = [
                         unit.covers(&exact),
@@ -2243,12 +2452,15 @@ mod proptests {
                         module_prefix.covers(&other_module),
                         owner_prefix.covers(&owner_exact),
                         owner_prefix.covers(&other_owner),
+                        generic_prefix.covers(&generic_exact),
+                        generic_prefix.covers(&generic_mismatch),
                     ];
 
                     prop_assert_eq!(
                         observed,
                         [
-                            true, false, false, false, false, true, true, false, true, false
+                            true, false, false, false, false, true, true, false, true, false, true,
+                            false,
                         ]
                     );
                 }
@@ -2261,7 +2473,7 @@ mod proptests {
                     use crate::model::contract::{ContractPrefix, Unit};
                     use crate::model::function::{
                         CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName,
-                        TargetKind, TargetName, TypePath,
+                        TargetKind, TargetName, TraitPath, TypePath,
                     };
                     use core::fmt::{self, Write as _};
                     use proptest::prelude::{
@@ -2316,8 +2528,22 @@ mod proptests {
                                 ModulePath::default(),
                                 Identifier::parse("parse").expect("the function must parse"),
                             );
+                            let generic_function = FunctionKey {
+                                owner: Owner::Trait {
+                                    trait_path: TraitPath::parse("TryFrom<raw::RawWorkflow<T>>")
+                                        .expect("the trait path must parse"),
+                                    type_path: TypePath::parse("Workflow")
+                                        .expect("the implementing type must parse"),
+                                },
+                                name: Identifier::parse("try_from")
+                                    .expect("the function name must parse"),
+                                ..function
+                            };
+                            let generic = ContractPrefix::<Unit>::for_function(&generic_function)
+                                .expect("the generic owner must project");
 
                             let rendered = prefix.to_string();
+                            let generic_rendered = generic.to_string();
                             let failures = (0..5)
                                 .map(|accepted| {
                                     let mut sink = RefusingWriter { accepted };
@@ -2326,10 +2552,21 @@ mod proptests {
                                 .collect::<Vec<_>>();
                             let mut root_sink = RefusingWriter { accepted: 0 };
                             let root_failure = write!(root_sink, "{root}") == Err(fmt::Error);
+                            let generic_failures = (0..=8)
+                                .map(|accepted| {
+                                    let mut sink = RefusingWriter { accepted };
+                                    write!(sink, "{generic}") == Err(fmt::Error)
+                                })
+                                .collect::<Vec<_>>();
 
                             prop_assert!(rendered.starts_with("model::tests::"));
                             prop_assert!(rendered.ends_with("::parse"));
+                            prop_assert_eq!(
+                                generic_rendered,
+                                "model::tests::workflow::try_from::raw::raw_workflow"
+                            );
                             prop_assert_eq!(failures.first(), Some(&true));
+                            prop_assert!(generic_failures.iter().any(|failed| *failed));
                             prop_assert!(root_failure);
                         }
                     }

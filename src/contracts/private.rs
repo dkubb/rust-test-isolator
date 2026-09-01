@@ -133,7 +133,7 @@ mod tests {
         use crate::model::function::{
             CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
             ModulePath, Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName,
-            TypePath, Visibility,
+            TraitPath, TypePath, Visibility,
         };
         use crate::model::repository::{RepositoryPath, Version};
 
@@ -148,6 +148,15 @@ mod tests {
               "filter-match":{"status":"matches"}},
             "proptests::issue_token::ignored_probe":{"ignored":true,
               "filter-match":{"status":"mismatch","reason":"ignored"}}}}}}"#;
+
+        /// The natural unit and property contracts for raw workflow admission.
+        const RAW_WORKFLOW_ADMISSION: &str = r#"{"test-count":2,"rust-suites":{"beta":{
+            "package-name":"beta","binary-id":"beta","binary-name":"beta","kind":"lib",
+            "status":"listed","testcases":{
+            "workflow::admission::tests::workflow::try_from::raw_workflow::admits":{
+              "ignored":false,"filter-match":{"status":"matches"}},
+            "workflow::admission::proptests::workflow::try_from::raw_workflow::admits_every":{
+              "ignored":false,"filter-match":{"status":"matches"}}}}}}"#;
 
         /// The parsed fixture inventory.
         fn inventory() -> TestInventory {
@@ -232,6 +241,65 @@ mod tests {
                 map_private(&target(), &module(), &inventory).expect("the public scope must map");
 
             assert_eq!(pair.unit().scope(), "tests::describe");
+        }
+
+        #[test]
+        fn scopes_private_helpers_to_a_nested_trait_contract_in_the_same_module() {
+            let runner = Version::parse(SUPPORTED_RUNNER).expect("the pinned version must parse");
+            let inventory = parse(RAW_WORKFLOW_ADMISSION, &runner)
+                .expect("the nested trait inventory must parse");
+            let module_path = ModulePath::parse("workflow::admission")
+                .expect("the source module path must parse");
+            let public = FunctionKey {
+                module_path: module_path.clone(),
+                owner: Owner::Trait {
+                    trait_path: TraitPath::parse("TryFrom<RawWorkflow<T>>")
+                        .expect("the nested trait path must parse"),
+                    type_path: TypePath::parse("Workflow")
+                        .expect("the implementing type must parse"),
+                },
+                name: Identifier::parse("try_from").expect("the method name must parse"),
+                ..key("try_from")
+            };
+            let private_key = FunctionKey {
+                module_path,
+                ..key("recover")
+            };
+            let private = TargetFunction::new(
+                FunctionId {
+                    key: private_key.clone(),
+                    file: RepositoryPath::parse("src/workflow/admission.rs")
+                        .expect("the source path must parse"),
+                    span: SourceRange::new(0, 32).expect("the span must build"),
+                },
+                Visibility::PrivateImplementation,
+                ExplicitInputs::Present,
+                &CfgActivity::Active,
+            )
+            .expect("an active private helper must become a target");
+            let module = vec![
+                (public, Visibility::PublicContract, ExplicitInputs::Present),
+                (
+                    private_key,
+                    Visibility::PrivateImplementation,
+                    ExplicitInputs::Present,
+                ),
+            ];
+
+            let contracts = map_private(&private, &module, &inventory)
+                .expect("the nested trait contract must scope the helper");
+
+            assert_eq!(
+                contracts.unit().scope(),
+                "workflow::admission::tests::workflow::try_from::raw_workflow"
+            );
+            assert_eq!(
+                contracts
+                    .property()
+                    .expect("an input-bearing contract requires properties")
+                    .scope(),
+                "workflow::admission::proptests::workflow::try_from::raw_workflow"
+            );
         }
 
         #[test]

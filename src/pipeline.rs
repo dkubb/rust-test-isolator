@@ -6092,66 +6092,63 @@ mod tests {
     mod cleanup_retention_reason {
         mod from {
             mod owned_root_retention_error {
-                mod from {
-                    use crate::pipeline::CleanupRetentionReason;
-                    use crate::process::OwnedRootRetentionError;
+                use crate::pipeline::CleanupRetentionReason;
+                use crate::process::OwnedRootRetentionError;
 
-                    #[cfg(unix)]
-                    #[test]
-                    fn maps_every_retention_refusal() {
-                        let converted: [CleanupRetentionReason; 6] = [
-                            OwnedRootRetentionError::Missing.into(),
-                            OwnedRootRetentionError::Replaced.into(),
-                            OwnedRootRetentionError::WrongType {
-                                actual: "regular file",
-                            }
-                            .into(),
-                            OwnedRootRetentionError::WrongOwner {
-                                expected: 10,
-                                actual: 20,
-                            }
-                            .into(),
-                            OwnedRootRetentionError::WrongMode {
-                                expected: 0o700,
-                                actual: 0o755,
-                            }
-                            .into(),
-                            OwnedRootRetentionError::Inspection {
-                                detail: "descriptor closed".to_owned(),
-                            }
-                            .into(),
-                        ];
-                        let expected = [
-                            CleanupRetentionReason::Missing,
-                            CleanupRetentionReason::Replaced,
-                            CleanupRetentionReason::WrongType {
-                                actual: "regular file",
-                            },
-                            CleanupRetentionReason::WrongOwner {
-                                expected: 10,
-                                actual: 20,
-                            },
-                            CleanupRetentionReason::WrongMode {
-                                expected: 0o700,
-                                actual: 0o755,
-                            },
-                            CleanupRetentionReason::Inspection {
-                                detail: "descriptor closed".to_owned(),
-                            },
-                        ];
+                #[cfg(unix)]
+                #[test]
+                fn maps_every_retention_refusal() {
+                    let converted: [CleanupRetentionReason; 6] = [
+                        OwnedRootRetentionError::Missing.into(),
+                        OwnedRootRetentionError::Replaced.into(),
+                        OwnedRootRetentionError::WrongType {
+                            actual: "regular file",
+                        }
+                        .into(),
+                        OwnedRootRetentionError::WrongOwner {
+                            expected: 10,
+                            actual: 20,
+                        }
+                        .into(),
+                        OwnedRootRetentionError::WrongMode {
+                            expected: 0o700,
+                            actual: 0o755,
+                        }
+                        .into(),
+                        OwnedRootRetentionError::Inspection {
+                            detail: "descriptor closed".to_owned(),
+                        }
+                        .into(),
+                    ];
+                    let expected = [
+                        CleanupRetentionReason::Missing,
+                        CleanupRetentionReason::Replaced,
+                        CleanupRetentionReason::WrongType {
+                            actual: "regular file",
+                        },
+                        CleanupRetentionReason::WrongOwner {
+                            expected: 10,
+                            actual: 20,
+                        },
+                        CleanupRetentionReason::WrongMode {
+                            expected: 0o700,
+                            actual: 0o755,
+                        },
+                        CleanupRetentionReason::Inspection {
+                            detail: "descriptor closed".to_owned(),
+                        },
+                    ];
 
-                        assert_eq!(converted, expected);
-                    }
+                    assert_eq!(converted, expected);
+                }
 
-                    #[cfg(not(unix))]
-                    #[test]
-                    fn maps_the_unsupported_platform_refusal() {
-                        let converted = CleanupRetentionReason::from(
-                            OwnedRootRetentionError::UnsupportedPlatform,
-                        );
+                #[cfg(not(unix))]
+                #[test]
+                fn maps_the_unsupported_platform_refusal() {
+                    let converted =
+                        CleanupRetentionReason::from(OwnedRootRetentionError::UnsupportedPlatform);
 
-                        assert_eq!(converted, CleanupRetentionReason::UnsupportedPlatform);
-                    }
+                    assert_eq!(converted, CleanupRetentionReason::UnsupportedPlatform);
                 }
             }
         }
@@ -17963,81 +17960,80 @@ mod proptests {
     mod cleanup_retention_reason {
         mod from {
             mod owned_root_retention_error {
-                mod from {
-                    use crate::pipeline::CleanupRetentionReason;
-                    use crate::process::OwnedRootRetentionError;
-                    #[cfg(unix)]
-                    use crate::process::artifact_mode_value;
-                    #[cfg(unix)]
-                    use core::ops::Range;
-                    use proptest::prelude::*;
-                    #[cfg(unix)]
-                    use rustix::fs::RawMode;
-                    #[cfg(unix)]
-                    proptest! {
-                        #[test]
-                        fn preserves_every_generated_refusal(
-                            kind in Range::<u8> { start: 0, end: 6 },
-                            expected_bits in any::<u16>(),
-                            actual_bits in any::<u16>(),
-                            detail in "[a-z ]{1,32}",
-                        ) {
-                            let expected_mode = RawMode::from(expected_bits & 0o7777);
-                            let actual = RawMode::from(actual_bits & 0o7777);
-                            let source = match kind {
-                                0 => OwnedRootRetentionError::Missing,
-                                1 => OwnedRootRetentionError::Replaced,
-                                2 => OwnedRootRetentionError::WrongType {
-                                    actual: "regular file",
-                                },
-                                3 => OwnedRootRetentionError::WrongOwner {
-                                    expected: artifact_mode_value(expected_mode),
-                                    actual: artifact_mode_value(actual),
-                                },
-                                4 => OwnedRootRetentionError::WrongMode {
-                                    expected: expected_mode,
-                                    actual,
-                                },
-                                _ => OwnedRootRetentionError::Inspection {
-                                    detail: detail.clone(),
-                                },
-                            };
+                use crate::pipeline::CleanupRetentionReason;
+                use crate::process::OwnedRootRetentionError;
+                #[cfg(unix)]
+                use crate::process::artifact_mode_value;
+                #[cfg(unix)]
+                use core::ops::Range;
+                use proptest::prelude::*;
+                #[cfg(unix)]
+                use rustix::fs::RawMode;
 
-                            let converted = CleanupRetentionReason::from(source);
+                #[cfg(unix)]
+                proptest! {
+                    #[test]
+                    fn preserves_every_generated_refusal(
+                        kind in Range::<u8> { start: 0, end: 6 },
+                        expected_bits in any::<u16>(),
+                        actual_bits in any::<u16>(),
+                        detail in "[a-z ]{1,32}",
+                    ) {
+                        let expected_mode = RawMode::from(expected_bits & 0o7777);
+                        let actual = RawMode::from(actual_bits & 0o7777);
+                        let source = match kind {
+                            0 => OwnedRootRetentionError::Missing,
+                            1 => OwnedRootRetentionError::Replaced,
+                            2 => OwnedRootRetentionError::WrongType {
+                                actual: "regular file",
+                            },
+                            3 => OwnedRootRetentionError::WrongOwner {
+                                expected: artifact_mode_value(expected_mode),
+                                actual: artifact_mode_value(actual),
+                            },
+                            4 => OwnedRootRetentionError::WrongMode {
+                                expected: expected_mode,
+                                actual,
+                            },
+                            _ => OwnedRootRetentionError::Inspection {
+                                detail: detail.clone(),
+                            },
+                        };
 
-                            let expected_reason = match kind {
-                                0 => CleanupRetentionReason::Missing,
-                                1 => CleanupRetentionReason::Replaced,
-                                2 => CleanupRetentionReason::WrongType {
-                                    actual: "regular file",
-                                },
-                                3 => CleanupRetentionReason::WrongOwner {
-                                    expected: artifact_mode_value(expected_mode),
-                                    actual: artifact_mode_value(actual),
-                                },
-                                4 => CleanupRetentionReason::WrongMode {
-                                    expected: artifact_mode_value(expected_mode),
-                                    actual: artifact_mode_value(actual),
-                                },
-                                _ => CleanupRetentionReason::Inspection { detail },
-                            };
-                            prop_assert_eq!(converted, expected_reason);
-                        }
+                        let converted = CleanupRetentionReason::from(source);
+
+                        let expected_reason = match kind {
+                            0 => CleanupRetentionReason::Missing,
+                            1 => CleanupRetentionReason::Replaced,
+                            2 => CleanupRetentionReason::WrongType {
+                                actual: "regular file",
+                            },
+                            3 => CleanupRetentionReason::WrongOwner {
+                                expected: artifact_mode_value(expected_mode),
+                                actual: artifact_mode_value(actual),
+                            },
+                            4 => CleanupRetentionReason::WrongMode {
+                                expected: artifact_mode_value(expected_mode),
+                                actual: artifact_mode_value(actual),
+                            },
+                            _ => CleanupRetentionReason::Inspection { detail },
+                        };
+                        prop_assert_eq!(converted, expected_reason);
                     }
+                }
 
-                    #[cfg(not(unix))]
-                    proptest! {
-                        #[test]
-                        fn preserves_the_only_generated_refusal(
-                            source in Just(OwnedRootRetentionError::UnsupportedPlatform),
-                        ) {
-                            let converted = CleanupRetentionReason::from(source);
+                #[cfg(not(unix))]
+                proptest! {
+                    #[test]
+                    fn preserves_the_only_generated_refusal(
+                        source in Just(OwnedRootRetentionError::UnsupportedPlatform),
+                    ) {
+                        let converted = CleanupRetentionReason::from(source);
 
-                            prop_assert_eq!(
-                                converted,
-                                CleanupRetentionReason::UnsupportedPlatform,
-                            );
-                        }
+                        prop_assert_eq!(
+                            converted,
+                            CleanupRetentionReason::UnsupportedPlatform,
+                        );
                     }
                 }
             }

@@ -111,15 +111,17 @@ Tests must follow the repository convention the tool can prove:
 - property tests live below `mod proptests`; and
 - a free function uses `tests::<function>::<test-name>`, an inherent function
   uses `tests::<type-path>::<function>::<test-name>`, and a trait function uses
-  `tests::<type-path>::<trait-path>::<function>::<test-name>`; property tests
-  mirror the same structure below `proptests`.
+  `tests::<type-path>::<trait-base>::<function>::<carrier-paths>::<test-name>`;
+  property tests mirror the same structure below `proptests`.
 
-Supported non-generic type-path arguments on a trait follow the trait path in
-source order. For example, `<From<process::Error> for Error>::from` maps to
-`tests::error::from::process::error::from::<test-name>`. Type, trait, and
-argument path components use snake-case Rust module spelling and retain their
-`::` boundaries. Function names remain exact and case-sensitive. A contract
-has exactly one test-name leaf. Discovery refuses before runner inventory if
+When the trait base's final component matches the function, they share one
+module. Each top-level nominal argument's carrier path follows the function;
+nested arguments remain only in exact structured identity. For example,
+`<From<process::Error> for Error>::from` maps to
+`tests::error::from::process::error::<test-name>`. Type, trait-base, and carrier
+path components use snake-case Rust module spelling and retain their `::`
+boundaries. Function names remain exact and case-sensitive. A contract has
+exactly one test-name leaf. Discovery refuses before runner inventory if
 distinct source functions project to equal namespaces or one namespace is a
 structural ancestor of another, including when a direct function query
 selected only one member of the collision.
