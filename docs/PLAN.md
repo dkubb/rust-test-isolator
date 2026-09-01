@@ -55,6 +55,7 @@ subject or a passing unit test.
 | 11 | In progress | The owner-qualified mechanism, generic trait-argument identity, and equal/ancestor collision preflight are implemented. The migration ledger records all 128 mandatory prefixes and 412 legacy leaves as preserved; final exact aggregate self-dogfood of the Stage 11 mechanism, complete exact own-tree evidence for every Rust-affecting commit retained in the Stage 11 range, and an independent completeness audit remain. |
 | 12 | Delivered | Legacy evidence composition proves task-identity projection is injective and refuses the complete document before emission when distinct current generic owners collapse under schemas V1 through V10. |
 | 13 | Delivered | Nested generic trait arguments are retained as a bounded recursive nominal forest in source discovery, canonical function queries, owner-qualified contracts, and V11 evidence; legacy projection remains fail closed. |
+| 14 | Delivered | Typed projection, strict-antichain refusal, and IDEA/ARCHITECTURE ratification are accepted incrementally as PRs #11 through #13 with exact-tree gates, independent review, and hosted CI; the earlier TDD atoms remain historical evidence only. |
 
 Delivery checkpoint: on 2026-08-19, `just ci` passed from clean `main` at
 `19b3231`. The metadata-only rewrap at `275364e` retained the exact gated tree
@@ -1131,6 +1132,253 @@ Acceptance:
   and
 - exact owner-qualified unit/property witnesses, full repository gates, and
   default, coverage, and mutation self-dogfood pass on the committed tree.
+
+## Stage 14: Refuse Legacy Contract Prefix Widening
+
+Goal: keep frozen legacy contract scopes from claiming a descendant current
+scope after generic-owner projection.
+
+Status: Delivered incrementally on `main`.
+
+Accepted incremental mainline evidence:
+
+- typed projection commit
+  `f8c870876522560913cb0ea137ba02369f2ac9d5`, tree
+  `e2fa44ff6f5a18b1226555b5563f7047e44aef89`, parent
+  `e5c803f9781af6af3b9e007fa8f7bd275453a70c`; `just ci` passed 2,917
+  tests and 2,581 coverage tests with zero uncovered functions, lines, or
+  regions; default run `881a3cff7b70017de9f1a2bfa93ba615` passed 4/4,
+  coverage run `3c422d179013955c1645c4aafda70675` passed 8/8, and
+  mutation run `b76d214bf71db71f34a2e94bbc89ebd4` passed 8/8 with two
+  caught mutants, 18 compiler-unviable candidates, and zero survivors,
+  timeouts, or unaccounted outcomes; evidence-manifest SHA-256
+  `69d590aa1c7634feda1c78734be5964e2ac9476321250d5dcb76a8ba5b56ff16`
+  and independent-review SHA-256
+  `8e07ce001b1730ecf22e01cacf0e8abc8a291003fd7fa6df3b660d605d0f5771`
+  record PASS; PR #11 exact-head CI and push-to-main CI both passed;
+- strict-antichain commit
+  `f780165d441cdf8e7813dd623d1aa11dd9c8fee6`, tree
+  `00c0870349de5b8331265116ae901e83a25595ad`, parent
+  `f8c870876522560913cb0ea137ba02369f2ac9d5`; `just ci` passed 2,936
+  tests and 2,592 coverage tests with zero uncovered functions, lines, or
+  regions; default run `536f54cea05901c08fc9a8fe072af9ab` passed 10/10,
+  coverage run `65221045df2538d3eb3f9e93efd3be87` passed 20/20, and
+  mutation run `d1fa711e64d024c38a6c431aaab0b5a8` accounted for all 20
+  tasks: 18 passed, two were explicit
+  `not_applicable/no_generated_mutants`, 18 mutants were caught, 30 were
+  compiler-unviable, and there were zero survivors, timeouts, or unaccounted
+  outcomes; evidence-manifest SHA-256
+  `56a3d1fc301ac17927f936ffc99e0e22160f5e1bda4de85bfd08644ced5b8ad3`
+  and independent-review SHA-256
+  `54316d3aaadf171aabb355c0c1223fa5dd1637dce11876fed4e5136292229aae`
+  record PASS; PR #12 exact-head CI and push-to-main CI both passed; and
+- ratified IDEA/ARCHITECTURE commit
+  `6eef80d2e312a990553322347f05f41fe1b7f61c`, tree
+  `23cd7f4cd1bd6f9ae69635df031857f177893e9e`, parent
+  `f780165d441cdf8e7813dd623d1aa11dd9c8fee6`; `just ci` passed 2,936
+  tests and 2,592 coverage tests with zero uncovered functions, lines, or
+  regions; default run `dc6dd622d7c7e66e9318087f4656912d`, coverage run
+  `70320b9d73b2fdaa2ac6faeb57e2121f`, and mutation run
+  `cb0cab030b7e34500da00a29bb4da6f4` each recorded stable explicit
+  `empty_selection` with zero function-verification credit; evidence-manifest
+  SHA-256
+  `76c5f48f38ef81e2ece8b8442567cea5d62930824d2c79dc1955e75a33b0c922`
+  and independent-review SHA-256
+  `44a1c1a013a9fd064e092dcd1181def3b2ab04f158344cdd45f8faeccdce6f50`
+  record PASS; PR #13 exact-head CI and push-to-main CI both passed.
+
+An immutable rejected candidate remains historical evidence only:
+
+- rejected Green `0f86e3888424d01e75bafd6bee12cde6cd2cf954`, tree
+  `ebbdda2cc6fa2222baebba76d229374191493831`, passed `just ci` but exact
+  default run `6aa9b728fdc1fc2623e4766e231209e7` exposed three failing public-owner
+  tasks and fail-closed checkout drift after an older V7 property generated a
+  strict legacy ancestor pair and wrote `proptest-regressions/evidence.txt`.
+  It receives no acceptance credit. The retained strict-antichain commit
+  minimizes that property's representable state to safe siblings while the
+  dedicated widening properties continue to prove refusal.
+
+This PLAN-only successor cannot include its own commit or tree identity inside
+its bytes. Its exact own-tree ordinary and explicit empty-selection gates,
+independent review, hosted CI, final tree, and clean postflight belong in the
+external delivery handoff. The three accepted identities above are ancestors
+of authoritative RTI `main` and provide Stage 14 implementation acceptance.
+
+The six-atom TDD sequence below is preserved as immutable historical
+evidence. Atomic reconstruction supersedes it as the delivery history, so none
+of those old commits or gates supplies current-tree acceptance credit.
+
+Historical enabling carrier evidence:
+
+- commit `b3376a67563af01d1024aa41744544af062bcd9a`, tree
+  `4eb2ca6df8b38ee47dc420e163514a308550ba21`, parent
+  `979ff132c9ad6f9edbcf725e50e521e9cd4f7cae`;
+- Rust/Cargo 1.98.0 binary SHA-256
+  `e1837e668d9c06069786b495fb1fb2aea48862e90eb2a8e2d61f71cc94217603`;
+- `just ci` passed; default run
+  `dcf4f35a1de139e2684331708991934f` passed 9/9, coverage run
+  `93220033278861ecd26f9fdb0de01b84` passed 18/18, and mutation run
+  `c1dde045950fd89ac6d00d3a94301e37` passed 18/18, each with stable
+  postflight; and
+- evidence manifest SHA-256
+  `d46352caa6a95c0e847dc35504bed70f6308057c21813b6f77f0c46c3acf0cb2`
+  and independent review PASS with zero findings or open questions.
+
+The adjacent Red uses two distinct private tasks so legacy task-identity
+collision cannot mask the contract-prefix defect. It varies both closed
+contract classes and both current-prefix orderings, retains equality, sibling,
+and V11 positive controls, and accepts only the exact typed missing refusal
+from each evidence entrypoint. This is expected-failure evidence, not delivery
+credit for the run-wide preflight.
+
+Historical retained run-wide Red evidence:
+
+- commit `52929eab6ea3fbd35db97e377c6a8f300dc9fb84`, tree
+  `d250cb4a947dd5bf2a83f3f6c1744c01c2a07172`, parent
+  `b3376a67563af01d1024aa41744544af062bcd9a`;
+- Rust/Cargo 1.98.0 binary SHA-256
+  `ee003188805b8d67a74527ce1b04b8f31d30c017873f8389fff22778d2e612d6`;
+- `just ci` passed; default run
+  `5b41d6e84d7877feafbe6febc997aaf1`, coverage run
+  `5f2e5c8d70674faad8e78b4902514caa`, and mutation run
+  `138c0838954bf7d53ceeb15656505c8c` each recorded stable explicit
+  `empty_selection`; and
+- evidence manifest SHA-256
+  `1ee584185c70c9a03c7ea0a48c434936c10659afc84b7355fbcecad909d9795e`
+  and independent review PASS with zero findings or open questions.
+
+The comparator prerequisite keeps global `LegacyContractPrefix::Ord` frozen
+for V1-through-V10 wire compatibility. Its final assertion instead requires a
+preflight-only structural comparison to place a descendant beside its
+ancestor even when a safe sibling would interpose under wire order. The Red
+accommodation maps that missing comparison to frozen `Ord` and accepts only
+the exact derived-order mismatch. A separate positive control retains the
+published safe-sibling wire order.
+
+Historical comparator Red evidence:
+
+- commit `5c69a3a2dc1783a28a053e523ac25086da34648d`, tree
+  `7eb1eb8fc31de72a357f73a8311f1d2974afa590`, parent
+  `52929eab6ea3fbd35db97e377c6a8f300dc9fb84`;
+- Rust/Cargo 1.98.0 binary SHA-256
+  `6b2f78f7ad79b2ab3b5fb96259309e876b5acb4bab79e4a1ebb4b31a70c02e0e`;
+- four-thread `just ci` passed all 2,910 tests and zero-uncovered coverage
+  after two retained default-concurrency failures in an unrelated
+  cancellation timing test whose exact focused rerun passed;
+- default run `b5a15ecf7f6ad5458a451a2ded244286`, coverage run
+  `b2e9e40396b949b59f9573c3e9163138`, and mutation run
+  `a434410214c1b6f2d7d9bc30a59ac7d3` each recorded stable explicit
+  `empty_selection`; and
+- evidence manifest SHA-256
+  `08f895124cd5327441537dd6e688d1baf7fe36edf1892456ed6f4c8d5d5f83a3`
+  and independent review PASS with zero findings or open questions.
+
+The adjacent Green adds only the preflight comparator, leaves global wire
+ordering unchanged, and removes only the Red accommodation.
+
+Historical comparator Green evidence:
+
+- commit `2a9eb8b964a4bd0925dcbc92e0e38c3486c1336c`, tree
+  `a4200e77752e8c837edaa2069589f34c6b58326b`, parent
+  `5c69a3a2dc1783a28a053e523ac25086da34648d`;
+- Rust/Cargo 1.98.0 binary SHA-256
+  `10ef1e4e770d98fd842e086351f84dd619f3f503d0139c58f6556e4bd004a07b`;
+- four-thread `just ci` passed all 2,910 tests and zero-uncovered coverage;
+- default run `b56ed2c6d1734844d2ff09e861990d16` passed 1/1,
+  coverage run `0857852c8047585aa5d170d8ad648cdf` passed 2/2, and mutation
+  run `93b5b9015d9b0d58fece6a62f881bf05` passed 2/2 with zero survivors,
+  timeouts, or unaccounted outcomes and one compiler-unviable replacement in
+  each contract class; and
+- final evidence manifest SHA-256
+  `bf7c29509b9cfabdc60802dd316a7904b52ad0611d18d7425d515bbcc29a30cb`
+  and independent review SHA-256
+  `99c160142b10aa7be04ce7c6fe9a7eb818ae7b26ecfb058e7b0e032c70313b48`
+  recorded PASS with zero findings or open questions.
+
+The expanded run-wide Red enumerates every inhabited `TaskScope` and selected
+contract-class pair, both evidence entrypoints, every legacy schema, and both
+current-prefix orderings. Its separate three-key witness retains the strict
+ancestor and descendant around the frozen-wire-order interposer, while V11
+keeps all three exact current prefixes.
+
+Historical expanded run-wide Red evidence:
+
+- commit `5d62235905bbd259a35377fdc8a997bdcebdd0a3`, tree
+  `8341afaf672038e3d964b11390d88dd3c31153d4`, parent
+  `2a9eb8b964a4bd0925dcbc92e0e38c3486c1336c`;
+- Rust/Cargo 1.98.0 binary SHA-256
+  `430f909614d0205a988dcd8f283debdfb787914b8b137e0b8a6b093d3ce57a5d`;
+- four-thread `just ci` passed all 2,914 tests and zero-uncovered coverage;
+- default run `c0832ea9a137a3a0991eec92f0edc8af`, coverage run
+  `4e9f394033d6ad61c4e23fd19a734e00`, and mutation run
+  `a948ca3af15ff5ffb4307e84cd029f48` each recorded stable explicit
+  `empty_selection`; and
+- final evidence manifest SHA-256
+  `2b91e0b6ceb02fa8ea4414f80f473c811b5827e77e31f61ad054c060eb9f34ac`
+  and independent review SHA-256
+  `ab8d87f34ca2c30f2a2d1fef8ac616475af6b0c71fbc6c3ef5e4aa77f0de0f79`
+  recorded PASS with zero findings or open questions.
+
+The historical pre-factor run-wide Green retained one typed equality quotient
+per contract class.
+Frozen `Ord` chooses one deterministic exact current representative for each
+equal legacy projection, then the separate structural comparison makes every
+proper descendant interval contiguous, so an adjacent pair witnesses any
+ancestry. Only adjacent distinct representatives reach the one-direction
+widening proof constructor. This removes reverse and equal branches from the
+representable proof state, keeps task-identity collision first, and bypasses
+the lossy preflight for V11. The implementation removes only the Red
+accommodations.
+
+Historical run-wide Green evidence:
+
+- commit `c569d1bc41b66e1f986c069c97481d9a1e5e1ab1`, tree
+  `98c2728173b987c3797d14e38f135d582a971161`, parent
+  `5d62235905bbd259a35377fdc8a997bdcebdd0a3`;
+- Rust/Cargo 1.98.0 binary SHA-256
+  `4b980b97085aec19dc82fca86f8eaac8d8de5edfaebb68a290d982a81870b89e`;
+- four-thread `just ci` passed all 2,914 tests and zero-uncovered coverage;
+- default run `25ddeb1678e5ecf1369fc914a0540afb` passed 7/7, coverage
+  run `b5070a988728ac4fa5a8a5dc2e9bf614` passed 14/14, and mutation run
+  `bf5f9dd878ea9e5458673188703b2899` passed all 14 tasks: 12 passed and
+  two were explicit `not_applicable/no_generated_mutants`; nine distinct
+  mutants were caught, 15 were compiler-unviable, and there were zero
+  survivors, timeouts, or unaccounted outcomes; and
+- final evidence manifest SHA-256
+  `d2d5bd16270f136c16162c9a44da62481851f5ba8d683a4c7e33b16c8eadc6ab`
+  and independent review SHA-256
+  `60566a657fc20a3a8e95e1b62f19e2ba1915835df4a256d94519730384301a33`
+  recorded PASS with zero P0-P3 findings or open questions.
+
+Two broader candidates are rejected and receive no acceptance credit. Green
+`028e78bc4395f93214aafc948635ec4474e79144` failed property coverage and an
+independent completeness review. Combined Red
+`4f15c3f2d925a43c0dd56a35605a147b874a6272` passed its exact gates but mixed
+the comparator and run-wide contracts and would have required changing frozen
+global order. Comparator Green `b7430e4dfb11460ebf8112fe266fc64ea102ee43`
+passed exact gates but its independent review found the Stage 14 delivery row
+still called the implemented comparator pending; its rejected evidence
+manifest is
+`09dfb84b014cf678c29f39d1cac7436599f1fe19515008dc54e8b66d01c875f3`.
+None of these identities remains in branch history.
+
+Acceptance:
+
+- current prefixes remain typed and exact in V11;
+- V1 through V10 project each contract class independently and canonicalize
+  equal prefixes before any ancestry proof, preserving the existing equal
+  generic-owner compatibility behavior;
+- the distinct projected prefixes form a strict antichain, so either strict
+  ancestor direction refuses the whole legacy document before its first event;
+- the invariant-bearing refusal names the schema and class, both current
+  source prefixes, and the derived projected ancestor and descendant without
+  replacing the separate legacy task-identity collision refusal;
+- bounded structured cross-task witnesses cover both contract classes,
+  equality canonicalization, structural siblings, and projected order that
+  differs from current-prefix order; and
+- exact owner-qualified unit/property witnesses, full repository gates, and
+  default, coverage, and mutation self-dogfood pass on both current atomic
+  code trees; historical enabling, Red, and Green trees remain evidence only.
 
 ## Deferred Work
 
