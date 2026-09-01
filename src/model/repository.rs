@@ -2438,7 +2438,7 @@ mod tests {
 
         /// The exact stable compiler report required by every table.
         fn compiler() -> ToolProbe {
-            probe(ToolName::Rustc, "rustc 1.97.1 (8bab26f4f 2026-07-14)")
+            probe(ToolName::Rustc, "rustc 1.98.0 (88d9e12ae 2026-08-18)")
         }
 
         #[test]
@@ -2447,7 +2447,7 @@ mod tests {
                 .expect("the exact compiler table must build");
             let declared = ToolVersions::new(vec![(
                 ToolName::Rustc,
-                Version::parse("1.97.1").expect("the version must parse"),
+                Version::parse("1.98.0").expect("the version must parse"),
             )])
             .expect("the declared compiler table must build");
 

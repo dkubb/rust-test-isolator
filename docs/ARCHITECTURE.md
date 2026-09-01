@@ -1187,8 +1187,8 @@ The following decisions retain their original pre-implementation risk order:
    coverage, export schema 3.1.0 only, and the stable-fallback trap
    documented in Section 10.2. The preflight probe compares each tool's
    `--version` line including build metadata against the pinned table
-   (cargo 1.97.1 c980f4866, cargo-nextest 0.9.122 14513ce84,
-   cargo-llvm-cov 0.8.7, cargo-mutants 27.1.0, rustc 1.97.1 8bab26f4f,
+   (cargo 1.98.0 797e8a9bc, cargo-nextest 0.9.122 14513ce84,
+   cargo-llvm-cov 0.8.7, cargo-mutants 27.1.0, rustc 1.98.0 88d9e12ae,
    plus the coverage Cargo and rustc identities above);
    with no tool emitting schema versions, this table is the single schema
    gate.

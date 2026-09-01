@@ -996,14 +996,14 @@ mod tests {
             .expect("the empty inventory must parse");
         let contracts = map_all(&[], &[], &inventory).expect("the empty map must build");
         let versions = ToolVersions::from_probes(vec![
-            ToolProbe::parse(ToolName::Cargo, "cargo 1.97.1 (c980f4866 2026-06-30)")
+            ToolProbe::parse(ToolName::Cargo, "cargo 1.98.0 (797e8a9bc 2026-08-05)")
                 .expect("the Cargo probe must parse"),
             ToolProbe::parse(
                 ToolName::CargoBranchCoverage,
                 "cargo 1.98.0-nightly (fbb61be30 2026-05-26)",
             )
             .expect("the branch Cargo probe must parse"),
-            ToolProbe::parse(ToolName::Rustc, "rustc 1.97.1 (8bab26f4f 2026-07-14)")
+            ToolProbe::parse(ToolName::Rustc, "rustc 1.98.0 (88d9e12ae 2026-08-18)")
                 .expect("the compiler probe must parse"),
             ToolProbe::parse(
                 ToolName::CargoNextest,

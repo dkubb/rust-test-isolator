@@ -38,7 +38,7 @@ use tempfile::TempDir;
 /// The pinned stable toolchain every non-coverage tool run selects
 /// explicitly, so an inherited `RUSTUP_TOOLCHAIN` can never change
 /// which toolchain a contract was proven against.
-pub const STABLE_TOOLCHAIN: &str = "1.97.1";
+pub const STABLE_TOOLCHAIN: &str = "1.98.0";
 
 /// The environment variables removed from every spawned tool.
 ///
@@ -387,7 +387,7 @@ mod tests {
         #[test]
         fn scrubs_the_inherited_tool_environment() {
             let fixture = Workspace::materialize().expect("the fixture workspace must materialize");
-            let command = fixture.cargo("1.97.1");
+            let command = fixture.cargo("1.98.0");
             let removed: Vec<&str> = command
                 .get_envs()
                 .filter(|&(_, value)| value.is_none())
@@ -401,7 +401,7 @@ mod tests {
                 .find(|&(key, _)| key == "RUSTUP_TOOLCHAIN")
                 .and_then(|(_, value)| value)
                 .expect("the toolchain must be pinned");
-            assert_eq!(pinned, "1.97.1");
+            assert_eq!(pinned, "1.98.0");
         }
     }
 

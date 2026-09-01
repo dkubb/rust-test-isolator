@@ -4,7 +4,7 @@ description = "Deterministic scratch Git repositories and Cargo packages for rus
 version = "0.1.0"
 authors = ["Dan Kubb <github@dan.kubb.ca>"]
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.98"
 license = "LicenseRef-Private"
 publish = false
 

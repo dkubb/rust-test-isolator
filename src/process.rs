@@ -12607,11 +12607,6 @@ mod tests {
 
     #[cfg(unix)]
     mod artifact_execution {
-        #![expect(
-            clippy::std_instead_of_core,
-            reason = "Cursor is not yet stable in core on the supported toolchain"
-        )]
-
         use super::request;
         use crate::model::repository::{AbsolutePath, RepositoryPath};
         use crate::model::task::{Capture, FailedExit, MAX_CAPTURE_BYTES};
@@ -13967,10 +13962,6 @@ mod tests {
     #[expect(
         clippy::missing_trait_methods,
         reason = "the stream witnesses keep the standard defaults outside each exercised operation"
-    )]
-    #[expect(
-        clippy::std_instead_of_core,
-        reason = "stable Rust exposes Cursor and the I/O traits through std"
     )]
     #[cfg(unix)]
     mod artifact_stream {
