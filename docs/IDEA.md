@@ -351,6 +351,20 @@ deduplicate, or aggregate their outcomes. Non-colliding documents preserve the
 published legacy order and values. The normalized selection query array MUST
 retain caller order.
 
+Legacy contract-prefix projection has a separate per-class integrity
+boundary. Equal projected prefixes MUST retain the frozen V1-through-V10
+canonicalization behavior. After that equality quotient, the distinct typed
+projections MUST form a strict antichain. The published legacy scope order
+remains frozen. A separate preflight-only comparison MUST order by module and
+then by the flattened `owner_path ++ contract` sequence so every descendant
+interval is contiguous without changing safe legacy wire order. If one
+projection is a structural ancestor of another, the renderer MUST refuse the
+complete legacy document before emitting any event, because the ancestor
+scope would otherwise claim tests that belong only to the descendant current
+scope. The refusal MUST retain the schema and class, both exact current source
+prefixes, and the derived projected ancestor and descendant. V11 MUST retain
+its exact current prefixes unchanged.
+
 Every syntactically valid selected Rust change MUST be admissible. Recognized
 non-targeting constructs — including structure definitions and fields,
 module-level items, macros, functions inactive under the effective build

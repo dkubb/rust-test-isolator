@@ -922,6 +922,22 @@ projection preserves the published V1-through-V10 run identity, task-event,
 summary-entry, and contract-scope order. The normalized selection array retains
 caller-query order.
 
+Legacy contract-prefix projection has a second, independent integrity rule.
+Within each contract class, equal projected prefixes retain the frozen
+V1-through-V10 canonicalization behavior: they become one ordered scope entry
+whose test count remains explicit. After that equality quotient, the remaining
+typed projected prefixes MUST form a strict antichain. The frozen carrier
+`Ord` remains the published legacy wire order. Preflight uses a separate
+lexicographic comparison of the module path followed by the flattened
+`owner_path ++ contract` sequence. This makes every proper descendant interval
+contiguous for an adjacent-pair proof without reordering safe sibling scopes
+on the wire. If either distinct projection is a structural prefix of the
+other, the ancestor would claim the descendant's tests; the renderer therefore
+refuses the whole legacy document before composing its first event. The
+invariant-bearing refusal derives the projected pair from both exact current
+source prefixes and names the schema and class. V11 does not use this lossy
+projection and retains its exact current prefixes.
+
 An adapter cannot discard that observation during a later projection:
 nextest listing retains it through inventory parsing and selection round-trip,
 and mutation execution retains it through outcome parsing and accounting.
