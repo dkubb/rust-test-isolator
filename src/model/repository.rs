@@ -1938,45 +1938,48 @@ mod tests {
         }
     }
 
-    /// The `AbsolutePath::join` contract.
-    mod absolute_path_join {
-        use crate::model::repository::{AbsolutePath, Error, MAX_PATH_BYTES, RepositoryPath};
+    /// The `AbsolutePath` contracts.
+    mod absolute_path {
+        /// The `AbsolutePath::join` contract.
+        mod join {
+            use crate::model::repository::{AbsolutePath, Error, MAX_PATH_BYTES, RepositoryPath};
 
-        /// Builds one canonical path with sixteen full fixture components.
-        fn relative(final_length: usize) -> RepositoryPath {
-            let mut components = vec!["a".repeat(254); 16];
-            components.push("a".repeat(final_length));
-            RepositoryPath::parse(&components.join("/"))
-                .expect("the bounded fixture path must parse")
-        }
+            /// Builds one canonical path with sixteen full fixture components.
+            fn relative(final_length: usize) -> RepositoryPath {
+                let mut components = vec!["a".repeat(254); 16];
+                components.push("a".repeat(final_length));
+                RepositoryPath::parse(&components.join("/"))
+                    .expect("the bounded fixture path must parse")
+            }
 
-        #[test]
-        fn accepts_an_aggregate_path_at_the_exact_limit() {
-            let root = AbsolutePath::parse("/a").expect("the root must parse");
-            let relative = relative(14);
+            #[test]
+            fn accepts_an_aggregate_path_at_the_exact_limit() {
+                let root = AbsolutePath::parse("/a").expect("the root must parse");
+                let relative = relative(14);
 
-            let joined = root
-                .join(&relative)
-                .expect("the exact aggregate path limit must compose");
+                let joined = root
+                    .join(&relative)
+                    .expect("the exact aggregate path limit must compose");
 
-            assert_eq!(joined.relative().to_string().len(), MAX_PATH_BYTES);
-        }
+                assert_eq!(joined.relative().to_string().len(), MAX_PATH_BYTES);
+            }
 
-        #[test]
-        fn rejects_an_aggregate_path_one_byte_past_the_limit() {
-            let root = AbsolutePath::parse("/a").expect("the root must parse");
-            let relative = relative(15);
+            #[test]
+            fn rejects_an_aggregate_path_one_byte_past_the_limit() {
+                let root = AbsolutePath::parse("/a").expect("the root must parse");
+                let relative = relative(15);
 
-            let result = root.join(&relative);
+                let result = root.join(&relative);
 
-            assert_eq!(
-                result,
-                Err(Error::TooLong {
-                    domain: "path",
-                    limit: MAX_PATH_BYTES,
-                    length: MAX_PATH_BYTES + 1,
-                })
-            );
+                assert_eq!(
+                    result,
+                    Err(Error::TooLong {
+                        domain: "path",
+                        limit: MAX_PATH_BYTES,
+                        length: MAX_PATH_BYTES + 1,
+                    })
+                );
+            }
         }
     }
 
