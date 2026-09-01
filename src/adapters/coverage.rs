@@ -2256,7 +2256,7 @@ mod tests {
     }
 
     /// One coverage task in the given class.
-    fn task(unit: bool) -> Task {
+    pub(in crate::adapters::coverage) fn task(unit: bool) -> Task {
         task_for_class(unit, false)
     }
 
@@ -2817,6 +2817,82 @@ mod tests {
             }
         }
 
+        pub(in crate::adapters::coverage) mod run_all_with_cancellation {
+            use super::super::super::{CoverageExecution, CoverageRunner};
+            use super::super::coverage_execution::{COVERED, Concurrent};
+            use super::super::{absolute, context, plan_with_jobs};
+            use crate::coverage::TargetSpan;
+            use crate::model::repository::ObjectId;
+            use crate::model::task::{TerminalState, Withheld};
+            use crate::process::Cancellation;
+            use core::num::NonZeroUsize;
+            use tempfile::tempdir;
+
+            /// Arranges a runner with pre-requested cancellation.
+            pub(in crate::adapters::coverage) fn pre_requested_cancellation(
+                concurrency: NonZeroUsize,
+            ) -> (CoverageRunner<Concurrent>, Cancellation) {
+                let root = tempdir().expect("the temporary root must build");
+                let plan = plan_with_jobs(concurrency);
+                let entries = plan
+                    .plan()
+                    .tasks()
+                    .iter()
+                    .zip([root.path().join("property"), root.path().join("unit")])
+                    .map(|(task, task_root)| {
+                        let file = absolute("/workspace/src/lib.rs");
+                        let target = TargetSpan::of(file, &"x".repeat(32), task.target().id().span)
+                            .expect("the target span must build");
+                        (task.id().clone(), context(task_root), target)
+                    })
+                    .collect();
+                let after_tree = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                    .expect("the after tree must parse");
+                let execution = CoverageExecution::new(after_tree, plan, entries)
+                    .expect("the execution must build");
+                let executor = Concurrent::recording(COVERED);
+                let runner = CoverageRunner::new(execution, executor);
+                let cancellation = Cancellation::new();
+                cancellation.interrupt();
+
+                (runner, cancellation)
+            }
+
+            #[test]
+            fn preserves_caller_cancellation_without_starting_a_report_child() {
+                let (runner, cancellation) = pre_requested_cancellation(NonZeroUsize::MIN);
+
+                let outcomes = runner.run_all_with_cancellation(&cancellation);
+
+                assert_eq!(
+                    outcomes
+                        .iter()
+                        .map(|outcome| &outcome.state)
+                        .collect::<Vec<_>>(),
+                    [
+                        &TerminalState::Withheld {
+                            reason: Withheld::Unstarted,
+                        },
+                        &TerminalState::Withheld {
+                            reason: Withheld::Unstarted,
+                        },
+                    ]
+                );
+                assert_eq!(
+                    runner.reports().expect("the reports must remain readable"),
+                    []
+                );
+                assert!(
+                    runner
+                        .executor
+                        .requests()
+                        .lock()
+                        .expect("the request lock must remain readable")
+                        .is_empty()
+                );
+            }
+        }
+
         pub(in crate::adapters::coverage) mod reports {
             use super::super::super::{CoverageExecution, CoverageRunner, TaskReport};
             use super::super::{absolute, context, plan};
@@ -3229,6 +3305,30 @@ mod tests {
             }
         }
 
+        mod human {
+            use super::super::super::TaskReport;
+            use super::super::task;
+            use std::path::PathBuf;
+
+            #[test]
+            fn renders_one_exact_human_task_report() {
+                let task = task(true);
+                let report = TaskReport::new(
+                    "cargo llvm-cov --branch".to_owned(),
+                    PathBuf::from("/owned/unit/report/coverage.json"),
+                    "every enforced coverage item executed\n".to_owned(),
+                );
+                let expected = "rust-test-isolator: coverage task double#coverage-unit\n\
+                    rust-test-isolator: coverage command cargo llvm-cov --branch\n\
+                    rust-test-isolator: coverage report /owned/unit/report/coverage.json\n\
+                    every enforced coverage item executed\n";
+
+                let human = report.human(task.id());
+
+                assert_eq!(human, expected);
+            }
+        }
+
         mod path {
             use super::super::super::TaskReport;
             use std::path::{Path, PathBuf};
@@ -3246,11 +3346,31 @@ mod tests {
                 assert_eq!(path, Path::new("/owned/report/coverage.json"));
             }
         }
+
+        mod summary {
+            use super::super::super::TaskReport;
+            use std::path::PathBuf;
+
+            #[test]
+            fn returns_the_exact_multiline_summary() {
+                let expected = "the coverage verdict is a source-level union\n\
+                    every enforced coverage item executed\n";
+                let report = TaskReport::new(
+                    "cargo llvm-cov".to_owned(),
+                    PathBuf::from("/owned/report/coverage.json"),
+                    expected.to_owned(),
+                );
+
+                let summary = report.summary();
+
+                assert_eq!(summary, expected);
+            }
+        }
     }
 
     pub(in crate::adapters::coverage) mod coverage_execution {
         use super::super::{
-            Context, CoverageExecution, CoverageFixtureExecutor, CoverageRunner, Error, TaskReport,
+            Context, CoverageExecution, CoverageFixtureExecutor, CoverageRunner, Error,
         };
         use super::{
             absolute, configuration, context, expected_request, foreign_task, observation, plan,
@@ -3279,7 +3399,7 @@ mod tests {
         use std::thread;
         use tempfile::{TempDir, tempdir};
 
-        const COVERED: &str = r#"{"data":[{"files":[{"branches":[],"mcdc_records":[],
+        pub(super) const COVERED: &str = r#"{"data":[{"files":[{"branches":[],"mcdc_records":[],
             "expansions":[],"filename":"/workspace/src/lib.rs",
             "segments":[[1,1,1,true,true,false]],"summary":{}}],"functions":[{
             "branches":[],"mcdc_records":[],"count":1,
@@ -3384,7 +3504,7 @@ mod tests {
         }
 
         /// A thread-safe executor writing one covered export per request.
-        struct Concurrent {
+        pub(in crate::adapters::coverage) struct Concurrent {
             /// The exact export every request writes.
             export: &'static str,
             /// Every exact request received across scheduler workers.
@@ -3396,6 +3516,24 @@ mod tests {
         impl fmt::Debug for Concurrent {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("Concurrent")
+            }
+        }
+
+        impl Concurrent {
+            /// Builds a recording executor without an overlap rendezvous.
+            pub(super) fn recording(export: &'static str) -> Self {
+                Self {
+                    export,
+                    requests: Mutex::new(Vec::new()),
+                    overlap: None,
+                }
+            }
+
+            /// Every exact child request observed so far.
+            pub(in crate::adapters::coverage) const fn requests(
+                &self,
+            ) -> &Mutex<Vec<ChildRequest>> {
+                &self.requests
             }
         }
 
@@ -3982,24 +4120,6 @@ mod tests {
         }
 
         #[test]
-        fn renders_one_exact_human_task_report() {
-            let task = task(true);
-            let report = TaskReport::new(
-                "cargo llvm-cov --branch".to_owned(),
-                PathBuf::from("/owned/unit/report/coverage.json"),
-                "every enforced coverage item executed\n".to_owned(),
-            );
-            let expected = "rust-test-isolator: coverage task double#coverage-unit\n\
-                rust-test-isolator: coverage command cargo llvm-cov --branch\n\
-                rust-test-isolator: coverage report /owned/unit/report/coverage.json\n\
-                every enforced coverage item executed\n";
-
-            let human = report.human(task.id());
-
-            assert_eq!(human, expected);
-        }
-
-        #[test]
         fn schedules_every_task_without_losing_its_report_or_observation() {
             let root = tempdir().expect("the temporary root must build");
             let plan = plan();
@@ -4007,20 +4127,13 @@ mod tests {
             let entries = inputs(&plan, &roots);
             let execution =
                 CoverageExecution::new(after_tree(), plan, entries).expect("execution must build");
-            let runner = CoverageRunner::new(
-                execution,
-                Concurrent {
-                    export: COVERED,
-                    requests: Mutex::new(Vec::new()),
-                    overlap: None,
-                },
-            );
+            let runner = CoverageRunner::new(execution, Concurrent::recording(COVERED));
 
             let outcomes = runner.run_all();
             let reports = runner.reports().expect("the reports must remain readable");
             let expected_reports: BTreeSet<_> = runner
                 .executor
-                .requests
+                .requests()
                 .lock()
                 .expect("the request lock must remain readable")
                 .iter()
@@ -4062,55 +4175,6 @@ mod tests {
             );
             assert_eq!(reports.len(), 2);
             assert_eq!(actual_reports, expected_reports);
-        }
-
-        #[test]
-        fn preserves_caller_cancellation_without_starting_a_report_child() {
-            let root = tempdir().expect("the temporary root must build");
-            let plan = plan();
-            let roots = [root.path().join("property"), root.path().join("unit")];
-            let entries = inputs(&plan, &roots);
-            let execution =
-                CoverageExecution::new(after_tree(), plan, entries).expect("execution must build");
-            let runner = CoverageRunner::new(
-                execution,
-                Concurrent {
-                    export: COVERED,
-                    requests: Mutex::new(Vec::new()),
-                    overlap: None,
-                },
-            );
-            let cancellation = Cancellation::new();
-            cancellation.interrupt();
-
-            let outcomes = runner.run_all_with_cancellation(&cancellation);
-
-            assert_eq!(
-                outcomes
-                    .iter()
-                    .map(|outcome| &outcome.state)
-                    .collect::<Vec<_>>(),
-                [
-                    &TerminalState::Withheld {
-                        reason: Withheld::Unstarted,
-                    },
-                    &TerminalState::Withheld {
-                        reason: Withheld::Unstarted,
-                    },
-                ]
-            );
-            assert!(
-                runner
-                    .executor
-                    .requests
-                    .lock()
-                    .expect("the request lock must remain readable")
-                    .is_empty()
-            );
-            assert_eq!(
-                runner.reports().expect("the reports must remain readable"),
-                []
-            );
         }
 
         #[test]
@@ -4170,14 +4234,7 @@ mod tests {
             let entries = inputs(&plan, &roots);
             let execution =
                 CoverageExecution::new(after_tree(), plan, entries).expect("execution must build");
-            let runner = CoverageRunner::new(
-                execution,
-                Concurrent {
-                    export: "{}",
-                    requests: Mutex::new(Vec::new()),
-                    overlap: None,
-                },
-            );
+            let runner = CoverageRunner::new(execution, Concurrent::recording("{}"));
             let task = task(true);
             let context = &runner
                 .execution
@@ -4202,7 +4259,7 @@ mod tests {
             assert_eq!(
                 runner
                     .executor
-                    .requests
+                    .requests()
                     .lock()
                     .expect("the request lock must remain readable")
                     .as_slice(),
@@ -4249,7 +4306,7 @@ mod tests {
             let (request_count, targets) = {
                 let requests = runner
                     .executor
-                    .requests
+                    .requests()
                     .lock()
                     .expect("the request lock must remain readable");
                 let targets: BTreeSet<_> = requests
@@ -5192,6 +5249,57 @@ mod proptests {
             }
         }
 
+        /// The caller-cancellation contract over each scheduler topology.
+        mod run_all_with_cancellation {
+            use super::super::super::tests::coverage_runner::run_all_with_cancellation::pre_requested_cancellation;
+            use crate::model::task::{TerminalState, Withheld};
+            use core::num::NonZeroUsize;
+            use proptest::prelude::{Just, prop_assert_eq, prop_oneof, proptest};
+
+            proptest! {
+                #[test]
+                fn preserves_pre_requested_cancellation_for_every_scheduler_topology(
+                    concurrency in prop_oneof![
+                        Just(NonZeroUsize::MIN),
+                        Just(NonZeroUsize::new(2).expect("two jobs must be valid")),
+                    ],
+                ) {
+                    let (runner, cancellation) = pre_requested_cancellation(concurrency);
+
+                    let outcomes = runner.run_all_with_cancellation(&cancellation);
+
+                    prop_assert_eq!(
+                        outcomes
+                            .iter()
+                            .map(|outcome| &outcome.state)
+                            .collect::<Vec<_>>(),
+                        [
+                            &TerminalState::Withheld {
+                                reason: Withheld::Unstarted,
+                            },
+                            &TerminalState::Withheld {
+                                reason: Withheld::Unstarted,
+                            },
+                        ]
+                    );
+                    prop_assert_eq!(
+                        runner.reports().expect("the reports must remain readable"),
+                        []
+                    );
+                    let requests = runner
+                        .executor
+                        .requests()
+                        .lock()
+                        .expect("the request lock must remain readable")
+                        .clone();
+                    prop_assert_eq!(
+                        requests.as_slice(),
+                        []
+                    );
+                }
+            }
+        }
+
         /// The runner `reports` contract over successful and poisoned reads.
         mod reports {
             use super::super::super::tests::coverage_runner::reports::scenario_matrix;
@@ -5254,6 +5362,79 @@ mod proptests {
             }
         }
 
+        /// The human report contract over generated task and report fields.
+        mod human {
+            use super::super::super::TaskReport;
+            use super::super::super::tests::task;
+            use proptest::prelude::{Just, Strategy, any, prop_assert_eq, prop_oneof, proptest};
+            use proptest::string::string_regex;
+            use std::path::PathBuf;
+
+            /// The truthful source-level claim over singular and plural counts.
+            fn claim() -> impl Strategy<Value = String> {
+                prop_oneof![
+                    Just(
+                        "the coverage verdict is a source-level union over 1 generated function; \
+                        it does not establish an individual verdict for any generated function, \
+                        monomorphization, or instance"
+                            .to_owned()
+                    ),
+                    (2..=8).prop_map(|count| format!(
+                        "the coverage verdict is a source-level union over {count} generated \
+                         functions; it does not establish an individual verdict for any generated \
+                         function, monomorphization, or instance"
+                    )),
+                ]
+            }
+
+            proptest! {
+                #[test]
+                fn renders_every_generated_task_and_report_field(
+                    unit in any::<bool>(),
+                    command in string_regex("[a-z][a-z0-9 -]{0,31}")
+                        .expect("the command pattern must compile"),
+                    directory in string_regex("[a-z][a-z0-9]{0,15}")
+                        .expect("the task-directory pattern must compile"),
+                    summary in prop_oneof![
+                        claim().prop_map(|claim| format!(
+                            "{claim}\nevery enforced coverage item in the target's span executed\n"
+                        )),
+                        (
+                            claim(),
+                            string_regex("[a-z][a-z0-9_]{0,15}")
+                                .expect("the source-file pattern must compile"),
+                            1..=u16::from(u8::MAX),
+                            prop_oneof![Just("line"), Just("region")],
+                        )
+                            .prop_map(|(claim, file, line, dimension)| format!(
+                                "{claim}\n/workspace/src/{file}.rs:{line}:1-{line}:2 uncovered \
+                                 {dimension} count=0\n"
+                            )),
+                    ],
+                ) {
+                    let task = task(unit);
+                    let path = PathBuf::from(format!("/owned/{directory}/coverage.json"));
+                    let report = TaskReport::new(
+                        command.clone(),
+                        path.clone(),
+                        summary.clone(),
+                    );
+                    let expected = format!(
+                        "rust-test-isolator: coverage task {}\n\
+                         rust-test-isolator: coverage command {command}\n\
+                         rust-test-isolator: coverage report {}\n\
+                         {summary}",
+                        task.id(),
+                        path.display(),
+                    );
+
+                    let human = report.human(task.id());
+
+                    prop_assert_eq!(human, expected);
+                }
+            }
+        }
+
         /// The report `path` contract over generated task directories.
         mod path {
             use super::super::super::TaskReport;
@@ -5277,6 +5458,28 @@ mod proptests {
                     let path = report.path();
 
                     prop_assert_eq!(path, expected);
+                }
+            }
+        }
+
+        /// The report `summary` contract over every generated string.
+        mod summary {
+            use super::super::super::TaskReport;
+            use proptest::prelude::{any, prop_assert_eq, proptest};
+            use std::path::PathBuf;
+
+            proptest! {
+                #[test]
+                fn preserves_every_generated_summary(expected in any::<String>()) {
+                    let report = TaskReport::new(
+                        "cargo llvm-cov".to_owned(),
+                        PathBuf::from("/owned/report/coverage.json"),
+                        expected.clone(),
+                    );
+
+                    let summary = report.summary();
+
+                    prop_assert_eq!(summary, expected);
                 }
             }
         }
