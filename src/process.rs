@@ -14896,38 +14896,168 @@ mod tests {
     }
 
     /// The `ArtifactCause` contracts.
-    mod artifact_cause {
+    pub(in crate::process) mod artifact_cause {
         /// The `fmt` trait contracts.
-        mod fmt {
+        pub(in crate::process) mod fmt {
             /// The `Display` contracts.
-            mod display {
+            pub(in crate::process) mod display {
                 /// The `Display::fmt` contract.
-                mod fmt {
+                pub(in crate::process) mod fmt {
                     use crate::process::{ArtifactCause, ArtifactRollbackRefusal};
 
-                    #[test]
-                    fn counts_the_primary_and_additional_rollback_refusals() {
-                        let cause = ArtifactCause::Rollback {
-                            primary: Box::new(ArtifactCause::Io {
-                                operation: "setup",
-                                detail: "refused".to_owned(),
-                            }),
-                            first_refusal: ArtifactRollbackRefusal {
-                                operation: "remove created artifact parent",
-                                path: "/owned/lists".into(),
-                                detail: "directory not empty".to_owned(),
-                            },
-                            additional_refusals: vec![ArtifactRollbackRefusal {
-                                operation: "remove created artifact leaf",
-                                path: "/owned/list.json".into(),
-                                detail: "permission denied".to_owned(),
-                            }],
-                        };
+                    #[expect(
+                        clippy::too_many_lines,
+                        reason = "one table enumerates the closed ArtifactCause display contract"
+                    )]
+                    pub(in crate::process) fn assert_every_typed_artifact_cause() {
+                        let path = "/owned/list.json";
+                        let cases = vec![
+                            (
+                                ArtifactCause::Io {
+                                    operation: "write",
+                                    detail: "refused".to_owned(),
+                                },
+                                "write failed: refused".to_owned(),
+                            ),
+                            (
+                                ArtifactCause::Limit {
+                                    limit: 8,
+                                    observed: Some(9),
+                                },
+                                "artifact limit 8 was exceeded at 9".to_owned(),
+                            ),
+                            (
+                                ArtifactCause::Limit {
+                                    limit: 8,
+                                    observed: None,
+                                },
+                                "artifact limit 8 was exceeded at integer overflow".to_owned(),
+                            ),
+                            (
+                                ArtifactCause::AggregateLimit {
+                                    limit: 16,
+                                    observed: Some(17),
+                                },
+                                "aggregate limit 16 was exceeded at 17".to_owned(),
+                            ),
+                            (
+                                ArtifactCause::AggregateLimit {
+                                    limit: 16,
+                                    observed: None,
+                                },
+                                "aggregate limit 16 was exceeded at integer overflow".to_owned(),
+                            ),
+                            (
+                                ArtifactCause::ConsumedRequest { path: path.into() },
+                                format!("generated artifact request for {path} was already consumed"),
+                            ),
+                            (
+                                ArtifactCause::Symlink { path: path.into() },
+                                format!("path component {path} is a symbolic link"),
+                            ),
+                            (
+                                ArtifactCause::Existing { path: path.into() },
+                                format!("artifact leaf {path} already exists"),
+                            ),
+                            (
+                                ArtifactCause::NotDirectory { path: path.into() },
+                                format!("path component {path} is not a directory"),
+                            ),
+                            (
+                                ArtifactCause::UnownedParent { path: path.into() },
+                                format!("path component {path} is not owned by this invocation"),
+                            ),
+                            (
+                                ArtifactCause::WrongType {
+                                    path: path.into(),
+                                    expected: "regular file",
+                                    actual: "directory",
+                                },
+                                format!(
+                                    "path component {path} must be regular file, not directory"
+                                ),
+                            ),
+                            (
+                                ArtifactCause::WrongOwner {
+                                    path: path.into(),
+                                    expected: 1000,
+                                    actual: 1001,
+                                },
+                                format!("path component {path} must be owned by 1000, not 1001"),
+                            ),
+                            (
+                                ArtifactCause::WrongMode {
+                                    path: path.into(),
+                                    expected: 0o600,
+                                    actual: 0o644,
+                                },
+                                format!("path component {path} must have mode 0o600, not 0o644"),
+                            ),
+                            (
+                                ArtifactCause::WrongLinkCount {
+                                    path: path.into(),
+                                    expected: 1,
+                                    actual: 2,
+                                },
+                                format!("path component {path} must have 1 link, not 2"),
+                            ),
+                            (
+                                ArtifactCause::MissingCloseOnExec { path: path.into() },
+                                format!("artifact descriptor for {path} must be close-on-exec"),
+                            ),
+                            (
+                                ArtifactCause::ForeignRoot {
+                                    expected: "/owned".into(),
+                                    actual: "/foreign".into(),
+                                },
+                                "artifact root /foreign differs from creator root /owned".to_owned(),
+                            ),
+                            (
+                                ArtifactCause::IdentityChanged { path: path.into() },
+                                format!("path component {path} changed filesystem identity"),
+                            ),
+                            (
+                                ArtifactCause::SizeChanged {
+                                    path: path.into(),
+                                    expected: 8,
+                                    actual: 9,
+                                },
+                                format!("artifact {path} changed size from 8 to 9"),
+                            ),
+                            (
+                                ArtifactCause::UnsupportedPlatform { operation: "open" },
+                                "open requires Unix descriptor confinement".to_owned(),
+                            ),
+                            (
+                                ArtifactCause::Rollback {
+                                    primary: Box::new(ArtifactCause::Io {
+                                        operation: "setup",
+                                        detail: "refused".to_owned(),
+                                    }),
+                                    first_refusal: ArtifactRollbackRefusal {
+                                        operation: "remove created artifact parent",
+                                        path: "/owned/lists".into(),
+                                        detail: "directory not empty".to_owned(),
+                                    },
+                                    additional_refusals: vec![ArtifactRollbackRefusal {
+                                        operation: "remove created artifact leaf",
+                                        path: path.into(),
+                                        detail: "permission denied".to_owned(),
+                                    }],
+                                },
+                                "setup failed: refused; 2 descriptor-relative rollback operation(s) refused"
+                                    .to_owned(),
+                            ),
+                        ];
 
-                        assert_eq!(
-                            cause.to_string(),
-                            "setup failed: refused; 2 descriptor-relative rollback operation(s) refused"
-                        );
+                        for (cause, expected) in cases {
+                            assert_eq!(cause.to_string(), expected);
+                        }
+                    }
+
+                    #[test]
+                    fn renders_every_typed_artifact_cause() {
+                        assert_every_typed_artifact_cause();
                     }
                 }
             }
@@ -16858,6 +16988,7 @@ mod proptests {
                         reason = "the bounded generated refusal count cannot overflow"
                     )]
 
+                    use crate::process::tests::artifact_cause::fmt::display::fmt::assert_every_typed_artifact_cause;
                     use crate::process::{ArtifactCause, ArtifactRollbackRefusal};
                     use proptest::prelude::*;
 
@@ -16866,6 +16997,7 @@ mod proptests {
                         fn reports_every_bounded_rollback_refusal_count(
                             additional_count in usize::MIN..64,
                         ) {
+                            assert_every_typed_artifact_cause();
                             let refusal = ArtifactRollbackRefusal {
                                 operation: "remove created artifact leaf",
                                 path: "/owned/list.json".into(),
