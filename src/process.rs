@@ -16845,6 +16845,58 @@ mod tests {
     reason = "property contracts stay inline with the production function they verify"
 )]
 mod proptests {
+    /// The `ArtifactCause` contracts.
+    mod artifact_cause {
+        /// The `fmt` trait contracts.
+        mod fmt {
+            /// The `Display` contracts.
+            mod display {
+                /// The `Display::fmt` contract.
+                mod fmt {
+                    #![expect(
+                        clippy::expect_used,
+                        reason = "the bounded generated refusal count cannot overflow"
+                    )]
+
+                    use crate::process::{ArtifactCause, ArtifactRollbackRefusal};
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn reports_every_bounded_rollback_refusal_count(
+                            additional_count in usize::MIN..64,
+                        ) {
+                            let refusal = ArtifactRollbackRefusal {
+                                operation: "remove created artifact leaf",
+                                path: "/owned/list.json".into(),
+                                detail: "permission denied".to_owned(),
+                            };
+                            let cause = ArtifactCause::Rollback {
+                                primary: Box::new(ArtifactCause::Io {
+                                    operation: "setup",
+                                    detail: "refused".to_owned(),
+                                }),
+                                first_refusal: refusal.clone(),
+                                additional_refusals: vec![refusal; additional_count],
+                            };
+                            let expected_count = additional_count
+                                .checked_add(1)
+                                .expect("the bounded refusal count cannot overflow");
+
+                            prop_assert_eq!(
+                                cause.to_string(),
+                                format!(
+                                    "setup failed: refused; {} descriptor-relative rollback operation(s) refused",
+                                    expected_count,
+                                )
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(unix)]
     mod artifact_mode_value {
         use crate::process::artifact_mode_value;
