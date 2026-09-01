@@ -49,6 +49,7 @@
 use crate::model::function::{
     Error as FunctionError, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetName,
 };
+use core::cmp::Ordering;
 use core::error;
 use core::fmt;
 use core::hash::Hash;
@@ -724,6 +725,31 @@ pub(crate) struct LegacyContractPrefix<Class: ClassTag> {
     class: PhantomData<Class>,
 }
 
+impl<Class: ClassTag> LegacyContractPrefix<Class> {
+    /// Compares projected prefixes only for structural ancestry preflight.
+    ///
+    /// The global [`Ord`] implementation remains the frozen legacy wire
+    /// order. Flattening the owner and contract here makes every proper
+    /// descendant interval contiguous without changing that published order.
+    #[cfg_attr(
+        test,
+        expect(
+            clippy::single_call_fn,
+            reason = "the direct comparator contract is the sole same-module test call"
+        )
+    )]
+    #[inline]
+    #[must_use]
+    pub(crate) fn structural_cmp(&self, other: &Self) -> Ordering {
+        self.module_path.cmp(&other.module_path).then_with(|| {
+            self.owner_path
+                .iter()
+                .chain(iter::once(&self.contract))
+                .cmp(other.owner_path.iter().chain(iter::once(&other.contract)))
+        })
+    }
+}
+
 impl<Class: ClassTag> fmt::Display for LegacyContractPrefix<Class> {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -735,6 +761,72 @@ impl<Class: ClassTag> fmt::Display for LegacyContractPrefix<Class> {
             write!(f, "::{owner}")?;
         }
         write!(f, "::{}", self.contract)
+    }
+}
+
+/// A proof that two exact current prefixes become a strict
+/// ancestor/descendant pair under legacy projection.
+///
+/// The constructor accepts only projected order. Callers first quotient
+/// equality and sort projected prefixes, so the reverse ancestry branch is
+/// not representable here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LegacyContractPrefixWidening<Class: ClassTag> {
+    /// The current prefix whose projection is the strict ancestor.
+    current_ancestor: ContractPrefix<Class>,
+    /// The current prefix whose projection is the strict descendant.
+    current_descendant: ContractPrefix<Class>,
+}
+
+impl<Class: ClassTag> LegacyContractPrefixWidening<Class> {
+    /// Constructs one proof from prefixes already ordered by their legacy
+    /// projections.
+    #[inline]
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::single_call_fn,
+            reason = "the evidence preflight is the sole production proof constructor"
+        )
+    )]
+    pub(crate) fn from_projected_order(
+        current_ancestor: ContractPrefix<Class>,
+        current_descendant: ContractPrefix<Class>,
+    ) -> Option<Self> {
+        let projected_ancestor = current_ancestor.legacy_projection();
+        let projected_descendant = current_descendant.legacy_projection();
+        let same_module = projected_ancestor.module_path == projected_descendant.module_path;
+        let mut descendant_components = projected_descendant
+            .owner_path
+            .iter()
+            .chain(iter::once(&projected_descendant.contract));
+        let is_prefix = projected_ancestor
+            .owner_path
+            .iter()
+            .chain(iter::once(&projected_ancestor.contract))
+            .all(|component| descendant_components.next() == Some(component));
+        (same_module && projected_ancestor != projected_descendant && is_prefix).then_some(Self {
+            current_ancestor,
+            current_descendant,
+        })
+    }
+}
+
+impl<Class: ClassTag> fmt::Display for LegacyContractPrefixWidening<Class> {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let projected_ancestor = self.current_ancestor.legacy_projection();
+        let projected_descendant = self.current_descendant.legacy_projection();
+        write!(
+            f,
+            "current {} contract prefixes {} and {} to strict ancestor {} and descendant {}",
+            Class::CLASS,
+            self.current_ancestor,
+            self.current_descendant,
+            projected_ancestor,
+            projected_descendant
+        )
     }
 }
 
@@ -1859,6 +1951,79 @@ mod tests {
             ContractPrefix::for_function(&function).expect("the generic trait prefix must project")
         }
 
+        pub(super) fn inherent_prefix(
+            type_path: &str,
+            function_name: &str,
+        ) -> ContractPrefix<Unit> {
+            let mut function = key("", function_name);
+            function.owner = Owner::Inherent {
+                type_path: TypePath::parse(type_path).expect("the inherent type path must parse"),
+            };
+            ContractPrefix::for_function(&function).expect("the inherent prefix must project")
+        }
+
+        /// The preflight-only structural ordering contract.
+        pub(in crate::model::contract) mod structural_cmp {
+            use crate::model::contract::LegacyContractPrefix;
+            use std::collections::BTreeSet;
+            use std::panic::panic_any;
+
+            /// The exact rejected order produced by the Red accommodation.
+            #[derive(Debug, PartialEq, Eq)]
+            struct NonStructuralPreflightOrder {
+                observed: Vec<String>,
+            }
+
+            /// The final assertion shared unchanged by the Red and Green
+            /// comparator states.
+            #[expect(
+                clippy::panic,
+                reason = "the retained Red catches and types only the exact derived-order mismatch"
+            )]
+            pub(in crate::model::contract) fn final_structural_order_assertion(
+                argument: &str,
+                interference: &str,
+            ) {
+                let mut prefixes = [
+                    super::generic_prefix(argument).legacy_projection(),
+                    super::inherent_prefix("Error::From", interference).legacy_projection(),
+                    super::inherent_prefix("Error::From::From", "x").legacy_projection(),
+                ];
+                prefixes.sort_by(LegacyContractPrefix::structural_cmp);
+                let observed = prefixes.map(|prefix| prefix.to_string()).to_vec();
+                let expected = vec![
+                    "tests::error::from::from".to_owned(),
+                    "tests::error::from::from::x".to_owned(),
+                    format!("tests::error::from::{interference}"),
+                ];
+                if observed != expected {
+                    panic_any(NonStructuralPreflightOrder { observed });
+                }
+            }
+
+            #[test]
+            fn keeps_a_structural_descendant_adjacent_for_preflight() {
+                final_structural_order_assertion("Alpha", "z");
+            }
+
+            #[test]
+            fn preserves_frozen_wire_order_for_safe_siblings() {
+                let interposed = super::inherent_prefix("Error::From", "z").legacy_projection();
+                let nested = super::inherent_prefix("Error::From::Alpha", "x").legacy_projection();
+                let wire_order = [interposed, nested]
+                    .into_iter()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .map(|prefix| prefix.to_string())
+                    .collect::<Vec<_>>();
+
+                assert_eq!(
+                    wire_order,
+                    ["tests::error::from::z", "tests::error::from::alpha::x",]
+                );
+            }
+        }
+
         #[test]
         fn projects_only_the_frozen_owner_and_contract_components() {
             let current = generic_prefix("Alpha");
@@ -1910,6 +2075,77 @@ mod tests {
                             let mut sink = RefusingWriter { accepted };
                             assert_eq!(write!(sink, "{nested}"), Err(fmt::Error));
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    mod legacy_contract_prefix_widening {
+        mod from_projected_order {
+            use crate::model::contract::LegacyContractPrefixWidening;
+            use crate::model::function::ModulePath;
+
+            #[test]
+            fn admits_only_an_ordered_same_module_strict_ancestor_pair() {
+                let ancestor = super::super::legacy_contract_prefix::generic_prefix("Alpha");
+                let descendant =
+                    super::super::legacy_contract_prefix::inherent_prefix("Error::From::From", "x");
+                let valid = LegacyContractPrefixWidening::from_projected_order(
+                    ancestor.clone(),
+                    descendant,
+                );
+                let equal = LegacyContractPrefixWidening::from_projected_order(
+                    ancestor.clone(),
+                    super::super::legacy_contract_prefix::generic_prefix("Beta"),
+                );
+                let sibling = LegacyContractPrefixWidening::from_projected_order(
+                    ancestor.clone(),
+                    super::super::legacy_contract_prefix::inherent_prefix("Error::Other", "x"),
+                );
+                let reverse = LegacyContractPrefixWidening::from_projected_order(
+                    super::super::legacy_contract_prefix::inherent_prefix("Error::From::From", "x"),
+                    ancestor.clone(),
+                );
+                let mut foreign_current = ancestor.clone();
+                foreign_current.module_path =
+                    ModulePath::parse("model").expect("the foreign module must parse");
+                let foreign_proof =
+                    LegacyContractPrefixWidening::from_projected_order(ancestor, foreign_current);
+
+                assert!(valid.is_some());
+                assert_eq!(
+                    [equal, sibling, reverse, foreign_proof],
+                    [None, None, None, None]
+                );
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::contract::LegacyContractPrefixWidening;
+
+                    #[test]
+                    fn renders_only_values_derived_from_the_current_pair() {
+                        let proof = LegacyContractPrefixWidening::from_projected_order(
+                            super::super::super::super::legacy_contract_prefix::generic_prefix(
+                                "Alpha",
+                            ),
+                            super::super::super::super::legacy_contract_prefix::inherent_prefix(
+                                "Error::From::From",
+                                "x",
+                            ),
+                        )
+                        .expect("the projected pair must widen");
+
+                        assert_eq!(
+                            proof.to_string(),
+                            "current unit contract prefixes tests::error::from::alpha and \
+                             tests::error::from::from::x to strict ancestor \
+                             tests::error::from::from and descendant \
+                             tests::error::from::from::x"
+                        );
                     }
                 }
             }
@@ -2225,11 +2461,8 @@ mod proptests {
         CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
         TargetName, TraitPath, TypePath,
     };
+    use core::iter::once;
 
-    #[expect(
-        clippy::single_call_fn,
-        reason = "the projection atom has one generic fixture caller before widening adds more"
-    )]
     fn legacy_prefix(owner: Owner, name: &str) -> ContractPrefix<Unit> {
         let function = FunctionKey {
             target: CargoTarget {
@@ -2253,6 +2486,114 @@ mod proptests {
             },
             "from",
         )
+    }
+
+    struct LegacyWideningInput<'input> {
+        type_name: &'input str,
+        trait_context: &'input [String],
+        method: &'input str,
+        first_carrier: &'input str,
+        second_carrier: &'input str,
+        descendant_tail: &'input [String],
+        leaf: &'input str,
+        sibling: &'input str,
+    }
+
+    struct LegacyWideningCase {
+        ancestor: ContractPrefix<Unit>,
+        equal: ContractPrefix<Unit>,
+        descendant: ContractPrefix<Unit>,
+        sibling: ContractPrefix<Unit>,
+        foreign: ContractPrefix<Unit>,
+        current_ancestor: String,
+        projected_ancestor: String,
+        current_descendant: String,
+        projected_descendant: String,
+    }
+
+    fn legacy_widening_case(input: &LegacyWideningInput<'_>) -> LegacyWideningCase {
+        let trait_base = input
+            .trait_context
+            .iter()
+            .map(String::as_str)
+            .chain(once(input.method))
+            .collect::<Vec<_>>()
+            .join("::");
+        let generic_owner = |carrier: &str| Owner::Trait {
+            trait_path: TraitPath::parse(&format!("{trait_base}<{carrier}>"))
+                .expect("the generated trait path must parse"),
+            type_path: TypePath::parse(input.type_name)
+                .expect("the generated implementing type path must parse"),
+        };
+        let ancestor = legacy_prefix(generic_owner(input.first_carrier), input.method);
+        let equal = legacy_prefix(generic_owner(input.second_carrier), input.method);
+        let descendant_type = once(input.type_name)
+            .chain(input.trait_context.iter().map(String::as_str))
+            .chain([input.method, input.method])
+            .chain(input.descendant_tail.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join("::");
+        let descendant = legacy_prefix(
+            Owner::Inherent {
+                type_path: TypePath::parse(&descendant_type)
+                    .expect("the generated descendant type path must parse"),
+            },
+            input.leaf,
+        );
+        let sibling_type = once(input.type_name)
+            .chain(input.trait_context.iter().map(String::as_str))
+            .chain([input.method, input.sibling])
+            .collect::<Vec<_>>()
+            .join("::");
+        let sibling = legacy_prefix(
+            Owner::Inherent {
+                type_path: TypePath::parse(&sibling_type)
+                    .expect("the generated sibling type path must parse"),
+            },
+            input.leaf,
+        );
+        let mut foreign = descendant.clone();
+        foreign.module_path =
+            ModulePath::parse("other").expect("the foreign module path must parse");
+        let stem = once(input.type_name.to_ascii_lowercase())
+            .chain(input.trait_context.iter().cloned())
+            .collect::<Vec<_>>();
+        let render = |components: Vec<String>| format!("tests::{}", components.join("::"));
+        let current_ancestor = render(
+            stem.iter()
+                .cloned()
+                .chain([
+                    input.method.to_owned(),
+                    input.first_carrier.to_ascii_lowercase(),
+                ])
+                .collect(),
+        );
+        let projected_ancestor = render(
+            stem.iter()
+                .cloned()
+                .chain([input.method.to_owned(), input.method.to_owned()])
+                .collect(),
+        );
+        let current_descendant = render(
+            stem.iter()
+                .cloned()
+                .chain([input.method.to_owned(), input.method.to_owned()])
+                .chain(input.descendant_tail.iter().cloned())
+                .chain(once(input.leaf.to_owned()))
+                .collect(),
+        );
+
+        LegacyWideningCase {
+            ancestor,
+            equal,
+            descendant,
+            sibling,
+            foreign,
+            current_ancestor,
+            projected_ancestor,
+            projected_descendant: current_descendant.clone(),
+            current_descendant,
+        }
     }
 
     /// Properties of `ContractPrefix::for_function`.
@@ -2764,6 +3105,25 @@ mod proptests {
     }
 
     mod legacy_contract_prefix {
+        mod structural_cmp {
+            use proptest::prelude::{ProptestConfig, proptest};
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(32))]
+
+                #[test]
+                fn keeps_every_generated_structural_descendant_contiguous(
+                    argument in "[A-Z][A-Za-z0-9_]{0,7}",
+                    interference in "[g-z][a-z0-9_]{0,3}",
+                ) {
+                    super::super::super::tests::legacy_contract_prefix::structural_cmp::final_structural_order_assertion(
+                        &argument,
+                        &interference,
+                    );
+                }
+            }
+        }
+
         mod fmt {
             mod display {
                 mod fmt {
@@ -2816,6 +3176,141 @@ mod proptests {
                                 "model::tests::error::from::from"
                             );
                             prop_assert!(all_writes_refused);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod legacy_contract_prefix_widening {
+        mod from_projected_order {
+            use crate::model::contract::LegacyContractPrefixWidening;
+            use proptest::collection::vec as vec_strategy;
+            use proptest::prelude::{
+                ProptestConfig, prop_assert, prop_assert_eq, prop_assert_ne, proptest,
+            };
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(32))]
+
+                #[test]
+                fn classifies_every_bounded_projected_relation(
+                    type_name in "[A-M][a-m]{0,5}",
+                    trait_context in vec_strategy("[a-m][a-m0-9_]{0,3}", 0..3),
+                    method in "[a-m][a-m0-9_]{0,3}",
+                    first_carrier in "[A-M][a-m]{0,5}",
+                    second_carrier in "[N-Z][n-z]{0,5}",
+                    descendant_tail in vec_strategy("[a-m][a-m0-9_]{0,3}", 0..3),
+                    leaf in "[a-m][a-m0-9_]{0,3}",
+                    sibling in "[n-z][n-z0-9_]{0,3}",
+                ) {
+                    let case = super::super::legacy_widening_case(
+                        &super::super::LegacyWideningInput {
+                            type_name: &type_name,
+                            trait_context: &trait_context,
+                            method: &method,
+                            first_carrier: &first_carrier,
+                            second_carrier: &second_carrier,
+                            descendant_tail: &descendant_tail,
+                            leaf: &leaf,
+                            sibling: &sibling,
+                        },
+                    );
+                    let proof = LegacyContractPrefixWidening::from_projected_order(
+                        case.ancestor.clone(),
+                        case.descendant.clone(),
+                    );
+                    let equal = LegacyContractPrefixWidening::from_projected_order(
+                        case.ancestor.clone(),
+                        case.equal.clone(),
+                    );
+                    let reverse = LegacyContractPrefixWidening::from_projected_order(
+                        case.descendant,
+                        case.ancestor.clone(),
+                    );
+                    let sibling_proof = LegacyContractPrefixWidening::from_projected_order(
+                        case.ancestor.clone(),
+                        case.sibling,
+                    );
+                    let foreign_proof = LegacyContractPrefixWidening::from_projected_order(
+                        case.ancestor.clone(),
+                        case.foreign,
+                    );
+
+                    prop_assert_eq!(case.ancestor.to_string(), case.current_ancestor);
+                    prop_assert_eq!(
+                        case.ancestor.legacy_projection().to_string(),
+                        case.projected_ancestor,
+                    );
+                    prop_assert_ne!(&case.ancestor, &case.equal);
+                    prop_assert_eq!(
+                        case.ancestor.legacy_projection(),
+                        case.equal.legacy_projection(),
+                    );
+                    prop_assert!(proof.is_some());
+                    prop_assert_eq!(
+                        [equal, reverse, sibling_proof, foreign_proof],
+                        [None, None, None, None],
+                    );
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::contract::LegacyContractPrefixWidening;
+                    use proptest::collection::vec as vec_strategy;
+                    use proptest::prelude::{ProptestConfig, prop_assert_eq, proptest};
+
+                    proptest! {
+                        #![proptest_config(ProptestConfig::with_cases(32))]
+
+                        #[test]
+                        fn renders_every_exact_derived_structural_pair(
+                            type_name in "[A-M][a-m]{0,5}",
+                            trait_context in vec_strategy(
+                                "[a-m][a-m0-9_]{0,3}",
+                                0..3,
+                            ),
+                            method in "[a-m][a-m0-9_]{0,3}",
+                            first_carrier in "[A-M][a-m]{0,5}",
+                            second_carrier in "[N-Z][n-z]{0,5}",
+                            descendant_tail in vec_strategy(
+                                "[a-m][a-m0-9_]{0,3}",
+                                0..3,
+                            ),
+                            leaf in "[a-m][a-m0-9_]{0,3}",
+                            sibling in "[n-z][n-z0-9_]{0,3}",
+                        ) {
+                            let case = super::super::super::super::legacy_widening_case(
+                                &super::super::super::super::LegacyWideningInput {
+                                    type_name: &type_name,
+                                    trait_context: &trait_context,
+                                    method: &method,
+                                    first_carrier: &first_carrier,
+                                    second_carrier: &second_carrier,
+                                    descendant_tail: &descendant_tail,
+                                    leaf: &leaf,
+                                    sibling: &sibling,
+                                },
+                            );
+                            let proof = LegacyContractPrefixWidening::from_projected_order(
+                                case.ancestor,
+                                case.descendant,
+                            )
+                            .expect("the generated pair must widen");
+                            let expected = format!(
+                                "current unit contract prefixes {} and {} to strict ancestor {} \
+                                 and descendant {}",
+                                case.current_ancestor,
+                                case.current_descendant,
+                                case.projected_ancestor,
+                                case.projected_descendant,
+                            );
+
+                            prop_assert_eq!(proof.to_string(), expected);
                         }
                     }
                 }

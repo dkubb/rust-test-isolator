@@ -53,7 +53,10 @@ use crate::cli::Mode;
 use crate::discover::current::{FunctionDisposition, FunctionSelection};
 use crate::evidence::json::{Key, KnownKey, Object, Value};
 use crate::failure::FailureClass;
-use crate::model::contract::{ClassTag, ContractSet};
+use crate::model::contract::{
+    ClassTag, ContractPrefix, ContractSet, LegacyContractPrefix,
+    LegacyContractPrefixWidening as ContractPrefixWidening, Property, Unit,
+};
 use crate::model::digest::{Digest, Encoder};
 use crate::model::function::{FunctionKey, Owner, TargetFunction, TraitPath};
 use crate::model::mutation::MutationCandidate;
@@ -66,7 +69,7 @@ use crate::model::task::{
     TaskOutcome, TaskScope, TerminalState, UncoveredItem, UncoveredItems,
 };
 use crate::process::{ChildRequest, ChildResult, Completion, StdoutCapture};
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use core::error;
 use core::fmt::{self, Write as _};
 use core::iter::once;
@@ -76,6 +79,78 @@ use std::path::PathBuf;
 /// The domain tag every run digest starts from, so a digest of this
 /// product's inputs can never coincide with one taken elsewhere.
 pub const RUN_ID_DOMAIN: &str = "rust-test-isolator/run-id";
+
+/// One invariant-bearing legacy contract-prefix widening proof.
+///
+/// Construction is private to evidence composition. Callers can render the
+/// proof, but cannot manufacture malformed, equal, sibling, or contradictory
+/// prefix pairs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyContractPrefixWidening {
+    /// The class-specific structural proof.
+    proof: LegacyContractPrefixWideningProof,
+}
+
+/// The two closed test classes a widening proof can inhabit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LegacyContractPrefixWideningProof {
+    /// A unit-contract widening.
+    Unit(ContractPrefixWidening<Unit>),
+    /// A property-contract widening.
+    Property(ContractPrefixWidening<Property>),
+}
+
+/// One class's equality-quotiented legacy prefix preflight.
+///
+/// Frozen [`Ord`] selects one deterministic exact current representative for
+/// each equal projection. The final check uses the separate structural view,
+/// so published wire order cannot hide a proper descendant.
+struct LegacyContractPrefixPreflight<Class: ClassTag> {
+    /// One exact current representative for each distinct legacy projection.
+    representatives: BTreeMap<LegacyContractPrefix<Class>, ContractPrefix<Class>>,
+}
+
+impl<Class: ClassTag> LegacyContractPrefixPreflight<Class> {
+    /// Starts one empty, typed equality quotient.
+    #[inline]
+    #[must_use]
+    const fn new() -> Self {
+        Self {
+            representatives: BTreeMap::new(),
+        }
+    }
+
+    /// Retains the first deterministic representative of every projection.
+    fn retain(&mut self, contracts: &ContractSet<Class>) {
+        for prefix in contracts.prefixes() {
+            self.representatives
+                .entry(prefix.legacy_projection())
+                .or_insert_with(|| prefix.clone());
+        }
+    }
+
+    /// Returns the first strict ancestry proof in structural order.
+    fn widening(self) -> Option<ContractPrefixWidening<Class>> {
+        let mut representatives = self.representatives.into_iter().collect::<Vec<_>>();
+        representatives.sort_by(|(first, _), (second, _)| first.structural_cmp(second));
+        representatives
+            .iter()
+            .zip(representatives.iter().skip(1))
+            .find_map(|((_, ancestor), (_, descendant))| {
+                ContractPrefixWidening::from_projected_order(ancestor.clone(), descendant.clone())
+            })
+    }
+}
+
+impl fmt::Display for LegacyContractPrefixWidening {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.proof {
+            LegacyContractPrefixWideningProof::Unit(proof) => write!(f, "{proof}"),
+            LegacyContractPrefixWideningProof::Property(proof) => write!(f, "{proof}"),
+        }
+    }
+}
 
 /// One failure while composing evidence.
 #[expect(
@@ -115,6 +190,14 @@ pub enum Error {
     LegacyTaskIdentityCollision {
         /// The checked legacy projection collision.
         collision: LegacyTaskIdentityCollision,
+    },
+    /// A legacy schema would widen one current contract scope through a
+    /// strict ancestor projection.
+    LegacyContractPrefixWidening {
+        /// The lossy legacy schema.
+        schema_version: SchemaVersion,
+        /// The proven strict legacy prefix widening.
+        widening: Box<LegacyContractPrefixWidening>,
     },
 }
 
@@ -216,6 +299,10 @@ impl fmt::Display for Error {
                 collision.second(),
                 collision.projected()
             ),
+            Self::LegacyContractPrefixWidening {
+                schema_version,
+                widening,
+            } => write!(f, "evidence schema {schema_version} projects {widening}"),
         }
     }
 }
@@ -232,7 +319,8 @@ impl error::Error for Error {
             Self::ArtifactPath { source } => Some(source),
             Self::UnsupportedSchemaVersion { .. }
             | Self::IntegerOutOfRange { .. }
-            | Self::LegacyTaskIdentityCollision { .. } => None,
+            | Self::LegacyTaskIdentityCollision { .. }
+            | Self::LegacyContractPrefixWidening { .. } => None,
         }
     }
 }
@@ -2420,6 +2508,41 @@ impl Run {
                 return Err(Error::LegacyTaskIdentityCollision { collision });
             }
         }
+        if self.schema_version < SchemaVersion::V11 {
+            let mut unit_prefixes = LegacyContractPrefixPreflight::<Unit>::new();
+            let mut property_prefixes = LegacyContractPrefixPreflight::<Property>::new();
+            for outcome in &outcomes {
+                match outcome.task.scope() {
+                    TaskScope::TestUnit { unit }
+                    | TaskScope::CoverageUnit { unit }
+                    | TaskScope::MutationUnit { unit } => unit_prefixes.retain(unit),
+                    TaskScope::TestUnitAndProperty { unit, property } => {
+                        unit_prefixes.retain(unit);
+                        property_prefixes.retain(property);
+                    }
+                    TaskScope::CoverageProperty { property }
+                    | TaskScope::MutationProperty { property } => {
+                        property_prefixes.retain(property);
+                    }
+                }
+            }
+            if let Some(proof) = unit_prefixes.widening() {
+                return Err(Error::LegacyContractPrefixWidening {
+                    schema_version: self.schema_version,
+                    widening: Box::new(LegacyContractPrefixWidening {
+                        proof: LegacyContractPrefixWideningProof::Unit(proof),
+                    }),
+                });
+            }
+            if let Some(proof) = property_prefixes.widening() {
+                return Err(Error::LegacyContractPrefixWidening {
+                    schema_version: self.schema_version,
+                    widening: Box::new(LegacyContractPrefixWidening {
+                        proof: LegacyContractPrefixWideningProof::Property(proof),
+                    }),
+                });
+            }
+        }
         Ok(outcomes)
     }
 
@@ -4200,11 +4323,15 @@ mod tests {
     use crate::cli::Mode;
     use crate::discover::current::{FunctionDisposition, FunctionSelection};
     use crate::discover::targets::Discovery;
-    use crate::evidence::{Error, Run, RunOptions, RunSelection, SchemaVersion};
+    use crate::evidence::{
+        Error, Event, LegacyContractPrefixWidening, LegacyContractPrefixWideningProof, Run,
+        RunOptions, RunSelection, SchemaVersion,
+    };
     use crate::failure::FailureClass;
     use crate::model::contract::{
-        BinaryKind, ClassTag, ContractPrefix, ContractSet, Property, RunnerBinaryId, TestBinaryId,
-        TestId, TestName, Unit,
+        BinaryKind, ClassTag, ContractPrefix, ContractSet,
+        LegacyContractPrefixWidening as ContractPrefixWidening, Property, RunnerBinaryId,
+        TestBinaryId, TestClass, TestId, TestName, Unit,
     };
     use crate::model::function::{
         CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier, ModulePath,
@@ -4227,6 +4354,7 @@ mod tests {
     use core::iter;
     use core::num::NonZeroUsize;
     use std::collections::BTreeSet;
+    use std::panic::panic_any;
 
     /// Every legacy schema that erases supported generic trait arguments.
     pub(super) const LEGACY_SCHEMAS: [SchemaVersion; 10] = [
@@ -4241,6 +4369,66 @@ mod tests {
         SchemaVersion::V9,
         SchemaVersion::V10,
     ];
+
+    /// One valid invariant-bearing legacy widening proof in either closed
+    /// contract class.
+    pub(super) fn legacy_prefix_widening_proof(class: TestClass) -> LegacyContractPrefixWidening {
+        legacy_prefix_widening_proof_for(class, "Alpha")
+    }
+
+    /// One valid invariant-bearing proof retaining an exact generic carrier.
+    pub(super) fn legacy_prefix_widening_proof_for(
+        class: TestClass,
+        argument: &str,
+    ) -> LegacyContractPrefixWidening {
+        let mut trait_key = key("from");
+        trait_key.module_path = ModulePath::default();
+        trait_key.owner = Owner::Trait {
+            trait_path: TraitPath::parse(&format!("From<{argument}>"))
+                .expect("the generic trait path must parse"),
+            type_path: TypePath::parse("Error").expect("the implementing type path must parse"),
+        };
+        let mut inherent_key = key("x");
+        inherent_key.module_path = ModulePath::default();
+        inherent_key.owner = Owner::Inherent {
+            type_path: TypePath::parse("Error::From::From")
+                .expect("the inherent type path must parse"),
+        };
+        let current_ancestor = ContractPrefix::<Unit>::for_function(&trait_key)
+            .expect("the generic trait prefix must project");
+        let current_descendant = ContractPrefix::<Unit>::for_function(&inherent_key)
+            .expect("the inherent prefix must project");
+        match class {
+            TestClass::Unit => {
+                let proof = ContractPrefixWidening::from_projected_order(
+                    current_ancestor,
+                    current_descendant,
+                )
+                .expect("the unit projections must form a strict ancestor pair");
+                LegacyContractPrefixWidening {
+                    proof: LegacyContractPrefixWideningProof::Unit(proof),
+                }
+            }
+            TestClass::Property => {
+                let proof = ContractPrefixWidening::from_projected_order(
+                    current_ancestor.for_class(),
+                    current_descendant.for_class(),
+                )
+                .expect("the property projections must form a strict ancestor pair");
+                LegacyContractPrefixWidening {
+                    proof: LegacyContractPrefixWideningProof::Property(proof),
+                }
+            }
+        }
+    }
+
+    /// One legacy evidence refusal carrying a valid widening proof.
+    pub(super) fn legacy_prefix_widening(schema_version: SchemaVersion, class: TestClass) -> Error {
+        Error::LegacyContractPrefixWidening {
+            schema_version,
+            widening: Box::new(legacy_prefix_widening_proof(class)),
+        }
+    }
 
     /// The fixture repository snapshot with the given excluded roots.
     fn snapshot_with_roots(
@@ -4484,7 +4672,8 @@ mod tests {
                 other @ (Error::Json { .. }
                 | Error::UnsupportedSchemaVersion { .. }
                 | Error::IntegerOutOfRange { .. }
-                | Error::ArtifactPath { .. }) => Err(other),
+                | Error::ArtifactPath { .. }
+                | Error::LegacyContractPrefixWidening { .. }) => Err(other),
             }
         }
 
@@ -4540,6 +4729,600 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The three run-wide projected-prefix relations exercised by Stage 14.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum LegacyPrefixRelation {
+        /// Distinct current prefixes whose projections are equal.
+        Equal,
+        /// Distinct projected prefixes with neither a prefix of the other.
+        Sibling,
+        /// Disjoint current prefixes whose projections form strict ancestry.
+        Widening,
+    }
+
+    /// One closed task-scope shape and the contract class it carries.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum LegacyScopeShape {
+        /// Default mode with unit contracts only.
+        TestUnit,
+        /// Default mode with both contract classes.
+        TestUnitAndProperty,
+        /// Coverage mode with unit contracts only.
+        CoverageUnit,
+        /// Coverage mode with property contracts only.
+        CoverageProperty,
+        /// Mutation mode with unit contracts only.
+        MutationUnit,
+        /// Mutation mode with property contracts only.
+        MutationProperty,
+    }
+
+    /// Every inhabited task-scope/class pair in the closed scope model.
+    pub(super) const LEGACY_SCOPE_CASES: [(LegacyScopeShape, TestClass); 7] = [
+        (LegacyScopeShape::TestUnit, TestClass::Unit),
+        (LegacyScopeShape::TestUnitAndProperty, TestClass::Unit),
+        (LegacyScopeShape::TestUnitAndProperty, TestClass::Property),
+        (LegacyScopeShape::CoverageUnit, TestClass::Unit),
+        (LegacyScopeShape::CoverageProperty, TestClass::Property),
+        (LegacyScopeShape::MutationUnit, TestClass::Unit),
+        (LegacyScopeShape::MutationProperty, TestClass::Property),
+    ];
+
+    impl LegacyScopeShape {
+        /// The verification mode required by this scope shape.
+        const fn mode(self) -> Mode {
+            match self {
+                Self::TestUnit | Self::TestUnitAndProperty => Mode::Test,
+                Self::CoverageUnit | Self::CoverageProperty => Mode::Coverage,
+                Self::MutationUnit | Self::MutationProperty => Mode::Mutation,
+            }
+        }
+    }
+
+    /// The two public evidence entrypoints that must fail closed together.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum LegacyEvidenceEntrypoint {
+        /// Structured event composition.
+        Events,
+        /// JSONL rendering.
+        Render,
+    }
+
+    /// One pair of reachable current prefixes with the selected legacy
+    /// relation.
+    fn legacy_contract_prefix_pair(
+        argument: &str,
+        relation: LegacyPrefixRelation,
+    ) -> (ContractPrefix<Unit>, ContractPrefix<Unit>) {
+        let mut trait_key = key("from");
+        trait_key.module_path = ModulePath::default();
+        trait_key.owner = Owner::Trait {
+            trait_path: TraitPath::parse(&format!("From<{argument}>"))
+                .expect("the generic trait path must parse"),
+            type_path: TypePath::parse("Error").expect("the implementing type path must parse"),
+        };
+        let mut second_key = key("x");
+        second_key.module_path = ModulePath::default();
+        second_key.owner = match relation {
+            LegacyPrefixRelation::Equal => {
+                second_key.name = Identifier::parse("from").expect("the function name must parse");
+                Owner::Trait {
+                    trait_path: TraitPath::parse("From<Beta>")
+                        .expect("the equal generic trait path must parse"),
+                    type_path: TypePath::parse("Error")
+                        .expect("the implementing type path must parse"),
+                }
+            }
+            LegacyPrefixRelation::Sibling => Owner::Inherent {
+                type_path: TypePath::parse("Error::From::Other")
+                    .expect("the sibling type path must parse"),
+            },
+            LegacyPrefixRelation::Widening => Owner::Inherent {
+                type_path: TypePath::parse("Error::From::From")
+                    .expect("the descendant type path must parse"),
+            },
+        };
+        (
+            ContractPrefix::for_function(&trait_key)
+                .expect("the generic trait prefix must project"),
+            ContractPrefix::for_function(&second_key)
+                .expect("the related current prefix must project"),
+        )
+    }
+
+    /// One single-prefix contract set for a private cross-task witness.
+    fn legacy_contract_set<Class>(
+        target: &FunctionKey,
+        prefix: ContractPrefix<Class>,
+        leaf: &str,
+    ) -> ContractSet<Class>
+    where
+        Class: ClassTag,
+    {
+        let test = TestId {
+            binary: TestBinaryId {
+                package: PackageName::parse("rust-test-isolator")
+                    .expect("the fixture package must parse"),
+                target: TargetName::parse("rust-test-isolator")
+                    .expect("the fixture target must parse"),
+                kind: BinaryKind::Library,
+                runner_id: RunnerBinaryId::parse("rust-test-isolator")
+                    .expect("the fixture binary ID must parse"),
+            },
+            name: TestName::parse(&format!("{prefix}::{leaf}"))
+                .expect("the fixture test name must parse"),
+        };
+        ContractSet::new(target.clone(), prefix, vec![test])
+            .expect("one exact private-task contract must build")
+    }
+
+    /// One private task carrying the prefixes admitted by its closed scope.
+    fn legacy_contract_task(
+        shape: LegacyScopeShape,
+        name: &str,
+        unit_prefix: ContractPrefix<Unit>,
+        property_prefix: ContractPrefix<Property>,
+    ) -> Task {
+        let mut function = key(name);
+        function.module_path = ModulePath::default();
+        let unit = legacy_contract_set(&function, unit_prefix, "unit_case");
+        let property = legacy_contract_set(&function, property_prefix, "property_case");
+        let target = TargetFunction::new(
+            FunctionId {
+                key: function,
+                file: RepositoryPath::parse("src/lib.rs").expect("the fixture path must parse"),
+                span: SourceRange::new(0, 32).expect("the fixture span must build"),
+            },
+            Visibility::PrivateImplementation,
+            ExplicitInputs::Present,
+            &CfgActivity::Active,
+        )
+        .expect("the active private helper must build");
+        let scope = match shape {
+            LegacyScopeShape::TestUnit => TaskScope::TestUnit { unit },
+            LegacyScopeShape::TestUnitAndProperty => {
+                TaskScope::TestUnitAndProperty { unit, property }
+            }
+            LegacyScopeShape::CoverageUnit => TaskScope::CoverageUnit { unit },
+            LegacyScopeShape::CoverageProperty => TaskScope::CoverageProperty { property },
+            LegacyScopeShape::MutationUnit => TaskScope::MutationUnit { unit },
+            LegacyScopeShape::MutationProperty => TaskScope::MutationProperty { property },
+        };
+        Task::new(target, scope).expect("the selected class contracts name the private helper")
+    }
+
+    /// One two-task run whose selected class has the requested projected
+    /// relation while the other class remains a structural sibling control.
+    pub(super) fn legacy_prefix_relation_run_for_scope(
+        schema_version: SchemaVersion,
+        shape: LegacyScopeShape,
+        class: TestClass,
+        relation: LegacyPrefixRelation,
+        reverse_current_order: bool,
+    ) -> Run {
+        let argument = if reverse_current_order {
+            "Zeta"
+        } else {
+            "Alpha"
+        };
+        let selected = legacy_contract_prefix_pair(argument, relation);
+        let safe = legacy_contract_prefix_pair(argument, LegacyPrefixRelation::Sibling);
+        if relation == LegacyPrefixRelation::Widening {
+            assert_eq!(
+                selected.0.to_string() < selected.1.to_string(),
+                !reverse_current_order
+            );
+            assert!(
+                ContractPrefixWidening::from_projected_order(
+                    selected.0.clone(),
+                    selected.1.clone(),
+                )
+                .is_some()
+            );
+        }
+        let (first_unit, second_unit, first_property, second_property): (
+            ContractPrefix<Unit>,
+            ContractPrefix<Unit>,
+            ContractPrefix<Property>,
+            ContractPrefix<Property>,
+        ) = match class {
+            TestClass::Unit => (
+                selected.0,
+                selected.1,
+                safe.0.for_class(),
+                safe.1.for_class(),
+            ),
+            TestClass::Property => (
+                safe.0,
+                safe.1,
+                selected.0.for_class(),
+                selected.1.for_class(),
+            ),
+        };
+        let outcomes = vec![
+            TaskOutcome {
+                task: legacy_contract_task(shape, "ancestor_helper", first_unit, first_property),
+                state: TerminalState::Refused {
+                    class: FailureClass::Verification,
+                    detail: Diagnostic::bounded("the fixture task refused after execution"),
+                },
+            },
+            TaskOutcome {
+                task: legacy_contract_task(
+                    shape,
+                    "descendant_helper",
+                    second_unit,
+                    second_property,
+                ),
+                state: TerminalState::Refused {
+                    class: FailureClass::Verification,
+                    detail: Diagnostic::bounded("the fixture task refused after execution"),
+                },
+            },
+        ];
+        Run::new(
+            Selector::parse("HEAD").expect("the selector must parse"),
+            options(),
+            RunSummary::from_outcomes(snapshot('a'), shape.mode(), outcomes)
+                .expect("the distinct current outcomes must summarize"),
+        )
+        .with_schema_version_for_test(schema_version)
+    }
+
+    /// The original both-class widening fixture used by equality, sibling,
+    /// and V11 controls.
+    pub(super) fn legacy_prefix_relation_run(
+        schema_version: SchemaVersion,
+        class: TestClass,
+        relation: LegacyPrefixRelation,
+        reverse_current_order: bool,
+    ) -> Run {
+        legacy_prefix_relation_run_for_scope(
+            schema_version,
+            LegacyScopeShape::TestUnitAndProperty,
+            class,
+            relation,
+            reverse_current_order,
+        )
+    }
+
+    /// One three-key run where frozen wire order interposes a structural
+    /// sibling between a strict projected ancestor and descendant.
+    pub(super) fn legacy_interposed_prefix_widening_run(
+        schema_version: SchemaVersion,
+        class: TestClass,
+        reverse_current_order: bool,
+    ) -> Run {
+        let argument = if reverse_current_order {
+            "Zeta"
+        } else {
+            "Alpha"
+        };
+        let (ancestor, descendant) =
+            legacy_contract_prefix_pair(argument, LegacyPrefixRelation::Widening);
+        assert_eq!(
+            ancestor.to_string() < descendant.to_string(),
+            !reverse_current_order
+        );
+        let mut interference_key = key("z");
+        interference_key.module_path = ModulePath::default();
+        interference_key.owner = Owner::Inherent {
+            type_path: TypePath::parse("Error::From")
+                .expect("the interference type path must parse"),
+        };
+        let interference = ContractPrefix::for_function(&interference_key)
+            .expect("the interference prefix must project");
+        let safe_prefix = |owner: &str| {
+            let mut safe_key = key("x");
+            safe_key.module_path = ModulePath::default();
+            safe_key.owner = Owner::Inherent {
+                type_path: TypePath::parse(owner).expect("the safe type path must parse"),
+            };
+            ContractPrefix::<Unit>::for_function(&safe_key)
+                .expect("the safe sibling prefix must project")
+        };
+        let selected = [ancestor, interference, descendant];
+        let safe = [
+            safe_prefix("Error::SafeAncestor"),
+            safe_prefix("Error::SafeInterference"),
+            safe_prefix("Error::SafeDescendant"),
+        ];
+        let (unit, property): ([ContractPrefix<Unit>; 3], [ContractPrefix<Property>; 3]) =
+            match class {
+                TestClass::Unit => (selected, safe.map(|prefix| prefix.for_class())),
+                TestClass::Property => (safe, selected.map(|prefix| prefix.for_class())),
+            };
+        let [ancestor_unit, interference_unit, descendant_unit] = unit;
+        let [
+            ancestor_property,
+            interference_property,
+            descendant_property,
+        ] = property;
+        let state = || TerminalState::Refused {
+            class: FailureClass::Verification,
+            detail: Diagnostic::bounded("the fixture task refused after execution"),
+        };
+        let outcomes = vec![
+            TaskOutcome {
+                task: legacy_contract_task(
+                    LegacyScopeShape::TestUnitAndProperty,
+                    "a_ancestor_helper",
+                    ancestor_unit,
+                    ancestor_property,
+                ),
+                state: state(),
+            },
+            TaskOutcome {
+                task: legacy_contract_task(
+                    LegacyScopeShape::TestUnitAndProperty,
+                    "b_interference_helper",
+                    interference_unit,
+                    interference_property,
+                ),
+                state: state(),
+            },
+            TaskOutcome {
+                task: legacy_contract_task(
+                    LegacyScopeShape::TestUnitAndProperty,
+                    "c_descendant_helper",
+                    descendant_unit,
+                    descendant_property,
+                ),
+                state: state(),
+            },
+        ];
+        Run::new(
+            Selector::parse("HEAD").expect("the selector must parse"),
+            options(),
+            RunSummary::from_outcomes(snapshot('a'), Mode::Test, outcomes)
+                .expect("the three distinct current outcomes must summarize"),
+        )
+        .with_schema_version_for_test(schema_version)
+    }
+
+    /// The selected class's contract prefix from one task-observation JSON
+    /// object; summaries intentionally carry no contract scope.
+    fn append_legacy_contract_scope(
+        document: &serde_json::Value,
+        class: TestClass,
+        scopes: &mut Vec<String>,
+    ) {
+        let event = document
+            .pointer("/event")
+            .expect("every evidence document must name its event")
+            .as_str()
+            .expect("the event name must be text");
+        if event == "run_summary" {
+            return;
+        }
+        assert_eq!(event, "task_observation");
+        let contracts = document
+            .pointer("/contracts")
+            .and_then(serde_json::Value::as_array)
+            .expect("the task observation must carry contract evidence");
+        let selected = contracts
+            .iter()
+            .find(|contract| {
+                contract.get("class").and_then(serde_json::Value::as_str) == Some(class.name())
+            })
+            .expect("the selected class contract must exist");
+        scopes.push(
+            selected
+                .get("prefix")
+                .and_then(serde_json::Value::as_str)
+                .expect("the selected class prefix must be text")
+                .to_owned(),
+        );
+    }
+
+    /// The selected class's ordered scopes from structured events.
+    fn legacy_contract_scopes_from_events(events: &[Event], class: TestClass) -> Vec<String> {
+        let mut scopes = Vec::new();
+        for event in events {
+            let document = serde_json::from_str::<serde_json::Value>(&event.render())
+                .expect("the structured event must parse");
+            append_legacy_contract_scope(&document, class, &mut scopes);
+        }
+        scopes
+    }
+
+    /// The selected class's ordered scopes from one rendered JSONL document.
+    fn legacy_contract_scopes_from_rendered(rendered: &str, class: TestClass) -> Vec<String> {
+        let mut scopes = Vec::new();
+        for line in rendered.lines() {
+            let document = serde_json::from_str::<serde_json::Value>(line)
+                .expect("the rendered event must parse");
+            append_legacy_contract_scope(&document, class, &mut scopes);
+        }
+        scopes
+    }
+
+    /// One evidence entrypoint's document count and selected-class scopes.
+    fn legacy_entrypoint_observation(
+        run: &Run,
+        entrypoint: LegacyEvidenceEntrypoint,
+        class: TestClass,
+    ) -> Result<(usize, Vec<String>), Error> {
+        match entrypoint {
+            LegacyEvidenceEntrypoint::Events => run.events().map(|events| {
+                let scopes = legacy_contract_scopes_from_events(&events, class);
+                (events.len(), scopes)
+            }),
+            LegacyEvidenceEntrypoint::Render => run.render().map(|rendered| {
+                let scopes = legacy_contract_scopes_from_rendered(&rendered, class);
+                (rendered.lines().count(), scopes)
+            }),
+        }
+    }
+
+    /// The one known Red mismatch: a legacy entrypoint still composes both
+    /// unsafe cross-task scopes instead of returning the typed refusal.
+    #[derive(Debug, PartialEq, Eq)]
+    struct UnrefusedLegacyPrefixWidening {
+        schema_version: SchemaVersion,
+        class: TestClass,
+        entrypoint: LegacyEvidenceEntrypoint,
+        document_count: usize,
+        scopes: Vec<String>,
+    }
+
+    /// The final assertion shared unchanged by the Red and Green states.
+    #[expect(
+        clippy::panic,
+        reason = "the retained Red catches and types only this exact known mismatch"
+    )]
+    pub(super) fn final_legacy_prefix_widening_assertion(
+        run: &Run,
+        schema_version: SchemaVersion,
+        class: TestClass,
+        entrypoint: LegacyEvidenceEntrypoint,
+        reverse_current_order: bool,
+    ) {
+        let argument = if reverse_current_order {
+            "Zeta"
+        } else {
+            "Alpha"
+        };
+        let expected = Error::LegacyContractPrefixWidening {
+            schema_version,
+            widening: Box::new(legacy_prefix_widening_proof_for(class, argument)),
+        };
+        match legacy_entrypoint_observation(run, entrypoint, class) {
+            Err(observed) => assert_eq!(observed, expected),
+            Ok((document_count, scopes)) => panic_any(UnrefusedLegacyPrefixWidening {
+                schema_version,
+                class,
+                entrypoint,
+                document_count,
+                scopes,
+            }),
+        }
+    }
+
+    /// The final three-key assertion shared unchanged by its Red and Green
+    /// states.
+    #[expect(
+        clippy::panic,
+        reason = "the retained Red catches and types only this exact known mismatch"
+    )]
+    pub(super) fn final_interposed_legacy_prefix_widening_assertion(
+        run: &Run,
+        schema_version: SchemaVersion,
+        class: TestClass,
+        entrypoint: LegacyEvidenceEntrypoint,
+        reverse_current_order: bool,
+    ) {
+        let argument = if reverse_current_order {
+            "Zeta"
+        } else {
+            "Alpha"
+        };
+        let expected = Error::LegacyContractPrefixWidening {
+            schema_version,
+            widening: Box::new(legacy_prefix_widening_proof_for(class, argument)),
+        };
+        match legacy_entrypoint_observation(run, entrypoint, class) {
+            Err(observed) => assert_eq!(observed, expected),
+            Ok((document_count, scopes)) => panic_any(UnrefusedLegacyPrefixWidening {
+                schema_version,
+                class,
+                entrypoint,
+                document_count,
+                scopes,
+            }),
+        }
+    }
+
+    /// Verifies that the three-key counterexample remains disjoint and exact
+    /// in the current schema.
+    pub(super) fn assert_interposed_v11_exactness(
+        entrypoint: LegacyEvidenceEntrypoint,
+        class: TestClass,
+        reverse_current_order: bool,
+    ) {
+        let run =
+            legacy_interposed_prefix_widening_run(SchemaVersion::V11, class, reverse_current_order);
+        let (document_count, scopes) = legacy_entrypoint_observation(&run, entrypoint, class)
+            .expect("V11 must retain the three disjoint exact current prefixes");
+        let module = class.module_name();
+        let argument = if reverse_current_order {
+            "zeta"
+        } else {
+            "alpha"
+        };
+        assert_eq!(document_count, 4);
+        assert_eq!(
+            scopes,
+            vec![
+                format!("{module}::error::from::{argument}"),
+                format!("{module}::error::from::z"),
+                format!("{module}::error::from::from::x"),
+            ]
+        );
+    }
+
+    /// Verifies equality, sibling, and V11 controls for one evidence
+    /// entrypoint, class, and current-prefix ordering.
+    pub(super) fn assert_legacy_prefix_controls(
+        entrypoint: LegacyEvidenceEntrypoint,
+        class: TestClass,
+        reverse_current_order: bool,
+    ) {
+        let module = class.module_name();
+        for schema_version in LEGACY_SCHEMAS {
+            let equal = legacy_prefix_relation_run(
+                schema_version,
+                class,
+                LegacyPrefixRelation::Equal,
+                reverse_current_order,
+            );
+            let (_, equal_scopes) = legacy_entrypoint_observation(&equal, entrypoint, class)
+                .expect("equal legacy projections must canonicalize without refusal");
+            assert_eq!(
+                equal_scopes,
+                vec![
+                    format!("{module}::error::from::from"),
+                    format!("{module}::error::from::from"),
+                ]
+            );
+            let sibling = legacy_prefix_relation_run(
+                schema_version,
+                class,
+                LegacyPrefixRelation::Sibling,
+                reverse_current_order,
+            );
+            let (_, sibling_scopes) = legacy_entrypoint_observation(&sibling, entrypoint, class)
+                .expect("structural sibling projections must compose");
+            assert_eq!(
+                sibling_scopes,
+                vec![
+                    format!("{module}::error::from::from"),
+                    format!("{module}::error::from::other::x"),
+                ]
+            );
+        }
+        let current = legacy_prefix_relation_run(
+            SchemaVersion::V11,
+            class,
+            LegacyPrefixRelation::Widening,
+            reverse_current_order,
+        );
+        let (_, current_scopes) = legacy_entrypoint_observation(&current, entrypoint, class)
+            .expect("V11 must retain the disjoint exact current prefixes");
+        let argument = if reverse_current_order {
+            "zeta"
+        } else {
+            "alpha"
+        };
+        assert_eq!(
+            current_scopes,
+            vec![
+                format!("{module}::error::from::{argument}"),
+                format!("{module}::error::from::from::x"),
+            ]
+        );
     }
 
     /// A default-mode task for one exact fixture function key.
@@ -5131,6 +5914,43 @@ mod tests {
         }
     }
 
+    /// The invariant-bearing legacy widening evidence carrier.
+    mod legacy_contract_prefix_widening {
+        /// The `fmt::Display for LegacyContractPrefixWidening` owner.
+        mod fmt {
+            /// The `Display` trait component.
+            mod display {
+                /// The `fmt` function contract.
+                mod fmt {
+                    use crate::model::contract::TestClass;
+
+                    #[test]
+                    fn renders_both_closed_proof_classes() {
+                        let observed = [TestClass::Unit, TestClass::Property].map(|class| {
+                            super::super::super::super::legacy_prefix_widening_proof(class)
+                                .to_string()
+                        });
+
+                        assert_eq!(
+                            observed,
+                            [
+                                "current unit contract prefixes tests::error::from::alpha and \
+                                 tests::error::from::from::x to strict ancestor \
+                                 tests::error::from::from and descendant \
+                                 tests::error::from::from::x",
+                                "current property contract prefixes \
+                                 proptests::error::from::alpha and \
+                                 proptests::error::from::from::x to strict ancestor \
+                                 proptests::error::from::from and descendant \
+                                 proptests::error::from::from::x",
+                            ]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// The owner-qualified `Error` contracts added after the Stage 11 ledger.
     mod error {
         /// The `fmt::Display for Error` owner.
@@ -5141,6 +5961,7 @@ mod tests {
                 mod fmt {
                     use crate::evidence::json;
                     use crate::evidence::{Error, SchemaVersion};
+                    use crate::model::contract::TestClass;
                     use crate::model::repository::Error as RepositoryError;
 
                     #[test]
@@ -5152,6 +5973,14 @@ mod tests {
                         )
                         .events()
                         .expect_err("the lossy schema must refuse");
+                        let unit_widening = super::super::super::super::legacy_prefix_widening(
+                            SchemaVersion::V10,
+                            TestClass::Unit,
+                        );
+                        let property_widening = super::super::super::super::legacy_prefix_widening(
+                            SchemaVersion::V10,
+                            TestClass::Property,
+                        );
 
                         assert_eq!(
                             Error::from(json::Error::EmptyKey).to_string(),
@@ -5190,6 +6019,21 @@ mod tests {
                              model::<From<selection::Error> for Error>::from#test to \
                              model::<From for Error>::from#test"
                         );
+                        assert_eq!(
+                            unit_widening.to_string(),
+                            "evidence schema 10 projects current unit contract prefixes \
+                             tests::error::from::alpha and tests::error::from::from::x to \
+                             strict ancestor tests::error::from::from and descendant \
+                             tests::error::from::from::x"
+                        );
+                        assert_eq!(
+                            property_widening.to_string(),
+                            "evidence schema 10 projects current property contract prefixes \
+                             proptests::error::from::alpha and \
+                             proptests::error::from::from::x to strict ancestor \
+                             proptests::error::from::from and descendant \
+                             proptests::error::from::from::x"
+                        );
                     }
                 }
             }
@@ -5211,6 +6055,7 @@ mod tests {
                 mod source {
                     use crate::evidence::json;
                     use crate::evidence::{Error, SchemaVersion};
+                    use crate::model::contract::TestClass;
                     use crate::model::repository::Error as RepositoryError;
                     use core::error::Error as _;
 
@@ -5223,6 +6068,10 @@ mod tests {
                         )
                         .events()
                         .expect_err("the lossy schema must refuse");
+                        let widening = super::super::super::super::legacy_prefix_widening(
+                            SchemaVersion::V10,
+                            TestClass::Property,
+                        );
 
                         let observed = [
                             Error::from(json::Error::EmptyKey),
@@ -5241,6 +6090,7 @@ mod tests {
                                 value: 1,
                             },
                             collision,
+                            widening,
                         ]
                         .map(|error| error.source().map(ToString::to_string));
 
@@ -5249,6 +6099,7 @@ mod tests {
                             [
                                 Some("an object key must not be empty".to_owned()),
                                 Some("path is 5 bytes, above the 4-byte limit".to_owned()),
+                                None,
                                 None,
                                 None,
                                 None,
@@ -7584,7 +8435,7 @@ mod tests {
             use crate::evidence::json::{Key, Value};
             use crate::evidence::{Error, Event, Run, RunTermination, SchemaVersion};
             use crate::failure::FailureClass;
-            use crate::model::contract::{Property, Unit};
+            use crate::model::contract::{Property, TestClass, Unit};
             use crate::model::digest::Digest;
             use crate::model::function::{Identifier, PackageName};
             use crate::model::mutation::MutationCandidate;
@@ -7639,6 +8490,76 @@ mod tests {
                     "Dag<NestedWorkflow<T>>",
                     "RawWorkflow<T>",
                 );
+            }
+
+            #[test]
+            fn refuses_each_run_wide_legacy_contract_prefix_widening() {
+                for schema_version in super::super::LEGACY_SCHEMAS {
+                    for (shape, class) in super::super::LEGACY_SCOPE_CASES {
+                        for reverse_current_order in [false, true] {
+                            let run = super::super::legacy_prefix_relation_run_for_scope(
+                                schema_version,
+                                shape,
+                                class,
+                                super::super::LegacyPrefixRelation::Widening,
+                                reverse_current_order,
+                            );
+
+                            super::super::final_legacy_prefix_widening_assertion(
+                                &run,
+                                schema_version,
+                                class,
+                                super::super::LegacyEvidenceEntrypoint::Events,
+                                reverse_current_order,
+                            );
+                        }
+                    }
+                }
+            }
+
+            #[test]
+            fn refuses_a_widening_with_an_interposed_projected_sibling() {
+                for schema_version in super::super::LEGACY_SCHEMAS {
+                    for class in [TestClass::Unit, TestClass::Property] {
+                        for reverse_current_order in [false, true] {
+                            let run = super::super::legacy_interposed_prefix_widening_run(
+                                schema_version,
+                                class,
+                                reverse_current_order,
+                            );
+
+                            super::super::final_interposed_legacy_prefix_widening_assertion(
+                                &run,
+                                schema_version,
+                                class,
+                                super::super::LegacyEvidenceEntrypoint::Events,
+                                reverse_current_order,
+                            );
+                        }
+                    }
+                }
+                for class in [TestClass::Unit, TestClass::Property] {
+                    for reverse_current_order in [false, true] {
+                        super::super::assert_interposed_v11_exactness(
+                            super::super::LegacyEvidenceEntrypoint::Events,
+                            class,
+                            reverse_current_order,
+                        );
+                    }
+                }
+            }
+
+            #[test]
+            fn preserves_legacy_prefix_controls_and_v11_exactness() {
+                for class in [TestClass::Unit, TestClass::Property] {
+                    for reverse_current_order in [false, true] {
+                        super::super::assert_legacy_prefix_controls(
+                            super::super::LegacyEvidenceEntrypoint::Events,
+                            class,
+                            reverse_current_order,
+                        );
+                    }
+                }
             }
 
             /// Renders one task with the given mode, scope, and state.
@@ -9165,6 +10086,7 @@ mod tests {
         /// The `Run::render` contract.
         mod render {
             use crate::evidence::SchemaVersion;
+            use crate::model::contract::TestClass;
 
             #[test]
             fn preserves_legacy_generic_owner_identity_and_order() {
@@ -9185,6 +10107,76 @@ mod tests {
                 let _error = run
                     .render()
                     .expect_err("the lossy legacy document must refuse");
+            }
+
+            #[test]
+            fn refuses_each_run_wide_legacy_contract_prefix_widening() {
+                for schema_version in super::super::LEGACY_SCHEMAS {
+                    for (shape, class) in super::super::LEGACY_SCOPE_CASES {
+                        for reverse_current_order in [false, true] {
+                            let run = super::super::legacy_prefix_relation_run_for_scope(
+                                schema_version,
+                                shape,
+                                class,
+                                super::super::LegacyPrefixRelation::Widening,
+                                reverse_current_order,
+                            );
+
+                            super::super::final_legacy_prefix_widening_assertion(
+                                &run,
+                                schema_version,
+                                class,
+                                super::super::LegacyEvidenceEntrypoint::Render,
+                                reverse_current_order,
+                            );
+                        }
+                    }
+                }
+            }
+
+            #[test]
+            fn refuses_a_widening_with_an_interposed_projected_sibling() {
+                for schema_version in super::super::LEGACY_SCHEMAS {
+                    for class in [TestClass::Unit, TestClass::Property] {
+                        for reverse_current_order in [false, true] {
+                            let run = super::super::legacy_interposed_prefix_widening_run(
+                                schema_version,
+                                class,
+                                reverse_current_order,
+                            );
+
+                            super::super::final_interposed_legacy_prefix_widening_assertion(
+                                &run,
+                                schema_version,
+                                class,
+                                super::super::LegacyEvidenceEntrypoint::Render,
+                                reverse_current_order,
+                            );
+                        }
+                    }
+                }
+                for class in [TestClass::Unit, TestClass::Property] {
+                    for reverse_current_order in [false, true] {
+                        super::super::assert_interposed_v11_exactness(
+                            super::super::LegacyEvidenceEntrypoint::Render,
+                            class,
+                            reverse_current_order,
+                        );
+                    }
+                }
+            }
+
+            #[test]
+            fn preserves_legacy_prefix_controls_and_v11_exactness() {
+                for class in [TestClass::Unit, TestClass::Property] {
+                    for reverse_current_order in [false, true] {
+                        super::super::assert_legacy_prefix_controls(
+                            super::super::LegacyEvidenceEntrypoint::Render,
+                            class,
+                            reverse_current_order,
+                        );
+                    }
+                }
             }
 
             #[test]
@@ -9275,7 +10267,8 @@ mod proptests {
                 other @ (Error::Json { .. }
                 | Error::UnsupportedSchemaVersion { .. }
                 | Error::IntegerOutOfRange { .. }
-                | Error::ArtifactPath { .. }) => Err(other),
+                | Error::ArtifactPath { .. }
+                | Error::LegacyContractPrefixWidening { .. }) => Err(other),
             }
         }
 
@@ -9698,7 +10691,7 @@ mod proptests {
             use crate::cli::Mode;
             use crate::evidence::{Error, Run, SchemaVersion, coverage_claim};
             use crate::failure::FailureClass;
-            use crate::model::contract::Unit;
+            use crate::model::contract::{TestClass, Unit};
             use crate::model::function::{Owner, TraitPath, TypePath};
             use crate::model::selector::Selector;
             use crate::model::task::{
@@ -9781,12 +10774,68 @@ mod proptests {
                 }
 
                 #[test]
+                fn refuses_every_generated_run_wide_legacy_prefix_widening(
+                    reverse_current_order in any::<bool>(),
+                ) {
+                    for (shape, class) in super::super::super::tests::LEGACY_SCOPE_CASES {
+                        for schema_version in super::super::super::tests::LEGACY_SCHEMAS {
+                            let run = super::super::super::tests::legacy_prefix_relation_run_for_scope(
+                                schema_version,
+                                shape,
+                                class,
+                                super::super::super::tests::LegacyPrefixRelation::Widening,
+                                reverse_current_order,
+                            );
+
+                            super::super::super::tests::final_legacy_prefix_widening_assertion(
+                                &run,
+                                schema_version,
+                                class,
+                                super::super::super::tests::LegacyEvidenceEntrypoint::Events,
+                                reverse_current_order,
+                            );
+                        }
+                    }
+                }
+
+                #[test]
+                fn refuses_every_generated_interposed_legacy_prefix_widening(
+                    reverse_current_order in any::<bool>(),
+                ) {
+                    for class in [TestClass::Unit, TestClass::Property] {
+                        for schema_version in super::super::super::tests::LEGACY_SCHEMAS {
+                            let run = super::super::super::tests::legacy_interposed_prefix_widening_run(
+                                schema_version,
+                                class,
+                                reverse_current_order,
+                            );
+
+                            super::super::super::tests::final_interposed_legacy_prefix_widening_assertion(
+                                &run,
+                                schema_version,
+                                class,
+                                super::super::super::tests::LegacyEvidenceEntrypoint::Events,
+                                reverse_current_order,
+                            );
+                        }
+                        super::super::super::tests::assert_interposed_v11_exactness(
+                            super::super::super::tests::LegacyEvidenceEntrypoint::Events,
+                            class,
+                            reverse_current_order,
+                        );
+                    }
+                }
+
+                #[test]
                 fn v7_distinguishes_every_same_named_inherent_and_trait_method_in_failures_and_refusals(
-                    name in "[a-z]{1,24}",
-                    type_name in "[A-Z][a-z]{0,12}",
-                    trait_name in "[A-Z][a-z]{0,12}",
+                    name_suffix in "[a-z]{1,17}",
+                    type_suffix in "[a-z]{1,8}",
+                    trait_suffix in "[a-z]{1,8}",
                     detail in "[a-z]{1,24}",
                 ) {
+                    let name = format!("method_{name_suffix}");
+                    let type_name = format!("Type{type_suffix}");
+                    let trait_name = format!("Trait{trait_suffix}");
                     let type_path = TypePath::parse(&type_name)
                         .expect("the generated type path must parse");
                     let trait_path = TraitPath::parse(&trait_name)
@@ -10033,7 +11082,8 @@ mod proptests {
             reason = "the generated schema witness must construct only valid fixture states"
         )]
         mod render {
-            use proptest::prelude::{ProptestConfig, proptest};
+            use crate::model::contract::TestClass;
+            use proptest::prelude::{ProptestConfig, any, proptest};
 
             proptest! {
                 #![proptest_config(ProptestConfig::with_cases(16))]
@@ -10064,6 +11114,59 @@ mod proptests {
                 }
 
                 #[test]
+                fn refuses_every_generated_run_wide_legacy_prefix_widening(
+                    reverse_current_order in any::<bool>(),
+                ) {
+                    for (shape, class) in super::super::super::tests::LEGACY_SCOPE_CASES {
+                        for schema_version in super::super::super::tests::LEGACY_SCHEMAS {
+                            let run = super::super::super::tests::legacy_prefix_relation_run_for_scope(
+                                schema_version,
+                                shape,
+                                class,
+                                super::super::super::tests::LegacyPrefixRelation::Widening,
+                                reverse_current_order,
+                            );
+
+                            super::super::super::tests::final_legacy_prefix_widening_assertion(
+                                &run,
+                                schema_version,
+                                class,
+                                super::super::super::tests::LegacyEvidenceEntrypoint::Render,
+                                reverse_current_order,
+                            );
+                        }
+                    }
+                }
+
+                #[test]
+                fn refuses_every_generated_interposed_legacy_prefix_widening(
+                    reverse_current_order in any::<bool>(),
+                ) {
+                    for class in [TestClass::Unit, TestClass::Property] {
+                        for schema_version in super::super::super::tests::LEGACY_SCHEMAS {
+                            let run = super::super::super::tests::legacy_interposed_prefix_widening_run(
+                                schema_version,
+                                class,
+                                reverse_current_order,
+                            );
+
+                            super::super::super::tests::final_interposed_legacy_prefix_widening_assertion(
+                                &run,
+                                schema_version,
+                                class,
+                                super::super::super::tests::LegacyEvidenceEntrypoint::Render,
+                                reverse_current_order,
+                            );
+                        }
+                        super::super::super::tests::assert_interposed_v11_exactness(
+                            super::super::super::tests::LegacyEvidenceEntrypoint::Render,
+                            class,
+                            reverse_current_order,
+                        );
+                    }
+                }
+
+                #[test]
                 fn renders_every_supported_generic_owner_argument(
                     argument in "[A-Za-z][A-Za-z0-9_]{0,7}",
                 ) {
@@ -10071,6 +11174,44 @@ mod proptests {
                     super::super::super::tests::assert_every_owner_shape_renders(&argument);
                     super::super::super::tests::assert_every_task_scope_renders();
                     super::super::super::tests::assert_composed_event_refusals_propagate();
+                }
+            }
+        }
+    }
+
+    mod legacy_contract_prefix_widening {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::contract::TestClass;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_every_generated_closed_proof_exactly(
+                            class in prop_oneof![
+                                Just(TestClass::Unit),
+                                Just(TestClass::Property),
+                            ],
+                            argument in "[A-Z][a-z]{0,7}",
+                        ) {
+                            let widening = super::super::super::super::super::tests::legacy_prefix_widening_proof_for(
+                                class,
+                                &argument,
+                            );
+                            let module = class.module_name();
+                            let expected = format!(
+                                "current {class} contract prefixes \
+                                 {module}::error::from::{} and \
+                                 {module}::error::from::from::x to strict ancestor \
+                                 {module}::error::from::from and descendant \
+                                 {module}::error::from::from::x",
+                                argument.to_ascii_lowercase(),
+                            );
+
+                            prop_assert_eq!(widening.to_string(), expected);
+                        }
+                    }
                 }
             }
         }
@@ -10086,6 +11227,7 @@ mod proptests {
                 mod fmt {
                     use crate::evidence::json;
                     use crate::evidence::{Error, SchemaVersion};
+                    use crate::model::contract::TestClass;
                     use crate::model::repository::Error as RepositoryError;
                     use proptest::prelude::*;
 
@@ -10110,6 +11252,10 @@ mod proptests {
                             )
                             .events()
                             .expect_err("the lossy schema must refuse");
+                            let widening = super::super::super::super::super::tests::legacy_prefix_widening(
+                                SchemaVersion::V10,
+                                TestClass::Property,
+                            );
                             let unsupported_rendered = format!(
                                 "evidence schema version {version:?} is not supported by this build"
                             );
@@ -10153,6 +11299,7 @@ mod proptests {
                                     },
                                 },
                                 collision,
+                                widening,
                             ]
                             .map(|error| error.to_string());
 
@@ -10164,6 +11311,7 @@ mod proptests {
                                     integer_rendered,
                                     artifact_rendered,
                                     collision_rendered,
+                                    "evidence schema 10 projects current property contract prefixes proptests::error::from::alpha and proptests::error::from::from::x to strict ancestor proptests::error::from::from and descendant proptests::error::from::from::x".to_owned(),
                                 ]
                             );
                         }
@@ -10189,6 +11337,7 @@ mod proptests {
                 mod source {
                     use crate::evidence::json;
                     use crate::evidence::{Error, SchemaVersion};
+                    use crate::model::contract::TestClass;
                     use crate::model::repository::Error as RepositoryError;
                     use core::error::Error as _;
                     use proptest::prelude::*;
@@ -10223,6 +11372,10 @@ mod proptests {
                             )
                             .events()
                             .expect_err("the lossy schema must refuse");
+                            let widening = super::super::super::super::super::tests::legacy_prefix_widening(
+                                version,
+                                TestClass::Unit,
+                            );
 
                             let observed = [
                                 Error::from(json::Error::EmptyKey),
@@ -10241,6 +11394,7 @@ mod proptests {
                                     value,
                                 },
                                 collision,
+                                widening,
                             ]
                             .map(|error| error.source().map(ToString::to_string));
 
@@ -10251,6 +11405,7 @@ mod proptests {
                                     Some(format!(
                                         "path is {length} bytes, above the {limit}-byte limit"
                                     )),
+                                    None,
                                     None,
                                     None,
                                     None,
