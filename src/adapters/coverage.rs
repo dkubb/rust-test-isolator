@@ -2256,7 +2256,7 @@ mod tests {
     }
 
     /// One coverage task in the given class.
-    fn task(unit: bool) -> Task {
+    pub(in crate::adapters::coverage) fn task(unit: bool) -> Task {
         task_for_class(unit, false)
     }
 
@@ -3305,6 +3305,30 @@ mod tests {
             }
         }
 
+        mod human {
+            use super::super::super::TaskReport;
+            use super::super::task;
+            use std::path::PathBuf;
+
+            #[test]
+            fn renders_one_exact_human_task_report() {
+                let task = task(true);
+                let report = TaskReport::new(
+                    "cargo llvm-cov --branch".to_owned(),
+                    PathBuf::from("/owned/unit/report/coverage.json"),
+                    "every enforced coverage item executed\n".to_owned(),
+                );
+                let expected = "rust-test-isolator: coverage task double#coverage-unit\n\
+                    rust-test-isolator: coverage command cargo llvm-cov --branch\n\
+                    rust-test-isolator: coverage report /owned/unit/report/coverage.json\n\
+                    every enforced coverage item executed\n";
+
+                let human = report.human(task.id());
+
+                assert_eq!(human, expected);
+            }
+        }
+
         mod path {
             use super::super::super::TaskReport;
             use std::path::{Path, PathBuf};
@@ -3326,7 +3350,7 @@ mod tests {
 
     pub(in crate::adapters::coverage) mod coverage_execution {
         use super::super::{
-            Context, CoverageExecution, CoverageFixtureExecutor, CoverageRunner, Error, TaskReport,
+            Context, CoverageExecution, CoverageFixtureExecutor, CoverageRunner, Error,
         };
         use super::{
             absolute, configuration, context, expected_request, foreign_task, observation, plan,
@@ -4073,24 +4097,6 @@ mod tests {
             assert_eq!(runner.execution.plan().plan().len(), 2);
             assert_eq!(runner.executor, ());
             assert!(reports.is_empty());
-        }
-
-        #[test]
-        fn renders_one_exact_human_task_report() {
-            let task = task(true);
-            let report = TaskReport::new(
-                "cargo llvm-cov --branch".to_owned(),
-                PathBuf::from("/owned/unit/report/coverage.json"),
-                "every enforced coverage item executed\n".to_owned(),
-            );
-            let expected = "rust-test-isolator: coverage task double#coverage-unit\n\
-                rust-test-isolator: coverage command cargo llvm-cov --branch\n\
-                rust-test-isolator: coverage report /owned/unit/report/coverage.json\n\
-                every enforced coverage item executed\n";
-
-            let human = report.human(task.id());
-
-            assert_eq!(human, expected);
         }
 
         #[test]
@@ -5332,6 +5338,79 @@ mod proptests {
                     let command = report.command();
 
                     prop_assert_eq!(command, expected);
+                }
+            }
+        }
+
+        /// The human report contract over generated task and report fields.
+        mod human {
+            use super::super::super::TaskReport;
+            use super::super::super::tests::task;
+            use proptest::prelude::{Just, Strategy, any, prop_assert_eq, prop_oneof, proptest};
+            use proptest::string::string_regex;
+            use std::path::PathBuf;
+
+            /// The truthful source-level claim over singular and plural counts.
+            fn claim() -> impl Strategy<Value = String> {
+                prop_oneof![
+                    Just(
+                        "the coverage verdict is a source-level union over 1 generated function; \
+                        it does not establish an individual verdict for any generated function, \
+                        monomorphization, or instance"
+                            .to_owned()
+                    ),
+                    (2..=8).prop_map(|count| format!(
+                        "the coverage verdict is a source-level union over {count} generated \
+                         functions; it does not establish an individual verdict for any generated \
+                         function, monomorphization, or instance"
+                    )),
+                ]
+            }
+
+            proptest! {
+                #[test]
+                fn renders_every_generated_task_and_report_field(
+                    unit in any::<bool>(),
+                    command in string_regex("[a-z][a-z0-9 -]{0,31}")
+                        .expect("the command pattern must compile"),
+                    directory in string_regex("[a-z][a-z0-9]{0,15}")
+                        .expect("the task-directory pattern must compile"),
+                    summary in prop_oneof![
+                        claim().prop_map(|claim| format!(
+                            "{claim}\nevery enforced coverage item in the target's span executed\n"
+                        )),
+                        (
+                            claim(),
+                            string_regex("[a-z][a-z0-9_]{0,15}")
+                                .expect("the source-file pattern must compile"),
+                            1..=u16::from(u8::MAX),
+                            prop_oneof![Just("line"), Just("region")],
+                        )
+                            .prop_map(|(claim, file, line, dimension)| format!(
+                                "{claim}\n/workspace/src/{file}.rs:{line}:1-{line}:2 uncovered \
+                                 {dimension} count=0\n"
+                            )),
+                    ],
+                ) {
+                    let task = task(unit);
+                    let path = PathBuf::from(format!("/owned/{directory}/coverage.json"));
+                    let report = TaskReport::new(
+                        command.clone(),
+                        path.clone(),
+                        summary.clone(),
+                    );
+                    let expected = format!(
+                        "rust-test-isolator: coverage task {}\n\
+                         rust-test-isolator: coverage command {command}\n\
+                         rust-test-isolator: coverage report {}\n\
+                         {summary}",
+                        task.id(),
+                        path.display(),
+                    );
+
+                    let human = report.human(task.id());
+
+                    prop_assert_eq!(human, expected);
                 }
             }
         }
