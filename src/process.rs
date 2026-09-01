@@ -14895,6 +14895,45 @@ mod tests {
         }
     }
 
+    /// The `ArtifactCause` contracts.
+    mod artifact_cause {
+        /// The `fmt` trait contracts.
+        mod fmt {
+            /// The `Display` contracts.
+            mod display {
+                /// The `Display::fmt` contract.
+                mod fmt {
+                    use crate::process::{ArtifactCause, ArtifactRollbackRefusal};
+
+                    #[test]
+                    fn counts_the_primary_and_additional_rollback_refusals() {
+                        let cause = ArtifactCause::Rollback {
+                            primary: Box::new(ArtifactCause::Io {
+                                operation: "setup",
+                                detail: "refused".to_owned(),
+                            }),
+                            first_refusal: ArtifactRollbackRefusal {
+                                operation: "remove created artifact parent",
+                                path: "/owned/lists".into(),
+                                detail: "directory not empty".to_owned(),
+                            },
+                            additional_refusals: vec![ArtifactRollbackRefusal {
+                                operation: "remove created artifact leaf",
+                                path: "/owned/list.json".into(),
+                                detail: "permission denied".to_owned(),
+                            }],
+                        };
+
+                        assert_eq!(
+                            cause.to_string(),
+                            "setup failed: refused; 2 descriptor-relative rollback operation(s) refused"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     mod error_display {
         use super::request;
         use crate::model::task;
