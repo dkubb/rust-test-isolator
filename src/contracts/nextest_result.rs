@@ -598,7 +598,6 @@ mod tests {
     use crate::model::contract::{BinaryKind, RunnerBinaryId, TestBinaryId, TestId, TestName};
     use crate::model::function::{PackageName, TargetName};
     use core::num::NonZeroU32;
-    use proptest::prelude::*;
 
     fn test(name: &str) -> TestId {
         TestId {
@@ -612,11 +611,11 @@ mod tests {
         }
     }
 
-    fn intended() -> Vec<TestId> {
+    pub(super) fn intended() -> Vec<TestId> {
         vec![test("tests::double::one"), test("tests::double::two")]
     }
 
-    fn passing_stream() -> String {
+    pub(super) fn passing_stream() -> String {
         [
             r#"{"type":"suite","event":"started","test_count":2,"nextest":{"crate":"alpha","test_binary":"alpha","kind":"lib"}}"#,
             r#"{"type":"test","event":"started","name":"alpha::alpha$tests::double::one"}"#,
@@ -664,47 +663,50 @@ mod tests {
         document.replacen(line, &format!("{line}\n{line}"), 1)
     }
 
-    #[test]
-    fn accepts_one_complete_passing_stream() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
+    mod parse {
+        use super::*;
 
-        let result = parse(&passing_stream(), &references)
-            .expect("the exact complete stream must be accepted");
+        #[test]
+        fn accepts_one_complete_passing_stream() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
 
-        assert_eq!(result.passed(), 2);
-        assert_eq!(result.failed(), 0);
-        assert_eq!(result.skipped(), 0);
-        assert_eq!(result.skipped_nonzero(), None);
-    }
+            let result = parse(&passing_stream(), &references)
+                .expect("the exact complete stream must be accepted");
 
-    #[test]
-    fn accepts_one_complete_failing_stream() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
+            assert_eq!(result.passed(), 2);
+            assert_eq!(result.failed(), 0);
+            assert_eq!(result.skipped(), 0);
+            assert_eq!(result.skipped_nonzero(), None);
+        }
 
-        let result = parse(&failing_stream(), &references)
-            .expect("a fully accounted test failure is a parseable result");
+        #[test]
+        fn accepts_one_complete_failing_stream() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
 
-        assert_eq!(result.failed(), 1);
-    }
+            let result = parse(&failing_stream(), &references)
+                .expect("a fully accounted test failure is a parseable result");
 
-    #[test]
-    fn accepts_one_complete_skipped_stream() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
+            assert_eq!(result.failed(), 1);
+        }
 
-        let result = parse(&skipped_stream(), &references)
-            .expect("a fully accounted skipped test is a parseable result");
+        #[test]
+        fn accepts_one_complete_skipped_stream() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
 
-        assert_eq!(result.skipped_nonzero().map(NonZeroU32::get), Some(1));
-    }
+            let result = parse(&skipped_stream(), &references)
+                .expect("a fully accounted skipped test is a parseable result");
 
-    #[test]
-    fn refuses_a_stream_missing_one_terminal_test_event() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let document = passing_stream().replace(
+            assert_eq!(result.skipped_nonzero().map(NonZeroU32::get), Some(1));
+        }
+
+        #[test]
+        fn refuses_a_stream_missing_one_terminal_test_event() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let document = passing_stream().replace(
             &format!(
                 "{}\n",
                 r#"{"type":"test","event":"ok","name":"alpha::alpha$tests::double::two","exec_time":0.02}"#
@@ -712,391 +714,412 @@ mod tests {
             "",
         );
 
-        let error =
-            parse(&document, &references).expect_err("a missing terminal event must fail closed");
+            let error = parse(&document, &references)
+                .expect_err("a missing terminal event must fail closed");
 
-        assert!(error.detail().contains("tests::double::two"));
-    }
+            assert!(error.detail().contains("tests::double::two"));
+        }
 
-    #[test]
-    fn refuses_an_unexpected_test_event() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let document = passing_stream().replace("tests::double::one", "tests::double::unexpected");
-
-        let error = parse(&document, &references)
-            .expect_err("an event outside the intended set must fail closed");
-
-        assert!(error.detail().contains("unexpected"));
-    }
-
-    #[test]
-    fn refuses_an_empty_stream() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-
-        let error = parse("", &references).expect_err("an empty stream must fail closed");
-
-        assert!(error.detail().contains("empty"));
-    }
-
-    #[test]
-    fn refuses_an_empty_intended_set() {
-        let references = Vec::new();
-
-        let error = parse(&passing_stream(), &references)
-            .expect_err("an empty intended set must fail closed");
-
-        assert!(error.detail().contains("intended test set is empty"));
-    }
-
-    #[test]
-    fn refuses_an_oversized_intended_set() {
-        let repeated = test("tests::double::one");
-        let tests = vec![repeated; MAX_RUN_TESTS + 1];
-        let references: Vec<&TestId> = tests.iter().collect();
-
-        let error = parse(&passing_stream(), &references)
-            .expect_err("a default task above both contract-set bounds must fail closed");
-
-        assert!(error.detail().contains("above the default-task bound"));
-    }
-
-    #[test]
-    fn refuses_an_empty_jsonl_line() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let document = passing_stream().replacen('\n', "\n\n", 1);
-
-        let error = parse(&document, &references).expect_err("a blank line must fail closed");
-
-        assert!(error.detail().contains("line 2 is empty"));
-    }
-
-    #[test]
-    fn refuses_a_negative_passing_test_duration() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let document = passing_stream().replacen("\"exec_time\":0.01", "\"exec_time\":-0.01", 1);
-
-        let error = parse(&document, &references)
-            .expect_err("a negative passing-test duration must fail closed");
-
-        assert!(error.detail().contains("negative execution time"));
-    }
-
-    #[test]
-    fn refuses_a_negative_failing_test_duration() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let document = failing_stream().replacen("\"exec_time\":0.01", "\"exec_time\":-0.01", 1);
-
-        let error = parse(&document, &references)
-            .expect_err("a negative failing-test duration must fail closed");
-
-        assert!(error.detail().contains("negative execution time"));
-    }
-
-    #[test]
-    fn refuses_two_failure_payload_forms() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let document = failing_stream().replace(
-            "\"stdout\":\"assertion failed\"",
-            "\"stdout\":\"assertion failed\",\"reason\":\"time limit exceeded\"",
-        );
-
-        let error = parse(&document, &references)
-            .expect_err("one failure cannot report two incompatible payload forms");
-
-        assert!(error.detail().contains("both captured output"));
-    }
-
-    #[test]
-    fn refuses_a_duplicate_test_start() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let line = r#"{"type":"test","event":"started","name":"alpha::alpha$tests::double::one"}"#;
-        let document = duplicate(&passing_stream(), line);
-
-        let error =
-            parse(&document, &references).expect_err("one selected test cannot start twice");
-
-        assert!(error.detail().contains("produced 2 started events"));
-    }
-
-    #[test]
-    fn refuses_a_pass_before_its_test_starts() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let start = r#"{"type":"test","event":"started","name":"alpha::alpha$tests::double::one"}"#;
-        let document = without(&passing_stream(), start);
-
-        let error = parse(&document, &references)
-            .expect_err("a passing terminal event needs an unmatched start");
-
-        assert!(error.detail().contains("before an unmatched start"));
-    }
-
-    #[test]
-    fn refuses_a_failure_before_its_test_starts() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let start = r#"{"type":"test","event":"started","name":"alpha::alpha$tests::double::one"}"#;
-        let document = without(&failing_stream(), start);
-
-        let error = parse(&document, &references)
-            .expect_err("a failing terminal event needs an unmatched start");
-
-        assert!(error.detail().contains("before an unmatched start"));
-    }
-
-    #[test]
-    fn refuses_a_skip_before_its_test_starts() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let start = r#"{"type":"test","event":"started","name":"alpha::alpha$tests::double::one"}"#;
-        let document = without(&skipped_stream(), start);
-
-        let error = parse(&document, &references)
-            .expect_err("a skipped terminal event needs an unmatched start");
-
-        assert!(error.detail().contains("before an unmatched start"));
-    }
-
-    #[test]
-    fn refuses_an_unexpected_suite_start() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let document =
-            passing_stream().replacen("\"crate\":\"alpha\"", "\"crate\":\"unexpected\"", 1);
-
-        let error = parse(&document, &references)
-            .expect_err("a suite outside the intended selection must fail closed");
-
-        assert!(error.detail().contains("unexpected suite"));
-    }
-
-    #[test]
-    fn refuses_a_duplicate_suite_start() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let line = passing_stream()
-            .lines()
-            .next()
-            .expect("the suite start must exist")
-            .to_owned();
-        let document = duplicate(&passing_stream(), &line);
-
-        let error =
-            parse(&document, &references).expect_err("one selected suite cannot start twice");
-
-        assert!(error.detail().contains("started more than once"));
-    }
-
-    #[test]
-    fn refuses_a_negative_suite_duration() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let document = passing_stream().replace("\"exec_time\":0.03", "\"exec_time\":-0.03");
-
-        let error =
-            parse(&document, &references).expect_err("a negative suite duration must fail closed");
-
-        assert!(error.detail().contains("negative execution time"));
-    }
-
-    #[test]
-    fn refuses_measured_benchmarks() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let document = passing_stream().replace("\"measured\":0", "\"measured\":1");
-
-        let error = parse(&document, &references)
-            .expect_err("the default test protocol cannot contain benchmarks");
-
-        assert!(error.detail().contains("measured benchmarks"));
-    }
-
-    #[test]
-    fn refuses_an_ok_suite_with_a_failed_count() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let document =
-            passing_stream().replace("\"passed\":2,\"failed\":0", "\"passed\":1,\"failed\":1");
-
-        let error =
-            parse(&document, &references).expect_err("an ok suite event cannot report failures");
-
-        assert!(error.detail().contains("event disagrees"));
-    }
-
-    #[test]
-    fn refuses_a_failed_suite_without_a_failed_count() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let document = passing_stream().replace(
-            "\"type\":\"suite\",\"event\":\"ok\",\"passed\":2",
-            "\"type\":\"suite\",\"event\":\"failed\",\"passed\":2",
-        );
-
-        let error =
-            parse(&document, &references).expect_err("a failed suite event must report a failure");
-
-        assert!(error.detail().contains("event disagrees"));
-    }
-
-    #[test]
-    fn refuses_an_unexpected_suite_summary() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let summary = passing_stream()
-            .lines()
-            .next_back()
-            .expect("the suite summary must exist")
-            .to_owned();
-        let unexpected = summary.replace("\"crate\":\"alpha\"", "\"crate\":\"unexpected\"");
-        let document = passing_stream().replace(&summary, &unexpected);
-
-        let error = parse(&document, &references)
-            .expect_err("a summary outside the intended suites must fail closed");
-
-        assert!(error.detail().contains("unexpected suite"));
-    }
-
-    #[test]
-    fn refuses_a_suite_summary_before_its_start() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let start = passing_stream()
-            .lines()
-            .next()
-            .expect("the suite start must exist")
-            .to_owned();
-        let document = without(&passing_stream(), &start);
-
-        let error =
-            parse(&document, &references).expect_err("a suite summary needs one preceding start");
-
-        assert!(error.detail().contains("finished before it started"));
-    }
-
-    #[test]
-    fn refuses_overflowing_suite_result_counts() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let document = passing_stream().replace(
-            "\"event\":\"ok\",\"passed\":2,\"failed\":0",
-            "\"event\":\"failed\",\"passed\":18446744073709551615,\"failed\":1",
-        );
-
-        let error = parse(&document, &references)
-            .expect_err("suite result counts cannot overflow their carrier");
-
-        assert!(error.detail().contains("result count exceeded"));
-    }
-
-    #[test]
-    fn refuses_a_suite_start_count_that_disagrees_with_its_summary() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let document = passing_stream().replacen("\"test_count\":2", "\"test_count\":3", 1);
-
-        let error =
-            parse(&document, &references).expect_err("suite start and summary counts must agree");
-
-        assert!(error.detail().contains("started 3 tests but summarized 2"));
-    }
-
-    #[test]
-    fn refuses_a_duplicate_suite_summary() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let summary = passing_stream()
-            .lines()
-            .next_back()
-            .expect("the suite summary must exist")
-            .to_owned();
-        let document = duplicate(&passing_stream(), &summary);
-
-        let error =
-            parse(&document, &references).expect_err("one selected suite cannot finish twice");
-
-        assert!(error.detail().contains("finished more than once"));
-    }
-
-    #[test]
-    fn refuses_a_suite_that_never_starts() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let stream = passing_stream();
-        let start = stream.lines().next().expect("the suite start must exist");
-        let summary = stream
-            .lines()
-            .next_back()
-            .expect("the suite summary must exist");
-        let document = without(&without(&stream, start), summary);
-
-        let error = parse(&document, &references).expect_err("every intended suite must start");
-
-        assert!(error.detail().contains("never started"));
-    }
-
-    #[test]
-    fn refuses_a_suite_that_never_finishes() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let stream = passing_stream();
-        let summary = stream
-            .lines()
-            .next_back()
-            .expect("the suite summary must exist");
-        let document = without(&stream, summary);
-
-        let error = parse(&document, &references).expect_err("every intended suite must finish");
-
-        assert!(error.detail().contains("never finished"));
-    }
-
-    #[test]
-    fn refuses_suite_pass_fail_totals_that_disagree_with_test_events() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let document = passing_stream().replace(
-            "\"passed\":2,\"failed\":0,\"ignored\":0",
-            "\"passed\":1,\"failed\":0,\"ignored\":1",
-        );
-
-        let error = parse(&document, &references)
-            .expect_err("suite pass totals must account for test events");
-
-        assert!(error.detail().contains("suite totals report"));
-    }
-
-    #[test]
-    fn refuses_suite_ignored_totals_below_skipped_test_events() {
-        let tests = intended();
-        let references: Vec<&TestId> = tests.iter().collect();
-        let document = skipped_stream()
-            .replacen("\"test_count\":2", "\"test_count\":1", 1)
-            .replace("\"ignored\":1", "\"ignored\":0");
-
-        let error = parse(&document, &references)
-            .expect_err("suite ignored totals must cover skipped test events");
-
-        assert!(error.detail().contains("below 1 skipped test events"));
-    }
-
-    proptest! {
         #[test]
-        fn refuses_an_appended_non_object_line(suffix in "[a-z]{1,32}") {
+        fn refuses_an_unexpected_test_event() {
             let tests = intended();
             let references: Vec<&TestId> = tests.iter().collect();
-            let document = format!("{}\n{suffix}", passing_stream());
+            let document =
+                passing_stream().replace("tests::double::one", "tests::double::unexpected");
 
-            let result = parse(&document, &references);
+            let error = parse(&document, &references)
+                .expect_err("an event outside the intended set must fail closed");
 
-            prop_assert!(result.is_err());
+            assert!(error.detail().contains("unexpected"));
+        }
+
+        #[test]
+        fn refuses_an_empty_stream() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+
+            let error = parse("", &references).expect_err("an empty stream must fail closed");
+
+            assert!(error.detail().contains("empty"));
+        }
+
+        #[test]
+        fn refuses_an_empty_intended_set() {
+            let references = Vec::new();
+
+            let error = parse(&passing_stream(), &references)
+                .expect_err("an empty intended set must fail closed");
+
+            assert!(error.detail().contains("intended test set is empty"));
+        }
+
+        #[test]
+        fn refuses_an_oversized_intended_set() {
+            let repeated = test("tests::double::one");
+            let tests = vec![repeated; MAX_RUN_TESTS + 1];
+            let references: Vec<&TestId> = tests.iter().collect();
+
+            let error = parse(&passing_stream(), &references)
+                .expect_err("a default task above both contract-set bounds must fail closed");
+
+            assert!(error.detail().contains("above the default-task bound"));
+        }
+
+        #[test]
+        fn refuses_an_empty_jsonl_line() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let document = passing_stream().replacen('\n', "\n\n", 1);
+
+            let error = parse(&document, &references).expect_err("a blank line must fail closed");
+
+            assert!(error.detail().contains("line 2 is empty"));
+        }
+
+        #[test]
+        fn refuses_a_negative_passing_test_duration() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let document =
+                passing_stream().replacen("\"exec_time\":0.01", "\"exec_time\":-0.01", 1);
+
+            let error = parse(&document, &references)
+                .expect_err("a negative passing-test duration must fail closed");
+
+            assert!(error.detail().contains("negative execution time"));
+        }
+
+        #[test]
+        fn refuses_a_negative_failing_test_duration() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let document =
+                failing_stream().replacen("\"exec_time\":0.01", "\"exec_time\":-0.01", 1);
+
+            let error = parse(&document, &references)
+                .expect_err("a negative failing-test duration must fail closed");
+
+            assert!(error.detail().contains("negative execution time"));
+        }
+
+        #[test]
+        fn refuses_two_failure_payload_forms() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let document = failing_stream().replace(
+                "\"stdout\":\"assertion failed\"",
+                "\"stdout\":\"assertion failed\",\"reason\":\"time limit exceeded\"",
+            );
+
+            let error = parse(&document, &references)
+                .expect_err("one failure cannot report two incompatible payload forms");
+
+            assert!(error.detail().contains("both captured output"));
+        }
+
+        #[test]
+        fn refuses_a_duplicate_test_start() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let line =
+                r#"{"type":"test","event":"started","name":"alpha::alpha$tests::double::one"}"#;
+            let document = duplicate(&passing_stream(), line);
+
+            let error =
+                parse(&document, &references).expect_err("one selected test cannot start twice");
+
+            assert!(error.detail().contains("produced 2 started events"));
+        }
+
+        #[test]
+        fn refuses_a_pass_before_its_test_starts() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let start =
+                r#"{"type":"test","event":"started","name":"alpha::alpha$tests::double::one"}"#;
+            let document = without(&passing_stream(), start);
+
+            let error = parse(&document, &references)
+                .expect_err("a passing terminal event needs an unmatched start");
+
+            assert!(error.detail().contains("before an unmatched start"));
+        }
+
+        #[test]
+        fn refuses_a_failure_before_its_test_starts() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let start =
+                r#"{"type":"test","event":"started","name":"alpha::alpha$tests::double::one"}"#;
+            let document = without(&failing_stream(), start);
+
+            let error = parse(&document, &references)
+                .expect_err("a failing terminal event needs an unmatched start");
+
+            assert!(error.detail().contains("before an unmatched start"));
+        }
+
+        #[test]
+        fn refuses_a_skip_before_its_test_starts() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let start =
+                r#"{"type":"test","event":"started","name":"alpha::alpha$tests::double::one"}"#;
+            let document = without(&skipped_stream(), start);
+
+            let error = parse(&document, &references)
+                .expect_err("a skipped terminal event needs an unmatched start");
+
+            assert!(error.detail().contains("before an unmatched start"));
+        }
+
+        #[test]
+        fn refuses_an_unexpected_suite_start() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let document =
+                passing_stream().replacen("\"crate\":\"alpha\"", "\"crate\":\"unexpected\"", 1);
+
+            let error = parse(&document, &references)
+                .expect_err("a suite outside the intended selection must fail closed");
+
+            assert!(error.detail().contains("unexpected suite"));
+        }
+
+        #[test]
+        fn refuses_a_duplicate_suite_start() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let line = passing_stream()
+                .lines()
+                .next()
+                .expect("the suite start must exist")
+                .to_owned();
+            let document = duplicate(&passing_stream(), &line);
+
+            let error =
+                parse(&document, &references).expect_err("one selected suite cannot start twice");
+
+            assert!(error.detail().contains("started more than once"));
+        }
+
+        #[test]
+        fn refuses_a_negative_suite_duration() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let document = passing_stream().replace("\"exec_time\":0.03", "\"exec_time\":-0.03");
+
+            let error = parse(&document, &references)
+                .expect_err("a negative suite duration must fail closed");
+
+            assert!(error.detail().contains("negative execution time"));
+        }
+
+        #[test]
+        fn refuses_measured_benchmarks() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let document = passing_stream().replace("\"measured\":0", "\"measured\":1");
+
+            let error = parse(&document, &references)
+                .expect_err("the default test protocol cannot contain benchmarks");
+
+            assert!(error.detail().contains("measured benchmarks"));
+        }
+
+        #[test]
+        fn refuses_an_ok_suite_with_a_failed_count() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let document =
+                passing_stream().replace("\"passed\":2,\"failed\":0", "\"passed\":1,\"failed\":1");
+
+            let error = parse(&document, &references)
+                .expect_err("an ok suite event cannot report failures");
+
+            assert!(error.detail().contains("event disagrees"));
+        }
+
+        #[test]
+        fn refuses_a_failed_suite_without_a_failed_count() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let document = passing_stream().replace(
+                "\"type\":\"suite\",\"event\":\"ok\",\"passed\":2",
+                "\"type\":\"suite\",\"event\":\"failed\",\"passed\":2",
+            );
+
+            let error = parse(&document, &references)
+                .expect_err("a failed suite event must report a failure");
+
+            assert!(error.detail().contains("event disagrees"));
+        }
+
+        #[test]
+        fn refuses_an_unexpected_suite_summary() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let summary = passing_stream()
+                .lines()
+                .next_back()
+                .expect("the suite summary must exist")
+                .to_owned();
+            let unexpected = summary.replace("\"crate\":\"alpha\"", "\"crate\":\"unexpected\"");
+            let document = passing_stream().replace(&summary, &unexpected);
+
+            let error = parse(&document, &references)
+                .expect_err("a summary outside the intended suites must fail closed");
+
+            assert!(error.detail().contains("unexpected suite"));
+        }
+
+        #[test]
+        fn refuses_a_suite_summary_before_its_start() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let start = passing_stream()
+                .lines()
+                .next()
+                .expect("the suite start must exist")
+                .to_owned();
+            let document = without(&passing_stream(), &start);
+
+            let error = parse(&document, &references)
+                .expect_err("a suite summary needs one preceding start");
+
+            assert!(error.detail().contains("finished before it started"));
+        }
+
+        #[test]
+        fn refuses_overflowing_suite_result_counts() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let document = passing_stream().replace(
+                "\"event\":\"ok\",\"passed\":2,\"failed\":0",
+                "\"event\":\"failed\",\"passed\":18446744073709551615,\"failed\":1",
+            );
+
+            let error = parse(&document, &references)
+                .expect_err("suite result counts cannot overflow their carrier");
+
+            assert!(error.detail().contains("result count exceeded"));
+        }
+
+        #[test]
+        fn refuses_a_suite_start_count_that_disagrees_with_its_summary() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let document = passing_stream().replacen("\"test_count\":2", "\"test_count\":3", 1);
+
+            let error = parse(&document, &references)
+                .expect_err("suite start and summary counts must agree");
+
+            assert!(error.detail().contains("started 3 tests but summarized 2"));
+        }
+
+        #[test]
+        fn refuses_a_duplicate_suite_summary() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let summary = passing_stream()
+                .lines()
+                .next_back()
+                .expect("the suite summary must exist")
+                .to_owned();
+            let document = duplicate(&passing_stream(), &summary);
+
+            let error =
+                parse(&document, &references).expect_err("one selected suite cannot finish twice");
+
+            assert!(error.detail().contains("finished more than once"));
+        }
+
+        #[test]
+        fn refuses_a_suite_that_never_starts() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let stream = passing_stream();
+            let start = stream.lines().next().expect("the suite start must exist");
+            let summary = stream
+                .lines()
+                .next_back()
+                .expect("the suite summary must exist");
+            let document = without(&without(&stream, start), summary);
+
+            let error = parse(&document, &references).expect_err("every intended suite must start");
+
+            assert!(error.detail().contains("never started"));
+        }
+
+        #[test]
+        fn refuses_a_suite_that_never_finishes() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let stream = passing_stream();
+            let summary = stream
+                .lines()
+                .next_back()
+                .expect("the suite summary must exist");
+            let document = without(&stream, summary);
+
+            let error =
+                parse(&document, &references).expect_err("every intended suite must finish");
+
+            assert!(error.detail().contains("never finished"));
+        }
+
+        #[test]
+        fn refuses_suite_pass_fail_totals_that_disagree_with_test_events() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let document = passing_stream().replace(
+                "\"passed\":2,\"failed\":0,\"ignored\":0",
+                "\"passed\":1,\"failed\":0,\"ignored\":1",
+            );
+
+            let error = parse(&document, &references)
+                .expect_err("suite pass totals must account for test events");
+
+            assert!(error.detail().contains("suite totals report"));
+        }
+
+        #[test]
+        fn refuses_suite_ignored_totals_below_skipped_test_events() {
+            let tests = intended();
+            let references: Vec<&TestId> = tests.iter().collect();
+            let document = skipped_stream()
+                .replacen("\"test_count\":2", "\"test_count\":1", 1)
+                .replace("\"ignored\":1", "\"ignored\":0");
+
+            let error = parse(&document, &references)
+                .expect_err("suite ignored totals must cover skipped test events");
+
+            assert!(error.detail().contains("below 1 skipped test events"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    use super::parse;
+    use super::tests::{intended, passing_stream};
+    use crate::model::contract::TestId;
+    use proptest::prelude::*;
+
+    mod parse {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn refuses_an_appended_non_object_line(suffix in "[a-z]{1,32}") {
+                let tests = intended();
+                let references: Vec<&TestId> = tests.iter().collect();
+                let document = format!("{}\n{suffix}", passing_stream());
+
+                let result = parse(&document, &references);
+
+                prop_assert!(result.is_err());
+            }
         }
     }
 }
