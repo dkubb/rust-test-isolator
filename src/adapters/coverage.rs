@@ -2817,6 +2817,82 @@ mod tests {
             }
         }
 
+        pub(in crate::adapters::coverage) mod run_all_with_cancellation {
+            use super::super::super::{CoverageExecution, CoverageRunner};
+            use super::super::coverage_execution::{COVERED, Concurrent};
+            use super::super::{absolute, context, plan_with_jobs};
+            use crate::coverage::TargetSpan;
+            use crate::model::repository::ObjectId;
+            use crate::model::task::{TerminalState, Withheld};
+            use crate::process::Cancellation;
+            use core::num::NonZeroUsize;
+            use tempfile::tempdir;
+
+            /// Arranges a runner with pre-requested cancellation.
+            pub(in crate::adapters::coverage) fn pre_requested_cancellation(
+                concurrency: NonZeroUsize,
+            ) -> (CoverageRunner<Concurrent>, Cancellation) {
+                let root = tempdir().expect("the temporary root must build");
+                let plan = plan_with_jobs(concurrency);
+                let entries = plan
+                    .plan()
+                    .tasks()
+                    .iter()
+                    .zip([root.path().join("property"), root.path().join("unit")])
+                    .map(|(task, task_root)| {
+                        let file = absolute("/workspace/src/lib.rs");
+                        let target = TargetSpan::of(file, &"x".repeat(32), task.target().id().span)
+                            .expect("the target span must build");
+                        (task.id().clone(), context(task_root), target)
+                    })
+                    .collect();
+                let after_tree = ObjectId::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                    .expect("the after tree must parse");
+                let execution = CoverageExecution::new(after_tree, plan, entries)
+                    .expect("the execution must build");
+                let executor = Concurrent::recording(COVERED);
+                let runner = CoverageRunner::new(execution, executor);
+                let cancellation = Cancellation::new();
+                cancellation.interrupt();
+
+                (runner, cancellation)
+            }
+
+            #[test]
+            fn preserves_caller_cancellation_without_starting_a_report_child() {
+                let (runner, cancellation) = pre_requested_cancellation(NonZeroUsize::MIN);
+
+                let outcomes = runner.run_all_with_cancellation(&cancellation);
+
+                assert_eq!(
+                    outcomes
+                        .iter()
+                        .map(|outcome| &outcome.state)
+                        .collect::<Vec<_>>(),
+                    [
+                        &TerminalState::Withheld {
+                            reason: Withheld::Unstarted,
+                        },
+                        &TerminalState::Withheld {
+                            reason: Withheld::Unstarted,
+                        },
+                    ]
+                );
+                assert_eq!(
+                    runner.reports().expect("the reports must remain readable"),
+                    []
+                );
+                assert!(
+                    runner
+                        .executor
+                        .requests()
+                        .lock()
+                        .expect("the request lock must remain readable")
+                        .is_empty()
+                );
+            }
+        }
+
         pub(in crate::adapters::coverage) mod reports {
             use super::super::super::{CoverageExecution, CoverageRunner, TaskReport};
             use super::super::{absolute, context, plan};
@@ -3279,7 +3355,7 @@ mod tests {
         use std::thread;
         use tempfile::{TempDir, tempdir};
 
-        const COVERED: &str = r#"{"data":[{"files":[{"branches":[],"mcdc_records":[],
+        pub(super) const COVERED: &str = r#"{"data":[{"files":[{"branches":[],"mcdc_records":[],
             "expansions":[],"filename":"/workspace/src/lib.rs",
             "segments":[[1,1,1,true,true,false]],"summary":{}}],"functions":[{
             "branches":[],"mcdc_records":[],"count":1,
@@ -3384,7 +3460,7 @@ mod tests {
         }
 
         /// A thread-safe executor writing one covered export per request.
-        struct Concurrent {
+        pub(in crate::adapters::coverage) struct Concurrent {
             /// The exact export every request writes.
             export: &'static str,
             /// Every exact request received across scheduler workers.
@@ -3396,6 +3472,24 @@ mod tests {
         impl fmt::Debug for Concurrent {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("Concurrent")
+            }
+        }
+
+        impl Concurrent {
+            /// Builds a recording executor without an overlap rendezvous.
+            pub(super) fn recording(export: &'static str) -> Self {
+                Self {
+                    export,
+                    requests: Mutex::new(Vec::new()),
+                    overlap: None,
+                }
+            }
+
+            /// Every exact child request observed so far.
+            pub(in crate::adapters::coverage) const fn requests(
+                &self,
+            ) -> &Mutex<Vec<ChildRequest>> {
+                &self.requests
             }
         }
 
@@ -4007,20 +4101,13 @@ mod tests {
             let entries = inputs(&plan, &roots);
             let execution =
                 CoverageExecution::new(after_tree(), plan, entries).expect("execution must build");
-            let runner = CoverageRunner::new(
-                execution,
-                Concurrent {
-                    export: COVERED,
-                    requests: Mutex::new(Vec::new()),
-                    overlap: None,
-                },
-            );
+            let runner = CoverageRunner::new(execution, Concurrent::recording(COVERED));
 
             let outcomes = runner.run_all();
             let reports = runner.reports().expect("the reports must remain readable");
             let expected_reports: BTreeSet<_> = runner
                 .executor
-                .requests
+                .requests()
                 .lock()
                 .expect("the request lock must remain readable")
                 .iter()
@@ -4062,55 +4149,6 @@ mod tests {
             );
             assert_eq!(reports.len(), 2);
             assert_eq!(actual_reports, expected_reports);
-        }
-
-        #[test]
-        fn preserves_caller_cancellation_without_starting_a_report_child() {
-            let root = tempdir().expect("the temporary root must build");
-            let plan = plan();
-            let roots = [root.path().join("property"), root.path().join("unit")];
-            let entries = inputs(&plan, &roots);
-            let execution =
-                CoverageExecution::new(after_tree(), plan, entries).expect("execution must build");
-            let runner = CoverageRunner::new(
-                execution,
-                Concurrent {
-                    export: COVERED,
-                    requests: Mutex::new(Vec::new()),
-                    overlap: None,
-                },
-            );
-            let cancellation = Cancellation::new();
-            cancellation.interrupt();
-
-            let outcomes = runner.run_all_with_cancellation(&cancellation);
-
-            assert_eq!(
-                outcomes
-                    .iter()
-                    .map(|outcome| &outcome.state)
-                    .collect::<Vec<_>>(),
-                [
-                    &TerminalState::Withheld {
-                        reason: Withheld::Unstarted,
-                    },
-                    &TerminalState::Withheld {
-                        reason: Withheld::Unstarted,
-                    },
-                ]
-            );
-            assert!(
-                runner
-                    .executor
-                    .requests
-                    .lock()
-                    .expect("the request lock must remain readable")
-                    .is_empty()
-            );
-            assert_eq!(
-                runner.reports().expect("the reports must remain readable"),
-                []
-            );
         }
 
         #[test]
@@ -4170,14 +4208,7 @@ mod tests {
             let entries = inputs(&plan, &roots);
             let execution =
                 CoverageExecution::new(after_tree(), plan, entries).expect("execution must build");
-            let runner = CoverageRunner::new(
-                execution,
-                Concurrent {
-                    export: "{}",
-                    requests: Mutex::new(Vec::new()),
-                    overlap: None,
-                },
-            );
+            let runner = CoverageRunner::new(execution, Concurrent::recording("{}"));
             let task = task(true);
             let context = &runner
                 .execution
@@ -4202,7 +4233,7 @@ mod tests {
             assert_eq!(
                 runner
                     .executor
-                    .requests
+                    .requests()
                     .lock()
                     .expect("the request lock must remain readable")
                     .as_slice(),
@@ -4249,7 +4280,7 @@ mod tests {
             let (request_count, targets) = {
                 let requests = runner
                     .executor
-                    .requests
+                    .requests()
                     .lock()
                     .expect("the request lock must remain readable");
                 let targets: BTreeSet<_> = requests
@@ -5188,6 +5219,57 @@ mod proptests {
                     };
 
                     preserves_inputs_and_empty_reports(executor, concurrency);
+                }
+            }
+        }
+
+        /// The caller-cancellation contract over each scheduler topology.
+        mod run_all_with_cancellation {
+            use super::super::super::tests::coverage_runner::run_all_with_cancellation::pre_requested_cancellation;
+            use crate::model::task::{TerminalState, Withheld};
+            use core::num::NonZeroUsize;
+            use proptest::prelude::{Just, prop_assert_eq, prop_oneof, proptest};
+
+            proptest! {
+                #[test]
+                fn preserves_pre_requested_cancellation_for_every_scheduler_topology(
+                    concurrency in prop_oneof![
+                        Just(NonZeroUsize::MIN),
+                        Just(NonZeroUsize::new(2).expect("two jobs must be valid")),
+                    ],
+                ) {
+                    let (runner, cancellation) = pre_requested_cancellation(concurrency);
+
+                    let outcomes = runner.run_all_with_cancellation(&cancellation);
+
+                    prop_assert_eq!(
+                        outcomes
+                            .iter()
+                            .map(|outcome| &outcome.state)
+                            .collect::<Vec<_>>(),
+                        [
+                            &TerminalState::Withheld {
+                                reason: Withheld::Unstarted,
+                            },
+                            &TerminalState::Withheld {
+                                reason: Withheld::Unstarted,
+                            },
+                        ]
+                    );
+                    prop_assert_eq!(
+                        runner.reports().expect("the reports must remain readable"),
+                        []
+                    );
+                    let requests = runner
+                        .executor
+                        .requests()
+                        .lock()
+                        .expect("the request lock must remain readable")
+                        .clone();
+                    prop_assert_eq!(
+                        requests.as_slice(),
+                        []
+                    );
                 }
             }
         }
