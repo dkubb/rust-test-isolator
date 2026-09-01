@@ -46,7 +46,6 @@
 )]
 
 use crate::model::digest::Digest;
-use core::convert::identity;
 use core::error;
 use core::fmt;
 use core::iter;
@@ -474,7 +473,7 @@ impl AbsolutePath {
         let length = root_length
             .checked_add(1)
             .and_then(|length| length.checked_add(relative_length))
-            .map_or(usize::MAX, identity);
+            .unwrap_or(usize::MAX);
         if length > MAX_PATH_BYTES {
             return Err(Error::TooLong {
                 domain: "path",

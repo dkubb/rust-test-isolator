@@ -50,7 +50,6 @@ use crate::model::task::{
 #[cfg(unix)]
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use core::convert::identity;
 use core::error;
 use core::fmt;
 use core::iter;
@@ -3066,6 +3065,10 @@ impl fmt::Display for ArtifactCause {
         reason = "the closed typed cause display preserves every refusal detail"
     )]
     #[inline]
+    #[expect(
+        clippy::manual_saturating_arithmetic,
+        reason = "the configured policy forbids saturating_add while rollback counts must not wrap"
+    )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { operation, detail } => write!(f, "{operation} failed: {detail}"),
@@ -3172,7 +3175,7 @@ impl fmt::Display for ArtifactCause {
                 additional_refusals
                     .len()
                     .checked_add(1)
-                    .map_or(usize::MAX, identity)
+                    .unwrap_or(usize::MAX)
             ),
         }
     }
