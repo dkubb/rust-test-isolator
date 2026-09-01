@@ -3346,6 +3346,26 @@ mod tests {
                 assert_eq!(path, Path::new("/owned/report/coverage.json"));
             }
         }
+
+        mod summary {
+            use super::super::super::TaskReport;
+            use std::path::PathBuf;
+
+            #[test]
+            fn returns_the_exact_multiline_summary() {
+                let expected = "the coverage verdict is a source-level union\n\
+                    every enforced coverage item executed\n";
+                let report = TaskReport::new(
+                    "cargo llvm-cov".to_owned(),
+                    PathBuf::from("/owned/report/coverage.json"),
+                    expected.to_owned(),
+                );
+
+                let summary = report.summary();
+
+                assert_eq!(summary, expected);
+            }
+        }
     }
 
     pub(in crate::adapters::coverage) mod coverage_execution {
@@ -5438,6 +5458,28 @@ mod proptests {
                     let path = report.path();
 
                     prop_assert_eq!(path, expected);
+                }
+            }
+        }
+
+        /// The report `summary` contract over every generated string.
+        mod summary {
+            use super::super::super::TaskReport;
+            use proptest::prelude::{any, prop_assert_eq, proptest};
+            use std::path::PathBuf;
+
+            proptest! {
+                #[test]
+                fn preserves_every_generated_summary(expected in any::<String>()) {
+                    let report = TaskReport::new(
+                        "cargo llvm-cov".to_owned(),
+                        PathBuf::from("/owned/report/coverage.json"),
+                        expected.clone(),
+                    );
+
+                    let summary = report.summary();
+
+                    prop_assert_eq!(summary, expected);
                 }
             }
         }
