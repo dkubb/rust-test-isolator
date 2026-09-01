@@ -588,7 +588,12 @@ fn verified_run_with(
     let ChildExecution::Completed(result) = execute(&request, cancellation)? else {
         return Ok(cancelled());
     };
-    Ok(terminal_state(&intended, &request, result))
+    Ok(terminal_state(
+        &intended,
+        &listed.inventory,
+        &request,
+        result,
+    ))
 }
 
 /// Lists one admitted selection through the cancellable child boundary.
@@ -598,10 +603,8 @@ fn list_cancellable(
     cancellation: &Cancellation,
     execute: &mut CancellableExecution<'_>,
 ) -> Result<ChildExecution<ObservedInventory, CancelledChild>, Error> {
-    let request = ChildRequest {
-        stdout_capture: StdoutCapture::Structured,
-        ..context.request(selection::list_arguments(filterset).to_vec())
-    };
+    let mut request = context.request(selection::list_arguments(filterset).to_vec());
+    request.stdout_capture = StdoutCapture::Structured;
     finish_cancellable_list(context, &request, execute(&request, cancellation))
 }
 
@@ -650,6 +653,7 @@ const fn cancelled() -> TerminalState {
 /// The terminal state one fully accounted completed run reports.
 fn terminal_state(
     intended: &[&TestId],
+    inventory: &TestInventory,
     request: &ChildRequest,
     result: ChildResult,
 ) -> TerminalState {
@@ -678,7 +682,7 @@ fn terminal_state(
             ),
         );
     }
-    let report = match nextest_result::parse(document.retained(), intended) {
+    let report = match nextest_result::parse(document.retained(), intended, inventory) {
         Ok(report) => report,
         Err(error) => return result_refusal(observation, &error.to_string()),
     };
@@ -769,7 +773,7 @@ mod tests {
     }
 
     /// The context every test runs in.
-    fn context() -> Context {
+    pub(super) fn context() -> Context {
         Context {
             workspace: PathBuf::from("/workspace"),
             target_directory: PathBuf::from("/owned/target"),
@@ -868,7 +872,7 @@ mod tests {
     }
 
     /// An executor replaying injected results in order.
-    struct Replay {
+    pub(super) struct Replay {
         /// The results to return, in order.
         results: RefCell<Vec<Result<ChildResult, ProcessError>>>,
         /// Every request the adapter issued.
@@ -885,7 +889,7 @@ mod tests {
 
     impl Replay {
         /// A replaying executor over the given results.
-        fn new(results: Vec<Result<ChildResult, ProcessError>>) -> Self {
+        pub(super) fn new(results: Vec<Result<ChildResult, ProcessError>>) -> Self {
             Self {
                 results: RefCell::new(results),
                 requests: RefCell::new(Vec::new()),
@@ -954,7 +958,7 @@ mod tests {
     }
 
     /// One child result with the given stdout and completion.
-    fn result(stdout: &str, completion: Completion) -> ChildResult {
+    pub(super) fn result(stdout: &str, completion: Completion) -> ChildResult {
         let total = u64::try_from(stdout.len()).expect("the length must convert");
         ChildResult {
             completion,
@@ -966,7 +970,17 @@ mod tests {
     }
 
     /// The task every test runs.
-    fn task() -> Task {
+    pub(super) fn task() -> Task {
+        task_with_property(true)
+    }
+
+    /// One unit-only task over the same target.
+    fn unit_task() -> Task {
+        task_with_property(false)
+    }
+
+    /// Builds the common task fixture with the requested contract classes.
+    fn task_with_property(include_property: bool) -> Task {
         let key = FunctionKey {
             target: CargoTarget {
                 package: PackageName::parse("alpha").expect("the package must parse"),
@@ -995,14 +1009,18 @@ mod tests {
             vec![test_id("tests::double::doubles_two")],
         )
         .expect("the unit contract must build");
-        let property = ContractSet::<Property>::new(
-            key.clone(),
-            ContractPrefix::new(ModulePath::default(), key.name),
-            vec![test_id("proptests::double::holds")],
-        )
-        .expect("the property contract must build");
-        Task::new(target, TaskScope::TestUnitAndProperty { unit, property })
-            .expect("the task must build")
+        let scope = if include_property {
+            let property = ContractSet::<Property>::new(
+                key.clone(),
+                ContractPrefix::new(ModulePath::default(), key.name),
+                vec![test_id("proptests::double::holds")],
+            )
+            .expect("the property contract must build");
+            TaskScope::TestUnitAndProperty { unit, property }
+        } else {
+            TaskScope::TestUnit { unit }
+        };
+        Task::new(target, scope).expect("the task must build")
     }
 
     /// One test identity in the `alpha` package.
@@ -1019,7 +1037,7 @@ mod tests {
     }
 
     /// A list document matching exactly the task's two tests.
-    fn matching_list() -> String {
+    pub(super) fn matching_list() -> String {
         r#"{"test-count":2,"rust-suites":{"alpha":{"package-name":"alpha","binary-id":"alpha",
         "binary-name":"alpha","kind":"lib","status":"listed","testcases":{
         "tests::double::doubles_two":{"ignored":false,"filter-match":{"status":"matches"}},
@@ -1027,8 +1045,30 @@ mod tests {
             .to_owned()
     }
 
+    /// The matching list plus one ignored mismatch in the selected binary.
+    pub(super) fn matching_list_with_filtered_ignored() -> String {
+        r#"{"test-count":3,"rust-suites":{"alpha":{"package-name":"alpha","binary-id":"alpha",
+        "binary-name":"alpha","kind":"lib","status":"listed","testcases":{
+        "tests::double::doubles_two":{"ignored":false,"filter-match":{"status":"matches"}},
+        "proptests::double::holds":{"ignored":false,"filter-match":{"status":"matches"}},
+        "tests::isolated::child":{"ignored":true,"filter-match":{"status":"mismatch","reason":"ignored"}}}}}}"#
+            .to_owned()
+    }
+
+    /// The matching selection plus one ignored mismatch in another binary.
+    pub(super) fn matching_list_with_foreign_filtered_ignored() -> String {
+        r#"{"test-count":3,"rust-suites":{"alpha":{"package-name":"alpha","binary-id":"alpha",
+        "binary-name":"alpha","kind":"lib","status":"listed","testcases":{
+        "tests::double::doubles_two":{"ignored":false,"filter-match":{"status":"matches"}},
+        "proptests::double::holds":{"ignored":false,"filter-match":{"status":"matches"}}}},
+        "beta":{"package-name":"beta","binary-id":"beta","binary-name":"beta","kind":"lib",
+        "status":"listed","testcases":{"tests::isolated::child":{"ignored":true,
+        "filter-match":{"status":"mismatch","reason":"ignored"}}}}}}"#
+            .to_owned()
+    }
+
     /// A complete pinned result stream matching exactly the task's two tests.
-    fn matching_run() -> String {
+    pub(super) fn matching_run() -> String {
         [
             r#"{"type":"suite","event":"started","test_count":2,"nextest":{"crate":"alpha","test_binary":"alpha","kind":"lib"}}"#,
             r#"{"type":"test","event":"started","name":"alpha::alpha$tests::double::doubles_two"}"#,
@@ -1038,6 +1078,56 @@ mod tests {
             r#"{"type":"suite","event":"ok","passed":2,"failed":0,"ignored":0,"measured":0,"filtered_out":3,"exec_time":0.03,"nextest":{"crate":"alpha","test_binary":"alpha","kind":"lib"}}"#,
         ]
         .join("\n")
+    }
+
+    /// A list document matching the unit-only task.
+    fn matching_unit_list() -> String {
+        r#"{"test-count":1,"rust-suites":{"alpha":{"package-name":"alpha","binary-id":"alpha",
+        "binary-name":"alpha","kind":"lib","status":"listed","testcases":{
+        "tests::double::doubles_two":{"ignored":false,"filter-match":{"status":"matches"}}}}}}"#
+            .to_owned()
+    }
+
+    /// A complete result stream matching the unit-only task.
+    fn matching_unit_run() -> String {
+        [
+            r#"{"type":"suite","event":"started","test_count":1,"nextest":{"crate":"alpha","test_binary":"alpha","kind":"lib"}}"#,
+            r#"{"type":"test","event":"started","name":"alpha::alpha$tests::double::doubles_two"}"#,
+            r#"{"type":"test","event":"ok","name":"alpha::alpha$tests::double::doubles_two","exec_time":0.01}"#,
+            r#"{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"measured":0,"filtered_out":0,"exec_time":0.01,"nextest":{"crate":"alpha","test_binary":"alpha","kind":"lib"}}"#,
+        ]
+        .join("\n")
+    }
+
+    /// A passing selected run interleaved with a filtered ignored lifecycle.
+    pub(super) fn matching_run_with_filtered_ignored() -> String {
+        [
+            r#"{"type":"suite","event":"started","test_count":3,"nextest":{"crate":"alpha","test_binary":"alpha","kind":"lib"}}"#,
+            r#"{"type":"test","event":"started","name":"alpha::alpha$tests::isolated::child"}"#,
+            r#"{"type":"suite","event":"ok","passed":0,"failed":0,"ignored":1,"measured":0,"filtered_out":2,"exec_time":0.0,"nextest":{"crate":"alpha","test_binary":"alpha","kind":"lib"}}"#,
+            r#"{"type":"suite","event":"started","test_count":3,"nextest":{"crate":"alpha","test_binary":"alpha","kind":"lib"}}"#,
+            r#"{"type":"test","event":"started","name":"alpha::alpha$tests::isolated::child"}"#,
+            r#"{"type":"test","event":"started","name":"alpha::alpha$tests::double::doubles_two"}"#,
+            r#"{"type":"test","event":"started","name":"alpha::alpha$proptests::double::holds"}"#,
+            r#"{"type":"test","event":"ignored","name":"alpha::alpha$tests::isolated::child"}"#,
+            r#"{"type":"test","event":"ok","name":"alpha::alpha$tests::double::doubles_two","exec_time":0.01}"#,
+            r#"{"type":"test","event":"ok","name":"alpha::alpha$proptests::double::holds","exec_time":0.02}"#,
+            r#"{"type":"suite","event":"ok","passed":2,"failed":0,"ignored":1,"measured":0,"filtered_out":0,"exec_time":0.03,"nextest":{"crate":"alpha","test_binary":"alpha","kind":"lib"}}"#,
+        ]
+        .join("\n")
+    }
+
+    /// A passing selected run containing noise from another binary.
+    pub(super) fn matching_run_with_foreign_filtered_ignored() -> String {
+        matching_run().replacen(
+            r#"{"type":"test","event":"started","name":"alpha::alpha$tests::double::doubles_two"}"#,
+            concat!(
+                r#"{"type":"test","event":"started","name":"beta::beta$tests::isolated::child"}"#,
+                "\n",
+                r#"{"type":"test","event":"started","name":"alpha::alpha$tests::double::doubles_two"}"#,
+            ),
+            1,
+        )
     }
 
     /// A complete pinned result stream with one selected test failure.
@@ -1341,13 +1431,16 @@ mod tests {
         }
     }
 
-    mod verified_run {
+    pub(in crate::adapters::nextest) mod verified_run {
         use super::super::{
             EXPERIMENTAL_RESULT_ENABLED, EXPERIMENTAL_RESULT_ENVIRONMENT, Error, verified_run,
             verified_run_with,
         };
         use super::{
-            Replay, context, failing_run, matching_list, matching_run, result, skipped_run, task,
+            Replay, context, failing_run, matching_list, matching_list_with_filtered_ignored,
+            matching_list_with_foreign_filtered_ignored, matching_run,
+            matching_run_with_filtered_ignored, matching_run_with_foreign_filtered_ignored,
+            matching_unit_list, matching_unit_run, result, skipped_run, task, unit_task,
         };
         use crate::contracts::selection;
         use crate::model::contract::TestId;
@@ -1359,7 +1452,49 @@ mod tests {
             CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
             Error as ProcessError, Executor, StdoutCapture, default_execute_cancellable,
         };
-        use core::num::NonZeroU8;
+        use core::num::{NonZeroU8, NonZeroU32};
+
+        /// Exercises every exact runner scenario in either stable order.
+        pub(in crate::adapters::nextest) fn scenario_matrix(reverse: bool) -> usize {
+            let mut scenarios: [fn(); 28] = [
+                passes_when_the_selection_round_trips_and_the_run_succeeds,
+                passes_a_unit_only_task,
+                passes_with_inventory_proven_filtered_ignored_result_events,
+                refuses_filtered_ignored_events_without_the_ignored_flag,
+                refuses_filtered_ignored_events_with_other_mismatch_reasons,
+                refuses_filtered_ignored_events_from_another_binary,
+                ignores_filtered_ignored_inventory_from_another_binary,
+                requests_the_pinned_structured_result_boundary,
+                fails_the_task_when_a_required_test_is_skipped,
+                fails_the_task_when_the_runner_result_is_unparseable,
+                fails_the_task_when_successful_exit_disagrees_with_failed_results,
+                fails_the_task_when_the_runner_result_is_truncated,
+                cancels_before_starting_the_list_child,
+                cancels_after_listing_without_starting_the_run_child,
+                lists_before_running,
+                passes_the_default_filter_override_to_both_children,
+                selects_the_workspace_for_both_children,
+                gives_every_child_the_owned_target_directory,
+                fails_the_task_when_the_runner_reports_no_selected_test,
+                fails_the_task_when_a_selected_test_fails,
+                refuses_a_selection_that_does_not_round_trip,
+                refuses_when_the_list_step_fails,
+                never_runs_tests_when_the_list_step_fails,
+                refuses_a_foreign_task_scope,
+                retains_a_run_child_failure,
+                retains_a_selection_rendering_failure,
+                withholds_an_admitted_list_cancelled_after_constructive_reap,
+                withholds_an_admitted_run_cancelled_after_constructive_reap,
+            ];
+            if reverse {
+                scenarios.reverse();
+            }
+            let count = scenarios.len();
+            for scenario in scenarios {
+                scenario();
+            }
+            count
+        }
 
         /// A replay that requests cancellation after its first child.
         #[derive(Debug)]
@@ -1396,6 +1531,137 @@ mod tests {
 
             let state = verified_run(&executor, &context(), &task(), &Cancellation::new())
                 .expect("the task must run");
+
+            assert!(
+                matches!(state, TerminalState::Passed { .. }),
+                "unexpected state: {state:?}"
+            );
+        }
+
+        #[test]
+        fn passes_a_unit_only_task() {
+            let executor = Replay::new(vec![
+                Ok(result(&matching_unit_list(), Completion::Succeeded)),
+                Ok(result(&matching_unit_run(), Completion::Succeeded)),
+            ]);
+
+            let state = verified_run(&executor, &context(), &unit_task(), &Cancellation::new())
+                .expect("the unit-only task must run");
+
+            assert!(matches!(state, TerminalState::Passed { .. }));
+        }
+
+        #[test]
+        fn passes_with_inventory_proven_filtered_ignored_result_events() {
+            let executor = Replay::new(vec![
+                Ok(result(
+                    &matching_list_with_filtered_ignored(),
+                    Completion::Succeeded,
+                )),
+                Ok(result(
+                    &matching_run_with_filtered_ignored(),
+                    Completion::Succeeded,
+                )),
+            ]);
+
+            let state = verified_run(&executor, &context(), &task(), &Cancellation::new())
+                .expect("the task must run");
+
+            assert!(
+                matches!(state, TerminalState::Passed { .. }),
+                "unexpected state: {state:?}"
+            );
+        }
+
+        #[test]
+        fn refuses_filtered_ignored_events_without_the_ignored_flag() {
+            let list = matching_list_with_filtered_ignored().replace(
+                r#""tests::isolated::child":{"ignored":true"#,
+                r#""tests::isolated::child":{"ignored":false"#,
+            );
+            let executor = Replay::new(vec![
+                Ok(result(&list, Completion::Succeeded)),
+                Ok(result(
+                    &matching_run_with_filtered_ignored(),
+                    Completion::Succeeded,
+                )),
+            ]);
+
+            let state = verified_run(&executor, &context(), &task(), &Cancellation::new())
+                .expect("the observed unproven noise must become a task failure");
+
+            assert!(matches!(
+                state,
+                TerminalState::Failed {
+                    failure: TaskFailure::RunnerFailure { .. },
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn refuses_filtered_ignored_events_with_other_mismatch_reasons() {
+            for reason in ["expression", "default-filter"] {
+                let list = matching_list_with_filtered_ignored()
+                    .replace(r#""reason":"ignored""#, &format!(r#""reason":"{reason}""#));
+                let executor = Replay::new(vec![
+                    Ok(result(&list, Completion::Succeeded)),
+                    Ok(result(
+                        &matching_run_with_filtered_ignored(),
+                        Completion::Succeeded,
+                    )),
+                ]);
+
+                let state = verified_run(&executor, &context(), &task(), &Cancellation::new())
+                    .expect("the observed unproven noise must become a task failure");
+
+                assert!(matches!(
+                    state,
+                    TerminalState::Failed {
+                        failure: TaskFailure::RunnerFailure { .. },
+                        ..
+                    }
+                ));
+            }
+        }
+
+        #[test]
+        fn refuses_filtered_ignored_events_from_another_binary() {
+            let executor = Replay::new(vec![
+                Ok(result(
+                    &matching_list_with_foreign_filtered_ignored(),
+                    Completion::Succeeded,
+                )),
+                Ok(result(
+                    &matching_run_with_foreign_filtered_ignored(),
+                    Completion::Succeeded,
+                )),
+            ]);
+
+            let state = verified_run(&executor, &context(), &task(), &Cancellation::new())
+                .expect("the observed foreign noise must become a task failure");
+
+            assert!(matches!(
+                state,
+                TerminalState::Failed {
+                    failure: TaskFailure::RunnerFailure { .. },
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn ignores_filtered_ignored_inventory_from_another_binary() {
+            let executor = Replay::new(vec![
+                Ok(result(
+                    &matching_list_with_foreign_filtered_ignored(),
+                    Completion::Succeeded,
+                )),
+                Ok(result(&matching_run(), Completion::Succeeded)),
+            ]);
+
+            let state = verified_run(&executor, &context(), &task(), &Cancellation::new())
+                .expect("unselected foreign inventory must not affect an exact run");
 
             assert!(
                 matches!(state, TerminalState::Passed { .. }),
@@ -1444,7 +1710,9 @@ mod tests {
             assert!(matches!(
                 state,
                 TerminalState::Failed {
-                    failure: TaskFailure::SkippedRequiredTests { .. },
+                    failure: TaskFailure::SkippedRequiredTests {
+                        count: NonZeroU32::MIN
+                    },
                     ..
                 }
             ));
@@ -1897,7 +2165,15 @@ mod tests {
 #[cfg(test)]
 /// Nextest argument projection property tests, grouped by contract function.
 mod proptests {
-    use super::run_arguments;
+    use super::tests::{
+        Replay, context, matching_list_with_filtered_ignored,
+        matching_list_with_foreign_filtered_ignored, matching_run,
+        matching_run_with_filtered_ignored, result, task,
+        verified_run::scenario_matrix as unit_scenario_matrix,
+    };
+    use super::{run_arguments, verified_run};
+    use crate::model::task::{TaskFailure, TerminalState};
+    use crate::process::{Cancellation, Completion};
     use proptest::prelude::*;
 
     mod run_arguments {
@@ -1913,6 +2189,83 @@ mod proptests {
                     arguments.iter().filter(|argument| *argument == "--workspace").count(),
                     1
                 );
+            }
+        }
+    }
+
+    mod verified_run {
+        use super::*;
+        use core::ops::Range;
+        use proptest::test_runner::Config;
+
+        const PROVENANCE_CASES: Range<u8> = u8::MIN..5;
+
+        proptest! {
+            #![proptest_config(Config::with_cases(2))]
+
+            #[test]
+            fn preserves_every_exact_scenario_in_generated_order(reverse in any::<bool>()) {
+                prop_assert_eq!(unit_scenario_matrix(reverse), 28);
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn admits_only_inventory_proven_filtered_ignored_noise(
+                provenance in PROVENANCE_CASES,
+            ) {
+                let mut list = matching_list_with_filtered_ignored();
+                let mut run = matching_run_with_filtered_ignored();
+                match provenance {
+                    0 => {}
+                    1 => {
+                        list = list.replace(
+                            r#""tests::isolated::child":{"ignored":true"#,
+                            r#""tests::isolated::child":{"ignored":false"#,
+                        );
+                    }
+                    2 => {
+                        list = list.replace(
+                            r#""reason":"ignored""#,
+                            r#""reason":"expression""#,
+                        );
+                    }
+                    3 => {
+                        list = list.replace(
+                            r#""reason":"ignored""#,
+                            r#""reason":"default-filter""#,
+                        );
+                    }
+                    _ => {
+                        list = matching_list_with_foreign_filtered_ignored();
+                        run = matching_run();
+                    }
+                }
+                let executor = Replay::new(vec![
+                    Ok(result(&list, Completion::Succeeded)),
+                    Ok(result(&run, Completion::Succeeded)),
+                ]);
+
+                let state = verified_run(
+                    &executor,
+                    &context(),
+                    &task(),
+                    &Cancellation::new(),
+                )?;
+
+                if provenance == 0 || provenance == 4 {
+                    let passed = matches!(state, TerminalState::Passed { .. });
+                    prop_assert!(passed);
+                } else {
+                    let refused = matches!(
+                        state,
+                        TerminalState::Failed {
+                            failure: TaskFailure::RunnerFailure { .. },
+                            ..
+                        }
+                    );
+                    prop_assert!(refused);
+                }
             }
         }
     }
