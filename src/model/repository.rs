@@ -338,7 +338,60 @@ pub struct RepositoryPath {
     tail: Vec<PathSegment>,
 }
 
+/// One closed invocation artifact whose canonical path is total by construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InvocationArtifactPath {
+    /// The complete initial cargo-mutants listing.
+    InitialMutationListing,
+    /// The complete global cargo-mutants proof listing.
+    GlobalMutationListing,
+    /// One target-specific cargo-mutants proof listing.
+    TargetMutationListing(u64),
+    /// One task's complete cargo-mutants outcome document.
+    MutationOutcome(Digest),
+}
+
 impl RepositoryPath {
+    /// Constructs one closed invocation artifact without reparsing text that
+    /// the type itself renders.
+    #[inline]
+    #[must_use]
+    pub(crate) fn invocation_artifact(artifact: InvocationArtifactPath) -> Self {
+        let segment = |text: String| PathSegment(text);
+        let (head, tail) = match artifact {
+            InvocationArtifactPath::InitialMutationListing => (
+                segment("mutation".to_owned()),
+                vec![
+                    segment("listings".to_owned()),
+                    segment("initial.json".to_owned()),
+                ],
+            ),
+            InvocationArtifactPath::GlobalMutationListing => (
+                segment("mutation".to_owned()),
+                vec![
+                    segment("listings".to_owned()),
+                    segment("global.json".to_owned()),
+                ],
+            ),
+            InvocationArtifactPath::TargetMutationListing(index) => (
+                segment("mutation".to_owned()),
+                vec![
+                    segment("listings".to_owned()),
+                    segment(format!("target-{index}.json")),
+                ],
+            ),
+            InvocationArtifactPath::MutationOutcome(digest) => (
+                segment(format!("task-{digest}")),
+                vec![
+                    segment("output".to_owned()),
+                    segment("mutants.out".to_owned()),
+                    segment("outcomes.json".to_owned()),
+                ],
+            ),
+        };
+        Self { head, tail }
+    }
+
     /// Parses a separator-joined relative path.
     ///
     /// # Errors
@@ -1892,6 +1945,45 @@ mod tests {
         }
     }
 
+    /// Contracts owned by `RepositoryPath`.
+    mod repository_path {
+        /// The `RepositoryPath::invocation_artifact` contract.
+        mod invocation_artifact {
+            use crate::model::digest::Digest;
+            use crate::model::repository::{InvocationArtifactPath, RepositoryPath};
+
+            #[test]
+            fn renders_every_closed_invocation_artifact() {
+                let digest = Digest::of_bytes(b"task");
+                let cases = [
+                    (
+                        InvocationArtifactPath::InitialMutationListing,
+                        "mutation/listings/initial.json".to_owned(),
+                    ),
+                    (
+                        InvocationArtifactPath::GlobalMutationListing,
+                        "mutation/listings/global.json".to_owned(),
+                    ),
+                    (
+                        InvocationArtifactPath::TargetMutationListing(7),
+                        "mutation/listings/target-7.json".to_owned(),
+                    ),
+                    (
+                        InvocationArtifactPath::MutationOutcome(digest),
+                        format!("task-{digest}/output/mutants.out/outcomes.json"),
+                    ),
+                ];
+
+                for (artifact, expected) in cases {
+                    assert_eq!(
+                        RepositoryPath::invocation_artifact(artifact).to_string(),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+
     /// The `RepositoryPath::starts_with` contract.
     mod repository_path_starts_with {
         use crate::model::repository::RepositoryPath;
@@ -2767,6 +2859,52 @@ mod proptests {
                 let prefix = RepositoryPath::parse(&head.join("/"))
                     .expect("a canonical prefix must parse");
                 prop_assert!(full.starts_with(&prefix));
+            }
+        }
+    }
+
+    /// Contracts owned by `RepositoryPath`.
+    mod repository_path {
+        /// The `RepositoryPath::invocation_artifact` contract.
+        mod invocation_artifact {
+            use crate::model::digest::Digest;
+            use crate::model::repository::{InvocationArtifactPath, RepositoryPath};
+            use proptest::prelude::{any, prop_assert_eq, proptest};
+
+            proptest! {
+                #[test]
+                fn renders_every_generated_index_and_task_digest(
+                    index in any::<u64>(),
+                    seed in any::<u128>(),
+                ) {
+                    let seed_text = seed.to_string();
+                    let digest = Digest::of_bytes(seed_text.as_bytes());
+
+                    prop_assert_eq!(
+                        RepositoryPath::invocation_artifact(
+                            InvocationArtifactPath::InitialMutationListing
+                        ).to_string(),
+                        "mutation/listings/initial.json",
+                    );
+                    prop_assert_eq!(
+                        RepositoryPath::invocation_artifact(
+                            InvocationArtifactPath::GlobalMutationListing
+                        ).to_string(),
+                        "mutation/listings/global.json",
+                    );
+                    prop_assert_eq!(
+                        RepositoryPath::invocation_artifact(
+                            InvocationArtifactPath::TargetMutationListing(index)
+                        ).to_string(),
+                        format!("mutation/listings/target-{index}.json"),
+                    );
+                    prop_assert_eq!(
+                        RepositoryPath::invocation_artifact(
+                            InvocationArtifactPath::MutationOutcome(digest)
+                        ).to_string(),
+                        format!("task-{digest}/output/mutants.out/outcomes.json"),
+                    );
+                }
             }
         }
     }

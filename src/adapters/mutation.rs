@@ -19,13 +19,15 @@ use crate::git::blob::{self, TreeSources};
 use crate::model::contract::TestId;
 use crate::model::function::{FunctionKey, Identifier, PackageName, TargetFunction};
 use crate::model::mutation::MutationCandidate;
-use crate::model::repository::{AbsolutePath, BuildConfiguration, ObjectId, RepositoryPath};
+use crate::model::repository::{
+    AbsolutePath, BuildConfiguration, InvocationArtifactPath, ObjectId, RepositoryPath,
+};
 use crate::model::task::{
     Diagnostic, ExternalCommand, FailedExit, MutationApplicability, MutationEvidence,
     MutationFailure, MutationFailureKind, MutationFailures, Observation, SourceLocation,
     SourcePosition, Task, TaskFailure, TaskId, TaskOutcome, TaskScope, TerminalState, Withheld,
 };
-use crate::plan::{MutationPlan, task_root_name};
+use crate::plan::{MutationPlan, task_root_digest, task_root_name};
 #[cfg(test)]
 use crate::process::default_execute_artifact_cancellable;
 use crate::process::{
@@ -75,11 +77,27 @@ fn cargo_mutants_arguments(configuration: &BuildConfiguration) -> Vec<String> {
 /// The complete-output limit for each cargo-mutants listing.
 pub const LISTING_ARTIFACT_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
 
+/// The statically non-zero listing-artifact allowance.
+const LISTING_ARTIFACT_LIMIT: NonZeroU64 = {
+    let Some(limit) = NonZeroU64::new(LISTING_ARTIFACT_LIMIT_BYTES) else {
+        panic!("the listing artifact limit must be non-zero");
+    };
+    limit
+};
+
 /// The invocation-wide allowance shared by all mutation listings.
 pub const LISTING_AGGREGATE_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The complete-output limit for one mutation outcome document.
 const OUTCOME_ARTIFACT_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The statically non-zero outcome-document allowance.
+const OUTCOME_ARTIFACT_LIMIT: NonZeroU64 = {
+    let Some(limit) = NonZeroU64::new(OUTCOME_ARTIFACT_LIMIT_BYTES) else {
+        panic!("the outcome artifact limit must be non-zero");
+    };
+    limit
+};
 
 /// The environment variable that pins the proven stable toolchain.
 pub const TOOLCHAIN_VARIABLE: &str = "RUSTUP_TOOLCHAIN";
@@ -1783,49 +1801,21 @@ impl ExecutionInput<'_> {
     ///
     /// # Errors
     ///
-    /// Returns an error when the executor budget or retained listing
-    /// authority differs, or when the invocation root overlaps the
-    /// repository.
+    /// Returns an error when the invocation root overlaps the repository.
     #[inline]
     fn request(
         &self,
         executor: &ProcessArtifactExecutor,
         workspace: &AbsolutePath,
     ) -> Result<Option<GeneratedArtifactRequest>, Error> {
-        self.request_with(
-            executor,
-            workspace,
-            outcome_path(&format!(
-                "{}/output/mutants.out/outcomes.json",
-                task_root_name(self.task.id())
-            )),
-            outcome_limit(OUTCOME_ARTIFACT_LIMIT_BYTES),
-        )
-    }
-
-    /// Builds one request from independently proven artifact inputs.
-    fn request_with(
-        &self,
-        executor: &ProcessArtifactExecutor,
-        workspace: &AbsolutePath,
-        relative_result: Result<RepositoryPath, Error>,
-        limit_result: Result<NonZeroU64, Error>,
-    ) -> Result<Option<GeneratedArtifactRequest>, Error> {
-        let aggregate_limit = executor.aggregate_limit().get();
-        if aggregate_limit != LISTING_AGGREGATE_LIMIT_BYTES {
-            return Err(Error::ArtifactBudget {
-                expected: LISTING_AGGREGATE_LIMIT_BYTES,
-                found: aggregate_limit,
-            });
-        }
-        self.authority.require_executor(executor)?;
         let Some(regex) = self.selection.regex() else {
             return Ok(None);
         };
-        let relative = relative_result?;
-        let limit = limit_result?;
+        let relative = RepositoryPath::invocation_artifact(
+            InvocationArtifactPath::MutationOutcome(task_root_digest(self.task.id())),
+        );
         executor
-            .child_parent_generated_request_with(relative, limit, |output| {
+            .child_parent_generated_request_with(relative, OUTCOME_ARTIFACT_LIMIT, |output| {
                 execution_request(
                     self.task,
                     &self.selection.file,
@@ -2209,42 +2199,14 @@ pub(crate) enum ListingKind {
 
 impl ListingKind {
     /// Projects one closed kind into its canonical relative path.
-    fn relative(self) -> Result<RepositoryPath, Error> {
-        let path = match self {
-            Self::Initial => "mutation/listings/initial.json".to_owned(),
-            Self::Global => "mutation/listings/global.json".to_owned(),
-            Self::Target { index } => format!("mutation/listings/target-{index}.json"),
+    fn relative(self) -> RepositoryPath {
+        let artifact = match self {
+            Self::Initial => InvocationArtifactPath::InitialMutationListing,
+            Self::Global => InvocationArtifactPath::GlobalMutationListing,
+            Self::Target { index } => InvocationArtifactPath::TargetMutationListing(index),
         };
-        listing_path(&path)
+        RepositoryPath::invocation_artifact(artifact)
     }
-}
-
-/// Projects one listing path while retaining the exact model refusal.
-fn listing_path(path: &str) -> Result<RepositoryPath, Error> {
-    RepositoryPath::parse(path).map_err(|source| Error::ArtifactPath {
-        detail: source.to_string(),
-    })
-}
-
-/// Proves one configured listing limit is non-zero.
-fn listing_limit(value: u64) -> Result<NonZeroU64, Error> {
-    NonZeroU64::new(value).ok_or_else(|| Error::ArtifactPath {
-        detail: "the configured listing artifact limit is zero".to_owned(),
-    })
-}
-
-/// Projects one outcome path while retaining the exact model refusal.
-fn outcome_path(path: &str) -> Result<RepositoryPath, Error> {
-    RepositoryPath::parse(path).map_err(|source| Error::ArtifactPath {
-        detail: source.to_string(),
-    })
-}
-
-/// Proves one configured outcome limit is non-zero.
-fn outcome_limit(value: u64) -> Result<NonZeroU64, Error> {
-    NonZeroU64::new(value).ok_or_else(|| Error::ArtifactPath {
-        detail: "the configured outcome artifact limit is zero".to_owned(),
-    })
 }
 
 /// The private listing port implemented by the concrete production executor.
@@ -2697,24 +2659,6 @@ fn acquire(
     acquire_cancellable(executor, child, kind, &Cancellation::new())
 }
 
-/// Executes one listing from independently proven artifact inputs.
-#[cfg(test)]
-fn acquire_with(
-    executor: &dyn ListingExecutor,
-    child: ChildRequest,
-    artifact_result: Result<RepositoryPath, Error>,
-    limit_result: Result<NonZeroU64, Error>,
-) -> Result<Listing, Error> {
-    acquire_with_cancellation(
-        executor,
-        child,
-        ListingKind::Initial,
-        artifact_result,
-        limit_result,
-        &Cancellation::new(),
-    )
-}
-
 /// Executes and projects one exact listing request under cancellation.
 fn acquire_cancellable(
     executor: &dyn ListingExecutor,
@@ -2727,7 +2671,7 @@ fn acquire_cancellable(
         child,
         kind,
         kind.relative(),
-        listing_limit(LISTING_ARTIFACT_LIMIT_BYTES),
+        LISTING_ARTIFACT_LIMIT,
         cancellation,
     )
 }
@@ -2737,8 +2681,8 @@ fn acquire_with_cancellation(
     executor: &dyn ListingExecutor,
     child: ChildRequest,
     kind: ListingKind,
-    artifact_result: Result<RepositoryPath, Error>,
-    limit_result: Result<NonZeroU64, Error>,
+    artifact: RepositoryPath,
+    limit: NonZeroU64,
     cancellation: &Cancellation,
 ) -> Result<Listing, Error> {
     let aggregate_limit = executor.listing_aggregate_limit().get();
@@ -2748,8 +2692,6 @@ fn acquire_with_cancellation(
             found: aggregate_limit,
         });
     }
-    let artifact = artifact_result?;
-    let limit = limit_result?;
     let request = executor.listing_request(child, artifact, limit);
     let execution = executor
         .execute_listing_cancellable(&request, cancellation)
@@ -4264,34 +4206,6 @@ mod tests {
         }
 
         #[test]
-        fn refuses_invalid_listing_path_and_limit_projections() {
-            let executor = Fake::new(JSON);
-            let path = super::super::acquire_with(
-                &executor,
-                child(),
-                super::super::listing_path(""),
-                super::super::listing_limit(super::super::LISTING_ARTIFACT_LIMIT_BYTES),
-            )
-            .expect_err("an empty repository path must refuse");
-            let limit = super::super::acquire_with(
-                &executor,
-                child(),
-                super::super::listing_path("mutation/listings/test.json"),
-                super::super::listing_limit(0),
-            )
-            .expect_err("a zero artifact limit must refuse");
-
-            assert!(matches!(path, MutationError::ArtifactPath { .. }));
-            assert_eq!(
-                limit,
-                MutationError::ArtifactPath {
-                    detail: "the configured listing artifact limit is zero".to_owned(),
-                }
-            );
-            assert!(executor.requests.borrow().is_empty());
-        }
-
-        #[test]
         fn production_entry_refuses_the_wrong_aggregate_budget() {
             let found = super::super::LISTING_AGGREGATE_LIMIT_BYTES
                 .checked_sub(1)
@@ -5630,6 +5544,42 @@ mod tests {
             refuses_a_target_listing_from_another_workspace();
         }
 
+        pub(in crate::adapters::mutation) fn exercise_listing_refusals(reverse: bool) {
+            let mut cases: [fn(); 2] = [
+                production_entry_refuses_the_wrong_aggregate_budget,
+                refuses_malformed_initial_listing,
+            ];
+            if reverse {
+                cases.reverse();
+            }
+            for case in cases {
+                case();
+            }
+        }
+
+        fn refuses_malformed_initial_listing() {
+            let git = Captured;
+            let snapshot = TreeSources::new(&git, tree(), tree());
+            let executor = Fake::new("{");
+            let targets = vec![target("double_until")];
+
+            let error = super::super::acquire_selections_with(
+                &executor,
+                Path::new("/workspace"),
+                &targets,
+                &snapshot,
+                &super::configuration(),
+            )
+            .expect_err("the malformed initial listing must refuse");
+
+            assert!(matches!(
+                error,
+                MutationError::CompletedListing { failure }
+                    if failure.kind() == super::super::ListingKind::Initial
+                        && matches!(failure.source(), MutationError::Parse { .. })
+            ));
+        }
+
         #[test]
         fn stops_when_the_initial_candidate_claims_a_different_target_span() {
             let git = Captured;
@@ -6723,6 +6673,200 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    pub(in crate::adapters::mutation) mod mutation_runner {
+        pub(in crate::adapters::mutation) mod execute_with_cancellation {
+            use super::super::plan_mutation::{cargo_alias_workspace, mutation_plan_fixture_on};
+            use super::super::{artifact_executor, target};
+            use crate::adapters::mutation::{MutationRun, MutationRunner};
+            use crate::failure::FailureClass;
+            use crate::model::mutation::MutationCandidate;
+            use crate::model::repository::AbsolutePath;
+            use crate::model::task::{Diagnostic, MutationApplicability, TaskId, TerminalState};
+            use crate::process::{Cancellation, ProcessArtifactExecutor};
+            use core::num::NonZeroU64;
+            use std::fs;
+            use std::os::unix::fs::PermissionsExt as _;
+            use std::path::Path;
+            use tempfile::tempdir;
+
+            #[derive(Debug, Clone, Copy)]
+            enum ExecutionCase {
+                Empty,
+                Selected,
+                TopologyEqual,
+                TopologyInside,
+                TopologyContains,
+            }
+
+            fn executor_at(path: &Path) -> ProcessArtifactExecutor {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+                    .expect("the executor root mode must be private");
+                let root =
+                    AbsolutePath::parse(path.to_str().expect("the executor root must be UTF-8"))
+                        .expect("the executor root must be absolute");
+                ProcessArtifactExecutor::new(
+                    root,
+                    NonZeroU64::new(super::super::super::LISTING_AGGREGATE_LIMIT_BYTES)
+                        .expect("the aggregate limit must be non-zero"),
+                )
+                .expect("the executor root must bind")
+            }
+
+            fn assert_topology_refusal(
+                workspace: &Path,
+                executor: ProcessArtifactExecutor,
+                detail: &'static str,
+            ) {
+                let targets = vec![target("double_until")];
+                let plan = mutation_plan_fixture_on(&targets, &executor, workspace);
+                let run = MutationRunner::new(plan, executor)
+                    .expect("the pre-move constructor must retain execution topology")
+                    .execute_with_cancellation(&Cancellation::new())
+                    .expect("task refusals must remain ordinary outcomes");
+                let expected = Diagnostic::bounded(&format!(
+                    "mutation artifact topology is invalid: {detail}"
+                ));
+
+                assert_eq!(run.outcomes().len(), 2);
+                assert!(run.analyses().is_empty());
+                assert!(run.outcomes().iter().all(|outcome| matches!(
+                    &outcome.state,
+                    TerminalState::Refused {
+                        class: FailureClass::Internal,
+                        detail: found,
+                    } if found == &expected
+                )));
+            }
+
+            fn execute_for(target_name: &str) -> (MutationRun, Vec<TaskId>) {
+                let workspace = cargo_alias_workspace();
+                let (_owned, executor) =
+                    artifact_executor(super::super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+                let targets = vec![target(target_name)];
+                let plan = mutation_plan_fixture_on(&targets, &executor, workspace.path());
+                let expected_tasks = plan
+                    .plan()
+                    .tasks()
+                    .iter()
+                    .map(|task| task.id().clone())
+                    .collect();
+                let run = MutationRunner::new(plan, executor)
+                    .expect("the complete invocation authority must bind")
+                    .execute_with_cancellation(&Cancellation::new())
+                    .expect("the admitted run must complete");
+                (run, expected_tasks)
+            }
+
+            fn assert_task_ids(run: &MutationRun, expected: &[TaskId]) {
+                assert_eq!(
+                    run.outcomes()
+                        .iter()
+                        .map(|outcome| outcome.task.id())
+                        .collect::<Vec<_>>(),
+                    expected.iter().collect::<Vec<_>>()
+                );
+            }
+
+            fn exercise_empty() {
+                let (run, expected_tasks) = execute_for("untouched");
+
+                assert_eq!(run.outcomes().len(), 2);
+                assert_eq!(run.analyses().len(), 2);
+                assert_task_ids(&run, &expected_tasks);
+                assert!(run.outcomes().iter().all(|outcome| matches!(
+                    outcome.state,
+                    TerminalState::NotApplicable {
+                        reason: MutationApplicability::NoGeneratedMutants,
+                    }
+                )));
+            }
+
+            fn exercise_selected() {
+                let (run, expected_tasks) = execute_for("double_until");
+
+                assert_eq!(run.outcomes().len(), 2);
+                assert_eq!(run.analyses().len(), 2);
+                assert_task_ids(&run, &expected_tasks);
+                for outcome in run.outcomes() {
+                    assert!(matches!(outcome.state, TerminalState::Passed { .. }));
+                    if let TerminalState::Passed { observation } = &outcome.state {
+                        let evidence = observation
+                            .mutation_evidence()
+                            .expect("the passed task must retain mutation evidence");
+                        assert_eq!(evidence.caught().len(), 1);
+                        assert_eq!(
+                            evidence.caught().first().map(MutationCandidate::name),
+                            Some("alpha/src/lib.rs:2:5: replace double_until -> u64 with 0")
+                        );
+                        assert!(evidence.unviable().is_empty());
+                    }
+                }
+            }
+
+            fn exercise_case(case: ExecutionCase) {
+                match case {
+                    ExecutionCase::Empty => exercise_empty(),
+                    ExecutionCase::Selected => exercise_selected(),
+                    ExecutionCase::TopologyEqual => {
+                        let workspace = cargo_alias_workspace();
+                        let executor = executor_at(workspace.path());
+                        assert_topology_refusal(
+                            workspace.path(),
+                            executor,
+                            "the repository and invocation root are equal",
+                        );
+                    }
+                    ExecutionCase::TopologyInside => {
+                        let workspace = cargo_alias_workspace();
+                        let root = workspace.path().join("invocation");
+                        fs::create_dir_all(&root).expect("the nested invocation root must build");
+                        let executor = executor_at(&root);
+                        assert_topology_refusal(
+                            workspace.path(),
+                            executor,
+                            "the invocation root lies inside the repository",
+                        );
+                    }
+                    ExecutionCase::TopologyContains => {
+                        let owned = tempdir().expect("the containing root must build");
+                        let generated = cargo_alias_workspace();
+                        let workspace = owned.path().join("workspace");
+                        fs::rename(generated.path(), &workspace)
+                            .expect("the generated workspace must move below the root");
+                        let executor = executor_at(owned.path());
+                        assert_topology_refusal(
+                            &workspace,
+                            executor,
+                            "the invocation root contains the repository",
+                        );
+                    }
+                }
+            }
+
+            pub(in crate::adapters::mutation) fn exercise(reverse: bool) {
+                let mut cases = [
+                    ExecutionCase::Empty,
+                    ExecutionCase::Selected,
+                    ExecutionCase::TopologyEqual,
+                    ExecutionCase::TopologyInside,
+                    ExecutionCase::TopologyContains,
+                ];
+                if reverse {
+                    cases.reverse();
+                }
+                for case in cases {
+                    exercise_case(case);
+                }
+            }
+
+            #[test]
+            fn executes_only_under_one_complete_invocation_authority() {
+                exercise(false);
+            }
+        }
+    }
+
     pub(super) mod plan_mutation {
         use super::super::{
             AccountedOutcome, AccountedOutcomes, AccountedSummary, AnalysisEvidence, ClassReport,
@@ -6995,7 +7139,7 @@ mod tests {
         }
 
         #[cfg(unix)]
-        fn mutation_plan_fixture_on(
+        pub(super) fn mutation_plan_fixture_on(
             targets: &[TargetFunction],
             executor: &ProcessArtifactExecutor,
             workspace: &Path,
@@ -8512,43 +8656,6 @@ mod tests {
 
         #[cfg(unix)]
         #[test]
-        fn refuses_invalid_outcome_artifact_configuration() {
-            let targets = vec![target("double_until")];
-            let listing_workspace = cargo_alias_workspace();
-            let (_owned, executor) =
-                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
-            let plan = mutation_plan_fixture_on(&targets, &executor, listing_workspace.path());
-            let task = plan.plan().tasks().first().expect("the unit task");
-            let input = execution_input(&plan, task.id()).expect("the input must build");
-            let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
-            let path = input
-                .request_with(
-                    &executor,
-                    &workspace,
-                    super::super::outcome_path(""),
-                    super::super::outcome_limit(super::super::OUTCOME_ARTIFACT_LIMIT_BYTES),
-                )
-                .expect_err("an empty outcome path must refuse");
-            let limit = input
-                .request_with(
-                    &executor,
-                    &workspace,
-                    super::super::outcome_path("outcomes.json"),
-                    super::super::outcome_limit(0),
-                )
-                .expect_err("a zero outcome limit must refuse");
-
-            assert!(matches!(path, MutationError::ArtifactPath { .. }));
-            assert_eq!(
-                limit,
-                MutationError::ArtifactPath {
-                    detail: "the configured outcome artifact limit is zero".to_owned(),
-                }
-            );
-        }
-
-        #[cfg(unix)]
-        #[test]
         fn refuses_an_outcome_document_that_cannot_rewind() {
             let outcomes = br#"{"cargo_mutants_version":"27.1.0","caught":0,"end_time":"","missed":0,"outcomes":[],"start_time":"","success":0,"timeout":0,"total_mutants":0,"unviable":0}"#;
             let (mut writer, reader) =
@@ -9236,7 +9343,7 @@ mod tests {
         }
 
         #[cfg(unix)]
-        fn cargo_alias_workspace() -> TempDir {
+        pub(super) fn cargo_alias_workspace() -> TempDir {
             let workspace = tempdir().expect("the workspace root must build");
             fs::create_dir_all(workspace.path().join(".cargo"))
                 .expect("the Cargo configuration directory must build");
@@ -9425,77 +9532,6 @@ fn main() {
 
         #[cfg(unix)]
         #[test]
-        fn refuses_a_reopened_executor_for_proven_listings_before_minting() {
-            let workspace = cargo_alias_workspace();
-            fs::write(
-                workspace.path().join(".cargo/listing.json"),
-                super::ATTRIBUTION_JSON,
-            )
-            .expect("the attributed listing fixture must be writable");
-            let workspace_path = AbsolutePath::parse(
-                workspace
-                    .path()
-                    .to_str()
-                    .expect("the workspace path must be UTF-8"),
-            )
-            .expect("the workspace path must parse");
-            let (owned, proving_executor) =
-                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
-            let owned_path =
-                AbsolutePath::parse(owned.path().to_str().expect("the owned root must be UTF-8"))
-                    .expect("the owned root must parse");
-            let targets = vec![target("double_until"), target("untouched")];
-            let git = super::Captured;
-            let snapshot = TreeSources::new(&git, super::tree(), super::tree());
-            let selections = super::super::acquire_selections(
-                &proving_executor,
-                workspace.path(),
-                &targets,
-                &snapshot,
-                &super::configuration(),
-            )
-            .expect("the proving executor must acquire every listing");
-            let plan = plan_mutation(
-                &targets,
-                &contracts(&targets),
-                &mutation_versions(),
-                selections,
-                jobs(),
-                false,
-            )
-            .expect("the mutation plan must build");
-            let task = plan.plan().tasks().first().expect("the unit task");
-            let input = execution_input(&plan, task.id()).expect("the input must build");
-            let empty_task = plan.plan().tasks().get(2).expect("the empty unit task");
-            let empty_input =
-                execution_input(&plan, empty_task.id()).expect("the empty input must build");
-            let reopened = ProcessArtifactExecutor::new(
-                owned_path,
-                NonZeroU64::new(super::super::LISTING_AGGREGATE_LIMIT_BYTES)
-                    .expect("the aggregate limit is non-zero"),
-            )
-            .expect("the same physical root must reopen");
-            let expected_inventory = listing_root_inventory();
-            assert_eq!(root_inventory(owned.path()), expected_inventory);
-
-            let result = input.run_and_analyze(&reopened, &workspace_path, &Cancellation::new());
-            let empty_result =
-                empty_input.run_and_analyze(&reopened, &workspace_path, &Cancellation::new());
-
-            assert!(matches!(result, Err(MutationError::ArtifactPath { detail })
-                if detail == "mutation listing artifact mutation/listings/initial.json belongs to another executor instance"));
-            assert!(
-                matches!(empty_result, Err(MutationError::ArtifactPath { detail })
-                if detail == "mutation listing artifact mutation/listings/initial.json belongs to another executor instance")
-            );
-            assert_eq!(reopened.used_bytes(), 0);
-            assert_eq!(root_inventory(owned.path()), expected_inventory);
-            assert!(!owned.path().join(task_root_name(task.id())).exists());
-            assert!(!owned.path().join(task_root_name(empty_task.id())).exists());
-        }
-
-        #[cfg(unix)]
-        #[test]
         fn requires_the_executor_to_own_each_retained_listing_artifact() {
             type ReplaceArtifact = fn(&mut TargetSelections, OwnedArtifactPath);
 
@@ -9643,33 +9679,6 @@ fn main() {
             );
             assert_eq!(listing.candidates().len(), 1);
             assert!(analysis.passed());
-        }
-
-        #[test]
-        fn refuses_the_wrong_aggregate_before_minting_or_spawning() {
-            let targets = vec![target("double_until")];
-            let plan = mutation_plan_fixture(&targets);
-            let task = plan.plan().tasks().first().expect("the unit task");
-            let input = execution_input(&plan, task.id()).expect("the input must build");
-            let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
-            let (owned, executor) = super::artifact_executor(
-                super::super::LISTING_AGGREGATE_LIMIT_BYTES.wrapping_sub(1),
-            );
-
-            let result = input.run_and_analyze(&executor, &workspace, &Cancellation::new());
-
-            assert!(matches!(
-                result,
-                Err(MutationError::ArtifactBudget { expected, found })
-                    if expected == super::super::LISTING_AGGREGATE_LIMIT_BYTES
-                        && found == super::super::LISTING_AGGREGATE_LIMIT_BYTES - 1
-            ));
-            assert_eq!(
-                fs::read_dir(owned.path())
-                    .expect("the owned root must remain readable")
-                    .count(),
-                0
-            );
         }
 
         #[test]
@@ -10912,6 +10921,23 @@ fn main() {
 #[cfg(test)]
 /// Generated cargo-mutants listing contracts, grouped by public function.
 mod proptests {
+    #[cfg(unix)]
+    mod mutation_runner {
+        mod execute_with_cancellation {
+            use crate::adapters::mutation::tests::mutation_runner::execute_with_cancellation::exercise;
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(2))]
+
+                #[test]
+                fn preserves_every_execution_authority_in_every_order(reverse in any::<bool>()) {
+                    exercise(reverse);
+                }
+            }
+        }
+    }
+
     mod selection {
         mod global_proof {
             use crate::adapters::mutation::tests::selection::global_proof::exercise;
@@ -10991,7 +11017,10 @@ mod proptests {
 
     mod acquire_selections {
         use crate::adapters::mutation::tests::{
-            acquire_selections::exercise_workspace_and_empty_acquisition, execution_request_at,
+            acquire_selections::{
+                exercise_listing_refusals, exercise_workspace_and_empty_acquisition,
+            },
+            execution_request_at,
         };
         use proptest::prelude::*;
         use std::path::PathBuf;
@@ -11009,6 +11038,11 @@ mod proptests {
                 exercise_workspace_and_empty_acquisition();
 
                 prop_assert!(observed.is_ok());
+            }
+
+            #[test]
+            fn refuses_every_listing_boundary_in_every_order(reverse in any::<bool>()) {
+                exercise_listing_refusals(reverse);
             }
         }
     }

@@ -13750,7 +13750,9 @@ fn main() {
             STRUCT_LIBRARY, UNCOVERED_CHANGE, ZERO_INPUT_BODY, ZERO_INPUT_CHANGE,
             ZERO_INPUT_LIBRARY,
         };
+        use crate::adapters::mutation::ListingKind;
         use crate::cli::Mode;
+        use crate::evidence::ListingKindPresentation;
         use crate::failure::{ExitStatus, FailureClass};
         use crate::model::repository::{
             AbsolutePath, TargetTriple, ToolName, ToolVersions, Version,
@@ -13759,9 +13761,10 @@ fn main() {
         use crate::model::task::{Capture, JobLimit, Observation};
         use crate::pipeline::{
             Error, PrePlanCancellationCause, PrimaryFailureKind, Report, Request,
-            cargo_configuration_inputs, configuration_from, finalize_owned_result, owned_root,
-            prepare_cargo_lockfile, prepared_run_inputs, run_cancellable, run_with,
-            run_with_cancellation, run_with_cleanup, run_with_cleanup_and_root,
+            cargo_configuration_inputs, configuration_from, finalize_owned_result,
+            listing_presentation, owned_root, prepare_cargo_lockfile, prepared_run_inputs,
+            run_cancellable, run_with, run_with_cancellation, run_with_cleanup,
+            run_with_cleanup_and_root,
         };
         use crate::process::{
             CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
@@ -13787,6 +13790,26 @@ fn main() {
         #[test]
         fn covers_every_private_render_shape() {
             exercise_private_render_contract();
+        }
+
+        #[test]
+        fn preserves_every_listing_kind_presentation() {
+            exercise_listing_presentations(7);
+        }
+
+        pub(in crate::pipeline) fn exercise_listing_presentations(index: u64) {
+            assert_eq!(
+                listing_presentation(ListingKind::Initial),
+                ListingKindPresentation::Initial,
+            );
+            assert_eq!(
+                listing_presentation(ListingKind::Global),
+                ListingKindPresentation::Global,
+            );
+            assert_eq!(
+                listing_presentation(ListingKind::Target { index }),
+                ListingKindPresentation::Target { index },
+            );
         }
 
         pub(in crate::pipeline) fn exercise_private_render_contract() {
@@ -18157,8 +18180,8 @@ mod proptests {
             listing_failure_witness, mutation_request_with_jobs, run as stable_run,
         };
         use crate::pipeline::tests::{
-            property_function_runs, property_run, run::exercise_private_render_contract,
-            run::property_contract_scenario_matrix,
+            property_function_runs, property_run, run::exercise_listing_presentations,
+            run::exercise_private_render_contract, run::property_contract_scenario_matrix,
         };
         use crate::pipeline::{Error, Request, configuration_from, run, run_with_cleanup_and_root};
         use crate::process::{Cancellation, ProcessExecutor};
@@ -18386,6 +18409,11 @@ mod proptests {
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(1))]
+
+            #[test]
+            fn preserves_every_generated_listing_kind(index in any::<u64>()) {
+                exercise_listing_presentations(index);
+            }
 
             #[test]
             fn preserves_every_source_proven_private_stage(start in any::<usize>()) {
