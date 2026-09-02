@@ -1580,6 +1580,26 @@ impl MutationRunner {
         }
         plan.selections().require_executor(&executor)?;
         let workspace = plan.selections().workspace()?;
+        let owned = plan
+            .selections()
+            .source()
+            .attributed()
+            .listing()
+            .artifact()
+            .path()
+            .root();
+        let overlap = if &workspace == owned {
+            Some("the repository and invocation root are equal")
+        } else if owned.starts_with(&workspace) {
+            Some("the invocation root lies inside the repository")
+        } else if workspace.starts_with(owned) {
+            Some("the invocation root contains the repository")
+        } else {
+            None
+        };
+        if let Some(detail) = overlap {
+            return Err(Error::InvalidTopology { detail });
+        }
         Ok(Self {
             plan,
             executor,
@@ -1798,24 +1818,20 @@ impl ExecutionInput<'_> {
     }
 
     /// Builds the exact isolated child, or no child for an empty set.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the invocation root overlaps the repository.
     #[inline]
     fn request(
         &self,
         executor: &ProcessArtifactExecutor,
         workspace: &AbsolutePath,
-    ) -> Result<Option<GeneratedArtifactRequest>, Error> {
+    ) -> Option<GeneratedArtifactRequest> {
         let Some(regex) = self.selection.regex() else {
-            return Ok(None);
+            return None;
         };
         let relative = RepositoryPath::invocation_artifact(
             InvocationArtifactPath::MutationOutcome(task_root_digest(self.task.id())),
         );
-        executor
-            .child_parent_generated_request_with(relative, OUTCOME_ARTIFACT_LIMIT, |output| {
+        Some(
+            executor.child_parent_generated_request(relative, OUTCOME_ARTIFACT_LIMIT, |output| {
                 execution_request(
                     self.task,
                     &self.selection.file,
@@ -1825,8 +1841,8 @@ impl ExecutionInput<'_> {
                     workspace,
                     output.root(),
                 )
-            })
-            .map(Some)
+            }),
+        )
     }
 
     /// Executes the sealed request and retains its raw evidence.
@@ -1868,7 +1884,7 @@ impl ExecutionInput<'_> {
                 },
             ));
         }
-        let Some(request) = self.request(executor, workspace)? else {
+        let Some(request) = self.request(executor, workspace) else {
             return Ok(empty_execution(self.task.id(), cancellation));
         };
         let result = match execute(executor, request, cancellation)
@@ -2042,8 +2058,8 @@ fn execution_request(
     configuration: &BuildConfiguration,
     workspace: &AbsolutePath,
     owned: &AbsolutePath,
-) -> Result<ChildRequest, Error> {
-    let root = artifact_root(task, workspace, owned)?;
+) -> ChildRequest {
+    let root = PathBuf::from(owned.to_string()).join(task_root_name(task.id()));
     let target = root.join("target");
     let output = root.join("output");
     let nextest_configuration = nextest::isolated_configuration_path(Path::new(&owned.to_string()));
@@ -2070,7 +2086,7 @@ fn execution_request(
         "-E".to_owned(),
         filterset.to_owned(),
     ]);
-    Ok(ChildRequest {
+    ChildRequest {
         program: PROGRAM.to_owned(),
         arguments,
         directory: PathBuf::from(workspace.to_string()),
@@ -2081,28 +2097,7 @@ fn execution_request(
             environment
         },
         stdout_capture: StdoutCapture::Diagnostic,
-    })
-}
-
-/// Derives one task root after proving it is outside the repository.
-fn artifact_root(
-    task: &Task,
-    workspace: &AbsolutePath,
-    owned: &AbsolutePath,
-) -> Result<PathBuf, Error> {
-    let overlap = if workspace == owned {
-        Some("the repository and invocation root are equal")
-    } else if owned.starts_with(workspace) {
-        Some("the invocation root lies inside the repository")
-    } else if workspace.starts_with(owned) {
-        Some("the invocation root contains the repository")
-    } else {
-        None
-    };
-    if let Some(detail) = overlap {
-        return Err(Error::InvalidTopology { detail });
     }
-    Ok(PathBuf::from(owned.to_string()).join(task_root_name(task.id())))
 }
 
 /// Retains each candidate attributed to exactly one requested target.
@@ -5180,7 +5175,7 @@ mod tests {
         )
         .expect("the generated workspace must be absolute");
         let request = input
-            .request(&executor.executor, &workspace)?
+            .request(&executor.executor, &workspace)
             .expect("the exact candidate must execute");
         Ok(request.child().clone())
     }
@@ -6677,66 +6672,141 @@ mod tests {
     pub(in crate::adapters::mutation) mod mutation_runner {
         pub(in crate::adapters::mutation) mod execute_with_cancellation {
             use super::super::plan_mutation::{cargo_alias_workspace, mutation_plan_fixture_on};
-            use super::super::{artifact_executor, target};
-            use crate::adapters::mutation::{MutationRun, MutationRunner};
-            use crate::failure::FailureClass;
+            use super::super::{artifact_executor, execution_input, target};
+            use crate::adapters::mutation::{
+                Error as MutationError, ExecutionCancellation, GeneratedExecution, MutationRun,
+                MutationRunner,
+            };
             use crate::model::mutation::MutationCandidate;
             use crate::model::repository::AbsolutePath;
-            use crate::model::task::{Diagnostic, MutationApplicability, TaskId, TerminalState};
-            use crate::process::{Cancellation, ProcessArtifactExecutor};
-            use core::num::NonZeroU64;
-            use std::fs;
-            use std::os::unix::fs::PermissionsExt as _;
-            use std::path::Path;
-            use tempfile::tempdir;
+            use crate::model::task::{MutationApplicability, Observation, TaskId, TerminalState};
+            use crate::process::{
+                Cancellation, ChildExecution, ChildResult, Completion, Error as ProcessError,
+                GeneratedArtifactCancellation, GeneratedArtifactRequest, GeneratedArtifactResult,
+                ProcessArtifactExecutor,
+            };
 
             #[derive(Debug, Clone, Copy)]
             enum ExecutionCase {
                 Empty,
                 Selected,
-                TopologyEqual,
-                TopologyInside,
-                TopologyContains,
+                CancelledBeforeRequest,
+                CancelledGenerated,
+                ProcessFailure,
             }
 
-            fn executor_at(path: &Path) -> ProcessArtifactExecutor {
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-                    .expect("the executor root mode must be private");
-                let root =
-                    AbsolutePath::parse(path.to_str().expect("the executor root must be UTF-8"))
-                        .expect("the executor root must be absolute");
-                ProcessArtifactExecutor::new(
-                    root,
-                    NonZeroU64::new(super::super::super::LISTING_AGGREGATE_LIMIT_BYTES)
-                        .expect("the aggregate limit must be non-zero"),
+            #[expect(
+                clippy::unnecessary_wraps,
+                reason = "the witness must implement the fallible production execution boundary"
+            )]
+            fn cancel_generated(
+                executor: &ProcessArtifactExecutor,
+                request: GeneratedArtifactRequest,
+                cancellation: &Cancellation,
+            ) -> Result<
+                ChildExecution<GeneratedArtifactResult, GeneratedArtifactCancellation>,
+                ProcessError,
+            > {
+                cancellation.request();
+                let evidence = GeneratedArtifactCancellation::started_and_reaped(
+                    request,
+                    ChildResult {
+                        completion: Completion::Succeeded,
+                        observation: Observation::blank(),
+                    },
+                    None,
+                    0,
+                    executor.used_bytes(),
+                    cancellation,
                 )
-                .expect("the executor root must bind")
+                .expect("the generated cancellation must bind to its request");
+                Ok(ChildExecution::Cancelled(evidence))
             }
 
-            fn assert_topology_refusal(
-                workspace: &Path,
-                executor: ProcessArtifactExecutor,
-                detail: &'static str,
-            ) {
-                let targets = vec![target("double_until")];
-                let plan = mutation_plan_fixture_on(&targets, &executor, workspace);
-                let run = MutationRunner::new(plan, executor)
-                    .expect("the pre-move constructor must retain execution topology")
-                    .execute_with_cancellation(&Cancellation::new())
-                    .expect("task refusals must remain ordinary outcomes");
-                let expected = Diagnostic::bounded(&format!(
-                    "mutation artifact topology is invalid: {detail}"
-                ));
+            fn refuse_generated(
+                _executor: &ProcessArtifactExecutor,
+                _request: GeneratedArtifactRequest,
+                _cancellation: &Cancellation,
+            ) -> Result<
+                ChildExecution<GeneratedArtifactResult, GeneratedArtifactCancellation>,
+                ProcessError,
+            > {
+                Err(ProcessError::Spawn {
+                    command: "cargo mutants".to_owned(),
+                    detail: "injected refusal".to_owned(),
+                })
+            }
 
-                assert_eq!(run.outcomes().len(), 2);
-                assert!(run.analyses().is_empty());
-                assert!(run.outcomes().iter().all(|outcome| matches!(
-                    &outcome.state,
-                    TerminalState::Refused {
-                        class: FailureClass::Internal,
-                        detail: found,
-                    } if found == &expected
-                )));
+            fn exercise_cancellation(before_request: bool) {
+                let workspace = cargo_alias_workspace();
+                let workspace_path = AbsolutePath::parse(
+                    workspace
+                        .path()
+                        .to_str()
+                        .expect("the workspace path must be UTF-8"),
+                )
+                .expect("the workspace path must parse");
+                let (_owned, executor) =
+                    artifact_executor(super::super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+                let targets = vec![target("double_until")];
+                let plan = mutation_plan_fixture_on(&targets, &executor, workspace.path());
+                let task = plan.plan().tasks().first().expect("the unit task");
+                let input = execution_input(&plan, task.id()).expect("the input must build");
+                let cancellation = Cancellation::new();
+                if before_request {
+                    cancellation.request();
+                }
+                let execute: GeneratedExecution = cancel_generated;
+                let execution = input
+                    .run_with(&executor, &workspace_path, &cancellation, execute)
+                    .expect("cancellation must remain an execution state");
+                assert!(matches!(
+                    (before_request, execution),
+                    (
+                        true,
+                        ChildExecution::Cancelled(ExecutionCancellation::BeforeRequest {
+                            task: found,
+                        }),
+                    ) | (
+                        false,
+                        ChildExecution::Cancelled(ExecutionCancellation::Generated {
+                            task: found,
+                            ..
+                        }),
+                    ) if found == *task.id()
+                ));
+            }
+
+            fn exercise_process_failure() {
+                let workspace = cargo_alias_workspace();
+                let workspace_path = AbsolutePath::parse(
+                    workspace
+                        .path()
+                        .to_str()
+                        .expect("the workspace path must be UTF-8"),
+                )
+                .expect("the workspace path must parse");
+                let (_owned, executor) =
+                    artifact_executor(super::super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+                let targets = vec![target("double_until")];
+                let plan = mutation_plan_fixture_on(&targets, &executor, workspace.path());
+                let task = plan.plan().tasks().first().expect("the unit task");
+                let input = execution_input(&plan, task.id()).expect("the input must build");
+                let execute: GeneratedExecution = refuse_generated;
+
+                let error = input
+                    .run_with(&executor, &workspace_path, &Cancellation::new(), execute)
+                    .expect_err("the injected process refusal must remain typed");
+
+                assert_eq!(
+                    error,
+                    MutationError::Process {
+                        source: ProcessError::Spawn {
+                            command: "cargo mutants".to_owned(),
+                            detail: "injected refusal".to_owned(),
+                        },
+                    }
+                );
             }
 
             fn execute_for(target_name: &str) -> (MutationRun, Vec<TaskId>) {
@@ -6808,39 +6878,9 @@ mod tests {
                 match case {
                     ExecutionCase::Empty => exercise_empty(),
                     ExecutionCase::Selected => exercise_selected(),
-                    ExecutionCase::TopologyEqual => {
-                        let workspace = cargo_alias_workspace();
-                        let executor = executor_at(workspace.path());
-                        assert_topology_refusal(
-                            workspace.path(),
-                            executor,
-                            "the repository and invocation root are equal",
-                        );
-                    }
-                    ExecutionCase::TopologyInside => {
-                        let workspace = cargo_alias_workspace();
-                        let root = workspace.path().join("invocation");
-                        fs::create_dir_all(&root).expect("the nested invocation root must build");
-                        let executor = executor_at(&root);
-                        assert_topology_refusal(
-                            workspace.path(),
-                            executor,
-                            "the invocation root lies inside the repository",
-                        );
-                    }
-                    ExecutionCase::TopologyContains => {
-                        let owned = tempdir().expect("the containing root must build");
-                        let generated = cargo_alias_workspace();
-                        let workspace = owned.path().join("workspace");
-                        fs::rename(generated.path(), &workspace)
-                            .expect("the generated workspace must move below the root");
-                        let executor = executor_at(owned.path());
-                        assert_topology_refusal(
-                            &workspace,
-                            executor,
-                            "the invocation root contains the repository",
-                        );
-                    }
+                    ExecutionCase::CancelledBeforeRequest => exercise_cancellation(true),
+                    ExecutionCase::CancelledGenerated => exercise_cancellation(false),
+                    ExecutionCase::ProcessFailure => exercise_process_failure(),
                 }
             }
 
@@ -6848,9 +6888,9 @@ mod tests {
                 let mut cases = [
                     ExecutionCase::Empty,
                     ExecutionCase::Selected,
-                    ExecutionCase::TopologyEqual,
-                    ExecutionCase::TopologyInside,
-                    ExecutionCase::TopologyContains,
+                    ExecutionCase::CancelledBeforeRequest,
+                    ExecutionCase::CancelledGenerated,
+                    ExecutionCase::ProcessFailure,
                 ];
                 if reverse {
                     cases.reverse();
@@ -6862,6 +6902,223 @@ mod tests {
 
             #[test]
             fn executes_only_under_one_complete_invocation_authority() {
+                exercise(false);
+            }
+        }
+
+        pub(in crate::adapters::mutation) mod new {
+            use super::super::plan_mutation::{
+                ListingBoundary, cargo_alias_workspace, drift_listing_directory, jobs,
+                mutation_selections_fixture_on,
+            };
+            use super::super::{
+                MutationError, TargetSelections, artifact_executor, contracts, mutation_versions,
+                target,
+            };
+            use crate::adapters::mutation::MutationRunner;
+            use crate::model::function::TargetFunction;
+            use crate::model::repository::AbsolutePath;
+            use crate::plan::{MutationPlan, plan_mutation};
+            use crate::process::ProcessArtifactExecutor;
+            use core::num::NonZeroU64;
+
+            #[derive(Debug, Clone, Copy)]
+            enum AdmissionCase {
+                WrongBudget,
+                ForeignExecutor,
+                WorkspaceDrift,
+                Topology(TopologyRelationship),
+            }
+
+            #[derive(Debug, Clone, Copy)]
+            enum TopologyRelationship {
+                Equal,
+                Inside,
+                Contains,
+                Disjoint,
+            }
+
+            fn plan(targets: &[TargetFunction], selections: TargetSelections) -> MutationPlan {
+                plan_mutation(
+                    targets,
+                    &contracts(targets),
+                    &mutation_versions(),
+                    selections,
+                    jobs(),
+                    false,
+                )
+                .expect("the listing evidence must remain structurally plannable")
+            }
+
+            fn assert_admission(
+                plan: MutationPlan,
+                executor: ProcessArtifactExecutor,
+                expected_error: Option<MutationError>,
+            ) {
+                let result = MutationRunner::new(plan, executor);
+                match expected_error {
+                    Some(error) => {
+                        assert_eq!(
+                            result.expect_err("the invalid invocation must refuse"),
+                            error
+                        );
+                    }
+                    None => {
+                        let _runner = result.expect("a disjoint valid invocation must be admitted");
+                    }
+                }
+            }
+
+            fn exercise_budget() {
+                let targets = vec![target("double_until")];
+                let listing_workspace = cargo_alias_workspace();
+                let (owned, proving_executor) =
+                    artifact_executor(super::super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+                let selections = mutation_selections_fixture_on(
+                    &targets,
+                    &proving_executor,
+                    listing_workspace.path(),
+                );
+                let root = AbsolutePath::parse(
+                    owned.path().to_str().expect("the owned root must be UTF-8"),
+                )
+                .expect("the owned root must parse");
+                let found = super::super::super::LISTING_AGGREGATE_LIMIT_BYTES - 1;
+                let split = ProcessArtifactExecutor::new(
+                    root,
+                    NonZeroU64::new(found).expect("the split limit must be non-zero"),
+                )
+                .expect("the physical root must reopen independently");
+                assert_admission(
+                    plan(&targets, selections),
+                    split,
+                    Some(MutationError::ArtifactBudget {
+                        expected: super::super::super::LISTING_AGGREGATE_LIMIT_BYTES,
+                        found,
+                    }),
+                );
+            }
+
+            fn exercise_executor() {
+                let targets = vec![target("double_until")];
+                let listing_workspace = cargo_alias_workspace();
+                let (owned, proving_executor) =
+                    artifact_executor(super::super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+                let selections = mutation_selections_fixture_on(
+                    &targets,
+                    &proving_executor,
+                    listing_workspace.path(),
+                );
+                let root = AbsolutePath::parse(
+                    owned.path().to_str().expect("the owned root must be UTF-8"),
+                )
+                .expect("the owned root must parse");
+                let reopened = ProcessArtifactExecutor::new(
+                    root,
+                    NonZeroU64::new(super::super::super::LISTING_AGGREGATE_LIMIT_BYTES)
+                        .expect("the aggregate limit must be non-zero"),
+                )
+                .expect("the physical root must reopen independently");
+                assert_admission(
+                    plan(&targets, selections),
+                    reopened,
+                    Some(MutationError::ArtifactPath {
+                        detail: "mutation listing artifact mutation/listings/initial.json belongs to another executor instance".to_owned(),
+                    }),
+                );
+            }
+
+            fn exercise_workspace() {
+                let targets = vec![target("double_until")];
+                let listing_workspace = cargo_alias_workspace();
+                let foreign_workspace = cargo_alias_workspace();
+                let (_owned, executor) =
+                    artifact_executor(super::super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+                let mut selections =
+                    mutation_selections_fixture_on(&targets, &executor, listing_workspace.path());
+                drift_listing_directory(
+                    &mut selections,
+                    ListingBoundary::Global,
+                    foreign_workspace.path(),
+                );
+                let expected_error = selections
+                    .workspace()
+                    .expect_err("different listing repositories must refuse");
+                assert_admission(plan(&targets, selections), executor, Some(expected_error));
+            }
+
+            fn exercise_topology(relationship: TopologyRelationship) {
+                let targets = vec![target("double_until")];
+                let listing_workspace = cargo_alias_workspace();
+                let (owned, executor) =
+                    artifact_executor(super::super::super::LISTING_AGGREGATE_LIMIT_BYTES);
+                let mut selections =
+                    mutation_selections_fixture_on(&targets, &executor, listing_workspace.path());
+                let (workspace, detail) = match relationship {
+                    TopologyRelationship::Equal => (
+                        owned.path().to_path_buf(),
+                        Some("the repository and invocation root are equal"),
+                    ),
+                    TopologyRelationship::Inside => (
+                        owned
+                            .path()
+                            .parent()
+                            .expect("the owned root must have a parent")
+                            .to_path_buf(),
+                        Some("the invocation root lies inside the repository"),
+                    ),
+                    TopologyRelationship::Contains => (
+                        owned.path().join("workspace"),
+                        Some("the invocation root contains the repository"),
+                    ),
+                    TopologyRelationship::Disjoint => {
+                        (listing_workspace.path().to_path_buf(), None)
+                    }
+                };
+                if detail.is_some() {
+                    for boundary in [
+                        ListingBoundary::Initial,
+                        ListingBoundary::Global,
+                        ListingBoundary::Target,
+                    ] {
+                        drift_listing_directory(&mut selections, boundary, &workspace);
+                    }
+                }
+                let expected_error = detail.map(|found_detail| MutationError::InvalidTopology {
+                    detail: found_detail,
+                });
+                assert_admission(plan(&targets, selections), executor, expected_error);
+            }
+
+            fn exercise_case(case: AdmissionCase) {
+                match case {
+                    AdmissionCase::WrongBudget => exercise_budget(),
+                    AdmissionCase::ForeignExecutor => exercise_executor(),
+                    AdmissionCase::WorkspaceDrift => exercise_workspace(),
+                    AdmissionCase::Topology(relationship) => exercise_topology(relationship),
+                }
+            }
+
+            pub(in crate::adapters::mutation) fn exercise(reverse: bool) {
+                let mut cases = [
+                    AdmissionCase::WrongBudget,
+                    AdmissionCase::ForeignExecutor,
+                    AdmissionCase::WorkspaceDrift,
+                    AdmissionCase::Topology(TopologyRelationship::Equal),
+                    AdmissionCase::Topology(TopologyRelationship::Inside),
+                    AdmissionCase::Topology(TopologyRelationship::Contains),
+                    AdmissionCase::Topology(TopologyRelationship::Disjoint),
+                ];
+                if reverse {
+                    cases.reverse();
+                }
+                for case in cases {
+                    exercise_case(case);
+                }
+            }
+
+            #[test]
+            fn admits_only_one_complete_invocation_authority() {
                 exercise(false);
             }
         }
@@ -6973,13 +7230,13 @@ mod tests {
         }
 
         #[derive(Debug, Clone, Copy)]
-        enum ListingBoundary {
+        pub(super) enum ListingBoundary {
             Initial,
             Global,
             Target,
         }
 
-        fn drift_listing_directory(
+        pub(super) fn drift_listing_directory(
             selections: &mut TargetSelections,
             boundary: ListingBoundary,
             directory: &Path,
@@ -7031,7 +7288,7 @@ mod tests {
             }
         }
 
-        fn jobs() -> JobLimit {
+        pub(super) fn jobs() -> JobLimit {
             JobLimit::new(NonZeroUsize::new(2).expect("two is non-zero"))
                 .expect("the job limit must build")
         }
@@ -7168,7 +7425,7 @@ mod tests {
         }
 
         #[cfg(unix)]
-        fn mutation_selections_fixture_on(
+        pub(super) fn mutation_selections_fixture_on(
             targets: &[TargetFunction],
             executor: &ProcessArtifactExecutor,
             workspace: &Path,
@@ -8692,7 +8949,6 @@ mod tests {
 
             let request = input
                 .request(&executor, &workspace)
-                .expect("the topology must be valid")
                 .expect("the selected task must run");
 
             let root = format!("{owned_path}/{}", task_root_name(task.id()));
@@ -8770,7 +9026,6 @@ mod tests {
 
             let request = input
                 .request(&executor, &workspace)
-                .expect("the topology must be valid")
                 .expect("the selected task must run");
 
             let root = format!("{owned_path}/{}", task_root_name(task.id()));
@@ -10505,7 +10760,6 @@ fn main() {
                     execution_input(&plan, task.id())
                         .expect("the input")
                         .request(&executor, &workspace)
-                        .expect("the topology")
                         .expect("the child")
                 })
                 .collect::<Vec<_>>();
@@ -10589,52 +10843,6 @@ fn main() {
                 ),
                 "unexpected execution result: {result:?}"
             );
-        }
-
-        #[cfg(unix)]
-        #[test]
-        fn refuses_every_overlapping_artifact_topology() {
-            let targets = vec![target("double_until")];
-            let listing_workspace = cargo_alias_workspace();
-            let (owned, executor) =
-                super::artifact_executor(super::super::LISTING_AGGREGATE_LIMIT_BYTES);
-            let plan = mutation_plan_fixture_on(&targets, &executor, listing_workspace.path());
-            let task = plan.plan().tasks().first().expect("the unit task");
-            let input = execution_input(&plan, task.id()).expect("the input must build");
-            let owned_path =
-                AbsolutePath::parse(owned.path().to_str().expect("the owned root must be UTF-8"))
-                    .expect("the owned root must parse");
-            let parent = AbsolutePath::parse(
-                owned
-                    .path()
-                    .parent()
-                    .expect("the owned root must have a parent")
-                    .to_str()
-                    .expect("the parent path must be UTF-8"),
-            )
-            .expect("the parent path must parse");
-            let nested = AbsolutePath::parse(
-                owned
-                    .path()
-                    .join("workspace")
-                    .to_str()
-                    .expect("the nested path must be UTF-8"),
-            )
-            .expect("the nested path must parse");
-            let cases = [
-                (owned_path, "the repository and invocation root are equal"),
-                (parent, "the invocation root lies inside the repository"),
-                (nested, "the invocation root contains the repository"),
-            ];
-
-            for (workspace, detail) in cases {
-                let result = input.request(&executor, &workspace);
-
-                assert!(
-                    matches!(result, Err(MutationError::InvalidTopology { detail: found })
-                    if found == detail)
-                );
-            }
         }
 
         #[test]
@@ -10932,6 +11140,20 @@ mod proptests {
 
                 #[test]
                 fn preserves_every_execution_authority_in_every_order(reverse in any::<bool>()) {
+                    exercise(reverse);
+                }
+            }
+        }
+
+        mod new {
+            use crate::adapters::mutation::tests::mutation_runner::new::exercise;
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(2))]
+
+                #[test]
+                fn admits_every_case_in_every_generated_order(reverse in any::<bool>()) {
                     exercise(reverse);
                 }
             }

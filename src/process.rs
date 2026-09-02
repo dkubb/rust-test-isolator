@@ -4390,21 +4390,21 @@ impl ProcessArtifactExecutor {
 
     /// Binds a child-created final parent before constructing its child.
     #[inline]
-    pub(crate) fn child_parent_generated_request_with<BuildError>(
+    pub(crate) fn child_parent_generated_request(
         &self,
         output: RepositoryPath,
         limit: NonZeroU64,
-        build_child: impl FnOnce(&OwnedArtifactPath) -> Result<ChildRequest, BuildError>,
-    ) -> Result<GeneratedArtifactRequest, BuildError> {
+        build_child: impl FnOnce(&OwnedArtifactPath) -> ChildRequest,
+    ) -> GeneratedArtifactRequest {
         let bound_output = self.root.bind(output);
-        let child = build_child(&bound_output)?;
-        Ok(GeneratedArtifactRequest {
+        let child = build_child(&bound_output);
+        GeneratedArtifactRequest {
             child,
             output: bound_output,
             limit,
             parent: GeneratedParent::ChildCreated,
             token: Arc::new(GeneratedRequestToken::new()),
-        })
+        }
     }
 
     /// Streams one artifact under the invocation's cancellation authority.
@@ -9776,6 +9776,54 @@ mod tests {
 
     #[cfg(unix)]
     mod process_artifact_executor {
+        mod child_parent_generated_request {
+            use super::super::request;
+            use crate::model::repository::{AbsolutePath, RepositoryPath};
+            use crate::process::{GeneratedParent, ProcessArtifactExecutor};
+            use core::cell::RefCell;
+            use core::num::NonZeroU64;
+            use std::fs;
+            use std::os::unix::fs::PermissionsExt as _;
+
+            #[test]
+            fn binds_the_exact_output_before_building_its_child() {
+                let directory = tempfile::tempdir().expect("the owned root must exist");
+                fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                    .expect("the owned root must be owner-only");
+                let root = AbsolutePath::parse(
+                    directory
+                        .path()
+                        .to_str()
+                        .expect("the owned root path must be UTF-8"),
+                )
+                .expect("the owned root must parse");
+                let executor = ProcessArtifactExecutor::new(
+                    root,
+                    NonZeroU64::new(64).expect("the aggregate limit must be non-zero"),
+                )
+                .expect("the artifact executor must open");
+                let relative = RepositoryPath::parse("parent/outcomes.json")
+                    .expect("the generated path must parse");
+                let observed = RefCell::new(None);
+
+                let generated = executor.child_parent_generated_request(
+                    relative.clone(),
+                    NonZeroU64::new(32).expect("the local limit must be non-zero"),
+                    |output| {
+                        observed.replace(Some(output.clone()));
+                        request("cargo", &["mutants"])
+                    },
+                );
+
+                let observed_output = observed.into_inner();
+                assert_eq!(observed_output.as_ref(), Some(generated.output()));
+                assert_eq!(generated.output().relative(), &relative);
+                assert_eq!(generated.limit().get(), 32);
+                assert_eq!(generated.child().rendered(), "cargo mutants");
+                assert_eq!(generated.parent, GeneratedParent::ChildCreated);
+            }
+        }
+
         mod new {
             use crate::model::repository::AbsolutePath;
             use crate::process::{ArtifactCause, Errno, ProcessArtifactExecutor};
@@ -9876,22 +9924,20 @@ mod tests {
                 let limit = NonZeroU64::new(128).expect("the artifact limit must be non-zero");
                 let executor = ProcessArtifactExecutor::new(child_root, limit)
                     .expect("the configured artifact root must reopen");
-                let generated = executor
-                    .child_parent_generated_request_with(output, limit, |_output| {
-                        Ok::<_, ()>(ChildRequest {
-                            program: "sh".to_owned(),
-                            arguments: vec![
-                                "-c".to_owned(),
-                                "mkdir -m 700 prepared/generated; umask 077; printf data > \
+                let generated = executor.child_parent_generated_request(output, limit, |_output| {
+                    ChildRequest {
+                        program: "sh".to_owned(),
+                        arguments: vec![
+                            "-c".to_owned(),
+                            "mkdir -m 700 prepared/generated; umask 077; printf data > \
                                  prepared/generated/outcomes.json"
-                                    .to_owned(),
-                            ],
-                            directory: child_directory,
-                            environment: Vec::new(),
-                            stdout_capture: StdoutCapture::Diagnostic,
-                        })
-                    })
-                    .expect("the generated child must build");
+                                .to_owned(),
+                        ],
+                        directory: child_directory,
+                        environment: Vec::new(),
+                        stdout_capture: StdoutCapture::Diagnostic,
+                    }
+                });
 
                 let outcome = executor.execute_generated(generated);
 
@@ -9944,17 +9990,15 @@ mod tests {
                     fs::Permissions::from_mode(0o700),
                 )
                 .expect("the conflicting delegated parent must be owner-only");
-                let generated = executor
-                    .child_parent_generated_request_with(output, limit, |_output| {
-                        Ok::<_, ()>(ChildRequest {
-                            program: "true".to_owned(),
-                            arguments: Vec::new(),
-                            directory: child_directory,
-                            environment: Vec::new(),
-                            stdout_capture: StdoutCapture::Diagnostic,
-                        })
-                    })
-                    .expect("the generated child must build");
+                let generated = executor.child_parent_generated_request(output, limit, |_output| {
+                    ChildRequest {
+                        program: "true".to_owned(),
+                        arguments: Vec::new(),
+                        directory: child_directory,
+                        environment: Vec::new(),
+                        stdout_capture: StdoutCapture::Diagnostic,
+                    }
+                });
 
                 let outcome = executor.execute_generated(generated);
 
@@ -10323,13 +10367,11 @@ mod tests {
         ) -> GeneratedArtifactRequest {
             let mut child = request("sh", &["-c", script]);
             child.directory = directory.to_path_buf();
-            executor
-                .child_parent_generated_request_with(
-                    RepositoryPath::parse(output).expect("the generated path must parse"),
-                    limit(64),
-                    |_output| Ok::<_, ()>(child),
-                )
-                .expect("the infallible child must build")
+            executor.child_parent_generated_request(
+                RepositoryPath::parse(output).expect("the generated path must parse"),
+                limit(64),
+                |_output| child,
+            )
         }
 
         #[test]
@@ -17215,6 +17257,70 @@ mod proptests {
             clippy::expect_used,
             reason = "property setup must panic rather than discard an invalid filesystem fixture"
         )]
+        mod child_parent_generated_request {
+            use crate::model::repository::{AbsolutePath, RepositoryPath};
+            use crate::process::{ChildRequest, ProcessArtifactExecutor, StdoutCapture};
+            use core::cell::RefCell;
+            use core::num::NonZeroU64;
+            use proptest::prelude::*;
+            use std::fs;
+            use std::os::unix::fs::PermissionsExt as _;
+            use std::path::PathBuf;
+
+            proptest! {
+                #[test]
+                fn binds_every_generated_canonical_child_output(
+                    parent in "[a-z][a-z0-9]{0,7}",
+                    leaf in "[a-z][a-z0-9]{0,7}\\.json",
+                    limit in 1..=u64::from(u16::MAX),
+                ) {
+                    let directory = tempfile::tempdir().expect("the owned root must exist");
+                    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                        .expect("the owned root must be owner-only");
+                    let root = AbsolutePath::parse(
+                        directory
+                            .path()
+                            .to_str()
+                            .expect("the owned root path must be UTF-8"),
+                    )
+                    .expect("the owned root must parse");
+                    let executor = ProcessArtifactExecutor::new(
+                        root,
+                        NonZeroU64::new(limit).expect("the aggregate limit must be non-zero"),
+                    )
+                    .expect("the artifact executor must open");
+                    let relative = RepositoryPath::parse(&format!("{parent}/{leaf}"))
+                        .expect("the generated path must be canonical");
+                    let observed = RefCell::new(None);
+
+                    let generated = executor.child_parent_generated_request(
+                        relative.clone(),
+                        NonZeroU64::new(limit).expect("the local limit must be non-zero"),
+                        |output| {
+                            observed.replace(Some(output.clone()));
+                            ChildRequest {
+                                program: leaf.clone(),
+                                arguments: Vec::new(),
+                                directory: PathBuf::from("/workspace"),
+                                environment: Vec::new(),
+                                stdout_capture: StdoutCapture::Diagnostic,
+                            }
+                        },
+                    );
+
+                    let observed_output = observed.into_inner();
+                    prop_assert_eq!(observed_output.as_ref(), Some(generated.output()));
+                    prop_assert_eq!(generated.output().relative(), &relative);
+                    prop_assert_eq!(generated.limit().get(), limit);
+                    prop_assert_eq!(generated.child().program.as_str(), leaf.as_str());
+                }
+            }
+        }
+
+        #[expect(
+            clippy::expect_used,
+            reason = "property setup must panic rather than discard an invalid filesystem fixture"
+        )]
         mod new {
             use crate::model::repository::AbsolutePath;
             use crate::process::{ArtifactCause, Errno, ProcessArtifactExecutor};
@@ -17333,9 +17439,11 @@ mod proptests {
                     let executor = ProcessArtifactExecutor::new(child_root, limit)
                         .expect("the configured artifact root must reopen");
                     let expected = payload.clone();
-                    let generated = executor
-                        .child_parent_generated_request_with(output, limit, |_output| {
-                            Ok::<_, ()>(ChildRequest {
+                    let generated = executor.child_parent_generated_request(
+                        output,
+                        limit,
+                        |_output| {
+                            ChildRequest {
                                 program: "sh".to_owned(),
                                 arguments: vec![
                                     "-c".to_owned(),
@@ -17350,9 +17458,9 @@ mod proptests {
                                 directory: child_directory,
                                 environment: Vec::new(),
                                 stdout_capture: StdoutCapture::Diagnostic,
-                            })
-                        })
-                        .expect("the generated child must build");
+                            }
+                        },
+                    );
 
                     let outcome = executor.execute_generated(generated);
 
