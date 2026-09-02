@@ -857,6 +857,7 @@ pub struct Listing {
     candidates: Vec<Candidate>,
     completed: Arc<ArtifactResult>,
     kind: ListingKind,
+    reported_names: Vec<String>,
     request: ArtifactRequest,
 }
 
@@ -913,6 +914,7 @@ impl PartialEq for Listing {
         self.artifact == other.artifact
             && self.candidates == other.candidates
             && self.kind == other.kind
+            && self.reported_names == other.reported_names
             && self.request == other.request
             && self.result() == other.result()
     }
@@ -2421,7 +2423,7 @@ fn prove_selection_with_cancellation(
         .iter()
         .map(|candidate| (candidate.name(), candidate))
         .collect::<BTreeMap<_, _>>();
-    if projected.len() != proof.candidates().len() || intended != projected {
+    if proof.reported_names.len() != intended.len() || intended != projected {
         let (kind, request, result) = proof.refusal_parts();
         let source = Error::Projection {
             intended: Box::new(attributed),
@@ -2511,79 +2513,111 @@ fn prove_targets_with_cancellation(
     }
     let mut proven = Vec::with_capacity(targets.len());
     for (target_index, target) in (0..).zip(targets) {
-        let intended = source
-            .attributed()
-            .candidates()
-            .filter(|(found, _candidate)| *found == target.key())
-            .map(|(_found, candidate)| (candidate.name(), candidate))
-            .collect::<BTreeMap<_, _>>();
-        let names = intended
-            .keys()
-            .map(|name| (*name).to_owned())
-            .collect::<Vec<_>>();
-        if names.is_empty() {
-            proven.push(TargetSelection {
-                file: target.id().file.clone(),
-                names,
-                proof: TargetProof::Empty,
-                target: target.key().clone(),
-            });
-            continue;
-        }
-        let name_refs = names.iter().map(String::as_str).collect::<Vec<_>>();
-        let regex = render_exact_regex(&name_refs);
-        let mut arguments = cargo_mutants_arguments(configuration);
-        arguments.extend([
-            "--package".to_owned(),
-            target.key().target.package.text().to_owned(),
-            "--list".to_owned(),
-            "--json".to_owned(),
-            "--file".to_owned(),
-            target.id().file.to_string(),
-            "--re".to_owned(),
-            regex.clone(),
-        ]);
-        let child = ChildRequest {
-            program: "cargo".to_owned(),
-            arguments,
-            directory: directory.to_path_buf(),
-            environment: Vec::new(),
-            stdout_capture: StdoutCapture::Diagnostic,
-        };
-        let listing_kind = ListingKind::Target {
-            index: target_index,
-        };
-        let proof = acquire_cancellable(executor, child, listing_kind, cancellation)?;
-        let projected = proof
-            .candidates()
-            .iter()
-            .map(|candidate| (candidate.name(), candidate))
-            .collect::<BTreeMap<_, _>>();
-        if projected.len() != proof.candidates().len() || intended != projected {
-            let (kind, request, result) = proof.refusal_parts();
-            let cause = Error::TargetProjection {
-                intended: names.into_boxed_slice(),
-                proof: Box::new(proof),
-                target: Box::new(target.key().clone()),
-            };
-            return Err(Error::CompletedListing {
-                failure: CompletedListingRefusal::new(kind, request, result, cause),
-            });
-        }
-        proven.push(TargetSelection {
-            file: target.id().file.clone(),
-            names,
-            proof: TargetProof::Exact {
-                listing: Box::new(proof),
-                regex,
-            },
-            target: target.key().clone(),
-        });
+        proven.push(prove_target_with_cancellation(
+            executor,
+            directory,
+            &source,
+            target,
+            target_index,
+            configuration,
+            cancellation,
+        )?);
     }
     Ok(TargetSelections {
         source,
         targets: proven,
         configuration: configuration.clone(),
+    })
+}
+
+/// Proves one requested target's exact externally reported candidate set.
+fn prove_target_with_cancellation(
+    executor: &dyn ListingExecutor,
+    directory: &Path,
+    source: &Selection,
+    target: &TargetFunction,
+    target_index: u64,
+    configuration: &BuildConfiguration,
+    cancellation: &Cancellation,
+) -> Result<TargetSelection, Error> {
+    if matches!(source.proof, SelectionProof::Empty) {
+        return Ok(TargetSelection {
+            file: target.id().file.clone(),
+            names: Vec::new(),
+            proof: TargetProof::Empty,
+            target: target.key().clone(),
+        });
+    }
+    let intended = source
+        .attributed()
+        .candidates()
+        .filter(|(found, _candidate)| *found == target.key())
+        .map(|(_found, candidate)| (candidate.name(), candidate))
+        .collect::<BTreeMap<_, _>>();
+    let names = intended
+        .keys()
+        .map(|name| (*name).to_owned())
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        return Ok(TargetSelection {
+            file: target.id().file.clone(),
+            names,
+            proof: TargetProof::Empty,
+            target: target.key().clone(),
+        });
+    }
+    let name_refs = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let regex = render_exact_regex(&name_refs);
+    let mut arguments = cargo_mutants_arguments(configuration);
+    arguments.extend([
+        "--package".to_owned(),
+        target.key().target.package.text().to_owned(),
+        "--list".to_owned(),
+        "--json".to_owned(),
+        "--file".to_owned(),
+        target.id().file.to_string(),
+        "--re".to_owned(),
+        regex.clone(),
+    ]);
+    let child = ChildRequest {
+        program: "cargo".to_owned(),
+        arguments,
+        directory: directory.to_path_buf(),
+        environment: Vec::new(),
+        stdout_capture: StdoutCapture::Diagnostic,
+    };
+    let proof = acquire_cancellable(
+        executor,
+        child,
+        ListingKind::Target {
+            index: target_index,
+        },
+        cancellation,
+    )?;
+    let projected = proof
+        .candidates()
+        .iter()
+        .map(|candidate| (candidate.name(), candidate))
+        .collect::<BTreeMap<_, _>>();
+    if proof.reported_names.len() != intended.len() || intended != projected {
+        let (kind, request, result) = proof.refusal_parts();
+        let cause = Error::TargetProjection {
+            intended: names.into_boxed_slice(),
+            proof: Box::new(proof),
+            target: Box::new(target.key().clone()),
+        };
+        return Err(Error::CompletedListing {
+            failure: CompletedListingRefusal::new(kind, request, result, cause),
+        });
+    }
+    Ok(TargetSelection {
+        file: target.id().file.clone(),
+        names,
+        proof: TargetProof::Exact {
+            listing: Box::new(proof),
+            regex,
+        },
+        target: target.key().clone(),
     })
 }
 
@@ -2703,8 +2737,8 @@ fn acquire_with_cancellation(
             failure: CompletedListingRefusal::new(kind, request, result, source),
         });
     }
-    let candidates = match parse_reader(result.stdout().reader()) {
-        Ok(candidates) => candidates,
+    let parsed = match parse_reader(result.stdout().reader()) {
+        Ok(parsed) => parsed,
         Err(source) => {
             return Err(Error::CompletedListing {
                 failure: CompletedListingRefusal::new(kind, request, result, source),
@@ -2716,9 +2750,10 @@ fn acquire_with_cancellation(
             path: request.stdout().clone(),
             total_bytes: result.stdout().total_bytes(),
         },
-        candidates,
+        candidates: parsed.candidates,
         completed: Arc::clone(&result),
         kind,
+        reported_names: parsed.reported_names,
         request,
     })
 }
@@ -2731,21 +2766,39 @@ fn acquire_with_cancellation(
 /// any candidate violates the validated source model.
 #[inline]
 pub fn parse(json: &str) -> Result<Vec<Candidate>, Error> {
-    parse_reader(json.as_bytes())
+    parse_reader(json.as_bytes()).map(|parsed| parsed.candidates)
+}
+
+/// Every reported name plus the function-attributed candidate subset.
+struct ParsedListing {
+    candidates: Vec<Candidate>,
+    reported_names: Vec<String>,
 }
 
 /// Parses one listing from its complete retained reader capability.
-fn parse_reader(reader: impl Read) -> Result<Vec<Candidate>, Error> {
-    serde_json::from_reader::<_, Vec<RawListedCandidate>>(reader)
-        .map_err(|source| Error::Parse {
-            detail: source.to_string(),
-        })?
+fn parse_reader(reader: impl Read) -> Result<ParsedListing, Error> {
+    let listed =
+        serde_json::from_reader::<_, Vec<RawListedCandidate>>(reader).map_err(|source| {
+            Error::Parse {
+                detail: source.to_string(),
+            }
+        })?;
+    let reported_names = listed
+        .iter()
+        .map(RawListedCandidate::name)
+        .map(str::to_owned)
+        .collect();
+    let candidates = listed
         .into_iter()
-        .filter_map(|listed| match listed {
+        .filter_map(|entry| match entry {
             RawListedCandidate::Attributed(raw) => Some(Candidate::try_from(raw)),
             RawListedCandidate::NonFunction(_raw) => None,
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ParsedListing {
+        candidates,
+        reported_names,
+    })
 }
 
 /// One closed cargo-mutants 27.1.0 outcome state.
@@ -3303,6 +3356,16 @@ enum RawProcessStatus {
 enum RawListedCandidate {
     Attributed(RawCandidate),
     NonFunction(RawNonFunctionCandidate),
+}
+
+impl RawListedCandidate {
+    /// The exact external candidate name, regardless of attribution shape.
+    fn name(&self) -> &str {
+        match self {
+            Self::Attributed(raw) => &raw.name,
+            Self::NonFunction(raw) => &raw.name,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -4198,7 +4261,7 @@ mod tests {
         clippy::panic,
         reason = "listing tests reject every unexpected completed-evidence variant"
     )]
-    mod list {
+    pub(in crate::adapters::mutation) mod list {
         use super::{Fake, JSON, MutationError, RefusingFake, list, retained_observation};
         use crate::failure::FailureClass;
         use crate::model::repository::AbsolutePath;
@@ -4208,6 +4271,7 @@ mod tests {
             ProcessArtifactExecutor, StdoutCapture,
         };
         use core::error::Error as _;
+        use core::iter::repeat_n;
         use core::num::{NonZeroU8, NonZeroU64};
         use std::env;
         use std::fs;
@@ -4265,8 +4329,7 @@ mod tests {
             assert_ne!(failure, changed_result);
         }
 
-        #[test]
-        fn listing_equality_compares_every_proven_projection() {
+        pub(in crate::adapters::mutation) fn exercise_listing_equality(suffix: &str) {
             let listing = super::listed();
             assert_eq!(listing, listing.clone());
             assert_ne!(listing, super::listed());
@@ -4279,9 +4342,13 @@ mod tests {
             changed_kind.kind = super::super::ListingKind::Global;
             assert_ne!(listing, changed_kind);
 
+            let mut changed_names = listing.clone();
+            changed_names.reported_names.push(suffix.to_owned());
+            assert_ne!(listing, changed_names);
+
             let mut changed_request = listing.clone();
             let mut child = listing.request().child().clone();
-            child.directory = PathBuf::from("/other-workspace");
+            child.directory = PathBuf::from(format!("/other-workspace/{suffix}"));
             changed_request.request = ArtifactRequest::new(
                 child,
                 listing.request().stdout().clone(),
@@ -4297,8 +4364,50 @@ mod tests {
             assert_ne!(listing, changed_result);
         }
 
+        pub(in crate::adapters::mutation) fn exercise_external_candidate_names(
+            name: &str,
+            copies: usize,
+            reverse: bool,
+        ) {
+            let mut entries: Vec<serde_json::Value> = serde_json::from_str(super::ATTRIBUTION_JSON)
+                .expect("the attributed fixture must parse");
+            let mut non_functions: Vec<serde_json::Value> =
+                serde_json::from_str(super::NON_FUNCTION_JSON)
+                    .expect("the non-function fixture must parse");
+            let mut non_function = non_functions
+                .pop()
+                .expect("one non-function fixture must exist");
+            *non_function
+                .get_mut("name")
+                .expect("the name field must exist") = serde_json::Value::String(name.to_owned());
+            entries.extend(repeat_n(non_function, copies));
+            let mut expected_names =
+                vec!["alpha/src/lib.rs:2:5: replace double_until -> u64 with 0".to_owned()];
+            expected_names.extend(repeat_n(name.to_owned(), copies));
+            if reverse {
+                entries.reverse();
+                expected_names.reverse();
+            }
+            let document = serde_json::to_string(&entries).expect("the listing must serialize");
+
+            let listing = super::list(&Fake::new(&document), PathBuf::from("/workspace").as_path())
+                .expect("the mixed external listing must complete");
+
+            assert_eq!(listing.candidates.len(), 1);
+            assert_eq!(listing.reported_names, expected_names);
+        }
+
+        #[test]
+        fn retains_the_exact_non_function_name() {
+            exercise_external_candidate_names("alpha/src/lib.rs:2:16: replace * with +", 1, false);
+        }
+
         #[test]
         fn production_entry_refuses_the_wrong_aggregate_budget() {
+            exercise_production_entry_refusal();
+        }
+
+        pub(in crate::adapters::mutation) fn exercise_production_entry_refusal() {
             let found = super::super::LISTING_AGGREGATE_LIMIT_BYTES
                 .checked_sub(1)
                 .expect("the wrong budget must remain non-zero");
@@ -4694,9 +4803,32 @@ mod tests {
         }
     }
 
+    mod listing {
+        mod partial_eq {
+            mod eq {
+                use crate::adapters::mutation::tests::list::exercise_listing_equality;
+
+                #[test]
+                fn compares_every_proven_projection() {
+                    exercise_listing_equality("another-name");
+                }
+            }
+        }
+    }
+
     mod parse {
         use super::{Candidate, JSON, MutationError, NON_FUNCTION_JSON, QUALIFIED_JSON, parse};
         use crate::model::task::SourcePosition;
+
+        #[test]
+        fn refuses_a_structurally_valid_candidate_with_an_invalid_position() {
+            let document = JSON.replace(r#""line":4"#, r#""line":0"#);
+
+            assert!(matches!(
+                parse(&document),
+                Err(MutationError::Candidate { .. })
+            ));
+        }
 
         #[test]
         fn validates_every_pinned_listing_field() {
@@ -5185,10 +5317,14 @@ mod tests {
 
     /// Builds one exact attributed fixture at the requested workspace.
     pub(super) fn attributed_on(directory: &Path) -> AttributedListing {
+        attributed_from_on(ATTRIBUTION_JSON, directory)
+    }
+
+    /// Attributes a supplied listing to the captured fixture source.
+    pub(super) fn attributed_from_on(document: &str, directory: &Path) -> AttributedListing {
         let git = Captured;
         let snapshot = TreeSources::new(&git, tree(), tree());
-        let listing =
-            list(&Fake::new(ATTRIBUTION_JSON), directory).expect("the exact listing must build");
+        let listing = list(&Fake::new(document), directory).expect("the exact listing must build");
         attribute(listing, from_ref(&target("double_until")), &snapshot)
             .expect("the exact candidate must attribute")
     }
@@ -5200,6 +5336,34 @@ mod tests {
             .and_then(|body| body.strip_suffix(']'))
             .expect("the listing fixture must be an array");
         format!("[{candidate},{candidate}]")
+    }
+
+    /// Gives two candidates distinct external names within the same function.
+    pub(super) fn two_named_listing() -> String {
+        let second_document = ATTRIBUTION_JSON.replace(":2:5:", ":2:6:");
+        let first = ATTRIBUTION_JSON
+            .strip_suffix(']')
+            .expect("the array must end");
+        let second = second_document
+            .strip_prefix('[')
+            .expect("the array must start");
+        format!("{first},{second}")
+    }
+
+    /// Preserves the external name while changing the structured candidate.
+    pub(super) fn same_name_different_candidate() -> String {
+        ATTRIBUTION_JSON.replace(r#""replacement":"0""#, r#""replacement":"1""#)
+    }
+
+    /// Combines the function and same-line non-function listing fixtures.
+    pub(super) fn mixed_listing() -> String {
+        let attributed = ATTRIBUTION_JSON
+            .strip_suffix(']')
+            .expect("the attributed fixture must be an array");
+        let non_function = NON_FUNCTION_JSON
+            .strip_prefix('[')
+            .expect("the non-function fixture must be an array");
+        format!("{attributed},{non_function}")
     }
 
     pub(super) fn empty_attributed() -> AttributedListing {
@@ -6328,14 +6492,41 @@ mod tests {
         }
     }
 
-    mod prove_selection {
+    pub(super) mod prove_selection {
         use super::{
             ATTRIBUTION_JSON, Fake, JSON, MutationError, RefusingFake, attributed,
-            completed_initial_source, empty_attributed, prove_selection,
+            completed_initial_source, empty_attributed, mixed_listing, prove_selection,
         };
         use crate::process::Error as ProcessError;
         use std::path::Path;
         use std::sync::Arc;
+
+        pub(in crate::adapters::mutation) fn exercise_external_name_truth_table(directory: &Path) {
+            let two = super::two_named_listing();
+            let duplicate = super::duplicate_listing(ATTRIBUTION_JSON);
+            let changed = super::same_name_different_candidate();
+            for (initial, proof) in [
+                (two.as_str(), duplicate.as_str()),
+                (ATTRIBUTION_JSON, changed.as_str()),
+            ] {
+                let result = prove_selection(
+                    &Fake::new(proof),
+                    directory,
+                    super::attributed_from_on(initial, directory),
+                );
+                assert!(matches!(
+                    result,
+                    Err(MutationError::CompletedListing { failure })
+                        if failure.kind() == super::super::ListingKind::Global
+                            && matches!(failure.source(), MutationError::Projection { .. })
+                ));
+            }
+        }
+
+        #[test]
+        fn refuses_duplicate_names_and_changed_candidates_with_matching_external_names() {
+            exercise_external_name_truth_table(Path::new("/workspace"));
+        }
 
         #[test]
         fn production_entry_refuses_the_wrong_aggregate_budget() {
@@ -6422,6 +6613,38 @@ mod tests {
         }
 
         #[test]
+        fn refuses_a_non_function_candidate_from_the_external_selection() {
+            let attributed = attributed();
+            let expected_names = attributed
+                .candidates()
+                .map(|(_target, candidate)| candidate.name().to_owned())
+                .collect::<Vec<_>>();
+
+            let error = prove_selection(
+                &Fake::new(&mixed_listing()),
+                Path::new("/workspace"),
+                attributed,
+            )
+            .expect_err("the complete external selection must refuse the extra candidate");
+
+            assert!(matches!(
+                error,
+                MutationError::CompletedListing { failure }
+                    if failure.kind() == super::super::ListingKind::Global
+                        && matches!(
+                            failure.source(),
+                            MutationError::Projection { intended, proof }
+                                if intended
+                                    .candidates()
+                                    .map(|(_target, candidate)| candidate.name())
+                                    .eq(expected_names.iter().map(String::as_str))
+                                    && proof.reported_names.len() == 2
+                                    && proof.candidates().len() == 1
+                        )
+            ));
+        }
+
+        #[test]
         fn proves_an_empty_global_selection_without_a_child() {
             let executor = Fake::new("[]");
             let attributed = empty_attributed();
@@ -6485,12 +6708,47 @@ mod tests {
     pub(super) mod prove_targets {
         use super::{
             ATTRIBUTION_JSON, Fake, JSON, MutationError, RefusingFake, attributed,
-            completed_initial_source, prove_targets, selection, target, tree,
+            completed_initial_source, mixed_listing, prove_targets, selection, target, tree,
         };
         use crate::adapters::mutation::{Selection, SelectionProof};
         use crate::process::Error as ProcessError;
+        use core::slice::from_ref;
         use std::path::Path;
         use std::sync::Arc;
+
+        pub(in crate::adapters::mutation) fn exercise_external_name_truth_table(directory: &Path) {
+            let two = super::two_named_listing();
+            let duplicate = super::duplicate_listing(ATTRIBUTION_JSON);
+            let changed = super::same_name_different_candidate();
+            for (initial, proof) in [
+                (two.as_str(), duplicate.as_str()),
+                (ATTRIBUTION_JSON, changed.as_str()),
+            ] {
+                let source = super::prove_selection(
+                    &Fake::new(initial),
+                    directory,
+                    super::attributed_from_on(initial, directory),
+                )
+                .expect("the exact global proof must pass");
+                let result = prove_targets(
+                    &Fake::new(proof),
+                    directory,
+                    source,
+                    &[target("double_until")],
+                );
+                assert!(matches!(
+                    result,
+                    Err(MutationError::CompletedListing { failure })
+                        if failure.kind() == super::super::ListingKind::Target { index: 0 }
+                            && matches!(failure.source(), MutationError::TargetProjection { .. })
+                ));
+            }
+        }
+
+        #[test]
+        fn refuses_duplicate_names_and_changed_candidates_with_matching_external_names() {
+            exercise_external_name_truth_table(Path::new("/workspace"));
+        }
 
         #[test]
         fn production_entry_refuses_the_wrong_aggregate_budget() {
@@ -6657,6 +6915,32 @@ mod tests {
                 Err(MutationError::CompletedListing { failure })
                     if failure.kind() == super::super::ListingKind::Target { index: 0 }
                         && matches!(failure.source(), MutationError::TargetProjection { .. })
+            ));
+        }
+
+        #[test]
+        fn refuses_a_non_function_candidate_from_the_target_selection() {
+            let requested = target("double_until");
+
+            let error = prove_targets(
+                &Fake::new(&mixed_listing()),
+                Path::new("/workspace"),
+                selection(),
+                from_ref(&requested),
+            )
+            .expect_err("the extra reported name must refuse the target proof");
+
+            assert!(matches!(
+                error,
+                MutationError::CompletedListing { failure }
+                    if matches!(
+                        failure.source(),
+                        MutationError::TargetProjection { intended, proof, target }
+                            if intended.len() == 1
+                                && proof.reported_names.len() == 2
+                                && proof.candidates().len() == 1
+                                && target.as_ref() == requested.key()
+                    )
             ));
         }
 
@@ -11334,6 +11618,50 @@ mod proptests {
         }
     }
 
+    mod list {
+        use crate::adapters::mutation::tests::list::{
+            exercise_external_candidate_names, exercise_production_entry_refusal,
+        };
+        use proptest::prelude::*;
+
+        const MIN_COPIES: usize = 1;
+        const MAX_COPIES: usize = 4;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(2))]
+
+            #[test]
+            fn retains_every_external_candidate_name(
+                name in ".{0,16}",
+                copies in MIN_COPIES..=MAX_COPIES,
+                reverse in any::<bool>(),
+            ) {
+                exercise_external_candidate_names(&name, copies, reverse);
+                exercise_production_entry_refusal();
+            }
+        }
+    }
+
+    mod listing {
+        mod partial_eq {
+            mod eq {
+                use crate::adapters::mutation::tests::list::exercise_listing_equality;
+                use proptest::prelude::*;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig::with_cases(2))]
+
+                    #[test]
+                    fn compares_every_generated_projection(
+                        suffix in "[a-z][a-z0-9]{0,15}"
+                    ) {
+                        exercise_listing_equality(&suffix);
+                    }
+                }
+            }
+        }
+    }
+
     mod acquire_selections {
         use crate::adapters::mutation::tests::{
             acquire_selections::{
@@ -11478,9 +11806,10 @@ mod proptests {
 
     mod prove_selection {
         use crate::adapters::mutation::prove_selection_with;
+        use crate::adapters::mutation::tests::prove_selection::exercise_external_name_truth_table;
         use crate::adapters::mutation::tests::{
             ATTRIBUTION_JSON, Fake, JSON, RefusingFake, attributed_on, configuration,
-            duplicate_listing, empty_attributed_on,
+            duplicate_listing, empty_attributed_on, mixed_listing,
         };
         use crate::process::Error as ProcessError;
         use proptest::prelude::*;
@@ -11498,10 +11827,13 @@ mod proptests {
                 segment in "[a-z][a-z0-9]{0,7}"
             ) {
                 let directory = workspace(&segment);
+                exercise_external_name_truth_table(&directory);
                 let duplicate = duplicate_listing(ATTRIBUTION_JSON);
+                let mixed = mixed_listing();
                 let cases = [
                     (ATTRIBUTION_JSON, true),
                     (duplicate.as_str(), false),
+                    (mixed.as_str(), false),
                     (JSON, false),
                 ];
 
@@ -11557,10 +11889,11 @@ mod proptests {
     }
 
     mod prove_targets {
+        use crate::adapters::mutation::tests::prove_targets::exercise_external_name_truth_table;
         use crate::adapters::mutation::tests::{
             ATTRIBUTION_JSON, Fake, JSON, RefusingFake, completed_global_source, configuration,
-            duplicate_listing, prove_targets::exercise_empty_global_proof_refusals, selection_on,
-            target,
+            duplicate_listing, mixed_listing, prove_targets::exercise_empty_global_proof_refusals,
+            selection_on, target,
         };
         use crate::adapters::mutation::{Error as MutationError, prove_targets_with};
         use crate::process::Error as ProcessError;
@@ -11581,13 +11914,16 @@ mod proptests {
             ) {
                 exercise_empty_global_proof_refusals();
                 let directory = workspace(&segment);
+                exercise_external_name_truth_table(&directory);
                 let duplicate = duplicate_listing(ATTRIBUTION_JSON);
+                let mixed = mixed_listing();
                 for relationship in [
                     "exact",
                     "empty",
                     "duplicate",
                     "unrequested",
                     "duplicate-proof",
+                    "non-function-proof",
                     "foreign-proof",
                 ] {
                     let selected = target("double_until");
@@ -11610,6 +11946,9 @@ mod proptests {
                         ),
                         "duplicate-proof" => {
                             (duplicate.as_str(), vec![selected], "projection")
+                        }
+                        "non-function-proof" => {
+                            (mixed.as_str(), vec![selected], "projection")
                         }
                         _ => (JSON, vec![selected], "projection"),
                     };
@@ -11702,7 +12041,7 @@ mod proptests {
     }
 
     mod parse {
-        use crate::adapters::mutation::parse;
+        use crate::adapters::mutation::{Error as MutationError, parse};
         use proptest::prelude::*;
 
         const MIN_LISTING_COUNT: usize = 1;
@@ -11711,6 +12050,19 @@ mod proptests {
         const NON_FUNCTION_CANDIDATE: &str = r#"{"diff":"patch","file":"alpha/src/lib.rs","function":null,"genre":"BinaryOperator","name":"alpha/src/lib.rs:2:16: replace * with +","package":"alpha","replacement":"+","span":{"start":{"line":2,"column":16},"end":{"line":2,"column":17}}}"#;
 
         proptest! {
+            #[test]
+            fn refuses_every_out_of_range_function_position(above_max in any::<bool>()) {
+                let line = if above_max { u64::from(u32::MAX) + 1 } else { 0 };
+                let document = FUNCTION_CANDIDATE
+                    .replace("%FUNCTION%", "method")
+                    .replace(r#""line":4"#, &format!(r#""line":{line}"#));
+
+                prop_assert!(
+                    matches!(parse(&document), Err(MutationError::Candidate { .. })),
+                    "out-of-range positions must fail candidate validation",
+                );
+            }
+
             #[test]
             fn projects_every_generated_function_name_to_its_item_identifier(
                 owner in "[A-Z][A-Za-z0-9]{0,15}",
