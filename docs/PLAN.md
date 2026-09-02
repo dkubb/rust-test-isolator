@@ -679,10 +679,12 @@ packages and two binaries in one package, proving that package-only projection
 is insufficient and the binary-qualified projection round-trips exactly.
 Default execution now also opts into cargo-nextest's pinned
 `libtest-json-plus` format `0.1`. Its bounded parser accounts for every intended
-test lifecycle and package/target/kind suite summary, accepts interleaving,
-and refuses malformed, missing, duplicate, unexpected, overflowing, negative,
-truncated, skipped, or exit-inconsistent results. Passing no longer follows
-from a zero process exit alone.
+test lifecycle and package/target/kind suite summary, accepts interleaving and
+repeated suite sessions, and admits outside-selection events only for exact
+relisted ignored mismatches that never execute. It refuses malformed, missing,
+duplicate, unexpected, executed-filtered, overflowing, negative, truncated,
+skipped-required, or exit-inconsistent results. Passing no longer follows from
+a zero process exit alone.
 Coverage now forwards the captured Cargo profile after cargo-llvm-cov's
 `nextest` subcommand as `--cargo-profile test`. A real pinned-tool witness
 proves both coverage classes on an ordinary package and prevents regression to

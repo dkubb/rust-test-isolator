@@ -735,15 +735,18 @@ Pass requires successful runner startup, the exact intended selected set, and
 all selected tests passing. The run requests cargo-nextest 0.9.122's
 `libtest-json-plus` result with `--message-format-version 0.1` and the exact
 `NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1` opt-in. Standard output uses the 16 MiB
-structured-capture boundary. The parser accepts interleaved suite execution
-but requires exactly one start and terminal event for every intended test,
-exactly one start and summary for every intended package/target/kind suite,
-and consistent test and suite totals. Malformed, unknown, missing, duplicate,
-unexpected, negative-duration, overflowing, or truncated results become an
-observed runner failure. A skipped required test becomes a typed verification
-failure. A successful process exit that reports a failed test is also a runner
-failure. Runner summaries therefore determine the verdict together with the
-process completion; an exit code alone can never produce a pass.
+structured-capture boundary. The parser accepts interleaved and repeated suite
+sessions but requires exactly one start and terminal event for every intended
+test and one summary for every suite session. A test outside the exact selected
+set is accepted only when the preceding exact relist proves that identity is an
+ignored mismatch and its events cannot represent execution. Suite counts must
+account separately for those proven filtered ignored tests and the selected
+results. Malformed, unknown, missing, duplicate, unexpected, executed-filtered,
+negative-duration, overflowing, or truncated results become an observed runner
+failure. A skipped required test becomes a typed verification failure. A
+successful process exit that reports a failed test is also a runner failure.
+Runner summaries therefore determine the verdict together with the process
+completion; an exit code alone can never produce a pass.
 
 ### 10.2. Coverage Adapter
 
