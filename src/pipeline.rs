@@ -2992,6 +2992,8 @@ fn before_report_listing_with(
         | mutation_adapter::Error::Parse { .. }
         | mutation_adapter::Error::Process { .. }
         | mutation_adapter::Error::Projection { .. }
+        | mutation_adapter::Error::ProjectionArtifact { .. }
+        | mutation_adapter::Error::ProjectionInput { .. }
         | mutation_adapter::Error::Source { .. }
         | mutation_adapter::Error::SourceRead { .. }
         | mutation_adapter::Error::Target { .. }
@@ -10317,6 +10319,7 @@ mod tests {
         use crate::process::{
             Cancellation, ChildExecution, ChildRequest, ChildResult, Completion,
             ProcessArtifactExecutor, StdoutCapture, materialize_cancellation_poison,
+            wait_for_process_identity,
         };
         use crate::scheduler::RunnerFailure;
         use core::num::{NonZeroU64, NonZeroUsize};
@@ -10843,6 +10846,85 @@ fn main() {
             });
         }
 
+        /// Retains completed-listing provenance when presentation cannot bind its path.
+        pub(in crate::pipeline) fn exercise_completed_listing_path_refusal(
+            target_index: u64,
+            payload: &str,
+        ) {
+            let (owned, executor) = executor(LISTING_AGGREGATE_LIMIT_BYTES);
+            let artifact_request = executor.request(
+                ChildRequest {
+                    program: "printf".to_owned(),
+                    arguments: vec!["%s".to_owned(), payload.to_owned()],
+                    directory: owned.path().to_path_buf(),
+                    environment: Vec::new(),
+                    stdout_capture: StdoutCapture::Diagnostic,
+                },
+                RepositoryPath::parse("completed-listing-outputs.json")
+                    .expect("the completed listing path must parse"),
+                NonZeroU64::new(64).expect("the listing limit must be non-zero"),
+            );
+            let execution = executor
+                .execute_artifact_cancellable(&artifact_request, &Cancellation::new())
+                .expect("the listing fixture must complete");
+            assert!(matches!(&execution, ChildExecution::Completed(_)));
+            let ChildExecution::Completed(completed) = execution else {
+                return;
+            };
+            assert_eq!(completed.child().completion, Completion::Succeeded);
+            let source = completed_listing_for_test(
+                ListingKind::Target {
+                    index: target_index,
+                },
+                artifact_request,
+                Arc::new(completed),
+                MutationError::Unattributed {
+                    candidate: payload.to_owned(),
+                },
+            );
+            let expected_primary = PrimaryFailureKind::Mutation(source.clone());
+            let report_root = owned_root().expect("the report root must build");
+            let report_path = report_root.path().to_path_buf();
+            let expected_bytes = u64::try_from(payload.len()).expect("fixture bytes must fit");
+
+            let projected = before_report_listing_with(source, one_over_listing_output);
+            let result = finalize_owned_run_result_with::<()>(
+                report_root,
+                Err(projected),
+                &request(),
+                TempDir::close,
+            );
+
+            assert!(matches!(&result, Err(Error::EvidenceAfterFailure { .. })));
+            let Err(Error::EvidenceAfterFailure { failure }) = result else {
+                return;
+            };
+            assert_eq!(failure.primary.0, expected_primary);
+            assert_eq!(
+                failure.evidence,
+                evidence::Error::ArtifactPath {
+                    source: RepositoryError::TooLong {
+                        domain: "path",
+                        limit: MAX_PATH_BYTES,
+                        length: MAX_PATH_BYTES + 1,
+                    },
+                }
+            );
+            assert_eq!(failure.cleanup, EvidenceFailureCleanup::Removed);
+            assert!(
+                Error::EvidenceAfterFailure { failure }
+                    .terminal_report()
+                    .is_none()
+            );
+            assert!(!report_path.exists());
+            assert_eq!(executor.used_bytes(), expected_bytes);
+            assert_eq!(
+                fs::read(owned.path().join("completed-listing-outputs.json"))
+                    .expect("the completed listing must retain its exact bytes"),
+                payload.as_bytes()
+            );
+        }
+
         #[test]
         fn renders_every_completed_listing_projection_with_its_completed_child() {
             let (_owned, executor) = executor(LISTING_AGGREGATE_LIMIT_BYTES);
@@ -11014,11 +11096,8 @@ fn main() {
             });
         }
 
-        #[test]
-        fn projects_each_listing_kind_and_cancellation_cause() {
-            let target_index = u64::from(u32::MAX)
-                .checked_add(1)
-                .expect("the first unbounded target index must fit u64");
+        /// Retains each pre-start cancellation cause and exact listing identity.
+        pub(in crate::pipeline) fn exercise_listing_cancellation_causes(target_index: u64) {
             let target_listing_json =
                 format!(r#""listing":{{"kind":"target","target_index":{target_index}}}"#);
             let cases = [
@@ -11045,7 +11124,7 @@ fn main() {
             ];
 
             for (kind, expected_cause, cause_json, listing_json) in cases {
-                let (_owned, executor) = executor(LISTING_AGGREGATE_LIMIT_BYTES);
+                let (owned, executor) = executor(LISTING_AGGREGATE_LIMIT_BYTES);
                 let artifact_request = executor.request(
                     ChildRequest {
                         program: "printf".to_owned(),
@@ -11069,11 +11148,13 @@ fn main() {
                 let execution = executor
                     .execute_artifact_cancellable(&artifact_request, &cancellation)
                     .expect("closed admission must retain cancellation evidence");
+                assert!(matches!(&execution, ChildExecution::Cancelled(_)));
                 let ChildExecution::Cancelled(cancelled) = execution else {
                     return;
                 };
                 let source = cancelled_listing_for_test(kind, cancelled, &cancellation);
                 let projected = before_report_listing(source);
+                assert!(matches!(&projected, RunFailure::BeforeReport(_)));
                 let RunFailure::BeforeReport(failure) = projected else {
                     return;
                 };
@@ -11087,24 +11168,38 @@ fn main() {
                         .events
                         .contains("\"state\":{\"kind\":\"before_start\"}")
                 );
+                assert_eq!(
+                    fs::read_dir(owned.path())
+                        .expect("closed admission must leave a readable owned root")
+                        .count(),
+                    0
+                );
             }
         }
 
-        #[test]
-        fn projects_one_started_and_reaped_listing_cancellation() {
+        /// Retains an admitted child's generated partial bytes after reaping.
+        pub(in crate::pipeline) fn exercise_started_listing_cancellation(payload: &str) {
             const ADMISSION_ATTEMPTS: usize = 10_000;
 
-            let (_owned, executor) = executor(LISTING_AGGREGATE_LIMIT_BYTES);
+            let (owned, executor) = executor(LISTING_AGGREGATE_LIMIT_BYTES);
             let fixture = tempdir().expect("the admitted-listing fixture must exist");
             let sentinel = fixture.path().join("admitted");
+            let release = fixture.path().join("release");
             let artifact_request = executor.request(
                 ChildRequest {
                     program: "sh".to_owned(),
                     arguments: vec![
                         "-c".to_owned(),
-                        "printf partial; printf admitted > \"$1\"; while :; do :; done".to_owned(),
+                        concat!(
+                            "printf '%s' \"$1\"; ",
+                            "printf '%s' \"$$\" > \"$2.tmp\"; mv \"$2.tmp\" \"$2\"; ",
+                            "while [ ! -e \"$3\" ]; do sleep 0.01; done"
+                        )
+                        .to_owned(),
                         "listing".to_owned(),
+                        payload.to_owned(),
                         sentinel.display().to_string(),
+                        release.display().to_string(),
                     ],
                     directory: fixture.path().to_path_buf(),
                     environment: Vec::new(),
@@ -11119,29 +11214,31 @@ fn main() {
                 let running = scope.spawn(|| {
                     executor.execute_artifact_cancellable(&artifact_request, &cancellation)
                 });
-                let mut admitted = false;
-                for _attempt in 0..ADMISSION_ATTEMPTS {
-                    if sentinel.exists() {
-                        admitted = true;
-                        break;
-                    }
-                    thread::yield_now();
-                }
+                let admitted = wait_for_process_identity(&sentinel, &release, ADMISSION_ATTEMPTS);
                 cancellation.interrupt();
                 let execution = running
                     .join()
                     .expect("the admitted listing lifecycle must join");
                 (admitted, execution)
             });
-            assert!(execution.0, "the listing child must reach admission");
-            let ChildExecution::Cancelled(cancelled) = execution
+            assert!(
+                execution
+                    .0
+                    .expect("the admission wait must publish or release")
+                    .is_some(),
+                "the listing child must reach admission"
+            );
+            let completed = execution
                 .1
-                .expect("admitted cancellation must retain exact evidence")
-            else {
+                .expect("admitted cancellation must retain exact evidence");
+            assert!(matches!(&completed, ChildExecution::Cancelled(_)));
+            let ChildExecution::Cancelled(cancelled) = completed else {
                 return;
             };
             let source = cancelled_listing_for_test(ListingKind::Initial, cancelled, &cancellation);
-            let RunFailure::BeforeReport(failure) = before_report_listing(source) else {
+            let projected = before_report_listing(source);
+            assert!(matches!(&projected, RunFailure::BeforeReport(_)));
+            let RunFailure::BeforeReport(failure) = projected else {
                 return;
             };
             let report = before_report(&request(), &failure, Vec::new())
@@ -11153,11 +11250,20 @@ fn main() {
                     .contains("\"state\":{\"child\":{\"completion\"")
             );
             assert!(report.events.contains("\"kind\":\"started_and_reaped\""));
-            assert!(report.events.contains("\"written_bytes\":7"));
+            assert!(
+                report
+                    .events
+                    .contains(&format!("\"written_bytes\":{}", payload.len()))
+            );
+            assert_eq!(
+                fs::read(owned.path().join("started.json"))
+                    .expect("the partial listing artifact must remain readable"),
+                payload.as_bytes()
+            );
         }
 
-        #[test]
-        fn preserves_listing_cancellation_when_its_presentation_path_is_too_long() {
+        /// Preserves primary cancellation when its presentation path is refused.
+        pub(in crate::pipeline) fn exercise_listing_cancellation_path_refusal() {
             with_changed_discovery(|captured, workspace| {
                 let (owned, executor) = executor(LISTING_AGGREGATE_LIMIT_BYTES);
                 let cancellation = Cancellation::new();
@@ -13797,6 +13903,38 @@ fn main() {
             exercise_listing_presentations(7);
         }
 
+        #[test]
+        #[cfg(unix)]
+        fn preserves_each_listing_cancellation_cause_before_start() {
+            let target_index = u64::from(u32::MAX)
+                .checked_add(1)
+                .expect("the first unbounded target index must fit u64");
+
+            super::compose_mutation_dispatch::exercise_listing_cancellation_causes(target_index);
+        }
+
+        #[test]
+        #[cfg(unix)]
+        fn preserves_started_listing_cancellation_and_partial_bytes() {
+            super::compose_mutation_dispatch::exercise_started_listing_cancellation("partial");
+        }
+
+        #[test]
+        #[cfg(unix)]
+        fn preserves_listing_cancellation_when_presentation_refuses() {
+            super::compose_mutation_dispatch::exercise_listing_cancellation_path_refusal();
+        }
+
+        #[test]
+        #[cfg(unix)]
+        fn preserves_completed_listing_when_presentation_refuses() {
+            let target_index = u64::from(u32::MAX)
+                .checked_add(1)
+                .expect("the first unbounded target index must fit u64");
+
+            exercise_completed_listing_path_refusal(target_index, "listing");
+        }
+
         pub(in crate::pipeline) fn exercise_listing_presentations(index: u64) {
             assert_eq!(
                 listing_presentation(ListingKind::Initial),
@@ -13820,6 +13958,11 @@ fn main() {
             });
         }
 
+        #[cfg(unix)]
+        pub(in crate::pipeline) use super::compose_mutation_dispatch::{
+            exercise_completed_listing_path_refusal, exercise_listing_cancellation_causes,
+            exercise_listing_cancellation_path_refusal, exercise_started_listing_cancellation,
+        };
         #[cfg(unix)]
         use super::compose_mutation_dispatch::{install_feature_fixture, install_fixture};
         #[cfg(unix)]
@@ -18177,6 +18320,11 @@ mod proptests {
         use crate::model::task::JobLimit;
         #[cfg(unix)]
         use crate::pipeline::tests::run::{
+            exercise_completed_listing_path_refusal, exercise_listing_cancellation_causes,
+            exercise_listing_cancellation_path_refusal, exercise_started_listing_cancellation,
+        };
+        #[cfg(unix)]
+        use crate::pipeline::tests::run::{
             listing_failure_witness, mutation_request_with_jobs, run as stable_run,
         };
         use crate::pipeline::tests::{
@@ -18215,6 +18363,26 @@ mod proptests {
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(4))]
+
+            #[test]
+            #[cfg(unix)]
+            fn preserves_generated_completed_listing_when_presentation_refuses(
+                target_index in any::<u64>(),
+                payload in "[A-Za-z0-9]{1,32}",
+            ) {
+                exercise_completed_listing_path_refusal(target_index, &payload);
+            }
+
+            #[test]
+            #[cfg(unix)]
+            fn preserves_generated_listing_cancellation_evidence(
+                target_index in any::<u64>(),
+                payload in "[A-Za-z0-9]{1,32}",
+            ) {
+                exercise_listing_cancellation_causes(target_index);
+                exercise_started_listing_cancellation(&payload);
+                exercise_listing_cancellation_path_refusal();
+            }
 
             #[test]
             fn verifies_equivalent_changes_across_run_options(

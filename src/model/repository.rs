@@ -347,6 +347,8 @@ pub(crate) enum InvocationArtifactPath {
     GlobalMutationListing,
     /// One target-specific cargo-mutants proof listing.
     TargetMutationListing(u64),
+    /// The exact global function-span projection.
+    GlobalMutationProjection,
     /// One task's complete cargo-mutants outcome document.
     MutationOutcome(Digest),
 }
@@ -379,6 +381,10 @@ impl RepositoryPath {
                     segment("listings".to_owned()),
                     segment(format!("target-{index}.json")),
                 ],
+            ),
+            InvocationArtifactPath::GlobalMutationProjection => (
+                segment("mutation-projection-global.diff".to_owned()),
+                Vec::new(),
             ),
             InvocationArtifactPath::MutationOutcome(digest) => (
                 segment(format!("task-{digest}")),
@@ -1969,6 +1975,10 @@ mod tests {
                         "mutation/listings/target-7.json".to_owned(),
                     ),
                     (
+                        InvocationArtifactPath::GlobalMutationProjection,
+                        "mutation-projection-global.diff".to_owned(),
+                    ),
+                    (
                         InvocationArtifactPath::MutationOutcome(digest),
                         format!("task-{digest}/output/mutants.out/outcomes.json"),
                     ),
@@ -2891,6 +2901,12 @@ mod proptests {
                             InvocationArtifactPath::GlobalMutationListing
                         ).to_string(),
                         "mutation/listings/global.json",
+                    );
+                    prop_assert_eq!(
+                        RepositoryPath::invocation_artifact(
+                            InvocationArtifactPath::GlobalMutationProjection
+                        ).to_string(),
+                        "mutation-projection-global.diff",
                     );
                     prop_assert_eq!(
                         RepositoryPath::invocation_artifact(
