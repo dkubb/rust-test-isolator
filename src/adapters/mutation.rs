@@ -562,48 +562,6 @@ impl Error {
             | Self::TargetProjection { .. } => FailureClass::Tooling,
         }
     }
-
-    /// The exact reaped child observation retained by this refusal, if any.
-    fn observation(&self) -> Option<Observation> {
-        match self {
-            Self::Cancelled { failure } => failure.child().map(listing_child_observation),
-            Self::CompletedListing { failure } => {
-                Some(failure.result().child().observation.clone())
-            }
-            Self::ObservedOutcome { observation, .. } | Self::Failed { observation, .. } => {
-                Some((**observation).clone())
-            }
-            Self::Process {
-                source: process::Error::ArtifactExecution { failure },
-            } => Some(failure.child().observation.clone()),
-            Self::Process {
-                source: process::Error::GeneratedArtifact { failure },
-            } => Some(failure.child().observation.clone()),
-            Self::Ambiguous { .. }
-            | Self::ArtifactBudget { .. }
-            | Self::ArtifactPath { .. }
-            | Self::Candidate { .. }
-            | Self::ContractSelection { .. }
-            | Self::DuplicateSelection { .. }
-            | Self::DuplicateTarget { .. }
-            | Self::EmptySelection
-            | Self::InvalidTopology { .. }
-            | Self::OutcomeAccounting { .. }
-            | Self::OutcomeParse { .. }
-            | Self::OutcomeTask { .. }
-            | Self::OutcomeVersion { .. }
-            | Self::Parse { .. }
-            | Self::Process { .. }
-            | Self::Projection { .. }
-            | Self::Source { .. }
-            | Self::SourceRead { .. }
-            | Self::Target { .. }
-            | Self::TargetProjection { .. }
-            | Self::Unattributed { .. }
-            | Self::UnplannedTask { .. }
-            | Self::UnrequestedTarget { .. } => None,
-        }
-    }
 }
 
 /// Clones the exact observation retained by one reaped listing child.
@@ -1788,7 +1746,43 @@ fn runner_failure(error: &Error) -> RunnerFailure {
 
 /// Preserves exact reaped evidence when task analysis refuses.
 fn observed_error(error: &Error) -> Result<TerminalState, RunnerFailure> {
-    let Some(observation) = error.observation() else {
+    let retained = match error {
+        Error::Cancelled { failure } => failure.child().map(listing_child_observation),
+        Error::CompletedListing { failure } => Some(failure.result().child().observation.clone()),
+        Error::ObservedOutcome { observation, .. } | Error::Failed { observation, .. } => {
+            Some((**observation).clone())
+        }
+        Error::Process {
+            source: process::Error::ArtifactExecution { failure },
+        } => Some(failure.child().observation.clone()),
+        Error::Process {
+            source: process::Error::GeneratedArtifact { failure },
+        } => Some(failure.child().observation.clone()),
+        Error::Ambiguous { .. }
+        | Error::ArtifactBudget { .. }
+        | Error::ArtifactPath { .. }
+        | Error::Candidate { .. }
+        | Error::ContractSelection { .. }
+        | Error::DuplicateSelection { .. }
+        | Error::DuplicateTarget { .. }
+        | Error::EmptySelection
+        | Error::InvalidTopology { .. }
+        | Error::OutcomeAccounting { .. }
+        | Error::OutcomeParse { .. }
+        | Error::OutcomeTask { .. }
+        | Error::OutcomeVersion { .. }
+        | Error::Parse { .. }
+        | Error::Process { .. }
+        | Error::Projection { .. }
+        | Error::Source { .. }
+        | Error::SourceRead { .. }
+        | Error::Target { .. }
+        | Error::TargetProjection { .. }
+        | Error::Unattributed { .. }
+        | Error::UnplannedTask { .. }
+        | Error::UnrequestedTarget { .. } => None,
+    };
+    let Some(observation) = retained else {
         return Err(runner_failure(error));
     };
     Ok(TerminalState::Failed {
@@ -3397,9 +3391,9 @@ struct RawPosition {
 mod tests {
     use super::{
         AttributedListing, Candidate, Error as MutationError, Execution, ListingExecutor,
-        OutcomeSummary, RawCandidate, RawFunction, RawPosition, RawSpan, TargetSelections, account,
-        attribute, bind_execution_input, exact_regex, execution_input, gating_failures, parse,
-        parse_outcomes,
+        OutcomeSummary, RawCandidate, RawFunction, RawPosition, RawSpan, TargetSelections,
+        TerminalState, account, attribute, bind_execution_input, exact_regex, execution_input,
+        gating_failures, parse, parse_outcomes,
     };
     use crate::contracts::inventory::{SUPPORTED_RUNNER, parse as parse_inventory};
     use crate::contracts::map::{ContractMap, map_all};
@@ -3495,6 +3489,109 @@ mod tests {
         super::prove_targets_with(executor, directory, source, targets, &configuration())
     }
 
+    /// Projects retained child evidence only through the production boundary.
+    pub(in crate::adapters::mutation) fn retained_observation(
+        error: &MutationError,
+    ) -> Option<Observation> {
+        match super::observed_error(error) {
+            Ok(TerminalState::Failed { observation, .. }) => Some(observation),
+            Ok(_) | Err(_) => None,
+        }
+    }
+
+    /// Exercises every retained and unretained task-failure observation shape.
+    pub(in crate::adapters::mutation) fn exercise_observed_error_projection() {
+        let (_owned, executor) = artifact_executor(super::LISTING_AGGREGATE_LIMIT_BYTES);
+        let request = executor.request(
+            ChildRequest {
+                program: "cargo".to_owned(),
+                arguments: vec!["mutants".to_owned()],
+                directory: PathBuf::from("/workspace"),
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Diagnostic,
+            },
+            RepositoryPath::parse("mutation/listings/cancelled.json")
+                .expect("the cancellation path must parse"),
+            NonZeroU64::MIN,
+        );
+
+        let before = Cancellation::new();
+        before.request();
+        let before_error = super::cancelled_listing_for_test(
+            super::ListingKind::Initial,
+            ArtifactCancellation::before_start_for_test(request.clone(), 0),
+            &before,
+        );
+        assert!(retained_observation(&before_error).is_none());
+
+        let reaped = Cancellation::new();
+        reaped.request();
+        let reaped_error = super::cancelled_listing_for_test(
+            super::ListingKind::Initial,
+            ArtifactCancellation::started_and_reaped_for_test(
+                request,
+                ChildResult {
+                    completion: Completion::Succeeded,
+                    observation: Observation::blank(),
+                },
+                0,
+                tempfile::tempfile().expect("the retained descriptor must open"),
+                0,
+            ),
+            &reaped,
+        );
+        assert_eq!(
+            retained_observation(&reaped_error),
+            Some(Observation::blank())
+        );
+
+        let failed = MutationError::Failed {
+            exit: FailedExit::Code {
+                code: NonZeroU8::MIN,
+            },
+            observation: Box::new(Observation::blank()),
+            request: Box::new(
+                list(&Fake::new("[]"), Path::new("/workspace"))
+                    .expect("the empty listing must complete")
+                    .request()
+                    .clone(),
+            ),
+        };
+        assert_eq!(retained_observation(&failed), Some(Observation::blank()));
+        let observed = MutationError::ObservedOutcome {
+            source: Box::new(MutationError::EmptySelection),
+            observation: Box::new(Observation::blank()),
+        };
+        assert_eq!(retained_observation(&observed), Some(Observation::blank()));
+
+        let artifact_error = super::acquire_with_cancellation(
+            &Fake::new("[]"),
+            ChildRequest {
+                program: "cargo".to_owned(),
+                arguments: vec!["mutants".to_owned()],
+                directory: PathBuf::from("/workspace"),
+                environment: Vec::new(),
+                stdout_capture: StdoutCapture::Diagnostic,
+            },
+            super::ListingKind::Initial,
+            RepositoryPath::parse("mutation/listings/limited.json")
+                .expect("the limited path must parse"),
+            NonZeroU64::MIN,
+            &Cancellation::new(),
+        )
+        .expect_err("the listing must exceed its local artifact budget");
+        assert!(matches!(
+            artifact_error,
+            MutationError::Process {
+                source: Error::ArtifactExecution { .. },
+            }
+        ));
+        assert!(retained_observation(&artifact_error).is_some());
+
+        plan_mutation::preserves_a_reaped_generated_artifact_observation();
+        assert!(retained_observation(&MutationError::EmptySelection).is_none());
+    }
+
     pub(super) const ATTRIBUTION_JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":1,"column":1},"end":{"line":3,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:2:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":2,"column":5},"end":{"line":2,"column":6}}}]"#;
     pub(super) const JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":{"function_name":"double_until","return_type":"-> u64","span":{"start":{"line":4,"column":1},"end":{"line":10,"column":2}}},"genre":"FnValue","name":"alpha/src/lib.rs:6:5: replace double_until -> u64 with 0","package":"alpha","replacement":"0","span":{"start":{"line":6,"column":5},"end":{"line":9,"column":10}}}]"#;
     const NON_FUNCTION_JSON: &str = r#"[{"diff":"patch","file":"alpha/src/lib.rs","function":null,"genre":"BinaryOperator","name":"alpha/src/lib.rs:2:16: replace * with +","package":"alpha","replacement":"+","span":{"start":{"line":2,"column":16},"end":{"line":2,"column":17}}}]"#;
@@ -3534,7 +3631,7 @@ mod tests {
     }
 
     mod error_display {
-        use super::{Fake, MutationError, attributed, list};
+        use super::{Fake, MutationError, attributed, list, retained_observation};
         use crate::model::repository::RepositoryPath;
         use crate::model::task::{FailedExit, Observation};
         use crate::process::Error as ProcessError;
@@ -3633,7 +3730,7 @@ mod tests {
                 request: Box::new(listing.request().clone()),
             };
 
-            assert_eq!(error.observation(), Some(Observation::blank()));
+            assert_eq!(retained_observation(&error), Some(Observation::blank()));
             let rendered = error.to_string();
 
             assert_eq!(
@@ -4102,7 +4199,7 @@ mod tests {
         reason = "listing tests reject every unexpected completed-evidence variant"
     )]
     mod list {
-        use super::{Fake, JSON, MutationError, RefusingFake, list};
+        use super::{Fake, JSON, MutationError, RefusingFake, list, retained_observation};
         use crate::failure::FailureClass;
         use crate::model::repository::AbsolutePath;
         use crate::model::task::{FailedExit, MAX_CAPTURE_BYTES};
@@ -4571,8 +4668,7 @@ mod tests {
                 .expect_err("the invalid candidate must refuse after listing completion");
             assert_eq!(error.class(), FailureClass::Discovery);
             assert_eq!(
-                error
-                    .observation()
+                retained_observation(&error)
                     .expect("the completed child observation must remain")
                     .stdout()
                     .retained(),
@@ -4978,9 +5074,7 @@ mod tests {
             failure.source().to_string()
         );
         assert_eq!(
-            error
-                .observation()
-                .expect("the completed listing observation must remain"),
+            retained_observation(error).expect("the completed listing observation must remain"),
             result.child().observation
         );
         failure.source()
@@ -5025,7 +5119,7 @@ mod tests {
         )
         .expect_err("closed cancellation must refuse listing admission");
 
-        assert!(error.observation().is_none());
+        assert!(retained_observation(&error).is_none());
         assert_eq!(
             error.to_string(),
             format!(
@@ -5186,8 +5280,8 @@ mod tests {
     )]
     pub(super) mod acquire_selections {
         use super::{
-            ATTRIBUTION_JSON, Captured, Fake, MutationError, execution_request_at, target,
-            target_with_span, tree,
+            ATTRIBUTION_JSON, Captured, Fake, MutationError, execution_request_at,
+            retained_observation, target, target_with_span, tree,
         };
         use crate::git::blob::TreeSources;
         use crate::model::task::FailedExit;
@@ -5704,7 +5798,7 @@ mod tests {
             );
 
             let error = result.expect_err("the crossing listing must fail");
-            assert!(error.observation().is_some());
+            assert!(retained_observation(&error).is_some());
             assert!(matches!(
                 error,
                 MutationError::Process {
@@ -5745,7 +5839,7 @@ mod tests {
 
     mod completed_listing_refusals {
         use crate::adapters::mutation::tests::{
-            Fake, JSON, attributed_on, configuration, selection_on, target,
+            Fake, JSON, attributed_on, configuration, retained_observation, selection_on, target,
         };
         use crate::adapters::mutation::{
             Error as MutationError, ListingKind, list_with, prove_selection_with,
@@ -5817,7 +5911,7 @@ mod tests {
                         }
                     };
                     prop_assert_eq!(error.class(), FailureClass::Tooling);
-                    prop_assert!(error.observation().is_some());
+                    prop_assert!(retained_observation(&error).is_some());
                     prop_assert!(!error.to_string().is_empty());
                     prop_assert!(error.source().is_some());
                     let MutationError::CompletedListing { failure } = error else {
@@ -6672,7 +6766,9 @@ mod tests {
     pub(in crate::adapters::mutation) mod mutation_runner {
         pub(in crate::adapters::mutation) mod execute_with_cancellation {
             use super::super::plan_mutation::{cargo_alias_workspace, mutation_plan_fixture_on};
-            use super::super::{artifact_executor, execution_input, target};
+            use super::super::{
+                artifact_executor, execution_input, exercise_observed_error_projection, target,
+            };
             use crate::adapters::mutation::{
                 Error as MutationError, ExecutionCancellation, GeneratedExecution, MutationRun,
                 MutationRunner,
@@ -6898,6 +6994,7 @@ mod tests {
                 for case in cases {
                     exercise_case(case);
                 }
+                exercise_observed_error_projection();
             }
 
             #[test]
@@ -8491,7 +8588,7 @@ mod tests {
 
         #[cfg(unix)]
         #[test]
-        fn preserves_a_reaped_generated_artifact_observation() {
+        pub(super) fn preserves_a_reaped_generated_artifact_observation() {
             let observation = Observation::captured(
                 Capture::new("stdout evidence", 15).expect("stdout must fit"),
                 Capture::new("stderr evidence", 15).expect("stderr must fit"),
