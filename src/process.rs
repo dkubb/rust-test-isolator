@@ -3181,6 +3181,12 @@ impl fmt::Display for ArtifactCause {
     }
 }
 
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "the default Error methods correctly expose no lower-level typed source"
+)]
+impl error::Error for ArtifactCause {}
+
 /// One child whose complete standard output must become an owned artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactRequest {
@@ -4268,6 +4274,40 @@ fn artifact_lifecycle_result<T>(
 }
 
 impl ProcessArtifactExecutor {
+    /// Writes one bounded invocation input through this executor's exact root.
+    ///
+    /// # Errors
+    ///
+    /// Returns the descriptor-confined artifact refusal when the canonical
+    /// relative path cannot be created exactly once beneath the owned root or
+    /// the complete input exceeds either its local or aggregate allowance, or
+    /// the descriptor refuses a write. Aggregate accounting retains only bytes
+    /// the descriptor accepted before any refusal.
+    #[inline]
+    pub(crate) fn write_input(
+        &self,
+        relative: RepositoryPath,
+        input: &[u8],
+        limit: NonZeroU64,
+    ) -> Result<OwnedArtifactPath, ArtifactCause> {
+        let total = u64::try_from(input.len()).unwrap_or(u64::MAX);
+        if total > limit.get() {
+            return Err(ArtifactCause::Limit {
+                limit: limit.get(),
+                observed: Some(total),
+            });
+        }
+        let mut reservation = self.budget.reserve(total)?;
+        let path = self.root.bind(relative);
+        let mut file = self.root.create_new(&path)?;
+        let mut progress = StreamProgress::EMPTY;
+        for chunk in input.chunks(usize::from(u16::MAX)) {
+            write_chunk(&mut file, chunk, &mut progress, &mut reservation)
+                .map_err(|failure| failure.cause)?;
+        }
+        Ok(path)
+    }
+
     /// The Cargo environment confined beneath this executor's owned root.
     #[inline]
     #[must_use]
@@ -9776,6 +9816,303 @@ mod tests {
 
     #[cfg(unix)]
     mod process_artifact_executor {
+        #[cfg(unix)]
+        pub(super) mod write_input {
+            use crate::model::repository::{AbsolutePath, RepositoryPath};
+            use crate::process::{ArtifactCause, ProcessArtifactExecutor};
+            use core::num::NonZeroU64;
+            use rustix::io::Errno;
+            use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+            use std::env;
+            use std::fs;
+            use std::io;
+            use std::os::unix::fs::PermissionsExt as _;
+            use std::process::Command;
+
+            fn executor(limit: u64) -> (tempfile::TempDir, ProcessArtifactExecutor) {
+                let directory = tempfile::tempdir().expect("the owned root must exist");
+                fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                    .expect("the owned root must be owner-only");
+                let root = AbsolutePath::parse(
+                    directory
+                        .path()
+                        .to_str()
+                        .expect("the owned root path must be UTF-8"),
+                )
+                .expect("the owned root must parse");
+                let executor = ProcessArtifactExecutor::new(
+                    root,
+                    NonZeroU64::new(limit).expect("the aggregate limit must be non-zero"),
+                )
+                .expect("the artifact executor must open");
+                (directory, executor)
+            }
+
+            #[test]
+            fn writes_one_charged_owner_only_input_at_the_exact_bound_path() {
+                let (directory, executor) = executor(16);
+                let relative = RepositoryPath::parse("projection.diff")
+                    .expect("the projection path must parse");
+                let limit = NonZeroU64::new(16).expect("the input limit must be non-zero");
+                let expected = executor.root.bind(relative);
+
+                let path = executor.write_input(expected.relative().clone(), b"projection", limit);
+
+                assert_eq!(path, Ok(expected));
+                assert_eq!(
+                    fs::read(directory.path().join("projection.diff"))
+                        .expect("the input must be readable"),
+                    b"projection"
+                );
+                assert_eq!(
+                    fs::metadata(directory.path().join("projection.diff"))
+                        .expect("the input metadata must remain readable")
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o600
+                );
+                assert_eq!(executor.used_bytes(), 10);
+            }
+
+            #[test]
+            fn refuses_an_existing_input_without_charge() {
+                let (directory, executor) = executor(16);
+                let relative = RepositoryPath::parse("projection.diff")
+                    .expect("the projection path must parse");
+                fs::write(directory.path().join("projection.diff"), b"existing")
+                    .expect("the pre-existing input must be created");
+
+                let refusal = executor.write_input(
+                    relative,
+                    b"replacement",
+                    NonZeroU64::new(16).expect("the input limit must be non-zero"),
+                );
+
+                assert_eq!(
+                    refusal,
+                    Err(ArtifactCause::Existing {
+                        path: directory.path().join("projection.diff"),
+                    })
+                );
+                assert_eq!(executor.used_bytes(), 0);
+                assert_eq!(
+                    fs::read(directory.path().join("projection.diff"))
+                        .expect("the pre-existing input must remain readable"),
+                    b"existing"
+                );
+            }
+
+            #[test]
+            fn accepts_the_empty_input() {
+                let relative =
+                    RepositoryPath::parse("empty.diff").expect("the empty path must parse");
+                let (directory, executor) = executor(8);
+                let expected = executor.root.bind(relative.clone());
+
+                let result = executor.write_input(
+                    relative,
+                    b"",
+                    NonZeroU64::new(8).expect("the limit must exist"),
+                );
+
+                assert_eq!(result, Ok(expected));
+                assert_eq!(
+                    fs::read(directory.path().join("empty.diff")).expect("the empty input"),
+                    b""
+                );
+                assert_eq!(executor.used_bytes(), 0);
+                assert!(directory.path().join("empty.diff").is_file());
+            }
+
+            #[test]
+            fn accepts_one_byte_at_both_minimum_allowances() {
+                let (directory, executor) = executor(1);
+                let relative =
+                    RepositoryPath::parse("minimum.diff").expect("the minimum path must parse");
+                let expected = executor.root.bind(relative.clone());
+
+                let result = executor.write_input(relative, b"x", NonZeroU64::MIN);
+
+                assert_eq!(result, Ok(expected));
+                assert_eq!(
+                    fs::read(directory.path().join("minimum.diff")).expect("input"),
+                    b"x"
+                );
+                assert_eq!(executor.used_bytes(), 1);
+            }
+
+            #[test]
+            fn writes_every_chunk_and_the_last_byte_at_both_limits() {
+                let size = usize::from(u16::MAX)
+                    .checked_add(1)
+                    .expect("two chunks fit");
+                let total = u64::try_from(size).expect("the input size must fit");
+                let (directory, executor) = executor(total);
+                let relative =
+                    RepositoryPath::parse("chunks.diff").expect("the chunk path must parse");
+                let expected = executor.root.bind(relative.clone());
+                let mut input = vec![b'x'; usize::from(u16::MAX)];
+                input.push(b'y');
+                let limit = NonZeroU64::new(total).expect("the input is not empty");
+
+                let result = executor.write_input(relative, &input, limit);
+
+                assert_eq!(result, Ok(expected));
+                assert_eq!(
+                    fs::read(directory.path().join("chunks.diff")).expect("input"),
+                    input
+                );
+                assert_eq!(executor.used_bytes(), total);
+            }
+
+            #[test]
+            fn accepts_an_input_at_its_exact_local_limit() {
+                let relative =
+                    RepositoryPath::parse("local.diff").expect("the local path must parse");
+                let (directory, executor) = executor(8);
+                let expected = executor.root.bind(relative.clone());
+
+                let result = executor.write_input(
+                    relative,
+                    b"1234",
+                    NonZeroU64::new(4).expect("the limit must exist"),
+                );
+
+                assert_eq!(result, Ok(expected));
+                assert_eq!(
+                    fs::read(directory.path().join("local.diff")).expect("the local input"),
+                    b"1234"
+                );
+                assert_eq!(executor.used_bytes(), 4);
+            }
+
+            #[test]
+            fn accepts_an_input_at_its_exact_aggregate_limit() {
+                let relative =
+                    RepositoryPath::parse("aggregate.diff").expect("the aggregate path must parse");
+                let (directory, executor) = executor(4);
+                let expected = executor.root.bind(relative.clone());
+
+                let result = executor.write_input(
+                    relative,
+                    b"1234",
+                    NonZeroU64::new(8).expect("the limit must exist"),
+                );
+
+                assert_eq!(result, Ok(expected));
+                assert_eq!(
+                    fs::read(directory.path().join("aggregate.diff")).expect("the aggregate input"),
+                    b"1234"
+                );
+                assert_eq!(executor.used_bytes(), 4);
+            }
+
+            #[test]
+            fn refuses_a_local_limit_crossing_before_file_creation() {
+                let relative = RepositoryPath::parse("projection.diff")
+                    .expect("the projection path must parse");
+                let (directory, executor) = executor(16);
+
+                let refusal = executor.write_input(relative, b"12", NonZeroU64::MIN);
+
+                assert_eq!(
+                    refusal,
+                    Err(ArtifactCause::Limit {
+                        limit: 1,
+                        observed: Some(2),
+                    })
+                );
+                assert_eq!(executor.used_bytes(), 0);
+                assert!(!directory.path().join("projection.diff").exists());
+            }
+
+            #[test]
+            fn refuses_an_aggregate_limit_crossing_before_file_creation() {
+                let relative = RepositoryPath::parse("projection.diff")
+                    .expect("the projection path must parse");
+                let (directory, executor) = executor(1);
+
+                let refusal = executor.write_input(
+                    relative,
+                    b"12",
+                    NonZeroU64::new(16).expect("the local limit must be non-zero"),
+                );
+
+                assert_eq!(
+                    refusal,
+                    Err(ArtifactCause::AggregateLimit {
+                        limit: 1,
+                        observed: Some(2),
+                    })
+                );
+                assert_eq!(executor.used_bytes(), 0);
+                assert!(!directory.path().join("projection.diff").exists());
+            }
+
+            #[test]
+            fn retains_only_descriptor_accepted_bytes_after_a_write_refusal() {
+                const CHILD: &str = "RTI_WRITE_INPUT_FILE_LIMIT_CHILD";
+                if env::var_os(CHILD).is_some() {
+                    let original = getrlimit(Resource::Fsize);
+                    setrlimit(
+                        Resource::Fsize,
+                        Rlimit {
+                            current: Some(512),
+                            maximum: original.maximum,
+                        },
+                    )
+                    .expect("the child file-size limit must narrow");
+                    let (directory, executor) = executor(1_024);
+                    let relative = RepositoryPath::parse("projection.diff")
+                        .expect("the projection path must parse");
+                    let input = vec![b'x'; 1_024];
+
+                    let refusal = executor.write_input(
+                        relative,
+                        &input,
+                        NonZeroU64::new(1_024).expect("the input limit must be non-zero"),
+                    );
+
+                    setrlimit(Resource::Fsize, original)
+                        .expect("the child file-size limit must restore");
+                    assert_eq!(
+                        refusal,
+                        Err(ArtifactCause::Io {
+                            operation: "write",
+                            detail: io::Error::from_raw_os_error(Errno::FBIG.raw_os_error())
+                                .to_string(),
+                        })
+                    );
+                    assert_eq!(executor.used_bytes(), 512);
+                    assert_eq!(
+                        fs::read(directory.path().join("projection.diff"))
+                            .expect("the partial input must remain observable"),
+                        vec![b'x'; 512]
+                    );
+                    return;
+                }
+                let test_name = concat!(
+                    module_path!(),
+                    "::retains_only_descriptor_accepted_bytes_after_a_write_refusal"
+                )
+                .strip_prefix("rust_test_isolator::")
+                .expect("the library test path must carry its crate prefix");
+
+                let output = Command::new("sh")
+                    .args(["-c", "trap '' XFSZ; exec \"$@\"", "sh"])
+                    .arg(env::current_exe().expect("the current test binary must resolve"))
+                    .args(["--exact", test_name, "--nocapture"])
+                    .env(CHILD, "1")
+                    .output()
+                    .expect("the file-limited test child must run");
+
+                let success: i32 = 0;
+                assert_eq!(output.status.code(), Some(success), "{output:?}");
+                assert_eq!(output.stderr, b"");
+            }
+        }
+
         mod child_parent_generated_request {
             use super::super::request;
             use crate::model::repository::{AbsolutePath, RepositoryPath};
@@ -17253,6 +17590,261 @@ mod proptests {
 
     #[cfg(unix)]
     mod process_artifact_executor {
+        #[expect(
+            clippy::expect_used,
+            reason = "property fixtures must fail rather than discard unexpected filesystem state"
+        )]
+        mod write_input {
+            use crate::model::repository::{AbsolutePath, RepositoryPath};
+            use crate::process::{ArtifactCause, ProcessArtifactExecutor};
+            use core::num::NonZeroU64;
+            use proptest::prelude::*;
+            use rustix::io::Errno;
+            use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+            use std::env;
+            use std::fs;
+            use std::io;
+            use std::os::unix::fs::PermissionsExt as _;
+            use std::process::Command;
+
+            fn executor(limit: NonZeroU64) -> (tempfile::TempDir, ProcessArtifactExecutor) {
+                let directory = tempfile::tempdir().expect("the owned root must exist");
+                fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                    .expect("the owned root must be owner-only");
+                let root = AbsolutePath::parse(
+                    directory
+                        .path()
+                        .to_str()
+                        .expect("the root path must be UTF-8"),
+                )
+                .expect("the owned root must parse");
+                let executor = ProcessArtifactExecutor::new(root, limit)
+                    .expect("the artifact executor must open");
+                (directory, executor)
+            }
+
+            fn descriptor_prefix_length() -> impl Strategy<Value = u64> {
+                prop_oneof![
+                    80 => prop::sample::select(vec![0, 1, u64::from(u16::MAX)]),
+                    20 => 0..=u64::from(u16::MAX),
+                ]
+            }
+
+            #[test]
+            fn retains_generated_descriptor_accepted_prefixes_after_write_refusal() {
+                const CHILD: &str = "RTI_WRITE_INPUT_PROPERTY_FILE_LIMIT_CHILD";
+                if env::var_os(CHILD).is_none() {
+                    let test_name = concat!(
+                        module_path!(),
+                        "::retains_generated_descriptor_accepted_prefixes_after_write_refusal"
+                    )
+                    .strip_prefix("rust_test_isolator::")
+                    .expect("the library test must carry its crate prefix");
+                    let output = Command::new("sh")
+                        .args(["-c", "trap '' XFSZ; exec \"$@\"", "sh"])
+                        .arg(env::current_exe().expect("the test binary must resolve"))
+                        .args(["--exact", test_name, "--nocapture"])
+                        .env(CHILD, "1")
+                        .output()
+                        .expect("the file-limited property child must run");
+
+                    let success: i32 = 0;
+                    assert_eq!(output.status.code(), Some(success), "{output:?}");
+                    assert_eq!(output.stderr, b"");
+                    return;
+                }
+                proptest!(|(accepted in descriptor_prefix_length(), byte in any::<u8>())| {
+                    let original = getrlimit(Resource::Fsize);
+                    let total = accepted.checked_add(1).expect("the input size must fit");
+                    let limit = NonZeroU64::new(total).expect("the input is not empty");
+                    let (directory, executor) = executor(limit);
+                    let relative = RepositoryPath::parse("projection.diff")
+                        .expect("the input path must parse");
+                    let input = vec![byte; usize::try_from(total).expect("the input size must fit")];
+                    let expected = vec![byte; usize::try_from(accepted).expect("the prefix must fit")];
+                    setrlimit(Resource::Fsize, Rlimit {
+                        current: Some(accepted),
+                        maximum: original.maximum,
+                    }).expect("the child file-size limit must narrow");
+
+                    let result = executor.write_input(relative, &input, limit);
+
+                    setrlimit(Resource::Fsize, original)
+                        .expect("the child file-size limit must restore");
+                    prop_assert_eq!(result, Err(ArtifactCause::Io {
+                        operation: "write",
+                        detail: io::Error::from_raw_os_error(Errno::FBIG.raw_os_error()).to_string(),
+                    }));
+                    prop_assert_eq!(executor.used_bytes(), accepted);
+                    prop_assert_eq!(
+                        fs::read(directory.path().join("projection.diff")).expect("the partial input"),
+                        expected,
+                    );
+                });
+            }
+
+            proptest! {
+                #[test]
+                fn preserves_generated_existing_inputs_without_charging_replacements(
+                    leaf in "[a-z][a-z0-9]{0,15}\\.diff",
+                    existing in prop::collection::vec(any::<u8>(), 0..256),
+                    replacement in prop::collection::vec(any::<u8>(), 0..256),
+                ) {
+                    let limit = NonZeroU64::new(256).expect("the limit must exist");
+                    let (directory, executor) = executor(limit);
+                    let path = directory.path().join(&leaf);
+                    fs::write(&path, &existing).expect("the existing input must be created");
+                    let relative = RepositoryPath::parse(&leaf).expect("the input path must parse");
+
+                    let result = executor.write_input(relative, &replacement, limit);
+
+                    prop_assert_eq!(result, Err(ArtifactCause::Existing { path: path.clone() }));
+                    prop_assert_eq!(executor.used_bytes(), 0);
+                    prop_assert_eq!(fs::read(path).expect("the existing input"), existing);
+                }
+
+                #[test]
+                fn writes_generated_multi_chunk_payloads_without_repeating_or_losing_bytes(
+                    first in any::<u8>(),
+                    tail in prop::collection::vec(any::<u8>(), 1..256),
+                ) {
+                    let mut input = vec![first; usize::from(u16::MAX)];
+                    input.extend_from_slice(&tail);
+                    let total = u64::try_from(input.len()).expect("the input size must fit");
+                    let limit = NonZeroU64::new(total).expect("the input is not empty");
+                    let (directory, executor) = executor(limit);
+                    let relative = RepositoryPath::parse("chunks.diff").expect("the input path must parse");
+                    let expected = executor.root.bind(relative.clone());
+
+                    let result = executor.write_input(relative, &input, limit);
+
+                    prop_assert_eq!(result, Ok(expected));
+                    prop_assert_eq!(executor.used_bytes(), total);
+                    prop_assert_eq!(fs::read(directory.path().join("chunks.diff")).expect("the input"), input);
+                }
+
+                #[test]
+                fn preserves_every_generated_canonical_leaf_and_payload_at_its_limit(
+                    leaf in "[a-z][a-z0-9]{0,15}\\.diff",
+                    payload in prop::collection::vec(any::<u8>(), 0..256),
+                ) {
+                    let directory = tempfile::tempdir().expect("the owned root must exist");
+                    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                        .expect("the owned root must be owner-only");
+                    let root = AbsolutePath::parse(
+                        directory
+                            .path()
+                            .to_str()
+                            .expect("the owned root path must be UTF-8"),
+                    )
+                    .expect("the owned root must parse");
+                    let payload_len = u64::try_from(payload.len())
+                        .expect("the payload length must fit");
+                    let limit = NonZeroU64::new(payload_len.max(1))
+                        .expect("the input limit must be non-zero");
+                    let executor = ProcessArtifactExecutor::new(root, limit)
+                        .expect("the artifact executor must open");
+                    let relative = RepositoryPath::parse(&leaf)
+                        .expect("the generated leaf must be canonical");
+                    let expected = executor.root.bind(relative.clone());
+
+                    let path = executor.write_input(relative, &payload, limit);
+
+                    prop_assert_eq!(path, Ok(expected));
+                    let observed =
+                        fs::read(directory.path().join(&leaf)).expect("the generated input must be readable");
+                    prop_assert_eq!(observed.as_slice(), payload.as_slice());
+                    prop_assert_eq!(executor.used_bytes(), payload_len);
+                }
+
+                #[test]
+                fn refuses_every_generated_local_limit_crossing_without_charge(
+                    limit in 1..u64::from(u8::MAX),
+                ) {
+                    let directory = tempfile::tempdir().expect("the owned root must exist");
+                    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                        .expect("the owned root must be owner-only");
+                    let root = AbsolutePath::parse(
+                        directory
+                            .path()
+                            .to_str()
+                            .expect("the owned root path must be UTF-8"),
+                    )
+                    .expect("the owned root must parse");
+                    let observed = limit.checked_add(1)
+                        .expect("the generated crossing must fit");
+                    let aggregate = NonZeroU64::new(observed)
+                        .expect("the aggregate limit must be non-zero");
+                    let executor = ProcessArtifactExecutor::new(root, aggregate)
+                        .expect("the artifact executor must open");
+                    let relative = RepositoryPath::parse("projection.diff")
+                        .expect("the generated leaf must be canonical");
+                    let input = vec![
+                        b'x';
+                        usize::try_from(observed)
+                            .expect("the generated size must fit")
+                    ];
+
+                    let refusal = executor.write_input(
+                        relative,
+                        &input,
+                        NonZeroU64::new(limit).expect("the local limit must be non-zero"),
+                    );
+
+                    prop_assert_eq!(refusal, Err(ArtifactCause::Limit {
+                        limit,
+                        observed: Some(observed),
+                    }));
+                    prop_assert_eq!(executor.used_bytes(), 0);
+                    prop_assert!(!directory.path().join("projection.diff").exists());
+                }
+
+                #[test]
+                fn refuses_every_generated_aggregate_limit_crossing_without_charge(
+                    limit in 1..u64::from(u8::MAX),
+                ) {
+                    let directory = tempfile::tempdir().expect("the owned root must exist");
+                    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
+                        .expect("the owned root must be owner-only");
+                    let root = AbsolutePath::parse(
+                        directory
+                            .path()
+                            .to_str()
+                            .expect("the owned root path must be UTF-8"),
+                    )
+                    .expect("the owned root must parse");
+                    let executor = ProcessArtifactExecutor::new(
+                        root,
+                        NonZeroU64::new(limit).expect("the aggregate limit must be non-zero"),
+                    )
+                    .expect("the artifact executor must open");
+                    let relative = RepositoryPath::parse("projection.diff")
+                        .expect("the generated leaf must be canonical");
+                    let observed = limit.checked_add(1)
+                        .expect("the generated crossing must fit");
+                    let input = vec![
+                        b'x';
+                        usize::try_from(observed)
+                            .expect("the generated size must fit")
+                    ];
+
+                    let refusal = executor.write_input(
+                        relative,
+                        &input,
+                        NonZeroU64::new(observed)
+                            .expect("the local limit must be non-zero"),
+                    );
+
+                    prop_assert_eq!(refusal, Err(ArtifactCause::AggregateLimit {
+                        limit,
+                        observed: Some(observed),
+                    }));
+                    prop_assert_eq!(executor.used_bytes(), 0);
+                    prop_assert!(!directory.path().join("projection.diff").exists());
+                }
+            }
+        }
+
         #[expect(
             clippy::expect_used,
             reason = "property setup must panic rather than discard an invalid filesystem fixture"

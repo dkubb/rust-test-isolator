@@ -486,6 +486,18 @@ pub enum Error {
         /// The complete second listing and child provenance.
         proof: Box<Listing>,
     },
+    /// One invocation-owned projection artifact could not be written exactly.
+    ProjectionArtifact {
+        /// The canonical invocation-relative artifact path.
+        path: RepositoryPath,
+        /// The typed artifact refusal.
+        source: Box<process::ArtifactCause>,
+    },
+    /// One invocation-owned target-span projection could not be prepared.
+    ProjectionInput {
+        /// The exact preparation refusal.
+        detail: String,
+    },
     /// The captured after tree has no UTF-8 source for a target.
     Source {
         /// The missing repository-relative path.
@@ -558,6 +570,8 @@ impl Error {
             | Self::OutcomeVersion { .. }
             | Self::Parse { .. }
             | Self::Process { .. }
+            | Self::ProjectionArtifact { .. }
+            | Self::ProjectionInput { .. }
             | Self::Projection { .. }
             | Self::TargetProjection { .. } => FailureClass::Tooling,
         }
@@ -569,6 +583,10 @@ fn listing_child_observation(child: &ChildResult) -> Observation {
     child.observation.clone()
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the closed mutation refusal display preserves every variant"
+)]
 impl fmt::Display for Error {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -635,6 +653,13 @@ impl fmt::Display for Error {
                 intended.candidates().len(),
                 proof.candidates().len()
             ),
+            Self::ProjectionArtifact { path, source } => write!(
+                f,
+                "cannot write mutation target-span projection {path}: {source}"
+            ),
+            Self::ProjectionInput { detail } => {
+                write!(f, "mutation target-span projection is invalid: {detail}")
+            }
             Self::Source { path } => {
                 write!(f, "captured after tree has no UTF-8 source for {path}")
             }
@@ -681,6 +706,7 @@ impl error::Error for Error {
             Self::CompletedListing { failure } => Some(failure.source()),
             Self::ObservedOutcome { source, .. } => Some(source),
             Self::Process { source } => Some(source),
+            Self::ProjectionArtifact { source, .. } => Some(source.as_ref()),
             Self::SourceRead { source } => Some(source),
             Self::Ambiguous { .. }
             | Self::ArtifactBudget { .. }
@@ -698,6 +724,7 @@ impl error::Error for Error {
             | Self::OutcomeTask { .. }
             | Self::OutcomeVersion { .. }
             | Self::Parse { .. }
+            | Self::ProjectionInput { .. }
             | Self::Projection { .. }
             | Self::Source { .. }
             | Self::Target { .. }
@@ -931,7 +958,112 @@ impl Eq for Listing {}
 pub struct AttributedListing {
     after_tree: ObjectId,
     listing: Listing,
-    targets: Vec<FunctionKey>,
+    projections: Vec<ProjectionSpan>,
+}
+
+/// One attributed candidate's source and validated inclusive line range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProjectionSpan {
+    target: FunctionKey,
+    file: RepositoryPath,
+    first_line: u32,
+    last_line: u32,
+    source: Arc<str>,
+}
+
+/// One mutation projection bounded before every allocation-growing append.
+struct ProjectionDocument {
+    document: String,
+    limit: usize,
+}
+
+impl ProjectionDocument {
+    /// Starts one empty document at the pinned listing-artifact limit.
+    fn new() -> Self {
+        Self {
+            document: String::new(),
+            limit: usize::try_from(LISTING_ARTIFACT_LIMIT_BYTES).unwrap_or(usize::MAX),
+        }
+    }
+
+    /// Appends one complete fragment sequence after one exact bound proof.
+    fn push_fragments<const N: usize>(&mut self, fragments: [&str; N]) -> Result<(), Error> {
+        let additional = fragments
+            .iter()
+            .try_fold(usize::default(), |length, fragment| {
+                length.checked_add(fragment.len())
+            });
+        let within_limit = additional
+            .and_then(|fragment_length| self.document.len().checked_add(fragment_length))
+            .is_some_and(|required| required <= self.limit);
+        if !within_limit {
+            return Err(Error::ProjectionInput {
+                detail: format!(
+                    "the target-span projection exceeds its {}-byte limit",
+                    self.limit
+                ),
+            });
+        }
+        for fragment in fragments {
+            self.document.push_str(fragment);
+        }
+        Ok(())
+    }
+
+    /// Appends one file header without constructing a second path-sized buffer.
+    fn push_file_header(&mut self, path: &str) -> Result<(), Error> {
+        self.push_fragments([
+            "diff --git a/",
+            path,
+            " b/",
+            path,
+            "\n--- a/",
+            path,
+            "\n+++ b/",
+            path,
+            "\n",
+        ])
+    }
+
+    /// Appends one bounded hunk header.
+    fn push_hunk_header(&mut self, first: u32, line_count: u32) -> Result<(), Error> {
+        let first_text = first.to_string();
+        let line_count_text = line_count.to_string();
+        self.push_fragments([
+            "@@ -",
+            &first_text,
+            ",0 +",
+            &first_text,
+            ",",
+            &line_count_text,
+            " @@\n",
+        ])
+    }
+
+    /// Appends one complete inserted line after one exact bound proof.
+    fn push_line(&mut self, line: &str) -> Result<(), Error> {
+        self.push_fragments(["+", line, "\n"])
+    }
+
+    /// Appends one contiguous union of validated captured target spans.
+    fn push_hunk(&mut self, span: &ProjectionSpan, last: u32) -> Result<(), Error> {
+        // The merged union is within this shared source's validated line range.
+        let first = span.first_line;
+        let line_count = last.wrapping_sub(first).wrapping_add(1);
+        self.push_hunk_header(first, line_count)?;
+
+        let offset = usize::try_from(first.wrapping_sub(1)).unwrap_or(usize::MAX);
+        let count = usize::try_from(line_count).unwrap_or(usize::MAX);
+        for line in span.source.lines().skip(offset).take(count) {
+            self.push_line(line)?;
+        }
+        Ok(())
+    }
+
+    /// Consumes the completely bounded projection.
+    fn into_string(self) -> String {
+        self.document
+    }
 }
 
 impl AttributedListing {
@@ -946,7 +1078,10 @@ impl AttributedListing {
     #[inline]
     #[must_use]
     pub fn candidates(&self) -> impl ExactSizeIterator<Item = (&FunctionKey, &Candidate)> + Clone {
-        self.targets.iter().zip(self.listing.candidates())
+        self.projections
+            .iter()
+            .map(|projection| &projection.target)
+            .zip(self.listing.candidates())
     }
 
     /// The exact raw listing and child provenance.
@@ -972,6 +1107,7 @@ enum SelectionProof {
     /// A second exact listing reproduced every attributed candidate.
     Exact {
         listing: Box<Listing>,
+        projection: OwnedArtifactPath,
         regex: String,
     },
 }
@@ -1115,6 +1251,21 @@ impl TargetSelections {
                 detail: format!(
                     "mutation listing artifact {} belongs to another executor instance",
                     artifact.path().relative()
+                ),
+            });
+        }
+        let global_projection = match &self.source.proof {
+            SelectionProof::Empty => None,
+            SelectionProof::Exact { projection, .. } => Some(projection),
+        };
+        if let Some(projection) = global_projection
+            .into_iter()
+            .find(|projection| !executor.owns(projection))
+        {
+            return Err(Error::ProjectionInput {
+                detail: format!(
+                    "mutation target projection {} belongs to another executor instance",
+                    projection.relative()
                 ),
             });
         }
@@ -1775,6 +1926,8 @@ fn observed_error(error: &Error) -> Result<TerminalState, RunnerFailure> {
         | Error::OutcomeVersion { .. }
         | Error::Parse { .. }
         | Error::Process { .. }
+        | Error::ProjectionArtifact { .. }
+        | Error::ProjectionInput { .. }
         | Error::Projection { .. }
         | Error::Source { .. }
         | Error::SourceRead { .. }
@@ -2110,7 +2263,7 @@ pub fn attribute(
     targets: &[TargetFunction],
     snapshot: &TreeSources<'_>,
 ) -> Result<AttributedListing, Error> {
-    let mut sources: BTreeMap<RepositoryPath, String> = BTreeMap::new();
+    let mut sources: BTreeMap<RepositoryPath, Arc<str>> = BTreeMap::new();
     let mut prepared = Vec::with_capacity(targets.len());
     for target in targets {
         let path = &target.id().file;
@@ -2126,12 +2279,12 @@ pub fn attribute(
                         return Err(listing.refusal(Error::SourceRead { source }));
                     }
                 };
-                entry.insert(source)
+                entry.insert(Arc::from(source))
             }
         };
         let file = AbsolutePath::from_relative(path.clone());
-        let location = match TargetSpan::of(file, source, target.id().span) {
-            Ok(span) => span.location,
+        let span = match TargetSpan::of(file, source, target.id().span) {
+            Ok(span) => span,
             Err(error) => {
                 return Err(listing.refusal(Error::Target {
                     function: Box::new(target.key().clone()),
@@ -2139,24 +2292,36 @@ pub fn attribute(
                 }));
             }
         };
-        prepared.push((target, location));
+        prepared.push((
+            target,
+            span.location,
+            ProjectionSpan {
+                target: target.key().clone(),
+                file: path.clone(),
+                first_line: span.first_line,
+                last_line: span.last_line,
+                source: Arc::clone(source),
+            },
+        ));
     }
     let candidates = mem::take(&mut listing.candidates);
-    let mut attributed = Vec::with_capacity(candidates.len());
+    let mut projections = Vec::with_capacity(candidates.len());
     let mut retained = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         let mut matches = prepared
             .iter()
-            .filter(|(target, location)| candidate.matches(target, *location));
-        let Some((target, _location)) = matches.next() else {
+            .filter(|(target, location, _projection)| candidate.matches(target, *location));
+        let Some((_target, _location, projection)) = matches.next() else {
             let (package, file, function, function_span) = candidate.attribution();
-            let claims_target = prepared.iter().any(|(target, target_location)| {
-                package == &target.key().target.package
-                    && file == &target.id().file
-                    && function == &target.key().name
-                    && function_span.start() < target_location.end()
-                    && target_location.start() < function_span.end()
-            });
+            let claims_target = prepared
+                .iter()
+                .any(|(target, target_location, _projection)| {
+                    package == &target.key().target.package
+                        && file == &target.id().file
+                        && function == &target.key().name
+                        && function_span.start() < target_location.end()
+                        && target_location.start() < function_span.end()
+                });
             if claims_target {
                 return Err(listing.refusal(Error::Unattributed {
                     candidate: candidate.name().to_owned(),
@@ -2169,15 +2334,61 @@ pub fn attribute(
                 candidate: candidate.name().to_owned(),
             }));
         }
-        attributed.push(target.key().clone());
+        projections.push(projection.clone());
         retained.push(candidate);
     }
     listing.candidates = retained;
     Ok(AttributedListing {
         after_tree: snapshot.after_tree(),
         listing,
-        targets: attributed,
+        projections,
     })
+}
+
+/// Renders one valid unified diff whose inserted lines are exactly the
+/// requested function spans in the captured after tree.
+fn projection_document<'projection>(
+    projections: impl IntoIterator<Item = &'projection ProjectionSpan>,
+) -> Result<String, Error> {
+    let mut files: BTreeMap<&RepositoryPath, Vec<&ProjectionSpan>> = BTreeMap::new();
+    for span in projections {
+        files.entry(&span.file).or_default().push(span);
+    }
+    let mut document = ProjectionDocument::new();
+    for (path, file_spans) in &mut files {
+        file_spans.sort_by_key(|span| (span.first_line, span.last_line, &span.target));
+        let path_text = path.to_string();
+        document.push_file_header(&path_text)?;
+        let mut remaining = file_spans.iter().copied().peekable();
+        while let Some(starting_span) = remaining.next() {
+            let mut last = starting_span.last_line;
+            while let Some(span) = remaining.next_if(|span| {
+                span.first_line <= last || last.checked_add(1) == Some(span.first_line)
+            }) {
+                last = last.max(span.last_line);
+            }
+            document.push_hunk(starting_span, last)?;
+        }
+    }
+    Ok(document.into_string())
+}
+
+/// Creates one private invocation input exactly once.
+fn prepare_projection(
+    executor: &dyn ListingExecutor,
+    relative: RepositoryPath,
+    document: &str,
+) -> Result<OwnedArtifactPath, Error> {
+    executor
+        .write_projection(
+            relative.clone(),
+            document.as_bytes(),
+            LISTING_ARTIFACT_LIMIT,
+        )
+        .map_err(|source| Error::ProjectionArtifact {
+            path: relative,
+            source: Box::new(source),
+        })
 }
 
 /// The closed deterministic artifact name for one listing phase.
@@ -2205,6 +2416,14 @@ trait ListingExecutor: ArtifactExecutor {
     /// The exact aggregate allowance owned by this executor.
     fn listing_aggregate_limit(&self) -> NonZeroU64;
 
+    /// Binds one invocation input beneath this executor's exact root.
+    fn write_projection(
+        &self,
+        relative: RepositoryPath,
+        document: &[u8],
+        limit: NonZeroU64,
+    ) -> Result<OwnedArtifactPath, process::ArtifactCause>;
+
     /// Mints one request under this executor's own root token.
     fn listing_request(
         &self,
@@ -2225,6 +2444,16 @@ impl ListingExecutor for ProcessArtifactExecutor {
     #[inline]
     fn listing_aggregate_limit(&self) -> NonZeroU64 {
         self.aggregate_limit()
+    }
+
+    #[inline]
+    fn write_projection(
+        &self,
+        relative: RepositoryPath,
+        document: &[u8],
+        limit: NonZeroU64,
+    ) -> Result<OwnedArtifactPath, process::ArtifactCause> {
+        self.write_input(relative, document, limit)
     }
 
     #[inline]
@@ -2388,7 +2617,19 @@ fn prove_selection_with_cancellation(
             proof: SelectionProof::Empty,
         });
     }
-    let regex = exact_regex(&names).map_err(|source| attributed.listing().refusal(source))?;
+    let refuse = |source| attributed.listing().refusal(source);
+    let regex = exact_regex(&names).map_err(&refuse)?;
+    let projection = projection_document(&attributed.projections)
+        .and_then(|document| {
+            prepare_projection(
+                executor,
+                RepositoryPath::invocation_artifact(
+                    InvocationArtifactPath::GlobalMutationProjection,
+                ),
+                &document,
+            )
+        })
+        .map_err(&refuse)?;
     let files = attributed
         .candidates()
         .map(|(_target, candidate)| candidate.attribution().1)
@@ -2402,6 +2643,8 @@ fn prove_selection_with_cancellation(
     }
     arguments.push("--re".to_owned());
     arguments.push(regex.clone());
+    arguments.push("--in-diff".to_owned());
+    arguments.push(projection.path().to_string_lossy().into_owned());
     let proof = acquire_cancellable(
         executor,
         ChildRequest {
@@ -2437,6 +2680,7 @@ fn prove_selection_with_cancellation(
         attributed,
         proof: SelectionProof::Exact {
             listing: Box::new(proof),
+            projection,
             regex,
         },
     })
@@ -3452,10 +3696,16 @@ struct RawPosition {
     reason = "tests fail by panicking; the harness reports the message"
 )]
 mod tests {
+    fn global_projection(selection: &Selection) -> Option<&OwnedArtifactPath> {
+        match &selection.proof {
+            SelectionProof::Empty => None,
+            SelectionProof::Exact { projection, .. } => Some(projection),
+        }
+    }
     use super::{
         AttributedListing, Candidate, Error as MutationError, Execution, ListingExecutor,
-        OutcomeSummary, RawCandidate, RawFunction, RawPosition, RawSpan, TargetSelections,
-        TerminalState, account, attribute, bind_execution_input, exact_regex, execution_input,
+        OutcomeSummary, RawCandidate, RawFunction, RawPosition, RawSpan, Selection, SelectionProof,
+        TargetSelections, account, attribute, bind_execution_input, exact_regex, execution_input,
         gating_failures, parse, parse_outcomes,
     };
     use crate::contracts::inventory::{SUPPORTED_RUNNER, parse as parse_inventory};
@@ -3471,13 +3721,13 @@ mod tests {
         AbsolutePath, BuildConfiguration, FeatureSelection, ObjectId, Profile, RepositoryPath,
         TargetTriple, ToolName, ToolProbe, ToolVersions, Version,
     };
-    use crate::model::task::{Capture, FailedExit, JobLimit, Observation};
+    use crate::model::task::{Capture, FailedExit, JobLimit, Observation, TerminalState};
     use crate::plan::plan_mutation;
     use crate::process::{
-        ArtifactCancellation, ArtifactExecutor, ArtifactRequest, ArtifactResult,
+        ArtifactCancellation, ArtifactCause, ArtifactExecutor, ArtifactRequest, ArtifactResult,
         CancellableChildExecution, Cancellation, CancellationSnapshot, ChildExecution,
-        ChildRequest, ChildResult, Completion, Error, Executor, ProcessArtifactExecutor,
-        ProcessExecutor, StdoutCapture, default_execute_cancellable,
+        ChildRequest, ChildResult, Completion, Error, Executor, OwnedArtifactPath,
+        ProcessArtifactExecutor, ProcessExecutor, StdoutCapture, default_execute_cancellable,
         materialize_cancellation_poison,
     };
     use core::cell::RefCell;
@@ -3693,13 +3943,19 @@ mod tests {
         }
     }
 
-    mod error_display {
+    pub(in crate::adapters::mutation) mod error_display {
         use super::{Fake, MutationError, attributed, list, retained_observation};
+        use crate::adapters::mutation::{
+            ListingCancellationCause, ListingKind, completed_listing_for_test,
+        };
+        use crate::git::blob::Error as BlobError;
         use crate::model::repository::RepositoryPath;
-        use crate::model::task::{FailedExit, Observation};
+        use crate::model::task::{FailedExit, Observation, TaskDiscriminator, TaskId};
+        use crate::process::ArtifactCause;
         use crate::process::Error as ProcessError;
         use core::num::NonZeroU8;
         use std::path::Path;
+        use std::sync::Arc;
 
         #[test]
         fn renders_listing_artifact_configuration_refusals() {
@@ -3933,39 +4189,366 @@ mod tests {
                 "mutation candidate target double_until was not requested"
             );
         }
-    }
-
-    mod error_source {
-        use super::MutationError;
-        use crate::process::Error as ProcessError;
-        use core::error::Error as _;
 
         #[test]
-        fn exposes_the_process_failure() {
-            let error = MutationError::Process {
-                source: ProcessError::Spawn {
-                    command: "cargo mutants --list --json".to_owned(),
-                    detail: "missing".to_owned(),
-                },
+        fn renders_contract_and_outcome_refusals() {
+            let contract = MutationError::ContractSelection {
+                detail: "contract".to_owned(),
+            };
+            let accounting = MutationError::OutcomeAccounting {
+                detail: "accounting".to_owned(),
+            };
+            let parse = MutationError::OutcomeParse {
+                detail: "document".to_owned(),
+            };
+            let version = MutationError::OutcomeVersion {
+                found: "28.0.0".to_owned(),
             };
 
-            let source = error.source().map(ToString::to_string);
-
             assert_eq!(
-                source,
-                Some("cargo mutants --list --json could not run: missing".to_owned())
+                contract.to_string(),
+                "mutation contract selection is invalid: contract"
+            );
+            assert_eq!(
+                accounting.to_string(),
+                "mutation outcome accounting failed: accounting"
+            );
+            assert_eq!(
+                parse.to_string(),
+                "cargo-mutants outcomes are invalid: document"
+            );
+            assert_eq!(
+                version.to_string(),
+                "cargo-mutants outcomes report unsupported version 28.0.0"
             );
         }
 
         #[test]
-        fn rejects_a_non_source_variant() {
-            let error = MutationError::Parse {
-                detail: "invalid".to_owned(),
+        fn renders_task_and_observed_outcome_refusals() {
+            let expected = TaskId {
+                target: super::target("double_until").key().clone(),
+                discriminator: TaskDiscriminator::MutationUnit,
+            };
+            let found = TaskId {
+                target: super::target("double_until").key().clone(),
+                discriminator: TaskDiscriminator::MutationProperty,
+            };
+            let task = MutationError::OutcomeTask {
+                expected: Box::new(expected.clone()),
+                found: Box::new(found),
+            };
+            let observed = MutationError::ObservedOutcome {
+                source: Box::new(MutationError::OutcomeTask {
+                    expected: Box::new(expected.clone()),
+                    found: Box::new(expected.clone()),
+                }),
+                observation: Box::new(Observation::blank()),
+            };
+            let unplanned = MutationError::UnplannedTask {
+                task: Box::new(expected),
             };
 
-            let source = error.source();
+            assert!(task.to_string().contains("differs from expected task"));
+            assert!(observed.to_string().contains("differs from expected task"));
+            assert!(unplanned.to_string().contains("is not in the sealed plan"));
+        }
 
-            assert!(source.is_none());
+        #[test]
+        fn renders_source_and_projection_input_refusals() {
+            let path =
+                RepositoryPath::parse("alpha/src/lib.rs").expect("the source path must parse");
+            let source_read = MutationError::SourceRead {
+                source: BlobError::Listing {
+                    path,
+                    detail: "malformed".to_owned(),
+                },
+            };
+            let input = MutationError::ProjectionInput {
+                detail: "invalid range".to_owned(),
+            };
+            let artifact = MutationError::ProjectionArtifact {
+                path: RepositoryPath::parse("projection.diff")
+                    .expect("the projection path must parse"),
+                source: Box::new(ArtifactCause::Io {
+                    operation: "write",
+                    detail: "refused".to_owned(),
+                }),
+            };
+
+            assert!(source_read.to_string().contains("malformed"));
+            assert_eq!(
+                input.to_string(),
+                "mutation target-span projection is invalid: invalid range"
+            );
+            assert_eq!(
+                artifact.to_string(),
+                "cannot write mutation target-span projection projection.diff: write failed: refused"
+            );
+        }
+
+        #[test]
+        fn delegates_completed_and_observed_listing_refusals() {
+            let listing = list(&Fake::new("[]"), Path::new("/workspace"))
+                .expect("the empty listing must build");
+            let completed = completed_listing_for_test(
+                ListingKind::Global,
+                listing.request().clone(),
+                Arc::clone(&listing.completed),
+                MutationError::Parse {
+                    detail: "malformed".to_owned(),
+                },
+            );
+            let cancelled = MutationError::Cancelled {
+                failure: super::cancelled_listing(ListingCancellationCause::FailFast),
+            };
+
+            assert_eq!(
+                completed.to_string(),
+                "cargo-mutants listing is invalid: malformed"
+            );
+            assert!(cancelled.to_string().contains("stopped by fail-fast"));
+        }
+
+        /// Exercises every closed display arm from the exact owner contract.
+        pub(in crate::adapters::mutation) fn exercise_all() {
+            renders_listing_artifact_configuration_refusals();
+            renders_an_invalid_artifact_topology();
+            renders_an_invalid_candidate();
+            renders_an_invalid_listing();
+            renders_a_duplicate_selection();
+            renders_an_empty_selection();
+            renders_an_unsuccessful_listing();
+            renders_a_process_failure();
+            renders_an_ambiguous_candidate();
+            renders_missing_captured_source();
+            renders_an_invalid_target();
+            renders_an_unattributed_candidate();
+            renders_a_selection_projection_failure();
+            renders_a_duplicate_target();
+            renders_a_target_projection_failure();
+            renders_an_unrequested_target();
+            renders_contract_and_outcome_refusals();
+            renders_task_and_observed_outcome_refusals();
+            renders_source_and_projection_input_refusals();
+            delegates_completed_and_observed_listing_refusals();
+        }
+    }
+
+    pub(in crate::adapters::mutation) mod error {
+        pub(in crate::adapters::mutation) mod class {
+            use super::super::{Fake, MutationError, list, retained_observation};
+            use crate::adapters::mutation::{ListingKind, completed_listing_for_test};
+            use crate::failure::FailureClass;
+            use crate::git::blob::Error as BlobError;
+            use crate::model::repository::RepositoryPath;
+            use crate::model::task::Observation;
+            use crate::process::ArtifactCause;
+            use std::path::Path;
+            use std::sync::Arc;
+
+            pub(in crate::adapters::mutation) fn exercise(detail: &str) {
+                let input = MutationError::ProjectionInput {
+                    detail: detail.to_owned(),
+                };
+                let artifact = MutationError::ProjectionArtifact {
+                    path: RepositoryPath::parse("projection.diff")
+                        .expect("the projection path must parse"),
+                    source: Box::new(ArtifactCause::Io {
+                        operation: "write invocation input",
+                        detail: detail.to_owned(),
+                    }),
+                };
+
+                assert_eq!(input.class(), FailureClass::Tooling);
+                assert_eq!(artifact.class(), FailureClass::Tooling);
+
+                let listing = list(&Fake::new("[]"), Path::new("/workspace"))
+                    .expect("the empty listing must build");
+                let completed = completed_listing_for_test(
+                    ListingKind::Global,
+                    listing.request().clone(),
+                    Arc::clone(&listing.completed),
+                    MutationError::Candidate {
+                        name: "candidate".to_owned(),
+                        detail: detail.to_owned(),
+                    },
+                );
+                let observed = MutationError::ObservedOutcome {
+                    source: Box::new(MutationError::EmptySelection),
+                    observation: Box::new(Observation::blank()),
+                };
+                let source_read = MutationError::SourceRead {
+                    source: BlobError::Listing {
+                        path: RepositoryPath::parse("alpha/src/lib.rs")
+                            .expect("the source path must parse"),
+                        detail: detail.to_owned(),
+                    },
+                };
+                let internal = MutationError::ArtifactPath {
+                    detail: detail.to_owned(),
+                };
+
+                assert_eq!(completed.class(), FailureClass::Discovery);
+                assert_eq!(observed.class(), FailureClass::Contract);
+                assert_eq!(source_read.class(), FailureClass::Tooling);
+                assert_eq!(internal.class(), FailureClass::Internal);
+                assert!(retained_observation(&completed).is_some());
+                assert_eq!(retained_observation(&observed), Some(Observation::blank()));
+                assert!(retained_observation(&source_read).is_none());
+                assert!(retained_observation(&internal).is_none());
+            }
+
+            #[test]
+            fn classifies_a_target_span_projection_refusal_as_tooling() {
+                exercise("projection refused");
+            }
+        }
+
+        pub(in crate::adapters::mutation) mod fmt {
+            pub(in crate::adapters::mutation) mod display {
+                pub(in crate::adapters::mutation) mod fmt {
+                    use super::super::super::super::{MutationError, error_display};
+                    use crate::model::repository::RepositoryPath;
+                    use crate::process::ArtifactCause;
+                    use std::sync::Once;
+
+                    pub(in crate::adapters::mutation) fn exercise(detail: &str) {
+                        static CLOSED_VARIANTS: Once = Once::new();
+                        CLOSED_VARIANTS.call_once(error_display::exercise_all);
+                        let input = MutationError::ProjectionInput {
+                            detail: detail.to_owned(),
+                        };
+                        let artifact = MutationError::ProjectionArtifact {
+                            path: RepositoryPath::parse("projection.diff")
+                                .expect("the projection path must parse"),
+                            source: Box::new(ArtifactCause::Io {
+                                operation: "write invocation input",
+                                detail: detail.to_owned(),
+                            }),
+                        };
+
+                        assert_eq!(
+                            input.to_string(),
+                            format!("mutation target-span projection is invalid: {detail}")
+                        );
+                        assert_eq!(
+                            artifact.to_string(),
+                            format!(
+                                "cannot write mutation target-span projection projection.diff: \
+                                 write invocation input failed: {detail}"
+                            )
+                        );
+                    }
+
+                    #[test]
+                    fn renders_a_target_span_projection_refusal() {
+                        exercise("projection refused");
+                    }
+                }
+            }
+        }
+
+        #[expect(
+            clippy::module_inception,
+            reason = "the contract path mirrors the exact Rust source identity"
+        )]
+        pub(in crate::adapters::mutation) mod error {
+            #[expect(
+                clippy::module_inception,
+                reason = "the contract path mirrors the exact Rust source identity"
+            )]
+            pub(in crate::adapters::mutation) mod error {
+                pub(in crate::adapters::mutation) mod source {
+                    use super::super::super::super::{Fake, MutationError, list};
+                    use crate::adapters::mutation::{ListingKind, completed_listing_for_test};
+                    use crate::git::blob::Error as BlobError;
+                    use crate::model::repository::RepositoryPath;
+                    use crate::model::task::Observation;
+                    use crate::process::ArtifactCause;
+                    use crate::process::Error as ProcessError;
+                    use core::error::Error as _;
+                    use std::path::Path;
+                    use std::sync::Arc;
+
+                    pub(in crate::adapters::mutation) fn exercise(detail: &str) {
+                        let input = MutationError::ProjectionInput {
+                            detail: detail.to_owned(),
+                        };
+                        let artifact = MutationError::ProjectionArtifact {
+                            path: RepositoryPath::parse("projection.diff")
+                                .expect("the projection path must parse"),
+                            source: Box::new(ArtifactCause::Io {
+                                operation: "write invocation input",
+                                detail: detail.to_owned(),
+                            }),
+                        };
+
+                        assert!(input.source().is_none());
+                        assert!(matches!(
+                            artifact.source(),
+                            Some(source) if source.to_string()
+                                == format!("write invocation input failed: {detail}")
+                        ));
+
+                        let listing = list(&Fake::new("[]"), Path::new("/workspace"))
+                            .expect("the empty listing must build");
+                        let completed = completed_listing_for_test(
+                            ListingKind::Global,
+                            listing.request().clone(),
+                            Arc::clone(&listing.completed),
+                            MutationError::Parse {
+                                detail: detail.to_owned(),
+                            },
+                        );
+                        let observed = MutationError::ObservedOutcome {
+                            source: Box::new(MutationError::OutcomeParse {
+                                detail: detail.to_owned(),
+                            }),
+                            observation: Box::new(Observation::blank()),
+                        };
+                        let source_read = MutationError::SourceRead {
+                            source: BlobError::Listing {
+                                path: RepositoryPath::parse("alpha/src/lib.rs")
+                                    .expect("the source path must parse"),
+                                detail: detail.to_owned(),
+                            },
+                        };
+                        let process = MutationError::Process {
+                            source: ProcessError::Spawn {
+                                command: "cargo mutants --list --json".to_owned(),
+                                detail: detail.to_owned(),
+                            },
+                        };
+
+                        assert!(completed.source().is_some());
+                        assert!(observed.source().is_some());
+                        assert!(source_read.source().is_some());
+                        assert!(process.source().is_some());
+                    }
+
+                    #[test]
+                    fn exposes_the_process_failure() {
+                        let error = MutationError::Process {
+                            source: ProcessError::Spawn {
+                                command: "cargo mutants --list --json".to_owned(),
+                                detail: "missing".to_owned(),
+                            },
+                        };
+
+                        let source = error.source().map(ToString::to_string);
+
+                        assert_eq!(
+                            source,
+                            Some("cargo mutants --list --json could not run: missing".to_owned())
+                        );
+                    }
+
+                    #[test]
+                    fn rejects_a_target_span_projection_without_a_source() {
+                        exercise("projection refused");
+                    }
+                }
+            }
         }
     }
 
@@ -4007,6 +4590,7 @@ mod tests {
         exit: Option<NonZeroU8>,
         failure_ordinal: usize,
         output: String,
+        projection_writable: bool,
         requests: RefCell<Vec<ArtifactRequest>>,
         source: PathBuf,
         stderr: String,
@@ -4019,6 +4603,13 @@ mod tests {
 
         pub(super) fn failed(output: &str, stderr: &str, exit: NonZeroU8) -> Self {
             Self::with_completion(output, stderr, Some(exit))
+        }
+
+        fn with_read_only_projection(output: &str) -> Self {
+            Self {
+                projection_writable: false,
+                ..Self::new(output)
+            }
         }
 
         fn failing_at(output: &str, stderr: &str, exit: NonZeroU8, ordinal: usize) -> Self {
@@ -4066,6 +4657,7 @@ mod tests {
                 exit,
                 failure_ordinal: 0,
                 output: output.to_owned(),
+                projection_writable: true,
                 requests: RefCell::new(Vec::new()),
                 source,
                 stderr: stderr.to_owned(),
@@ -4144,6 +4736,21 @@ mod tests {
             self.executor.aggregate_limit()
         }
 
+        fn write_projection(
+            &self,
+            relative: RepositoryPath,
+            document: &[u8],
+            limit: NonZeroU64,
+        ) -> Result<OwnedArtifactPath, ArtifactCause> {
+            if !self.projection_writable {
+                return Err(ArtifactCause::Io {
+                    operation: "write injected projection",
+                    detail: "the projection writer refused".to_owned(),
+                });
+            }
+            self.executor.write_input(relative, document, limit)
+        }
+
         fn listing_request(
             &self,
             child: ChildRequest,
@@ -4212,6 +4819,15 @@ mod tests {
     impl ListingExecutor for RefusingFake {
         fn listing_aggregate_limit(&self) -> NonZeroU64 {
             self.executor.aggregate_limit()
+        }
+
+        fn write_projection(
+            &self,
+            relative: RepositoryPath,
+            document: &[u8],
+            limit: NonZeroU64,
+        ) -> Result<OwnedArtifactPath, ArtifactCause> {
+            self.executor.write_input(relative, document, limit)
         }
 
         fn listing_request(
@@ -4803,6 +5419,185 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    mod process_artifact_executor {
+        mod listing_executor {
+            mod write_projection {
+                use crate::adapters::mutation::ListingExecutor as _;
+                use crate::adapters::mutation::tests::artifact_executor;
+                use crate::model::repository::RepositoryPath;
+                use crate::process::ArtifactCause;
+                use core::num::NonZeroU64;
+                use std::fs;
+
+                #[test]
+                fn forwards_the_complete_document_to_the_owned_input() {
+                    let (directory, executor) = artifact_executor(16);
+                    let relative = RepositoryPath::parse("projection.diff")
+                        .expect("the projection path must parse");
+                    let expected_path = directory.path().join("projection.diff");
+                    let limit = NonZeroU64::new(4).expect("the local limit must be non-zero");
+
+                    let result = executor.write_projection(relative.clone(), b"diff", limit);
+
+                    assert_eq!(
+                        result.map(|path| (path.relative().clone(), path.path().to_path_buf())),
+                        Ok((relative, expected_path.clone()))
+                    );
+                    assert_eq!(
+                        fs::read(expected_path).expect("the input must be readable"),
+                        b"diff"
+                    );
+                    assert_eq!(executor.used_bytes(), 4);
+                }
+
+                #[test]
+                fn propagates_the_input_refusal_without_creating_or_charging() {
+                    let (directory, executor) = artifact_executor(16);
+                    let relative = RepositoryPath::parse("projection.diff")
+                        .expect("the projection path must parse");
+
+                    let result = executor.write_projection(relative, b"diff", NonZeroU64::MIN);
+
+                    assert_eq!(
+                        result,
+                        Err(ArtifactCause::Limit {
+                            limit: 1,
+                            observed: Some(4)
+                        })
+                    );
+                    assert_eq!(executor.used_bytes(), 0);
+                    assert!(!directory.path().join("projection.diff").exists());
+                }
+            }
+        }
+    }
+
+    pub(in crate::adapters::mutation) mod attributed_listing {
+        pub(in crate::adapters::mutation) mod candidates {
+            use crate::adapters::mutation::tests::{
+                ATTRIBUTION_JSON, attributed, attributed_sources_on, empty_attributed, target,
+                target_with_span,
+            };
+            use crate::adapters::mutation::{AttributedListing, Candidate, parse};
+            use crate::model::function::FunctionKey;
+            use serde_json::Value;
+            use std::path::Path;
+
+            pub(in crate::adapters::mutation) fn fixture(
+                suffixes: &[String],
+                reverse: bool,
+            ) -> (AttributedListing, Vec<(FunctionKey, Candidate)>) {
+                let mut templates: Vec<Value> = serde_json::from_str(ATTRIBUTION_JSON)
+                    .expect("the candidate template must parse");
+                let template = templates
+                    .pop()
+                    .expect("the template contains one candidate");
+                let mut source = String::new();
+                let mut targets = Vec::new();
+                let mut entries = Vec::new();
+                for (index, suffix) in suffixes.iter().enumerate() {
+                    let name = format!("candidate_{suffix}_{index}");
+                    let body = format!("pub fn {name}() -> u64 {{\n    0\n}}\n");
+                    let start = u32::try_from(source.len()).expect("the fixture offset must fit");
+                    let length =
+                        u32::try_from(body.len().checked_sub(1).expect("the body is nonempty"))
+                            .expect("the fixture length must fit");
+                    targets.push(target_with_span(&name, start, length));
+                    source.push_str(&body);
+                    let first = u32::try_from(index)
+                        .expect("the fixture index must fit")
+                        .checked_mul(3)
+                        .expect("the fixture line must fit")
+                        .checked_add(1)
+                        .expect("the fixture line must fit");
+                    let mutation = first.checked_add(1).expect("the mutation line must fit");
+                    let last = first.checked_add(2).expect("the final line must fit");
+                    let mut entry = template.clone();
+                    *entry
+                        .pointer_mut("/function/function_name")
+                        .expect("the function name exists") = Value::String(name.clone());
+                    *entry
+                        .pointer_mut("/function/span/start/line")
+                        .expect("the first line exists") = Value::from(first);
+                    *entry
+                        .pointer_mut("/function/span/end/line")
+                        .expect("the last line exists") = Value::from(last);
+                    *entry
+                        .pointer_mut("/span/start/line")
+                        .expect("the mutation start exists") = Value::from(mutation);
+                    *entry
+                        .pointer_mut("/span/end/line")
+                        .expect("the mutation end exists") = Value::from(mutation);
+                    *entry.get_mut("name").expect("the external name exists") = Value::String(
+                        format!("alpha/src/lib.rs:{mutation}:5: replace {name} -> u64 with 0"),
+                    );
+                    *entry.get_mut("diff").expect("the diff exists") =
+                        Value::String(format!("patch-{suffix}-{index}"));
+                    entries.push(entry);
+                }
+                let ordered_document = Value::Array(entries.clone()).to_string();
+                let mut expected: Vec<_> = targets
+                    .iter()
+                    .map(|target| target.key().clone())
+                    .zip(
+                        parse(&ordered_document)
+                            .expect("the expected complete candidates must parse"),
+                    )
+                    .collect();
+                if reverse {
+                    entries.reverse();
+                    expected.reverse();
+                }
+                let document = Value::Array(entries).to_string();
+                let attributed =
+                    attributed_sources_on(Path::new("/workspace"), &source, &targets, &document);
+                (attributed, expected)
+            }
+
+            #[test]
+            fn returns_no_pairs_for_an_empty_listing() {
+                let attributed = empty_attributed();
+
+                let result = attributed.candidates().collect::<Vec<_>>();
+
+                assert_eq!(result, Vec::new());
+            }
+
+            #[test]
+            fn pairs_the_only_candidate_with_its_complete_target() {
+                let attributed = attributed();
+                let expected = parse(ATTRIBUTION_JSON).expect("the expected candidate must parse");
+                let target = target("double_until");
+
+                let result = attributed.candidates().collect::<Vec<_>>();
+
+                assert_eq!(
+                    result,
+                    expected
+                        .iter()
+                        .map(|candidate| (target.key(), candidate))
+                        .collect::<Vec<_>>()
+                );
+            }
+
+            #[test]
+            fn keeps_distinct_target_candidate_pairs_in_reported_order() {
+                let (attributed, expected) = fixture(
+                    &["zeta".to_owned(), "alpha".to_owned(), "middle".to_owned()],
+                    true,
+                );
+
+                let result = attributed
+                    .candidates()
+                    .map(|(target, candidate)| (target.clone(), candidate.clone()))
+                    .collect::<Vec<_>>();
+
+                assert_eq!(result, expected);
+            }
+        }
+    }
+
     mod listing {
         mod partial_eq {
             mod eq {
@@ -5023,7 +5818,7 @@ mod tests {
         }
     }
 
-    pub(super) fn target_with_span(name: &str, start: u32, length: u32) -> TargetFunction {
+    fn target_at_path_with_span(path: &str, name: &str, start: u32, length: u32) -> TargetFunction {
         let key = FunctionKey {
             target: CargoTarget {
                 package: PackageName::parse("alpha").expect("the package must parse"),
@@ -5036,7 +5831,7 @@ mod tests {
         };
         let id = FunctionId {
             key,
-            file: RepositoryPath::parse("alpha/src/lib.rs").expect("the path must parse"),
+            file: RepositoryPath::parse(path).expect("the path must parse"),
             span: SourceRange::new(start, length).expect("the span must build"),
         };
         TargetFunction::new(
@@ -5046,6 +5841,10 @@ mod tests {
             &CfgActivity::Active,
         )
         .expect("the active target must build")
+    }
+
+    pub(super) fn target_with_span(name: &str, start: u32, length: u32) -> TargetFunction {
+        target_at_path_with_span("alpha/src/lib.rs", name, start, length)
     }
 
     pub(super) fn target(name: &str) -> TargetFunction {
@@ -5131,6 +5930,36 @@ mod tests {
                 format!("100644 blob {}\t{path}\0", tree())
             } else {
                 SOURCE.to_owned()
+            };
+            Ok(GitCompletion::Succeeded { stdout })
+        }
+
+        fn run_with_index(
+            &self,
+            _index_file: &Path,
+            arguments: &[&str],
+        ) -> Result<GitCompletion, GitError> {
+            self.run(arguments)
+        }
+    }
+
+    #[derive(Debug)]
+    struct CapturedSource<'source>(&'source str);
+
+    #[expect(
+        clippy::missing_trait_methods,
+        reason = "the source fixture intentionally retains the cancellable defaults"
+    )]
+    impl Runner for CapturedSource<'_> {
+        fn run(&self, arguments: &[&str]) -> Result<GitCompletion, GitError> {
+            let stdout = if arguments.first() == Some(&"ls-tree") {
+                let path = arguments
+                    .last()
+                    .and_then(|argument| argument.strip_prefix(":(top,literal)"))
+                    .expect("the exact-path listing must carry a root-relative literal path");
+                format!("100644 blob {}\t{path}\0", tree())
+            } else {
+                self.0.to_owned()
             };
             Ok(GitCompletion::Succeeded { stdout })
         }
@@ -5327,6 +6156,41 @@ mod tests {
         let listing = list(&Fake::new(document), directory).expect("the exact listing must build");
         attribute(listing, from_ref(&target("double_until")), &snapshot)
             .expect("the exact candidate must attribute")
+    }
+
+    /// Builds one attributed fixture from an independently captured source.
+    fn attributed_source_on(
+        directory: &Path,
+        source: &str,
+        target: &TargetFunction,
+        document: &str,
+    ) -> AttributedListing {
+        attributed_sources_on(directory, source, from_ref(target), document)
+    }
+
+    /// Builds one attributed fixture for several independently captured spans.
+    fn attributed_sources_on(
+        directory: &Path,
+        source: &str,
+        targets: &[TargetFunction],
+        document: &str,
+    ) -> AttributedListing {
+        let git = CapturedSource(source);
+        let snapshot = TreeSources::new(&git, tree(), tree());
+        let listing = list(&Fake::new(document), directory).expect("the listing must build");
+        attribute(listing, targets, &snapshot)
+            .expect("the candidates must attribute to the captured source")
+    }
+
+    /// Builds an admitted initial listing that retains a duplicate candidate.
+    pub(super) fn duplicated_attributed_on(directory: &Path) -> AttributedListing {
+        let git = Captured;
+        let snapshot = TreeSources::new(&git, tree(), tree());
+        let duplicate = duplicate_listing(ATTRIBUTION_JSON);
+        let listing =
+            list(&Fake::new(&duplicate), directory).expect("the duplicate listing must build");
+        attribute(listing, from_ref(&target("double_until")), &snapshot)
+            .expect("both exact candidates must attribute")
     }
 
     /// Duplicates the sole candidate in one single-candidate listing.
@@ -6494,8 +7358,77 @@ mod tests {
 
     pub(super) mod prove_selection {
         use super::{
+            TargetFunction, attributed_source_on, attributed_sources_on, duplicated_attributed_on,
+            target_at_path_with_span, target_with_span,
+        };
+        use crate::process::{
+            ArtifactCause, ChildRequest, Completion, Executor as _, ProcessExecutor, StdoutCapture,
+        };
+        use std::fs;
+        use tempfile::tempdir;
+        fn candidate(
+            path: &str,
+            function: &str,
+            first_line: u32,
+            last_line: u32,
+            end_column: usize,
+        ) -> serde_json::Value {
+            let mut listing: Vec<serde_json::Value> = serde_json::from_str(super::ATTRIBUTION_JSON)
+                .expect("the baseline listing fixture must parse");
+            let mut value = listing.pop().expect("the fixture contains one candidate");
+            let start_column: u32 = 1;
+            let end_mutation_column: u32 = 2;
+            for (pointer, replacement) in [
+                ("/file", path.into()),
+                ("/function/function_name", function.into()),
+                ("/function/span/start/line", first_line.into()),
+                ("/function/span/end/line", last_line.into()),
+                ("/function/span/end/column", end_column.into()),
+                (
+                    "/name",
+                    format!("{path}:{first_line}:1: replace {function} -> u64 with 0").into(),
+                ),
+                ("/span/start/line", first_line.into()),
+                ("/span/start/column", start_column.into()),
+                ("/span/end/line", first_line.into()),
+                ("/span/end/column", end_mutation_column.into()),
+            ] {
+                *value
+                    .pointer_mut(pointer)
+                    .expect("the candidate field must exist") = replacement;
+            }
+            value
+        }
+
+        fn projection_limit_fixture(line_length: usize) -> (String, TargetFunction, String) {
+            let line = "x".repeat(line_length);
+            let length = u32::try_from(line.len()).expect("the source length must fit u32");
+            let mut source = line;
+            source.push('\n');
+            let document = serde_json::Value::Array(vec![candidate(
+                "alpha/src/lib.rs",
+                "double_until",
+                1,
+                1,
+                line_length.wrapping_add(1),
+            )])
+            .to_string();
+            (
+                source,
+                target_with_span("double_until", 0, length),
+                document,
+            )
+        }
+
+        fn single_line_projection_fixed_length(path: &str, first_line: u32) -> usize {
+            format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -{first_line},0 +{first_line},1 @@\n+\n"
+            )
+            .len()
+        }
+        use super::{
             ATTRIBUTION_JSON, Fake, JSON, MutationError, RefusingFake, attributed,
-            completed_initial_source, empty_attributed, mixed_listing, prove_selection,
+            completed_initial_source, empty_attributed, prove_selection,
         };
         use crate::process::Error as ProcessError;
         use std::path::Path;
@@ -6565,13 +7498,16 @@ mod tests {
             let proof = selection
                 .global_proof()
                 .expect("a non-empty selection has a proof");
+            let projection = super::global_projection(&selection)
+                .expect("a non-empty selection has a span projection");
             assert_eq!(
                 proof.request().child().rendered(),
                 format!(
-                    "cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --workspace --list --json --file alpha/src/lib.rs --re {}",
+                    "cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --workspace --list --json --file alpha/src/lib.rs --re {} --in-diff {}",
                     selection
                         .global_regex()
-                        .expect("a non-empty selection has a regex")
+                        .expect("a non-empty selection has a regex"),
+                    projection.path().display()
                 )
             );
             assert_eq!(
@@ -6579,8 +7515,70 @@ mod tests {
                 "mutation/listings/global.json"
             );
             assert_eq!(proof.artifact().path(), proof.request().stdout());
+            assert_eq!(
+                fs::read_to_string(projection.path()).expect("the projection must remain readable"),
+                "diff --git a/alpha/src/lib.rs b/alpha/src/lib.rs\n\
+                 --- a/alpha/src/lib.rs\n\
+                 +++ b/alpha/src/lib.rs\n\
+                 @@ -1,0 +1,3 @@\n\
+                 +pub fn double_until() -> u64 {\n\
+                 +    0\n\
+                 +}\n"
+            );
             assert_eq!(selection.attributed().candidates().len(), 1);
             assert_eq!(proof.candidates().len(), 1);
+        }
+
+        #[test]
+        fn renders_each_ordered_union_of_exact_target_spans_once() {
+            const SOURCE: &str = "a0\na1\na2\na3\na4\na5\na6\n";
+            let targets = [
+                target_at_path_with_span("alpha/src/lib.rs", "first", 0, 8),
+                target_at_path_with_span("alpha/src/lib.rs", "contained", 3, 5),
+                target_at_path_with_span("alpha/src/lib.rs", "overlap", 6, 5),
+                target_at_path_with_span("alpha/src/lib.rs", "adjacent", 12, 2),
+                target_at_path_with_span("alpha/src/lib.rs", "disjoint", 18, 2),
+                target_at_path_with_span("zeta/src/lib.rs", "later_file", 3, 2),
+            ];
+            let document = serde_json::Value::Array(vec![
+                candidate("zeta/src/lib.rs", "later_file", 2, 2, 3),
+                candidate("alpha/src/lib.rs", "disjoint", 7, 7, 3),
+                candidate("alpha/src/lib.rs", "adjacent", 5, 5, 3),
+                candidate("alpha/src/lib.rs", "overlap", 3, 4, 3),
+                candidate("alpha/src/lib.rs", "contained", 2, 3, 3),
+                candidate("alpha/src/lib.rs", "first", 1, 3, 3),
+            ])
+            .to_string();
+            let attributed =
+                attributed_sources_on(Path::new("/workspace"), SOURCE, &targets, &document);
+            let executor = Fake::new(&document);
+
+            let selection = prove_selection(&executor, Path::new("/workspace"), attributed)
+                .expect("every exact target-span union must prove");
+            let projection = super::global_projection(&selection)
+                .expect("the non-empty selection must retain its projection");
+            let actual = fs::read_to_string(projection.path())
+                .expect("the target-span union must remain readable");
+
+            assert_eq!(
+                actual,
+                "diff --git a/alpha/src/lib.rs b/alpha/src/lib.rs\n\
+                 --- a/alpha/src/lib.rs\n\
+                 +++ b/alpha/src/lib.rs\n\
+                 @@ -1,0 +1,5 @@\n\
+                 +a0\n\
+                 +a1\n\
+                 +a2\n\
+                 +a3\n\
+                 +a4\n\
+                 @@ -7,0 +7,1 @@\n\
+                 +a6\n\
+                 diff --git a/zeta/src/lib.rs b/zeta/src/lib.rs\n\
+                 --- a/zeta/src/lib.rs\n\
+                 +++ b/zeta/src/lib.rs\n\
+                 @@ -2,0 +2,1 @@\n\
+                 +a1\n"
+            );
         }
 
         #[test]
@@ -6619,13 +7617,10 @@ mod tests {
                 .candidates()
                 .map(|(_target, candidate)| candidate.name().to_owned())
                 .collect::<Vec<_>>();
+            let mixed = super::mixed_listing();
 
-            let error = prove_selection(
-                &Fake::new(&mixed_listing()),
-                Path::new("/workspace"),
-                attributed,
-            )
-            .expect_err("the complete external selection must refuse the extra candidate");
+            let error = prove_selection(&Fake::new(&mixed), Path::new("/workspace"), attributed)
+                .expect_err("the complete external selection must refuse the extra candidate");
 
             assert!(matches!(
                 error,
@@ -6659,22 +7654,679 @@ mod tests {
         }
 
         #[test]
+        fn refuses_reusing_the_same_create_new_projection_path() {
+            exercise_reused_global_projection(Path::new("/workspace"));
+        }
+
+        pub(in crate::adapters::mutation) fn exercise_reused_global_projection(directory: &Path) {
+            let executor = Fake::new(ATTRIBUTION_JSON);
+
+            prove_selection(&executor, directory, super::attributed_on(directory))
+                .expect("the first span projection must prove");
+            let attributed = super::attributed_on(directory);
+            let expected_request = attributed.listing().request().clone();
+            let expected_result = Arc::clone(&attributed.listing().completed);
+            let requests_before = executor.requests.borrow().clone();
+            let bytes_before = executor.executor.used_bytes();
+            let projection_path = executor
+                .owned
+                .path()
+                .join("mutation-projection-global.diff");
+            let document_before =
+                fs::read(&projection_path).expect("the original projection must exist");
+
+            let error = prove_selection(&executor, directory, attributed)
+                .expect_err("the same projection path must not be reused");
+
+            let source = completed_initial_source(&error, &expected_request, &expected_result);
+            assert_eq!(
+                source,
+                &MutationError::ProjectionArtifact {
+                    path: super::RepositoryPath::parse("mutation-projection-global.diff")
+                        .expect("the exact projection path must parse"),
+                    source: Box::new(ArtifactCause::Existing {
+                        path: projection_path.clone()
+                    }),
+                }
+            );
+            assert_eq!(*executor.requests.borrow(), requests_before);
+            assert_eq!(executor.executor.used_bytes(), bytes_before);
+            assert_eq!(
+                fs::read(projection_path).expect("the original projection must remain"),
+                document_before
+            );
+        }
+
+        #[test]
+        fn refuses_an_unwritable_global_projection_before_starting_a_child() {
+            exercise_unwritable_global_projection(Path::new("/workspace"));
+        }
+
+        pub(in crate::adapters::mutation) fn exercise_unwritable_global_projection(
+            directory: &Path,
+        ) {
+            let executor = Fake::with_read_only_projection(ATTRIBUTION_JSON);
+            let attributed = super::attributed_on(directory);
+            let expected_request = attributed.listing().request().clone();
+            let expected_result = Arc::clone(&attributed.listing().completed);
+
+            let result = prove_selection(&executor, directory, attributed);
+
+            let error = result.expect_err("the projection write must refuse");
+            let cause = completed_initial_source(&error, &expected_request, &expected_result);
+            assert_eq!(
+                cause,
+                &MutationError::ProjectionArtifact {
+                    path: super::RepositoryPath::parse("mutation-projection-global.diff")
+                        .expect("the exact projection path must parse"),
+                    source: Box::new(ArtifactCause::Io {
+                        operation: "write injected projection",
+                        detail: "the projection writer refused".to_owned(),
+                    }),
+                }
+            );
+            assert!(executor.requests.borrow().is_empty());
+            assert_eq!(executor.executor.used_bytes(), 0);
+            assert!(
+                !executor
+                    .owned
+                    .path()
+                    .join("mutation-projection-global.diff")
+                    .exists()
+            );
+        }
+
+        /// Exercises the public proof boundary against an independently
+        /// generated contiguous source span.
+        pub(in crate::adapters::mutation) fn exercise_contiguous_target_span(
+            directory: &Path,
+            prefix_count: u8,
+            selected_count: u8,
+            suffix_count: u8,
+        ) {
+            use core::fmt::Write as _;
+
+            let prefix = (0..prefix_count)
+                .map(|index| format!("prefix_{index}"))
+                .collect::<Vec<_>>();
+            let selected = (0..selected_count)
+                .map(|index| format!("selected_{index}"))
+                .collect::<Vec<_>>();
+            let suffix = (0..suffix_count)
+                .map(|index| format!("suffix_{index}"))
+                .collect::<Vec<_>>();
+            let prefix_text = prefix.join("\n");
+            let selected_text = selected.join("\n");
+            let mut source = [prefix.as_slice(), selected.as_slice(), suffix.as_slice()]
+                .concat()
+                .join("\n");
+            source.push('\n');
+            let first_line = prefix_count
+                .checked_add(1)
+                .expect("the generated first line must fit");
+            let last_line = prefix_count
+                .checked_add(selected_count)
+                .expect("the generated last line must fit");
+            let start = u32::try_from(
+                prefix_text
+                    .len()
+                    .checked_add(usize::from(prefix_count > 0))
+                    .expect("the generated prefix byte count must fit"),
+            )
+            .expect("the generated prefix byte count must fit u32");
+            let length = u32::try_from(selected_text.len())
+                .expect("the generated selected byte count must fit");
+            let target = target_with_span("double_until", start, length);
+            let end_column = selected
+                .last()
+                .expect("a selected line exists")
+                .len()
+                .checked_add(1)
+                .expect("the fixture column fits usize");
+            let document = serde_json::Value::Array(vec![candidate(
+                "alpha/src/lib.rs",
+                "double_until",
+                u32::from(first_line),
+                u32::from(last_line),
+                end_column,
+            )])
+            .to_string();
+            let attributed = attributed_source_on(directory, &source, &target, &document);
+            let executor = Fake::new(&document);
+
+            let selection = prove_selection(&executor, directory, attributed)
+                .expect("the generated target span must prove");
+            let projection =
+                super::global_projection(&selection).expect("the generated projection must exist");
+            let observed = fs::read_to_string(projection.path())
+                .expect("the generated projection must remain readable");
+            let mut additions = String::new();
+            for line in &selected {
+                writeln!(&mut additions, "+{line}")
+                    .expect("the generated expected line must render");
+            }
+            let expected = format!(
+                "diff --git a/alpha/src/lib.rs b/alpha/src/lib.rs\n\
+                 --- a/alpha/src/lib.rs\n\
+                 +++ b/alpha/src/lib.rs\n\
+                 @@ -{first_line},0 +{first_line},{selected_count} @@\n\
+                 {additions}"
+            );
+
+            assert_eq!(observed, expected);
+        }
+
+        pub(in crate::adapters::mutation) fn exercise_target_span_union(
+            endpoints: &[(u8, u8)],
+            reverse: bool,
+        ) {
+            use core::fmt::Write as _;
+
+            let mut source = String::new();
+            let line_count: u8 = 16;
+            for line in 0..line_count {
+                writeln!(source, "L{line:02}").expect("the fixture source must render");
+            }
+            let mut selected = [false; 16];
+            let mut targets = Vec::new();
+            let mut candidates = Vec::new();
+            for (index, &(left, right)) in endpoints.iter().enumerate() {
+                let first = left.min(right);
+                let last = left.max(right);
+                let name = format!("target_{index}");
+                targets.push(target_at_path_with_span(
+                    "alpha/src/lib.rs",
+                    &name,
+                    u32::from(first).wrapping_mul(4),
+                    u32::from(last.wrapping_sub(first))
+                        .wrapping_mul(4)
+                        .wrapping_add(3),
+                ));
+                candidates.push(candidate(
+                    "alpha/src/lib.rs",
+                    &name,
+                    u32::from(first).wrapping_add(1),
+                    u32::from(last).wrapping_add(1),
+                    4,
+                ));
+                for line in first..=last {
+                    *selected
+                        .get_mut(usize::from(line))
+                        .expect("the generated line is in bounds") = true;
+                }
+            }
+            if reverse {
+                targets.reverse();
+                candidates.reverse();
+            }
+            let document = serde_json::Value::Array(candidates).to_string();
+            let directory = Path::new("/workspace/generated-union");
+            let attributed = attributed_sources_on(directory, &source, &targets, &document);
+            let executor = Fake::new(&document);
+            let mut expected = String::from(
+                "diff --git a/alpha/src/lib.rs b/alpha/src/lib.rs\n\
+                 --- a/alpha/src/lib.rs\n\
+                 +++ b/alpha/src/lib.rs\n",
+            );
+            let mut lines = selected.iter().enumerate().peekable();
+            while let Some((offset, included)) = lines.next() {
+                if !included {
+                    continue;
+                }
+                let mut additions = format!("+L{offset:02}\n");
+                let mut count: usize = 1;
+                while lines
+                    .peek()
+                    .is_some_and(|(_, next_selected)| **next_selected)
+                {
+                    let (next, _) = lines.next().expect("the selected line was peeked");
+                    writeln!(additions, "+L{next:02}").expect("the fixture line must render");
+                    count = count.wrapping_add(1);
+                }
+                let first = offset.wrapping_add(1);
+                writeln!(expected, "@@ -{first},0 +{first},{count} @@")
+                    .expect("the fixture hunk must render");
+                expected.push_str(&additions);
+            }
+
+            let result = prove_selection(&executor, directory, attributed);
+
+            let selection = result.expect("every exact generated span union must prove");
+            let projection = super::global_projection(&selection)
+                .expect("the generated union must retain its projection");
+            let observed = fs::read_to_string(projection.path())
+                .expect("the generated projection must remain readable");
+            assert_eq!(observed, expected);
+        }
+
+        #[test]
+        fn admits_a_projection_at_the_pinned_limit() {
+            exercise_accepted_projection_limit(0);
+        }
+
+        pub(in crate::adapters::mutation) fn exercise_accepted_projection_limit(slack: u8) {
+            let limit = usize::try_from(super::super::LISTING_ARTIFACT_LIMIT_BYTES)
+                .expect("the projection limit must fit memory");
+            let fixed = "diff --git a/alpha/src/lib.rs b/alpha/src/lib.rs\n\
+                         --- a/alpha/src/lib.rs\n\
+                         +++ b/alpha/src/lib.rs\n\
+                         @@ -1,0 +1,1 @@\n"
+                .len()
+                .checked_add(2)
+                .expect("the line framing must fit");
+            let line_length = limit
+                .checked_sub(fixed)
+                .and_then(|length| length.checked_sub(usize::from(slack)))
+                .expect("the exact-limit source line must remain non-empty");
+            let (source, target, document) = projection_limit_fixture(line_length);
+            let attributed = attributed_source_on(
+                Path::new("/workspace/exact-limit"),
+                &source,
+                &target,
+                &document,
+            );
+            let executor = Fake::new(&document);
+
+            let selection =
+                prove_selection(&executor, Path::new("/workspace/exact-limit"), attributed)
+                    .expect("a projection at the exact byte limit must prove");
+            let projection = super::global_projection(&selection)
+                .expect("the exact-limit selection must retain its projection");
+            let actual = fs::metadata(projection.path())
+                .expect("the exact-limit projection must remain readable")
+                .len();
+
+            assert_eq!(
+                actual,
+                super::super::LISTING_ARTIFACT_LIMIT_BYTES
+                    .checked_sub(u64::from(slack))
+                    .expect("the generated slack must fit")
+            );
+            assert_eq!(executor.requests.borrow().len(), 1);
+        }
+
+        pub(in crate::adapters::mutation) fn exercise_rejected_projection_limit(overage: u8) {
+            let limit = usize::try_from(super::super::LISTING_ARTIFACT_LIMIT_BYTES)
+                .expect("the projection limit must fit memory");
+            let line_length = limit
+                .checked_sub(single_line_projection_fixed_length("alpha/src/lib.rs", 1))
+                .and_then(|length| length.checked_add(usize::from(overage)))
+                .expect("the generated over-limit line must fit");
+            let (source, target, document) = projection_limit_fixture(line_length);
+            let directory = Path::new("/workspace/generated-over-limit");
+            let attributed = attributed_source_on(directory, &source, &target, &document);
+            let expected_request = attributed.listing().request().clone();
+            let expected_result = Arc::clone(&attributed.listing().completed);
+            let executor = Fake::new(&document);
+
+            let error = prove_selection(&executor, directory, attributed)
+                .expect_err("the generated over-limit projection must refuse");
+
+            let cause = completed_initial_source(&error, &expected_request, &expected_result);
+            assert_eq!(
+                cause,
+                &MutationError::ProjectionInput {
+                    detail: "the target-span projection exceeds its 16777216-byte limit".to_owned(),
+                }
+            );
+            assert!(executor.requests.borrow().is_empty());
+            assert_eq!(executor.executor.used_bytes(), 0);
+            assert!(
+                !executor
+                    .owned
+                    .path()
+                    .join("mutation-projection-global.diff")
+                    .exists()
+            );
+        }
+
+        #[test]
+        fn refuses_the_first_byte_above_the_pinned_limit() {
+            exercise_rejected_projection_limit(1);
+        }
+
+        #[test]
+        fn refuses_a_projection_above_the_pinned_limit() {
+            let limit = usize::try_from(super::super::LISTING_ARTIFACT_LIMIT_BYTES)
+                .expect("the projection limit must fit memory");
+            let (source, target, document) = projection_limit_fixture(limit);
+            let attributed = attributed_source_on(
+                Path::new("/workspace/above-limit"),
+                &source,
+                &target,
+                &document,
+            );
+            let expected_request = attributed.listing().request().clone();
+            let expected_result = Arc::clone(&attributed.listing().completed);
+            let executor = Fake::new(&document);
+
+            let error = prove_selection(&executor, Path::new("/workspace/above-limit"), attributed)
+                .expect_err("a projection above the byte limit must refuse");
+            let cause = completed_initial_source(&error, &expected_request, &expected_result);
+
+            assert!(matches!(cause, MutationError::ProjectionInput { detail }
+                if detail == "the target-span projection exceeds its 16777216-byte limit"));
+            assert!(executor.requests.borrow().is_empty());
+        }
+
+        #[test]
+        fn refuses_when_a_later_hunk_header_crosses_the_pinned_limit() {
+            exercise_later_hunk_limit(1);
+        }
+
+        pub(in crate::adapters::mutation) fn exercise_later_hunk_limit(slack: u8) {
+            let limit = usize::try_from(super::super::LISTING_ARTIFACT_LIMIT_BYTES)
+                .expect("the projection limit must fit memory");
+            let line_length = limit
+                .checked_sub(single_line_projection_fixed_length("alpha/src/lib.rs", 1))
+                .and_then(|length| length.checked_sub(usize::from(slack)))
+                .expect("the first hunk must leave one byte");
+            let length = u32::try_from(line_length).expect("the first target must fit u32");
+            let later_start = u32::try_from(line_length.wrapping_add(5))
+                .expect("the later target start must fit u32");
+            let mut source = "x".repeat(line_length);
+            source.push_str("\ngap\ntail\n");
+            let targets = [
+                target_at_path_with_span("alpha/src/lib.rs", "first", 0, length),
+                target_at_path_with_span("alpha/src/lib.rs", "later", later_start, 4),
+            ];
+            let document = serde_json::Value::Array(vec![
+                candidate(
+                    "alpha/src/lib.rs",
+                    "first",
+                    1,
+                    1,
+                    line_length.wrapping_add(1),
+                ),
+                candidate("alpha/src/lib.rs", "later", 3, 3, 5),
+            ])
+            .to_string();
+            let attributed = attributed_sources_on(
+                Path::new("/workspace/hunk-limit"),
+                &source,
+                &targets,
+                &document,
+            );
+            let expected_request = attributed.listing().request().clone();
+            let expected_result = Arc::clone(&attributed.listing().completed);
+            let executor = Fake::new(&document);
+
+            let error = prove_selection(&executor, Path::new("/workspace/hunk-limit"), attributed)
+                .expect_err("the later hunk header must not cross the byte limit");
+            let cause = completed_initial_source(&error, &expected_request, &expected_result);
+
+            assert_eq!(
+                cause,
+                &MutationError::ProjectionInput {
+                    detail: "the target-span projection exceeds its 16777216-byte limit".to_owned(),
+                }
+            );
+            assert!(executor.requests.borrow().is_empty());
+            assert_eq!(executor.executor.used_bytes(), 0);
+            assert!(
+                !executor
+                    .owned
+                    .path()
+                    .join("mutation-projection-global.diff")
+                    .exists()
+            );
+        }
+
+        #[test]
+        fn refuses_when_a_later_file_header_crosses_the_pinned_limit() {
+            exercise_later_file_limit(1);
+        }
+
+        pub(in crate::adapters::mutation) fn exercise_later_file_limit(slack: u8) {
+            let limit = usize::try_from(super::super::LISTING_ARTIFACT_LIMIT_BYTES)
+                .expect("the projection limit must fit memory");
+            let line_length = limit
+                .checked_sub(single_line_projection_fixed_length("alpha/src/lib.rs", 1))
+                .and_then(|length| length.checked_sub(usize::from(slack)))
+                .expect("the first file must leave one byte");
+            let length = u32::try_from(line_length).expect("the first target must fit u32");
+            let mut source = "x".repeat(line_length);
+            source.push('\n');
+            let targets = [
+                target_at_path_with_span("alpha/src/lib.rs", "first", 0, length),
+                target_at_path_with_span("zeta/src/lib.rs", "later", 0, 1),
+            ];
+            let document = serde_json::Value::Array(vec![
+                candidate("zeta/src/lib.rs", "later", 1, 1, 2),
+                candidate(
+                    "alpha/src/lib.rs",
+                    "first",
+                    1,
+                    1,
+                    line_length.wrapping_add(1),
+                ),
+            ])
+            .to_string();
+            let attributed = attributed_sources_on(
+                Path::new("/workspace/file-limit"),
+                &source,
+                &targets,
+                &document,
+            );
+            let expected_request = attributed.listing().request().clone();
+            let expected_result = Arc::clone(&attributed.listing().completed);
+            let executor = Fake::new(&document);
+
+            let error = prove_selection(&executor, Path::new("/workspace/file-limit"), attributed)
+                .expect_err("the later file header must not cross the byte limit");
+            let cause = completed_initial_source(&error, &expected_request, &expected_result);
+
+            assert_eq!(
+                cause,
+                &MutationError::ProjectionInput {
+                    detail: "the target-span projection exceeds its 16777216-byte limit".to_owned(),
+                }
+            );
+            assert!(executor.requests.borrow().is_empty());
+            assert_eq!(executor.executor.used_bytes(), 0);
+            assert!(
+                !executor
+                    .owned
+                    .path()
+                    .join("mutation-projection-global.diff")
+                    .exists()
+            );
+        }
+
+        #[test]
+        fn pinned_cargo_mutants_intersects_exact_regex_with_function_spans() {
+            const MANIFEST: &str = "[package]\nname = \"mutant-projection-probe\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n";
+            const LOCKFILE: &str = "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n[[package]]\nname = \"mutant-projection-probe\"\nversion = \"0.0.0\"\n";
+            const SOURCE: &str = "#[derive(Default)]\npub struct Request {\n    pub captured: bool,\n    pub count: u8,\n}\n\npub fn selected(value: bool) -> bool {\n    !value\n}\n\npub fn unrelated() -> Request {\n    Request {\n        captured: true,\n        ..Request::default()\n    }\n}\n";
+            const PROJECTION: &str = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -7,0 +7,3 @@\n+pub fn selected(value: bool) -> bool {\n+    !value\n+}\n";
+            const SELECTED: &str = "src/lib.rs:8:5: delete ! in selected";
+            const LEAKED: &str = "src/lib.rs:13:9: delete field captured from struct Request expression in unrelated";
+
+            let workspace = tempdir().expect("the projection workspace must exist");
+            fs::create_dir_all(workspace.path().join("src"))
+                .expect("the source directory must exist");
+            fs::write(workspace.path().join("Cargo.toml"), MANIFEST)
+                .expect("the manifest must be writable");
+            fs::write(workspace.path().join("Cargo.lock"), LOCKFILE)
+                .expect("the lockfile must be writable");
+            fs::write(workspace.path().join("src/lib.rs"), SOURCE)
+                .expect("the source must be writable");
+            let start = u32::try_from(
+                SOURCE
+                    .find("pub fn selected")
+                    .expect("the selected source exists"),
+            )
+            .expect("the source offset fits u32");
+            let length =
+                u32::try_from("pub fn selected(value: bool) -> bool {\n    !value\n}".len())
+                    .expect("the source length fits u32");
+            let target = target_at_path_with_span("src/lib.rs", "selected", start, length);
+            let listing =
+                serde_json::Value::Array(vec![candidate("src/lib.rs", "selected", 7, 9, 2)])
+                    .to_string();
+            let attributed = attributed_source_on(workspace.path(), SOURCE, &target, &listing);
+            let executor = Fake::new(&listing);
+            let selection = prove_selection(&executor, workspace.path(), attributed)
+                .expect("production must render the captured target span");
+            let projection = super::global_projection(&selection)
+                .expect("the production projection must exist")
+                .path();
+            assert_eq!(
+                fs::read_to_string(projection).expect("the generated diff is readable"),
+                PROJECTION
+            );
+            let regex = super::super::render_exact_regex(&[SELECTED]);
+            let mut arguments = super::super::cargo_mutants_arguments(&super::configuration());
+            arguments.extend([
+                "--workspace".to_owned(),
+                "--list".to_owned(),
+                "--json".to_owned(),
+                "--file".to_owned(),
+                "src/lib.rs".to_owned(),
+                "--re".to_owned(),
+                regex,
+            ]);
+            let list = |child_arguments: Vec<String>| {
+                ProcessExecutor
+                    .execute(&ChildRequest {
+                        program: "cargo".to_owned(),
+                        arguments: child_arguments,
+                        directory: workspace.path().to_path_buf(),
+                        environment: Vec::new(),
+                        stdout_capture: StdoutCapture::Structured,
+                    })
+                    .expect("the pinned cargo-mutants listing must run")
+            };
+
+            let regex_only = list(arguments.clone());
+            let mut projected_arguments = arguments;
+            projected_arguments.extend([
+                "--in-diff".to_owned(),
+                projection.to_string_lossy().into_owned(),
+            ]);
+            let projected = list(projected_arguments);
+
+            assert_eq!(regex_only.completion, Completion::Succeeded);
+            assert_eq!(projected.completion, Completion::Succeeded);
+            assert_eq!(
+                super::super::parse(regex_only.observation.stdout().retained())
+                    .expect("the regex-only listing must parse")
+                    .into_iter()
+                    .map(|candidate| candidate.name().to_owned())
+                    .collect::<Vec<_>>(),
+                [SELECTED, LEAKED]
+            );
+            assert_eq!(
+                super::super::parse(projected.observation.stdout().retained())
+                    .expect("the projected listing must parse")
+                    .into_iter()
+                    .map(|candidate| candidate.name().to_owned())
+                    .collect::<Vec<_>>(),
+                [SELECTED]
+            );
+        }
+
+        #[test]
+        fn pinned_cargo_mutants_retains_a_same_line_non_function_candidate() {
+            const MANIFEST: &str = "[package]\nname = \"mutant-projection-probe\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n";
+            const LOCKFILE: &str = "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n[[package]]\nname = \"mutant-projection-probe\"\nversion = \"0.0.0\"\n";
+            const SOURCE: &str = "#[derive(Clone, Copy)]\npub struct Request { pub captured: bool, pub count: u8 }\nimpl Request { const EMPTY: Self = Self { captured: false, count: 0 }; }\npub static REQUEST: Request = Request { captured: true, ..Request::EMPTY }; pub fn selected(value: bool) -> bool { !value }\n";
+
+            let workspace = tempdir().expect("the projection workspace must exist");
+            fs::create_dir_all(workspace.path().join("src"))
+                .expect("the source directory must exist");
+            fs::write(workspace.path().join("Cargo.toml"), MANIFEST)
+                .expect("the manifest must be writable");
+            fs::write(workspace.path().join("Cargo.lock"), LOCKFILE)
+                .expect("the lockfile must be writable");
+            fs::write(workspace.path().join("src/lib.rs"), SOURCE)
+                .expect("the source must be writable");
+            let projection = workspace.path().join("selected.diff");
+            let selected_line = SOURCE
+                .lines()
+                .position(|line| line.contains("pub fn selected"))
+                .and_then(|index| index.checked_add(1))
+                .expect("the selected function line must exist");
+            fs::write(
+                &projection,
+                format!(
+                    "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -{selected_line},0 +{selected_line},1 @@\n+{}\n",
+                    SOURCE
+                        .lines()
+                        .nth(selected_line.wrapping_sub(1))
+                        .expect("the selected source line must exist")
+                ),
+            )
+            .expect("the projection must be writable");
+            let list = |arguments: Vec<String>| {
+                ProcessExecutor
+                    .execute(&ChildRequest {
+                        program: "cargo".to_owned(),
+                        arguments,
+                        directory: workspace.path().to_path_buf(),
+                        environment: Vec::new(),
+                        stdout_capture: StdoutCapture::Structured,
+                    })
+                    .expect("the pinned cargo-mutants listing must run")
+            };
+            let mut all_arguments = super::super::cargo_mutants_arguments(&super::configuration());
+            all_arguments.extend([
+                "--workspace".to_owned(),
+                "--list".to_owned(),
+                "--json".to_owned(),
+                "--file".to_owned(),
+                "src/lib.rs".to_owned(),
+            ]);
+            let all = list(all_arguments.clone());
+            let all_candidates =
+                serde_json::from_str::<Vec<serde_json::Value>>(all.observation.stdout().retained())
+                    .expect("the complete listing must parse");
+            let selected = all_candidates
+                .iter()
+                .find(|candidate| {
+                    candidate
+                        .get("function")
+                        .and_then(|function| function.get("function_name"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some("selected")
+                })
+                .and_then(|candidate| candidate.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .expect("the selected function candidate must exist");
+            let regex = super::super::render_exact_regex(&[selected]);
+            let mut projected_arguments = all_arguments;
+            projected_arguments.extend([
+                "--re".to_owned(),
+                regex,
+                "--in-diff".to_owned(),
+                projection.to_string_lossy().into_owned(),
+            ]);
+
+            let projected = list(projected_arguments);
+            let candidates = serde_json::from_str::<Vec<serde_json::Value>>(
+                projected.observation.stdout().retained(),
+            )
+            .expect("the projected listing must parse");
+
+            assert_eq!(all.completion, Completion::Succeeded);
+            assert_eq!(projected.completion, Completion::Succeeded);
+            assert!(
+                candidates.iter().any(|candidate| {
+                    candidate
+                        .get("function")
+                        .is_some_and(serde_json::Value::is_null)
+                }),
+                "same-line candidates: {candidates:#?}"
+            );
+            assert!(candidates.iter().any(|candidate| {
+                candidate.get("name").and_then(serde_json::Value::as_str) == Some(selected)
+            }));
+        }
+
+        #[test]
         fn refuses_duplicate_names_with_the_initial_listing_evidence() {
             let executor = Fake::new(ATTRIBUTION_JSON);
-            let mut attributed = attributed();
-            let duplicate_candidate = attributed
-                .listing
-                .candidates
-                .first()
-                .expect("the fixture candidate must exist")
-                .clone();
-            let duplicate_target = attributed
-                .targets
-                .first()
-                .expect("the fixture target must exist")
-                .clone();
-            attributed.listing.candidates.push(duplicate_candidate);
-            attributed.targets.push(duplicate_target);
+            let attributed = duplicated_attributed_on(Path::new("/workspace"));
             let expected_request = attributed.listing().request().clone();
             let expected_result = Arc::clone(&attributed.listing().completed);
 
@@ -6689,6 +8341,13 @@ mod tests {
                         == "alpha/src/lib.rs:2:5: replace double_until -> u64 with 0"
             ));
             assert!(executor.requests.borrow().is_empty());
+            assert!(
+                !executor
+                    .owned
+                    .path()
+                    .join("mutation-projection-global.diff")
+                    .exists()
+            );
         }
 
         #[test]
@@ -7041,7 +8700,7 @@ mod tests {
         mod require_executor {
             #[test]
             fn accepts_its_owner_and_refuses_every_foreign_listing() {
-                super::super::plan_mutation::exercise_require_executor();
+                super::super::plan_mutation::exercise_require_executor(false);
             }
         }
     }
@@ -8975,6 +10634,13 @@ mod tests {
 
         #[cfg(unix)]
         fn listing_root_inventory() -> BTreeSet<(PathBuf, &'static str)> {
+            let mut inventory = initial_listing_root_inventory();
+            inventory.insert((PathBuf::from("mutation-projection-global.diff"), "other"));
+            inventory
+        }
+
+        #[cfg(unix)]
+        fn initial_listing_root_inventory() -> BTreeSet<(PathBuf, &'static str)> {
             BTreeSet::from([
                 (PathBuf::from("Cargo.lock"), "other"),
                 (PathBuf::from("mutation"), "directory"),
@@ -10193,6 +11859,12 @@ fn main() {
                 listing.artifact.path = foreign;
             }
 
+            fn replace_projection(selections: &mut TargetSelections, foreign: OwnedArtifactPath) {
+                if let SelectionProof::Exact { projection, .. } = &mut selections.source.proof {
+                    *projection = foreign;
+                }
+            }
+
             let workspace = cargo_alias_workspace();
             fs::write(
                 workspace.path().join(".cargo/listing.json"),
@@ -10210,7 +11882,7 @@ fn main() {
                     .expect("the aggregate limit is non-zero"),
             )
             .expect("the same physical root must reopen");
-            let targets = vec![target("double_until")];
+            let targets = vec![target("double_until"), target("untouched")];
             let git = super::Captured;
             let snapshot = TreeSources::new(&git, super::tree(), super::tree());
             let selections = super::super::acquire_selections(
@@ -10224,10 +11896,11 @@ fn main() {
             selections
                 .require_executor(&executor)
                 .expect("the acquiring executor must own every listing artifact");
-            let cases: [(&str, ReplaceArtifact); 3] = [
+            let cases: [(&str, ReplaceArtifact); 4] = [
                 ("mutation/listings/initial.json", replace_initial),
                 ("mutation/listings/global.json", replace_global),
                 ("mutation/listings/target-0.json", replace_target),
+                ("mutation-projection-global.diff", replace_projection),
             ];
 
             for (relative, replace) in cases {
@@ -10250,10 +11923,19 @@ fn main() {
 
                 let result = drifted.require_executor(&executor);
 
-                assert!(matches!(result, Err(MutationError::ArtifactPath { detail })
-                if detail == format!(
-                    "mutation listing artifact {relative} belongs to another executor instance"
-                )));
+                if relative == "mutation-projection-global.diff" {
+                    assert!(
+                        matches!(result, Err(MutationError::ProjectionInput { detail })
+                        if detail == format!(
+                            "mutation target projection {relative} belongs to another executor instance"
+                        ))
+                    );
+                } else {
+                    assert!(matches!(result, Err(MutationError::ArtifactPath { detail })
+                    if detail == format!(
+                        "mutation listing artifact {relative} belongs to another executor instance"
+                    )));
+                }
             }
         }
 
@@ -10487,7 +12169,7 @@ fn main() {
             let plan = mutation_plan_fixture_on(&targets, &executor, listing_workspace.path());
             let tree = plan.selections().source().attributed().after_tree();
             let snapshot = mutation_snapshot(listing_workspace.path(), owned.path(), tree);
-            let expected_inventory = listing_root_inventory();
+            let expected_inventory = initial_listing_root_inventory();
 
             let run = MutationRunner::new(plan, executor)
                 .expect("the empty listing authority must bind the mutation run")
@@ -11501,8 +13183,74 @@ fn main() {
         }
 
         #[cfg(unix)]
-        pub(in crate::adapters::mutation) fn exercise_require_executor() {
+        pub(in crate::adapters::mutation) fn exercise_require_executor(reverse: bool) {
             requires_the_executor_to_own_each_retained_listing_artifact();
+            exercise_empty_selection_ownership(reverse);
+        }
+
+        #[cfg(unix)]
+        fn exercise_empty_selection_ownership(reverse: bool) {
+            let fake = super::Fake::new("[]");
+            let targets = [target("double_until"), target("untouched")];
+            let git = super::Captured;
+            let snapshot = TreeSources::new(&git, super::tree(), super::tree());
+            let selections = super::super::acquire_selections_with(
+                &fake,
+                Path::new("/workspace"),
+                &targets,
+                &snapshot,
+                &super::configuration(),
+            )
+            .expect("the complete empty inventory must acquire");
+            assert!(matches!(&selections.source.proof, SelectionProof::Empty));
+            assert_eq!(selections.targets.len(), targets.len());
+            assert!(
+                selections
+                    .targets
+                    .iter()
+                    .all(|target| target.proof().is_none())
+            );
+            let requests_before = fake.requests.borrow().clone();
+            assert_eq!(requests_before.len(), 1);
+            let bytes_before = fake.executor.used_bytes();
+            let initial = selections.source.attributed().listing().request();
+            let reopened = ProcessArtifactExecutor::new(
+                initial.stdout().root().clone(),
+                fake.executor.aggregate_limit(),
+            )
+            .expect("the initial artifact's physical root must reopen");
+            let foreign = reopened.request(
+                initial.child().clone(),
+                initial.stdout().relative().clone(),
+                initial.limit(),
+            );
+            let mut rebound = selections.clone();
+            rebound.source.attributed.listing.artifact.path = foreign.stdout().clone();
+            let refused = MutationError::ArtifactPath {
+                detail: "mutation listing artifact mutation/listings/initial.json belongs to another executor instance".to_owned(),
+            };
+            let mut cases = [
+                (&selections, &fake.executor, Ok(())),
+                (&selections, &reopened, Err(refused.clone())),
+                (&rebound, &fake.executor, Err(refused)),
+                (&rebound, &reopened, Ok(())),
+            ];
+            if reverse {
+                cases.reverse();
+            }
+
+            for (selection, executor, expected) in cases {
+                assert_eq!(selection.require_executor(executor), expected);
+            }
+
+            assert_eq!(*fake.requests.borrow(), requests_before);
+            assert_eq!(fake.executor.used_bytes(), bytes_before);
+            assert_eq!(reopened.used_bytes(), 0);
+            assert_eq!(
+                fs::read(initial.stdout().path())
+                    .expect("the initial inventory must remain readable"),
+                b"[]",
+            );
         }
     }
 }
@@ -11510,6 +13258,145 @@ fn main() {
 #[cfg(test)]
 /// Generated cargo-mutants listing contracts, grouped by public function.
 mod proptests {
+    #[cfg(unix)]
+    mod process_artifact_executor {
+        mod listing_executor {
+            #[expect(
+                clippy::expect_used,
+                reason = "filesystem fixtures must fail rather than discard unexpected states"
+            )]
+            mod write_projection {
+                use crate::adapters::mutation::ListingExecutor as _;
+                use crate::adapters::mutation::tests::artifact_executor;
+                use crate::model::repository::RepositoryPath;
+                use crate::process::ArtifactCause;
+                use core::num::NonZeroU64;
+                use proptest::prelude::*;
+                use std::fs;
+
+                const MAX_BYTES: usize = 256;
+
+                proptest! {
+                    #[test]
+                    fn forwards_generated_paths_and_documents(
+                        leaf in "[a-z][a-z0-9]{0,8}\\.diff",
+                        document in prop::collection::vec(any::<u8>(), 0..MAX_BYTES),
+                    ) {
+                        let (directory, executor) = artifact_executor(256);
+                        let relative = RepositoryPath::parse(&leaf).expect("the projection path must parse");
+                        let expected_path = directory.path().join(leaf);
+                        let total = u64::try_from(document.len()).expect("the document size must fit");
+                        let limit = NonZeroU64::new(total.max(1)).expect("the local limit must be non-zero");
+
+                        let result = executor.write_projection(relative.clone(), &document, limit);
+
+                        prop_assert_eq!(
+                            result.map(|path| (path.relative().clone(), path.path().to_path_buf())),
+                            Ok((relative, expected_path.clone()))
+                        );
+                        prop_assert_eq!(fs::read(expected_path).expect("the input must be readable"), document);
+                        prop_assert_eq!(executor.used_bytes(), total);
+                    }
+
+                    #[test]
+                    fn propagates_generated_local_limit_refusals(
+                        limit in 1..u64::from(u8::MAX),
+                        byte in any::<u8>(),
+                    ) {
+                        let (directory, executor) = artifact_executor(256);
+                        let relative = RepositoryPath::parse("projection.diff").expect("the projection path must parse");
+                        let total = limit.checked_add(1).expect("the document size must fit");
+                        let document = vec![byte; usize::try_from(total).expect("the document size must fit")];
+                        let local = NonZeroU64::new(limit).expect("the local limit must be non-zero");
+
+                        let result = executor.write_projection(relative, &document, local);
+
+                        prop_assert_eq!(result, Err(ArtifactCause::Limit { limit, observed: Some(total) }));
+                        prop_assert_eq!(executor.used_bytes(), 0);
+                        prop_assert!(!directory.path().join("projection.diff").exists());
+                    }
+                }
+            }
+        }
+    }
+
+    mod attributed_listing {
+        mod candidates {
+            use crate::adapters::mutation::tests::attributed_listing::candidates::fixture;
+            use proptest::prelude::*;
+
+            const MAX_CANDIDATES: usize = 4;
+
+            proptest! {
+                #[test]
+                fn preserves_complete_generated_pairs_and_their_reported_order(
+                    suffixes in prop::collection::vec("[a-z][a-z0-9]{0,8}", 0..=MAX_CANDIDATES),
+                    reverse in any::<bool>(),
+                ) {
+                    let (attributed, expected) = fixture(&suffixes, reverse);
+
+                    let result = attributed.candidates().map(|(target, candidate)| (target.clone(), candidate.clone())).collect::<Vec<_>>();
+
+                    prop_assert_eq!(result, expected);
+                }
+            }
+        }
+    }
+
+    mod error {
+        mod class {
+            use crate::adapters::mutation::tests::error::class::exercise;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn classifies_every_generated_projection_refusal(detail in any::<String>()) {
+                    exercise(&detail);
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::adapters::mutation::tests::error::fmt::display::fmt::exercise;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_every_generated_projection_detail(detail in any::<String>()) {
+                            exercise(&detail);
+                        }
+                    }
+                }
+            }
+        }
+
+        #[expect(
+            clippy::module_inception,
+            reason = "the contract path mirrors the exact Rust source identity"
+        )]
+        mod error {
+            #[expect(
+                clippy::module_inception,
+                reason = "the contract path mirrors the exact Rust source identity"
+            )]
+            mod error {
+                mod source {
+                    use crate::adapters::mutation::tests::error::error::error::source::exercise;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn retains_every_generated_projection_source(detail in any::<String>()) {
+                            exercise(&detail);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(unix)]
     mod mutation_runner {
         mod execute_with_cancellation {
@@ -11611,8 +13498,8 @@ mod proptests {
                 #![proptest_config(ProptestConfig::with_cases(1))]
 
                 #[test]
-                fn binds_every_listing_to_its_generated_executor(_rotate in any::<bool>()) {
-                    exercise_require_executor();
+                fn binds_every_listing_to_its_generated_executor(reverse in any::<bool>()) {
+                    exercise_require_executor(reverse);
                 }
             }
         }
@@ -11805,6 +13692,74 @@ mod proptests {
     }
 
     mod prove_selection {
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(2))]
+
+            #[test]
+            fn preserves_generated_pinned_limit_boundaries_and_refusal_provenance(
+                slack in Range::<u8> { start: 0, end: 8 },
+                overage in Range::<u8> { start: 1, end: 8 },
+            ) {
+                exercise_accepted_projection_limit(slack);
+                exercise_rejected_projection_limit(overage);
+                exercise_later_hunk_limit(slack);
+                exercise_later_file_limit(slack);
+            }
+
+            #[test]
+            fn refuses_generated_reused_and_unwritable_global_inputs_without_a_child(
+                segment in "[a-z][a-z0-9]{0,7}",
+            ) {
+                let directory = workspace(&segment);
+
+                exercise_reused_global_projection(&directory);
+                exercise_unwritable_global_projection(&directory);
+            }
+        }
+        proptest! {
+            #[test]
+            fn renders_generated_overlapping_duplicate_and_reordered_span_unions(
+                endpoints in vec((Range::<u8> { start: 0, end: 16 }, Range::<u8> { start: 0, end: 16 }), 1..9),
+                reverse in any::<bool>(),
+            ) {
+                exercise_target_span_union(
+                    &endpoints, reverse,
+                );
+            }
+
+            #[test]
+            fn renders_every_generated_contiguous_target_span(
+                segment in "[a-z][a-z0-9]{0,7}",
+                prefix_count in optional_line_count(),
+                selected_count in nonempty_line_count(),
+                suffix_count in optional_line_count(),
+            ) {
+                let directory = workspace(&segment);
+
+                exercise_contiguous_target_span(
+                    &directory, prefix_count, selected_count, suffix_count,
+                );
+            }
+        }
+        use crate::adapters::mutation::tests::prove_selection::{
+            exercise_accepted_projection_limit, exercise_later_file_limit,
+            exercise_later_hunk_limit, exercise_rejected_projection_limit,
+            exercise_reused_global_projection, exercise_target_span_union,
+            exercise_unwritable_global_projection,
+        };
+        use crate::adapters::mutation::tests::{
+            duplicated_attributed_on, prove_selection::exercise_contiguous_target_span,
+        };
+        use core::ops::Range;
+        use proptest::collection::vec;
+        fn optional_line_count() -> impl Strategy<Value = u8> {
+            Range::<u8> { start: 0, end: 8 }
+        }
+
+        fn nonempty_line_count() -> impl Strategy<Value = u8> {
+            Range::<u8> { start: 1, end: 8 }
+        }
+
         use crate::adapters::mutation::prove_selection_with;
         use crate::adapters::mutation::tests::prove_selection::exercise_external_name_truth_table;
         use crate::adapters::mutation::tests::{
@@ -11860,12 +13815,7 @@ mod proptests {
                             && selection.global_regex().is_none()
                 ));
 
-                let mut duplicated = attributed_on(&directory);
-                duplicated
-                    .listing
-                    .candidates
-                    .extend(duplicated.listing.candidates.clone());
-                duplicated.targets.extend(duplicated.targets.clone());
+                let duplicated = duplicated_attributed_on(&directory);
                 let duplicate_names = prove_selection_with(
                     &Fake::new(ATTRIBUTION_JSON),
                     &directory,
