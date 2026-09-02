@@ -59,7 +59,7 @@ use crate::contracts::map::ContractMap;
 use crate::contracts::public::Contracts;
 use crate::contracts::{inventory, selection};
 use crate::failure::FailureClass;
-use crate::model::digest::Encoder;
+use crate::model::digest::{Digest, Encoder};
 use crate::model::function::TargetFunction;
 use crate::model::repository::{ToolName, ToolProbe, ToolVersions};
 use crate::model::task::{self, JobLimit, Task, TaskId, TaskScope};
@@ -351,6 +351,11 @@ impl MutationPlan {
 #[inline]
 #[must_use]
 pub fn task_root_name(id: &TaskId) -> String {
+    format!("task-{}", task_root_digest(id))
+}
+
+/// The exact digest carried by one task's canonical output root.
+pub(crate) fn task_root_digest(id: &TaskId) -> Digest {
     let mut encoder = Encoder::new();
     encoder.field(TASK_ROOT_DOMAIN);
     // The Cargo target is part of the digest because the qualified
@@ -359,7 +364,7 @@ pub fn task_root_name(id: &TaskId) -> String {
     encoder.field(&id.target.target.to_string());
     encoder.field(&id.target.qualified());
     encoder.field(id.discriminator.name());
-    format!("task-{}", encoder.finish())
+    encoder.finish()
 }
 
 /// Expands every target into its default-mode task.
@@ -1670,6 +1675,45 @@ mod tests {
             assert_eq!(first, second);
         }
     }
+
+    mod task_root_digest {
+        use super::super::task_root_digest;
+        use super::target;
+        use crate::model::task::{TaskDiscriminator, TaskId};
+
+        #[test]
+        fn distinguishes_every_task_identity_component() {
+            let baseline = TaskId {
+                target: target("beta", "describe").key().clone(),
+                discriminator: TaskDiscriminator::Test,
+            };
+            let different_target = TaskId {
+                target: target("alpha", "describe").key().clone(),
+                discriminator: TaskDiscriminator::Test,
+            };
+            let different_function = TaskId {
+                target: target("beta", "summarize").key().clone(),
+                discriminator: TaskDiscriminator::Test,
+            };
+            let different_class = TaskId {
+                target: target("beta", "describe").key().clone(),
+                discriminator: TaskDiscriminator::CoverageUnit,
+            };
+
+            assert_ne!(
+                task_root_digest(&baseline),
+                task_root_digest(&different_target)
+            );
+            assert_ne!(
+                task_root_digest(&baseline),
+                task_root_digest(&different_function)
+            );
+            assert_ne!(
+                task_root_digest(&baseline),
+                task_root_digest(&different_class)
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1683,6 +1727,17 @@ mod tests {
     reason = "property tests live inline with the code under test"
 )]
 mod proptests {
+    use crate::model::task::TaskDiscriminator;
+
+    /// Every closed task discriminator in declaration order.
+    const TASK_DISCRIMINATORS: [TaskDiscriminator; 5] = [
+        TaskDiscriminator::Test,
+        TaskDiscriminator::CoverageUnit,
+        TaskDiscriminator::CoverageProperty,
+        TaskDiscriminator::MutationUnit,
+        TaskDiscriminator::MutationProperty,
+    ];
+
     /// The `plan_default` contract.
     mod plan_default {
         use crate::model::task::JobLimit;
@@ -1718,6 +1773,111 @@ mod proptests {
                 .expect("the required stable patch release should plan");
 
                 prop_assert_eq!((plan.jobs(), plan.fail_fast()), (job_limit, fail_fast));
+            }
+        }
+    }
+
+    /// The `task_root_name` contract.
+    mod task_root_name {
+        use super::TASK_DISCRIMINATORS;
+        use crate::model::task::TaskId;
+        use crate::plan::{task_root_digest, task_root_name, tests};
+        use proptest::prelude::{prop_assert, prop_assert_eq, proptest};
+
+        proptest! {
+            #[test]
+            fn renders_every_task_digest_as_one_safe_path_component(
+                discriminator_index in 0..TASK_DISCRIMINATORS.len(),
+            ) {
+                let target = tests::target("beta", "describe");
+                let discriminator = *TASK_DISCRIMINATORS
+                    .get(discriminator_index)
+                    .expect("the generated discriminator index is in bounds");
+                let id = TaskId {
+                    target: target.key().clone(),
+                    discriminator,
+                };
+
+                let name = task_root_name(&id);
+                let digest = task_root_digest(&id).to_string();
+
+                prop_assert_eq!(&name, &format!("task-{digest}"));
+                prop_assert!(
+                    name.bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+                );
+            }
+        }
+    }
+
+    /// The `task_root_digest` contract.
+    mod task_root_digest {
+        use super::TASK_DISCRIMINATORS;
+        use crate::model::task::TaskId;
+        use crate::plan::{task_root_digest, tests};
+        use proptest::prelude::{prop_assert_ne, proptest};
+
+        proptest! {
+            #[test]
+            fn distinguishes_every_pair_of_task_classes(
+                left_index in 0..TASK_DISCRIMINATORS.len(),
+                offset in 1..TASK_DISCRIMINATORS.len(),
+            ) {
+                let target = tests::target("beta", "describe");
+                let shifted = left_index
+                    .checked_add(offset)
+                    .expect("two discriminator indices fit in usize");
+                let right_index = if shifted < TASK_DISCRIMINATORS.len() {
+                    shifted
+                } else {
+                    shifted
+                        .checked_sub(TASK_DISCRIMINATORS.len())
+                        .expect("the shifted index is at least the discriminator count")
+                };
+                let left = TaskId {
+                    target: target.key().clone(),
+                    discriminator: *TASK_DISCRIMINATORS
+                        .get(left_index)
+                        .expect("the generated left index is in bounds"),
+                };
+                let right = TaskId {
+                    target: target.key().clone(),
+                    discriminator: *TASK_DISCRIMINATORS
+                        .get(right_index)
+                        .expect("the derived right index is in bounds"),
+                };
+
+                prop_assert_ne!(task_root_digest(&left), task_root_digest(&right));
+            }
+
+            #[test]
+            fn distinguishes_target_and_function_components_for_every_task_class(
+                discriminator_index in 0..TASK_DISCRIMINATORS.len(),
+            ) {
+                let discriminator = *TASK_DISCRIMINATORS
+                    .get(discriminator_index)
+                    .expect("the generated discriminator index is in bounds");
+                let baseline = TaskId {
+                    target: tests::target("beta", "describe").key().clone(),
+                    discriminator,
+                };
+                let different_target = TaskId {
+                    target: tests::target("alpha", "describe").key().clone(),
+                    discriminator,
+                };
+                let different_function = TaskId {
+                    target: tests::target("beta", "summarize").key().clone(),
+                    discriminator,
+                };
+
+                prop_assert_ne!(
+                    task_root_digest(&baseline),
+                    task_root_digest(&different_target),
+                );
+                prop_assert_ne!(
+                    task_root_digest(&baseline),
+                    task_root_digest(&different_function),
+                );
             }
         }
     }
