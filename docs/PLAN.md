@@ -451,6 +451,9 @@ Acceptance:
 - unit and property build artifacts, output directories, reports, and verdicts
   never merge;
 - each execution projection round-trips to exactly the planned mutant set;
+- each synthetic span input is rendered within its local bound, then written
+  through the descriptor-confined boundary within the aggregate budget,
+  charging only accepted bytes and retaining typed write provenance;
 - public targets use only their own matching unit or property contracts;
 - private targets use eligible production-active same-module public contracts
   of the matching test class;
@@ -862,6 +865,8 @@ Mechanism commits:
 3. `fix: distinguish disjoint mutation candidates`
 4. `fix: refuse overlapping contract namespaces`
 5. `feat: distinguish generic trait owners`
+6. `fix: constrain global mutation proofs to captured source spans`
+7. `fix: retain target span projections through mutation execution`
 
 Acceptance:
 
@@ -891,6 +896,14 @@ Acceptance:
   and scope ordering and deduplication applied only after projection into the
   selected schema while selection queries retain caller order;
 - no production function is renamed merely to satisfy the contract grammar;
+- every non-empty mutation proof and execution intersects its exact candidate
+  regex with an invocation-owned diff of selected captured function line spans;
+  global and target relistings retain complete reported-count and structured
+  candidate-set equality, and execution reuses its target's proven inputs;
+- the pinned cargo-mutants 27.1.0 contract demonstrates the original
+  regex-only leak of an unrelated struct-field candidate, its exclusion by the
+  line projection, and the equality refusal for a same-line non-function
+  candidate that the projection cannot exclude;
 - every repository contract that mapped before Stage 11 remains usable after
   its existing unit and property witnesses move to the exact owner namespace;
   and

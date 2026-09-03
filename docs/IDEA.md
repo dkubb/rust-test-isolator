@@ -551,6 +551,22 @@ same candidate mutants to the target function before execution. Their build
 artifacts, outcome reports, and verdicts MUST remain isolated and MUST NOT be
 merged.
 
+Candidate-name filtering alone MUST NOT authorize a mutation task. Every
+non-empty global proof, target proof, and execution MUST intersect the exact
+validated candidate-name set with the selected functions' captured line spans.
+Global and target relistings MUST reproduce the intended structured candidate
+set and complete reported count before planning may continue. Execution MUST
+reuse its target's proven file, candidate-name filter, and owned span
+projection. Candidates outside selected lines MUST be excluded by that
+projection; candidates sharing selected lines MUST still satisfy the exact
+relisting proof, even when the external tool ignores their name filter.
+
+The synthetic span projection MUST be emitted through an invocation-owned,
+descriptor-confined artifact boundary. Both the complete input and aggregate
+artifact bytes MUST be bounded before execution. A write refusal MUST retain
+its typed cause and exact relative path, while aggregate accounting MUST charge
+only bytes accepted by the descriptor before that refusal.
+
 An exact target projection MAY prove that cargo-mutants generated no candidate
 for a selected supported function. That result is successful but explicitly
 `not_applicable` with reason `no_generated_mutants`; it is neither

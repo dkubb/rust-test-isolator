@@ -791,7 +791,10 @@ summary. It does not claim per-monomorphization coverage.
 Mutation planning first invokes cargo-mutants list mode with JSON. The parser
 maps each reported mutant's structured file and function span back to the
 target `FunctionId`. A structurally valid candidate with `function: null` is a
-recognized non-function candidate and is skipped. Cargo-mutants may render an
+recognized non-function candidate and cannot enter attributed mutation tasks,
+but its reported name remains in the complete external inventory so an exact
+relisting must exclude it rather than silently discard it before equality.
+Cargo-mutants may render an
 associated function as an owner-qualified display name; the adapter projects
 that display to the final item identifier for target matching while retaining
 package, file, function span, mutation span, and full candidate name as the
@@ -818,12 +821,33 @@ escaping breaks selection because the engine reads sequences such as `\<` as
 word-boundary assertions. The mandatory second list operation then proves the
 projection selects exactly the intended set; this round-trip is what caught
 the escaping hazard and it stays a hard requirement.
+Candidate regexes are necessary but not sufficient because cargo-mutants
+27.1.0 does not apply them to every candidate kind. Attribution therefore
+retains each selected function's exact captured line span. The adapter writes
+an invocation-owned synthetic unified diff whose inserted new-side lines are
+exactly the union of those spans, using the descriptor-confined create-new
+artifact boundary. Global proofs pass the global span diff; target proofs and
+executions pass that target's span diff. Every non-empty proof or execution
+command supplies both `--re` and `--in-diff`. Global and target relistings must
+reproduce the complete reported count and structured candidate set; execution
+reuses its target's proven file, regex, and owned diff.
+The pinned real-tool witness demonstrates that regex-only selection leaks an
+unrelated struct-field mutant and that the line-span intersection excludes
+that out-of-span candidate. A separate same-line witness retains a non-function
+candidate on a selected line and requires the equality proof to refuse it.
+Captured source is shared once per file across projection spans. Rendering
+builds a bounded diff document, checking each append before growth and stopping
+on refusal. Artifact creation reserves the complete admitted input, then
+commits aggregate accounting only as the owned descriptor accepts bytes. Any
+unwritten reservation is refunded, and a write refusal retains the canonical
+relative path plus its typed artifact cause.
 The initial listing is deliberately workspace-wide and carries neither a file
 nor a regex constraint. Global proof listings constrain the exact source files
-and candidate regex across the workspace. Target proof listings and executions
-constrain the exact owning package, source file, and candidate regex; a
-tool-side regex match outside the requested file cannot enter either proof or
-execution.
+and candidate regex plus function line spans across the workspace. Target proof
+listings and executions constrain the exact owning package, source file,
+candidate regex, and target line span. The line projection excludes candidates
+outside selected lines; candidates sharing those lines still require exact
+structured relisting equality.
 For a public function, the task's matching unit or present property contract set is the
 test filter. For a private function, all public contracts of the task's test
 class in the containing module are the filter.
