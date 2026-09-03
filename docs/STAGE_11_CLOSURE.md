@@ -1,6 +1,7 @@
 # Stage 11 Closure Plan
 
-Status: execution started; G01 is accepted and G02 is the current candidate.
+Status: execution started; G01 and G02 are accepted and G03 is the current
+candidate.
 Stage 11 remains **In progress**.
 
 This is the execution-order companion to [PLAN.md](PLAN.md), subordinate to
@@ -150,8 +151,8 @@ Work one group at a time: branch from accepted main, complete the group's
 deliverable, qualify/review it, merge it, verify the merge, then start the next
 ready group. Do not pre-create all branches or leave a long stack of mutable
 prerequisites. G00 is the accepted operational prerequisite; G01–G11 are the
-logical Stage 11 groups, not GitHub PR numbers. G01 is accepted, G02 is the
-current candidate, and G03–G11 remain planned.
+logical Stage 11 groups, not GitHub PR numbers. G01 and G02 are accepted, G03
+is the current candidate, and G04–G11 remain planned.
 
 Groups inherit the item graph. The prerequisite column lists all direct
 cross-group edges, including redundant ancestry edges, so every item dependency

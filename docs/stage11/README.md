@@ -7,8 +7,8 @@ can merge while recording missing, rejected, or blocked evidence.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | G00 | — | accepted | not a Stage 11 claim | [#26](https://github.com/dkubb/rust-test-isolator/pull/26) | `9f87437` | `676444b` | external accepted receipt | — |
 | G01 | 01 | accepted | inventory complete | [#27](https://github.com/dkubb/rust-test-isolator/pull/27) | `8d629e8` | `244ab77` | `baseline.json`, `range.tsv`; external accepted receipt | — |
-| G02 | 02 | candidate | inventory candidate; evidence claims unratified | pending | pending | pending | `02-evidence.md`, `evidence-index.tsv` | local gates, review, hosted CI |
-| G03 | 03 | planned | planned | — | — | — | — | G01 |
+| G02 | 02 | accepted | inventory complete; evidence claims unratified | [#28](https://github.com/dkubb/rust-test-isolator/pull/28) | `aeaaeb7` | `dcabd24` | `02-evidence.md`, `evidence-index.tsv`; external accepted receipt | — |
+| G03 | 03 | candidate | reconciliation complete; aggregate claims unratified | pending | pending | pending | `03-migration.md`, `migration-audit.tsv`, `provider-map.tsv` | local gates, review, hosted CI |
 | G04 | 04 | planned | planned | — | — | — | — | G01 |
 | G05 | 05 | planned | planned | — | — | — | — | G02, G03, G04 |
 | G06 | 06 | planned | planned | — | — | — | — | G01 |
