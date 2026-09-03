@@ -1,7 +1,7 @@
 # Stage 11 Retained Range
 
-Status: G01 candidate. This report classifies history; it does not claim that
-Stage 11 gates passed.
+Status: G01 accepted through PR 27 and merge `244ab77`. This report classifies
+history; it does not claim that Stage 11 gates passed.
 
 ## Frozen identities
 
@@ -25,6 +25,11 @@ G01 took its one final base refresh onto merge
 `7bcb054ec7e9959a0328bb9357150fd946fb4936`, after exact-head and post-merge
 CI passed. `baseline.json` records this publication base separately. The fixed
 historical endpoint and its 124 entries remain unchanged.
+
+G01 candidate `8d629e838d85d3266772a6eee3887e8293828a33` passed exact-head
+CI run `33802918737`, independent review, and merged through PR 27 as
+`244ab7745f3169385505cbadb360150d953166e2`. The merge tree exactly matched
+the reviewed candidate tree. Post-merge main CI run `33803719176` passed.
 
 ## Classification
 

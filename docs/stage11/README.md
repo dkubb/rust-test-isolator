@@ -6,8 +6,8 @@ can merge while recording missing, rejected, or blocked evidence.
 | Group | Item(s) | Report status | Claim status | PR | Head | Merge | Evidence manifest | Blocked by |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | G00 | — | accepted | not a Stage 11 claim | [#26](https://github.com/dkubb/rust-test-isolator/pull/26) | `9f87437` | `676444b` | external accepted receipt | — |
-| G01 | 01 | candidate | candidate | pending | pending | pending | `baseline.json`, `range.tsv` | refreshed local gates, review, hosted CI |
-| G02 | 02 | planned | planned | — | — | — | — | G01 |
+| G01 | 01 | accepted | inventory complete | [#27](https://github.com/dkubb/rust-test-isolator/pull/27) | `8d629e8` | `244ab77` | `baseline.json`, `range.tsv`; external accepted receipt | — |
+| G02 | 02 | candidate | inventory candidate; evidence claims unratified | pending | pending | pending | `02-evidence.md`, `evidence-index.tsv` | local gates, review, hosted CI |
 | G03 | 03 | planned | planned | — | — | — | — | G01 |
 | G04 | 04 | planned | planned | — | — | — | — | G01 |
 | G05 | 05 | planned | planned | — | — | — | — | G02, G03, G04 |
