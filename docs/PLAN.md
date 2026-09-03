@@ -858,6 +858,17 @@ another function.
 
 Status: In progress.
 
+The [Stage 11 closure plan](STAGE_11_CLOSURE.md) organizes the remaining work
+into 11 PR groups in dependency order, with planned branches, merge boundaries,
+prerequisites, direct dependents, downstream reach, and exact evidence outputs.
+Original items 01–09 normally land separately; 10–12 form one qualification PR,
+and 13–16 form one delivery PR. Repairs may split into independently green PRs.
+Use that execution schedule for closure; the mechanism and migration lists
+below record implementation history, not the outstanding PR sequence.
+Execution also discovered and completed G00, PR 26's repository-local pull
+request template. G00 is a publication prerequisite, not another Stage 11
+acceptance item or a change to the 11 closure groups.
+
 Mechanism commits:
 
 1. `Add owner-qualified contract namespace contract`

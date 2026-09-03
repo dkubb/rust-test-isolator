@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "observed_at_utc": "2026-09-03T16:57:23Z",
+  "repository": "https://github.com/dkubb/rust-test-isolator",
+  "accepted_main": {
+    "ref": "main",
+    "local_commit": "20632d1be899adace763373f028f530449b932e2",
+    "remote_commit": "20632d1be899adace763373f028f530449b932e2",
+    "tree": "c1f5c9b6565218f7f2d08b88d5805b6c6818e337",
+    "hosted_ci": {
+      "workflow": "CI",
+      "run_id": 33703970882,
+      "conclusion": "success",
+      "url": "https://github.com/dkubb/rust-test-isolator/actions/runs/33703970882"
+    }
+  },
+  "inventory_envelope": {
+    "start_exclusive": "ef5db1dd6ceae072db12d17f054475b485182282",
+    "end_inclusive": "20632d1be899adace763373f028f530449b932e2",
+    "ordering": ["reverse", "topo-order"],
+    "commit_count_including_merges": 124,
+    "retained_count": 124,
+    "excluded_count": 0
+  },
+  "execution_baseline": {
+    "group": "G01",
+    "branch": "dkubb/docs/stage11-range",
+    "branch_point_commit": "20632d1be899adace763373f028f530449b932e2",
+    "branch_point_tree": "c1f5c9b6565218f7f2d08b88d5805b6c6818e337",
+    "open_pull_requests_at_observation": 0,
+    "publication_base": {
+      "commit": "676444b2337b29471b6401b24ec2e2bc0cd8fc28",
+      "tree": "7bcb054ec7e9959a0328bb9357150fd946fb4936",
+      "reason": "one final refresh after accepted G00 publication prerequisite",
+      "pull_request": 26,
+      "post_merge_ci_run_id": 33799939362
+    }
+  },
+  "migration_ledger": {
+    "binding_count": 46,
+    "all_bindings_ancestor_of_accepted_main": true,
+    "all_recorded_trees_match_git_objects": true,
+    "mandatory_prefixes": {"unit": 66, "property": 62, "total": 128},
+    "legacy_leaves": {"unit": 269, "property": 143, "total": 412}
+  },
+  "separate_historical_mapping_denominator": {
+    "public": 66,
+    "dependent_private": 101,
+    "total": 167,
+    "status": "source evidence to be authenticated in G02 and reconciled in G03"
+  },
+  "current_tool_pins": {
+    "rust": "1.98.0",
+    "cargo_nextest": "0.9.122",
+    "cargo_llvm_cov": "0.8.7",
+    "cargo_mutants": "27.1.0",
+    "coverage_toolchain": "nightly-2026-06-01"
+  },
+  "evidence_directory": {
+    "locator": "/Users/dkubb/workspace/dkubb/rti-stage11-closure-evidence-20260903-g01-r11pHi",
+    "portability": "local locator only; committed receipts use hashes and recovery instructions"
+  }
+}
