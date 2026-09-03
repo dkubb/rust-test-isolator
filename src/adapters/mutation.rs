@@ -1150,6 +1150,13 @@ pub struct TargetSelection {
     target: FunctionKey,
 }
 
+/// The inseparable projections required by one non-empty execution.
+struct ExecutionProjection<'selection> {
+    file: &'selection RepositoryPath,
+    path: &'selection OwnedArtifactPath,
+    regex: &'selection str,
+}
+
 /// Evidence behind one target-specific candidate set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TargetProof {
@@ -1158,11 +1165,27 @@ enum TargetProof {
     /// This target's exact regex reproduced every intended candidate.
     Exact {
         listing: Box<Listing>,
+        projection: OwnedArtifactPath,
         regex: String,
     },
 }
 
 impl TargetSelection {
+    /// The paired proof inputs required by one non-empty execution.
+    #[inline]
+    fn execution_projection(&self) -> Option<ExecutionProjection<'_>> {
+        match &self.proof {
+            TargetProof::Empty => None,
+            TargetProof::Exact {
+                projection, regex, ..
+            } => Some(ExecutionProjection {
+                file: &self.file,
+                path: projection,
+                regex,
+            }),
+        }
+    }
+
     /// The exact candidate names in this target-specific set.
     #[inline]
     #[must_use]
@@ -1187,6 +1210,16 @@ impl TargetSelection {
         match &self.proof {
             TargetProof::Empty => None,
             TargetProof::Exact { regex, .. } => Some(regex),
+        }
+    }
+
+    /// The invocation-owned target-span projection paired with this proof.
+    #[inline]
+    #[must_use]
+    const fn projection(&self) -> Option<&OwnedArtifactPath> {
+        match &self.proof {
+            TargetProof::Empty => None,
+            TargetProof::Exact { projection, .. } => Some(projection),
         }
     }
 
@@ -1258,7 +1291,10 @@ impl TargetSelections {
             SelectionProof::Empty => None,
             SelectionProof::Exact { projection, .. } => Some(projection),
         };
-        if let Some(projection) = global_projection
+        let projections = global_projection
+            .into_iter()
+            .chain(self.targets.iter().filter_map(TargetSelection::projection));
+        if let Some(projection) = projections
             .into_iter()
             .find(|projection| !executor.owns(projection))
         {
@@ -1973,7 +2009,7 @@ impl ExecutionInput<'_> {
         executor: &ProcessArtifactExecutor,
         workspace: &AbsolutePath,
     ) -> Option<GeneratedArtifactRequest> {
-        let Some(regex) = self.selection.regex() else {
+        let Some(projection) = self.selection.execution_projection() else {
             return None;
         };
         let relative = RepositoryPath::invocation_artifact(
@@ -1983,8 +2019,7 @@ impl ExecutionInput<'_> {
             executor.child_parent_generated_request(relative, OUTCOME_ARTIFACT_LIMIT, |output| {
                 execution_request(
                     self.task,
-                    &self.selection.file,
-                    regex,
+                    &projection,
                     &self.filterset,
                     self.authority.configuration(),
                     workspace,
@@ -2201,8 +2236,7 @@ fn bind_execution_input<'plan>(
 /// Builds the exact cargo-mutants child for one non-empty plan task.
 fn execution_request(
     task: &Task,
-    file: &RepositoryPath,
-    regex: &str,
+    projection: &ExecutionProjection<'_>,
     filterset: &str,
     configuration: &BuildConfiguration,
     workspace: &AbsolutePath,
@@ -2225,9 +2259,11 @@ fn execution_request(
         "--output".to_owned(),
         output.to_string_lossy().into_owned(),
         "--file".to_owned(),
-        file.to_string(),
+        projection.file.to_string(),
         "--re".to_owned(),
-        regex.to_owned(),
+        projection.regex.to_owned(),
+        "--in-diff".to_owned(),
+        projection.path.path().to_string_lossy().into_owned(),
         "--".to_owned(),
         "--config-file".to_owned(),
         nextest_configuration.to_string_lossy().into_owned(),
@@ -2734,25 +2770,23 @@ fn prove_targets_with_cancellation(
     configuration: &BuildConfiguration,
     cancellation: &Cancellation,
 ) -> Result<TargetSelections, Error> {
+    let refusal_listing = match &source.proof {
+        SelectionProof::Empty => source.attributed().listing(),
+        SelectionProof::Exact { listing, .. } => listing,
+    };
     let mut requested = BTreeSet::new();
     for target in targets {
         if !requested.insert(target.key()) {
-            return Err(source
-                .global_proof()
-                .unwrap_or_else(|| source.attributed().listing())
-                .refusal(Error::DuplicateTarget {
-                    qualified: target.key().qualified(),
-                }));
+            return Err(refusal_listing.refusal(Error::DuplicateTarget {
+                qualified: target.key().qualified(),
+            }));
         }
     }
     for (target, _candidate) in source.attributed().candidates() {
         if !requested.contains(target) {
-            return Err(source
-                .global_proof()
-                .unwrap_or_else(|| source.attributed().listing())
-                .refusal(Error::UnrequestedTarget {
-                    qualified: target.qualified(),
-                }));
+            return Err(refusal_listing.refusal(Error::UnrequestedTarget {
+                qualified: target.qualified(),
+            }));
         }
     }
     let mut proven = Vec::with_capacity(targets.len());
@@ -2774,7 +2808,7 @@ fn prove_targets_with_cancellation(
     })
 }
 
-/// Proves one requested target's exact externally reported candidate set.
+/// Proves one requested target's exact candidate and span projection.
 fn prove_target_with_cancellation(
     executor: &dyn ListingExecutor,
     directory: &Path,
@@ -2784,14 +2818,17 @@ fn prove_target_with_cancellation(
     configuration: &BuildConfiguration,
     cancellation: &Cancellation,
 ) -> Result<TargetSelection, Error> {
-    if matches!(source.proof, SelectionProof::Empty) {
-        return Ok(TargetSelection {
-            file: target.id().file.clone(),
-            names: Vec::new(),
-            proof: TargetProof::Empty,
-            target: target.key().clone(),
-        });
-    }
+    let global_proof = match &source.proof {
+        SelectionProof::Empty => {
+            return Ok(TargetSelection {
+                file: target.id().file.clone(),
+                names: Vec::new(),
+                proof: TargetProof::Empty,
+                target: target.key().clone(),
+            });
+        }
+        SelectionProof::Exact { listing, .. } => listing,
+    };
     let intended = source
         .attributed()
         .candidates()
@@ -2812,24 +2849,25 @@ fn prove_target_with_cancellation(
     }
     let name_refs = names.iter().map(String::as_str).collect::<Vec<_>>();
     let regex = render_exact_regex(&name_refs);
-    let mut arguments = cargo_mutants_arguments(configuration);
-    arguments.extend([
-        "--package".to_owned(),
-        target.key().target.package.text().to_owned(),
-        "--list".to_owned(),
-        "--json".to_owned(),
-        "--file".to_owned(),
-        target.id().file.to_string(),
-        "--re".to_owned(),
-        regex.clone(),
-    ]);
-    let child = ChildRequest {
-        program: "cargo".to_owned(),
-        arguments,
-        directory: directory.to_path_buf(),
-        environment: Vec::new(),
-        stdout_capture: StdoutCapture::Diagnostic,
-    };
+    let refuse = |cause| global_proof.refusal(cause);
+    let projection = projection_document(
+        source
+            .attributed
+            .projections
+            .iter()
+            .filter(|projection| &projection.target == target.key()),
+    )
+    .and_then(|document| {
+        prepare_projection(
+            executor,
+            RepositoryPath::invocation_artifact(InvocationArtifactPath::TargetMutationProjection(
+                target_index,
+            )),
+            &document,
+        )
+    })
+    .map_err(&refuse)?;
+    let child = target_listing_request(configuration, target, &regex, &projection, directory);
     let proof = acquire_cancellable(
         executor,
         child,
@@ -2859,10 +2897,41 @@ fn prove_target_with_cancellation(
         names,
         proof: TargetProof::Exact {
             listing: Box::new(proof),
+            projection,
             regex,
         },
         target: target.key().clone(),
     })
+}
+
+/// Builds the target relisting with its paired candidate and span constraints.
+fn target_listing_request(
+    configuration: &BuildConfiguration,
+    target: &TargetFunction,
+    regex: &str,
+    projection: &OwnedArtifactPath,
+    directory: &Path,
+) -> ChildRequest {
+    let mut arguments = cargo_mutants_arguments(configuration);
+    arguments.extend([
+        "--package".to_owned(),
+        target.key().target.package.text().to_owned(),
+        "--list".to_owned(),
+        "--json".to_owned(),
+        "--file".to_owned(),
+        target.id().file.to_string(),
+        "--re".to_owned(),
+        regex.to_owned(),
+        "--in-diff".to_owned(),
+        projection.path().to_string_lossy().into_owned(),
+    ]);
+    ChildRequest {
+        program: "cargo".to_owned(),
+        arguments,
+        directory: directory.to_path_buf(),
+        environment: Vec::new(),
+        stdout_capture: StdoutCapture::Diagnostic,
+    }
 }
 
 /// Runs the pinned machine-readable cargo-mutants listing command.
@@ -3735,6 +3804,7 @@ mod tests {
     use core::num::{NonZeroI32, NonZeroU8, NonZeroU64, NonZeroUsize};
     use core::ptr;
     use core::slice::from_ref;
+    use std::collections::BTreeMap;
     use std::env;
     use std::fs;
     #[cfg(unix)]
@@ -4593,6 +4663,7 @@ mod tests {
         projection_writable: bool,
         requests: RefCell<Vec<ArtifactRequest>>,
         source: PathBuf,
+        listing_sources: Option<BTreeMap<RepositoryPath, PathBuf>>,
         stderr: String,
     }
 
@@ -4660,6 +4731,7 @@ mod tests {
                 projection_writable: true,
                 requests: RefCell::new(Vec::new()),
                 source,
+                listing_sources: None,
                 stderr: stderr.to_owned(),
             }
         }
@@ -4709,13 +4781,21 @@ mod tests {
                 .filter(|_exit| ordinal == self.failure_ordinal)
                 .map_or(0, NonZeroU8::get)
                 .to_string();
+            let source = self
+                .listing_sources
+                .as_ref()
+                .map_or(&self.source, |sources| {
+                    sources
+                        .get(request.stdout().relative())
+                        .expect("a configured listing must have its exact fixture source")
+                });
             let child = ChildRequest {
                 program: "sh".to_owned(),
                 arguments: vec![
                     "-c".to_owned(),
                     "cat \"$1\"; printf '%s' \"$2\" >&2; exit \"$3\"".to_owned(),
                     "listing".to_owned(),
-                    self.source.to_string_lossy().into_owned(),
+                    source.to_string_lossy().into_owned(),
                     self.stderr.clone(),
                     exit,
                 ],
@@ -7366,7 +7446,7 @@ mod tests {
         };
         use std::fs;
         use tempfile::tempdir;
-        fn candidate(
+        pub(super) fn candidate(
             path: &str,
             function: &str,
             first_line: u32,
@@ -8366,14 +8446,220 @@ mod tests {
 
     pub(super) mod prove_targets {
         use super::{
-            ATTRIBUTION_JSON, Fake, JSON, MutationError, RefusingFake, attributed,
-            completed_initial_source, mixed_listing, prove_targets, selection, target, tree,
+            ATTRIBUTION_JSON, Fake, JSON, MutationError, RefusingFake, completed_global_source,
+            completed_initial_source, empty_attributed, mixed_listing, prove_selection,
+            prove_targets, selection, target, tree,
         };
-        use crate::adapters::mutation::{Selection, SelectionProof};
-        use crate::process::Error as ProcessError;
+        use crate::adapters::mutation::Selection;
+        use crate::git::blob::TreeSources;
+        use crate::model::function::{FunctionKey, TargetFunction};
+        use crate::model::repository::{AbsolutePath, RepositoryPath};
+        use crate::model::task::JobLimit;
+        use crate::process::{ArtifactCause, Error as ProcessError};
+        use core::num::NonZeroUsize;
         use core::slice::from_ref;
-        use std::path::Path;
+        use serde_json::Value;
+        use std::collections::BTreeMap;
+        use std::fs;
+        use std::path::{Path, PathBuf};
         use std::sync::Arc;
+
+        struct TargetProjectionFixture {
+            executor: Fake,
+            targets: Vec<TargetFunction>,
+            selection: Selection,
+            expected: BTreeMap<FunctionKey, (PathBuf, String)>,
+        }
+
+        fn target_projection_fixture(
+            segment: &str,
+            suffix: &str,
+            reverse: bool,
+        ) -> TargetProjectionFixture {
+            let path = format!("alpha/src/{segment}.rs");
+            let first = format!("pub fn double_until() -> u64 {{ 11 /* first-{suffix} */ }}");
+            let second = format!("pub fn untouched() -> u64 {{ 22 /* second-{suffix} */ }}");
+            let source = format!("{first}\n{second}\n");
+            let second_offset =
+                u32::try_from(first.len().checked_add(1).expect("the offset must fit"))
+                    .expect("the source offset must fit");
+            let first_line: u32 = 1;
+            let second_line: u32 = 2;
+            let first_offset: u32 = 0;
+            let mut records = [
+                ("double_until", &first, first_offset, first_line),
+                ("untouched", &second, second_offset, second_line),
+            ].map(|(name, line, offset, line_number)| {
+                let length = u32::try_from(line.len()).expect("the target length must fit");
+                let target = super::target_at_path_with_span(&path, name, offset, length);
+                let candidate = super::prove_selection::candidate(
+                    &path, name, line_number, line_number,
+                    line.len().checked_add(1).expect("the final column must fit"),
+                );
+                let projection = format!(
+                    "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -{line_number},0 +{line_number},1 @@\n+{line}\n"
+                );
+                (target, candidate, projection)
+            });
+            if reverse {
+                records.reverse();
+            }
+            let document = Value::Array(
+                records
+                    .iter()
+                    .map(|(_target, entry, _projection)| entry.clone())
+                    .collect(),
+            )
+            .to_string();
+            let targets = records
+                .iter()
+                .map(|(target, _entry, _projection)| target.clone())
+                .collect::<Vec<_>>();
+            let mut executor = Fake::new(&document);
+            let mut listing_sources = BTreeMap::from([
+                (
+                    RepositoryPath::parse("mutation/listings/initial.json")
+                        .expect("the initial path must parse"),
+                    executor.source.clone(),
+                ),
+                (
+                    RepositoryPath::parse("mutation/listings/global.json")
+                        .expect("the global path must parse"),
+                    executor.source.clone(),
+                ),
+            ]);
+            let mut expected = BTreeMap::new();
+            for (index, (target, entry, projection)) in records.iter().enumerate() {
+                let fixture_path = executor
+                    .source
+                    .with_file_name(format!("target-{index}.json"));
+                fs::write(&fixture_path, Value::Array(vec![entry.clone()]).to_string())
+                    .expect("the target listing fixture must be writable");
+                listing_sources.insert(
+                    RepositoryPath::parse(&format!("mutation/listings/target-{index}.json"))
+                        .expect("the target listing path must parse"),
+                    fixture_path,
+                );
+                expected.insert(
+                    target.key().clone(),
+                    (
+                        executor
+                            .owned
+                            .path()
+                            .join(format!("mutation-projection-target-{index}.diff")),
+                        projection.clone(),
+                    ),
+                );
+            }
+            executor.listing_sources = Some(listing_sources);
+            let directory = Path::new("/workspace");
+            let git = super::CapturedSource(&source);
+            let snapshot = TreeSources::new(&git, tree(), tree());
+            let listed =
+                super::list(&executor, directory).expect("the initial listing must complete");
+            let attributed = super::attribute(listed, &targets, &snapshot)
+                .expect("both captured targets must attribute");
+            let selection = prove_selection(&executor, directory, attributed)
+                .expect("the global proof must complete");
+
+            TargetProjectionFixture {
+                executor,
+                targets,
+                selection,
+                expected,
+            }
+        }
+
+        pub(in crate::adapters::mutation) fn exercise_distinct_target_projections(
+            segment: &str,
+            suffix: &str,
+            reverse: bool,
+        ) {
+            let TargetProjectionFixture {
+                executor,
+                targets,
+                selection,
+                expected,
+            } = target_projection_fixture(segment, suffix, reverse);
+            let directory = Path::new("/workspace");
+
+            let proven = prove_targets(&executor, directory, selection, &targets)
+                .expect("both nonempty target projections must prove");
+
+            assert_eq!(proven.targets().len(), 2);
+            assert_eq!(executor.requests.borrow().len(), 4);
+            for selected in proven.targets() {
+                let (expected_path, expected_document) = expected
+                    .get(selected.target())
+                    .expect("each target has an independent expected projection");
+                let projection = selected
+                    .projection()
+                    .expect("each target retains its projection");
+                assert_eq!(projection.path(), expected_path);
+                assert_eq!(
+                    fs::read_to_string(expected_path)
+                        .expect("the target projection must remain readable"),
+                    *expected_document
+                );
+                let proof = selected
+                    .proof()
+                    .expect("each target retains its listing proof");
+                let expected_pair = [
+                    "--in-diff".to_owned(),
+                    expected_path.to_string_lossy().into_owned(),
+                ];
+                assert_eq!(
+                    proof
+                        .request()
+                        .child()
+                        .arguments
+                        .windows(2)
+                        .filter(|pair| pair.first().is_some_and(|flag| flag == "--in-diff"))
+                        .collect::<Vec<_>>(),
+                    vec![expected_pair.as_slice()]
+                );
+            }
+            let plan = super::plan_mutation(
+                &targets,
+                &super::contracts(&targets),
+                &super::mutation_versions(),
+                proven,
+                JobLimit::new(NonZeroUsize::MIN).expect("one mutation job must be valid"),
+                false,
+            )
+            .expect("both target classes must plan");
+            let workspace = AbsolutePath::parse("/workspace").expect("the workspace must parse");
+            assert_eq!(plan.plan().tasks().len(), 4);
+            for task in plan.plan().tasks() {
+                let (expected_path, _expected_document) = expected
+                    .get(&task.id().target)
+                    .expect("each task has its target's expected projection");
+                let input =
+                    super::execution_input(&plan, task.id()).expect("the task input must bind");
+                let request = input
+                    .request(&executor.executor, &workspace)
+                    .expect("each nonempty target executes");
+                let expected_pair = [
+                    "--in-diff".to_owned(),
+                    expected_path.to_string_lossy().into_owned(),
+                ];
+                assert_eq!(
+                    request
+                        .child()
+                        .arguments
+                        .windows(2)
+                        .filter(|pair| pair.first().is_some_and(|flag| flag == "--in-diff"))
+                        .collect::<Vec<_>>(),
+                    vec![expected_pair.as_slice()]
+                );
+            }
+            assert_eq!(executor.requests.borrow().len(), 4);
+        }
+
+        #[test]
+        fn keeps_each_nonempty_target_projection_exclusive_through_execution() {
+            exercise_distinct_target_projections("lib", "distinct", true);
+        }
 
         pub(in crate::adapters::mutation) fn exercise_external_name_truth_table(directory: &Path) {
             let two = super::two_named_listing();
@@ -8454,6 +8740,9 @@ mod tests {
             let proof = selected
                 .proof()
                 .expect("the selected target must retain proof");
+            let projection = selected
+                .projection()
+                .expect("the selected target must retain its span projection");
             assert_eq!(
                 proof.artifact().path().relative().to_string(),
                 "mutation/listings/target-0.json"
@@ -8462,9 +8751,21 @@ mod tests {
             assert_eq!(
                 proof.request().child().rendered(),
                 format!(
-                    "cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --package alpha --list --json --file alpha/src/lib.rs --re {}",
-                    selected.regex().expect("the target regex must exist")
+                    "cargo mutants --no-config --profile test --cargo-arg=--target=x86_64-unknown-linux-gnu --cargo-arg=--locked --package alpha --list --json --file alpha/src/lib.rs --re {} --in-diff {}",
+                    selected.regex().expect("the target regex must exist"),
+                    projection.path().display()
                 )
+            );
+            assert_eq!(
+                fs::read_to_string(projection.path())
+                    .expect("the target projection must remain readable"),
+                "diff --git a/alpha/src/lib.rs b/alpha/src/lib.rs\n\
+                 --- a/alpha/src/lib.rs\n\
+                 +++ b/alpha/src/lib.rs\n\
+                 @@ -1,0 +1,3 @@\n\
+                 +pub fn double_until() -> u64 {\n\
+                 +    0\n\
+                 +}\n"
             );
             assert!(empty.names().is_empty());
             assert!(empty.proof().is_none() && empty.regex().is_none());
@@ -8476,12 +8777,18 @@ mod tests {
         fn refuses_a_duplicate_target() {
             let executor = Fake::new(ATTRIBUTION_JSON);
             let duplicate = target("double_until");
-            let selection = Selection {
-                attributed: attributed(),
-                proof: SelectionProof::Empty,
-            };
-            let expected_request = selection.attributed().listing().request().clone();
-            let expected_result = Arc::clone(&selection.attributed().listing().completed);
+            let selection = selection();
+            let expected_request = selection
+                .global_proof()
+                .expect("the global proof must exist")
+                .request()
+                .clone();
+            let expected_result = Arc::clone(
+                &selection
+                    .global_proof()
+                    .expect("the global proof must exist")
+                    .completed,
+            );
 
             let error = prove_targets(
                 &executor,
@@ -8490,7 +8797,7 @@ mod tests {
                 &[duplicate.clone(), duplicate],
             )
             .expect_err("a duplicate requested target must refuse");
-            let source = completed_initial_source(&error, &expected_request, &expected_result);
+            let source = completed_global_source(&error, &expected_request, &expected_result);
 
             assert_eq!(
                 source,
@@ -8502,19 +8809,47 @@ mod tests {
         }
 
         #[test]
-        fn refuses_a_candidate_outside_the_requested_targets() {
-            let executor = Fake::new(ATTRIBUTION_JSON);
-            let requested = target("untouched");
-            let selection = Selection {
-                attributed: attributed(),
-                proof: SelectionProof::Empty,
-            };
+        fn refuses_a_duplicate_target_from_an_empty_selection() {
+            let executor = Fake::new("[]");
+            let duplicate = target("untouched");
+            let selection = prove_selection(&executor, Path::new("/workspace"), empty_attributed())
+                .expect("the empty selection must prove without a global child");
             let expected_request = selection.attributed().listing().request().clone();
             let expected_result = Arc::clone(&selection.attributed().listing().completed);
 
+            let error = prove_targets(
+                &executor,
+                Path::new("/workspace"),
+                selection,
+                &[duplicate.clone(), duplicate],
+            )
+            .expect_err("a duplicate empty target must refuse");
+            let source = completed_initial_source(&error, &expected_request, &expected_result);
+
+            assert!(matches!(source, MutationError::DuplicateTarget { .. }));
+            assert!(executor.requests.borrow().is_empty());
+        }
+
+        #[test]
+        fn refuses_a_candidate_outside_the_requested_targets() {
+            let executor = Fake::new(ATTRIBUTION_JSON);
+            let requested = target("untouched");
+            let selection = selection();
+            let expected_request = selection
+                .global_proof()
+                .expect("the global proof must exist")
+                .request()
+                .clone();
+            let expected_result = Arc::clone(
+                &selection
+                    .global_proof()
+                    .expect("the global proof must exist")
+                    .completed,
+            );
+
             let error = prove_targets(&executor, Path::new("/workspace"), selection, &[requested])
                 .expect_err("a candidate outside the requested targets must refuse");
-            let source = completed_initial_source(&error, &expected_request, &expected_result);
+            let source = completed_global_source(&error, &expected_request, &expected_result);
 
             assert_eq!(
                 source,
@@ -8579,10 +8914,11 @@ mod tests {
 
         #[test]
         fn refuses_a_non_function_candidate_from_the_target_selection() {
+            let mixed = mixed_listing();
             let requested = target("double_until");
 
             let error = prove_targets(
-                &Fake::new(&mixed_listing()),
+                &Fake::new(&mixed),
                 Path::new("/workspace"),
                 selection(),
                 from_ref(&requested),
@@ -8620,6 +8956,85 @@ mod tests {
             );
 
             assert_eq!(result, Err(MutationError::Process { source }));
+        }
+
+        #[test]
+        fn refuses_an_unwritable_target_projection() {
+            exercise_unwritable_target_projection(Path::new("/workspace"));
+        }
+
+        pub(in crate::adapters::mutation) fn exercise_unwritable_target_projection(
+            directory: &Path,
+        ) {
+            let target = target("double_until");
+            let global_executor = Fake::new(ATTRIBUTION_JSON);
+            let complete_selection =
+                prove_selection(&global_executor, directory, super::attributed_on(directory))
+                    .expect("the prior global projection must prove");
+            let global_projection_path = super::global_projection(&complete_selection)
+                .expect("the prior global projection must exist")
+                .path()
+                .to_path_buf();
+            let global_projection_before = fs::read(&global_projection_path)
+                .expect("the prior global projection must be readable");
+            let global_requests_before = global_executor.requests.borrow().clone();
+            let global_bytes_before = global_executor.executor.used_bytes();
+            let executor = Fake::with_read_only_projection(ATTRIBUTION_JSON);
+            let unwritable_request = complete_selection
+                .global_proof()
+                .expect("the global proof must exist")
+                .request()
+                .clone();
+            let global_listing_path = unwritable_request.stdout().path().to_path_buf();
+            let global_listing_before =
+                fs::read(&global_listing_path).expect("the prior global listing must be readable");
+            let unwritable_result = Arc::clone(
+                &complete_selection
+                    .global_proof()
+                    .expect("the global proof must exist")
+                    .completed,
+            );
+            let requests_before = executor.requests.borrow().clone();
+
+            let unwritable =
+                prove_targets(&executor, directory, complete_selection, from_ref(&target));
+
+            let unwritable_error = unwritable.expect_err("the unwritable projection must refuse");
+            let unwritable_source =
+                completed_global_source(&unwritable_error, &unwritable_request, &unwritable_result);
+
+            assert_eq!(
+                unwritable_source,
+                &MutationError::ProjectionArtifact {
+                    path: RepositoryPath::parse("mutation-projection-target-0.diff")
+                        .expect("the exact target projection path must parse"),
+                    source: Box::new(ArtifactCause::Io {
+                        operation: "write injected projection",
+                        detail: "the projection writer refused".to_owned(),
+                    }),
+                }
+            );
+            assert_eq!(*executor.requests.borrow(), requests_before);
+            assert_eq!(executor.executor.used_bytes(), 0);
+            assert_eq!(*global_executor.requests.borrow(), global_requests_before);
+            assert_eq!(global_executor.executor.used_bytes(), global_bytes_before);
+            assert_eq!(
+                fs::read(global_listing_path)
+                    .expect("the prior global listing must remain readable"),
+                global_listing_before,
+            );
+            assert_eq!(
+                fs::read(global_projection_path)
+                    .expect("the prior global projection must remain readable"),
+                global_projection_before,
+            );
+            assert!(
+                !executor
+                    .owned
+                    .path()
+                    .join("mutation-projection-target-0.diff")
+                    .exists()
+            );
         }
     }
 
@@ -10636,6 +11051,7 @@ mod tests {
         fn listing_root_inventory() -> BTreeSet<(PathBuf, &'static str)> {
             let mut inventory = initial_listing_root_inventory();
             inventory.insert((PathBuf::from("mutation-projection-global.diff"), "other"));
+            inventory.insert((PathBuf::from("mutation-projection-target-0.diff"), "other"));
             inventory
         }
 
@@ -10999,6 +11415,13 @@ mod tests {
                 .expect("the selected task must run");
 
             let root = format!("{owned_path}/{}", task_root_name(task.id()));
+            let projection = input
+                .selection()
+                .projection()
+                .expect("the selected task must retain a projection")
+                .path()
+                .to_string_lossy()
+                .into_owned();
             assert_eq!(
                 request.child(),
                 &ChildRequest {
@@ -11028,6 +11451,8 @@ mod tests {
                             .regex()
                             .expect("the exact regex")
                             .to_owned(),
+                        "--in-diff".to_owned(),
+                        projection,
                         "--".to_owned(),
                         "--config-file".to_owned(),
                         format!("{owned_path}/rust-test-isolator-nextest.toml"),
@@ -11076,6 +11501,13 @@ mod tests {
                 .expect("the selected task must run");
 
             let root = format!("{owned_path}/{}", task_root_name(task.id()));
+            let projection = input
+                .selection()
+                .projection()
+                .expect("the selected task must retain a projection")
+                .path()
+                .to_string_lossy()
+                .into_owned();
             assert_eq!(
                 request.child().arguments,
                 vec![
@@ -11103,6 +11535,8 @@ mod tests {
                         .regex()
                         .expect("the exact regex")
                         .to_owned(),
+                    "--in-diff".to_owned(),
+                    projection,
                     "--".to_owned(),
                     "--config-file".to_owned(),
                     format!("{owned_path}/rust-test-isolator-nextest.toml"),
@@ -11833,6 +12267,19 @@ fn main() {
         }
 
         #[cfg(unix)]
+        fn replace_target_span(selections: &mut TargetSelections, foreign: OwnedArtifactPath) {
+            let projection = selections
+                .targets
+                .first_mut()
+                .and_then(|target| match &mut target.proof {
+                    TargetProof::Empty => None,
+                    TargetProof::Exact { projection, .. } => Some(projection),
+                })
+                .expect("the target must retain its exact projection");
+            *projection = foreign;
+        }
+
+        #[cfg(unix)]
         #[test]
         fn requires_the_executor_to_own_each_retained_listing_artifact() {
             type ReplaceArtifact = fn(&mut TargetSelections, OwnedArtifactPath);
@@ -11896,11 +12343,12 @@ fn main() {
             selections
                 .require_executor(&executor)
                 .expect("the acquiring executor must own every listing artifact");
-            let cases: [(&str, ReplaceArtifact); 4] = [
+            let cases: [(&str, ReplaceArtifact); 5] = [
                 ("mutation/listings/initial.json", replace_initial),
                 ("mutation/listings/global.json", replace_global),
                 ("mutation/listings/target-0.json", replace_target),
                 ("mutation-projection-global.diff", replace_projection),
+                ("mutation-projection-target-0.diff", replace_target_span),
             ];
 
             for (relative, replace) in cases {
@@ -11923,7 +12371,10 @@ fn main() {
 
                 let result = drifted.require_executor(&executor);
 
-                if relative == "mutation-projection-global.diff" {
+                if matches!(
+                    relative,
+                    "mutation-projection-global.diff" | "mutation-projection-target-0.diff"
+                ) {
                     assert!(
                         matches!(result, Err(MutationError::ProjectionInput { detail })
                         if detail == format!(
@@ -13839,12 +14290,17 @@ mod proptests {
     }
 
     mod prove_targets {
-        use crate::adapters::mutation::tests::prove_targets::exercise_external_name_truth_table;
+        use crate::adapters::mutation::prove_selection_with;
+        use crate::adapters::mutation::tests::prove_targets::{
+            exercise_distinct_target_projections, exercise_external_name_truth_table,
+            exercise_unwritable_target_projection,
+        };
         use crate::adapters::mutation::tests::{
             ATTRIBUTION_JSON, Fake, JSON, RefusingFake, completed_global_source, configuration,
             duplicate_listing, mixed_listing, prove_targets::exercise_empty_global_proof_refusals,
             selection_on, target,
         };
+        use crate::adapters::mutation::tests::{completed_initial_source, empty_attributed_on};
         use crate::adapters::mutation::{Error as MutationError, prove_targets_with};
         use crate::process::Error as ProcessError;
         use proptest::prelude::*;
@@ -13857,6 +14313,24 @@ mod proptests {
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(4))]
+
+            #[test]
+            fn refuses_unwritable_target_inputs_without_changing_generated_workspace_evidence(
+                segment in "[a-z][a-z0-9]{0,7}",
+            ) {
+                let directory = workspace(&segment);
+
+                exercise_unwritable_target_projection(&directory);
+            }
+
+            #[test]
+            fn keeps_generated_nonempty_target_spans_exclusive_through_execution(
+                segment in "[a-z][a-z0-9]{0,7}",
+                suffix in "[a-z][a-z0-9]{0,7}",
+                reverse in any::<bool>(),
+            ) {
+                exercise_distinct_target_projections(&segment, &suffix, reverse);
+            }
 
             #[test]
             fn partitions_every_generated_target_relationship(
@@ -13948,6 +14422,34 @@ mod proptests {
                     prop_assert!(classified);
                 }
 
+                let empty = prove_selection_with(
+                    &Fake::new("[]"),
+                    &directory,
+                    empty_attributed_on(&directory),
+                    &configuration(),
+                );
+                let refused_empty_duplicate = empty.is_ok_and(|empty_selection| {
+                    let expected_request =
+                        empty_selection.attributed().listing().request().clone();
+                    let expected_result =
+                        Arc::clone(&empty_selection.attributed().listing().completed);
+                    let empty_target = target("untouched");
+                    prove_targets_with(
+                        &Fake::new("[]"),
+                        &directory,
+                        empty_selection,
+                        &[empty_target.clone(), empty_target],
+                        &configuration(),
+                    )
+                    .as_ref()
+                    .is_err_and(|error| {
+                        matches!(
+                            completed_initial_source(error, &expected_request, &expected_result),
+                            MutationError::DuplicateTarget { .. }
+                        )
+                    })
+                });
+                prop_assert!(refused_empty_duplicate);
 
                 let process = prove_targets_with(
                     &RefusingFake::new(ProcessError::Spawn {
