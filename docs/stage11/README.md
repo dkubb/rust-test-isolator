@@ -13,8 +13,9 @@ can merge while recording missing, rejected, or blocked evidence.
 | G05 | 05 | accepted | 57 of 570 local cells accepted; 513 missing | [#31](https://github.com/dkubb/rust-test-isolator/pull/31) | `5cf5f28` | `ce01bb7` | `05-gaps.md`, `commit-evidence.tsv`, `replay-list.tsv`; external accepted receipt | — |
 | G06 | 06 | accepted | two environments available; 92 replay rows mapped | [#32](https://github.com/dkubb/rust-test-isolator/pull/32) | `3765e73` | `6ae0b66` | `06-environments.md`, `environments.json`; external accepted receipt | — |
 | G07 | 07 | accepted | 513 missing cells classified replayable; zero direct blockers | [#33](https://github.com/dkubb/rust-test-isolator/pull/33) | `4209406` | `bf7593b` | `07-blockers.md`, `blockers.tsv`; external accepted receipt | — |
-| G08 | 08 | candidate | no repair activated; conditional on G09 replay | pending | pending | pending | `08-repairs.md`, `repairs.tsv` | local gates, review, hosted CI |
-| G09 | 09 | planned | planned | — | — | — | — | G07, G08 |
+| G08 | 08 | accepted | report accepted; claim reopened by first G09 selector refusal | [#34](https://github.com/dkubb/rust-test-isolator/pull/34) | `651decd` | `41a890c` | `08-repairs.md`, `repairs.tsv`; external accepted receipt | G08a |
+| G08a | 08 | candidate | replace 276 refused RTI command endpoint spellings; no source change | pending | pending | pending | updated `07-blockers.md`, `08-repairs.md`, `blockers.tsv`, `repairs.tsv`; rejected G09 receipt | local gates, review, hosted CI |
+| G09 | 09 | planned | first default attempt rejected before planning; zero new cells accepted | — | — | — | rejected G09-001 receipt | G08a |
 | G10 | 10–12 | planned | planned | — | — | — | — | G03, G04, G05, G09 |
 | G11 | 13–16 | planned | planned | — | — | — | — | G10 |
 

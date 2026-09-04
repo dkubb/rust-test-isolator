@@ -10,8 +10,9 @@ credit from this report.
 The input replay list contains 92 exact commit/tree rows and 513 missing local
 gate cells. `blockers.tsv` expands every cell once and binds it to its selector,
 environment, action owner, reproducible command, cause, required artifact, and
-blocked downstream items. Its SHA-256 is
-`eaaba3b9e8d6a1d5aa8f4548f350f43759646cdb3f76a1e853d3e768b6912954`.
+blocked downstream items. After the G09 selector-spelling repair described
+below, its SHA-256 is
+`35e30cf05b3667118c60608f078e529dead44fe7cf4723b392c8edf7ba7f50b4`.
 
 | Classification | Cells | Disposition |
 | --- | ---: | --- |
@@ -61,8 +62,11 @@ git worktree add --detach "$RTI_REPLAY_CHECKOUT" "$commit"
 The recorded command changes into that checkout first, verifies its exact
 commit and tree, then runs the gate. Default, coverage, and mutation commands
 build the verifier with the row's stable toolchain from inside the historical
-checkout. Their receipts must also record the resulting binary hash. This
-prevents Cargo from discovering configuration through the live checkout.
+checkout. The exact selector remains recorded in its own field, while the
+invocation spells the verified head endpoint as literal `HEAD`, as required by
+the historical RTI selector contract. Their receipts must also record the
+resulting binary hash. This prevents Cargo from discovering configuration
+through the live checkout.
 
 After the work unit is sealed, remove the registered worktree with
 `git worktree remove "$RTI_REPLAY_CHECKOUT"`. A failed gate must preserve its
@@ -96,3 +100,26 @@ reviewed no-repair disposition that remains conditional on G09 finding no
 failure. G09 then executes this queue and updates the evidence matrix. Any
 actual failure supersedes the no-repair disposition and routes back through
 G07/G08 before replay continues.
+
+## First-replay selector repair
+
+The first G09 attempt used the exact full head hash in the default invocation.
+Historical RTI refused it before planning because a base-to-head selector must
+end with literal `HEAD`. The rejected attempt receives no evidence credit and
+stopped before all later gates. In the same exact detached checkout, changing
+only the endpoint spelling to `HEAD` completed with stable postflight and an
+empty selection.
+
+The rejected receipt is outside the repository at
+`/Users/dkubb/workspace/dkubb/rti-stage11-g09-evidence-20260903-043IiG/`
+`001-REJECTED.md`, SHA-256
+`f0472d702660a1b6f82cf748bceced79c60390bd36519ef84e21b88975c07bc6`.
+It binds the rejected log, historical binary, and corrected proof run
+`d91ea301637e173a898dbe1823e4c5a3` by hash. The path is only a local locator;
+the commit, tree, run, and hashes in the receipt are the evidence identities.
+
+G08a therefore replaces the endpoint spelling in all 276 default, coverage,
+and mutation commands. It does not change any selector identity, historical
+tree, source, environment, or expected gate result. G09 remains blocked until
+that repair is independently reviewed, merged, and accepted on main; the proof
+run validates the command repair but is not itself accepted G09 evidence.

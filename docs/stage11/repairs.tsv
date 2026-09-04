@@ -1,2 +1,3 @@
 repair_id	trigger	status	owner	affected_cells	rejected_identity	replacement_identity	invalidated_evidence	decision	reopen_condition
 G08-NONE	no-observed-defect	not-activated	G08-repair-disposition	513-missing-log-cells	—	—	none	proceed-to-G09-with-no-source-change	any-exact-own-tree-G09-gate-failure
+G08a-selector-spelling	G09-001-selector-refusal	candidate	G08-replay-command-owner	276-rti-mode-command-cells	G09-001-explicit-head-hash	dkubb/docs/stage11-replay-selector-repair	G07-blocker-command-manifest,G08-no-repair-disposition,G09-001-default-attempt	replace-explicit-head-hash-with-literal-HEAD	any-corrected-command-refusal-or-gate-failure

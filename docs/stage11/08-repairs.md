@@ -37,10 +37,10 @@ request, and hosted runs in that receipt provide the portable identity.
 
 ## Disposition
 
-`repairs.tsv` contains one control row, `G08-NONE`. Its `not-activated` status
-means no repair branch, rejected commit, replacement commit, test change, or
-evidence invalidation exists at this checkpoint. It does not encode a synthetic
-repair atom.
+At the original checkpoint, `repairs.tsv` contained one control row,
+`G08-NONE`. Its `not-activated` status truthfully records that no repair branch,
+rejected commit, replacement commit, test change, or evidence invalidation
+existed then. It does not encode a synthetic repair atom.
 
 G09 owns the next action: replay the ordered cells from `blockers.tsv` against
 their exact historical commit and tree. It must run default RTI before the
@@ -70,3 +70,17 @@ There is no unresolved in-scope repair at this checkpoint. G08 may be accepted
 as a no-repair disposition, after independent review and its own delivery
 gates. G09 remains blocked until that acceptance; its replay results retain
 authority to reopen this disposition.
+
+## Subsequent G08a activation
+
+G09 exercised that authority on its first default cell. Historical RTI refused
+the manifest's full-hash head endpoint before planning and requires literal
+`HEAD`. The exact detached commit/tree preflight had already bound `HEAD`, and a
+corrected proof run completed with stable postflight after changing only that
+spelling.
+
+`repairs.tsv` now appends `G08a-selector-spelling`. This is a 276-command
+documentation repair across the default, coverage, and mutation cells, not a
+Rust source repair and not retroactive G09 credit. The rejected attempt and all
+later gates remain unaccepted. G09 resumes only after G08a is independently
+reviewed, merged, and accepted on main.
