@@ -376,9 +376,9 @@ mod tests {
             .collect();
         let mapped = map_all(&targets, &module, &inventory()).expect("the targets must map");
         let versions = ToolVersions::from_probes(vec![
-            ToolProbe::parse(ToolName::Cargo, "cargo 1.98.0 (797e8a9bc 2026-08-05)")
+            ToolProbe::parse(ToolName::Cargo, "cargo 1.98.1 (797e8a9bc 2026-08-05)")
                 .expect("the Cargo probe must parse"),
-            ToolProbe::parse(ToolName::Rustc, "rustc 1.98.0 (88d9e12ae 2026-08-18)")
+            ToolProbe::parse(ToolName::Rustc, "rustc 1.98.1 (48a229cea 2026-09-01)")
                 .expect("the compiler probe must parse"),
             ToolProbe::parse(
                 ToolName::CargoNextest,

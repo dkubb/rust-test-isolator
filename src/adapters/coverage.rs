@@ -76,7 +76,7 @@ pub const PROGRAM: &str = "cargo";
 
 /// The pinned toolchain branch coverage was proven on; the stable
 /// fallback reports zero branches and must never be trusted.
-pub const BRANCH_TOOLCHAIN: &str = "nightly-2026-06-01";
+pub const BRANCH_TOOLCHAIN: &str = "nightly-2026-09-03";
 
 /// The environment variable that pins one child's toolchain.
 pub const TOOLCHAIN_VARIABLE: &str = "RUSTUP_TOOLCHAIN";
@@ -2416,14 +2416,14 @@ mod tests {
         let contracts =
             map_all(from_ref(&target), &[], &inventory).expect("the target contracts must map");
         let versions = ToolVersions::from_probes(vec![
-            ToolProbe::parse(ToolName::Cargo, "cargo 1.98.0 (797e8a9bc 2026-08-05)")
+            ToolProbe::parse(ToolName::Cargo, "cargo 1.98.1 (797e8a9bc 2026-08-05)")
                 .expect("the Cargo probe must parse"),
             ToolProbe::parse(
                 ToolName::CargoBranchCoverage,
-                "cargo 1.98.0-nightly (fbb61be30 2026-05-26)",
+                "cargo 1.100.0-nightly (b2e9d5f9d 2026-09-02)",
             )
             .expect("the branch Cargo probe must parse"),
-            ToolProbe::parse(ToolName::Rustc, "rustc 1.98.0 (88d9e12ae 2026-08-18)")
+            ToolProbe::parse(ToolName::Rustc, "rustc 1.98.1 (48a229cea 2026-09-01)")
                 .expect("the compiler probe must parse"),
             ToolProbe::parse(
                 ToolName::CargoNextest,
@@ -2434,7 +2434,7 @@ mod tests {
                 .expect("the coverage probe must parse"),
             ToolProbe::parse(
                 ToolName::RustcBranchCoverage,
-                "rustc 1.98.0-nightly (14210df0e 2026-05-31)",
+                "rustc 1.100.0-nightly (2e2b193f8 2026-09-02)",
             )
             .expect("the branch compiler probe must parse"),
         ])

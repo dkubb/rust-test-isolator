@@ -62,7 +62,7 @@ pub struct Pin {
 pub const SUPPORTED: [Pin; 6] = [
     Pin {
         tool: "cargo",
-        version: "1.98.0",
+        version: "1.98.1",
         build: Some("(797e8a9bc 2026-08-05)"),
         toolchain: STABLE_TOOLCHAIN,
         program: "cargo",
@@ -94,16 +94,16 @@ pub const SUPPORTED: [Pin; 6] = [
     },
     Pin {
         tool: "rustc",
-        version: "1.98.0",
-        build: Some("(88d9e12ae 2026-08-18)"),
+        version: "1.98.1",
+        build: Some("(48a229cea 2026-09-01)"),
         toolchain: STABLE_TOOLCHAIN,
         program: "rustc",
         arguments: &["--version"],
     },
     Pin {
         tool: "rustc",
-        version: "1.98.0-nightly",
-        build: Some("(14210df0e 2026-05-31)"),
+        version: "1.100.0-nightly",
+        build: Some("(2e2b193f8 2026-09-02)"),
         toolchain: BRANCH_COVERAGE_TOOLCHAIN,
         program: "rustc",
         arguments: &["--version"],
@@ -352,8 +352,8 @@ mod tests {
         #[test]
         fn parses_the_nightly_build_metadata_that_disambiguates_the_date() {
             let report = parse_first_line(RUSTC_NIGHTLY_VERSION).expect("the capture must parse");
-            assert_eq!(report.version, "1.98.0-nightly");
-            assert_eq!(report.build.as_deref(), Some("(14210df0e 2026-05-31)"));
+            assert_eq!(report.version, "1.100.0-nightly");
+            assert_eq!(report.build.as_deref(), Some("(2e2b193f8 2026-09-02)"));
         }
 
         #[test]
@@ -386,7 +386,7 @@ mod tests {
                 SUPPORTED.first().expect("the table is non-empty"),
                 CAPTURES.first().expect("the captures are non-empty"),
             );
-            let drifted = capture.replace("1.98.0", "1.97.0");
+            let drifted = capture.replace("1.98.1", "1.97.0");
             assert!(pin.verify(&drifted).is_err());
         }
 
@@ -394,7 +394,7 @@ mod tests {
         fn rejects_a_build_metadata_drift_on_the_pinned_nightly() {
             let pin = SUPPORTED.last().expect("the table is non-empty");
             assert!(
-                pin.verify("rustc 1.98.0-nightly (aaaaaaaaa 2026-05-01)")
+                pin.verify("rustc 1.100.0-nightly (aaaaaaaaa 2026-05-01)")
                     .is_err(),
                 "a different nightly of the same semver must be refused"
             );
@@ -457,7 +457,7 @@ mod proptests {
         #[test]
         fn two_or_more_tokens_always_round_trip() {
             let names = ["cargo-nextest", "rustc", "x"];
-            let versions = ["0.9.122", "1.98.0-nightly", "27.1.0"];
+            let versions = ["0.9.122", "1.100.0-nightly", "27.1.0"];
             let builds = [None, Some("(hash date)"), Some("(a b c)")];
             for name in names {
                 for version in versions {

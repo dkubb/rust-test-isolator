@@ -758,9 +758,9 @@ configuration-profile selector. A real pinned-tool witness rejects that former
 composition and passes the Cargo-profile form. The adapter requests LLVM JSON
 and branch coverage. Branch
 coverage requires a nightly toolchain (`-Z coverage-options=branch`); the
-ratified pin is `nightly-2026-06-01`, including Cargo
-`1.98.0-nightly (fbb61be30 2026-05-26)` and rustc
-`1.98.0-nightly (14210df0e 2026-05-31)`, and the accepted export schema is
+ratified pin is `nightly-2026-09-03`, including Cargo
+`1.100.0-nightly (b2e9d5f9d 2026-09-02)` and rustc
+`1.100.0-nightly (2e2b193f8 2026-09-02)`, and the accepted export schema is
 `llvm.coverage.json.export` version 3.1.0 only. The stable-fallback trap is
 load-bearing: without `--branch`, branch arrays are empty and the summary
 branch count is zero — indistinguishable from branch-free code — so the
@@ -1209,13 +1209,13 @@ The following decisions retain their original pre-implementation risk order:
    under real concurrency, LLVM JSON mapping, and zero-count branch sides
    summing to the summary's uncovered count.
 7. **Coverage toolchain.** RATIFIED by the Stage 0.5 spike:
-   `nightly-2026-06-01` (cargo 1.98.0-nightly fbb61be30 and rustc
-   1.98.0-nightly 14210df0e) for branch
+   `nightly-2026-09-03` (cargo 1.100.0-nightly b2e9d5f9d and rustc
+   1.100.0-nightly 2e2b193f8) for branch
    coverage, export schema 3.1.0 only, and the stable-fallback trap
    documented in Section 10.2. The preflight probe compares each tool's
    `--version` line including build metadata against the pinned table
-   (cargo 1.98.0 797e8a9bc, cargo-nextest 0.9.122 14513ce84,
-   cargo-llvm-cov 0.8.7, cargo-mutants 27.1.0, rustc 1.98.0 88d9e12ae,
+   (cargo 1.98.1 797e8a9bc, cargo-nextest 0.9.122 14513ce84,
+   cargo-llvm-cov 0.8.7, cargo-mutants 27.1.0, rustc 1.98.1 48a229cea,
    plus the coverage Cargo and rustc identities above);
    with no tool emitting schema versions, this table is the single schema
    gate.
