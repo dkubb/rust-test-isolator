@@ -1,0 +1,114 @@
+{
+  "schema_version": 1,
+  "observed_at_utc": "2026-09-04T01:04:52Z",
+  "host": {
+    "os": "Darwin 25.6.0",
+    "architecture": "aarch64"
+  },
+  "sources": {
+    "range_tsv_sha256": "f673ffaa7d4693b0e02a91a4d45f158403c264a3819aec2871b5dc1ac77798a2",
+    "commit_evidence_tsv_sha256": "9c4a40ded2172f24f52520c7f3d2210fbf3d9d52d2cb94802c6cffb4f8f8ac86",
+    "replay_list_tsv_sha256": "ebf3fefc91ab945a4595b3bda0668b6d6587ffb8f8f281dfc3bed441d262f61d"
+  },
+  "shared_tools": {
+    "cargo_nextest": {
+      "identity": "cargo-nextest 0.9.122 (14513ce84 2026-01-14)",
+      "path": "/Users/dkubb/.cargo/bin/cargo-nextest",
+      "sha256": "88ff8587fd18053d999cbb24bc7a2b3749763127ea3b64665f0db7c43368c2cb",
+      "status": "available"
+    },
+    "cargo_llvm_cov": {
+      "identity": "cargo-llvm-cov 0.8.7",
+      "path": "/Users/dkubb/.cargo/bin/cargo-llvm-cov",
+      "sha256": "3f6591c1a8672b84245f3474f3310a2065fd234e15946158f4f078f112bffeb3",
+      "status": "available"
+    },
+    "cargo_mutants": {
+      "identity": "cargo-mutants 27.1.0",
+      "path": "/Users/dkubb/.cargo/bin/cargo-mutants",
+      "sha256": "4f12f2873184a3fb50f8ffd316db57e36cee8fc0157e5eeebb732a9b44d33ce4",
+      "status": "available"
+    },
+    "coverage_toolchain": {
+      "channel": "nightly-2026-06-01",
+      "rustc": "rustc 1.98.0-nightly (14210df0e 2026-05-31)",
+      "cargo": "cargo 1.98.0-nightly (fbb61be30 2026-05-26)",
+      "llvm_cov": "LLVM 22.1.6-rust-1.98.0-nightly",
+      "llvm_cov_path": "/Users/dkubb/.rustup/toolchains/nightly-2026-06-01-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-cov",
+      "llvm_cov_sha256": "6e4d3aa1f4384802c862d5e29e0d0d43b4829817e635f37ec731a372301619b3",
+      "llvm_profdata_path": "/Users/dkubb/.rustup/toolchains/nightly-2026-06-01-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-profdata",
+      "llvm_profdata_sha256": "deddefcc1f696fc939a5fa9ce51287ce89155f68c675bf9b7a7e27f08c9b80c0",
+      "status": "available"
+    }
+  },
+  "environments": [
+    {
+      "id": "stage11-rust-1.97.1",
+      "ordinal_start": 1,
+      "ordinal_end": 101,
+      "range_rows": 101,
+      "rust_atoms": 83,
+      "replay_rows": 83,
+      "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+      "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+      "msrv": "1.97",
+      "status": "available",
+      "build_disposition": "qualified at both ordinal boundaries"
+    },
+    {
+      "id": "stage11-rust-1.98.0",
+      "ordinal_start": 102,
+      "ordinal_end": 124,
+      "range_rows": 23,
+      "rust_atoms": 12,
+      "replay_rows": 9,
+      "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
+      "cargo": "cargo 1.98.0 (797e8a9bc 2026-08-05)",
+      "msrv": "1.98",
+      "status": "available",
+      "build_disposition": "qualified at both ordinal boundaries"
+    }
+  ],
+  "binary_policy": {
+    "verifier_build_commit_must_equal_subject_commit": true,
+    "verifier_build_tree_must_equal_subject_tree": true,
+    "required_capabilities": ["default", "coverage", "mutation"],
+    "archive_recovery": "no generated executables were archived",
+    "recipe": "cargo +<stable> build --release --locked in an exact detached worktree"
+  },
+  "boundary_specimens": [
+    {
+      "ordinal": 1,
+      "commit": "5567ab1407dcda3b89e224486c96f096d217a5f3",
+      "tree": "893c39009a08cf15d4ceaf64dab052701a74c195",
+      "environment": "stage11-rust-1.97.1",
+      "sha256": "c4bc5dfb8f85ab2bd73f574e4b9490a4b6dc46d63725930cb8125f59bc7e4eac"
+    },
+    {
+      "ordinal": 101,
+      "commit": "e58bc9201f5d1442202713d77aebef348b52065a",
+      "tree": "1e81b2f1d8b9be4b01c6b673150a32a7e9c6b063",
+      "environment": "stage11-rust-1.97.1",
+      "sha256": "afb9726a7d366545f5a932c9ba6398e1891eb767b8dc5b2d0a31292ca6863a08"
+    },
+    {
+      "ordinal": 102,
+      "commit": "8b588bfc1ef8353a9596a5684fc830e089b61697",
+      "tree": "24b1dd58e2500a279de1b555d9a2d1a0f21cfc76",
+      "environment": "stage11-rust-1.98.0",
+      "sha256": "32a0773fc19d0053e6eeacc826c9bd67577dea2e9ff94844298220ff548b9e04"
+    },
+    {
+      "ordinal": 124,
+      "commit": "20632d1be899adace763373f028f530449b932e2",
+      "tree": "c1f5c9b6565218f7f2d08b88d5805b6c6818e337",
+      "environment": "stage11-rust-1.98.0",
+      "sha256": "6b88483b8d55b136cc74d4334f9b65cbb7e13e1a7df3359cee2719c74f1e0df5"
+    }
+  ],
+  "g07_mapping": {
+    "replay_rows_total": 92,
+    "available": 92,
+    "environment_blocked": 0
+  }
+}
