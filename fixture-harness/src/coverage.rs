@@ -42,9 +42,9 @@ use core::fmt;
 use serde::Deserialize;
 
 /// The pinned nightly toolchain branch coverage was proven on; its
-/// rustc reports itself as `rustc 1.98.0-nightly (14210df0e
-/// 2026-05-31)`.
-pub const BRANCH_COVERAGE_TOOLCHAIN: &str = "nightly-2026-06-01";
+/// rustc reports itself as `rustc 1.100.0-nightly (2e2b193f8
+/// 2026-09-02)`.
+pub const BRANCH_COVERAGE_TOOLCHAIN: &str = "nightly-2026-09-03";
 
 /// The one accepted export document type.
 pub const EXPORT_TYPE: &str = "llvm.coverage.json.export";

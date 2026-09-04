@@ -7748,16 +7748,16 @@ mod tests {
                 .iter()
                 .find_map(|(name, value)| (name == "RUSTUP_TOOLCHAIN").then_some(value.as_str()));
             match (request.rendered().as_str(), toolchain) {
-                ("cargo --version", Some("nightly-2026-06-01")) => {
-                    "cargo 1.98.0-nightly (fbb61be30 2026-05-26)\n"
+                ("cargo --version", Some("nightly-2026-09-03")) => {
+                    "cargo 1.100.0-nightly (b2e9d5f9d 2026-09-02)\n"
                 }
-                ("cargo --version", None) => "cargo 1.98.0 (797e8a9bc 2026-08-05)\n",
+                ("cargo --version", None) => "cargo 1.98.1 (797e8a9bc 2026-08-05)\n",
                 ("rustc --version", _) => rustc,
                 ("cargo nextest --version", _) => "cargo-nextest 0.9.122 (14513ce84 2026-01-14)\n",
                 ("cargo llvm-cov --version", _) => "cargo-llvm-cov 0.8.7\n",
                 ("cargo mutants --version", _) => "cargo-mutants 27.1.0\n",
-                ("rustup run nightly-2026-06-01 rustc --version", _) => {
-                    "rustc 1.98.0-nightly (14210df0e 2026-05-31)\n"
+                ("rustup run nightly-2026-09-03 rustc --version", _) => {
+                    "rustc 1.100.0-nightly (2e2b193f8 2026-09-02)\n"
                 }
                 (other, _) => panic!("unexpected probe: {other}"),
             }
@@ -7785,7 +7785,7 @@ mod tests {
             ];
             let branch_environment = vec![(
                 "RUSTUP_TOOLCHAIN".to_owned(),
-                "nightly-2026-06-01".to_owned(),
+                "nightly-2026-09-03".to_owned(),
             )];
             match mode {
                 Mode::Test => {}
@@ -7800,7 +7800,7 @@ mod tests {
                     probe_request(
                         directory,
                         "rustup",
-                        &["run", "nightly-2026-06-01", "rustc", "--version"],
+                        &["run", "nightly-2026-09-03", "rustc", "--version"],
                         Vec::new(),
                     ),
                 ]),
@@ -7848,7 +7848,7 @@ mod tests {
                 let output = if index == self.drift_index {
                     self.drifted
                 } else {
-                    supported_probe_output(request, "rustc 1.98.0 (88d9e12ae 2026-08-18)\n")
+                    supported_probe_output(request, "rustc 1.98.1 (48a229cea 2026-09-01)\n")
                 };
                 Ok(successful_probe(output))
             }
@@ -7899,7 +7899,7 @@ mod tests {
             let directory = PathBuf::from("/workspace");
             let executor = Probes {
                 requests: RefCell::new(Vec::new()),
-                rustc: "rustc 1.98.0 (88d9e12ae 2026-08-18)\n",
+                rustc: "rustc 1.98.1 (48a229cea 2026-09-01)\n",
                 refuses: None,
             };
             let expected_requests = vec![
@@ -7912,7 +7912,7 @@ mod tests {
                     &["llvm-cov", "--version"],
                     vec![(
                         "RUSTUP_TOOLCHAIN".to_owned(),
-                        "nightly-2026-06-01".to_owned(),
+                        "nightly-2026-09-03".to_owned(),
                     )],
                 ),
                 probe_request(
@@ -7921,13 +7921,13 @@ mod tests {
                     &["--version"],
                     vec![(
                         "RUSTUP_TOOLCHAIN".to_owned(),
-                        "nightly-2026-06-01".to_owned(),
+                        "nightly-2026-09-03".to_owned(),
                     )],
                 ),
                 probe_request(
                     &directory,
                     "rustup",
-                    &["run", "nightly-2026-06-01", "rustc", "--version"],
+                    &["run", "nightly-2026-09-03", "rustc", "--version"],
                     Vec::new(),
                 ),
             ];
@@ -7956,7 +7956,7 @@ mod tests {
                 Some(
                     &ToolProbe::parse(
                         ToolName::CargoBranchCoverage,
-                        "cargo 1.98.0-nightly (fbb61be30 2026-05-26)",
+                        "cargo 1.100.0-nightly (b2e9d5f9d 2026-09-02)",
                     )
                     .expect("the expected branch Cargo probe must parse")
                 )
@@ -7966,7 +7966,7 @@ mod tests {
                 Some(
                     &ToolProbe::parse(
                         ToolName::RustcBranchCoverage,
-                        "rustc 1.98.0-nightly (14210df0e 2026-05-31)",
+                        "rustc 1.100.0-nightly (2e2b193f8 2026-09-02)",
                     )
                     .expect("the expected branch probe must parse")
                 )
@@ -7978,7 +7978,7 @@ mod tests {
             let directory = PathBuf::from("/workspace");
             let executor = Probes {
                 requests: RefCell::new(Vec::new()),
-                rustc: "rustc 1.98.0 (88d9e12ae 2026-08-18)\n",
+                rustc: "rustc 1.98.1 (48a229cea 2026-09-01)\n",
                 refuses: None,
             };
             let expected_requests = vec![
@@ -8028,9 +8028,9 @@ mod tests {
             let directory = PathBuf::from("/workspace");
             let cases = [
                 (Mode::Test, 0, "cargo 1.97.0 (797e8a9bc 2026-08-05)\n"),
-                (Mode::Test, 0, "cargo 1.98.0 (aaaaaaaaa 2026-06-30)\n"),
+                (Mode::Test, 0, "cargo 1.98.1 (aaaaaaaaa 2026-06-30)\n"),
                 (Mode::Test, 1, "rustc 1.97.0 (2d8144b78 2026-07-07)\n"),
-                (Mode::Test, 1, "rustc 1.98.0 (aaaaaaaaa 2026-07-14)\n"),
+                (Mode::Test, 1, "rustc 1.98.1 (aaaaaaaaa 2026-07-14)\n"),
                 (
                     Mode::Test,
                     2,
@@ -8050,22 +8050,22 @@ mod tests {
                 (
                     Mode::Coverage,
                     4,
-                    "cargo 1.98.1-nightly (fbb61be30 2026-05-26)\n",
+                    "cargo 1.98.1-nightly (b2e9d5f9d 2026-09-02)\n",
                 ),
                 (
                     Mode::Coverage,
                     4,
-                    "cargo 1.98.0-nightly (aaaaaaaaa 2026-05-26)\n",
+                    "cargo 1.100.0-nightly (aaaaaaaaa 2026-05-26)\n",
                 ),
                 (
                     Mode::Coverage,
                     5,
-                    "rustc 1.98.1-nightly (14210df0e 2026-05-31)\n",
+                    "rustc 1.98.1-nightly (2e2b193f8 2026-09-02)\n",
                 ),
                 (
                     Mode::Coverage,
                     5,
-                    "rustc 1.98.0-nightly (aaaaaaaaa 2026-05-31)\n",
+                    "rustc 1.100.0-nightly (aaaaaaaaa 2026-05-31)\n",
                 ),
                 (Mode::Mutation, 3, "cargo-mutants 27.0.0\n"),
                 (
@@ -8171,7 +8171,7 @@ mod tests {
         fn retains_a_completed_child_when_the_supported_identity_is_unusable() {
             let executor = Probes {
                 requests: RefCell::new(Vec::new()),
-                rustc: "rustc 1.98.0 (88d9e12ae 2026-08-18)\n",
+                rustc: "rustc 1.98.1 (48a229cea 2026-09-01)\n",
                 refuses: None,
             };
 
@@ -8199,7 +8199,7 @@ mod tests {
             assert_eq!(first.0.rendered(), "cargo --version");
             assert_eq!(
                 first.1,
-                &successful_probe("cargo 1.98.0 (797e8a9bc 2026-08-05)\n")
+                &successful_probe("cargo 1.98.1 (797e8a9bc 2026-08-05)\n")
             );
         }
 
@@ -8208,7 +8208,7 @@ mod tests {
             let directory = PathBuf::from("/workspace");
             let executor = Probes {
                 requests: RefCell::new(Vec::new()),
-                rustc: "rustc 1.98.0 (88d9e12ae 2026-08-18)\n",
+                rustc: "rustc 1.98.1 (48a229cea 2026-09-01)\n",
                 refuses: None,
             };
             let expected_requests = vec![
@@ -8285,7 +8285,7 @@ mod tests {
 
         #[test]
         fn refuses_an_incoherent_exact_coverage_tool_set() {
-            let compiler = ToolProbe::parse(ToolName::Rustc, "rustc 1.98.0 (88d9e12ae 2026-08-18)")
+            let compiler = ToolProbe::parse(ToolName::Rustc, "rustc 1.98.1 (48a229cea 2026-09-01)")
                 .expect("the compiler probe must parse");
 
             let error = exact_tool_versions(vec![compiler.clone(), compiler], "coverage")
@@ -8301,15 +8301,15 @@ mod tests {
                 ("cargo --version", None),
                 ("rustc --version", None),
                 ("cargo nextest --version", None),
-                ("cargo llvm-cov --version", Some("nightly-2026-06-01")),
-                ("cargo --version", Some("nightly-2026-06-01")),
-                ("rustup run nightly-2026-06-01 rustc --version", None),
+                ("cargo llvm-cov --version", Some("nightly-2026-09-03")),
+                ("cargo --version", Some("nightly-2026-09-03")),
+                ("rustup run nightly-2026-09-03 rustc --version", None),
             ];
 
             for (index, refusal) in probes.into_iter().enumerate() {
                 let executor = Probes {
                     requests: RefCell::new(Vec::new()),
-                    rustc: "rustc 1.98.0 (88d9e12ae 2026-08-18)\n",
+                    rustc: "rustc 1.98.1 (48a229cea 2026-09-01)\n",
                     refuses: Some(refusal),
                 };
 
@@ -8339,7 +8339,7 @@ mod tests {
             for (index, refusal) in probes.into_iter().enumerate() {
                 let executor = Probes {
                     requests: RefCell::new(Vec::new()),
-                    rustc: "rustc 1.98.0 (88d9e12ae 2026-08-18)\n",
+                    rustc: "rustc 1.98.1 (48a229cea 2026-09-01)\n",
                     refuses: Some(refusal),
                 };
 
@@ -8463,7 +8463,7 @@ mod tests {
             for (case, command) in cases {
                 let executor = Probes {
                     requests: RefCell::new(Vec::new()),
-                    rustc: "rustc 1.98.0 (88d9e12ae 2026-08-18)\n",
+                    rustc: "rustc 1.98.1 (48a229cea 2026-09-01)\n",
                     refuses: None,
                 };
                 let cancellation = Cancellation::new();
@@ -8545,7 +8545,7 @@ mod tests {
                 }
                 let executor = Probes {
                     requests: RefCell::new(Vec::new()),
-                    rustc: "rustc 1.98.0 (88d9e12ae 2026-08-18)\n",
+                    rustc: "rustc 1.98.1 (48a229cea 2026-09-01)\n",
                     refuses: None,
                 };
 
@@ -8603,7 +8603,7 @@ mod tests {
             let directory = PathBuf::from("/workspace");
             let executor = Probes {
                 requests: RefCell::new(Vec::new()),
-                rustc: "rustc 1.98.0 (88d9e12ae 2026-08-18)\n",
+                rustc: "rustc 1.98.1 (48a229cea 2026-09-01)\n",
                 refuses: None,
             };
             let expected_requests = vec![
@@ -8678,14 +8678,14 @@ mod tests {
         /// The exact pinned tool evidence coverage planning requires.
         pub(super) fn versions() -> ToolVersions {
             ToolVersions::from_probes(vec![
-                ToolProbe::parse(ToolName::Cargo, "cargo 1.98.0 (797e8a9bc 2026-08-05)")
+                ToolProbe::parse(ToolName::Cargo, "cargo 1.98.1 (797e8a9bc 2026-08-05)")
                     .expect("the Cargo probe must parse"),
                 ToolProbe::parse(
                     ToolName::CargoBranchCoverage,
-                    "cargo 1.98.0-nightly (fbb61be30 2026-05-26)",
+                    "cargo 1.100.0-nightly (b2e9d5f9d 2026-09-02)",
                 )
                 .expect("the branch Cargo probe must parse"),
-                ToolProbe::parse(ToolName::Rustc, "rustc 1.98.0 (88d9e12ae 2026-08-18)")
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.98.1 (48a229cea 2026-09-01)")
                     .expect("the compiler probe must parse"),
                 ToolProbe::parse(
                     ToolName::CargoNextest,
@@ -8696,7 +8696,7 @@ mod tests {
                     .expect("the coverage probe must parse"),
                 ToolProbe::parse(
                     ToolName::RustcBranchCoverage,
-                    "rustc 1.98.0-nightly (14210df0e 2026-05-31)",
+                    "rustc 1.100.0-nightly (2e2b193f8 2026-09-02)",
                 )
                 .expect("the branch compiler probe must parse"),
             ])
@@ -9405,9 +9405,9 @@ mod tests {
         /// A tool table deliberately missing both coverage probes.
         fn incomplete_versions() -> ToolVersions {
             ToolVersions::from_probes(vec![
-                ToolProbe::parse(ToolName::Cargo, "cargo 1.98.0 (797e8a9bc 2026-08-05)")
+                ToolProbe::parse(ToolName::Cargo, "cargo 1.98.1 (797e8a9bc 2026-08-05)")
                     .expect("the Cargo probe must parse"),
-                ToolProbe::parse(ToolName::Rustc, "rustc 1.98.0 (88d9e12ae 2026-08-18)")
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.98.1 (48a229cea 2026-09-01)")
                     .expect("the compiler probe must parse"),
                 ToolProbe::parse(
                     ToolName::CargoNextest,
@@ -9744,7 +9744,7 @@ mod tests {
             with_changed_discovery(|captured, root| {
                 let root_text = root.to_string();
                 let versions = ToolVersions::from_probes(vec![
-                    ToolProbe::parse(ToolName::Rustc, "rustc 1.98.0 (88d9e12ae 2026-08-18)")
+                    ToolProbe::parse(ToolName::Rustc, "rustc 1.98.1 (48a229cea 2026-09-01)")
                         .expect("the compiler probe must parse"),
                     ToolProbe::parse(
                         ToolName::CargoNextest,
@@ -10483,9 +10483,9 @@ fn main() {
 
         fn versions() -> ToolVersions {
             ToolVersions::from_probes(vec![
-                ToolProbe::parse(ToolName::Cargo, "cargo 1.98.0 (797e8a9bc 2026-08-05)")
+                ToolProbe::parse(ToolName::Cargo, "cargo 1.98.1 (797e8a9bc 2026-08-05)")
                     .expect("the Cargo probe must parse"),
-                ToolProbe::parse(ToolName::Rustc, "rustc 1.98.0 (88d9e12ae 2026-08-18)")
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.98.1 (48a229cea 2026-09-01)")
                     .expect("the compiler probe must parse"),
                 ToolProbe::parse(
                     ToolName::CargoNextest,
@@ -10567,9 +10567,9 @@ fn main() {
 
         fn incomplete_versions() -> ToolVersions {
             ToolVersions::from_probes(vec![
-                ToolProbe::parse(ToolName::Cargo, "cargo 1.98.0 (797e8a9bc 2026-08-05)")
+                ToolProbe::parse(ToolName::Cargo, "cargo 1.98.1 (797e8a9bc 2026-08-05)")
                     .expect("the Cargo probe must parse"),
-                ToolProbe::parse(ToolName::Rustc, "rustc 1.98.0 (88d9e12ae 2026-08-18)")
+                ToolProbe::parse(ToolName::Rustc, "rustc 1.98.1 (48a229cea 2026-09-01)")
                     .expect("the compiler probe must parse"),
                 ToolProbe::parse(
                     ToolName::CargoNextest,
@@ -11522,7 +11522,7 @@ fn main() {
                     &runner,
                 )
                 .expect("the contract inventory must parse");
-                let compiler = Version::parse("1.98.0").expect("the compiler version must parse");
+                let compiler = Version::parse("1.98.1").expect("the compiler version must parse");
                 let versions = ToolVersions::new(vec![(ToolName::Rustc, compiler)])
                     .expect("the compiler-only table must build");
                 let directory = PathBuf::from(root.to_string());
@@ -11849,7 +11849,7 @@ fn main() {
         #[test]
         fn refuses_a_plan_without_the_pinned_runner() {
             with_changed_discovery(|captured, root| {
-                let compiler = Version::parse("1.98.0").expect("the compiler version must parse");
+                let compiler = Version::parse("1.98.1").expect("the compiler version must parse");
                 let versions = ToolVersions::new(vec![(ToolName::Rustc, compiler)])
                     .expect("the compiler-only table must build");
                 let directory = PathBuf::from(root.to_string());
@@ -12641,11 +12641,11 @@ fn main() {
             ToolVersions::new(vec![
                 (
                     ToolName::Cargo,
-                    Version::parse("1.98.0").expect("the Cargo version must parse"),
+                    Version::parse("1.98.1").expect("the Cargo version must parse"),
                 ),
                 (
                     ToolName::Rustc,
-                    Version::parse("1.98.0").expect("the rustc version must parse"),
+                    Version::parse("1.98.1").expect("the rustc version must parse"),
                 ),
             ])
             .expect("the common tool table must build")
@@ -12656,11 +12656,11 @@ fn main() {
             ToolVersions::new(vec![
                 (
                     ToolName::Cargo,
-                    Version::parse("1.98.0").expect("the Cargo version must parse"),
+                    Version::parse("1.98.1").expect("the Cargo version must parse"),
                 ),
                 (
                     ToolName::Rustc,
-                    Version::parse("1.98.0").expect("the rustc version must parse"),
+                    Version::parse("1.98.1").expect("the rustc version must parse"),
                 ),
                 (
                     ToolName::CargoNextest,
@@ -13105,7 +13105,7 @@ fn main() {
             assert!(matches!(
                 tool_versions(
                     &Replay::new(vec![
-                        Ok(success("cargo 1.98.0 (797e8a9bc 2026-08-05)\n")),
+                        Ok(success("cargo 1.98.1 (797e8a9bc 2026-08-05)\n")),
                         unavailable(),
                     ]),
                     directory,
@@ -13117,8 +13117,8 @@ fn main() {
             assert!(matches!(
                 tool_versions(
                     &Replay::new(vec![
-                        Ok(success("cargo 1.98.0 (797e8a9bc 2026-08-05)\n")),
-                        Ok(success("rustc 1.98.0 (88d9e12ae 2026-08-18)\n")),
+                        Ok(success("cargo 1.98.1 (797e8a9bc 2026-08-05)\n")),
+                        Ok(success("rustc 1.98.1 (48a229cea 2026-09-01)\n")),
                         unavailable(),
                     ]),
                     directory,
@@ -13128,8 +13128,8 @@ fn main() {
                 Err(Error::Tooling { .. })
             ));
             let tools = Replay::new(vec![
-                Ok(success("cargo 1.98.0 (797e8a9bc 2026-08-05)\n")),
-                Ok(success("rustc 1.98.0 (88d9e12ae 2026-08-18)\n")),
+                Ok(success("cargo 1.98.1 (797e8a9bc 2026-08-05)\n")),
+                Ok(success("rustc 1.98.1 (48a229cea 2026-09-01)\n")),
                 Ok(success("cargo-nextest 0.9.122 (14513ce84 2026-01-14)\n")),
             ]);
             let versions =
@@ -13139,7 +13139,7 @@ fn main() {
 
             let missing = ToolVersions::new(vec![(
                 ToolName::Rustc,
-                Version::parse("1.98.0").expect("the version must parse"),
+                Version::parse("1.98.1").expect("the version must parse"),
             )])
             .expect("the table must build");
             let owned = Path::new("/owned");
@@ -14015,7 +14015,7 @@ fn main() {
                 {
                     configured
                         .environment
-                        .push(("RUSTUP_TOOLCHAIN".to_owned(), "1.98.0".to_owned()));
+                        .push(("RUSTUP_TOOLCHAIN".to_owned(), "1.98.1".to_owned()));
                 }
                 configured
             }
@@ -14099,7 +14099,7 @@ fn main() {
             directory: &Path,
         ) -> Result<Report, Error> {
             if env::var("RUSTUP_TOOLCHAIN")
-                .is_ok_and(|toolchain| toolchain.starts_with("nightly-2026-06-01"))
+                .is_ok_and(|toolchain| toolchain.starts_with("nightly-2026-09-03"))
             {
                 run_with(StableProcess, request, directory)
             } else {
@@ -14137,8 +14137,8 @@ fn main() {
                 if request.rendered() == "cargo llvm-cov --version" {
                     return Ok(success("cargo-llvm-cov 0.8.7\n"));
                 }
-                if request.rendered() == "rustup run nightly-2026-06-01 rustc --version" {
-                    return Ok(success("rustc 1.98.0-nightly (14210df0e 2026-05-31)\n"));
+                if request.rendered() == "rustup run nightly-2026-09-03 rustc --version" {
+                    return Ok(success("rustc 1.100.0-nightly (2e2b193f8 2026-09-02)\n"));
                 }
                 if request.program != "cargo"
                     || request.arguments.first().map(String::as_str) != Some("llvm-cov")
@@ -14416,8 +14416,8 @@ fn main() {
         #[cfg(unix)]
         fn mutation_tools_json() -> Value {
             json!([
-                {"build":"(797e8a9bc 2026-08-05)","exact":true,"name":"cargo","reported_name":"cargo","version":"1.98.0"},
-                {"build":"(88d9e12ae 2026-08-18)","exact":true,"name":"rustc","reported_name":"rustc","version":"1.98.0"},
+                {"build":"(797e8a9bc 2026-08-05)","exact":true,"name":"cargo","reported_name":"cargo","version":"1.98.1"},
+                {"build":"(48a229cea 2026-09-01)","exact":true,"name":"rustc","reported_name":"rustc","version":"1.98.1"},
                 {"build":"(14513ce84 2026-01-14)","exact":true,"name":"cargo-nextest","reported_name":"cargo-nextest","version":"0.9.122"},
                 {"exact":true,"name":"cargo-mutants","reported_name":"cargo-mutants","version":"27.1.0"}
             ])
@@ -14847,7 +14847,7 @@ fn main() {
             let versions = || {
                 ToolVersions::new(vec![(
                     ToolName::Rustc,
-                    Version::parse("1.98.0").expect("the version must parse"),
+                    Version::parse("1.98.1").expect("the version must parse"),
                 )])
                 .expect("the tool table must build")
             };

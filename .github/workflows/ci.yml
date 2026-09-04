@@ -37,10 +37,10 @@ jobs:
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:
           components: llvm-tools-preview
-          toolchain: nightly-2026-06-01
+          toolchain: nightly-2026-09-03
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@f8be11a05b1d4f3fcebe6410cc16743212b999b0 # 1.98.0
+        uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e # 1.98.1
         with:
           components: clippy,llvm-tools-preview,rustfmt
 

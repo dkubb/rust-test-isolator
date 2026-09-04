@@ -371,8 +371,8 @@ unaccounted commit and no automatic all-history rerun when valid receipts exist.
 ### 06 — Environment and Binary Qualification
 
 Record the actual build and execution identities. Current pins are Rust/Cargo
-1.98.0, nextest 0.9.122, llvm-cov 0.8.7, mutants 27.1.0, and coverage toolchain
-nightly-2026-06-01; exact normalized identities are specified in README.md.
+1.98.1, nextest 0.9.122, llvm-cov 0.8.7, mutants 27.1.0, and coverage toolchain
+nightly-2026-09-03; exact normalized identities are specified in README.md.
 Historical own-tree runs must use that tree's compatible pins, not force the
 current pins onto older commits. Derive the environment/capability inventory
 from 01's range and its distinct toolchain contracts; 06 does not wait for 05's

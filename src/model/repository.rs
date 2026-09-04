@@ -918,7 +918,7 @@ impl fmt::Display for ToolName {
     }
 }
 
-/// One pre-release token, such as the `nightly` of `1.98.0-nightly`.
+/// One pre-release token, such as the `nightly` of `1.100.0-nightly`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PreRelease(String);
 
@@ -2229,10 +2229,10 @@ mod tests {
         #[test]
         fn accepts_a_pre_release_version() {
             assert_eq!(
-                Version::parse("1.98.0-nightly").expect("a pre-release version must parse"),
+                Version::parse("1.100.0-nightly").expect("a pre-release version must parse"),
                 Version {
                     major: 1,
-                    minor: 98,
+                    minor: 100,
                     patch: 0,
                     pre_release: Some(PreRelease::parse("nightly").expect("the token must parse")),
                 }
@@ -2241,7 +2241,7 @@ mod tests {
 
         #[test]
         fn renders_back_to_the_parsed_text() {
-            let text = "1.98.0-nightly";
+            let text = "1.100.0-nightly";
             let version = Version::parse(text).expect("a pre-release version must parse");
             assert_eq!(version.to_string(), text);
         }
@@ -2385,13 +2385,13 @@ mod tests {
         fn retains_the_exact_branch_nightly_identity() {
             let probe = ToolProbe::parse(
                 ToolName::RustcBranchCoverage,
-                "rustc 1.98.0-nightly (14210df0e 2026-05-31)",
+                "rustc 1.100.0-nightly (2e2b193f8 2026-09-02)",
             )
             .expect("the pinned nightly report must parse");
 
             assert_eq!(probe.tool(), ToolName::RustcBranchCoverage);
-            assert_eq!(probe.version().to_string(), "1.98.0-nightly");
-            assert_eq!(probe.build(), Some("(14210df0e 2026-05-31)"));
+            assert_eq!(probe.version().to_string(), "1.100.0-nightly");
+            assert_eq!(probe.build(), Some("(2e2b193f8 2026-09-02)"));
         }
 
         #[test]
@@ -2510,7 +2510,7 @@ mod tests {
             assert_eq!(
                 ToolVersions::new(vec![
                     (ToolName::Rustc, version("1.97.0")),
-                    (ToolName::Rustc, version("1.98.0")),
+                    (ToolName::Rustc, version("1.98.1")),
                 ]),
                 Err(Error::DuplicateTool {
                     tool: ToolName::Rustc
@@ -2550,7 +2550,7 @@ mod tests {
 
         /// The exact stable compiler report required by every table.
         fn compiler() -> ToolProbe {
-            probe(ToolName::Rustc, "rustc 1.98.0 (88d9e12ae 2026-08-18)")
+            probe(ToolName::Rustc, "rustc 1.98.1 (48a229cea 2026-09-01)")
         }
 
         #[test]
@@ -2559,7 +2559,7 @@ mod tests {
                 .expect("the exact compiler table must build");
             let declared = ToolVersions::new(vec![(
                 ToolName::Rustc,
-                Version::parse("1.98.0").expect("the version must parse"),
+                Version::parse("1.98.1").expect("the version must parse"),
             )])
             .expect("the declared compiler table must build");
 
@@ -2586,7 +2586,7 @@ mod tests {
                 compiler(),
                 probe(
                     ToolName::RustcBranchCoverage,
-                    "rustc 1.98.0-nightly (14210df0e 2026-05-31)",
+                    "rustc 1.100.0-nightly (2e2b193f8 2026-09-02)",
                 ),
             ])
             .expect("two logical rustc probes must coexist");
@@ -2600,7 +2600,7 @@ mod tests {
             assert_eq!(
                 ToolVersions::from_probes(vec![
                     compiler(),
-                    probe(ToolName::Rustc, "rustc 1.98.0 (aaaaaaaaa 2026-08-01)"),
+                    probe(ToolName::Rustc, "rustc 1.98.1 (aaaaaaaaa 2026-08-01)"),
                 ]),
                 Err(Error::DuplicateTool {
                     tool: ToolName::Rustc
