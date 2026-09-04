@@ -1,0 +1,2 @@
+repair_id	trigger	status	owner	affected_cells	rejected_identity	replacement_identity	invalidated_evidence	decision	reopen_condition
+G08-NONE	no-observed-defect	not-activated	G08-repair-disposition	513-missing-log-cells	—	—	none	proceed-to-G09-with-no-source-change	any-exact-own-tree-G09-gate-failure
