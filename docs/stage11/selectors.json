@@ -1,0 +1,82 @@
+{
+  "schema": "rti-stage11-selectors-v1",
+  "planning_base_head": "4acc8c53e243b63f17f344791dc5b508c527a8d5",
+  "planning_base_tree": "9a4cda9e6fffb3a1074cd8eee82247ae135cf752",
+  "invalidation": "Refreeze any selector whose named function, commit, tree, manifest hash, or G10 qualification subject changes.",
+  "execution": {
+    "binary": "target/release/rust-test-isolator",
+    "outer_jobs": 4,
+    "mutation_inner_jobs": 1,
+    "modes": {
+      "default": [],
+      "coverage": ["--coverage"],
+      "mutation": ["--mutate"]
+    }
+  },
+  "selectors": [
+    {
+      "id": "A-CURRENT",
+      "kind": "aggregate-range",
+      "arguments": ["--", "ef5db1dd6ceae072db12d17f054475b485182282..4acc8c53e243b63f17f344791dc5b508c527a8d5"],
+      "purpose": "Current preview of the frozen Stage 11 parent envelope; G10 must refreeze the end at its exact qualification subject."
+    },
+    {
+      "id": "S-NS",
+      "kind": "current-functions",
+      "queries": ["discover::spans::FileIndex::parse", "discover::current::CurrentFunctions::resolve", "model::contract::ContractPrefix::new", "model::contract::ContractPrefix::for_function", "model::contract::ContractPrefix::for_class", "model::contract::ContractPrefix::covers", "model::contract::ContractPrefix::legacy_projection", "model::contract::ContractSet::legacy_scope", "model::function::TraitPath::parse", "model::selection::FunctionQueries::parse_queries", "contracts::public::map_public", "contracts::public::prefix_of"]
+    },
+    {
+      "id": "S-COLLISION",
+      "kind": "current-functions",
+      "queries": ["model::contract::ContractPrefix::is_prefix_of", "model::contract::LegacyContractPrefix::structural_cmp", "model::contract::LegacyContractPrefixWidening::from_projected_order", "model::function::FunctionKey::qualified", "contracts::map::preflight", "contracts::map::map_all", "pipeline::run"]
+    },
+    {
+      "id": "S-EVIDENCE",
+      "kind": "current-functions",
+      "queries": ["evidence::Run::events", "evidence::Run::render", "evidence::SchemaVersion::number", "evidence::SchemaVersion::parse", "model::contract::ContractPrefix::legacy_projection", "model::contract::ContractSet::legacy_scope"]
+    },
+    {
+      "id": "S-PROVIDERS",
+      "kind": "current-functions",
+      "queries": ["contracts::public::map_public", "contracts::private::map_private", "contracts::map::map_all", "pipeline::run"]
+    },
+    {
+      "id": "S-MUTATION",
+      "kind": "current-functions",
+      "queries": ["adapters::mutation::attribute", "adapters::mutation::AttributedListing::candidates", "adapters::mutation::acquire_selections", "adapters::mutation::prove_selection", "adapters::mutation::prove_targets", "adapters::mutation::TargetSelections::require_executor", "adapters::mutation::<ListingExecutor for ProcessArtifactExecutor>::write_projection", "plan::plan_mutation"]
+    },
+    {
+      "id": "S-PROCESS",
+      "kind": "current-functions",
+      "queries": ["process::OwnedRootIdentity::create_artifact_executor", "process::ProcessArtifactExecutor::write_input", "process::ProcessArtifactExecutor::execute_generated_cancellable", "process::<ArtifactExecutor for ProcessArtifactExecutor>::execute_artifact"]
+    },
+    {
+      "id": "S-REPOSITORY",
+      "kind": "current-functions",
+      "queries": ["model::repository::RepositoryPath::invocation_artifact"]
+    },
+    {
+      "id": "S-PIPELINE",
+      "kind": "current-functions",
+      "queries": ["pipeline::run", "pipeline::run_cancellable"]
+    },
+    {
+      "id": "S-MIGRATION",
+      "kind": "manifest-function-set",
+      "sources": [
+        {"path": "docs/stage11/migration-audit.tsv", "sha256": "f5a4a3a4f34fd241cb9731425abd6d3ea6e44f105a85f4ecaac02f5776ec26e1", "filter": "status=preserved", "fields": ["current_targets"]},
+        {"path": "docs/stage11/provider-map.tsv", "sha256": "8b28d52914e4fad277c1d58b71c59439e1d5d4942ad37c7dd64d6ec0aaecf15c", "filter": "record_kind=mapping,mapping_class=dependent-private,status=preserved", "fields": ["current_target"]}
+      ],
+      "normalization": "Split semicolon lists, retain exact spellings, sort bytewise, and deduplicate only equal values. Pass each value as one --function argument.",
+      "expected": {"migration_rows": 54, "public_observations": 66, "current_public_targets": 67, "dependent_private_observations": 101, "current_dependent_private_targets": 101, "normalized_current_targets": 168, "legacy_prefixes": 128, "legacy_leaves": 412}
+    },
+    {"id": "H-5567", "kind": "historical-own-tree", "commit": "5567ab1407dcda3b89e224486c96f096d217a5f3", "tree": "893c39009a08cf15d4ceaf64dab052701a74c195", "arguments": ["--", "ef5db1dd6ceae072db12d17f054475b485182282..5567ab1407dcda3b89e224486c96f096d217a5f3"]},
+    {"id": "H-C1D6", "kind": "historical-own-tree", "commit": "c1d6188991a16c63df11049cffb74edc60b78c89", "tree": "9f765dfacf11dc3012e14c6a87ffe5a409f921b1", "arguments": ["--", "5567ab1407dcda3b89e224486c96f096d217a5f3..c1d6188991a16c63df11049cffb74edc60b78c89"]},
+    {"id": "H-9818", "kind": "historical-own-tree", "commit": "9818fc68364fb189f9f4c81861b1896fe82f9d5e", "tree": "9270055793f1bb935c2960be90798c124d224853", "arguments": ["--", "c1d6188991a16c63df11049cffb74edc60b78c89..9818fc68364fb189f9f4c81861b1896fe82f9d5e"]},
+    {"id": "H-2798", "kind": "historical-own-tree", "commit": "2798197e66172503f399714dc49f02b1cb90add3", "tree": "62f69958de7332c9a88830b31866bc4060bf9fe3", "arguments": ["--", "9818fc68364fb189f9f4c81861b1896fe82f9d5e..2798197e66172503f399714dc49f02b1cb90add3"]},
+    {"id": "H-CEAB", "kind": "historical-own-tree", "commit": "ceab82d521e6394740cf73b58a796ccb0966fa03", "tree": "9cfeb76a4987de29554e9b4507d0bd3764c740fd", "arguments": ["--", "144a5abeabed50cd1bf93faa774fc57737366a66..ceab82d521e6394740cf73b58a796ccb0966fa03"]},
+    {"id": "H-27D4", "kind": "historical-own-tree", "commit": "27d49dc9973a78faae046df51bcdf436a4ddefef", "tree": "a3b44283d0b47d62d7fa0920b49d213c3c1a2669", "arguments": ["--", "109ee450a26cc015848c4da0dff8a8c03ffeb9fc..27d49dc9973a78faae046df51bcdf436a4ddefef"]},
+    {"id": "H-5020", "kind": "historical-own-tree", "commit": "5020aa789ac7856c301fc579b442b2cf65d06384", "tree": "76787d4a8dc2eda190830d57a6cd16aa40674853", "arguments": ["--", "3d76cca1ef14bdb0f97d7794fa752f8e7a385bf5..5020aa789ac7856c301fc579b442b2cf65d06384"]},
+    {"id": "H-9205", "kind": "historical-own-tree", "commit": "92050f40295ab2f9b9da51e3858872a38d70c5f3", "tree": "e98ae6611ab28834582596c91a48baf2606e452d", "arguments": ["--", "13f6470c9c717386e8437421390794298d62083a..92050f40295ab2f9b9da51e3858872a38d70c5f3"]}
+  ]
+}
