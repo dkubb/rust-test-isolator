@@ -1,8 +1,29 @@
 # Stage 11 Closure Plan
 
-Status: execution started; G01 through G07 and the G08 report are accepted.
-The first G09 replay reopened item 08; G08a is the current repair candidate.
 Stage 11 remains **In progress**.
+
+## Current Work Policy — 2026-09-05
+
+Current-main qualification supersedes the historical replay execution plan
+below. Qualify every current public and private production function in the
+workspace's active library and binary targets, including nondefault production
+members, with independently reconciled source inventory and separate default,
+coverage, and mutation evidence on one unchanged tree. Explicit test-support
+exclusions require source/manifest evidence. Repair blockers through small
+serial reviewed PRs, then reconcile closure documentation with accepted results.
+Exhaustive selection and binary-entrypoint qualification are unfinished work,
+not capabilities claimed by this notice.
+
+Follow the canonical [development protocol](../README.md#development) for
+gate order, provisional candidates, split full-gate recipes, and evidence reuse.
+This notice governs remaining work wherever the historical sections below
+describe a different execution order. Do not resume historical replay ordinals
+or the 513 missing-cell campaign. Preserve incomplete historical receipts as
+unverified; current success cannot retroactively mark them passed. Historical
+G08a candidate and G09 dependency statements are checkpoint records, not the
+current queue. Final closure reconciliation remains pending.
+
+## Historical Execution Plan
 
 This is the execution-order companion to [PLAN.md](PLAN.md), subordinate to
 [IDEA.md](IDEA.md) and [ARCHITECTURE.md](ARCHITECTURE.md). It covers closure of

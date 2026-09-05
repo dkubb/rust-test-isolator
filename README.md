@@ -43,8 +43,15 @@ Run the command from a Git checkout containing one Rust package or a Cargo
 workspace:
 
 ```console
-# Verify the current change with unit and property tests.
-rust-test-isolator HEAD
+# Screen the current change with unit and property tests, stopping on failure.
+rust-test-isolator HEAD --jobs 4 --fail-fast
+```
+
+For repository changes, follow the [development protocol](#development).
+The following examples select different scopes; they are alternatives, not
+successive acceptance steps for each commit:
+
+```console
 
 # Verify the current commit against its first parent with isolated coverage.
 rust-test-isolator --coverage HEAD^1..HEAD
@@ -58,7 +65,7 @@ rust-test-isolator --coverage --function evidence::render -- HEAD^1..HEAD
 # Verify the aggregate change from main through the current HEAD with mutation.
 rust-test-isolator --mutate main..
 
-# Treat every current production function as added and audit its coverage.
+# Select the committed endpoint as additions under ordinary discovery rules.
 empty_tree=$(git mktree </dev/null)
 rust-test-isolator --coverage "$empty_tree..HEAD"
 
@@ -99,9 +106,11 @@ For an explicit range, pending checkout changes do not widen the selected
 target set, but verification still executes the current checkout bytes. A
 dirty index, tracked worktree, or untracked and ignored paths are not
 preflight errors. The command never cleans, stashes, resets, or checks out
-another tree. The canonical empty-tree range is the strict full-project sweep:
-every supported current production function is selected as an addition, while
-the ordinary inactive and unsupported-construct skip rules still apply.
+another tree. The canonical empty-tree range selects supported current
+production functions as additions under ordinary discovery rules. Inactive and
+unsupported constructs still follow the skip rules, and missing private
+providers can refuse planning, including binary `main`. This sweep does not
+independently reconcile every source definition or certify exhaustive closure.
 
 ## Verification Claims
 
@@ -407,15 +416,101 @@ experience must justify an explicit change to the earlier decision.
 
 ## Development
 
-The full repository gate is one entry point:
+This section owns the repository development protocol. Work in small,
+independently useful commits. Verify the parent identity and cleanliness, and
+reuse complete matching evidence. Before each first-pass commit, run only the
+change-specific checks needed to establish that it is valid enough to commit.
+Do not run unrelated gates simply because they appear in the full gate below.
+
+For a Rust change, use affected-owner RTI diagnostics or focused tests to check
+the changed behavior. Repair failures before expensive validation. Run lint
+fixes and formatting when applicable, inspect their diff, and retain scoped
+changes. Record the working snapshot for diagnostic evidence. Use a qualified
+compatible verifier; build a draft only when new selection behavior requires it.
+
+Commit each first pass as a small atomic candidate, then run full gates at the
+end of a coherent stripe. Record parent, head, tree, affected owners, Cargo/cfg
+inputs, toolchains, and verifier source/build identity. If full gates fail,
+identify the commit that introduced the failure, fold the repair into that
+commit, and run full gates for the repaired commit and every following commit.
+Preserve rejected evidence and original recovery payloads.
+
+Use one fixed-parent range with literal `HEAD` as the endpoint for final RTI
+gates. Repeat default mode only if fixes changed executable behavior, the
+affected-owner set grew, the first pass was incomplete or failed, or changed
+default-mode behavior needs a final-verifier witness. Formatting alone does not
+require another default run. A valid matching first-pass receipt avoids
+repeating the dirty diagnostic.
+
+For a clean single-commit stripe with the intended first-parent diff
+(use the parent of the first commit for a multi-commit stripe):
 
 ```console
-just ci
+cargo build --release --locked
+rti_gate_parent=$(git rev-parse HEAD^1)
+rti_gate_selector="$rti_gate_parent..HEAD"
+# Run default mode here only when the retry rule above requires it.
+just assert-inline-tests fmt-check lint
+target/release/rust-test-isolator "$rti_gate_selector" --coverage --jobs 4 --fail-fast
+target/release/rust-test-isolator "$rti_gate_selector" --mutate --jobs 4 --fail-fast
+just test deny docs-lint assert-clean
 ```
 
-It runs the inline test-layout check, formatting checks, the Clippy wall, unit
-and property tests, doctests, the zero-uncovered repository coverage
-thresholds, dependency and license auditing, and Markdown lint. The gate must
-pass from a clean clone and leave the worktree clean. Required development
-tools beyond the verification pins are `just`, `cargo-deny`, `mado`, and
-`python3`.
+Execute each command only after the preceding command succeeds. Reuse a proven
+exact-tree verifier instead of rebuilding it. Keep coverage and mutation as
+separate invocations on frozen bytes; use `--mutate`, not `--mutation`.
+Do not add successive focused, cumulative, or whole-tree campaigns to each
+atom. Function queries are useful for failure diagnosis; a successful subset
+does not qualify the complete change. Dirty `HEAD` selects working bytes;
+explicit ranges select committed endpoints but execute current checkout bytes.
+
+The two `just` commands complete the exact recipe union of `just ci`: inline
+placement, formatting, Clippy, tests/doctests, repository coverage, dependency
+auditing, Markdown lint, and cleanliness. `just test` runs unit coverage,
+property coverage, integration tests, and doctests once each. Report this as **full local CI via
+split recipes**. Literal `just ci` is an alternative, not an additional gate.
+Recompute the union if the justfile or its aliases change. Unit tests run with
+coverage and gate library functions, lines, and regions; property tests run
+separately with coverage so they cannot hide a unit-test gap. The report scope
+excludes binary sources and fixture-harness. Property tests are identified by
+`::proptests::` across all test binaries; remaining Cargo integration-target
+tests run without coverage, together with the inline
+`pipeline::tests::run::real_pinned_coverage_accepts_the_test_cargo_profile`
+integration witness, which cannot nest coverage invocations. All remaining
+nextest tests belong to the unit
+run. Doctests run separately. These disjoint groups replace a redundant full
+nextest run; they do not replace isolated branch coverage. The complete
+gate must pass from a clean clone and leave it clean.
+
+Keep an external gate ledger with exact commands, input identities, start/end
+times, exits, receipt hashes, and accepted/failed/not-run status. Save separate
+JSONL and stderr for each RTI mode. Acceptance requires successful exit, one
+terminal summary, exact planned/terminal task reconciliation, stable postflight,
+and successful cleanup. Account for coverage reports and every applicable
+mutant; preserve failures and state justified non-applicability explicitly.
+
+Reuse evidence only when revision or snapshot, selection, mode, relevant
+configuration, environment, toolchain, verifier provenance, exit, and terminal
+accounting match. A session/model change alone invalidates nothing. Changed
+source, tests, Cargo/cfg inputs, or reconstructed parent/tree invalidate final
+tree-bound coverage/mutation receipts. On unchanged inputs, repeat only a failed
+or incomplete gate after resolving its cause. Never relabel old receipts as a
+new head. Do not clean caches or rebuild between modes.
+
+For a Markdown-only first-pass commit, run only `just docs-lint` (mado) before
+committing. Do not run Cargo, README contract tests, RTI, or formatting gates
+merely because Markdown changed. The stripe's full gates check executable
+documentation dependencies later. An empty RTI selection means no function
+verification ran; it cannot qualify a Rust behavior change. Hosted Gates still
+run.
+
+Obtain independent code and evidence review, exact-head hosted Gates, and zero
+unresolved findings before merging. Review can start on the frozen diff after
+check-only linting while instrumented gates run; finalize it when evidence is
+complete. A repaired tree needs fresh-context review. After merging, verify
+retention and exact-main hosted CI; unchanged qualified source/config inputs
+do not require another local campaign. Final exhaustive qualification remains
+a separate milestone requiring all three modes on one unchanged qualified tree.
+
+Required development tools beyond the verification pins are `just`,
+`cargo-deny`, `mado`, and `python3`.

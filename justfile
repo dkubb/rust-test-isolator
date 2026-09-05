@@ -13,7 +13,7 @@ check:
     cargo check --quiet
 
 # Full CI validation pipeline; ends by asserting the tree stayed clean
-ci: assert-inline-tests fmt-check lint test coverage deny docs-lint assert-clean
+ci: assert-inline-tests fmt-check lint test deny docs-lint assert-clean
 
 # Clean build artifacts
 clean:
@@ -46,9 +46,15 @@ lint: lint-rust
 lint-rust *args:
     cargo clippy-all --quiet {{ args }}
 
-# Run tests
-test:
-    cargo --quiet test-all
+# Run each test group once; only unit/property runs are instrumented
+test: coverage coverage-property test-integration test-doc
+
+# Run non-property integration tests, including the inline nested-coverage witness
+test-integration:
+    cargo --quiet test-integration
+
+# Run doctests
+test-doc:
     cargo --quiet test-doc
 
 # Run the coverage gate: unit tests only, zero-uncovered thresholds

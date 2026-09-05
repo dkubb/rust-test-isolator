@@ -3,6 +3,13 @@
 This ledger separates merged reports from satisfied acceptance claims. A report
 can merge while recording missing, rejected, or blocked evidence.
 
+Remaining work follows the [current-main policy](../STAGE_11_CLOSURE.md#current-work-policy--2026-09-05)
+and canonical [development protocol](../../README.md#development). The rows
+below preserve historical checkpoints, including then-pending G08a/G09 states;
+they are not an instruction to resume the historical replay queue or credit its
+missing cells. Current exhaustive qualification and final ledger reconciliation
+remain unfinished.
+
 | Group | Item(s) | Report status | Claim status | PR | Head | Merge | Evidence manifest | Blocked by |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | G00 | — | accepted | not a Stage 11 claim | [#26](https://github.com/dkubb/rust-test-isolator/pull/26) | `9f87437` | `676444b` | external accepted receipt | — |
