@@ -23,7 +23,15 @@ Every implementation commit MUST:
 - include the smallest test that proves its claim;
 - avoid widening the accepted input surface beyond proven fixtures;
 - update these documents when it ratifies or changes a decision; and
-- pass the repository's complete current gate before the next commit begins.
+- pass the repository's complete current gate before the next retained atom
+  begins, following the [development protocol](../README.md#development).
+
+That protocol governs RTI-first ordering, scoped fixes and formatting, frozen
+coverage/mutation, full-suite completion, and verified evidence reuse. An
+unpublished candidate may be committed provisionally to bind its gates; it is
+not accepted until they pass. Completing the exact current `just ci` recipe
+union through the documented split commands satisfies the full gate without
+running those recipes twice. Documentation-only applicability is defined there.
 
 Invalid or ambiguous evidence is represented as a typed refusal first. A
 recognized valid construct outside function targeting is represented as an
