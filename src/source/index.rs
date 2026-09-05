@@ -421,7 +421,7 @@ impl Index {
             &file.items,
             &[],
             &[],
-            &Gate::active(),
+            &attributes_gate(&file.attrs, configuration)?,
             configuration,
             &mut entries,
         )?;
@@ -1673,6 +1673,43 @@ mod tests {
             }
 
             #[test]
+            fn refuses_an_invalid_crate_root_predicate() {
+                let error = Index::parse(
+                    "#![cfg(mystery())]\npub fn chosen() {}",
+                    &unix_configuration(),
+                )
+                .expect_err("an unsupported root predicate must refuse");
+                assert_eq!(
+                    error,
+                    Error::Gate {
+                        source: config::Error::Predicate {
+                            detail: "unsupported predicate head \"mystery\"".to_owned(),
+                        },
+                    }
+                );
+            }
+
+            #[test]
+            fn crate_root_gates_apply_to_every_function() {
+                for (attribute, expected) in [
+                    ("#![cfg(all())]", Activity::Active),
+                    ("#![cfg(any())]", Activity::Inactive),
+                    ("#![cfg(custom)]", Activity::Unknown),
+                    ("#![cfg_attr(all(), cfg(any()))]", Activity::Inactive),
+                ] {
+                    let source = format!(
+                        "{attribute}\npub fn chosen() {{}}\nmod nested {{ pub fn inside() {{}} }}"
+                    );
+                    let index = Index::parse(&source, &unix_configuration())
+                        .expect("the crate-root fixture must index");
+                    assert_eq!(index.functions().len(), 2);
+                    for indexed in index.functions() {
+                        assert_eq!(indexed.activity, expected, "{attribute}");
+                    }
+                }
+            }
+
+            #[test]
             fn an_active_ancestor_gate_is_inherited_by_nested_functions() {
                 let assembly = Assembly::new().with(CFG_MODULE);
                 let (_text, index) = parse(&assembly);
@@ -2157,16 +2194,60 @@ mod proptests {
     mod index {
         mod parse {
             use crate::model::function::{MAX_TRAIT_ARGUMENTS, TraitPath};
-            use crate::source::config::Configuration;
+            use crate::source::config::{self, Configuration};
             use crate::source::index::{
-                Index, TraitPathProjection, has_ambiguous_const_spelling, has_extended_identifier,
-                trait_path_projection, type_path_text,
+                Activity, Error, Index, TraitPathProjection, has_ambiguous_const_spelling,
+                has_extended_identifier, trait_path_projection, type_path_text,
             };
             use core::slice;
             use proptest::{collection, prelude::*};
             use syn::Type;
             use syn::punctuated::Punctuated;
             use syn::token::Paren;
+
+            proptest! {
+                #[test]
+                fn refuses_generated_invalid_crate_root_predicates(suffix in "[a-z]{1,8}") {
+                    let name = format!("unknown_{suffix}");
+                    let source = format!("#![cfg({name}())]\npub fn chosen() {{}}");
+                    let configuration = Configuration::new(&[], &[], &[])
+                        .expect("the empty configuration must validate");
+                    let error = Index::parse(&source, &configuration)
+                        .expect_err("unsupported generated root predicates must refuse");
+                    prop_assert_eq!(error, Error::Gate {
+                        source: config::Error::Predicate {
+                            detail: format!("unsupported predicate head \"{name}\""),
+                        },
+                    });
+                }
+            }
+
+            proptest! {
+                #[test]
+                fn inherits_generated_crate_root_gates(
+                    root_enabled in any::<bool>(),
+                    inner_enabled in any::<bool>(),
+                ) {
+                    let root = if root_enabled { "all()" } else { "any()" };
+                    let inner = if inner_enabled { "all()" } else { "any()" };
+                    let source = format!(
+                        "#![cfg({root})]\npub fn outer() {{}}\nmod nested {{ #[cfg({inner})] pub fn inner() {{}} }}"
+                    );
+                    let configuration = Configuration::new(&[], &[], &[])
+                        .expect("the empty configuration must validate");
+                    let index = Index::parse(&source, &configuration)
+                        .expect("generated crate gates must index");
+                    let functions = index.functions();
+                    prop_assert_eq!(functions.len(), 2);
+                    for (function, enabled) in functions.iter().zip([
+                        root_enabled,
+                        root_enabled && inner_enabled,
+                    ]) {
+                        let expected = if enabled { Activity::Active } else { Activity::Inactive };
+                        prop_assert_eq!(function.activity, expected);
+                    }
+                }
+            }
 
             fn source_type_path() -> impl Strategy<Value = String> {
                 collection::vec("[A-Z][A-Za-z0-9_]{0,7}", 1..=4)
