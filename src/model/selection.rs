@@ -227,7 +227,7 @@ impl FunctionQueryIngress {
         }
         let update = self
             .state
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 let count = current >> INGRESS_COUNT_SHIFT;
                 let total_bytes = current & INGRESS_TOTAL_MASK;
                 let next_count = count.wrapping_add(1);

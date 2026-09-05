@@ -1000,7 +1000,7 @@ impl OwnedRootIdentity {
         self.revalidate_lexical_creation_root()?;
         let index = self
             .next_child
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current.checked_add(1)
             })
             .map_err(|_current| ArtifactCause::Io {
@@ -1031,8 +1031,13 @@ impl OwnedRootIdentity {
         verify_directory_owner(&display, &created)?;
         let expected_identity = artifact_identity(&created);
         after_identify(&display);
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let directory = openat(&self.directory, &name, flags, Mode::empty()).map_err(|source| {
+        let directory = openat(
+            &self.directory,
+            &name,
+            OWNED_DIRECTORY_OPEN_FLAGS,
+            Mode::empty(),
+        )
+        .map_err(|source| {
             component_open_cause(
                 self.directory.as_fd(),
                 &name,
@@ -5041,7 +5046,7 @@ impl ArtifactBudget {
     fn reserve(&self, bytes: u64) -> Result<ArtifactReservation<'_>, ArtifactCause> {
         let limit = self.limit.get();
         self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current.checked_add(bytes).filter(|next| *next <= limit)
             })
             .map(|_previous| ArtifactReservation {
@@ -6987,6 +6992,7 @@ mod tests {
             #[test]
             fn classifies_every_created_root_setup_refusal() {
                 super::super::artifact_creation::assert_created_root_setup_refusals(0);
+                super::super::artifact_creation::assert_configured_child_transition_refusals();
             }
         }
 
@@ -7659,6 +7665,14 @@ mod tests {
                     )
                 })
             );
+        }
+
+        pub(in crate::process) fn assert_configured_child_transition_refusals() {
+            refuses_configured_child_creation_after_root_mode_drift();
+            refuses_poisoned_or_exhausted_configured_child_allocation();
+            refuses_existing_or_unidentifiable_configured_child_roots();
+            refuses_composition_kind_or_descriptor_drift_before_child_use();
+            retains_created_residue_after_between_create_and_open_replacement();
         }
 
         #[test]
@@ -17583,6 +17597,7 @@ mod proptests {
                     rotation in Range::<usize> { start: 0, end: 8 },
                 ) {
                     artifact_creation::assert_created_root_setup_refusals(rotation);
+                    artifact_creation::assert_configured_child_transition_refusals();
                 }
             }
         }
