@@ -417,34 +417,33 @@ experience must justify an explicit change to the earlier decision.
 ## Development
 
 This section owns the repository development protocol. Work in small,
-independently useful commits. First verify the parent identity, cleanliness,
-and applicable foundation evidence, including exact-head hosted Gates. Reuse
-complete matching evidence; run missing or doubtful checks through their real
-path before building on the parent.
+independently useful commits. Verify the parent identity and cleanliness, and
+reuse complete matching evidence. Before each first-pass commit, run only the
+change-specific checks needed to establish that it is valid enough to commit.
+Do not run unrelated gates simply because they appear in the full gate below.
 
-For a Rust change:
+For a Rust change, use affected-owner RTI diagnostics or focused tests to check
+the changed behavior. Repair failures before expensive validation. Run lint
+fixes and formatting when applicable, inspect their diff, and retain scoped
+changes. Record the working snapshot for diagnostic evidence. Use a qualified
+compatible verifier; build a draft only when new selection behavior requires it.
 
-1. Run `rust-test-isolator HEAD --jobs 4 --fail-fast` on the dirty patch before
-   lint fixes or formatting. Use a qualified compatible verifier; build a draft
-   only when the new selection behavior requires it. RTI selects affected
-   function owners, not every function in a touched file. Repair a failing
-   behavior before launching expensive gates. Record this diagnostic's actual
-   working-snapshot identity.
-2. After behavior passes, run `just lint-rust --fix --allow-dirty --allow-staged`
-   and `just fmt`. Inspect the diff and retain only scoped changes.
-3. Freeze the final bytes in a small unpublished candidate commit. It is
-   provisional until its gates pass. Record parent, head, tree, affected
-   owners, Cargo/cfg inputs, toolchains, and verifier source/build identity.
-   Preserve original work when reconstructing a failed candidate.
-4. Run the missing final gates below, sequentially, stopping on failure.
-   Use one fixed-parent range with literal `HEAD` as the endpoint. Repeat
-   default mode only if fixes changed executable behavior, the affected-owner
-   set grew, the first pass was incomplete or failed, or changed default-mode
-   behavior needs a final-verifier witness. Formatting alone does not require
-   another default run. A valid matching first-pass receipt also avoids
-   repeating the dirty diagnostic.
+Commit each first pass as a small atomic candidate, then run full gates at the
+end of a coherent stripe. Record parent, head, tree, affected owners, Cargo/cfg
+inputs, toolchains, and verifier source/build identity. If full gates fail,
+identify the commit that introduced the failure, fold the repair into that
+commit, and run full gates for the repaired commit and every following commit.
+Preserve rejected evidence and original recovery payloads.
 
-For a clean single-commit candidate with the intended first-parent diff:
+Use one fixed-parent range with literal `HEAD` as the endpoint for final RTI
+gates. Repeat default mode only if fixes changed executable behavior, the
+affected-owner set grew, the first pass was incomplete or failed, or changed
+default-mode behavior needs a final-verifier witness. Formatting alone does not
+require another default run. A valid matching first-pass receipt avoids
+repeating the dirty diagnostic.
+
+For a clean single-commit stripe with the intended first-parent diff
+(use the parent of the first commit for a multi-commit stripe):
 
 ```console
 cargo build --release --locked
@@ -498,12 +497,12 @@ tree-bound coverage/mutation receipts. On unchanged inputs, repeat only a failed
 or incomplete gate after resolving its cause. Never relabel old receipts as a
 new head. Do not clean caches or rebuild between modes.
 
-For documentation-only changes, inspect executable dependencies such as
-README contract tests in `src/cli.rs`. Run relevant tests, `just docs-lint`,
-format checks, and an explicit stable empty RTI selection when no production
-owner changed; assert cleanliness after committing. Empty selection records
-that no function verification ran. It cannot qualify a Rust behavior change.
-Hosted Gates still run.
+For a Markdown-only first-pass commit, run only `just docs-lint` (mado) before
+committing. Do not run Cargo, README contract tests, RTI, or formatting gates
+merely because Markdown changed. The stripe's full gates check executable
+documentation dependencies later. An empty RTI selection means no function
+verification ran; it cannot qualify a Rust behavior change. Hosted Gates still
+run.
 
 Obtain independent code and evidence review, exact-head hosted Gates, and zero
 unresolved findings before merging. Review can start on the frozen diff after
