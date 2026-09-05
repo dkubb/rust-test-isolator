@@ -1,10 +1,12 @@
 [alias]
 clippy-all = ["clippy", "--workspace", "--all-features", "--all-targets", "--tests"]
 # The gate runs UNIT tests only: property-test modules (consistently
-# named `proptests`) are excluded, so unit tests must carry the
+# named `proptests`) and integration-test binaries are excluded, so units carry the
 # zero-uncovered-count thresholds on their own and generators can never
-# mask a unit-oracle hole. `coverage-property` runs exactly the excluded
-# proptests with their own report; it carries no thresholds yet.
+# mask a unit-oracle hole. `coverage-property` runs proptests across all
+# binaries with its own report; it carries no thresholds. `test-integration`
+# runs the remaining integration tests without instrumentation, including
+# the inline real-tool test that cannot nest cargo-llvm-cov inside itself.
 #
 # The ignore-filename-regex excludes the thin binary entrypoints, which
 # later stages exercise end to end through integration tests, and the
@@ -36,7 +38,7 @@ coverage = [
   "--success-output",
   "never",
   "-E",
-  "not test(/::proptests::/)",
+  "not kind(test) & not test(/::proptests::/) & not test(=pipeline::tests::run::real_pinned_coverage_accepts_the_test_cargo_profile)",
 ]
 coverage-property = [
   "llvm-cov",
@@ -58,7 +60,7 @@ coverage-property = [
   "test(/::proptests::/)",
 ]
 fmt-all = ["fmt", "--all"]
-test-all = [
+test-integration = [
   "nextest",
   "run",
   "--all-features",
@@ -72,6 +74,8 @@ test-all = [
   "fail",
   "--success-output",
   "never",
+  "-E",
+  "(kind(test) | test(=pipeline::tests::run::real_pinned_coverage_accepts_the_test_cargo_profile)) & not test(/::proptests::/)",
 ]
 test-doc = ["test", "--doc", "--all-features", "--workspace"]
 

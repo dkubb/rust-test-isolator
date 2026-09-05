@@ -91,11 +91,17 @@ jobs:
       - name: Lint Rust
         run: just lint
 
-      - name: Run tests
-        run: just test
-
-      - name: Check coverage
+      - name: Run unit tests with coverage
         run: just coverage
+
+      - name: Run property tests with coverage
+        run: just coverage-property
+
+      - name: Run integration tests
+        run: just test-integration
+
+      - name: Run doctests
+        run: just test-doc
 
       - name: Audit dependencies
         run: just deny

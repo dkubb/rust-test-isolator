@@ -454,7 +454,7 @@ rti_gate_selector="$rti_gate_parent..HEAD"
 just assert-inline-tests fmt-check lint
 target/release/rust-test-isolator "$rti_gate_selector" --coverage --jobs 4 --fail-fast
 target/release/rust-test-isolator "$rti_gate_selector" --mutate --jobs 4 --fail-fast
-just test coverage deny docs-lint assert-clean
+just test deny docs-lint assert-clean
 ```
 
 Execute each command only after the preceding command succeeds. Reuse a proven
@@ -467,12 +467,20 @@ explicit ranges select committed endpoints but execute current checkout bytes.
 
 The two `just` commands complete the exact recipe union of `just ci`: inline
 placement, formatting, Clippy, tests/doctests, repository coverage, dependency
-auditing, Markdown lint, and cleanliness. Report this as **full local CI via
+auditing, Markdown lint, and cleanliness. `just test` runs unit coverage,
+property coverage, integration tests, and doctests once each. Report this as **full local CI via
 split recipes**. Literal `just ci` is an alternative, not an additional gate.
-Recompute the union if the justfile or its aliases change. Keep both tests and
-coverage: the latter runs unit tests with instrumentation and gates library
-functions, lines, and regions; it excludes property tests, binary sources, and
-fixture-harness. It does not replace isolated branch coverage. The complete
+Recompute the union if the justfile or its aliases change. Unit tests run with
+coverage and gate library functions, lines, and regions; property tests run
+separately with coverage so they cannot hide a unit-test gap. The report scope
+excludes binary sources and fixture-harness. Property tests are identified by
+`::proptests::` across all test binaries; remaining Cargo integration-target
+tests run without coverage, together with the inline
+`pipeline::tests::run::real_pinned_coverage_accepts_the_test_cargo_profile`
+integration witness, which cannot nest coverage invocations. All remaining
+nextest tests belong to the unit
+run. Doctests run separately. These disjoint groups replace a redundant full
+nextest run; they do not replace isolated branch coverage. The complete
 gate must pass from a clean clone and leave it clean.
 
 Keep an external gate ledger with exact commands, input identities, start/end
