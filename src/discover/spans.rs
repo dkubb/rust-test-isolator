@@ -347,6 +347,13 @@ impl FileIndex {
         &self.functions
     }
 
+    /// Parser-confirmed functions outside the supported identity model.
+    #[inline]
+    #[must_use]
+    pub(crate) fn unsupported_functions(&self) -> &[UnsupportedFunction] {
+        &self.unsupported
+    }
+
     /// The one exact lifted-or-skipped projection carrying a raw index
     /// entry.
     ///

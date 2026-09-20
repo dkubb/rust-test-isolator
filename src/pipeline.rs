@@ -81,7 +81,7 @@ use crate::git::normalize::{self, resolved_change};
 use crate::git::postflight;
 use crate::git::resolve::{after_tree, snapshot_tree};
 use crate::git::snapshot::{self, RecordedInputs};
-use crate::model::function::{PackageName, TargetFunction, TargetKind};
+use crate::model::function::{CargoTarget, PackageName, TargetFunction, TargetKind};
 use crate::model::repository::{
     AbsolutePath, BuildConfiguration, CargoExecutionInputs, Error as RepositoryError,
     FeatureSelection, ObjectId, Profile, RepositoryPath, RepositorySnapshot, Subdirectory,
@@ -1840,6 +1840,8 @@ pub struct Request {
     pub selector: Option<String>,
     /// The caller's repeatable exact function queries.
     pub functions: Vec<String>,
+    /// Whether every active current production function is selected.
+    pub all_functions: bool,
     /// The requested verification mode.
     pub mode: Mode,
     /// The maximum number of outer tasks in flight.
@@ -2023,7 +2025,12 @@ where
     let process_git =
         ProcessRunner::with_artifact_root(directory.to_path_buf(), owned_directory.identity());
     let git = CancellableRunner::new(&process_git, cancellation);
-    let result = TargetSelection::parse_selection(request.selector.as_deref(), &request.functions)
+    let parsed_selection = TargetSelection::parse_selection(
+        request.selector.as_deref(),
+        &request.functions,
+        request.all_functions,
+    );
+    let result = parsed_selection
         .map_err(selection_error)
         .map_err(|primary| before_report_refusal(PlanlessStage::Selector, primary))
         .map(|selection| (initial_executor, selection))
@@ -3473,6 +3480,7 @@ fn before_report(
     InvocationFailure::new_selection(
         request.selector.as_deref(),
         &request.functions,
+        request.all_functions,
         request.mode,
         request.jobs,
         request.fail_fast,
@@ -3597,6 +3605,8 @@ fn cleanup_after_unverified_failure(
 
 /// One validated target selection after any Git selector has resolved.
 enum ResolvedTargetSelection {
+    /// Every active supported production function in the current checkout.
+    AllFunctions,
     /// One resolved Git change with no function filter.
     Change {
         /// The exact validated selector.
@@ -3627,6 +3637,7 @@ fn resolve_target_selection(
     inputs: RecordedInputs,
 ) -> Result<ResolvedTargetSelection, RunFailure> {
     match selection {
+        TargetSelection::AllFunctions => Ok(ResolvedTargetSelection::AllFunctions),
         TargetSelection::Change { selector } => git_stage(
             PlanlessGitStage::Resolve,
             git,
@@ -3763,6 +3774,8 @@ fn discovered_for_run<'runner>(
 struct AcquiredDiscoveryInputs {
     /// Every supported production Cargo target in metadata order.
     targets: Vec<SourceTarget>,
+    /// Cargo targets belonging to default workspace members.
+    default_targets: BTreeSet<CargoTarget>,
     /// Exact package compiler configurations under the run axes.
     configurations: Configurations,
 }
@@ -3813,6 +3826,11 @@ fn acquire_discovery_inputs(
         }
     };
     let targets: Vec<SourceTarget> = workspace_context.index.targets().cloned().collect();
+    let default_targets = workspace_context
+        .default_targets
+        .iter()
+        .map(|target| target.target.clone())
+        .collect();
     configurations(
         executor,
         directory,
@@ -3824,6 +3842,7 @@ fn acquire_discovery_inputs(
     .map_err(before_report_probe)
     .map(|configurations| AcquiredDiscoveryInputs {
         targets,
+        default_targets,
         configurations,
     })
 }
@@ -3875,6 +3894,21 @@ fn current_functions_from_inputs<'runner>(
     ),
     RunFailure,
 > {
+    let (current, snapshot) = current_inventory_from_inputs(git, tree, targets, configurations)?;
+    let resolved = current
+        .resolve(functions)
+        .map_err(before_report_current_projection)?;
+    Ok((current, resolved, snapshot))
+}
+
+/// Inventories the complete current checkout from already captured Cargo
+/// inputs without narrowing it through caller queries.
+fn current_inventory_from_inputs<'runner>(
+    git: &'runner dyn Runner,
+    tree: ObjectId,
+    targets: &[SourceTarget],
+    configurations: &Configurations,
+) -> Result<(current::CurrentFunctions, TreeSources<'runner>), RunFailure> {
     let snapshot = TreeSources::new(git, tree, tree);
     let source_refusal = RefCell::new(None);
     let indexed = ModuleIndex::from_current_acquired_sources(
@@ -3888,23 +3922,9 @@ fn current_functions_from_inputs<'runner>(
         ));
     }
     let index = indexed.map_err(before_report_module_projection)?;
-    let (current, resolved) = resolve_current_inventory(
-        current::inventory(&index, &snapshot, configurations),
-        functions,
-    )?;
-    Ok((current, resolved, snapshot))
-}
-
-/// Resolves queries only after one current catalog inventories completely.
-fn resolve_current_inventory(
-    inventory: Result<current::CurrentFunctions, current::Error>,
-    functions: &FunctionQueries,
-) -> Result<(current::CurrentFunctions, current::ResolvedFunctions), RunFailure> {
-    let catalog = inventory.map_err(before_report_current_projection)?;
-    let resolved = catalog
-        .resolve(functions)
+    let current = current::inventory(&index, &snapshot, configurations)
         .map_err(before_report_current_projection)?;
-    Ok((catalog, resolved))
+    Ok((current, snapshot))
 }
 
 /// Acquires one final discovery and its normalized schema-V9 selection.
@@ -3919,6 +3939,28 @@ fn selected_discovery_for_run<'runner>(
 ) -> Result<(CapturedDiscovery<'runner>, RunSelection), RunFailure> {
     let inputs = acquire_discovery_inputs(executor, directory, context, cancellation)?;
     match resolved_selection {
+        ResolvedTargetSelection::AllFunctions => {
+            let (current, snapshot) = current_inventory_from_inputs(
+                git,
+                checkout,
+                &inputs.targets,
+                &inputs.configurations,
+            )?;
+            let all = current
+                .select_all(&inputs.default_targets)
+                .map_err(before_report_current_projection)?;
+            let evidence = RunSelection::AllFunctions {
+                selected: all.selected.clone(),
+                excluded: all.excluded.clone(),
+            };
+            Ok((
+                CapturedDiscovery {
+                    discovery: all.discovery,
+                    snapshot,
+                },
+                evidence,
+            ))
+        }
         ResolvedTargetSelection::Change { selector, change } => {
             changed_discovery_from_inputs(git, &change, &inputs.targets, &inputs.configurations)
                 .map(|captured| (captured, RunSelection::change(selector)))
@@ -5347,16 +5389,20 @@ fn render(
     let events = terminal_evidence
         .render()
         .expect("known evidence keys compose an infallible JSON document");
-    let selection_human = match selection.selector() {
-        Some(selector) if selection.function_count() == 0 => {
-            format!("selector {}", selector.original())
+    let selection_human = if matches!(selection, RunSelection::AllFunctions { .. }) {
+        "all current production functions".to_owned()
+    } else {
+        match selection.selector() {
+            Some(selector) if selection.function_count() == 0 => {
+                format!("selector {}", selector.original())
+            }
+            Some(selector) => format!(
+                "selector {} intersected with {} function query(s)",
+                selector.original(),
+                selection.function_count()
+            ),
+            None => format!("{} function query(s)", selection.function_count()),
         }
-        Some(selector) => format!(
-            "selector {} intersected with {} function query(s)",
-            selector.original(),
-            selection.function_count()
-        ),
-        None => format!("{} function query(s)", selection.function_count()),
     };
     let mut human = format!(
         "{mode_human}rust-test-isolator: {selection_human} resolved to {count} task(s); verdict {}\n",
@@ -6168,6 +6214,7 @@ mod tests {
             Request {
                 selector: None,
                 functions,
+                all_functions: false,
                 mode: Mode::Test,
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
@@ -6259,32 +6306,6 @@ mod tests {
                     .to_string(),
                 "first refusal"
             );
-        }
-    }
-
-    mod resolve_current_inventory {
-        use super::super::{Error, RunFailure, resolve_current_inventory};
-        use crate::discover::current::Error as CurrentError;
-        use crate::model::selection::FunctionQueries;
-
-        #[test]
-        fn retains_an_inventory_refusal_before_query_resolution() {
-            let queries = FunctionQueries::parse_queries(&["double".to_owned()])
-                .expect("the exact query must parse");
-
-            let error = resolve_current_inventory(
-                Err(CurrentError::UnconfiguredPackage {
-                    package: "witness".to_owned(),
-                }),
-                &queries,
-            )
-            .expect_err("an incomplete current catalog must refuse resolution");
-
-            let RunFailure::BeforeReport(failure) = error else {
-                return;
-            };
-            assert!(matches!(failure.primary, Error::CurrentDiscovery { .. }));
-            assert!(failure.primary.to_string().contains("witness"));
         }
     }
 
@@ -6400,6 +6421,7 @@ mod tests {
             Request {
                 selector: Some("HEAD".to_owned()),
                 functions: Vec::new(),
+                all_functions: false,
                 mode: Mode::Test,
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
@@ -8120,6 +8142,7 @@ mod tests {
                     &Request {
                         selector: Some("HEAD".to_owned()),
                         functions: Vec::new(),
+                        all_functions: false,
                         mode,
                         jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                         fail_fast: false,
@@ -8798,10 +8821,10 @@ mod tests {
             DiscoveryContext, DispatchAttempt, Error, ModeAttempt, ModeDispatch,
             PrePlanCancellationCause, Request, ResolvedTargetSelection, RetainedCleanupRefusal,
             RunControl, RunFailure, before_report, build_configuration, cargo_configuration_inputs,
-            coverage_from_attempt, current_functions_from_inputs, discovered, discovered_for_run,
-            dispatch_mode, fixture_source_target, mode_attempt_for_run, mode_summary,
-            prepare_cargo_lockfile, render, selected_discovery_for_run, verified,
-            verified_coverage, verified_for_run,
+            coverage_from_attempt, current_functions_from_inputs, current_inventory_from_inputs,
+            discovered, discovered_for_run, dispatch_mode, fixture_source_target,
+            mode_attempt_for_run, mode_summary, prepare_cargo_lockfile, render,
+            selected_discovery_for_run, verified, verified_coverage, verified_for_run,
         };
         use super::coverage_dispatch::versions;
         use super::{CORRECT_CHANGE, LIBRARY, MANIFEST, ORIGINAL_BODY};
@@ -9390,6 +9413,165 @@ mod tests {
             );
         }
 
+        #[test]
+        fn exhaustive_selection_retains_a_current_inventory_refusal() {
+            let repo = Repo::init().expect("the repository must initialize");
+            repo.write_file(
+                "Cargo.toml",
+                "[package]\n\
+                 name = \"witness\"\n\
+                 version = \"0.1.0\"\n\
+                 edition = \"2021\"\n\
+                 \n\
+                 [lib]\n\
+                 path = \"src/main.rs\"\n\
+                 \n\
+                 [[bin]]\n\
+                 name = \"witness\"\n\
+                 path = \"src/main.rs\"\n",
+            )
+            .expect("the manifest must be written");
+            repo.write_file("src/main.rs", "pub fn main() {}\n")
+                .expect("the shared source must be written");
+            repo.write_file(
+                "Cargo.lock",
+                "version = 4\n\n[[package]]\nname = \"witness\"\nversion = \"0.1.0\"\n",
+            )
+            .expect("the lockfile must be written");
+            repo.commit_all("Add ambiguous source owners")
+                .expect("the ambiguous source commit must apply");
+            let git = ProcessRunner::new(repo.path().to_path_buf());
+            let inputs = snapshot::read(&git).expect("the snapshot must read");
+            let root = snapshot::root(&git).expect("the repository root must resolve");
+            let owned_directory = tempdir().expect("the owned root must build");
+            fs::copy(
+                repo.path().join("Cargo.lock"),
+                owned_directory.path().join("Cargo.lock"),
+            )
+            .expect("the owned lockfile must be seeded");
+            let owned = AbsolutePath::parse(&owned_directory.path().to_string_lossy())
+                .expect("the owned root must parse");
+            let build = build_configuration(&ProcessExecutor, repo.path(), &Cancellation::new())
+                .expect("the host configuration must resolve");
+
+            let error = selected_discovery_for_run(
+                &git,
+                &ProcessExecutor,
+                repo.path(),
+                DiscoveryContext::new(&root, &owned, &build),
+                inputs.checkout(),
+                ResolvedTargetSelection::AllFunctions,
+                &Cancellation::new(),
+            )
+            .expect_err("the ambiguous inventory must refuse exhaustive selection");
+
+            assert!(matches!(error, RunFailure::BeforeReport(_)));
+        }
+
+        #[test]
+        fn exhaustive_selection_retains_a_selection_refusal() {
+            let repo = Repo::init().expect("the repository must initialize");
+            repo.write_file("Cargo.toml", MANIFEST)
+                .expect("the manifest must be written");
+            repo.write_file("src/lib.rs", "pub fn caf\u{e9}() {}\n")
+                .expect("the unsupported source must be written");
+            repo.commit_all("Add unsupported source")
+                .expect("the unsupported source commit must apply");
+            let git = ProcessRunner::new(repo.path().to_path_buf());
+            let inputs = snapshot::read(&git).expect("the repository inputs must read");
+            let root = snapshot::root(&git).expect("the repository root must resolve");
+            let owned_directory = tempdir().expect("the owned root must build");
+            let owned = AbsolutePath::parse(&owned_directory.path().to_string_lossy())
+                .expect("the owned root must parse");
+
+            let error = selected_discovery_for_run(
+                &git,
+                &ProcessExecutor,
+                repo.path(),
+                DiscoveryContext::new(&root, &owned, &super::super::fixture_build_configuration()),
+                inputs.checkout(),
+                ResolvedTargetSelection::AllFunctions,
+                &Cancellation::new(),
+            )
+            .expect_err("the unsupported identity must refuse exhaustive selection");
+
+            assert!(matches!(error, RunFailure::BeforeReport(_)));
+        }
+
+        #[test]
+        fn exhaustive_selection_accepts_a_complete_current_inventory() {
+            let repo = Repo::init().expect("the repository must initialize");
+            repo.write_file("Cargo.toml", MANIFEST)
+                .expect("the manifest must be written");
+            repo.write_file("src/lib.rs", LIBRARY)
+                .expect("the source must be written");
+            repo.write_file(
+                "Cargo.lock",
+                "# This file is automatically @generated by Cargo.\n\
+                 # It is not intended for manual editing.\n\
+                 version = 4\n\
+                 \n\
+                 [[package]]\n\
+                 name = \"witness\"\n\
+                 version = \"0.1.0\"\n",
+            )
+            .expect("the lockfile must be written");
+            repo.commit_all("Add source")
+                .expect("the source commit must apply");
+            let git = ProcessRunner::new(repo.path().to_path_buf());
+            let inputs = snapshot::read(&git).expect("the repository inputs must read");
+            let root = snapshot::root(&git).expect("the repository root must resolve");
+            let owned_directory = tempdir().expect("the owned root must build");
+            fs::copy(
+                repo.path().join("Cargo.lock"),
+                owned_directory.path().join("Cargo.lock"),
+            )
+            .expect("the owned lockfile must be seeded");
+            let owned = AbsolutePath::parse(&owned_directory.path().to_string_lossy())
+                .expect("the owned root must parse");
+
+            let (_, selection) = selected_discovery_for_run(
+                &git,
+                &ProcessExecutor,
+                repo.path(),
+                DiscoveryContext::new(&root, &owned, &super::super::fixture_build_configuration()),
+                inputs.checkout(),
+                ResolvedTargetSelection::AllFunctions,
+                &Cancellation::new(),
+            )
+            .expect("the complete inventory must select");
+
+            assert!(matches!(selection, RunSelection::AllFunctions { .. }));
+        }
+
+        #[test]
+        fn current_inventory_refuses_ambiguous_source_owners() {
+            let repo = Repo::init().expect("the repository must initialize");
+            repo.write_file("Cargo.toml", MANIFEST)
+                .expect("the manifest must be written");
+            repo.write_file("src/lib.rs", LIBRARY)
+                .expect("the source must be written");
+            repo.commit_all("Add source")
+                .expect("the source commit must apply");
+            let git = ProcessRunner::new(repo.path().to_path_buf());
+            let checkout = snapshot::read(&git)
+                .expect("the repository inputs must read")
+                .checkout();
+
+            let first = fixture_source_target();
+            let mut second = first.clone();
+            second.target.name = TargetName::parse("second").expect("the target name must parse");
+            let error = current_inventory_from_inputs(
+                &git,
+                checkout,
+                &[first, second],
+                &current_configurations(),
+            )
+            .expect_err("ambiguous source owners must refuse inventory");
+
+            assert!(matches!(error, RunFailure::BeforeReport(_)));
+        }
+
         /// An empty inventory for an empty target selection.
         pub(super) fn inventory() -> TestInventory {
             let runner = Version::parse(SUPPORTED_RUNNER).expect("the runner version must parse");
@@ -9423,6 +9605,7 @@ mod tests {
             Request {
                 selector: Some("HEAD".to_owned()),
                 functions: Vec::new(),
+                all_functions: false,
                 mode,
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
@@ -10502,6 +10685,7 @@ fn main() {
             Request {
                 selector: Some("HEAD".to_owned()),
                 functions: Vec::new(),
+                all_functions: false,
                 mode: Mode::Mutation,
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
@@ -11530,6 +11714,7 @@ fn main() {
                 let request = Request {
                     selector: Some("HEAD".to_owned()),
                     functions: Vec::new(),
+                    all_functions: false,
                     mode: Mode::Test,
                     jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                     fail_fast: false,
@@ -11857,6 +12042,7 @@ fn main() {
                 let request = Request {
                     selector: Some("HEAD".to_owned()),
                     functions: Vec::new(),
+                    all_functions: false,
                     mode: Mode::Test,
                     jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job is valid"),
                     fail_fast: false,
@@ -12759,6 +12945,7 @@ fn main() {
             let request = Request {
                 selector: Some("HEAD".to_owned()),
                 functions: Vec::new(),
+                all_functions: false,
                 mode: Mode::Test,
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
@@ -12793,6 +12980,7 @@ fn main() {
             let request = Request {
                 selector: Some("HEAD".to_owned()),
                 functions: Vec::new(),
+                all_functions: false,
                 mode: Mode::Test,
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
@@ -12964,6 +13152,7 @@ fn main() {
                 &Request {
                     selector: Some("HEAD".to_owned()),
                     functions: Vec::new(),
+                    all_functions: false,
                     mode: Mode::Test,
                     jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                     fail_fast: false,
@@ -13201,6 +13390,7 @@ fn main() {
                 &Request {
                     selector: Some("HEAD".to_owned()),
                     functions: Vec::new(),
+                    all_functions: false,
                     mode: Mode::Test,
                     jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                     fail_fast: false,
@@ -13267,6 +13457,7 @@ fn main() {
                     &Request {
                         selector: Some("HEAD".to_owned()),
                         functions: Vec::new(),
+                        all_functions: false,
                         mode: Mode::Test,
                         jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                         fail_fast: false,
@@ -13415,6 +13606,7 @@ fn main() {
                     &Request {
                         selector: Some("HEAD".to_owned()),
                         functions: Vec::new(),
+                        all_functions: false,
                         mode: Mode::Test,
                         jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                         fail_fast: false,
@@ -13451,6 +13643,7 @@ fn main() {
                     &Request {
                         selector: Some("HEAD".to_owned()),
                         functions: Vec::new(),
+                        all_functions: false,
                         mode: Mode::Test,
                         jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                         fail_fast: false,
@@ -14311,7 +14504,7 @@ fn main() {
         const JSON_TWO: u64 = 2;
 
         #[cfg(unix)]
-        const JSON_TWELVE: u64 = 12;
+        const JSON_THIRTEEN: u64 = 13;
 
         /// Captures every stable expected field before the public run.
         #[cfg(unix)]
@@ -14486,7 +14679,7 @@ fn main() {
                     "stdout":{"retained":"","total_bytes":0,"truncated":false}
                 },
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_TWELVE,
+                "schema_version":JSON_THIRTEEN,
                 "selection":{
                     "kind":"change",
                     "queries":[],
@@ -14554,7 +14747,7 @@ fn main() {
                 "mode":"mutation",
                 "postflight":{"state":"stable"},
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_TWELVE,
+                "schema_version":JSON_THIRTEEN,
                 "selection":{
                     "kind":"change",
                     "queries":[],
@@ -14598,7 +14791,7 @@ fn main() {
                 "mode":"mutation",
                 "postflight":{"state":"stable"},
                 "run_id":expected.run_id.to_string(),
-                "schema_version":JSON_TWELVE,
+                "schema_version":JSON_THIRTEEN,
                 "selection":{
                     "kind":"change",
                     "queries":[],
@@ -15189,7 +15382,7 @@ fn main() {
                      \"git_cancellation\",\"stage\":\"git_preflight\",\"state\":{\
                      \"kind\":\"boundary_before_start\"}},\"jobs\":2,\
                      \"mode\":\"mutation\",\"phase\":\"pre_plan\",\
-                     \"retained_artifacts\":[],\"schema_version\":12,\
+                     \"retained_artifacts\":[],\"schema_version\":13,\
                      \"selection\":{\"kind\":\"change\",\"queries\":[],\
                      \"selector\":\"HEAD\"},\"termination\":\"interrupted\",\
                      \"verbose\":false}\n"
@@ -15429,6 +15622,7 @@ fn main() {
             Request {
                 selector: Some("HEAD".to_owned()),
                 functions: Vec::new(),
+                all_functions: false,
                 mode: Mode::Test,
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job is valid"),
                 fail_fast: false,
@@ -15519,6 +15713,50 @@ fn main() {
                 report
                     .summary
                     .contains("1 function query(s) resolved to 1 task(s)")
+            );
+        }
+
+        #[test]
+        fn verifies_every_current_production_function_without_a_git_selector() {
+            let repo = witness();
+            let exhaustive_request = Request {
+                selector: None,
+                all_functions: true,
+                ..request()
+            };
+
+            let report = run(&exhaustive_request, repo.path())
+                .expect("the exhaustive current invocation must complete");
+
+            assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+            assert!(report.events.contains("\"kind\":\"all-functions\""));
+            assert!(report.events.contains("\"disposition\":\"selected\""));
+            assert!(report.events.contains("\"exclusions\":[]"));
+            assert!(!report.events.contains("\"queries\""));
+            assert!(report.events.contains("\"task_count\":1"));
+            assert!(
+                report
+                    .summary
+                    .contains("all current production functions resolved to 1 task(s)")
+            );
+        }
+
+        #[test]
+        fn refuses_exhaustive_selection_for_an_unsupported_identity() {
+            let repo = packaged(MANIFEST, "pub fn caf\u{e9}() {}\n");
+            let exhaustive_request = Request {
+                selector: None,
+                all_functions: true,
+                ..request()
+            };
+
+            let error = run(&exhaustive_request, repo.path())
+                .expect_err("an unsupported current identity must refuse");
+
+            assert!(
+                error
+                    .to_string()
+                    .contains("unsupported production function")
             );
         }
 
@@ -16916,6 +17154,7 @@ fn main() {
             Request {
                 selector: Some("HEAD".to_owned()),
                 functions: Vec::new(),
+                all_functions: false,
                 mode: Mode::Mutation,
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
@@ -18244,6 +18483,7 @@ mod proptests {
             Request {
                 selector: None,
                 functions,
+                all_functions: false,
                 mode: Mode::Test,
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
@@ -18358,6 +18598,7 @@ mod proptests {
             Request {
                 selector: Some("HEAD".to_owned()),
                 functions,
+                all_functions: false,
                 mode: Mode::Test,
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,

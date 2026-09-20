@@ -70,7 +70,7 @@ mod tests {
                     event
                         .get("schema_version")
                         .and_then(serde_json::Value::as_u64),
-                    Some(12)
+                    Some(13)
                 );
             }
             assert!(events.contains("\"visibility\":\"binary-entrypoint\""));

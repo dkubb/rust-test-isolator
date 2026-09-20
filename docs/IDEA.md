@@ -13,8 +13,9 @@ requirements.
 Abstract
 
 This document defines a deterministic Rust command-line tool that selects a
-current change anchored at Git `HEAD`, explicit current functions, or their
-intersection; maps the resulting functions to conventionally named unit and
+current change anchored at Git `HEAD`, explicit current functions, their
+intersection, or every current production function; maps the resulting
+functions to conventionally named unit and
 applicable property-test contract modules; and runs the smallest useful
 verification task for each function. The shorthand `HEAD` selects pending
 checkout changes when they exist and otherwise selects the current commit. An
@@ -126,7 +127,18 @@ tool emits the explicit `empty_selection` outcome and MAY exit zero; it MUST
 state that no function verification ran. The optional `--` delimiter before a
 positional Git selector changes only command-line tokenization and MUST NOT
 change normalized selection, evidence, or run identity. At least one Git
-selector or function query is REQUIRED.
+selector or function query is REQUIRED unless `--all-functions` is present.
+
+`--all-functions` MUST be unnarrowed: it conflicts with every Git selector and
+function query. It MUST use the canonical current inventory, select every
+active supported function in production library and binary targets belonging
+to Cargo's default workspace members, and enumerate supported functions in
+non-default members plus cfg-inactive definitions as exact exclusions.
+Unsupported function identity, undecidable cfg activity, multiple active
+definitions of one canonical identity, malformed default-member metadata,
+missing contracts, and empty private-provider sets MUST fail rather than
+silently reduce the inventory. Planned and taskless evidence MUST identify the
+selection as `all-functions`; it MUST NOT fabricate caller queries.
 
 Explicit ranges select the committed endpoint tree diff from their start to
 `HEAD`. Pending checkout changes do not widen that target set, but they remain

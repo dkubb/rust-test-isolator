@@ -1,7 +1,7 @@
 //! The command-line surface of ARCHITECTURE Section 3.
 //!
 //! One positional `SELECTOR`, one or more exact `--function` queries,
-//! or both are required. Selector meaning belongs to the Git adapter,
+//! their intersection, or `--all-functions` is required. Selector meaning belongs to the Git adapter,
 //! so clap preserves the value without interpreting it.
 //! `--coverage` and `--mutate` conflict; with neither present the mode
 //! is the default test mode. `--jobs` is a non-zero integer and
@@ -41,10 +41,15 @@ use core::num::NonZeroUsize;
         ArgGroup::new("selection")
             .required(true)
             .multiple(true)
-            .args(["selector", "functions"])
+            .args(["selector", "functions", "all_functions"])
     )
 )]
 pub struct Cli {
+    /// Select every supported production function active in the current
+    /// checkout.
+    #[arg(long, conflicts_with_all = ["selector", "functions"])]
+    pub all_functions: bool,
+
     /// Run each applicable test class in a separate isolated coverage
     /// task and require zero uncovered target functions, lines,
     /// regions, and branches.
@@ -194,17 +199,16 @@ mod tests {
             clippy::too_many_lines,
             reason = "the exact published schema text is one snapshot assertion"
         )]
-        fn documents_constructive_v12_terminal_reports_after_planning() {
+        fn documents_constructive_v13_terminal_reports_after_planning() {
             let expected = concat!(
-                "This release emits JSONL schema version `12`. The schema number, event names,\n",
+                "This release emits JSONL schema version `13`. The schema number, event names,\n",
                 "field meanings, and exit-status table are compatibility surface. Consumers\n",
                 "must inspect `schema_version` and reject any version they do not implement;\n",
                 "they must not guess that a newer document preserves an older meaning. Schema\n",
-                "V12 has two document shapes: planned reports contain `task_observation` events\n",
+                "V13 has two document shapes: planned reports contain `task_observation` events\n",
                 "followed by `run_summary`, while a source-proven refusal before planning emits\n",
-                "one `invocation_failure` event.\n",
-                "\n",
-                "Every planned V12 event retains V5's `cargo_execution_inputs`: independent\n",
+                "one `invocation_failure` event.\n\n",
+                "Every planned V13 event retains V5's `cargo_execution_inputs`: independent\n",
                 "non-secret fingerprints for the complete captured Cargo configuration graph,\n",
                 "selected workspace lock state and bytes, and inherited child environment after\n",
                 "the mandatory scrub policy. Those identities contribute to `run_id`. Raw\n",
@@ -214,9 +218,8 @@ mod tests {
                 "invocation emits one current-schema task event per task in canonical order,\n",
                 "followed by one canonical `run_summary`. A setup refusal that has no child\n",
                 "observation uses `refused`; it does not fabricate empty output. A later report-\n",
-                "collection refusal preserves the exact task outcomes already collected.\n",
-                "\n",
-                "Every V12 planned-task failure states what was checked and found, embeds its\n",
+                "collection refusal preserves the exact task outcomes already collected.\n\n",
+                "Every V13 planned-task failure states what was checked and found, embeds its\n",
                 "structured function identity and exact contract classes, retains the relevant\n",
                 "exact tool table, and gives the next useful corrective action. If a child\n",
                 "reached the process boundary, `command` retains its program and argument\n",
@@ -233,16 +236,17 @@ mod tests {
                 "resolution, normalization, and source-read projection; a source path is absent\n",
                 "only after a successful exact-path tree listing proves absence. Completed\n",
                 "cargo-mutants initial, global, and target listings retain their exact bounded\n",
-                "artifact through exit, parse, and selection-projection refusals.\n",
-                "\n",
-                "Every planned V12 event also carries one normalized `selection` object. Its\n",
-                "closed kind is `change`, `functions`, or `changed-functions`; a Git selector\n",
+                "artifact through exit, parse, and selection-projection refusals.\n\n",
+                "Every planned V13 event also carries one normalized `selection` object. Its\n",
+                "closed kind is `all-functions`, `change`, `functions`, or `changed-functions`.\n",
+                "An all-functions selection contains separate `functions` and `exclusions`\n",
+                "arrays with structured identities, dispositions, and exact exclusion reasons;\n",
+                "it never fabricates caller queries. A Git selector\n",
                 "retains its original spelling and normalized meaning, while every distinct\n",
                 "function query retains its exact active current target and final `selected` or\n",
                 "`outside-change` disposition. Query spelling does not change `run_id` after it\n",
-                "resolves to the same structured target and disposition.\n",
-                "\n",
-                "The V12 summary retains V4's execution, postflight, cleanup, and termination\n",
+                "resolves to the same structured target and disposition.\n\n",
+                "The V13 summary retains V4's execution, postflight, cleanup, and termination\n",
                 "independently. Execution or report collection can be refused while postflight\n",
                 "still records stable or refused inputs; cleanup can be removed, retained, or\n",
                 "unverified without erasing either earlier result. Combined failures remain\n",
@@ -251,16 +255,16 @@ mod tests {
                 "\n",
                 "An empty successful production selection emits only an explicit summary saying\n",
                 "that no function verification ran. A source-proven refusal before a plan exists\n",
-                "emits one schema-V12 `invocation_failure` instead: it has no fabricated run ID,\n",
+                "emits one schema-V13 `invocation_failure` instead: it has no fabricated run ID,\n",
                 "task, outcome, or verdict. It names the exact pre-plan stage; when a child\n",
                 "completed before a later refusal, it also retains the exact request and bounded\n",
                 "child result. Metadata, workspace, compiler, exact-tool, and inventory\n",
                 "projections all preserve that completed evidence. Current-directory and\n",
                 "invocation-root creation failures emit the same taskless document with an empty\n",
                 "retained-artifact set because no root existed. Its `selection` object preserves\n",
-                "the bounded raw optional selector and function-query list without claiming\n",
-                "resolution. Its three non-empty shapes use `change`, `functions`, or\n",
-                "`changed-functions`; the taskless-only `missing` kind records an invalid\n",
+                "the bounded raw target request without claiming resolution. Its non-empty\n",
+                "shapes use `all-functions`, `change`, `functions`, or `changed-functions`;\n",
+                "the taskless-only `missing` kind records an invalid\n",
                 "embedding request with neither operand. Command-line parsing rejects that\n",
                 "shape before constructing a request and emits no partial JSONL document.\n",
                 "\n",
@@ -287,7 +291,10 @@ mod tests {
                 "parameter-free Rust signature does not remove the property-contract requirement.\n",
                 "V1 through V11 refuse reports containing such targets before emitting events.\n",
                 "\n",
-                "Production emits only V12; consumers that implement only older versions must\n",
+                "Schema V13 adds exhaustive current-function selection and exclusion evidence\n",
+                "without changing any V1-through-V12 compatibility rendering.\n",
+                "\n",
+                "Production emits only V13; consumers that implement only older versions must\n",
                 "reject it.\n",
                 "\n",
                 "Every non-colliding schema-sensitive identity, task, and contract-scope set is\n",
@@ -447,11 +454,35 @@ mod tests {
             let cli = parse(&["HEAD"]).expect("a bare selector must parse");
             assert_eq!(cli.selector.as_deref(), Some("HEAD"));
             assert!(cli.functions.is_empty());
+            assert!(!cli.all_functions);
             assert!(!cli.coverage);
             assert!(!cli.mutate);
             assert!(!cli.fail_fast);
             assert!(!cli.verbose);
             assert_eq!(cli.jobs, None);
+        }
+
+        #[test]
+        fn accepts_exhaustive_current_selection() {
+            let cli = parse(&["--all-functions", "--jobs", "2", "--fail-fast"])
+                .expect("exhaustive selection must parse");
+
+            assert!(cli.all_functions);
+            assert_eq!(cli.selector, None);
+            assert!(cli.functions.is_empty());
+            assert_eq!(cli.jobs, NonZeroUsize::new(2));
+            assert!(cli.fail_fast);
+        }
+
+        #[test]
+        fn refuses_to_narrow_exhaustive_selection() {
+            for arguments in [
+                &["--all-functions", "HEAD"][..],
+                &["--all-functions", "--function", "evidence::render"][..],
+            ] {
+                let error = parse(arguments).expect_err("exhaustive selection must not narrow");
+                assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+            }
         }
 
         #[test]
@@ -583,11 +614,13 @@ mod tests {
             let rendered = error.to_string();
             let expected = concat!(
                 "The raw command surface clap collects\n\n",
-                "Usage: rust-test-isolator [OPTIONS] <SELECTOR|--function <FUNCTION>>\n\n",
+                "Usage: rust-test-isolator [OPTIONS] <SELECTOR|--function <FUNCTION>|--all-functions>\n\n",
                 "Arguments:\n",
                 "  [SELECTOR]  An optional change selector: `HEAD`, `<start>..<end>`, or ",
                 "`<start>..`. Selector meaning belongs to the Git adapter, not the shell\n\n",
                 "Options:\n",
+                "      --all-functions        Select every supported production function active in ",
+                "the current checkout\n",
                 "      --coverage             Run each applicable test class in a separate isolated coverage ",
                 "task and require zero uncovered target functions, lines, regions, and branches\n",
                 "      --mutate               Run target-scoped mutation testing in separate ",

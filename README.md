@@ -62,6 +62,9 @@ rust-test-isolator --coverage --function evidence::render
 # Verify the function only when it also belongs to the selected change.
 rust-test-isolator --coverage --function evidence::render -- HEAD^1..HEAD
 
+# Verify every active production function and account for exclusions.
+rust-test-isolator --all-functions
+
 # Verify the aggregate change from main through the current HEAD with mutation.
 rust-test-isolator --mutate main..
 
@@ -76,7 +79,8 @@ rust-test-isolator --jobs 1 --fail-fast HEAD
 rust-test-isolator --verbose HEAD
 ```
 
-At least one positional selector or `--function FUNCTION` query is required.
+Exactly one unnarrowed `--all-functions` flag or at least one positional
+selector or `--function FUNCTION` query is required.
 The selector accepts only `HEAD`, `<start>..<end>`, or `<start>..`. An omitted
 end means `HEAD`; an explicit end must resolve to the current `HEAD`; and the
 start must be a strict ancestor commit or Git's exact canonical empty-tree
@@ -95,6 +99,15 @@ recorded as `outside-change`, and an empty intersection succeeds explicitly
 without running a verification task. `--` only separates options from the
 optional positional selector and does not change selection semantics.
 
+`--all-functions` cannot be combined with a selector or function query. It
+uses the same canonical current-function catalog as exact queries, selects
+every active supported function in Cargo's default workspace members, and
+records cfg-inactive definitions and supported functions in non-default
+workspace members as explicit exclusions. Unsupported identities,
+undecidable cfg activity, duplicate active identities, malformed Cargo
+default-member metadata, missing contracts, and unusable private-provider
+sets fail closed rather than shrinking the denominator.
+
 `HEAD` means the current change:
 
 - with pending tracked or non-ignored untracked changes, it compares the
@@ -106,11 +119,14 @@ For an explicit range, pending checkout changes do not widen the selected
 target set, but verification still executes the current checkout bytes. A
 dirty index, tracked worktree, or untracked and ignored paths are not
 preflight errors. The command never cleans, stashes, resets, or checks out
-another tree. The canonical empty-tree range selects supported current
-production functions as additions under ordinary discovery rules. Inactive and
+another tree. An empty-tree range remains a supported change-selection sweep,
+but it does not replace `--all-functions` for exhaustive qualification: range
+discovery selects additions under ordinary discovery rules, while exhaustive
+selection also records the current inventory and its exclusions. Inactive and
 unsupported constructs still follow the skip rules, and missing private
-providers can refuse planning, including binary `main`. This sweep does not
-independently reconcile every source definition or certify exhaustive closure.
+providers can refuse range planning, including binary `main`. An empty-tree
+sweep does not independently reconcile every source definition or certify
+exhaustive closure.
 
 ## Verification Claims
 
@@ -201,15 +217,15 @@ After command-line parsing succeeds, standard output is reserved for JSONL.
 Human progress, summaries, skipped-construct diagnostics, and refusal details
 go to standard error.
 
-This release emits JSONL schema version `12`. The schema number, event names,
+This release emits JSONL schema version `13`. The schema number, event names,
 field meanings, and exit-status table are compatibility surface. Consumers
 must inspect `schema_version` and reject any version they do not implement;
 they must not guess that a newer document preserves an older meaning. Schema
-V12 has two document shapes: planned reports contain `task_observation` events
+V13 has two document shapes: planned reports contain `task_observation` events
 followed by `run_summary`, while a source-proven refusal before planning emits
 one `invocation_failure` event.
 
-Every planned V12 event retains V5's `cargo_execution_inputs`: independent
+Every planned V13 event retains V5's `cargo_execution_inputs`: independent
 non-secret fingerprints for the complete captured Cargo configuration graph,
 selected workspace lock state and bytes, and inherited child environment after
 the mandatory scrub policy. Those identities contribute to `run_id`. Raw
@@ -221,7 +237,7 @@ followed by one canonical `run_summary`. A setup refusal that has no child
 observation uses `refused`; it does not fabricate empty output. A later report-
 collection refusal preserves the exact task outcomes already collected.
 
-Every V12 planned-task failure states what was checked and found, embeds its
+Every V13 planned-task failure states what was checked and found, embeds its
 structured function identity and exact contract classes, retains the relevant
 exact tool table, and gives the next useful corrective action. If a child
 reached the process boundary, `command` retains its program and argument
@@ -240,14 +256,17 @@ only after a successful exact-path tree listing proves absence. Completed
 cargo-mutants initial, global, and target listings retain their exact bounded
 artifact through exit, parse, and selection-projection refusals.
 
-Every planned V12 event also carries one normalized `selection` object. Its
-closed kind is `change`, `functions`, or `changed-functions`; a Git selector
+Every planned V13 event also carries one normalized `selection` object. Its
+closed kind is `all-functions`, `change`, `functions`, or `changed-functions`.
+An all-functions selection contains separate `functions` and `exclusions`
+arrays with structured identities, dispositions, and exact exclusion reasons;
+it never fabricates caller queries. A Git selector
 retains its original spelling and normalized meaning, while every distinct
 function query retains its exact active current target and final `selected` or
 `outside-change` disposition. Query spelling does not change `run_id` after it
 resolves to the same structured target and disposition.
 
-The V12 summary retains V4's execution, postflight, cleanup, and termination
+The V13 summary retains V4's execution, postflight, cleanup, and termination
 independently. Execution or report collection can be refused while postflight
 still records stable or refused inputs; cleanup can be removed, retained, or
 unverified without erasing either earlier result. Combined failures remain
@@ -256,16 +275,16 @@ with internal status.
 
 An empty successful production selection emits only an explicit summary saying
 that no function verification ran. A source-proven refusal before a plan exists
-emits one schema-V12 `invocation_failure` instead: it has no fabricated run ID,
+emits one schema-V13 `invocation_failure` instead: it has no fabricated run ID,
 task, outcome, or verdict. It names the exact pre-plan stage; when a child
 completed before a later refusal, it also retains the exact request and bounded
 child result. Metadata, workspace, compiler, exact-tool, and inventory
 projections all preserve that completed evidence. Current-directory and
 invocation-root creation failures emit the same taskless document with an empty
 retained-artifact set because no root existed. Its `selection` object preserves
-the bounded raw optional selector and function-query list without claiming
-resolution. Its three non-empty shapes use `change`, `functions`, or
-`changed-functions`; the taskless-only `missing` kind records an invalid
+the bounded raw target request without claiming resolution. Its non-empty
+shapes use `all-functions`, `change`, `functions`, or `changed-functions`;
+the taskless-only `missing` kind records an invalid
 embedding request with neither operand. Command-line parsing rejects that
 shape before constructing a request and emits no partial JSONL document.
 
@@ -292,7 +311,10 @@ from integration-test binaries with the same package and target name. Its
 parameter-free Rust signature does not remove the property-contract requirement.
 V1 through V11 refuse reports containing such targets before emitting events.
 
-Production emits only V12; consumers that implement only older versions must
+Schema V13 adds exhaustive current-function selection and exclusion evidence
+without changing any V1-through-V12 compatibility rendering.
+
+Production emits only V13; consumers that implement only older versions must
 reject it.
 
 Every non-colliding schema-sensitive identity, task, and contract-scope set is
