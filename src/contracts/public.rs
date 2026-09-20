@@ -45,9 +45,9 @@
 use crate::contracts::inventory::TestInventory;
 use crate::failure::FailureClass;
 use crate::model::contract::{
-    self, ClassTag, ContractPrefix, ContractSet, Property, TestClass, TestId, Unit,
+    self, BinaryKind, ClassTag, ContractPrefix, ContractSet, Property, TestClass, TestId, Unit,
 };
-use crate::model::function::{ExplicitInputs, FunctionKey, TargetFunction};
+use crate::model::function::{ExplicitInputs, FunctionKey, TargetFunction, Visibility};
 use core::error;
 use core::fmt;
 
@@ -62,6 +62,11 @@ use core::fmt;
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
+    /// A caller requested a process contract for an unadmitted function.
+    NotEntrypoint {
+        /// The rejected function identity.
+        qualified: String,
+    },
     /// The inventory holds no test for one required class.
     MissingClass {
         /// The target's owner-qualified rendering.
@@ -106,6 +111,7 @@ impl Error {
     #[must_use]
     pub const fn remedy(&self) -> &'static str {
         match *self {
+            Self::NotEntrypoint { .. } => "select an admitted standard binary entrypoint",
             Self::MissingClass { .. } => "add at least one test below the reported contract prefix",
             Self::EmptyPublicScope { .. } => concat!(
                 "prove the private function unreachable through every genuine production ",
@@ -124,6 +130,9 @@ impl fmt::Display for Error {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NotEntrypoint { qualified } => {
+                write!(f, "{qualified} is not an admitted binary entrypoint")
+            }
             Self::MissingClass {
                 qualified,
                 class,
@@ -154,7 +163,8 @@ impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Model { source } => Some(source),
-            Self::MissingClass { .. }
+            Self::NotEntrypoint { .. }
+            | Self::MissingClass { .. }
             | Self::EmptyPublicScope { .. }
             | Self::IgnoredRequired { .. } => None,
         }
@@ -252,6 +262,62 @@ pub fn map_public(target: &TargetFunction, inventory: &TestInventory) -> Result<
             }
         }
     }
+}
+
+/// Maps an admitted binary entrypoint to exact integration unit/property contracts.
+///
+/// # Errors
+/// Refuses an unadmitted target or a missing, ignored, or invalid integration class.
+#[inline]
+pub fn map_entrypoint(
+    target: &TargetFunction,
+    inventory: &TestInventory,
+) -> Result<Contracts, Error> {
+    if target.visibility() != Visibility::BinaryEntrypoint || !target.key().has_entrypoint_shape() {
+        return Err(Error::NotEntrypoint {
+            qualified: target.key().qualified(),
+        });
+    }
+    Ok(Contracts::UnitAndProperty {
+        unit: entrypoint_class::<Unit>(target.key(), inventory)?,
+        property: entrypoint_class::<Property>(target.key(), inventory)?,
+    })
+}
+
+/// One required process-contract class, restricted to its exact integration target.
+fn entrypoint_class<Class>(
+    key: &FunctionKey,
+    inventory: &TestInventory,
+) -> Result<ContractSet<Class>, Error>
+where
+    Class: ClassTag,
+{
+    let prefix = prefix_of::<Class>(key)?;
+    let mut tests = Vec::new();
+    for entry in inventory.entries() {
+        if entry.id.binary.package != key.target.package
+            || entry.id.binary.target != key.target.name
+            || entry.id.binary.kind != BinaryKind::Test
+            || !prefix.covers(&entry.id.name)
+        {
+            continue;
+        }
+        if entry.ignored {
+            return Err(Error::IgnoredRequired {
+                qualified: key.qualified(),
+                test: entry.id.to_string(),
+            });
+        }
+        tests.push(entry.id.clone());
+    }
+    if tests.is_empty() {
+        return Err(Error::MissingClass {
+            qualified: key.qualified(),
+            class: Class::CLASS,
+            prefix: prefix.to_string(),
+        });
+    }
+    ContractSet::new(key.clone(), prefix, tests).map_err(Error::from)
 }
 
 /// The contract set one target carries in one class, selected by the
@@ -379,6 +445,199 @@ where
     reason = "tests fail by panicking; the harness reports the message"
 )]
 mod tests {
+    pub(in crate::contracts::public) mod map_entrypoint {
+        use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
+        use crate::contracts::public::{Error, map_entrypoint};
+        use crate::model::contract::{BinaryKind, ContractSet, TestClass};
+        use crate::model::function::{
+            CfgActivity, ExplicitInputs, TargetFunction, TargetKind, Visibility,
+        };
+        use crate::model::repository::Version;
+
+        pub(in crate::contracts::public) fn target() -> TargetFunction {
+            let ordinary = super::map_public::target("beta", "main");
+            let mut id = ordinary.id().clone();
+            id.key.target.kind = TargetKind::Binary;
+            TargetFunction::new(
+                id,
+                Visibility::BinaryEntrypoint,
+                ExplicitInputs::None,
+                &CfgActivity::Active,
+            )
+            .expect("the standard binary entrypoint must validate")
+        }
+
+        pub(in crate::contracts::public) fn inventory(
+            package: &str,
+            kind: &str,
+            property: bool,
+            ignored: bool,
+        ) -> TestInventory {
+            let id = match kind {
+                "lib" => package.to_owned(),
+                "bin" => format!("{package}::bin/beta"),
+                _ => format!("{package}::beta"),
+            };
+            let properties = if property {
+                r#","proptests::main::observes_inputs":{"ignored":false,"filter-match":{"status":"matches"}}"#
+            } else {
+                ""
+            };
+            let count: usize = if property { 2 } else { 1 };
+            let document = format!(
+                r#"{{"test-count":{count},"rust-suites":{{"{id}":{{
+                "package-name":"{package}","binary-id":"{id}","binary-name":"beta","kind":"{kind}",
+                "status":"listed","testcases":{{"tests::main::observes_process":{{"ignored":{ignored},"filter-match":{{"status":"matches"}}}}{properties}}}
+            }}}}}}"#
+            );
+            parse(
+                &document,
+                &Version::parse(SUPPORTED_RUNNER).expect("the pin must parse"),
+            )
+            .expect("the inventory must validate")
+        }
+
+        /// Integration suites varying the provider identity and namespace.
+        fn provider_inventory(
+            providers: &[(&str, &str, bool)],
+            ignored_property: bool,
+        ) -> TestInventory {
+            let suites = providers.iter().map(|(target, namespace, ignored)| {
+                let property_ignored = *ignored || ignored_property;
+                format!(r#""beta::{target}":{{"package-name":"beta","binary-id":"beta::{target}","binary-name":"{target}","kind":"test","status":"listed","testcases":{{"tests::{namespace}::unit":{{"ignored":{ignored},"filter-match":{{"status":"matches"}}}},"proptests::{namespace}::property":{{"ignored":{property_ignored},"filter-match":{{"status":"matches"}}}},"tests::unrelated::ignored":{{"ignored":true,"filter-match":{{"status":"matches"}}}},"proptests::unrelated::ignored":{{"ignored":true,"filter-match":{{"status":"matches"}}}}}}}}"#)
+            }).collect::<Vec<_>>().join(",");
+            let count = providers
+                .len()
+                .checked_mul(4)
+                .expect("fixture count must fit");
+            let document = format!(r#"{{"test-count":{count},"rust-suites":{{{suites}}}}}"#);
+            parse(
+                &document,
+                &Version::parse(SUPPORTED_RUNNER).expect("the pin must parse"),
+            )
+            .expect("provider inventory must validate")
+        }
+
+        #[test]
+        fn foreign_targets_and_unrelated_prefixes_cannot_supply_contracts() {
+            for (target_name, namespace) in
+                [("foreign", "main"), ("beta", "other"), ("beta", "mainly")]
+            {
+                let providers = provider_inventory(&[(target_name, namespace, false)], false);
+                assert!(matches!(
+                    map_entrypoint(&target(), &providers),
+                    Err(Error::MissingClass {
+                        class: TestClass::Unit,
+                        ..
+                    })
+                ));
+            }
+        }
+
+        #[test]
+        fn foreign_ignored_providers_do_not_poison_valid_contracts() {
+            for namespace in ["main", "other"] {
+                let providers = provider_inventory(
+                    &[("beta", "main", false), ("foreign", namespace, true)],
+                    false,
+                );
+                let mapped = map_entrypoint(&target(), &providers)
+                    .expect("foreign ignored tests must not affect valid providers");
+                assert_eq!(mapped.unit().count(), 1);
+                assert_eq!(mapped.property().map(ContractSet::count), Some(1));
+            }
+        }
+
+        #[test]
+        fn retains_a_process_prefix_projection_failure() {
+            use crate::contracts::public::{entrypoint_class, prefix_of};
+            use crate::model::contract::Unit;
+            use crate::model::function::{MAX_PATH_COMPONENTS, ModulePath};
+
+            let mut key = target().key().clone();
+            key.module_path = ModulePath::parse(&vec!["nested"; MAX_PATH_COMPONENTS].join("::"))
+                .expect("the model permits the maximum module depth");
+            let source = prefix_of::<Unit>(&key)
+                .expect_err("the contract prefix must leave room for a test leaf");
+            let observed = entrypoint_class::<Unit>(&key, &inventory("beta", "test", true, false))
+                .expect_err("projection failure must propagate");
+            assert_eq!(observed, Error::from(source));
+        }
+
+        #[test]
+        fn ignored_property_provider_refuses_the_process_contract() {
+            let providers = provider_inventory(&[("beta", "main", false)], true);
+            assert!(
+                matches!(map_entrypoint(&target(), &providers), Err(Error::IgnoredRequired { test, .. }) if test.contains("proptests::main::property"))
+            );
+        }
+
+        #[test]
+        fn selects_both_process_classes_without_explicit_rust_inputs() {
+            let contracts = map_entrypoint(&target(), &inventory("beta", "test", true, false))
+                .expect("both integration classes must map");
+            assert_eq!(contracts.unit().count(), 1);
+            assert_eq!(contracts.property().map(ContractSet::count), Some(1));
+            assert!(
+                contracts
+                    .unit()
+                    .tests()
+                    .all(|test| test.binary.kind == BinaryKind::Test)
+            );
+        }
+
+        #[test]
+        fn refuses_foreign_kinds_packages_missing_properties_and_ignored_tests() {
+            for (package, kind) in [("beta", "lib"), ("beta", "bin"), ("foreign", "test")] {
+                let error = map_entrypoint(&target(), &inventory(package, kind, true, false))
+                    .expect_err("foreign providers must not map");
+                assert!(matches!(
+                    error,
+                    Error::MissingClass {
+                        class: TestClass::Unit,
+                        ..
+                    }
+                ));
+            }
+            let error = map_entrypoint(&target(), &inventory("beta", "test", false, false))
+                .expect_err("process properties are required");
+            assert!(matches!(
+                error,
+                Error::MissingClass {
+                    class: TestClass::Property,
+                    ..
+                }
+            ));
+            let ignored_error = map_entrypoint(&target(), &inventory("beta", "test", true, true))
+                .expect_err("ignored process tests must refuse");
+            assert!(matches!(ignored_error, Error::IgnoredRequired { .. }));
+            let ordinary = super::map_public::target("beta", "main");
+            assert!(matches!(
+                map_entrypoint(&ordinary, &inventory("beta", "test", true, false)),
+                Err(Error::NotEntrypoint { .. })
+            ));
+        }
+    }
+
+    mod class_set {
+        use crate::contracts::public::{class_set, prefix_of};
+        use crate::model::contract::Unit;
+        #[test]
+        fn retains_the_exact_matching_class() {
+            let target = super::map_entrypoint::target();
+            let inventory = super::map_entrypoint::inventory("beta", "test", true, false);
+            let prefix = prefix_of::<Unit>(target.key()).expect("the prefix must project");
+            let contracts =
+                class_set(target.key(), &[prefix], &inventory).expect("the class must map");
+            assert_eq!(contracts.count(), 1);
+            assert!(
+                contracts
+                    .tests()
+                    .all(|test| test.name.to_string() == "tests::main::observes_process")
+            );
+        }
+    }
+
     mod boundary_contract {
         use crate::contracts::public::Error;
         use crate::failure::FailureClass;
@@ -388,6 +647,9 @@ mod tests {
         #[test]
         fn error_variants_retain_their_class_sources_and_renderings() {
             let errors = [
+                Error::NotEntrypoint {
+                    qualified: "main".to_owned(),
+                },
                 Error::MissingClass {
                     qualified: "model::run".to_owned(),
                     class: TestClass::Unit,
@@ -407,13 +669,101 @@ mod tests {
             ];
             for (position, error) in errors.into_iter().enumerate() {
                 assert_eq!(error.class(), FailureClass::Contract);
-                assert_eq!(error.source().is_some(), position == 3);
+                assert_eq!(error.source().is_some(), position == 4);
                 assert!(!error.to_string().is_empty());
             }
         }
     }
 
     mod error {
+        use crate::contracts::public::Error;
+        fn cases() -> [(Error, &'static str); 5] {
+            use crate::model::contract::{self, TestClass};
+            [
+                (
+                    Error::NotEntrypoint {
+                        qualified: "main".to_owned(),
+                    },
+                    "main is not an admitted binary entrypoint",
+                ),
+                (
+                    Error::MissingClass {
+                        qualified: "run".to_owned(),
+                        class: TestClass::Unit,
+                        prefix: "tests::run".to_owned(),
+                    },
+                    "run has no unit contract: no test lies below tests::run",
+                ),
+                (
+                    Error::EmptyPublicScope {
+                        qualified: "run".to_owned(),
+                        module: "root".to_owned(),
+                    },
+                    "run is private and its module root exposes no public contract",
+                ),
+                (
+                    Error::IgnoredRequired {
+                        qualified: "run".to_owned(),
+                        test: "tests::run::works".to_owned(),
+                    },
+                    "the required contract test tests::run::works of run is ignored and would not run",
+                ),
+                (
+                    Error::from(contract::Error::Empty {
+                        domain: "contract set",
+                    }),
+                    "the selected contract is invalid: contract set must not be empty",
+                ),
+            ]
+        }
+        mod fmt {
+            mod display {
+                mod fmt {
+                    #[test]
+                    fn renders_every_contract_refusal() {
+                        for (error, expected) in super::super::super::cases() {
+                            assert_eq!(error.to_string(), expected);
+                        }
+                    }
+                }
+            }
+        }
+        #[expect(
+            clippy::module_inception,
+            reason = "the canonical contract path includes the error module and Error trait"
+        )]
+        mod error {
+            #[expect(
+                clippy::module_inception,
+                reason = "the canonical contract path includes the Error trait"
+            )]
+            mod error {
+                mod source {
+                    use crate::contracts::public::Error;
+                    use core::error::Error as _;
+                    #[test]
+                    fn preserves_only_the_underlying_model_error() {
+                        for (error, _) in super::super::super::cases() {
+                            match &error {
+                                Error::Model { source } => assert_eq!(
+                                    error
+                                        .source()
+                                        .expect("the model source must remain")
+                                        .to_string(),
+                                    source.to_string()
+                                ),
+                                Error::NotEntrypoint { .. }
+                                | Error::MissingClass { .. }
+                                | Error::EmptyPublicScope { .. }
+                                | Error::IgnoredRequired { .. } => {
+                                    assert!(error.source().is_none());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         mod remedy {
             use crate::contracts::public::Error;
             use crate::model::contract::{self, TestClass};
@@ -421,6 +771,9 @@ mod tests {
             #[test]
             fn gives_every_refusal_its_exact_remedy() {
                 let errors = [
+                    Error::NotEntrypoint {
+                        qualified: "main".to_owned(),
+                    },
                     Error::MissingClass {
                         qualified: "model::run".to_owned(),
                         class: TestClass::Unit,
@@ -439,6 +792,7 @@ mod tests {
                     }),
                 ];
                 let expected = [
+                    "select an admitted standard binary entrypoint",
                     "add at least one test below the reported contract prefix",
                     concat!(
                         "prove the private function unreachable through every genuine production ",
@@ -893,6 +1247,24 @@ mod tests {
     reason = "generated values and fixed fixture identities must satisfy their constructors"
 )]
 mod proptests {
+    mod class_set {
+        use crate::contracts::public::tests::map_entrypoint::{inventory, target};
+        use crate::contracts::public::{Error, class_set, prefix_of};
+        use crate::model::contract::{TestClass, Unit};
+        use proptest::prelude::*;
+        proptest! {
+            #[test]
+            fn selects_only_usable_generated_unit_providers(own_package in any::<bool>(), ignored in any::<bool>(), property in any::<bool>()) {
+                let target = target();
+                let prefix = prefix_of::<Unit>(target.key()).expect("the prefix must project");
+                let inventory = inventory(if own_package { "beta" } else { "foreign" }, "test", property, ignored);
+                let result = class_set(target.key(), &[prefix], &inventory);
+                if !own_package { prop_assert!(matches!(result, Err(Error::MissingClass { class: TestClass::Unit, .. })), "foreign providers cannot satisfy a unit contract"); }
+                else if ignored { prop_assert!(matches!(result, Err(Error::IgnoredRequired { .. })), "ignored providers must refuse"); }
+                else { prop_assert_eq!(result.expect("the unit provider must map").count(), 1); }
+            }
+        }
+    }
     use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
     use crate::model::function::{
         CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier, ModulePath,
@@ -948,13 +1320,62 @@ mod proptests {
     }
 
     mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::contracts::public::Error;
+                    use proptest::prelude::*;
+                    proptest! {
+                        #[test]
+                        fn renders_generated_contract_failures(error in super::super::super::remedy::errors()) {
+                            let expected = match &error {
+                                Error::NotEntrypoint { qualified } => format!("{qualified} is not an admitted binary entrypoint"),
+                                Error::MissingClass { qualified, class, prefix } => format!("{qualified} has no {class} contract: no test lies below {prefix}"),
+                                Error::EmptyPublicScope { qualified, module } => format!("{qualified} is private and its module {module} exposes no public contract"),
+                                Error::IgnoredRequired { qualified, test } => format!("the required contract test {test} of {qualified} is ignored and would not run"),
+                                Error::Model { source } => format!("the selected contract is invalid: {source}"),
+                            };
+                            prop_assert_eq!(error.to_string(), expected);
+                        }
+                    }
+                }
+            }
+        }
+        #[expect(
+            clippy::module_inception,
+            reason = "canonical Error trait contract namespace"
+        )]
+        mod error {
+            #[expect(
+                clippy::module_inception,
+                reason = "canonical Error trait contract namespace"
+            )]
+            mod error {
+                mod source {
+                    use crate::contracts::public::Error;
+                    use core::error::Error as _;
+                    use proptest::prelude::*;
+                    proptest! {
+                        #[test]
+                        fn retains_generated_model_sources(error in super::super::super::remedy::errors()) {
+                            let expected = match &error {
+                                Error::Model { source } => Some(source.to_string()),
+                                Error::NotEntrypoint { .. } | Error::MissingClass { .. } | Error::EmptyPublicScope { .. } | Error::IgnoredRequired { .. } => None,
+                            };
+                            prop_assert_eq!(error.source().map(ToString::to_string), expected);
+                        }
+                    }
+                }
+            }
+        }
         mod remedy {
             use crate::contracts::public::Error;
             use crate::model::contract::{self, TestClass};
             use proptest::prelude::*;
 
-            fn errors() -> impl Strategy<Value = Error> {
+            pub(super) fn errors() -> impl Strategy<Value = Error> {
                 prop_oneof![
+                    any::<String>().prop_map(|qualified| Error::NotEntrypoint { qualified }),
                     (
                         any::<String>(),
                         prop_oneof![Just(TestClass::Unit), Just(TestClass::Property)],
@@ -987,6 +1408,7 @@ mod proptests {
 
             fn expected(error: &Error) -> &'static str {
                 match error {
+                    Error::NotEntrypoint { .. } => "select an admitted standard binary entrypoint",
                     Error::MissingClass { .. } => {
                         "add at least one test below the reported contract prefix"
                     }
@@ -1052,6 +1474,36 @@ mod proptests {
                     unit.strip_prefix("tests::"),
                     property.strip_prefix("proptests::")
                 );
+            }
+        }
+    }
+
+    mod map_entrypoint {
+        use crate::contracts::public::tests::map_entrypoint::{inventory, target};
+        use crate::contracts::public::{Error, map_entrypoint};
+        use crate::model::contract::{ContractSet, TestClass};
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn maps_generated_process_provider_states(
+                suffix in "[a-z]{1,8}", own_package in any::<bool>(),
+                integration in any::<bool>(), property in any::<bool>(), ignored in any::<bool>(),
+            ) {
+                let package = if own_package { "beta".to_owned() } else { format!("foreign_{suffix}") };
+                let kind = if integration { "test" } else { "bin" };
+                let result = map_entrypoint(&target(), &inventory(&package, kind, property, ignored));
+                if !own_package || !integration {
+                    prop_assert!(matches!(result, Err(Error::MissingClass { class: TestClass::Unit, .. })), "foreign providers leave units missing");
+                } else if ignored {
+                    prop_assert!(matches!(result, Err(Error::IgnoredRequired { .. })), "ignored units refuse");
+                } else if !property {
+                    prop_assert!(matches!(result, Err(Error::MissingClass { class: TestClass::Property, .. })), "properties are required");
+                } else {
+                    let contracts = result.expect("both classes must map");
+                    prop_assert_eq!(contracts.unit().count(), 1);
+                    prop_assert_eq!(contracts.property().map(ContractSet::count), Some(1));
+                }
             }
         }
     }

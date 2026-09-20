@@ -91,6 +91,11 @@ pub const MAX_PREDICATE_BYTES: usize = 512;
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
+    /// An entrypoint category was attached to a non-entrypoint identity.
+    InvalidEntrypoint {
+        /// The rejected function identity.
+        function: String,
+    },
     /// A value was empty where the domain requires content.
     Empty {
         /// The domain that requires content.
@@ -152,6 +157,9 @@ impl fmt::Display for Error {
                 f,
                 "a span starting at {start} with length {length} ends past the source carrier"
             ),
+            Self::InvalidEntrypoint { function } => {
+                write!(f, "{function} is not a root binary entrypoint")
+            }
             Self::NotActive { function, activity } => write!(
                 f,
                 "{function} is {} under the effective build configuration",
@@ -679,14 +687,16 @@ pub enum ExplicitInputs {
     Present,
 }
 
-/// Whether a function is part of its module's public contract surface
-/// or a private implementation detail (ARCHITECTURE Section 4.2).
+/// The contract surface through which a function is tested, including
+/// process contracts for standard binary entrypoints.
 #[expect(
     clippy::exhaustive_enums,
-    reason = "IDEA Section 3 splits functions into public contracts and private details: a third case must break every match"
+    reason = "every admitted contract surface requires explicit handling"
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Visibility {
+    /// A discovered standard binary entrypoint, verified through its process contract.
+    BinaryEntrypoint,
     /// The function is reachable as a public contract.
     PublicContract,
     /// The function is a private implementation detail, tested only
@@ -700,6 +710,7 @@ impl Visibility {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
+            Self::BinaryEntrypoint => "binary-entrypoint",
             Self::PublicContract => "public",
             Self::PrivateImplementation => "private",
         }
@@ -1044,6 +1055,17 @@ pub struct FunctionKey {
 }
 
 impl FunctionKey {
+    /// Whether this identity can name a standard binary entrypoint.
+    /// Source attributes must separately establish actual admission.
+    #[inline]
+    #[must_use]
+    pub fn has_entrypoint_shape(&self) -> bool {
+        self.target.kind == TargetKind::Binary
+            && self.module_path.is_root()
+            && self.owner == Owner::Free
+            && self.name.text() == "main"
+    }
+
     /// The function's kind, read from its owner.
     #[inline]
     #[must_use]
@@ -1128,6 +1150,11 @@ impl TargetFunction {
         explicit_inputs: ExplicitInputs,
         activity: &CfgActivity,
     ) -> Result<Self, Error> {
+        if visibility == Visibility::BinaryEntrypoint && !id.key.has_entrypoint_shape() {
+            return Err(Error::InvalidEntrypoint {
+                function: id.key.qualified(),
+            });
+        }
         match *activity {
             CfgActivity::Active => Ok(Self {
                 id,
@@ -1292,6 +1319,115 @@ mod tests {
     }
 
     /// A function key in the given module with the given owner.
+    pub(super) fn entrypoint_fixture_key(shape: (bool, bool, bool, bool)) -> FunctionKey {
+        let (binary, root, free, main) = shape;
+        let mut value = key(
+            if root { "" } else { "nested" },
+            if free {
+                Owner::Free
+            } else {
+                Owner::Inherent {
+                    type_path: type_path("ObjectId"),
+                }
+            },
+            if main { "main" } else { "helper" },
+        );
+        value.target.kind = if binary {
+            TargetKind::Binary
+        } else {
+            TargetKind::Library
+        };
+        value
+    }
+
+    mod function_key {
+        mod has_entrypoint_shape {
+            use super::super::entrypoint_fixture_key;
+            #[test]
+            fn requires_all_four_structural_conditions() {
+                for flags in [
+                    (true, true, true, true),
+                    (false, true, true, true),
+                    (true, false, true, true),
+                    (true, true, false, true),
+                    (true, true, true, false),
+                ] {
+                    let key = entrypoint_fixture_key(flags);
+                    assert_eq!(
+                        key.has_entrypoint_shape(),
+                        flags.0 && flags.1 && flags.2 && flags.3
+                    );
+                }
+            }
+        }
+    }
+
+    mod target_function {
+        mod new {
+            use super::super::{entrypoint_fixture_key, identity};
+            use crate::model::function::{
+                CfgActivity, Error, ExplicitInputs, PredicateEvidence, TargetFunction, Visibility,
+            };
+            #[test]
+            fn refuses_inactive_and_undecidable_entrypoints() {
+                let predicate = PredicateEvidence::new("cfg(custom)").expect("predicate evidence");
+                for activity in [
+                    CfgActivity::Inactive {
+                        predicate: predicate.clone(),
+                    },
+                    CfgActivity::Unsupported { predicate },
+                ] {
+                    let key = entrypoint_fixture_key((true, true, true, true));
+                    let qualified = key.qualified();
+                    assert_eq!(
+                        TargetFunction::new(
+                            identity(key),
+                            Visibility::BinaryEntrypoint,
+                            ExplicitInputs::None,
+                            &activity
+                        ),
+                        Err(Error::NotActive {
+                            function: qualified,
+                            activity
+                        })
+                    );
+                }
+            }
+
+            #[test]
+            fn validates_the_entrypoint_identity() {
+                for flags in [
+                    (true, true, true, true),
+                    (false, true, true, true),
+                    (true, false, true, true),
+                    (true, true, false, true),
+                    (true, true, true, false),
+                ] {
+                    let key = entrypoint_fixture_key(flags);
+                    let qualified = key.qualified();
+                    let result = TargetFunction::new(
+                        identity(key),
+                        Visibility::BinaryEntrypoint,
+                        ExplicitInputs::None,
+                        &CfgActivity::Active,
+                    );
+                    if flags.0 && flags.1 && flags.2 && flags.3 {
+                        let target = result.expect("a genuine shape must admit");
+                        assert_eq!(target.visibility(), Visibility::BinaryEntrypoint);
+                        assert_eq!(target.explicit_inputs(), ExplicitInputs::None);
+                    } else {
+                        assert_eq!(
+                            result,
+                            Err(Error::InvalidEntrypoint {
+                                function: qualified
+                            })
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn key(module: &str, owner: Owner, name: &str) -> FunctionKey {
         FunctionKey {
             target: cargo_target(),
@@ -1302,7 +1438,7 @@ mod tests {
     }
 
     /// A function identity for the given key.
-    fn identity(key: FunctionKey) -> FunctionId {
+    pub(super) fn identity(key: FunctionKey) -> FunctionId {
         FunctionId {
             key,
             file: RepositoryPath::parse("src/lib.rs").expect("the fixture path must parse"),
@@ -1343,79 +1479,97 @@ mod tests {
     }
 
     /// The `Error` rendering contract.
-    mod error_display {
-        use super::inactive;
-        use crate::model::function::Error;
+    mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
 
-        #[test]
-        fn renders_an_empty_value() {
-            assert_eq!(
-                Error::Empty {
-                    domain: "identifier",
-                }
-                .to_string(),
-                "identifier must not be empty"
-            );
-        }
+                    use crate::model::function::Error;
+                    use crate::model::function::tests::inactive;
 
-        #[test]
-        fn renders_a_value_above_its_bound() {
-            assert_eq!(
-                Error::TooLong {
-                    domain: "type path depth",
-                    limit: 32,
-                    length: 33,
-                }
-                .to_string(),
-                "type path depth is 33, above the limit of 32"
-            );
-        }
+                    #[test]
+                    fn renders_an_empty_value() {
+                        assert_eq!(
+                            Error::Empty {
+                                domain: "identifier",
+                            }
+                            .to_string(),
+                            "identifier must not be empty"
+                        );
+                    }
 
-        #[test]
-        fn renders_a_value_outside_its_grammar() {
-            assert_eq!(
-                Error::Malformed {
-                    domain: "identifier",
-                    detail: "an identifier does not start with a digit".to_owned(),
-                }
-                .to_string(),
-                "identifier is malformed: an identifier does not start with a digit"
-            );
-        }
+                    #[test]
+                    fn renders_a_value_above_its_bound() {
+                        assert_eq!(
+                            Error::TooLong {
+                                domain: "type path depth",
+                                limit: 32,
+                                length: 33,
+                            }
+                            .to_string(),
+                            "type path depth is 33, above the limit of 32"
+                        );
+                    }
 
-        #[test]
-        fn renders_a_span_past_the_source_carrier() {
-            assert_eq!(
-                Error::SpanOverflow {
-                    start: u32::MAX,
-                    length: 2,
-                }
-                .to_string(),
-                "a span starting at 4294967295 with length 2 ends past the source carrier"
-            );
-        }
+                    #[test]
+                    fn renders_a_value_outside_its_grammar() {
+                        assert_eq!(
+                            Error::Malformed {
+                                domain: "identifier",
+                                detail: "an identifier does not start with a digit".to_owned(),
+                            }
+                            .to_string(),
+                            "identifier is malformed: an identifier does not start with a digit"
+                        );
+                    }
 
-        #[test]
-        fn renders_a_function_that_is_not_compiled() {
-            assert_eq!(
-                Error::NotActive {
-                    function: "crate::probe".to_owned(),
-                    activity: inactive(),
-                }
-                .to_string(),
-                "crate::probe is inactive under the effective build configuration"
-            );
-        }
+                    #[test]
+                    fn renders_a_span_past_the_source_carrier() {
+                        assert_eq!(
+                            Error::SpanOverflow {
+                                start: u32::MAX,
+                                length: 2,
+                            }
+                            .to_string(),
+                            "a span starting at 4294967295 with length 2 ends past the source carrier"
+                        );
+                    }
 
-        #[test]
-        fn renders_two_targets_that_share_one_identity() {
-            assert_eq!(
-                Error::IdentityConflict {
-                    function: "crate::probe".to_owned(),
+                    #[test]
+                    fn renders_an_invalid_binary_entrypoint() {
+                        assert_eq!(
+                            Error::InvalidEntrypoint {
+                                function: "nested::main".to_owned()
+                            }
+                            .to_string(),
+                            "nested::main is not a root binary entrypoint"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_a_function_that_is_not_compiled() {
+                        assert_eq!(
+                            Error::NotActive {
+                                function: "crate::probe".to_owned(),
+                                activity: inactive(),
+                            }
+                            .to_string(),
+                            "crate::probe is inactive under the effective build configuration"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_two_targets_that_share_one_identity() {
+                        assert_eq!(
+                            Error::IdentityConflict {
+                                function: "crate::probe".to_owned(),
+                            }
+                            .to_string(),
+                            "two targets named crate::probe occupy different source"
+                        );
+                    }
                 }
-                .to_string(),
-                "two targets named crate::probe occupy different source"
-            );
+            }
         }
     }
 
@@ -2108,19 +2262,23 @@ mod tests {
     }
 
     /// The `Visibility::name` contract.
-    mod visibility_name {
-        use crate::model::function::Visibility;
+    mod visibility {
+        mod name {
 
-        #[test]
-        fn names_every_visibility() {
-            assert_eq!(
-                [
-                    Visibility::PublicContract,
-                    Visibility::PrivateImplementation
-                ]
-                .map(Visibility::name),
-                ["public", "private"]
-            );
+            use crate::model::function::Visibility;
+
+            #[test]
+            fn names_every_visibility() {
+                assert_eq!(
+                    [
+                        Visibility::BinaryEntrypoint,
+                        Visibility::PublicContract,
+                        Visibility::PrivateImplementation
+                    ]
+                    .map(Visibility::name),
+                    ["binary-entrypoint", "public", "private"]
+                );
+            }
         }
     }
 
@@ -2648,6 +2806,87 @@ mod tests {
     reason = "generated fixtures fail by panicking; the harness reports the message"
 )]
 mod proptests {
+    mod visibility {
+        mod name {
+            use crate::model::function::Visibility;
+            use proptest::prelude::*;
+            proptest! {
+                #[test]
+                fn names_every_generated_contract_surface((surface, expected) in prop_oneof![Just((Visibility::BinaryEntrypoint, "binary-entrypoint")), Just((Visibility::PublicContract, "public")), Just((Visibility::PrivateImplementation, "private"))]) {
+                    prop_assert_eq!(surface.name(), expected);
+                }
+            }
+        }
+    }
+    mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::function::{CfgActivity, Error};
+                    use proptest::prelude::*;
+                    proptest! {
+                        #[test]
+                        fn retains_generated_identity_error_details(text in any::<String>(), size in any::<usize>(), limit in any::<usize>(), start in any::<u32>(), length in any::<u32>()) {
+                            prop_assume!(size != limit);
+                            let cases = [
+                                (Error::InvalidEntrypoint { function: text.clone() }, format!("{text} is not a root binary entrypoint")),
+                                (Error::Empty { domain: "identifier" }, "identifier must not be empty".to_owned()),
+                                (Error::TooLong { domain: "identifier", limit, length: size }, format!("identifier is {size}, above the limit of {limit}")),
+                                (Error::Malformed { domain: "identifier", detail: text.clone() }, format!("identifier is malformed: {text}")),
+                                (Error::SpanOverflow { start, length }, format!("a span starting at {start} with length {length} ends past the source carrier")),
+                                (Error::NotActive { function: text.clone(), activity: CfgActivity::Active }, format!("{text} is active under the effective build configuration")),
+                                (Error::IdentityConflict { function: text.clone() }, format!("two targets named {text} occupy different source")),
+                            ];
+                            for (error, expected) in cases { prop_assert_eq!(error.to_string(), expected); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    mod target_function {
+        mod new {
+            use crate::model::function::tests::{entrypoint_fixture_key, identity};
+            use crate::model::function::{
+                CfgActivity, Error, ExplicitInputs, PredicateEvidence, TargetFunction, Visibility,
+            };
+            use proptest::prelude::*;
+            proptest! {
+                #[test]
+                fn validates_generated_entrypoint_admission(binary in any::<bool>(), root in any::<bool>(), free in any::<bool>(), main in any::<bool>(), active in any::<bool>(), inputs in any::<bool>()) {
+                    let key = entrypoint_fixture_key((binary,root,free,main));
+                    let qualified = key.qualified();
+                    let activity = if active { CfgActivity::Active } else { CfgActivity::Inactive { predicate: PredicateEvidence::new("cfg(any())").expect("predicate evidence") } };
+                    let explicit = if inputs { ExplicitInputs::Present } else { ExplicitInputs::None };
+                    let result = TargetFunction::new(identity(key), Visibility::BinaryEntrypoint, explicit, &activity);
+                    if !(binary && root && free && main) {
+                        prop_assert_eq!(result, Err(Error::InvalidEntrypoint { function: qualified }));
+                    } else if !active {
+                        prop_assert_eq!(result, Err(Error::NotActive { function: qualified, activity }));
+                    } else {
+                        let target = result.expect("valid active entrypoint");
+                        prop_assert_eq!(target.visibility(), Visibility::BinaryEntrypoint);
+                        prop_assert_eq!(target.explicit_inputs(), explicit);
+                    }
+                }
+            }
+        }
+    }
+
+    mod function_key {
+        mod has_entrypoint_shape {
+            use crate::model::function::tests::entrypoint_fixture_key;
+            use proptest::prelude::*;
+            proptest! {
+                #[test]
+                fn checks_generated_identity_combinations(binary in any::<bool>(), root in any::<bool>(), free in any::<bool>(), main in any::<bool>()) {
+                    let key = entrypoint_fixture_key((binary,root,free,main));
+                    prop_assert_eq!(key.has_entrypoint_shape(), binary && root && free && main);
+                }
+            }
+        }
+    }
+
     use crate::model::function::MAX_TRAIT_ARGUMENTS;
     use proptest::{collection, prelude::*};
 

@@ -201,15 +201,15 @@ After command-line parsing succeeds, standard output is reserved for JSONL.
 Human progress, summaries, skipped-construct diagnostics, and refusal details
 go to standard error.
 
-This release emits JSONL schema version `11`. The schema number, event names,
+This release emits JSONL schema version `12`. The schema number, event names,
 field meanings, and exit-status table are compatibility surface. Consumers
 must inspect `schema_version` and reject any version they do not implement;
 they must not guess that a newer document preserves an older meaning. Schema
-V11 has two document shapes: planned reports contain `task_observation` events
+V12 has two document shapes: planned reports contain `task_observation` events
 followed by `run_summary`, while a source-proven refusal before planning emits
 one `invocation_failure` event.
 
-Every planned V11 event retains V5's `cargo_execution_inputs`: independent
+Every planned V12 event retains V5's `cargo_execution_inputs`: independent
 non-secret fingerprints for the complete captured Cargo configuration graph,
 selected workspace lock state and bytes, and inherited child environment after
 the mandatory scrub policy. Those identities contribute to `run_id`. Raw
@@ -221,7 +221,7 @@ followed by one canonical `run_summary`. A setup refusal that has no child
 observation uses `refused`; it does not fabricate empty output. A later report-
 collection refusal preserves the exact task outcomes already collected.
 
-Every V11 planned-task failure states what was checked and found, embeds its
+Every V12 planned-task failure states what was checked and found, embeds its
 structured function identity and exact contract classes, retains the relevant
 exact tool table, and gives the next useful corrective action. If a child
 reached the process boundary, `command` retains its program and argument
@@ -240,14 +240,14 @@ only after a successful exact-path tree listing proves absence. Completed
 cargo-mutants initial, global, and target listings retain their exact bounded
 artifact through exit, parse, and selection-projection refusals.
 
-Every planned V11 event also carries one normalized `selection` object. Its
+Every planned V12 event also carries one normalized `selection` object. Its
 closed kind is `change`, `functions`, or `changed-functions`; a Git selector
 retains its original spelling and normalized meaning, while every distinct
 function query retains its exact active current target and final `selected` or
 `outside-change` disposition. Query spelling does not change `run_id` after it
 resolves to the same structured target and disposition.
 
-The V11 summary retains V4's execution, postflight, cleanup, and termination
+The V12 summary retains V4's execution, postflight, cleanup, and termination
 independently. Execution or report collection can be refused while postflight
 still records stable or refused inputs; cleanup can be removed, retained, or
 unverified without erasing either earlier result. Combined failures remain
@@ -256,7 +256,7 @@ with internal status.
 
 An empty successful production selection emits only an explicit summary saying
 that no function verification ran. A source-proven refusal before a plan exists
-emits one schema-V11 `invocation_failure` instead: it has no fabricated run ID,
+emits one schema-V12 `invocation_failure` instead: it has no fabricated run ID,
 task, outcome, or verdict. It names the exact pre-plan stage; when a child
 completed before a later refusal, it also retains the exact request and bounded
 child result. Metadata, workspace, compiler, exact-tool, and inventory
@@ -286,7 +286,13 @@ while V11 retains its ordered arguments in run identity, selection, task and
 target identity, failure detail, and contract prefixes. V1 through V9
 compatibility renderers project proven candidate absence onto the prior
 `passed` task with a blank observation and explicit empty mutation evidence.
-Production emits only V11; consumers that implement only older versions must
+Schema V12 adds `binary-entrypoint` to the contract visibility vocabulary.
+A standard root binary `main` requires both unit and property process contracts
+from integration-test binaries with the same package and target name. Its
+parameter-free Rust signature does not remove the property-contract requirement.
+V1 through V11 refuse reports containing such targets before emitting events.
+
+Production emits only V12; consumers that implement only older versions must
 reject it.
 
 Every non-colliding schema-sensitive identity, task, and contract-scope set is

@@ -58,7 +58,7 @@ use crate::model::contract::{
     LegacyContractPrefixWidening as ContractPrefixWidening, Property, Unit,
 };
 use crate::model::digest::{Digest, Encoder};
-use crate::model::function::{FunctionKey, Owner, TargetFunction, TraitPath};
+use crate::model::function::{FunctionKey, Owner, TargetFunction, TraitPath, Visibility};
 use crate::model::mutation::MutationCandidate;
 use crate::model::repository::{AbsolutePath, Error as RepositoryError, RepositorySnapshot};
 use crate::model::selector::{Selector, SelectorKind};
@@ -163,6 +163,11 @@ impl fmt::Display for LegacyContractPrefixWidening {
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
+    /// An older schema cannot express a process contract.
+    LegacyBinaryEntrypoint {
+        /// The requested incompatible schema.
+        schema_version: SchemaVersion,
+    },
     /// The JSON document could not be composed.
     Json {
         /// The underlying composition failure.
@@ -274,6 +279,10 @@ impl fmt::Display for Error {
     )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::LegacyBinaryEntrypoint { schema_version } => write!(
+                f,
+                "evidence schema {schema_version} cannot represent binary-entrypoint contracts"
+            ),
             Self::Json { source } => write!(f, "evidence could not be composed: {source}"),
             Self::UnsupportedSchemaVersion { version } => write!(
                 f,
@@ -317,7 +326,8 @@ impl error::Error for Error {
         match self {
             Self::Json { source } => Some(source),
             Self::ArtifactPath { source } => Some(source),
-            Self::UnsupportedSchemaVersion { .. }
+            Self::LegacyBinaryEntrypoint { .. }
+            | Self::UnsupportedSchemaVersion { .. }
             | Self::IntegerOutOfRange { .. }
             | Self::LegacyTaskIdentityCollision { .. }
             | Self::LegacyContractPrefixWidening { .. } => None,
@@ -367,11 +377,13 @@ pub enum SchemaVersion {
     V10,
     /// Retains supported generic trait arguments in structured owner identity.
     V11,
+    /// Adds standard binary-entrypoint process contracts.
+    V12,
 }
 
 impl SchemaVersion {
     /// The version this build emits.
-    pub const CURRENT: Self = Self::V11;
+    pub const CURRENT: Self = Self::V12;
 
     /// The version number carried on the wire.
     #[inline]
@@ -389,6 +401,7 @@ impl SchemaVersion {
             Self::V9 => 9,
             Self::V10 => 10,
             Self::V11 => 11,
+            Self::V12 => 12,
         }
     }
 
@@ -414,6 +427,7 @@ impl SchemaVersion {
             "9" => Ok(Self::V9),
             "10" => Ok(Self::V10),
             "11" => Ok(Self::V11),
+            "12" => Ok(Self::V12),
             unsupported => Err(Error::UnsupportedSchemaVersion {
                 version: unsupported.to_owned(),
             }),
@@ -2500,6 +2514,20 @@ impl Run {
     /// Every outcome in one injective selected-schema task order.
     fn wire_outcomes(&self) -> Result<Vec<&TaskOutcome>, Error> {
         let mut outcomes = self.summary.outcomes().collect::<Vec<_>>();
+        if self.schema_version < SchemaVersion::V12
+            && (outcomes
+                .iter()
+                .any(|outcome| outcome.task.target().visibility() == Visibility::BinaryEntrypoint)
+                || self
+                    .selection
+                    .functions_slice()
+                    .iter()
+                    .any(|function| function.target.visibility() == Visibility::BinaryEntrypoint))
+        {
+            return Err(Error::LegacyBinaryEntrypoint {
+                schema_version: self.schema_version,
+            });
+        }
         outcomes.sort_by_key(|outcome| wire_task_key(self.schema_version, &outcome.task));
         for (first, second) in outcomes.iter().zip(outcomes.iter().skip(1)) {
             if let Some(collision) =
@@ -2753,7 +2781,8 @@ impl Run {
             | SchemaVersion::V8
             | SchemaVersion::V9
             | SchemaVersion::V10
-            | SchemaVersion::V11 => {
+            | SchemaVersion::V11
+            | SchemaVersion::V12 => {
                 entries.push((
                     KnownKey::Execution.into(),
                     run_execution(&self.finalization.execution),
@@ -4670,6 +4699,7 @@ mod tests {
             match error {
                 Error::LegacyTaskIdentityCollision { collision } => Ok(collision),
                 other @ (Error::Json { .. }
+                | Error::LegacyBinaryEntrypoint { .. }
                 | Error::UnsupportedSchemaVersion { .. }
                 | Error::IntegerOutOfRange { .. }
                 | Error::ArtifactPath { .. }
@@ -5874,10 +5904,10 @@ mod tests {
 
         #[test]
         fn an_unsupported_version_has_no_source() {
-            let error = SchemaVersion::parse("12").expect_err("version twelve is unsupported");
+            let error = SchemaVersion::parse("13").expect_err("version thirteen is unsupported");
             assert_eq!(
                 error.to_string(),
-                "evidence schema version \"12\" is not supported by this build"
+                "evidence schema version \"13\" is not supported by this build"
             );
             assert!(error.source().is_none());
         }
@@ -5988,10 +6018,17 @@ mod tests {
                         );
                         assert_eq!(
                             Error::UnsupportedSchemaVersion {
-                                version: "12".to_owned(),
+                                version: "13".to_owned(),
                             }
                             .to_string(),
-                            "evidence schema version \"12\" is not supported by this build"
+                            "evidence schema version \"13\" is not supported by this build"
+                        );
+                        assert_eq!(
+                            Error::LegacyBinaryEntrypoint {
+                                schema_version: SchemaVersion::V11
+                            }
+                            .to_string(),
+                            "evidence schema 11 cannot represent binary-entrypoint contracts"
                         );
                         assert_eq!(
                             Error::IntegerOutOfRange {
@@ -6083,7 +6120,7 @@ mod tests {
                                 },
                             },
                             Error::UnsupportedSchemaVersion {
-                                version: "12".to_owned(),
+                                version: "13".to_owned(),
                             },
                             Error::IntegerOutOfRange {
                                 domain: "generated function count",
@@ -6181,9 +6218,9 @@ mod tests {
             #[test]
             fn fails_closed_on_a_newer_version() {
                 assert_eq!(
-                    SchemaVersion::parse("12"),
+                    SchemaVersion::parse("13"),
                     Err(Error::UnsupportedSchemaVersion {
-                        version: "12".to_owned()
+                        version: "13".to_owned()
                     })
                 );
             }
@@ -6237,11 +6274,12 @@ mod tests {
                     SchemaVersion::V9,
                     SchemaVersion::V10,
                     SchemaVersion::V11,
+                    SchemaVersion::V12,
                 ];
 
                 let numbers = versions.map(SchemaVersion::number);
 
-                assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+                assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
             }
         }
     }
@@ -6398,7 +6436,7 @@ mod tests {
                 .collect::<Vec<_>>();
 
             assert_eq!(selections, [rendered(RunSelection::functions(&selected))]);
-            assert_eq!(run.schema_version(), SchemaVersion::V11);
+            assert_eq!(run.schema_version(), SchemaVersion::V12);
         }
 
         #[test]
@@ -7525,7 +7563,7 @@ mod tests {
                  \"total_bytes\":3,\"truncated\":false}},\"kind\":\"started_and_reaped\",\
                  \"written_bytes\":3}},\"jobs\":4,\"mode\":\"mutation\",\"phase\":\
                  \"pre_plan\",\"retained_artifacts\":[\"/tmp/a\",\"/tmp/z\"],\
-                 \"schema_version\":11,\"selection\":{\"kind\":\"change\",\
+                 \"schema_version\":12,\"selection\":{\"kind\":\"change\",\
                  \"queries\":[],\"selector\":\"HEAD\"},\"termination\":\
                  \"interrupted\",\"verbose\":true}\n"
             );
@@ -8451,6 +8489,136 @@ mod tests {
                 UncoveredItem, UncoveredItems, Withheld,
             };
             use core::num::{NonZeroU8, NonZeroU32, NonZeroUsize};
+
+            /// A process contract whose evidence requires schema V12.
+            fn binary_entrypoint_run() -> Run {
+                use crate::model::function::SourceRange;
+                use crate::model::function::{
+                    CfgActivity, ExplicitInputs, FunctionId, ModulePath, TargetFunction,
+                    TargetKind, Visibility,
+                };
+
+                let mut function = key("main");
+                function.target.kind = TargetKind::Binary;
+                function.module_path = ModulePath::parse("").expect("the root module must parse");
+                let target = TargetFunction::new(
+                    FunctionId {
+                        key: function.clone(),
+                        file: RepositoryPath::parse("src/main.rs")
+                            .expect("the binary path must parse"),
+                        span: SourceRange::new(0, 32).expect("the binary span must build"),
+                    },
+                    Visibility::BinaryEntrypoint,
+                    ExplicitInputs::None,
+                    &CfgActivity::Active,
+                )
+                .expect("a standard main must be admitted");
+                let task = Task::new(
+                    target,
+                    TaskScope::TestUnitAndProperty {
+                        unit: contracts::<Unit>(&function),
+                        property: contracts::<Property>(&function),
+                    },
+                )
+                .expect("both process contracts must compose");
+                Run::new(
+                    Selector::parse("HEAD~1..HEAD").expect("the selector must parse"),
+                    options(),
+                    RunSummary::from_outcomes(
+                        snapshot('a'),
+                        Mode::Test,
+                        vec![TaskOutcome {
+                            task,
+                            state: super::super::passed(),
+                        }],
+                    )
+                    .expect("the process outcome must record"),
+                )
+            }
+
+            #[test]
+            fn refuses_binary_entrypoints_in_every_older_schema() {
+                use core::ops::Range;
+                let versions: Range<u64> = 1..12;
+                for number in versions {
+                    let schema_version = SchemaVersion::parse(&number.to_string())
+                        .expect("the legacy schema must parse");
+                    let run = binary_entrypoint_run().with_schema_version_for_test(schema_version);
+                    assert_eq!(
+                        run.events(),
+                        Err(Error::LegacyBinaryEntrypoint { schema_version })
+                    );
+                    assert_eq!(
+                        run.render(),
+                        Err(Error::LegacyBinaryEntrypoint { schema_version })
+                    );
+                }
+            }
+
+            #[test]
+            fn refuses_selection_only_entrypoints_in_legacy_schemas() {
+                use crate::discover::current::FunctionDisposition;
+                use crate::evidence::{RunSelection, SelectionFunction};
+                use core::ops::Range;
+
+                let fixture = binary_entrypoint_run();
+                let target = fixture
+                    .summary
+                    .outcomes()
+                    .next()
+                    .expect("the fixture has one outcome")
+                    .task
+                    .target()
+                    .clone();
+                let selection = RunSelection::ChangedFunctions {
+                    selector: Selector::parse("HEAD~1..HEAD").expect("the selector must parse"),
+                    functions: vec![SelectionFunction {
+                        query: "main".to_owned(),
+                        target,
+                        disposition: FunctionDisposition::OutsideChange,
+                    }],
+                };
+                let versions: Range<u64> = 1..12;
+                for number in versions {
+                    let schema_version = SchemaVersion::parse(&number.to_string())
+                        .expect("the legacy schema must parse");
+                    let run = Run::selected(
+                        selection.clone(),
+                        options(),
+                        RunSummary::from_outcomes(snapshot('a'), Mode::Test, Vec::new())
+                            .expect("an empty outcome set must compose"),
+                    )
+                    .with_schema_version_for_test(schema_version);
+                    assert_eq!(
+                        run.events(),
+                        Err(Error::LegacyBinaryEntrypoint { schema_version })
+                    );
+                    assert_eq!(
+                        run.render(),
+                        Err(Error::LegacyBinaryEntrypoint { schema_version })
+                    );
+                }
+                let current = Run::selected(
+                    selection,
+                    options(),
+                    RunSummary::from_outcomes(snapshot('a'), Mode::Test, Vec::new())
+                        .expect("an empty outcome set must compose"),
+                );
+                let rendered = current
+                    .render()
+                    .expect("V12 must retain the excluded entrypoint");
+                assert!(rendered.contains("\"visibility\":\"binary-entrypoint\""));
+                assert!(rendered.contains("outside-change"));
+            }
+
+            #[test]
+            fn retains_binary_entrypoint_meaning_in_v12() {
+                let rendered = binary_entrypoint_run()
+                    .render()
+                    .expect("V12 must represent process contracts");
+                assert!(rendered.contains("\"schema_version\":12"));
+                assert!(rendered.contains("\"visibility\":\"binary-entrypoint\""));
+            }
 
             /// Canonical JSON for the source-level union boundary.
             const CLAIM_JSON: &str = "{\"boundary\":\"task-target-owned-source-span\",\
@@ -10265,6 +10433,7 @@ mod proptests {
             match error {
                 Error::LegacyTaskIdentityCollision { collision } => Ok(collision),
                 other @ (Error::Json { .. }
+                | Error::LegacyBinaryEntrypoint { .. }
                 | Error::UnsupportedSchemaVersion { .. }
                 | Error::IntegerOutOfRange { .. }
                 | Error::ArtifactPath { .. }
@@ -11434,6 +11603,7 @@ mod proptests {
             const VERSION_9: u64 = 9;
             const VERSION_10: u64 = 10;
             const VERSION_11: u64 = 11;
+            const VERSION_12: u64 = 12;
 
             proptest! {
                 #[test]
@@ -11450,6 +11620,7 @@ mod proptests {
                         Just((SchemaVersion::V9, VERSION_9)),
                         Just((SchemaVersion::V10, VERSION_10)),
                         Just((SchemaVersion::V11, VERSION_11)),
+                        Just((SchemaVersion::V12, VERSION_12)),
                     ],
                 ) {
                     prop_assert_eq!(version.number(), number);
@@ -11476,6 +11647,7 @@ mod proptests {
                         Just(("9", SchemaVersion::V9)),
                         Just(("10", SchemaVersion::V10)),
                         Just(("11", SchemaVersion::V11)),
+                        Just(("12", SchemaVersion::V12)),
                     ],
                 ) {
                     prop_assert_eq!(SchemaVersion::parse(wire), Ok(expected));
@@ -11485,7 +11657,7 @@ mod proptests {
                 fn rejects_every_generated_unsupported_wire_number(wire in "[0-9a-z.]{0,8}") {
                     prop_assume!(!matches!(
                         wire.as_str(),
-                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11"
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12"
                     ));
                     let expected = Error::UnsupportedSchemaVersion {
                         version: wire.clone(),

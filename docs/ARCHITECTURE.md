@@ -881,7 +881,7 @@ and mutation remain exclusive user-selected modes with distinct claims.
 
 ### 11.1. JSONL
 
-Every planned stdout line is a self-contained schema-V11 object with at least:
+Every planned stdout line is a self-contained schema-V12 object with at least:
 
 - `schema_version`;
 - `event`;
@@ -939,7 +939,13 @@ project such an owner to the base trait path they historically carried; V11
 retains the ordered generic type-path arguments. The versioned projection is
 shared by run identity, normalized selection, task and target displays, nested
 failure and refusal evidence, structured owner detail, and contract prefixes.
-Production emits only V11. Canonical identity, task, and contract-scope sets
+Schema V12 adds the `binary-entrypoint` contract visibility for admitted
+standard root binary entrypoints. Both unit and property contracts are required
+from integration-test binaries of the same package and target name, even when
+the Rust signature has no explicit parameters. V1 through V11 refuse planned
+reports containing binary-entrypoint targets before composing any event.
+
+Production emits only V12. Canonical identity, task, and contract-scope sets
 are ordered after this versioned projection. Before a legacy document is
 composed, the renderer proves that the projection is injective over the
 current task set. Two distinct current tasks that project to one legacy task
@@ -985,7 +991,7 @@ Execution, report-collection, postflight, and cleanup failures are additive.
 No later phase rewrites an earlier result or replaces already collected task
 outcomes. A retained cleanup state names only a revalidated invocation root;
 an unverified state carries a path-free failure. Before planning, bounded
-source proof instead emits one schema-V11 `invocation_failure` without a
+source proof instead emits one schema-V12 `invocation_failure` without a
 fabricated run ID, task, outcome, or verdict. It records the exact pre-plan
 stage. When a completed child is the source for a later parse or projection
 refusal, it retains both the exact request and bounded child result. This rule

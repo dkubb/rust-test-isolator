@@ -44,6 +44,7 @@ use core::error;
 use core::fmt;
 use core::ops::Range;
 use proc_macro2::Span;
+use syn::punctuated::Punctuated;
 use syn::spanned::Spanned as _;
 use syn::{
     GenericArgument, ImplItem, Item, ItemImpl, ItemMod, Meta, PathArguments, Type, Visibility,
@@ -234,6 +235,37 @@ pub fn attributes_gate(
     Ok(combined)
 }
 
+/// Refuses ordinary-main admission when an effective attribute can suppress it.
+fn permits_standard_entrypoint(meta: &Meta, configuration: &Configuration) -> Result<bool, Error> {
+    if meta.path().is_ident("no_main") {
+        return Ok(false);
+    }
+    if !meta.path().is_ident("cfg_attr") {
+        return Ok(true);
+    }
+    let Meta::List(list) = meta else {
+        return Err(config::Error::Predicate {
+            detail: "cfg_attr requires a predicate and at least one attribute".to_owned(),
+        }
+        .into());
+    };
+    let parts = list
+        .parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)
+        .map_err(|source| config::Error::Syntax {
+            message: source.to_string(),
+        })?;
+    let mut attributes = parts.iter();
+    let predicate = attributes.next().ok_or_else(|| config::Error::Predicate {
+        detail: "cfg_attr requires a predicate and at least one attribute".to_owned(),
+    })?;
+    if config::evaluate(predicate, configuration)? == Activity::Inactive {
+        return Ok(true);
+    }
+    attributes.try_fold(true, |admitted, attribute| {
+        permits_standard_entrypoint(attribute, configuration).map(|permitted| admitted && permitted)
+    })
+}
+
 /// Whether one item's own visibility qualifier exposes it beyond the
 /// module that declares it.
 ///
@@ -395,6 +427,8 @@ pub enum Entry {
 pub struct Index {
     /// Every classified range in source order of discovery.
     entries: Vec<Entry>,
+    /// Whether effective inner attributes permit a standard Rust entrypoint.
+    standard_entrypoint: bool,
 }
 
 impl Index {
@@ -417,6 +451,10 @@ impl Index {
                 description: "inner attribute".to_owned(),
             });
         }
+        let standard_entrypoint = file.attrs.iter().try_fold(true, |admitted, attribute| {
+            permits_standard_entrypoint(&attribute.meta, configuration)
+                .map(|permitted| admitted && permitted)
+        })?;
         walk_items(
             &file.items,
             &[],
@@ -425,7 +463,17 @@ impl Index {
             configuration,
             &mut entries,
         )?;
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            standard_entrypoint,
+        })
+    }
+
+    /// Whether inner attributes permit a standard Rust entrypoint.
+    #[inline]
+    #[must_use]
+    pub const fn standard_entrypoint(&self) -> bool {
+        self.standard_entrypoint
     }
 
     /// Every classified range in discovery order.
@@ -905,6 +953,27 @@ mod tests {
     use crate::source::config::Configuration;
     use fixture_harness::source::Assembly;
 
+    mod permits_standard_entrypoint {
+        use super::unix_configuration;
+        use crate::source::index::Index;
+
+        #[test]
+        fn refuses_malformed_entrypoint_conditions() {
+            for attribute in [
+                "cfg_attr",
+                "cfg_attr()",
+                "cfg_attr(=)",
+                "cfg_attr(not(), no_main)",
+            ] {
+                let source = format!("#![{attribute}]\nfn main() {{}}\n");
+                assert!(
+                    Index::parse(&source, &unix_configuration()).is_err(),
+                    "{attribute}"
+                );
+            }
+        }
+    }
+
     /// A validated unix-like evaluation set with one enabled feature.
     fn unix_configuration() -> Configuration {
         Configuration::new(
@@ -972,6 +1041,29 @@ mod tests {
     }
 
     mod index {
+        mod standard_entrypoint {
+            use crate::source::config::Configuration;
+            use crate::source::index::Index;
+
+            #[test]
+            fn distinguishes_effective_entrypoint_suppression() {
+                let configuration = Configuration::new(&[], &[], &[]).expect("valid configuration");
+                for (attribute, expected) in [
+                    ("", true),
+                    ("#![no_main]", false),
+                    ("#![cfg_attr(all(), no_main)]", false),
+                    ("#![cfg_attr(any(), no_main)]", true),
+                    ("#![cfg_attr(custom, no_main)]", false),
+                    ("#![cfg_attr(all(), allow(dead_code))]", true),
+                ] {
+                    let index =
+                        Index::parse(&format!("{attribute}\nfn main() {{}}"), &configuration)
+                            .expect("valid source must index");
+                    assert_eq!(index.standard_entrypoint(), expected, "{attribute}");
+                }
+            }
+        }
+
         mod parse {
             use super::super::super::{
                 Activity, Entry, Error, ExplicitInputs, MAX_TRAIT_ARGUMENTS, Owner,
@@ -2192,6 +2284,24 @@ mod tests {
 )]
 mod proptests {
     mod index {
+        mod standard_entrypoint {
+            use crate::source::config::Configuration;
+            use crate::source::index::Index;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn follows_generated_conditional_suppression(enabled in any::<bool>(), suppress in any::<bool>()) {
+                    let predicate = if enabled { "all()" } else { "any()" };
+                    let attribute = if suppress { "no_main" } else { "allow(dead_code)" };
+                    let source = format!("#![cfg_attr({predicate}, {attribute})]\nfn main() {{}}");
+                    let configuration = Configuration::new(&[], &[], &[]).expect("valid configuration");
+                    let index = Index::parse(&source, &configuration).expect("valid source must index");
+                    prop_assert_eq!(index.standard_entrypoint(), !(enabled && suppress));
+                }
+            }
+        }
+
         mod parse {
             use crate::model::function::{MAX_TRAIT_ARGUMENTS, TraitPath};
             use crate::source::config::{self, Configuration};
