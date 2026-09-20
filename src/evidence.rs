@@ -50,7 +50,9 @@
 pub mod json;
 
 use crate::cli::Mode;
-use crate::discover::current::{FunctionDisposition, FunctionSelection};
+use crate::discover::current::{
+    ExcludedFunction, ExclusionReason, FunctionDisposition, FunctionSelection,
+};
 use crate::evidence::json::{Key, KnownKey, Object, Value};
 use crate::failure::FailureClass;
 use crate::model::contract::{
@@ -58,7 +60,9 @@ use crate::model::contract::{
     LegacyContractPrefixWidening as ContractPrefixWidening, Property, Unit,
 };
 use crate::model::digest::{Digest, Encoder};
-use crate::model::function::{FunctionKey, Owner, TargetFunction, TraitPath};
+use crate::model::function::{
+    CfgActivity, FunctionId, FunctionKey, Owner, TargetFunction, TraitPath, Visibility,
+};
 use crate::model::mutation::MutationCandidate;
 use crate::model::repository::{AbsolutePath, Error as RepositoryError, RepositorySnapshot};
 use crate::model::selector::{Selector, SelectorKind};
@@ -163,6 +167,11 @@ impl fmt::Display for LegacyContractPrefixWidening {
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
+    /// An older schema cannot express a process contract.
+    LegacyBinaryEntrypoint {
+        /// The requested incompatible schema.
+        schema_version: SchemaVersion,
+    },
     /// The JSON document could not be composed.
     Json {
         /// The underlying composition failure.
@@ -274,6 +283,10 @@ impl fmt::Display for Error {
     )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::LegacyBinaryEntrypoint { schema_version } => write!(
+                f,
+                "evidence schema {schema_version} cannot represent binary-entrypoint contracts"
+            ),
             Self::Json { source } => write!(f, "evidence could not be composed: {source}"),
             Self::UnsupportedSchemaVersion { version } => write!(
                 f,
@@ -317,7 +330,8 @@ impl error::Error for Error {
         match self {
             Self::Json { source } => Some(source),
             Self::ArtifactPath { source } => Some(source),
-            Self::UnsupportedSchemaVersion { .. }
+            Self::LegacyBinaryEntrypoint { .. }
+            | Self::UnsupportedSchemaVersion { .. }
             | Self::IntegerOutOfRange { .. }
             | Self::LegacyTaskIdentityCollision { .. }
             | Self::LegacyContractPrefixWidening { .. } => None,
@@ -367,11 +381,15 @@ pub enum SchemaVersion {
     V10,
     /// Retains supported generic trait arguments in structured owner identity.
     V11,
+    /// Adds exhaustive current-function selection and inventory evidence.
+    V12,
+    /// Adds standard binary-entrypoint process contracts.
+    V13,
 }
 
 impl SchemaVersion {
     /// The version this build emits.
-    pub const CURRENT: Self = Self::V11;
+    pub const CURRENT: Self = Self::V13;
 
     /// The version number carried on the wire.
     #[inline]
@@ -389,6 +407,8 @@ impl SchemaVersion {
             Self::V9 => 9,
             Self::V10 => 10,
             Self::V11 => 11,
+            Self::V12 => 12,
+            Self::V13 => 13,
         }
     }
 
@@ -414,6 +434,8 @@ impl SchemaVersion {
             "9" => Ok(Self::V9),
             "10" => Ok(Self::V10),
             "11" => Ok(Self::V11),
+            "12" => Ok(Self::V12),
+            "13" => Ok(Self::V13),
             unsupported => Err(Error::UnsupportedSchemaVersion {
                 version: unsupported.to_owned(),
             }),
@@ -1701,6 +1723,8 @@ pub struct InvocationFailure {
     selector: Option<String>,
     /// The caller's exact unnormalized function-query inputs.
     functions: Vec<String>,
+    /// Whether the caller requested exhaustive current-function selection.
+    all_functions: bool,
     /// The requested verification mode.
     mode: Mode,
     /// The requested outer job bound.
@@ -1719,13 +1743,7 @@ impl InvocationFailure {
     /// Constructs one exact taskless failure at the pipeline boundary.
     #[inline]
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "frozen schema fixtures use the selector-only constructor"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn new(
         selector: &str,
         mode: Mode,
@@ -1738,6 +1756,7 @@ impl InvocationFailure {
         Self::new_selection(
             Some(selector),
             &[],
+            false,
             mode,
             jobs,
             fail_fast,
@@ -1757,6 +1776,7 @@ impl InvocationFailure {
     pub(crate) fn new_selection(
         selector: Option<&str>,
         functions: &[String],
+        all_functions: bool,
         mode: Mode,
         jobs: JobLimit,
         fail_fast: bool,
@@ -1768,6 +1788,7 @@ impl InvocationFailure {
             schema_version: SchemaVersion::CURRENT,
             selector: selector.map(str::to_owned),
             functions: functions.to_vec(),
+            all_functions,
             mode,
             jobs,
             fail_fast,
@@ -1822,7 +1843,15 @@ impl InvocationFailure {
     #[inline]
     pub fn event(&self) -> Result<Event, Error> {
         let cause = self.failure.cause();
-        let selection = if self.schema_version >= SchemaVersion::V9 {
+        let selection = if self.schema_version >= SchemaVersion::V13 && self.all_functions {
+            (
+                KnownKey::Selection.into(),
+                Value::Object(Object::from_known(vec![(
+                    KnownKey::Kind.into(),
+                    Value::Text("all-functions".to_owned()),
+                )])),
+            )
+        } else if self.schema_version >= SchemaVersion::V9 {
             let kind = match (self.selector.is_some(), self.functions.is_empty()) {
                 (true, true) => "change",
                 (false, false) => "functions",
@@ -1941,6 +1970,14 @@ pub(crate) struct SelectionFunction {
 /// One normalized invocation target selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RunSelection {
+    /// Every active supported current production function plus exact inactive
+    /// exclusions.
+    AllFunctions {
+        /// Active functions in canonical structured-identity order.
+        selected: Vec<TargetFunction>,
+        /// Inactive definitions in canonical identity and source order.
+        excluded: Vec<ExcludedFunction>,
+    },
     /// One normalized Git change with no function filter.
     Change {
         /// The exact validated selector.
@@ -1993,6 +2030,7 @@ impl RunSelection {
     #[must_use]
     pub(crate) const fn name(&self) -> &'static str {
         match self {
+            Self::AllFunctions { .. } => "all-functions",
             Self::Change { .. } => "change",
             Self::Functions { .. } => "functions",
             Self::ChangedFunctions { .. } => "changed-functions",
@@ -2005,7 +2043,7 @@ impl RunSelection {
     pub(crate) const fn selector(&self) -> Option<&Selector> {
         match self {
             Self::Change { selector } | Self::ChangedFunctions { selector, .. } => Some(selector),
-            Self::Functions { .. } => None,
+            Self::AllFunctions { .. } | Self::Functions { .. } => None,
         }
     }
 
@@ -2015,7 +2053,7 @@ impl RunSelection {
     fn functions_slice(&self) -> &[SelectionFunction] {
         match self {
             Self::Functions { functions } | Self::ChangedFunctions { functions, .. } => functions,
-            Self::Change { .. } => &[],
+            Self::AllFunctions { .. } | Self::Change { .. } => &[],
         }
     }
 
@@ -2024,6 +2062,7 @@ impl RunSelection {
     #[must_use]
     pub(crate) const fn function_count(&self) -> usize {
         match self {
+            Self::AllFunctions { selected, .. } => selected.len(),
             Self::Functions { functions } | Self::ChangedFunctions { functions, .. } => {
                 functions.len()
             }
@@ -2040,19 +2079,55 @@ impl RunSelection {
                 encoder.field("");
             }
         }
-        let normalized = self
-            .functions_slice()
-            .iter()
-            .map(|function| {
-                (
-                    wire_function_key(schema_version, function.target.key()),
-                    function.disposition,
-                )
-            })
-            .collect::<BTreeSet<_>>();
-        for (key, disposition) in normalized {
-            encode_function_key(encoder, schema_version, &key);
-            encoder.field(disposition.name());
+        match self {
+            Self::AllFunctions { selected, excluded } => {
+                for target in selected {
+                    encode_function_key(
+                        encoder,
+                        schema_version,
+                        &wire_function_key(schema_version, target.key()),
+                    );
+                    encoder.field("selected");
+                }
+                for exclusion in excluded {
+                    let function = &exclusion.function;
+                    encode_function_key(
+                        encoder,
+                        schema_version,
+                        &wire_function_key(schema_version, &function.id.key),
+                    );
+                    encoder.field("excluded");
+                    encoder.field(match exclusion.reason {
+                        ExclusionReason::NonDefaultWorkspaceMember => {
+                            "non-default-workspace-member"
+                        }
+                        ExclusionReason::InactiveConfiguration => "cfg-inactive",
+                    });
+                    encoder.field(&function.id.file.to_string());
+                    encoder.field(&function.id.span.start().to_string());
+                    encoder.field(&function.id.span.end().to_string());
+                    if let CfgActivity::Inactive { predicate } = &function.activity {
+                        encoder.field(predicate.text());
+                    }
+                    encoder.field("");
+                }
+            }
+            Self::Change { .. } | Self::Functions { .. } | Self::ChangedFunctions { .. } => {
+                let normalized = self
+                    .functions_slice()
+                    .iter()
+                    .map(|function| {
+                        (
+                            wire_function_key(schema_version, function.target.key()),
+                            function.disposition,
+                        )
+                    })
+                    .collect::<BTreeSet<_>>();
+                for (key, disposition) in normalized {
+                    encode_function_key(encoder, schema_version, &key);
+                    encoder.field(disposition.name());
+                }
+            }
         }
         encoder.field("");
     }
@@ -2500,6 +2575,20 @@ impl Run {
     /// Every outcome in one injective selected-schema task order.
     fn wire_outcomes(&self) -> Result<Vec<&TaskOutcome>, Error> {
         let mut outcomes = self.summary.outcomes().collect::<Vec<_>>();
+        if self.schema_version < SchemaVersion::V12
+            && (outcomes
+                .iter()
+                .any(|outcome| outcome.task.target().visibility() == Visibility::BinaryEntrypoint)
+                || self
+                    .selection
+                    .functions_slice()
+                    .iter()
+                    .any(|function| function.target.visibility() == Visibility::BinaryEntrypoint))
+        {
+            return Err(Error::LegacyBinaryEntrypoint {
+                schema_version: self.schema_version,
+            });
+        }
         outcomes.sort_by_key(|outcome| wire_task_key(self.schema_version, &outcome.task));
         for (first, second) in outcomes.iter().zip(outcomes.iter().skip(1)) {
             if let Some(collision) =
@@ -2753,7 +2842,9 @@ impl Run {
             | SchemaVersion::V8
             | SchemaVersion::V9
             | SchemaVersion::V10
-            | SchemaVersion::V11 => {
+            | SchemaVersion::V11
+            | SchemaVersion::V12
+            | SchemaVersion::V13 => {
                 entries.push((
                     KnownKey::Execution.into(),
                     run_execution(&self.finalization.execution),
@@ -3488,7 +3579,15 @@ fn cargo_execution_inputs(snapshot: &RepositorySnapshot) -> Value {
 
 /// One target function's structured evidence.
 fn target_detail(schema_version: SchemaVersion, target: &TargetFunction) -> Value {
-    let identity = target.id();
+    function_detail(schema_version, target.id(), target.visibility())
+}
+
+/// One inventoried function definition's structured evidence.
+fn function_detail(
+    schema_version: SchemaVersion,
+    identity: &FunctionId,
+    visibility: Visibility,
+) -> Value {
     let mut entries = vec![
         (
             KnownKey::Package.into(),
@@ -3512,7 +3611,7 @@ fn target_detail(schema_version: SchemaVersion, target: &TargetFunction) -> Valu
         ),
         (
             KnownKey::Visibility.into(),
-            Value::Text(target.visibility().name().to_owned()),
+            Value::Text(visibility.name().to_owned()),
         ),
         (
             KnownKey::File.into(),
@@ -3544,12 +3643,21 @@ fn target_detail(schema_version: SchemaVersion, target: &TargetFunction) -> Valu
 
 /// The closed schema-V9-and-later target-selection object.
 fn selection_value(schema_version: SchemaVersion, selection: &RunSelection) -> Value {
-    let mut entries = vec![
-        (
-            KnownKey::Kind.into(),
-            Value::Text(selection.name().to_owned()),
-        ),
-        (
+    let mut entries = vec![(
+        KnownKey::Kind.into(),
+        Value::Text(selection.name().to_owned()),
+    )];
+    match selection {
+        RunSelection::AllFunctions { selected, excluded } => {
+            entries.extend(all_function_selection_fields(
+                schema_version,
+                selected,
+                excluded,
+            ));
+        }
+        RunSelection::Change { .. }
+        | RunSelection::Functions { .. }
+        | RunSelection::ChangedFunctions { .. } => entries.push((
             KnownKey::Queries.into(),
             Value::Array(
                 selection
@@ -3573,8 +3681,8 @@ fn selection_value(schema_version: SchemaVersion, selection: &RunSelection) -> V
                     })
                     .collect(),
             ),
-        ),
-    ];
+        )),
+    }
     if let Some(selector) = selection.selector() {
         let mut normalized = vec![(
             KnownKey::Kind.into(),
@@ -3598,6 +3706,72 @@ fn selection_value(schema_version: SchemaVersion, selection: &RunSelection) -> V
         ));
     }
     Value::Object(Object::from_known(entries))
+}
+
+/// The exhaustive selected and excluded function arrays.
+fn all_function_selection_fields(
+    schema_version: SchemaVersion,
+    selected: &[TargetFunction],
+    exclusions: &[ExcludedFunction],
+) -> [(Key, Value); 2] {
+    let functions = Value::Array(
+        selected
+            .iter()
+            .map(|target| {
+                Value::Object(Object::from_known(vec![
+                    (
+                        KnownKey::Disposition.into(),
+                        Value::Text("selected".to_owned()),
+                    ),
+                    (
+                        KnownKey::Target.into(),
+                        target_detail(schema_version, target),
+                    ),
+                ]))
+            })
+            .collect(),
+    );
+    let excluded_values = Value::Array(
+        exclusions
+            .iter()
+            .map(|exclusion| {
+                let function = &exclusion.function;
+                let mut fields = vec![
+                    (
+                        KnownKey::Disposition.into(),
+                        Value::Text("excluded".to_owned()),
+                    ),
+                    (
+                        KnownKey::Reason.into(),
+                        Value::Text(
+                            match exclusion.reason {
+                                ExclusionReason::NonDefaultWorkspaceMember => {
+                                    "non-default-workspace-member"
+                                }
+                                ExclusionReason::InactiveConfiguration => "cfg-inactive",
+                            }
+                            .to_owned(),
+                        ),
+                    ),
+                    (
+                        KnownKey::Target.into(),
+                        function_detail(schema_version, &function.id, function.visibility),
+                    ),
+                ];
+                if let CfgActivity::Inactive { predicate } = &function.activity {
+                    fields.push((
+                        KnownKey::Predicate.into(),
+                        Value::Text(predicate.text().to_owned()),
+                    ));
+                }
+                Value::Object(Object::from_known(fields))
+            })
+            .collect(),
+    );
+    [
+        (KnownKey::Functions.into(), functions),
+        (KnownKey::Exclusions.into(), excluded_values),
+    ]
 }
 
 /// One function owner's closed structured evidence.
@@ -4670,6 +4844,7 @@ mod tests {
             match error {
                 Error::LegacyTaskIdentityCollision { collision } => Ok(collision),
                 other @ (Error::Json { .. }
+                | Error::LegacyBinaryEntrypoint { .. }
                 | Error::UnsupportedSchemaVersion { .. }
                 | Error::IntegerOutOfRange { .. }
                 | Error::ArtifactPath { .. }
@@ -5874,10 +6049,10 @@ mod tests {
 
         #[test]
         fn an_unsupported_version_has_no_source() {
-            let error = SchemaVersion::parse("12").expect_err("version twelve is unsupported");
+            let error = SchemaVersion::parse("14").expect_err("version fourteen is unsupported");
             assert_eq!(
                 error.to_string(),
-                "evidence schema version \"12\" is not supported by this build"
+                "evidence schema version \"14\" is not supported by this build"
             );
             assert!(error.source().is_none());
         }
@@ -5988,10 +6163,17 @@ mod tests {
                         );
                         assert_eq!(
                             Error::UnsupportedSchemaVersion {
-                                version: "12".to_owned(),
+                                version: "14".to_owned(),
                             }
                             .to_string(),
-                            "evidence schema version \"12\" is not supported by this build"
+                            "evidence schema version \"14\" is not supported by this build"
+                        );
+                        assert_eq!(
+                            Error::LegacyBinaryEntrypoint {
+                                schema_version: SchemaVersion::V11
+                            }
+                            .to_string(),
+                            "evidence schema 11 cannot represent binary-entrypoint contracts"
                         );
                         assert_eq!(
                             Error::IntegerOutOfRange {
@@ -6083,7 +6265,7 @@ mod tests {
                                 },
                             },
                             Error::UnsupportedSchemaVersion {
-                                version: "12".to_owned(),
+                                version: "14".to_owned(),
                             },
                             Error::IntegerOutOfRange {
                                 domain: "generated function count",
@@ -6173,6 +6355,16 @@ mod tests {
             }
 
             #[test]
+            fn accepts_the_exhaustive_inventory_version() {
+                assert_eq!(SchemaVersion::parse("12"), Ok(SchemaVersion::V12));
+            }
+
+            #[test]
+            fn accepts_the_binary_entrypoint_version() {
+                assert_eq!(SchemaVersion::parse("13"), Ok(SchemaVersion::V13));
+            }
+
+            #[test]
             fn the_current_version_round_trips_through_its_rendering() {
                 let rendered = SchemaVersion::CURRENT.to_string();
                 assert_eq!(SchemaVersion::parse(&rendered), Ok(SchemaVersion::CURRENT));
@@ -6181,9 +6373,9 @@ mod tests {
             #[test]
             fn fails_closed_on_a_newer_version() {
                 assert_eq!(
-                    SchemaVersion::parse("12"),
+                    SchemaVersion::parse("14"),
                     Err(Error::UnsupportedSchemaVersion {
-                        version: "12".to_owned()
+                        version: "14".to_owned()
                     })
                 );
             }
@@ -6237,11 +6429,129 @@ mod tests {
                     SchemaVersion::V9,
                     SchemaVersion::V10,
                     SchemaVersion::V11,
+                    SchemaVersion::V12,
+                    SchemaVersion::V13,
                 ];
 
                 let numbers = versions.map(SchemaVersion::number);
 
-                assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+                assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+            }
+        }
+    }
+
+    mod invocation_failure {
+        use crate::evidence::{InvocationFailure, PlanlessFailure, PlanlessStage};
+        use crate::failure::FailureClass;
+        use crate::model::task::JobLimit;
+        use core::num::NonZeroUsize;
+
+        fn failure(all_functions: bool) -> InvocationFailure {
+            InvocationFailure::new_selection(
+                None,
+                &[],
+                all_functions,
+                super::Mode::Test,
+                JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                false,
+                false,
+                PlanlessFailure::refusal(
+                    PlanlessStage::Discovery,
+                    FailureClass::Contract,
+                    "inventory refused",
+                ),
+                Vec::new(),
+            )
+        }
+
+        mod new_selection {
+            #[test]
+            fn retains_the_complete_raw_target_request() {
+                let evidence = super::failure(true);
+
+                assert!(evidence.selector.is_none());
+                assert!(evidence.functions.is_empty());
+                assert!(evidence.all_functions);
+                assert_eq!(evidence.mode, super::super::Mode::Test);
+            }
+        }
+
+        mod event {
+            #[test]
+            fn composes_the_exact_exhaustive_taskless_selection() {
+                let event = super::failure(true)
+                    .event()
+                    .expect("the exhaustive taskless event must compose")
+                    .render();
+
+                assert!(event.contains("\"selection\":{\"kind\":\"all-functions\"}"));
+                assert!(!event.contains("\"queries\""));
+            }
+        }
+    }
+
+    mod run_selection {
+        mod name {
+            use crate::evidence::RunSelection;
+            use crate::model::selector::Selector;
+
+            #[test]
+            fn names_every_closed_selection_shape() {
+                let names = [
+                    RunSelection::AllFunctions {
+                        selected: Vec::new(),
+                        excluded: Vec::new(),
+                    }
+                    .name(),
+                    RunSelection::change(Selector::parse("HEAD").expect("the selector must parse"))
+                        .name(),
+                    RunSelection::Functions {
+                        functions: Vec::new(),
+                    }
+                    .name(),
+                    RunSelection::ChangedFunctions {
+                        selector: Selector::parse("HEAD").expect("the selector must parse"),
+                        functions: Vec::new(),
+                    }
+                    .name(),
+                ];
+
+                assert_eq!(
+                    names,
+                    ["all-functions", "change", "functions", "changed-functions"]
+                );
+            }
+        }
+
+        mod selector {
+            use crate::evidence::RunSelection;
+            use crate::model::selector::Selector;
+
+            #[test]
+            fn exposes_only_change_bearing_selectors() {
+                let change =
+                    RunSelection::change(Selector::parse("HEAD").expect("the selector must parse"));
+                let all = RunSelection::AllFunctions {
+                    selected: Vec::new(),
+                    excluded: Vec::new(),
+                };
+
+                assert_eq!(change.selector().map(Selector::original), Some("HEAD"));
+                assert!(all.selector().is_none());
+            }
+        }
+
+        mod function_count {
+            use crate::evidence::RunSelection;
+
+            #[test]
+            fn counts_selected_exhaustive_functions() {
+                let selection = RunSelection::AllFunctions {
+                    selected: vec![super::super::target("alpha"), super::super::target("beta")],
+                    excluded: Vec::new(),
+                };
+
+                assert_eq!(selection.function_count(), 2);
             }
         }
     }
@@ -6251,15 +6561,21 @@ mod tests {
         use super::super::coverage_claim;
         use super::{
             FunctionDisposition, Mode, Run, RunOptions, function_selection, inherent_owner,
-            options, snapshot, task_with_owner, trait_owner,
+            options, snapshot, target, task_with_owner, trait_owner,
         };
-        use crate::discover::current::FunctionSelection;
+        use crate::discover::current::{
+            AllFunctionSelection, ExcludedFunction, ExclusionReason, FunctionSelection,
+        };
+        use crate::discover::spans::IndexedFunction;
         use crate::discover::targets::Discovery;
         use crate::evidence::json::{Key, KnownKey, Value};
         use crate::evidence::{RunId, RunSelection, SchemaVersion};
         use crate::failure::FailureClass;
         use crate::model::digest::Digest;
-        use crate::model::function::{Owner, TargetFunction, TargetSet, TraitPath, TypePath};
+        use crate::model::function::{
+            CfgActivity, ExplicitInputs, Owner, PredicateEvidence, TargetFunction, TargetSet,
+            TraitPath, TypePath, Visibility,
+        };
         use crate::model::selection::FunctionQuery;
         use crate::model::selector::Selector;
         use crate::model::task::{
@@ -6298,6 +6614,117 @@ mod tests {
         /// Renders the current closed selection object from one summary event.
         fn rendered(selection: RunSelection) -> String {
             rendered_at(SchemaVersion::CURRENT, selection)
+        }
+
+        #[test]
+        fn renders_exhaustive_current_inventory_without_fabricating_queries() {
+            let selected = vec![target("alpha"), target("beta")];
+            let discovery = Discovery::from_current(
+                TargetSet::new(selected.clone()).expect("the fixture targets must build"),
+                Vec::new(),
+            );
+            let all = AllFunctionSelection::for_test(discovery, selected, Vec::new());
+
+            let rendered = rendered(RunSelection::AllFunctions {
+                selected: all.selected,
+                excluded: all.excluded,
+            });
+            let value: serde_json::Value =
+                serde_json::from_str(&rendered).expect("the inventory must parse");
+
+            assert_eq!(
+                value.pointer("/kind").and_then(serde_json::Value::as_str),
+                Some("all-functions")
+            );
+            assert_eq!(
+                value
+                    .pointer("/functions")
+                    .and_then(serde_json::Value::as_array)
+                    .map(Vec::len),
+                Some(2)
+            );
+            assert_eq!(
+                value
+                    .pointer("/exclusions")
+                    .and_then(serde_json::Value::as_array)
+                    .map(Vec::len),
+                Some(0)
+            );
+            assert!(value.get("queries").is_none());
+        }
+
+        #[test]
+        fn renders_exact_inactive_and_non_default_exclusions() {
+            let active = target("active");
+            let inactive_target = target("inactive");
+            let helper_target = target("helper");
+            let inactive = IndexedFunction {
+                id: inactive_target.id().clone(),
+                visibility: Visibility::PrivateImplementation,
+                activity: CfgActivity::Inactive {
+                    predicate: PredicateEvidence::new("#[cfg(windows)]")
+                        .expect("the predicate must build"),
+                },
+                span: 0..32,
+                line: 1,
+                explicit_inputs: ExplicitInputs::Present,
+            };
+            let helper = IndexedFunction {
+                id: helper_target.id().clone(),
+                visibility: Visibility::PublicContract,
+                activity: CfgActivity::Active,
+                span: 0..32,
+                line: 1,
+                explicit_inputs: ExplicitInputs::Present,
+            };
+            let discovery = Discovery::from_current(
+                TargetSet::new(vec![active.clone()]).expect("the target must build"),
+                Vec::new(),
+            );
+            let all = AllFunctionSelection::for_test(
+                discovery,
+                vec![active],
+                vec![
+                    ExcludedFunction::for_test(inactive, ExclusionReason::InactiveConfiguration),
+                    ExcludedFunction::for_test(helper, ExclusionReason::NonDefaultWorkspaceMember),
+                ],
+            );
+
+            let rendered = rendered(RunSelection::AllFunctions {
+                selected: all.selected,
+                excluded: all.excluded,
+            });
+            let value: serde_json::Value =
+                serde_json::from_str(&rendered).expect("the inventory must parse");
+            let exclusions = value
+                .pointer("/exclusions")
+                .and_then(serde_json::Value::as_array)
+                .expect("the exclusions must exist");
+
+            assert_eq!(exclusions.len(), 2);
+            let inactive_exclusion = exclusions
+                .first()
+                .expect("the inactive exclusion must exist");
+            let helper_exclusion = exclusions.get(1).expect("the helper exclusion must exist");
+            assert_eq!(
+                inactive_exclusion
+                    .pointer("/reason")
+                    .and_then(serde_json::Value::as_str),
+                Some("cfg-inactive")
+            );
+            assert_eq!(
+                inactive_exclusion
+                    .pointer("/predicate")
+                    .and_then(serde_json::Value::as_str),
+                Some("#[cfg(windows)]")
+            );
+            assert_eq!(
+                helper_exclusion
+                    .pointer("/reason")
+                    .and_then(serde_json::Value::as_str),
+                Some("non-default-workspace-member")
+            );
+            assert!(helper_exclusion.get("predicate").is_none());
         }
 
         #[test]
@@ -6398,7 +6825,7 @@ mod tests {
                 .collect::<Vec<_>>();
 
             assert_eq!(selections, [rendered(RunSelection::functions(&selected))]);
-            assert_eq!(run.schema_version(), SchemaVersion::V11);
+            assert_eq!(run.schema_version(), SchemaVersion::V13);
         }
 
         #[test]
@@ -7525,7 +7952,7 @@ mod tests {
                  \"total_bytes\":3,\"truncated\":false}},\"kind\":\"started_and_reaped\",\
                  \"written_bytes\":3}},\"jobs\":4,\"mode\":\"mutation\",\"phase\":\
                  \"pre_plan\",\"retained_artifacts\":[\"/tmp/a\",\"/tmp/z\"],\
-                 \"schema_version\":11,\"selection\":{\"kind\":\"change\",\
+                 \"schema_version\":13,\"selection\":{\"kind\":\"change\",\
                  \"queries\":[],\"selector\":\"HEAD\"},\"termination\":\
                  \"interrupted\",\"verbose\":true}\n"
             );
@@ -7560,6 +7987,7 @@ mod tests {
             let changed = InvocationFailure::new_selection(
                 Some("HEAD"),
                 &[query],
+                false,
                 Mode::Coverage,
                 jobs,
                 false,
@@ -7572,6 +8000,7 @@ mod tests {
             let missing = InvocationFailure::new_selection(
                 None,
                 &[],
+                false,
                 Mode::Test,
                 jobs,
                 false,
@@ -7586,6 +8015,30 @@ mod tests {
                 "\"selection\":{\"kind\":\"changed-functions\",\"queries\":[\"pipeline::run\"],\"selector\":\"HEAD\"}"
             ));
             assert!(missing.contains("\"selection\":{\"kind\":\"missing\",\"queries\":[]}"));
+        }
+
+        #[test]
+        fn preserves_an_all_functions_request_before_planning_without_fabricated_queries() {
+            let evidence = InvocationFailure::new_selection(
+                None,
+                &[],
+                true,
+                Mode::Test,
+                JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                true,
+                false,
+                PlanlessFailure::refusal(
+                    PlanlessStage::Discovery,
+                    FailureClass::Contract,
+                    "inventory refused",
+                ),
+                Vec::new(),
+            )
+            .render()
+            .expect("the exhaustive taskless request must render");
+
+            assert!(evidence.contains("\"selection\":{\"kind\":\"all-functions\"}"));
+            assert!(!evidence.contains("\"queries\""));
         }
 
         #[test]
@@ -8451,6 +8904,137 @@ mod tests {
                 UncoveredItem, UncoveredItems, Withheld,
             };
             use core::num::{NonZeroU8, NonZeroU32, NonZeroUsize};
+
+            /// A process contract whose evidence requires schema V12.
+            fn binary_entrypoint_run() -> Run {
+                use crate::model::function::SourceRange;
+                use crate::model::function::{
+                    CfgActivity, ExplicitInputs, FunctionId, ModulePath, TargetFunction,
+                    TargetKind, Visibility,
+                };
+
+                let mut function = key("main");
+                function.target.kind = TargetKind::Binary;
+                function.module_path = ModulePath::parse("").expect("the root module must parse");
+                let target = TargetFunction::new(
+                    FunctionId {
+                        key: function.clone(),
+                        file: RepositoryPath::parse("src/main.rs")
+                            .expect("the binary path must parse"),
+                        span: SourceRange::new(0, 32).expect("the binary span must build"),
+                    },
+                    Visibility::BinaryEntrypoint,
+                    ExplicitInputs::None,
+                    &CfgActivity::Active,
+                )
+                .expect("a standard main must be admitted");
+                let task = Task::new(
+                    target,
+                    TaskScope::TestUnitAndProperty {
+                        unit: contracts::<Unit>(&function),
+                        property: contracts::<Property>(&function),
+                    },
+                )
+                .expect("both process contracts must compose");
+                Run::new(
+                    Selector::parse("HEAD~1..HEAD").expect("the selector must parse"),
+                    options(),
+                    RunSummary::from_outcomes(
+                        snapshot('a'),
+                        Mode::Test,
+                        vec![TaskOutcome {
+                            task,
+                            state: super::super::passed(),
+                        }],
+                    )
+                    .expect("the process outcome must record"),
+                )
+            }
+
+            #[test]
+            fn refuses_binary_entrypoints_in_every_older_schema() {
+                use core::ops::Range;
+                let versions: Range<u64> = 1..12;
+                for number in versions {
+                    let schema_version = SchemaVersion::parse(&number.to_string())
+                        .expect("the legacy schema must parse");
+                    let run = binary_entrypoint_run().with_schema_version_for_test(schema_version);
+                    assert_eq!(
+                        run.events(),
+                        Err(Error::LegacyBinaryEntrypoint { schema_version })
+                    );
+                    assert_eq!(
+                        run.render(),
+                        Err(Error::LegacyBinaryEntrypoint { schema_version })
+                    );
+                }
+            }
+
+            #[test]
+            fn refuses_selection_only_entrypoints_in_legacy_schemas() {
+                use crate::discover::current::FunctionDisposition;
+                use crate::evidence::{RunSelection, SelectionFunction};
+                use core::ops::Range;
+
+                let fixture = binary_entrypoint_run();
+                let target = fixture
+                    .summary
+                    .outcomes()
+                    .next()
+                    .expect("the fixture has one outcome")
+                    .task
+                    .target()
+                    .clone();
+                let selection = RunSelection::ChangedFunctions {
+                    selector: Selector::parse("HEAD~1..HEAD").expect("the selector must parse"),
+                    functions: vec![SelectionFunction {
+                        query: "main".to_owned(),
+                        target,
+                        disposition: FunctionDisposition::OutsideChange,
+                    }],
+                };
+                let versions: Range<u64> = 1..12;
+                for number in versions {
+                    let schema_version = SchemaVersion::parse(&number.to_string())
+                        .expect("the legacy schema must parse");
+                    let run = Run::selected(
+                        selection.clone(),
+                        options(),
+                        RunSummary::from_outcomes(snapshot('a'), Mode::Test, Vec::new())
+                            .expect("an empty outcome set must compose"),
+                    )
+                    .with_schema_version_for_test(schema_version);
+                    assert_eq!(
+                        run.events(),
+                        Err(Error::LegacyBinaryEntrypoint { schema_version })
+                    );
+                    assert_eq!(
+                        run.render(),
+                        Err(Error::LegacyBinaryEntrypoint { schema_version })
+                    );
+                }
+                let current = Run::selected(
+                    selection,
+                    options(),
+                    RunSummary::from_outcomes(snapshot('a'), Mode::Test, Vec::new())
+                        .expect("an empty outcome set must compose"),
+                );
+                let rendered = current
+                    .render()
+                    .expect("the current schema must retain the excluded entrypoint");
+                assert!(rendered.contains("\"visibility\":\"binary-entrypoint\""));
+                assert!(rendered.contains("outside-change"));
+            }
+
+            #[test]
+            fn retains_binary_entrypoint_meaning_from_v12() {
+                let rendered = binary_entrypoint_run()
+                    .with_schema_version_for_test(SchemaVersion::V12)
+                    .render()
+                    .expect("V12 must represent process contracts");
+                assert!(rendered.contains("\"schema_version\":12"));
+                assert!(rendered.contains("\"visibility\":\"binary-entrypoint\""));
+            }
 
             /// Canonical JSON for the source-level union boundary.
             const CLAIM_JSON: &str = "{\"boundary\":\"task-target-owned-source-span\",\
@@ -10265,6 +10849,7 @@ mod proptests {
             match error {
                 Error::LegacyTaskIdentityCollision { collision } => Ok(collision),
                 other @ (Error::Json { .. }
+                | Error::LegacyBinaryEntrypoint { .. }
                 | Error::UnsupportedSchemaVersion { .. }
                 | Error::IntegerOutOfRange { .. }
                 | Error::ArtifactPath { .. }
@@ -10532,6 +11117,157 @@ mod proptests {
                 ];
                 for failure in failures {
                     prop_assert!(rendered(failure).contains(&detail_fragment));
+                }
+            }
+        }
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "generated taskless evidence uses fixed values that must remain valid"
+    )]
+    mod invocation_failure {
+        use crate::cli::Mode;
+        use crate::evidence::{InvocationFailure, PlanlessFailure, PlanlessStage};
+        use crate::failure::FailureClass;
+        use crate::model::task::JobLimit;
+        use core::num::NonZeroUsize;
+        use proptest::prelude::*;
+
+        fn failure(all_functions: bool, detail: &str) -> InvocationFailure {
+            InvocationFailure::new_selection(
+                None,
+                &[],
+                all_functions,
+                Mode::Test,
+                JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                false,
+                false,
+                PlanlessFailure::refusal(PlanlessStage::Discovery, FailureClass::Contract, detail),
+                Vec::new(),
+            )
+        }
+
+        mod new_selection {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn retains_each_generated_exhaustive_flag(all_functions in any::<bool>()) {
+                    let evidence = super::failure(all_functions, "inventory refused");
+
+                    prop_assert_eq!(evidence.all_functions, all_functions);
+                    prop_assert!(evidence.selector.is_none());
+                    prop_assert!(evidence.functions.is_empty());
+                }
+            }
+        }
+
+        mod event {
+            use super::*;
+
+            proptest! {
+                #[test]
+                fn renders_each_generated_refusal_detail(detail in "[a-z]{1,24}") {
+                    let rendered = super::failure(true, &detail)
+                        .event()
+                        .expect("the generated taskless event must compose")
+                        .render();
+                    let detail_field = format!("\"detail\":\"{detail}\"");
+
+                    prop_assert!(rendered.contains(&detail_field));
+                    prop_assert!(rendered.contains("\"kind\":\"all-functions\""));
+                }
+            }
+        }
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "generated selection evidence uses one fixed valid selector"
+    )]
+    mod run_selection {
+        mod name {
+            use crate::evidence::RunSelection;
+            use crate::model::selector::Selector;
+            use proptest::prelude::*;
+
+            const ALL_FUNCTIONS: u8 = 0;
+            const CHANGE: u8 = 1;
+            const FUNCTIONS: u8 = 2;
+            const SHAPE_COUNT: u8 = 4;
+
+            proptest! {
+                #[test]
+                fn names_each_generated_closed_shape(shape in ALL_FUNCTIONS..SHAPE_COUNT) {
+                    let selection = match shape {
+                        ALL_FUNCTIONS => RunSelection::AllFunctions {
+                            selected: Vec::new(),
+                            excluded: Vec::new(),
+                        },
+                        CHANGE => RunSelection::change(
+                            Selector::parse("HEAD").expect("the selector must parse"),
+                        ),
+                        FUNCTIONS => RunSelection::Functions {
+                            functions: Vec::new(),
+                        },
+                        _ => RunSelection::ChangedFunctions {
+                            selector: Selector::parse("HEAD").expect("the selector must parse"),
+                            functions: Vec::new(),
+                        },
+                    };
+                    let expected = match shape {
+                        ALL_FUNCTIONS => "all-functions",
+                        CHANGE => "change",
+                        FUNCTIONS => "functions",
+                        _ => "changed-functions",
+                    };
+
+                    prop_assert_eq!(selection.name(), expected);
+                }
+            }
+        }
+
+        mod selector {
+            use crate::evidence::RunSelection;
+            use crate::model::selector::Selector;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn exposes_a_selector_exactly_when_generated(with_selector in any::<bool>()) {
+                    let selection = if with_selector {
+                        RunSelection::change(
+                            Selector::parse("HEAD").expect("the selector must parse"),
+                        )
+                    } else {
+                        RunSelection::AllFunctions {
+                            selected: Vec::new(),
+                            excluded: Vec::new(),
+                        }
+                    };
+
+                    prop_assert_eq!(selection.selector().is_some(), with_selector);
+                }
+            }
+        }
+
+        mod function_count {
+            use crate::evidence::RunSelection;
+            use proptest::prelude::*;
+
+            const MIN_SIZE: usize = 0;
+            const MAX_SIZE: usize = 16;
+
+            proptest! {
+                #[test]
+                fn counts_every_generated_exhaustive_selection(size in MIN_SIZE..MAX_SIZE) {
+                    let selection = RunSelection::AllFunctions {
+                        selected: vec![super::super::super::tests::target("value"); size],
+                        excluded: Vec::new(),
+                    };
+
+                    prop_assert_eq!(selection.function_count(), size);
                 }
             }
         }
@@ -11434,6 +12170,8 @@ mod proptests {
             const VERSION_9: u64 = 9;
             const VERSION_10: u64 = 10;
             const VERSION_11: u64 = 11;
+            const VERSION_12: u64 = 12;
+            const VERSION_13: u64 = 13;
 
             proptest! {
                 #[test]
@@ -11450,6 +12188,8 @@ mod proptests {
                         Just((SchemaVersion::V9, VERSION_9)),
                         Just((SchemaVersion::V10, VERSION_10)),
                         Just((SchemaVersion::V11, VERSION_11)),
+                        Just((SchemaVersion::V12, VERSION_12)),
+                        Just((SchemaVersion::V13, VERSION_13)),
                     ],
                 ) {
                     prop_assert_eq!(version.number(), number);
@@ -11476,6 +12216,8 @@ mod proptests {
                         Just(("9", SchemaVersion::V9)),
                         Just(("10", SchemaVersion::V10)),
                         Just(("11", SchemaVersion::V11)),
+                        Just(("12", SchemaVersion::V12)),
+                        Just(("13", SchemaVersion::V13)),
                     ],
                 ) {
                     prop_assert_eq!(SchemaVersion::parse(wire), Ok(expected));
@@ -11485,7 +12227,7 @@ mod proptests {
                 fn rejects_every_generated_unsupported_wire_number(wire in "[0-9a-z.]{0,8}") {
                     prop_assume!(!matches!(
                         wire.as_str(),
-                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11"
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13"
                     ));
                     let expected = Error::UnsupportedSchemaVersion {
                         version: wire.clone(),

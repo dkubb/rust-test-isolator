@@ -102,6 +102,8 @@ fn reported_query_limit(value: usize) -> u16 {
 pub enum Error {
     /// Neither a Git selector nor a function query was supplied.
     MissingSelection,
+    /// Exhaustive current selection was combined with a narrowing input.
+    IncompatibleAllFunctions,
     /// A query component was empty.
     Empty {
         /// The component that requires content.
@@ -154,6 +156,10 @@ impl fmt::Display for Error {
                     "a Git selector or at least one function query is required"
                 )
             }
+            Self::IncompatibleAllFunctions => write!(
+                f,
+                "all-functions selection cannot be combined with a Git selector or function query"
+            ),
             Self::Empty { domain } => write!(f, "{domain} must not be empty"),
             Self::TooLong {
                 domain,
@@ -185,6 +191,7 @@ impl error::Error for Error {
             Self::Identity { source, .. } => Some(source),
             Self::Selector { source } => Some(source),
             Self::MissingSelection
+            | Self::IncompatibleAllFunctions
             | Self::Empty { .. }
             | Self::TooLong { .. }
             | Self::TooMany { .. }
@@ -341,6 +348,8 @@ impl FunctionQueries {
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetSelection {
+    /// Select every supported production function active in the current checkout.
+    AllFunctions,
     /// Select every supported current function touched by one Git change.
     Change {
         /// The validated Git selector.
@@ -371,7 +380,15 @@ impl TargetSelection {
     pub fn parse_selection(
         selector: Option<&str>,
         function_texts: &[String],
+        all_functions: bool,
     ) -> Result<Self, Error> {
+        if all_functions {
+            return if selector.is_none() && function_texts.is_empty() {
+                Ok(Self::AllFunctions)
+            } else {
+                Err(Error::IncompatibleAllFunctions)
+            };
+        }
         let query_set = if function_texts.is_empty() {
             None
         } else {
@@ -396,7 +413,7 @@ impl TargetSelection {
     pub const fn selector(&self) -> Option<&Selector> {
         match self {
             Self::Change { selector } | Self::ChangedFunctions { selector, .. } => Some(selector),
-            Self::Functions { .. } => None,
+            Self::AllFunctions | Self::Functions { .. } => None,
         }
     }
 
@@ -408,7 +425,7 @@ impl TargetSelection {
             Self::Functions { functions } | Self::ChangedFunctions { functions, .. } => {
                 Some(functions)
             }
-            Self::Change { .. } => None,
+            Self::AllFunctions | Self::Change { .. } => None,
         }
     }
 
@@ -417,6 +434,7 @@ impl TargetSelection {
     #[must_use]
     pub const fn name(&self) -> &'static str {
         match self {
+            Self::AllFunctions => "all-functions",
             Self::Change { .. } => "change",
             Self::Functions { .. } => "functions",
             Self::ChangedFunctions { .. } => "changed-functions",
@@ -609,6 +627,7 @@ mod tests {
             Selector::parse("main...HEAD").expect_err("the selector fixture must refuse");
         vec![
             Error::MissingSelection,
+            Error::IncompatibleAllFunctions,
             Error::Empty {
                 domain: "function query",
             },
@@ -813,6 +832,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     Some(
                         "identifier is malformed: an identifier does not start with a digit"
                             .to_owned()
@@ -844,6 +864,7 @@ mod tests {
                             rendered,
                             [
                                 "a Git selector or at least one function query is required",
+                                "all-functions selection cannot be combined with a Git selector or function query",
                                 "function query must not be empty",
                                 "function query is 5 bytes; the limit is 4",
                                 "function query count 3 exceeds the limit 2",
@@ -1175,6 +1196,70 @@ mod tests {
     }
 
     mod target_selection {
+        mod functions {
+            use super::super::TargetSelection;
+
+            #[test]
+            fn exposes_queries_only_for_function_bearing_shapes() {
+                let query = vec!["evidence::render".to_owned()];
+                let functions = TargetSelection::parse_selection(None, &query, false)
+                    .expect("the function selection must parse");
+                let change = TargetSelection::parse_selection(Some("HEAD"), &[], false)
+                    .expect("the change selection must parse");
+
+                assert_eq!(
+                    functions.functions().map(|queries| queries.queries().len()),
+                    Some(1)
+                );
+                assert!(change.functions().is_none());
+            }
+        }
+
+        mod name {
+            use super::super::TargetSelection;
+
+            #[test]
+            fn names_every_closed_selection_shape() {
+                let query = vec!["evidence::render".to_owned()];
+                let names = [
+                    TargetSelection::parse_selection(None, &[], true)
+                        .expect("all-functions must parse")
+                        .name(),
+                    TargetSelection::parse_selection(Some("HEAD"), &[], false)
+                        .expect("change must parse")
+                        .name(),
+                    TargetSelection::parse_selection(None, &query, false)
+                        .expect("functions must parse")
+                        .name(),
+                    TargetSelection::parse_selection(Some("HEAD"), &query, false)
+                        .expect("changed-functions must parse")
+                        .name(),
+                ];
+
+                assert_eq!(
+                    names,
+                    ["all-functions", "change", "functions", "changed-functions"]
+                );
+            }
+        }
+
+        mod selector {
+            use super::super::TargetSelection;
+            use crate::model::selector::Selector;
+
+            #[test]
+            fn exposes_selectors_only_for_change_bearing_shapes() {
+                let query = vec!["evidence::render".to_owned()];
+                let changed = TargetSelection::parse_selection(Some("HEAD"), &query, false)
+                    .expect("the changed-function selection must parse");
+                let functions = TargetSelection::parse_selection(None, &query, false)
+                    .expect("the function selection must parse");
+
+                assert_eq!(changed.selector().map(Selector::original), Some("HEAD"));
+                assert!(functions.selector().is_none());
+            }
+        }
+
         mod parse_selection {
             use super::super::{Error, TargetSelection};
             use core::error::Error as _;
@@ -1182,13 +1267,18 @@ mod tests {
             #[test]
             fn constructs_each_closed_selection_shape() {
                 let function = vec!["evidence::render".to_owned()];
-                let change = TargetSelection::parse_selection(Some("HEAD"), &[])
+                let change = TargetSelection::parse_selection(Some("HEAD"), &[], false)
                     .expect("a change selection must parse");
-                let functions = TargetSelection::parse_selection(None, &function)
+                let functions = TargetSelection::parse_selection(None, &function, false)
                     .expect("a function selection must parse");
-                let intersection = TargetSelection::parse_selection(Some("HEAD"), &function)
+                let intersection = TargetSelection::parse_selection(Some("HEAD"), &function, false)
                     .expect("an intersected selection must parse");
+                let all = TargetSelection::parse_selection(None, &[], true)
+                    .expect("exhaustive selection must parse");
 
+                assert_eq!(all.name(), "all-functions");
+                assert!(all.selector().is_none());
+                assert!(all.functions().is_none());
                 assert_eq!(change.name(), "change");
                 assert!(change.selector().is_some());
                 assert!(change.functions().is_none());
@@ -1204,8 +1294,22 @@ mod tests {
             }
 
             #[test]
+            fn refuses_every_narrowed_all_functions_shape_before_parsing() {
+                let invalid = vec!["evidence::*".to_owned()];
+                for (selector, functions) in [
+                    (Some("HEAD"), &[][..]),
+                    (None, invalid.as_slice()),
+                    (Some("HEAD"), invalid.as_slice()),
+                ] {
+                    let error = TargetSelection::parse_selection(selector, functions, true)
+                        .expect_err("all-functions must remain unnarrowed");
+                    assert_eq!(error, Error::IncompatibleAllFunctions);
+                }
+            }
+
+            #[test]
             fn refuses_an_absent_selection() {
-                let error = TargetSelection::parse_selection(None, &[])
+                let error = TargetSelection::parse_selection(None, &[], false)
                     .expect_err("an absent target selection must refuse");
 
                 assert_eq!(error, Error::MissingSelection);
@@ -1217,8 +1321,9 @@ mod tests {
             fn retains_a_selector_refusal() {
                 let function = vec!["evidence::render".to_owned()];
                 for functions in [&[][..], function.as_slice()] {
-                    let error = TargetSelection::parse_selection(Some("main...HEAD"), functions)
-                        .expect_err("an unsupported selector must refuse");
+                    let error =
+                        TargetSelection::parse_selection(Some("main...HEAD"), functions, false)
+                            .expect_err("an unsupported selector must refuse");
 
                     assert!(matches!(error, Error::Selector { .. }));
                     assert!(error.source().is_some());
@@ -1230,7 +1335,7 @@ mod tests {
             fn refuses_an_invalid_function_before_composition() {
                 let functions = vec!["evidence::*".to_owned()];
 
-                let error = TargetSelection::parse_selection(Some("HEAD"), &functions)
+                let error = TargetSelection::parse_selection(Some("HEAD"), &functions, false)
                     .expect_err("an invalid function query must refuse");
 
                 assert!(matches!(error, Error::Identity { .. }));
@@ -1891,6 +1996,80 @@ mod proptests {
     }
 
     mod target_selection {
+        mod functions {
+            use super::super::*;
+
+            proptest! {
+                #[test]
+                fn exposes_every_generated_function_query(name in "[a-z][a-z0-9_]{0,15}") {
+                    let query = format!("module::{name}");
+                    let functions = vec![query.clone()];
+                    let selection = TargetSelection::parse_selection(None, &functions, false)
+                        .expect("the generated function selection must parse");
+
+                    prop_assert_eq!(
+                        selection
+                            .functions()
+                            .and_then(|queries| queries.queries().first())
+                            .map(FunctionQuery::original),
+                        Some(query.as_str()),
+                    );
+                }
+            }
+        }
+
+        mod name {
+            use super::super::*;
+
+            proptest! {
+                #[test]
+                fn names_each_generated_selection_shape(
+                    with_selector in any::<bool>(),
+                    with_function in any::<bool>(),
+                ) {
+                    let selector = with_selector.then_some("HEAD");
+                    let functions = if with_function {
+                        vec!["module::run".to_owned()]
+                    } else {
+                        Vec::new()
+                    };
+                    let selection = TargetSelection::parse_selection(selector, &functions, false);
+                    let expected = match (with_selector, with_function) {
+                        (false, false) => None,
+                        (true, false) => Some("change"),
+                        (false, true) => Some("functions"),
+                        (true, true) => Some("changed-functions"),
+                    };
+
+                    prop_assert_eq!(selection.as_ref().ok().map(TargetSelection::name), expected);
+                }
+            }
+        }
+
+        mod selector {
+            use super::super::*;
+
+            proptest! {
+                #[test]
+                fn exposes_a_selector_exactly_when_generated(
+                    with_selector in any::<bool>(),
+                    with_function in any::<bool>(),
+                ) {
+                    prop_assume!(with_selector || with_function);
+                    let selector = with_selector.then_some("HEAD");
+                    let functions = if with_function {
+                        vec!["module::run".to_owned()]
+                    } else {
+                        Vec::new()
+                    };
+                    let selection = TargetSelection::parse_selection(selector, &functions, false)
+                        .expect("the generated nonempty selection must parse");
+
+                    prop_assert_eq!(selection.selector().is_some(), with_selector);
+                }
+            }
+        }
+
         mod parse_selection {
             use super::super::*;
 
@@ -1905,7 +2084,7 @@ mod proptests {
                     .map(|name| format!("module::{name}"))
                     .collect();
 
-                let selection = TargetSelection::parse_selection(selector, &functions);
+                let selection = TargetSelection::parse_selection(selector, &functions, false);
 
                 match (selector.is_some(), functions.is_empty()) {
                     (false, true) => {
@@ -1938,7 +2117,7 @@ mod proptests {
                     Vec::new()
                 };
 
-                let result = TargetSelection::parse_selection(Some(&selector), &functions);
+                let result = TargetSelection::parse_selection(Some(&selector), &functions, false);
 
                 prop_assert!(
                     matches!(result, Err(Error::Selector { .. })),
@@ -1953,7 +2132,7 @@ mod proptests {
             ) {
                 let functions = vec![format!("module::{name}*")];
 
-                let result = TargetSelection::parse_selection(selector, &functions);
+                let result = TargetSelection::parse_selection(selector, &functions, false);
 
                 prop_assert_eq!(
                     result,

@@ -1,0 +1,19 @@
+[package]
+name = "process-contract"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "process-contract"
+path = "src/main.rs"
+test = false
+
+[[test]]
+name = "process-contract"
+path = "tests/entrypoint.rs"
+
+[dev-dependencies]
+proptest = "1.11.0"
+
+[workspace]

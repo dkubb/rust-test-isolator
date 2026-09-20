@@ -129,6 +129,7 @@ fn main() -> ExitCode {
     let request = Request {
         selector: cli.selector.clone(),
         functions: cli.functions.clone(),
+        all_functions: cli.all_functions,
         mode: cli.mode(),
         jobs: limit,
         fail_fast: cli.fail_fast,
@@ -190,6 +191,7 @@ mod tests {
         let request = Request {
             selector: Some("HEAD".to_owned()),
             functions: Vec::new(),
+            all_functions: false,
             mode: Mode::Test,
             jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
             fail_fast: false,

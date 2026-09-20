@@ -91,6 +91,22 @@ const FILES: [(&str, &str); 6] = [
     ),
 ];
 
+/// A binary with unit and property contracts that observe its real process.
+const BINARY_ENTRYPOINT_FILES: [(&str, &str); 3] = [
+    (
+        "Cargo.toml",
+        include_str!("../fixtures/binary-entrypoint/Cargo.toml"),
+    ),
+    (
+        "src/main.rs",
+        include_str!("../fixtures/binary-entrypoint/src/main.rs"),
+    ),
+    (
+        "tests/entrypoint.rs",
+        include_str!("../fixtures/binary-entrypoint/tests/entrypoint.rs"),
+    ),
+];
+
 /// A root package with no test harness and one non-default member package.
 const MEMBER_FILES: [(&str, &str); 4] = [
     (
@@ -182,6 +198,16 @@ impl Workspace {
     #[inline]
     pub fn materialize_member_workspace() -> Result<Self, Error> {
         Self::materialize_files("member-workspace", &MEMBER_FILES)
+    }
+
+    /// Copies the binary process-contract fixture into a fresh temporary root.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a temporary directory or fixture file cannot be created.
+    #[inline]
+    pub fn materialize_binary_entrypoint() -> Result<Self, Error> {
+        Self::materialize_files("binary-entrypoint", &BINARY_ENTRYPOINT_FILES)
     }
 
     /// Copies one checked-in fixture file set into a fresh temporary root.
@@ -336,6 +362,24 @@ mod tests {
     }
 
     pub(super) mod workspace {
+        mod materialize_binary_entrypoint {
+            use super::super::{Workspace, fs};
+
+            #[test]
+            fn preserves_the_standalone_process_contract_workspace() {
+                let fixture = Workspace::materialize_binary_entrypoint()
+                    .expect("the binary fixture must materialize");
+                for (relative, expected) in super::super::super::BINARY_ENTRYPOINT_FILES {
+                    assert_eq!(
+                        fs::read_to_string(fixture.path().join(relative))
+                            .expect("each process fixture file must be readable"),
+                        expected
+                    );
+                }
+                assert!(!fixture.path().starts_with(env!("CARGO_MANIFEST_DIR")));
+            }
+        }
+
         mod materialize {
             use super::super::{Workspace, fs};
 

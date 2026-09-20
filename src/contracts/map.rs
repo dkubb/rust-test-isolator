@@ -43,6 +43,7 @@
 
 use crate::contracts::inventory::TestInventory;
 use crate::contracts::private::map_private;
+use crate::contracts::public::map_entrypoint;
 use crate::contracts::public::{Contracts, map_public, prefix_of};
 use crate::failure::FailureClass;
 use crate::model::contract::{ContractPrefix, Unit};
@@ -223,6 +224,7 @@ fn mapped_pair(
 ) -> Result<Contracts, Unmapped> {
     let key = target.key();
     let mapped = match target.visibility() {
+        Visibility::BinaryEntrypoint => map_entrypoint(target, inventory),
         Visibility::PublicContract => map_public(target, inventory),
         Visibility::PrivateImplementation => map_private(target, module, inventory),
     };
@@ -267,8 +269,21 @@ fn projection_refusal(
     let key = target.key();
     let mut groups: BTreeMap<ContractPrefix<Unit>, Vec<&FunctionKey>> = BTreeMap::new();
     for (candidate, visibility, _inputs) in module {
-        if *visibility != Visibility::PublicContract
-            || candidate.target != key.target
+        if *visibility == Visibility::BinaryEntrypoint
+            && candidate.target == key.target
+            && candidate.module_path == key.module_path
+            && !candidate.has_entrypoint_shape()
+        {
+            return Some(Unmapped {
+                qualified: candidate.qualified(),
+                detail: "binary entrypoint category has an invalid structural identity".to_owned(),
+                remedy: PROJECTION_REMEDY,
+            });
+        }
+        if !matches!(
+            *visibility,
+            Visibility::PublicContract | Visibility::BinaryEntrypoint
+        ) || candidate.target != key.target
             || candidate.module_path != key.module_path
         {
             continue;
@@ -779,6 +794,83 @@ mod tests {
         }
 
         #[test]
+        fn refuses_a_malformed_entrypoint_in_the_selected_scope() {
+            let selected = public(key("beta", "describe"));
+            let module = [(
+                key("beta", "helper"),
+                Visibility::BinaryEntrypoint,
+                ExplicitInputs::None,
+            )];
+            let error = map_all(&[selected], &module, &inventory())
+                .expect_err("a malformed process identity must refuse");
+            assert_eq!(error.targets().len(), 1);
+            assert_eq!(
+                error
+                    .targets()
+                    .first()
+                    .expect("one refusal must exist")
+                    .detail,
+                "binary entrypoint category has an invalid structural identity"
+            );
+        }
+
+        #[test]
+        fn unrelated_malformed_entrypoints_do_not_poison_selection() {
+            use core::slice::from_ref;
+            let selected = public(key("beta", "describe"));
+            let mut foreign_module = key("beta", "helper");
+            foreign_module.module_path =
+                ModulePath::parse("nested").expect("the module must parse");
+            let mut foreign_target = key("beta", "helper");
+            foreign_target.target.kind = TargetKind::Binary;
+            for unrelated in [key("alpha", "helper"), foreign_module, foreign_target] {
+                let module = [(
+                    unrelated,
+                    Visibility::BinaryEntrypoint,
+                    ExplicitInputs::None,
+                )];
+                let mapped = map_all(from_ref(&selected), &module, &inventory())
+                    .expect("unrelated identities must not affect the selected contract");
+                assert_eq!(mapped.len(), 1);
+                assert!(mapped.get(selected.key()).is_some());
+            }
+        }
+
+        #[test]
+        fn dispatches_binary_entrypoints_to_process_contracts() {
+            let mut function = key("beta", "main");
+            function.target.kind = TargetKind::Binary;
+            let selected = target(function.clone(), Visibility::BinaryEntrypoint);
+            let document = OWNER_QUALIFIED
+                .replace(
+                    "\"rust-suites\":{\"beta\"",
+                    "\"rust-suites\":{\"beta::beta\"",
+                )
+                .replace("\"kind\":\"lib\"", "\"kind\":\"test\"")
+                .replace("\"binary-id\":\"beta\"", "\"binary-id\":\"beta::beta\"")
+                .replace("alpha::name", "main")
+                .replace("beta::name::names_beta", "main::names_beta")
+                .replace("beta::name::is_stable", "main::other_stable");
+            let inventory = parse(
+                &document,
+                &Version::parse(SUPPORTED_RUNNER).expect("the pin must parse"),
+            )
+            .expect("the integration inventory must parse");
+            let mapped = map_all(
+                &[selected],
+                &[(
+                    function.clone(),
+                    Visibility::BinaryEntrypoint,
+                    ExplicitInputs::None,
+                )],
+                &inventory,
+            )
+            .expect("both process contracts must map");
+            assert_eq!(mapped.len(), 1);
+            assert!(mapped.get(&function).is_some());
+        }
+
+        #[test]
         fn maps_an_empty_target_set_to_an_empty_contract_map() {
             let mapped = map_all(&[], &[], &inventory()).expect("nothing must map to nothing");
 
@@ -1023,7 +1115,53 @@ mod proptests {
         use super::{inventory, key, key_with, target};
         use crate::contracts::map::map_all;
         use crate::model::function::{ExplicitInputs, Owner, TypePath, Visibility};
-        use proptest::prelude::{ProptestConfig, any, prop_assert, proptest};
+        use proptest::prelude::{ProptestConfig, any, prop_assert, prop_assert_eq, proptest};
+
+        proptest! {
+            #[test]
+            fn dispatches_generated_binary_process_contracts(ignored in any::<bool>()) {
+                use crate::contracts::inventory::{SUPPORTED_RUNNER, parse};
+                use crate::model::function::{CfgActivity, TargetFunction, TargetKind};
+                use crate::model::repository::Version;
+
+                let mut function = key("beta", "main");
+                function.target.kind = TargetKind::Binary;
+                let test_count: usize = 2;
+                #[expect(clippy::disallowed_methods, reason = "serde_json's builder unwraps serialization of these infallible primitive fixture values")]
+                let document = serde_json::json!({
+                    "test-count": test_count,
+                    "rust-suites": {"beta::beta": {
+                        "package-name": "beta", "binary-id": "beta::beta",
+                        "binary-name": "beta", "kind": "test", "status": "listed",
+                        "testcases": {
+                            "tests::main::unit": {"ignored": ignored, "filter-match": {"status": "matches"}},
+                            "proptests::main::property": {"ignored": false, "filter-match": {"status": "matches"}}
+                        }
+                    }}
+                }).to_string();
+                let inventory = parse(&document, &Version::parse(SUPPORTED_RUNNER).expect("the pin must parse")).expect("the generated inventory must validate");
+                let selected = TargetFunction::new(
+                    target(function.clone(), Visibility::BinaryEntrypoint).id().clone(),
+                    Visibility::BinaryEntrypoint, ExplicitInputs::None,
+                    &CfgActivity::Active,
+                ).expect("the entrypoint must validate without explicit Rust inputs");
+                let mapped = map_all(&[selected], &[(function.clone(), Visibility::BinaryEntrypoint, ExplicitInputs::None)], &inventory);
+                if ignored {
+                    let error = mapped.expect_err("the ignored required provider must refuse");
+                    prop_assert_eq!(error.targets().len(), 1);
+                    let refusal = error.targets().first().expect("one refusal must exist");
+                    prop_assert_eq!(&refusal.qualified, &function.qualified());
+                    prop_assert_eq!(&refusal.detail, &format!("the required contract test beta::beta::tests::main::unit of {} is ignored and would not run", function.qualified()));
+                } else {
+                    let contracts = mapped.expect("the process providers must map");
+                    prop_assert_eq!(contracts.len(), 1);
+                    let pair = contracts.get(&function).expect("the entrypoint must have contracts");
+                    prop_assert_eq!(pair.unit().tests().map(ToString::to_string).collect::<Vec<_>>(), vec!["beta::beta::tests::main::unit"]);
+                    let property = pair.property().expect("process inputs require property coverage");
+                    prop_assert_eq!(property.tests().map(ToString::to_string).collect::<Vec<_>>(), vec!["beta::beta::proptests::main::property"]);
+                }
+            }
+        }
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(8))]
@@ -1110,10 +1248,37 @@ mod proptests {
             CargoTarget, ExplicitInputs, FunctionKey, ModulePath, Owner, PackageName, TraitPath,
             TypePath, Visibility,
         };
-        use proptest::prelude::{ProptestConfig, any, prop_assert, proptest};
+        use proptest::prelude::{ProptestConfig, any, prop_assert, prop_assert_eq, proptest};
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn malformed_entrypoints_refuse_only_in_the_selected_scope(name in "[a-z]{1,12}") {
+                use crate::model::function::TargetKind;
+
+                let scopes: [u8; 4] = [0, 1, 2, 3];
+                for scope in scopes {
+                let selected = target(key("beta", "describe"), Visibility::PublicContract);
+                let mut candidate = key("beta", &name);
+                match scope {
+                    1 => candidate.target.package = PackageName::parse("other").expect("the package must parse"),
+                    2 => candidate.target.kind = TargetKind::Binary,
+                    3 => candidate.module_path = ModulePath::parse("nested").expect("the module must parse"),
+                    _ => {}
+                }
+                let result = preflight(&[selected], &[(candidate.clone(), Visibility::BinaryEntrypoint, ExplicitInputs::None)]);
+                if scope == 0 {
+                    let error = result.expect_err("the malformed entrypoint in the selected scope must refuse");
+                    prop_assert_eq!(error.targets().len(), 1);
+                    let refusal = error.targets().first().expect("one refusal must exist");
+                    prop_assert_eq!(&refusal.qualified, &candidate.qualified());
+                    prop_assert_eq!(&refusal.detail, "binary entrypoint category has an invalid structural identity");
+                } else {
+                    prop_assert!(result.is_ok());
+                }
+                }
+            }
 
             #[test]
             fn every_relevant_scope_is_unique_or_reports_all_colliders(reverse in any::<bool>()) {

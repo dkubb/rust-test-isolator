@@ -37,7 +37,7 @@ use crate::discover::targets::{Configurations, Discovery, SourceReadError, Sourc
 use crate::failure::FailureClass;
 use crate::git::blob::{AcquiredSource, AcquiredSources, SourceProjectionFailure};
 use crate::model::function::{
-    CfgActivity, ExplicitInputs, FunctionKey, TargetFunction, TargetSet, Visibility,
+    CargoTarget, CfgActivity, ExplicitInputs, FunctionKey, TargetFunction, TargetSet, Visibility,
 };
 use crate::model::repository::RepositoryPath;
 use crate::model::selection::{FunctionQueries, FunctionQuery};
@@ -114,6 +114,34 @@ pub enum Error {
         /// Its exact configuration activity.
         activity: CfgActivity,
     },
+    /// Exhaustive selection found a parser-confirmed function outside the
+    /// supported identity model.
+    UnsupportedFunction {
+        /// The Cargo target containing the function.
+        target: Box<CargoTarget>,
+        /// The source file containing the function.
+        file: RepositoryPath,
+        /// The first byte of the function-owned span.
+        start: usize,
+        /// The byte after the function-owned span.
+        end: usize,
+        /// The exact parser-origin projection refusal.
+        detail: String,
+    },
+    /// Exhaustive selection found a function whose activity is undecidable.
+    UnsupportedActivity {
+        /// The fully qualified current function.
+        function: String,
+        /// The predicate the current evaluator cannot decide.
+        predicate: String,
+    },
+    /// Exhaustive selection found several active definitions of one identity.
+    AmbiguousCurrentFunction {
+        /// The fully qualified current function.
+        function: String,
+        /// Every active source contender in canonical presentation order.
+        candidates: Vec<String>,
+    },
 }
 
 impl Error {
@@ -131,7 +159,10 @@ impl Error {
             | Self::MissingQuery { .. }
             | Self::TargetMismatchQuery { .. }
             | Self::AmbiguousQuery { .. }
-            | Self::UnavailableQuery { .. } => FailureClass::Discovery,
+            | Self::UnavailableQuery { .. }
+            | Self::UnsupportedFunction { .. }
+            | Self::UnsupportedActivity { .. }
+            | Self::AmbiguousCurrentFunction { .. } => FailureClass::Discovery,
         }
     }
 
@@ -164,7 +195,10 @@ impl Error {
             | Self::MissingQuery { .. }
             | Self::TargetMismatchQuery { .. }
             | Self::AmbiguousQuery { .. }
-            | Self::UnavailableQuery { .. }) => Err(ordinary),
+            | Self::UnavailableQuery { .. }
+            | Self::UnsupportedFunction { .. }
+            | Self::UnsupportedActivity { .. }
+            | Self::AmbiguousCurrentFunction { .. }) => Err(ordinary),
         }
     }
 }
@@ -209,6 +243,31 @@ impl fmt::Display for Error {
                 "function query \"{query}\" names {function}, which is {}",
                 activity.describe()
             ),
+            Self::UnsupportedFunction {
+                target,
+                file,
+                start,
+                end,
+                detail,
+            } => write!(
+                f,
+                "all-functions selection found an unsupported production function in {target} at {file} bytes {start}..{end}: {detail}"
+            ),
+            Self::UnsupportedActivity {
+                function,
+                predicate,
+            } => write!(
+                f,
+                "all-functions selection cannot decide whether {function} is active: {predicate}"
+            ),
+            Self::AmbiguousCurrentFunction {
+                function,
+                candidates,
+            } => write!(
+                f,
+                "all-functions selection found several active definitions of {function}: {}",
+                candidates.join(", ")
+            ),
         }
     }
 }
@@ -230,7 +289,10 @@ impl error::Error for Error {
             | Self::MissingQuery { .. }
             | Self::TargetMismatchQuery { .. }
             | Self::AmbiguousQuery { .. }
-            | Self::UnavailableQuery { .. } => None,
+            | Self::UnavailableQuery { .. }
+            | Self::UnsupportedFunction { .. }
+            | Self::UnsupportedActivity { .. }
+            | Self::AmbiguousCurrentFunction { .. } => None,
         }
     }
 }
@@ -247,9 +309,177 @@ impl From<spans::Error> for Error {
 pub struct CurrentFunctions {
     /// Supported records grouped by canonical structured identity.
     functions: BTreeMap<FunctionKey, Vec<IndexedFunction>>,
+    /// Parser-confirmed functions whose exact identities are unsupported.
+    unsupported: Vec<UnsupportedCurrentFunction>,
+}
+
+/// One parser-confirmed production function outside the exact identity model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnsupportedCurrentFunction {
+    /// The Cargo target containing the unsupported projection.
+    target: CargoTarget,
+    /// The source file containing the unsupported projection.
+    file: RepositoryPath,
+    /// The first byte of the parser-owned span.
+    start: usize,
+    /// The byte after the parser-owned span.
+    end: usize,
+    /// The exact parser-origin projection refusal.
+    detail: String,
+}
+
+/// One inactive definition explicitly excluded from exhaustive selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExcludedFunction {
+    /// The exact parser-confirmed definition.
+    pub function: IndexedFunction,
+    /// Why it is outside the production denominator.
+    pub reason: ExclusionReason,
+}
+
+/// Why one exactly inventoried definition is outside the production
+/// denominator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExclusionReason {
+    /// Cargo does not build the function's workspace member by default.
+    NonDefaultWorkspaceMember,
+    /// The production definition is inactive under the effective cfg.
+    InactiveConfiguration,
+}
+
+impl ExcludedFunction {
+    /// Constructs one exact exclusion for evidence boundary tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn for_test(function: IndexedFunction, reason: ExclusionReason) -> Self {
+        Self { function, reason }
+    }
+}
+
+/// Every selected and explicitly excluded current production function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AllFunctionSelection {
+    /// The selected functions in the ordinary discovery carrier.
+    pub discovery: Discovery,
+    /// Every active selected function in canonical order.
+    pub selected: Vec<TargetFunction>,
+    /// Every exact excluded definition in canonical order.
+    pub excluded: Vec<ExcludedFunction>,
+}
+
+impl AllFunctionSelection {
+    /// Constructs exhaustive selection evidence input in owner-boundary tests.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn for_test(
+        discovery: Discovery,
+        selected: Vec<TargetFunction>,
+        excluded: Vec<ExcludedFunction>,
+    ) -> Self {
+        Self {
+            discovery,
+            selected,
+            excluded,
+        }
+    }
 }
 
 impl CurrentFunctions {
+    /// Selects every active supported function and accounts for every inactive
+    /// definition.
+    ///
+    /// # Errors
+    ///
+    /// Refuses unsupported identities, undecidable activity, or multiple
+    /// active definitions of one canonical identity.
+    pub(crate) fn select_all(
+        &self,
+        default_targets: &BTreeSet<CargoTarget>,
+    ) -> Result<AllFunctionSelection, Error> {
+        if let Some(function) = self.unsupported.first() {
+            return Err(Error::UnsupportedFunction {
+                target: Box::new(function.target.clone()),
+                file: function.file.clone(),
+                start: function.start,
+                end: function.end,
+                detail: function.detail.clone(),
+            });
+        }
+        let mut selected = BTreeMap::new();
+        let mut excluded = Vec::new();
+        for (key, definitions) in &self.functions {
+            if !default_targets.contains(&key.target) {
+                excluded.extend(
+                    definitions
+                        .iter()
+                        .cloned()
+                        .map(|function| ExcludedFunction {
+                            function,
+                            reason: ExclusionReason::NonDefaultWorkspaceMember,
+                        }),
+                );
+                continue;
+            }
+            let mut active = Vec::new();
+            for definition in definitions {
+                match &definition.activity {
+                    CfgActivity::Active => active.push(definition),
+                    CfgActivity::Inactive { .. } => excluded.push(ExcludedFunction {
+                        function: definition.clone(),
+                        reason: ExclusionReason::InactiveConfiguration,
+                    }),
+                    CfgActivity::Unsupported { predicate } => {
+                        return Err(Error::UnsupportedActivity {
+                            function: qualified(key),
+                            predicate: predicate.to_string(),
+                        });
+                    }
+                }
+            }
+            let definition = match active.as_slice() {
+                [] => continue,
+                [definition] => *definition,
+                several => {
+                    return Err(Error::AmbiguousCurrentFunction {
+                        function: qualified(key),
+                        candidates: located_candidates(several),
+                    });
+                }
+            };
+            let target = TargetFunction::new(
+                definition.id.clone(),
+                definition.visibility,
+                definition.explicit_inputs,
+                &definition.activity,
+            )
+            .map_err(|_source| Error::UnavailableQuery {
+                query: qualified(key),
+                function: qualified(key),
+                activity: definition.activity.clone(),
+            })?;
+            selected.insert(key.clone(), target);
+        }
+        excluded.sort_by(|left, right| {
+            let first = &left.function;
+            let second = &right.function;
+            first
+                .id
+                .key
+                .cmp(&second.id.key)
+                .then_with(|| first.id.file.cmp(&second.id.file))
+                .then_with(|| first.id.span.cmp(&second.id.span))
+        });
+        let targets = TargetSet::from_keyed(selected);
+        let discovery = Discovery::from_current(targets.clone(), self.module_functions());
+        Ok(AllFunctionSelection {
+            selected: targets.targets().cloned().collect(),
+            discovery,
+            excluded,
+        })
+    }
+
     /// Every proven-active current function required by later contract mapping.
     #[inline]
     #[must_use]
@@ -581,6 +811,7 @@ pub fn inventory(
     configurations: &Configurations,
 ) -> Result<CurrentFunctions, Error> {
     let mut functions: BTreeMap<FunctionKey, Vec<IndexedFunction>> = BTreeMap::new();
+    let mut unsupported = Vec::new();
     for located in index.source_locations() {
         let (path, location) = located.map_err(|source| Error::Location {
             source: Box::new(source),
@@ -604,8 +835,27 @@ pub fn inventory(
             let key = function.id.key.clone();
             functions.entry(key).or_default().push(function.clone());
         }
+        for function in parsed.unsupported_functions() {
+            unsupported.push(UnsupportedCurrentFunction {
+                target: parsed.location().target.clone(),
+                file: parsed.file().clone(),
+                start: function.span.start,
+                end: function.span.end,
+                detail: function.description.clone(),
+            });
+        }
     }
-    Ok(CurrentFunctions { functions })
+    unsupported.sort_by(|first, second| {
+        first
+            .target
+            .cmp(&second.target)
+            .then_with(|| first.file.cmp(&second.file))
+            .then_with(|| first.start.cmp(&second.start))
+    });
+    Ok(CurrentFunctions {
+        functions,
+        unsupported,
+    })
 }
 
 /// Whether one exact query projection names one structured identity.
@@ -695,7 +945,7 @@ fn source_refusal(acquisition: &AcquiredSource, cause: Error) -> Error {
     reason = "tests fail by panicking; the harness reports the message"
 )]
 mod tests {
-    use super::{CurrentFunctions, Error, inventory};
+    use super::{CurrentFunctions, Error, ExclusionReason, inventory};
     use crate::cargo::{Error as CargoError, ModuleIndex, SourceTarget};
     use crate::discover::spans::Error as SpansError;
     use crate::discover::targets::{Configurations, SourceReadError, Sources};
@@ -708,8 +958,9 @@ mod tests {
     use crate::model::repository::RepositoryPath;
     use crate::model::selection::FunctionQueries;
     use crate::source::config::Configuration;
-    use alloc::collections::BTreeMap;
+    use alloc::collections::{BTreeMap, BTreeSet};
     use core::error::Error as _;
+    use core::iter::once;
 
     /// One source seam with independently replaceable current bytes.
     #[derive(Debug, Clone, Default)]
@@ -793,6 +1044,16 @@ mod tests {
             &[("src/lib.rs", text)],
         );
         inventory(&index, &sources, &configurations).expect("the current functions must inventory")
+    }
+
+    /// The default production target of the library fixture.
+    fn default_targets() -> BTreeSet<CargoTarget> {
+        once(CargoTarget {
+            package: PackageName::parse("alpha").expect("the package must parse"),
+            name: TargetName::parse("alpha").expect("the target must parse"),
+            kind: TargetKind::Library,
+        })
+        .collect()
     }
 
     /// Parses one non-empty exact query set.
@@ -1258,7 +1519,50 @@ mod tests {
         }
     }
 
+    mod inventory {
+        use super::*;
+
+        #[test]
+        fn catalogs_every_parser_confirmed_current_function() {
+            let current = library("pub fn public() {}\nfn private() {}\n");
+            let functions = current
+                .module_functions()
+                .into_iter()
+                .map(|(key, _, _)| key.qualified())
+                .collect::<Vec<_>>();
+
+            assert_eq!(functions, ["private", "public"]);
+        }
+    }
+
     mod current_functions {
+        mod select_all {
+            use super::super::*;
+
+            #[test]
+            fn partitions_active_and_inactive_current_definitions() {
+                let current = library("pub fn active() {}\n#[cfg(windows)] fn inactive() {}\n");
+
+                let selection = current
+                    .select_all(&default_targets())
+                    .expect("the complete supported inventory must select");
+                let selected = selection
+                    .selected
+                    .first()
+                    .expect("one active function must be selected");
+                let excluded = selection
+                    .excluded
+                    .first()
+                    .expect("one inactive function must be excluded");
+
+                assert_eq!(selection.selected.len(), 1);
+                assert_eq!(selected.key().qualified(), "active");
+                assert_eq!(selection.excluded.len(), 1);
+                assert_eq!(excluded.function.id.key.qualified(), "inactive");
+                assert_eq!(excluded.reason, ExclusionReason::InactiveConfiguration);
+            }
+        }
+
         mod module_functions {
             use super::super::*;
 
@@ -1612,6 +1916,174 @@ mod tests {
                     ("beta", "beta".to_owned(), "selected"),
                 ]
             );
+        }
+    }
+
+    mod select_all {
+        use super::*;
+        use crate::model::function::Visibility;
+
+        #[test]
+        fn selects_active_public_and_private_functions_and_records_inactive_ones() {
+            let current =
+                library("pub fn public() {}\nfn private() {}\n#[cfg(windows)] fn disabled() {}\n");
+
+            let all = current
+                .select_all(&default_targets())
+                .expect("the complete supported inventory must select");
+            let selected = all
+                .selected
+                .iter()
+                .map(|target| (target.key().qualified(), target.visibility().name()))
+                .collect::<Vec<_>>();
+            let excluded = all
+                .excluded
+                .iter()
+                .map(|entry| {
+                    let function = &entry.function;
+                    let predicate = match &function.activity {
+                        CfgActivity::Inactive { predicate } => predicate.text(),
+                        CfgActivity::Active | CfgActivity::Unsupported { .. } => "unexpected",
+                    };
+                    (function.id.key.qualified(), predicate)
+                })
+                .collect::<Vec<_>>();
+
+            assert_eq!(
+                selected,
+                [
+                    ("private".to_owned(), "private"),
+                    ("public".to_owned(), "public"),
+                ]
+            );
+            assert_eq!(excluded, [("disabled".to_owned(), "#[cfg(windows)]")]);
+            assert_eq!(all.discovery.targets().len(), 2);
+            assert_eq!(all.discovery.module_functions().len(), 2);
+        }
+
+        #[test]
+        fn records_non_default_workspace_members_as_exclusions() {
+            let current = library("pub fn public() {}\n");
+
+            let all = current
+                .select_all(&BTreeSet::new())
+                .expect("the non-default member must be accounted for");
+            let excluded = all.excluded.first().expect("one function must be excluded");
+
+            assert!(all.selected.is_empty());
+            assert_eq!(excluded.reason, ExclusionReason::NonDefaultWorkspaceMember);
+        }
+
+        #[test]
+        fn orders_repeated_inactive_definitions_by_source_span() {
+            let current = library(
+                "#[cfg(windows)] fn repeated() {}\n\
+                 #[cfg(target_os = \"windows\")] fn repeated() {}\n",
+            );
+
+            let all = current
+                .select_all(&default_targets())
+                .expect("inactive definitions must be accounted for");
+            let starts = all
+                .excluded
+                .iter()
+                .map(|excluded| excluded.function.id.span.start())
+                .collect::<Vec<_>>();
+
+            assert_eq!(starts.len(), 2);
+            assert!(
+                starts.first().expect("one first span must exist")
+                    < starts.last().expect("one last span must exist")
+            );
+        }
+
+        #[test]
+        fn refuses_a_parser_confirmed_unsupported_identity() {
+            let error = library("pub fn caf\u{e9}() {}\npub fn r\u{e9}sum\u{e9}() {}\n")
+                .select_all(&default_targets())
+                .expect_err("an unsupported production identity must refuse exhaustive selection");
+
+            assert!(matches!(&error, Error::UnsupportedFunction { .. }));
+            assert!(
+                error
+                    .to_string()
+                    .contains("unsupported production function")
+            );
+        }
+
+        #[test]
+        fn refuses_undecidable_activity() {
+            let error = library("#[cfg(has_vendored_ssl)] pub fn optional() {}\n")
+                .select_all(&default_targets())
+                .expect_err("undecidable activity must refuse exhaustive selection");
+
+            assert!(matches!(
+                &error,
+                Error::UnsupportedActivity { function, predicate }
+                    if function == "alpha/lib:alpha/optional"
+                        && predicate == "#[cfg(has_vendored_ssl)]"
+            ));
+            assert!(error.to_string().contains("cannot decide"));
+        }
+
+        #[test]
+        fn refuses_multiple_active_definitions_of_one_identity() {
+            let error = library("pub fn repeated() {}\npub fn repeated() {}\n")
+                .select_all(&default_targets())
+                .expect_err("one current identity must not have two active definitions");
+
+            assert!(matches!(
+                &error,
+                Error::AmbiguousCurrentFunction { function, candidates }
+                    if function == "alpha/lib:alpha/repeated" && candidates.len() == 2
+            ));
+            assert!(error.to_string().contains("several active definitions"));
+        }
+
+        #[test]
+        fn preserves_an_invalid_active_target_projection() {
+            let mut current = library("pub fn value() {}\n");
+            let definition = current
+                .functions
+                .values_mut()
+                .next()
+                .and_then(|definitions| definitions.first_mut())
+                .expect("one active definition must exist");
+            definition.visibility = Visibility::BinaryEntrypoint;
+
+            let error = current
+                .select_all(&default_targets())
+                .expect_err("an invalid target projection must refuse");
+
+            assert!(matches!(error, Error::UnavailableQuery { .. }));
+        }
+
+        #[test]
+        fn excludes_functions_outside_default_workspace_members() {
+            let (index, sources, configurations) = fixture(
+                vec![
+                    source("alpha", "alpha", TargetKind::Library, "src/lib.rs"),
+                    source("helper", "helper", TargetKind::Library, "helper/src/lib.rs"),
+                ],
+                &[
+                    ("src/lib.rs", "pub fn product() {}"),
+                    ("helper/src/lib.rs", "pub fn fixture() {}"),
+                ],
+            );
+            let current = inventory(&index, &sources, &configurations)
+                .expect("both workspace members must inventory");
+
+            let all = current
+                .select_all(&default_targets())
+                .expect("the production subset must select");
+
+            assert_eq!(all.selected.len(), 1);
+            let selected = all.selected.first().expect("product must be selected");
+            let excluded = all.excluded.first().expect("fixture must be excluded");
+            assert_eq!(selected.key().qualified(), "product");
+            assert_eq!(all.excluded.len(), 1);
+            assert_eq!(excluded.reason, ExclusionReason::NonDefaultWorkspaceMember);
+            assert_eq!(excluded.function.id.key.qualified(), "fixture");
         }
     }
 
@@ -2172,7 +2644,81 @@ mod proptests {
 
     }
 
+    mod inventory {
+        use super::*;
+
+        proptest! {
+            #[test]
+            fn catalogs_each_generated_supported_identity(
+                name in "function_[a-z][a-z0-9_]{0,15}",
+            ) {
+                let source_text = format!("pub fn {name}() {{}}\n");
+                let (index, sources, configurations) = fixture(
+                    vec![source("alpha", "alpha", TargetKind::Library, "src/lib.rs")],
+                    &[("src/lib.rs", &source_text)],
+                );
+
+                let current = inventory(&index, &sources, &configurations)
+                    .expect("the generated supported identity must inventory");
+                let functions = current
+                    .module_functions()
+                    .into_iter()
+                    .map(|(key, _, _)| key.qualified())
+                    .collect::<Vec<_>>();
+
+                prop_assert_eq!(functions, [name]);
+            }
+        }
+    }
+
     mod current_functions {
+        mod select_all {
+            use super::super::{fixture, inventory, source};
+            use crate::model::function::{TargetKind, Visibility};
+            use alloc::collections::BTreeSet;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn selects_each_generated_active_supported_identity(
+                    name in "function_[a-z][a-z0-9_]{0,15}",
+                    public in any::<bool>(),
+                ) {
+                    let visibility = if public { "pub " } else { "" };
+                    let source_text = format!("{visibility}fn {name}() {{}}\n");
+                    let (index, sources, configurations) = fixture(
+                        vec![source("alpha", "alpha", TargetKind::Library, "src/lib.rs")],
+                        &[("src/lib.rs", &source_text)],
+                    );
+                    let current = inventory(&index, &sources, &configurations)
+                        .expect("the generated supported identity must inventory");
+                    let default_targets = BTreeSet::from([
+                        source("alpha", "alpha", TargetKind::Library, "src/lib.rs").target,
+                    ]);
+
+                    let selection = current
+                        .select_all(&default_targets)
+                        .expect("the generated active identity must select");
+                    let selected = selection
+                        .selected
+                        .first()
+                        .expect("one generated function must be selected");
+
+                    prop_assert_eq!(selection.selected.len(), 1);
+                    prop_assert_eq!(selected.key().qualified(), name);
+                    prop_assert_eq!(
+                        selected.visibility(),
+                        if public {
+                            Visibility::PublicContract
+                        } else {
+                            Visibility::PrivateImplementation
+                        },
+                    );
+                    prop_assert!(selection.excluded.is_empty());
+                }
+            }
+        }
+
         mod module_functions {
             use super::super::{fixture, inventory, source};
             use crate::model::function::{ExplicitInputs, TargetKind};

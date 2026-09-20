@@ -80,7 +80,8 @@ The proposed initial command is:
 
 ```text
 rust-test-isolator [--coverage | --mutate] [--jobs N] [--fail-fast]
-                   [--verbose] [--function FUNCTION]... [--] [SELECTOR]
+                   [--verbose]
+                   <SELECTOR | --function FUNCTION... | --all-functions>
 ```
 
 `SELECTOR` is at most one positional value. Its forms are `HEAD`,
@@ -101,8 +102,14 @@ the captured current checkout before any change filtering. A selector alone
 keeps the existing change behavior;
 functions alone directly select those current functions; and the combination
 intersects the Git targets with the resolved function identities. At least one
-selector or function is required. The conventional `--` delimiter before the
-selector is accepted but has no semantic effect.
+selector or function is required unless `--all-functions` is present. The
+exhaustive flag conflicts with both narrowing forms. It inventories the same
+canonical current functions, selects every active supported function in the
+default workspace members, and carries cfg-inactive and non-default-member
+functions as explicit exclusions. Unsupported identity or activity, duplicate
+active identity, malformed default-member metadata, and unusable contracts
+refuse before planning. The conventional `--` delimiter before the selector
+is accepted but has no semantic effect.
 
 `--coverage` and `--mutate` conflict. With neither present, the mode is
 `test`. `--jobs` is a non-zero integer and defaults to the platform's available
@@ -881,7 +888,7 @@ and mutation remain exclusive user-selected modes with distinct claims.
 
 ### 11.1. JSONL
 
-Every planned stdout line is a self-contained schema-V11 object with at least:
+Every planned stdout line is a self-contained schema-V13 object with at least:
 
 - `schema_version`;
 - `event`;
@@ -939,7 +946,7 @@ project such an owner to the base trait path they historically carried; V11
 retains the ordered generic type-path arguments. The versioned projection is
 shared by run identity, normalized selection, task and target displays, nested
 failure and refusal evidence, structured owner detail, and contract prefixes.
-Production emits only V11. Canonical identity, task, and contract-scope sets
+Canonical identity, task, and contract-scope sets
 are ordered after this versioned projection. Before a legacy document is
 composed, the renderer proves that the projection is injective over the
 current task set. Two distinct current tasks that project to one legacy task
@@ -948,6 +955,21 @@ outcomes are never merged, deduplicated, or aggregated. Non-colliding
 projection preserves the published V1-through-V10 run identity, task-event,
 summary-entry, and contract-scope order. The normalized selection array retains
 caller-query order.
+
+Schema V13 adds `all-functions` to the closed selection kind. Its planned
+selection contains separate canonically ordered `functions` and `exclusions`
+arrays. Selected entries retain complete structured function identity and an
+explicit selected disposition. Exclusions retain the same identity, an
+excluded disposition, and either `cfg-inactive` with its predicate or
+`non-default-workspace-member`. The taskless form records only the exhaustive
+kind and does not fabricate queries. V1 through V12 rendering remains frozen.
+
+Schema V12 adds the `binary-entrypoint` contract visibility for admitted
+standard root binary entrypoints. Both unit and property contracts are required
+from integration-test binaries of the same package and target name, even when
+the Rust signature has no explicit parameters. V1 through V11 refuse planned
+reports containing binary-entrypoint targets before composing any event.
+Production emits only V13.
 
 Legacy contract-prefix projection has a second, independent integrity rule.
 Within each contract class, equal projected prefixes retain the frozen
@@ -985,7 +1007,7 @@ Execution, report-collection, postflight, and cleanup failures are additive.
 No later phase rewrites an earlier result or replaces already collected task
 outcomes. A retained cleanup state names only a revalidated invocation root;
 an unverified state carries a path-free failure. Before planning, bounded
-source proof instead emits one schema-V11 `invocation_failure` without a
+source proof instead emits one schema-V13 `invocation_failure` without a
 fabricated run ID, task, outcome, or verdict. It records the exact pre-plan
 stage. When a completed child is the source for a later parse or projection
 refusal, it retains both the exact request and bounded child result. This rule
@@ -997,8 +1019,10 @@ occur before a root exists, so they emit the same taskless document with no
 fabricated cleanup path and an empty retained-artifact set. Unknown schema
 versions are rejected by consumers.
 
-Schema V11 retains V10's mutation applicability, V9's normalized selection
-evidence, and V8's causal taskless evidence. An ordinary refusal after one
+Schema V13 retains V12's binary-entrypoint visibility, V11's generic owner identity,
+V10's mutation applicability, V9's normalized selection evidence, and V8's
+causal taskless evidence. An
+ordinary refusal after one
 or more completed metadata or probe children carries a non-empty ordered
 `children` array of exact requests and bounded child results. A package-level
 Cargo configuration disagreement keeps the first target probe and the

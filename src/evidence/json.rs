@@ -293,6 +293,12 @@ pub(super) enum KnownKey {
     Selection,
     /// Every exact function query and its resolution.
     Queries,
+    /// Every tool-inventoried selected production function.
+    Functions,
+    /// Every tool-inventoried production definition outside the denominator.
+    Exclusions,
+    /// One exact configuration predicate.
+    Predicate,
     /// One source span end.
     SpanEnd,
     /// One source span start.
@@ -452,6 +458,9 @@ impl From<KnownKey> for Key {
             KnownKey::SelectorKind => "selector_kind",
             KnownKey::Selection => "selection",
             KnownKey::Queries => "queries",
+            KnownKey::Functions => "functions",
+            KnownKey::Exclusions => "exclusions",
+            KnownKey::Predicate => "predicate",
             KnownKey::Side => "side",
             KnownKey::SpanEnd => "span_end",
             KnownKey::SpanStart => "span_start",
@@ -798,6 +807,9 @@ mod tests {
         (KnownKey::SelectorKind, "selector_kind"),
         (KnownKey::Selection, "selection"),
         (KnownKey::Queries, "queries"),
+        (KnownKey::Functions, "functions"),
+        (KnownKey::Exclusions, "exclusions"),
+        (KnownKey::Predicate, "predicate"),
         (KnownKey::Side, "side"),
         (KnownKey::SpanEnd, "span_end"),
         (KnownKey::SpanStart, "span_start"),

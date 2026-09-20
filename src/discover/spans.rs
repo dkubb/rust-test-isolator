@@ -301,7 +301,12 @@ impl FileIndex {
                 &location,
                 lift_function(function, source, &file, &location),
             )? {
-                ParsedFunction::Lifted(lifted) => functions.push(lifted),
+                ParsedFunction::Lifted(mut lifted) => {
+                    if raw.standard_entrypoint() && lifted.id.key.has_entrypoint_shape() {
+                        lifted.visibility = Visibility::BinaryEntrypoint;
+                    }
+                    functions.push(lifted);
+                }
                 ParsedFunction::Unsupported(skipped) => unsupported.push(skipped),
             }
         }
@@ -340,6 +345,13 @@ impl FileIndex {
     #[must_use]
     pub fn functions(&self) -> &[IndexedFunction] {
         &self.functions
+    }
+
+    /// Parser-confirmed functions outside the supported identity model.
+    #[inline]
+    #[must_use]
+    pub(crate) fn unsupported_functions(&self) -> &[UnsupportedFunction] {
+        &self.unsupported
     }
 
     /// The one exact lifted-or-skipped projection carrying a raw index
@@ -993,6 +1005,54 @@ mod tests {
                 ALPHA_IMPL, FREE_FUNCTION, GENERIC_FUNCTION, NESTED_MODULE, SPEAK_IMPL,
                 TEST_MODULE, TYPE_ITEMS,
             };
+
+            #[test]
+            fn admits_only_standard_root_binary_main() {
+                let mut binary = location();
+                binary.target.kind = function::TargetKind::Binary;
+                binary.module = function::ModulePath::default().into();
+                for (source, expected) in [
+                    ("fn main() {}", Visibility::BinaryEntrypoint),
+                    ("pub fn main() {}", Visibility::BinaryEntrypoint),
+                    (
+                        "#![no_main]\nfn main() {}",
+                        Visibility::PrivateImplementation,
+                    ),
+                    (
+                        "#![cfg_attr(unix, no_main)]\nfn main() {}",
+                        Visibility::PrivateImplementation,
+                    ),
+                    (
+                        "#![cfg_attr(windows, no_main)]\nfn main() {}",
+                        Visibility::BinaryEntrypoint,
+                    ),
+                    (
+                        "mod nested { fn main() {} }",
+                        Visibility::PrivateImplementation,
+                    ),
+                    ("fn helper() {}", Visibility::PrivateImplementation),
+                ] {
+                    let index = FileIndex::parse(source, file(), binary.clone(), &configuration())
+                        .expect("the binary source must index");
+                    assert_eq!(index.functions().len(), 1);
+                    assert!(
+                        index
+                            .functions()
+                            .iter()
+                            .all(|item| item.visibility == expected),
+                        "{source}"
+                    );
+                }
+                binary.target.kind = function::TargetKind::Library;
+                let library = FileIndex::parse("fn main() {}", file(), binary, &configuration())
+                    .expect("the library source must index");
+                assert!(
+                    library
+                        .functions()
+                        .iter()
+                        .all(|item| item.visibility == Visibility::PrivateImplementation)
+                );
+            }
 
             #[test]
             fn classifies_only_exact_parser_identity_bounds_as_unsupported() {
