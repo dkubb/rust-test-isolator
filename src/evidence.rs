@@ -8101,8 +8101,12 @@ mod tests {
             .render()
             .expect("the exhaustive taskless request must render");
 
-            assert!(evidence.contains("\"selection\":{\"kind\":\"all-functions\"}"));
-            assert!(!evidence.contains("\"queries\""));
+            let event: serde_json::Value =
+                serde_json::from_str(&evidence).expect("the evidence must be valid JSON");
+            let expected: serde_json::Value = serde_json::from_str(r#"{"kind":"all-functions"}"#)
+                .expect("the static expected selection must be valid JSON");
+
+            assert_eq!(event.pointer("/selection"), Some(&expected));
         }
 
         #[test]
@@ -8126,9 +8130,14 @@ mod tests {
             .render()
             .expect("the conflicting request must render truthfully");
 
-            assert!(evidence.contains(
-                "\"selection\":{\"kind\":\"all-functions\",\"queries\":[\"pipeline::run\"],\"selector\":\"HEAD\"}"
-            ));
+            let event: serde_json::Value =
+                serde_json::from_str(&evidence).expect("the evidence must be valid JSON");
+            let expected: serde_json::Value = serde_json::from_str(
+                r#"{"kind":"all-functions","queries":["pipeline::run"],"selector":"HEAD"}"#,
+            )
+            .expect("the static expected selection must be valid JSON");
+
+            assert_eq!(event.pointer("/selection"), Some(&expected));
         }
 
         #[test]
