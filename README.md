@@ -101,11 +101,10 @@ optional positional selector and does not change selection semantics.
 
 `--all-functions` cannot be combined with a selector or function query. It
 uses the same canonical current-function catalog as exact queries, selects
-every active supported function in Cargo's default workspace members, and
-records cfg-inactive definitions and supported functions in non-default
-workspace members as explicit exclusions. Unsupported identities,
+every active supported function in every production workspace member, and
+records cfg-inactive definitions as explicit exclusions. Unsupported identities,
 undecidable cfg activity, duplicate active identities, malformed Cargo
-default-member metadata, missing contracts, and unusable private-provider
+metadata, missing contracts, and unusable private-provider
 sets fail closed rather than shrinking the denominator.
 
 `HEAD` means the current change:

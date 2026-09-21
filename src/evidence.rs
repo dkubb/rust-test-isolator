@@ -50,9 +50,7 @@
 pub mod json;
 
 use crate::cli::Mode;
-use crate::discover::current::{
-    ExcludedFunction, ExclusionReason, FunctionDisposition, FunctionSelection,
-};
+use crate::discover::current::{ExcludedFunction, FunctionDisposition, FunctionSelection};
 use crate::evidence::json::{Key, KnownKey, Object, Value};
 use crate::failure::FailureClass;
 use crate::model::contract::{
@@ -61,7 +59,7 @@ use crate::model::contract::{
 };
 use crate::model::digest::{Digest, Encoder};
 use crate::model::function::{
-    CfgActivity, FunctionId, FunctionKey, Owner, TargetFunction, TraitPath, Visibility,
+    FunctionId, FunctionKey, Owner, TargetFunction, TraitPath, Visibility,
 };
 use crate::model::mutation::MutationCandidate;
 use crate::model::repository::{AbsolutePath, Error as RepositoryError, RepositorySnapshot};
@@ -2127,18 +2125,11 @@ impl RunSelection {
                         &wire_function_key(schema_version, &function.id.key),
                     );
                     encoder.field("excluded");
-                    encoder.field(match exclusion.reason {
-                        ExclusionReason::NonDefaultWorkspaceMember => {
-                            "non-default-workspace-member"
-                        }
-                        ExclusionReason::InactiveConfiguration => "cfg-inactive",
-                    });
+                    encoder.field("cfg-inactive");
                     encoder.field(&function.id.file.to_string());
                     encoder.field(&function.id.span.start().to_string());
                     encoder.field(&function.id.span.end().to_string());
-                    if let CfgActivity::Inactive { predicate } = &function.activity {
-                        encoder.field(predicate.text());
-                    }
+                    encoder.field(exclusion.predicate.text());
                     encoder.field("");
                 }
             }
@@ -3782,27 +3773,17 @@ fn all_function_selection_fields(
                     ),
                     (
                         KnownKey::Reason.into(),
-                        Value::Text(
-                            match exclusion.reason {
-                                ExclusionReason::NonDefaultWorkspaceMember => {
-                                    "non-default-workspace-member"
-                                }
-                                ExclusionReason::InactiveConfiguration => "cfg-inactive",
-                            }
-                            .to_owned(),
-                        ),
+                        Value::Text("cfg-inactive".to_owned()),
                     ),
                     (
                         KnownKey::Target.into(),
                         function_detail(schema_version, &function.id, function.visibility),
                     ),
                 ];
-                if let CfgActivity::Inactive { predicate } = &function.activity {
-                    fields.push((
-                        KnownKey::Predicate.into(),
-                        Value::Text(predicate.text().to_owned()),
-                    ));
-                }
+                fields.push((
+                    KnownKey::Predicate.into(),
+                    Value::Text(exclusion.predicate.text().to_owned()),
+                ));
                 Value::Object(Object::from_known(fields))
             })
             .collect(),
@@ -6627,9 +6608,7 @@ mod tests {
             FunctionDisposition, Mode, Run, RunOptions, function_selection, inherent_owner,
             options, snapshot, target, task_with_owner, trait_owner,
         };
-        use crate::discover::current::{
-            AllFunctionSelection, ExcludedFunction, ExclusionReason, FunctionSelection,
-        };
+        use crate::discover::current::{AllFunctionSelection, ExcludedFunction, FunctionSelection};
         use crate::discover::spans::IndexedFunction;
         use crate::discover::targets::Discovery;
         use crate::evidence::json::{Key, KnownKey, Value};
@@ -6718,10 +6697,9 @@ mod tests {
         }
 
         #[test]
-        fn renders_exact_inactive_and_non_default_exclusions() {
+        fn renders_an_exact_inactive_exclusion() {
             let active = target("active");
             let inactive_target = target("inactive");
-            let helper_target = target("helper");
             let inactive = IndexedFunction::for_test(
                 inactive_target.id().clone(),
                 Visibility::PrivateImplementation,
@@ -6733,14 +6711,6 @@ mod tests {
                 1,
                 ExplicitInputs::Present,
             );
-            let helper = IndexedFunction::for_test(
-                helper_target.id().clone(),
-                Visibility::PublicContract,
-                CfgActivity::Active,
-                0..32,
-                1,
-                ExplicitInputs::Present,
-            );
             let discovery = Discovery::from_current(
                 TargetSet::new(vec![active.clone()]).expect("the target must build"),
                 Vec::new(),
@@ -6748,10 +6718,10 @@ mod tests {
             let all = AllFunctionSelection::for_test(
                 discovery,
                 vec![active],
-                vec![
-                    ExcludedFunction::for_test(inactive, ExclusionReason::InactiveConfiguration),
-                    ExcludedFunction::for_test(helper, ExclusionReason::NonDefaultWorkspaceMember),
-                ],
+                vec![ExcludedFunction::for_test(
+                    inactive,
+                    PredicateEvidence::new("#[cfg(windows)]").expect("the predicate must build"),
+                )],
             );
 
             let rendered = rendered(RunSelection::AllFunctions {
@@ -6765,11 +6735,10 @@ mod tests {
                 .and_then(serde_json::Value::as_array)
                 .expect("the exclusions must exist");
 
-            assert_eq!(exclusions.len(), 2);
+            assert_eq!(exclusions.len(), 1);
             let inactive_exclusion = exclusions
                 .first()
                 .expect("the inactive exclusion must exist");
-            let helper_exclusion = exclusions.get(1).expect("the helper exclusion must exist");
             assert_eq!(
                 inactive_exclusion
                     .pointer("/reason")
@@ -6782,13 +6751,6 @@ mod tests {
                     .and_then(serde_json::Value::as_str),
                 Some("#[cfg(windows)]")
             );
-            assert_eq!(
-                helper_exclusion
-                    .pointer("/reason")
-                    .and_then(serde_json::Value::as_str),
-                Some("non-default-workspace-member")
-            );
-            assert!(helper_exclusion.get("predicate").is_none());
         }
 
         #[test]

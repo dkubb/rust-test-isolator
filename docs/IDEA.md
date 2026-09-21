@@ -131,11 +131,10 @@ selector or function query is REQUIRED unless `--all-functions` is present.
 
 `--all-functions` MUST be unnarrowed: it conflicts with every Git selector and
 function query. It MUST use the canonical current inventory, select every
-active supported function in production library and binary targets belonging
-to Cargo's default workspace members, and enumerate supported functions in
-non-default members plus cfg-inactive definitions as exact exclusions.
+active supported function in every production library and binary target in the
+workspace, and enumerate cfg-inactive definitions as exact exclusions.
 Unsupported function identity, undecidable cfg activity, multiple active
-definitions of one canonical identity, malformed default-member metadata,
+definitions of one canonical identity, malformed Cargo metadata,
 missing contracts, and empty private-provider sets MUST fail rather than
 silently reduce the inventory. Planned and taskless evidence MUST identify the
 selection as `all-functions`; it MUST NOT fabricate caller queries.
@@ -194,12 +193,14 @@ The product model contains these concepts:
 
 - repository and current checkout snapshot;
 - effective Cargo build configuration;
-- target selection, including an optional selector and exact function queries;
+- target selection: change, exact functions, changed functions, or exhaustive
+  current functions;
 - resolved change when a Git selector is present;
 - changed source hunk;
 - current source file;
 - function identity and function span;
-- public contract and private implementation function;
+- binary-entrypoint process contract, public contract, and private
+  implementation function;
 - test binary and test inventory;
 - explicit runtime-input shape;
 - required unit contract set and optional applicable property contract set;
