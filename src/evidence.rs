@@ -1859,12 +1859,27 @@ impl InvocationFailure {
         }
         let cause = self.failure.cause();
         let selection = if self.schema_version >= SchemaVersion::V13 && self.all_functions {
+            let mut fields = vec![(
+                KnownKey::Kind.into(),
+                Value::Text("all-functions".to_owned()),
+            )];
+            if !self.functions.is_empty() {
+                fields.push((
+                    KnownKey::Queries.into(),
+                    Value::Array(
+                        self.functions
+                            .iter()
+                            .map(|query| Value::Text(query.clone()))
+                            .collect(),
+                    ),
+                ));
+            }
+            if let Some(selector) = &self.selector {
+                fields.push((KnownKey::Selector.into(), Value::Text(selector.clone())));
+            }
             (
                 KnownKey::Selection.into(),
-                Value::Object(Object::from_known(vec![(
-                    KnownKey::Kind.into(),
-                    Value::Text("all-functions".to_owned()),
-                )])),
+                Value::Object(Object::from_known(fields)),
             )
         } else if self.schema_version >= SchemaVersion::V9 {
             let kind = match (self.selector.is_some(), self.functions.is_empty()) {
@@ -8088,6 +8103,32 @@ mod tests {
 
             assert!(evidence.contains("\"selection\":{\"kind\":\"all-functions\"}"));
             assert!(!evidence.contains("\"queries\""));
+        }
+
+        #[test]
+        fn preserves_conflicting_all_functions_operands_before_planning() {
+            let query = "pipeline::run".to_owned();
+            let evidence = InvocationFailure::new_selection(
+                Some("HEAD"),
+                &[query],
+                true,
+                Mode::Test,
+                JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                false,
+                false,
+                PlanlessFailure::refusal(
+                    PlanlessStage::Selector,
+                    FailureClass::Contract,
+                    "selection refused",
+                ),
+                Vec::new(),
+            )
+            .render()
+            .expect("the conflicting request must render truthfully");
+
+            assert!(evidence.contains(
+                "\"selection\":{\"kind\":\"all-functions\",\"queries\":[\"pipeline::run\"],\"selector\":\"HEAD\"}"
+            ));
         }
 
         #[test]
