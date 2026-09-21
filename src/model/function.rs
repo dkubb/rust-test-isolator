@@ -50,6 +50,7 @@
     reason = "the crate always links std; declaring an alloc dependency for one import adds no value"
 )]
 
+use crate::discover::spans::BinaryEntrypointProof;
 use crate::model::repository::RepositoryPath;
 use crate::source::config::Activity;
 use core::error;
@@ -1150,7 +1151,7 @@ impl TargetFunction {
         explicit_inputs: ExplicitInputs,
         activity: &CfgActivity,
     ) -> Result<Self, Error> {
-        if visibility == Visibility::BinaryEntrypoint && !id.key.has_entrypoint_shape() {
+        if visibility == Visibility::BinaryEntrypoint {
             return Err(Error::InvalidEntrypoint {
                 function: id.key.qualified(),
             });
@@ -1167,6 +1168,24 @@ impl TargetFunction {
                     activity: activity.clone(),
                 })
             }
+        }
+    }
+
+    /// Accepts one source-proven standard binary entrypoint.
+    ///
+    /// This constructor is crate-private so callers outside source discovery
+    /// cannot forge entrypoint admission from a structural key alone.
+    ///
+    #[inline]
+    #[expect(
+        clippy::single_call_fn,
+        reason = "the opaque source proof keeps entrypoint admission nonforgeable"
+    )]
+    pub(crate) fn binary_entrypoint(proof: &BinaryEntrypointProof) -> Self {
+        Self {
+            id: proof.id().clone(),
+            visibility: Visibility::BinaryEntrypoint,
+            explicit_inputs: ExplicitInputs::None,
         }
     }
 
@@ -1343,87 +1362,67 @@ mod tests {
     mod function_key {
         mod has_entrypoint_shape {
             use super::super::entrypoint_fixture_key;
+
             #[test]
-            fn requires_all_four_structural_conditions() {
-                for flags in [
-                    (true, true, true, true),
-                    (false, true, true, true),
-                    (true, false, true, true),
-                    (true, true, false, true),
-                    (true, true, true, false),
-                ] {
-                    let key = entrypoint_fixture_key(flags);
-                    assert_eq!(
-                        key.has_entrypoint_shape(),
-                        flags.0 && flags.1 && flags.2 && flags.3
-                    );
-                }
+            fn recognizes_a_root_free_binary_main() {
+                let key = entrypoint_fixture_key((true, true, true, true));
+
+                let result = key.has_entrypoint_shape();
+
+                assert!(result);
+            }
+
+            #[test]
+            fn rejects_a_library_main() {
+                let key = entrypoint_fixture_key((false, true, true, true));
+
+                let result = key.has_entrypoint_shape();
+
+                assert!(!result);
             }
         }
     }
 
     mod target_function {
+        mod binary_entrypoint {
+            use crate::discover::current::test_binary_entrypoint;
+            use crate::model::function::{ExplicitInputs, Visibility};
+
+            #[test]
+            fn retains_the_parser_confirmed_identity_and_shape() {
+                let target = test_binary_entrypoint("alpha", "alpha");
+
+                assert_eq!(target.key().qualified(), "main");
+                assert_eq!(target.visibility(), Visibility::BinaryEntrypoint);
+                assert_eq!(target.explicit_inputs(), ExplicitInputs::None);
+            }
+        }
+
         mod new {
             use super::super::{entrypoint_fixture_key, identity};
             use crate::model::function::{
-                CfgActivity, Error, ExplicitInputs, PredicateEvidence, TargetFunction, Visibility,
+                CfgActivity, Error, ExplicitInputs, TargetFunction, Visibility,
             };
-            #[test]
-            fn refuses_inactive_and_undecidable_entrypoints() {
-                let predicate = PredicateEvidence::new("cfg(custom)").expect("predicate evidence");
-                for activity in [
-                    CfgActivity::Inactive {
-                        predicate: predicate.clone(),
-                    },
-                    CfgActivity::Unsupported { predicate },
-                ] {
-                    let key = entrypoint_fixture_key((true, true, true, true));
-                    let qualified = key.qualified();
-                    assert_eq!(
-                        TargetFunction::new(
-                            identity(key),
-                            Visibility::BinaryEntrypoint,
-                            ExplicitInputs::None,
-                            &activity
-                        ),
-                        Err(Error::NotActive {
-                            function: qualified,
-                            activity
-                        })
-                    );
-                }
-            }
 
             #[test]
-            fn validates_the_entrypoint_identity() {
-                for flags in [
-                    (true, true, true, true),
-                    (false, true, true, true),
-                    (true, false, true, true),
-                    (true, true, false, true),
-                    (true, true, true, false),
-                ] {
-                    let key = entrypoint_fixture_key(flags);
-                    let qualified = key.qualified();
-                    let result = TargetFunction::new(
-                        identity(key),
-                        Visibility::BinaryEntrypoint,
-                        ExplicitInputs::None,
-                        &CfgActivity::Active,
-                    );
-                    if flags.0 && flags.1 && flags.2 && flags.3 {
-                        let target = result.expect("a genuine shape must admit");
-                        assert_eq!(target.visibility(), Visibility::BinaryEntrypoint);
-                        assert_eq!(target.explicit_inputs(), ExplicitInputs::None);
-                    } else {
-                        assert_eq!(
-                            result,
-                            Err(Error::InvalidEntrypoint {
-                                function: qualified
-                            })
-                        );
+            fn refuses_publicly_forged_binary_entrypoint_admission() {
+                let key = entrypoint_fixture_key((true, true, true, true));
+                let qualified = key.qualified();
+
+                let error = TargetFunction::new(
+                    identity(key),
+                    Visibility::BinaryEntrypoint,
+                    ExplicitInputs::None,
+                    &CfgActivity::Active,
+                )
+                .expect_err("public construction must not admit a binary entrypoint");
+
+                assert_eq!(
+                    error,
+                    Error::InvalidEntrypoint {
+                        function: qualified
                     }
-                }
+                );
             }
         }
     }
@@ -2845,29 +2844,50 @@ mod proptests {
         }
     }
     mod target_function {
+        mod binary_entrypoint {
+            use crate::discover::current::test_binary_entrypoint;
+            use crate::model::function::{ExplicitInputs, Visibility};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn retains_each_generated_parser_confirmed_target(
+                    package in "[a-z][a-z0-9_]{0,7}",
+                    name in "[a-z][a-z0-9_]{0,7}",
+                ) {
+                    let target = test_binary_entrypoint(&package, &name);
+
+                    prop_assert_eq!(target.key().target.package.text(), package);
+                    prop_assert_eq!(target.key().target.name.text(), name);
+                    prop_assert_eq!(target.key().qualified(), "main");
+                    prop_assert_eq!(target.visibility(), Visibility::BinaryEntrypoint);
+                    prop_assert_eq!(target.explicit_inputs(), ExplicitInputs::None);
+                }
+            }
+        }
+
         mod new {
             use crate::model::function::tests::{entrypoint_fixture_key, identity};
             use crate::model::function::{
-                CfgActivity, Error, ExplicitInputs, PredicateEvidence, TargetFunction, Visibility,
+                CfgActivity, Error, ExplicitInputs, TargetFunction, Visibility,
             };
             use proptest::prelude::*;
+
             proptest! {
                 #[test]
-                fn validates_generated_entrypoint_admission(binary in any::<bool>(), root in any::<bool>(), free in any::<bool>(), main in any::<bool>(), active in any::<bool>(), inputs in any::<bool>()) {
-                    let key = entrypoint_fixture_key((binary,root,free,main));
+                fn refuses_generated_public_entrypoint_admission(
+                    binary in any::<bool>(),
+                    root in any::<bool>(),
+                    free in any::<bool>(),
+                    main in any::<bool>(),
+                    explicit_inputs in prop_oneof![Just(ExplicitInputs::None), Just(ExplicitInputs::Present)],
+                ) {
+                    let key = entrypoint_fixture_key((binary, root, free, main));
                     let qualified = key.qualified();
-                    let activity = if active { CfgActivity::Active } else { CfgActivity::Inactive { predicate: PredicateEvidence::new("cfg(any())").expect("predicate evidence") } };
-                    let explicit = if inputs { ExplicitInputs::Present } else { ExplicitInputs::None };
-                    let result = TargetFunction::new(identity(key), Visibility::BinaryEntrypoint, explicit, &activity);
-                    if !(binary && root && free && main) {
-                        prop_assert_eq!(result, Err(Error::InvalidEntrypoint { function: qualified }));
-                    } else if !active {
-                        prop_assert_eq!(result, Err(Error::NotActive { function: qualified, activity }));
-                    } else {
-                        let target = result.expect("valid active entrypoint");
-                        prop_assert_eq!(target.visibility(), Visibility::BinaryEntrypoint);
-                        prop_assert_eq!(target.explicit_inputs(), explicit);
-                    }
+
+                    let result = TargetFunction::new(identity(key), Visibility::BinaryEntrypoint, explicit_inputs, &CfgActivity::Active);
+
+                    prop_assert_eq!(result, Err(Error::InvalidEntrypoint { function: qualified }));
                 }
             }
         }

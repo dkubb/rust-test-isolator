@@ -448,23 +448,15 @@ mod tests {
     pub(in crate::contracts::public) mod map_entrypoint {
         use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
         use crate::contracts::public::{Error, map_entrypoint};
+        use crate::discover::current::test_binary_entrypoint;
         use crate::model::contract::{BinaryKind, ContractSet, TestClass};
-        use crate::model::function::{
-            CfgActivity, ExplicitInputs, TargetFunction, TargetKind, Visibility,
-        };
+        use crate::model::function::{TargetFunction, TargetKind};
         use crate::model::repository::Version;
 
         pub(in crate::contracts::public) fn target() -> TargetFunction {
-            let ordinary = super::map_public::target("beta", "main");
-            let mut id = ordinary.id().clone();
-            id.key.target.kind = TargetKind::Binary;
-            TargetFunction::new(
-                id,
-                Visibility::BinaryEntrypoint,
-                ExplicitInputs::None,
-                &CfgActivity::Active,
-            )
-            .expect("the standard binary entrypoint must validate")
+            let parsed = test_binary_entrypoint("beta", "beta");
+            assert_eq!(parsed.key().target.kind, TargetKind::Binary);
+            parsed
         }
 
         pub(in crate::contracts::public) fn inventory(

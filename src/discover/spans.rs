@@ -168,11 +168,11 @@ impl error::Error for Error {
 
 /// One indexed function with its canonical identity, the source it
 /// occupies, and the evidence discovery reads.
-#[expect(
-    clippy::exhaustive_structs,
-    reason = "the lifted record is closed by ARCHITECTURE Section 4.2: a new field must break every constructor"
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::partial_pub_fields,
+    reason = "the private parser proof closes external construction while the evidence fields remain readable"
+)]
 pub struct IndexedFunction {
     /// The canonical identity and the source it occupies.
     pub id: FunctionId,
@@ -187,6 +187,55 @@ pub struct IndexedFunction {
     pub line: usize,
     /// Whether the signature accepts an explicit runtime input.
     pub explicit_inputs: ExplicitInputs,
+    /// Parser-owned proof that this function is a standard binary entrypoint.
+    entrypoint: Option<BinaryEntrypointProof>,
+}
+
+/// Opaque parser-owned proof that a function is a no-input root binary `main`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BinaryEntrypointProof {
+    /// The exact parser-confirmed function identity.
+    id: FunctionId,
+}
+
+impl BinaryEntrypointProof {
+    /// Creates the proof after source indexing confirms every entrypoint fact.
+    fn new(id: &FunctionId) -> Self {
+        Self { id: id.clone() }
+    }
+
+    /// Returns the exact parser-confirmed function identity.
+    pub(crate) const fn id(&self) -> &FunctionId {
+        &self.id
+    }
+}
+
+impl IndexedFunction {
+    /// Returns parser-owned entrypoint proof when source established it.
+    pub(crate) const fn entrypoint(&self) -> Option<&BinaryEntrypointProof> {
+        self.entrypoint.as_ref()
+    }
+
+    /// Builds a non-entrypoint indexed function for evidence-focused tests.
+    #[cfg(test)]
+    pub(crate) const fn for_test(
+        id: FunctionId,
+        visibility: Visibility,
+        activity: CfgActivity,
+        span: Range<usize>,
+        line: usize,
+        explicit_inputs: ExplicitInputs,
+    ) -> Self {
+        Self {
+            id,
+            visibility,
+            activity,
+            span,
+            line,
+            explicit_inputs,
+            entrypoint: None,
+        }
+    }
 }
 
 /// One parser-confirmed Rust function whose identity cannot be
@@ -303,7 +352,19 @@ impl FileIndex {
             )? {
                 ParsedFunction::Lifted(mut lifted) => {
                     if raw.standard_entrypoint() && lifted.id.key.has_entrypoint_shape() {
-                        lifted.visibility = Visibility::BinaryEntrypoint;
+                        if lifted.explicit_inputs == ExplicitInputs::None {
+                            lifted.visibility = Visibility::BinaryEntrypoint;
+                            lifted.entrypoint = Some(BinaryEntrypointProof::new(&lifted.id));
+                        } else {
+                            unsupported.push(UnsupportedFunction {
+                                description: format!(
+                                    "standard binary entrypoint {} accepts an explicit runtime input",
+                                    lifted.id.key.qualified()
+                                ),
+                                span: lifted.span,
+                            });
+                            continue;
+                        }
                     }
                     functions.push(lifted);
                 }
@@ -512,6 +573,7 @@ fn lift(
         span: function.span.clone(),
         line: function.line,
         explicit_inputs: explicit_inputs(function.explicit_inputs),
+        entrypoint: None,
     })
 }
 
@@ -668,6 +730,15 @@ mod tests {
             &configuration(),
         )
         .expect("the file must index")
+    }
+
+    /// The parsed index of one root binary fixture.
+    pub(super) fn binary(source: &str) -> FileIndex {
+        let mut binary = location();
+        binary.target.kind = TargetKind::Binary;
+        binary.module = ModulePath::default().into();
+        FileIndex::parse(source, file(), binary, &configuration())
+            .expect("the binary source must index")
     }
 
     /// Every lifted function's qualified rendering, in order.
@@ -989,6 +1060,51 @@ mod tests {
         }
     }
 
+    mod binary_entrypoint_proof {
+        mod id {
+            use super::super::binary;
+
+            #[test]
+            fn retains_the_exact_parser_confirmed_identity() {
+                let index = binary("fn main() {}");
+                let function = index
+                    .functions()
+                    .first()
+                    .expect("one entrypoint must be indexed");
+                let proof = function
+                    .entrypoint()
+                    .expect("the standard entrypoint must carry proof");
+
+                assert_eq!(proof.id(), &function.id);
+            }
+        }
+    }
+
+    mod indexed_function {
+        mod entrypoint {
+            use super::super::binary;
+
+            #[test]
+            fn exposes_proof_only_for_the_standard_entrypoint() {
+                let entrypoint = binary("fn main() {}");
+                let ordinary = binary("fn helper() {}");
+
+                assert!(
+                    entrypoint
+                        .functions()
+                        .first()
+                        .is_some_and(|function| function.entrypoint().is_some())
+                );
+                assert!(
+                    ordinary
+                        .functions()
+                        .first()
+                        .is_some_and(|function| function.entrypoint().is_none())
+                );
+            }
+        }
+    }
+
     mod file_index {
         mod parse {
             use super::super::super::{
@@ -1051,6 +1167,32 @@ mod tests {
                         .functions()
                         .iter()
                         .all(|item| item.visibility == Visibility::PrivateImplementation)
+                );
+            }
+
+            #[test]
+            fn refuses_a_root_binary_main_with_an_explicit_input() {
+                let mut binary = location();
+                binary.target.kind = function::TargetKind::Binary;
+                binary.module = function::ModulePath::default().into();
+
+                let index = FileIndex::parse(
+                    "fn main(input: u8) { let _ = input; }",
+                    file(),
+                    binary,
+                    &configuration(),
+                )
+                .expect("the parser-confirmed unsupported entrypoint must index");
+
+                assert!(index.functions().is_empty());
+                assert_eq!(
+                    index.unsupported_functions(),
+                    [super::super::super::UnsupportedFunction {
+                        description:
+                            "standard binary entrypoint main accepts an explicit runtime input"
+                                .to_owned(),
+                        span: 0..37,
+                    }]
                 );
             }
 
@@ -1749,6 +1891,52 @@ mod tests {
     reason = "generated fixtures fail by panicking; the harness reports the message"
 )]
 mod proptests {
+    mod binary_entrypoint_proof {
+        mod id {
+            use crate::discover::spans::tests::binary;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn retains_each_generated_parser_confirmed_identity(prefix in "\\n{0,8}") {
+                    let source = format!("{prefix}fn main() {{}}");
+                    let index = binary(&source);
+                    let function = index
+                        .functions()
+                        .first()
+                        .expect("one entrypoint must be indexed");
+                    let proof = function
+                        .entrypoint()
+                        .expect("the standard entrypoint must carry proof");
+
+                    prop_assert_eq!(proof.id(), &function.id);
+                }
+            }
+        }
+    }
+
+    mod indexed_function {
+        mod entrypoint {
+            use crate::discover::spans::tests::binary;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn classifies_each_generated_binary_free_function(as_main in any::<bool>()) {
+                    let name = if as_main { "main" } else { "helper" };
+                    let source = format!("fn {name}() {{}}");
+                    let index = binary(&source);
+                    let function = index
+                        .functions()
+                        .first()
+                        .expect("one binary function must be indexed");
+
+                    prop_assert_eq!(function.entrypoint().is_some(), as_main);
+                }
+            }
+        }
+    }
+
     mod file_index {
         mod parse {
             use super::super::super::{Error, FunctionProjection, exceeds_model_identity_bound};

@@ -6658,25 +6658,25 @@ mod tests {
             let active = target("active");
             let inactive_target = target("inactive");
             let helper_target = target("helper");
-            let inactive = IndexedFunction {
-                id: inactive_target.id().clone(),
-                visibility: Visibility::PrivateImplementation,
-                activity: CfgActivity::Inactive {
+            let inactive = IndexedFunction::for_test(
+                inactive_target.id().clone(),
+                Visibility::PrivateImplementation,
+                CfgActivity::Inactive {
                     predicate: PredicateEvidence::new("#[cfg(windows)]")
                         .expect("the predicate must build"),
                 },
-                span: 0..32,
-                line: 1,
-                explicit_inputs: ExplicitInputs::Present,
-            };
-            let helper = IndexedFunction {
-                id: helper_target.id().clone(),
-                visibility: Visibility::PublicContract,
-                activity: CfgActivity::Active,
-                span: 0..32,
-                line: 1,
-                explicit_inputs: ExplicitInputs::Present,
-            };
+                0..32,
+                1,
+                ExplicitInputs::Present,
+            );
+            let helper = IndexedFunction::for_test(
+                helper_target.id().clone(),
+                Visibility::PublicContract,
+                CfgActivity::Active,
+                0..32,
+                1,
+                ExplicitInputs::Present,
+            );
             let discovery = Discovery::from_current(
                 TargetSet::new(vec![active.clone()]).expect("the target must build"),
                 Vec::new(),
@@ -8907,27 +8907,17 @@ mod tests {
 
             /// A process contract whose evidence requires schema V12.
             fn binary_entrypoint_run() -> Run {
-                use crate::model::function::SourceRange;
-                use crate::model::function::{
-                    CfgActivity, ExplicitInputs, FunctionId, ModulePath, TargetFunction,
-                    TargetKind, Visibility,
-                };
+                use crate::discover::current::test_binary_entrypoint;
+                use crate::model::function::{ModulePath, TargetKind};
 
                 let mut function = key("main");
                 function.target.kind = TargetKind::Binary;
                 function.module_path = ModulePath::parse("").expect("the root module must parse");
-                let target = TargetFunction::new(
-                    FunctionId {
-                        key: function.clone(),
-                        file: RepositoryPath::parse("src/main.rs")
-                            .expect("the binary path must parse"),
-                        span: SourceRange::new(0, 32).expect("the binary span must build"),
-                    },
-                    Visibility::BinaryEntrypoint,
-                    ExplicitInputs::None,
-                    &CfgActivity::Active,
-                )
-                .expect("a standard main must be admitted");
+                let target = test_binary_entrypoint(
+                    function.target.package.text(),
+                    function.target.name.text(),
+                );
+                assert_eq!(target.key(), &function);
                 let task = Task::new(
                     target,
                     TaskScope::TestUnitAndProperty {

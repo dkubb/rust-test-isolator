@@ -37,7 +37,8 @@ use crate::discover::targets::{Configurations, Discovery, SourceReadError, Sourc
 use crate::failure::FailureClass;
 use crate::git::blob::{AcquiredSource, AcquiredSources, SourceProjectionFailure};
 use crate::model::function::{
-    CargoTarget, CfgActivity, ExplicitInputs, FunctionKey, TargetFunction, TargetSet, Visibility,
+    CargoTarget, CfgActivity, Error as FunctionError, ExplicitInputs, FunctionKey, TargetFunction,
+    TargetSet, Visibility,
 };
 use crate::model::repository::RepositoryPath;
 use crate::model::selection::{FunctionQueries, FunctionQuery};
@@ -448,17 +449,12 @@ impl CurrentFunctions {
                     });
                 }
             };
-            let target = TargetFunction::new(
-                definition.id.clone(),
-                definition.visibility,
-                definition.explicit_inputs,
-                &definition.activity,
-            )
-            .map_err(|_source| Error::UnavailableQuery {
-                query: qualified(key),
-                function: qualified(key),
-                activity: definition.activity.clone(),
-            })?;
+            let target =
+                target_function(definition).map_err(|_source| Error::UnavailableQuery {
+                    query: qualified(key),
+                    function: qualified(key),
+                    activity: definition.activity.clone(),
+                })?;
             selected.insert(key.clone(), target);
         }
         excluded.sort_by(|left, right| {
@@ -565,13 +561,7 @@ impl CurrentFunctions {
                     });
                 }
             };
-            let target = TargetFunction::new(
-                candidate.id.clone(),
-                candidate.visibility,
-                candidate.explicit_inputs,
-                &candidate.activity,
-            )
-            .map_err(|_source| Error::UnavailableQuery {
+            let target = target_function(candidate).map_err(|_source| Error::UnavailableQuery {
                 query: query.original().to_owned(),
                 function: qualified(&candidate.id.key),
                 activity: candidate.activity.clone(),
@@ -586,6 +576,25 @@ impl CurrentFunctions {
             targets: TargetSet::from_keyed(targets),
             mappings,
         })
+    }
+}
+
+/// Converts one source-indexed definition into an admitted verification target.
+fn target_function(function: &IndexedFunction) -> Result<TargetFunction, FunctionError> {
+    if function.visibility == Visibility::BinaryEntrypoint {
+        let proof = function
+            .entrypoint()
+            .ok_or_else(|| FunctionError::InvalidEntrypoint {
+                function: function.id.key.qualified(),
+            })?;
+        Ok(TargetFunction::binary_entrypoint(proof))
+    } else {
+        TargetFunction::new(
+            function.id.clone(),
+            function.visibility,
+            function.explicit_inputs,
+            &function.activity,
+        )
     }
 }
 
@@ -952,8 +961,8 @@ mod tests {
     use crate::failure::FailureClass;
     use crate::git::blob::{AcquiredSource, AcquiredSourceCalls};
     use crate::model::function::{
-        CargoTarget, CfgActivity, ExplicitInputs, PackageName, PredicateEvidence, TargetKind,
-        TargetName,
+        CargoTarget, CfgActivity, ExplicitInputs, PackageName, PredicateEvidence, TargetFunction,
+        TargetKind, TargetName,
     };
     use crate::model::repository::RepositoryPath;
     use crate::model::selection::FunctionQueries;
@@ -1054,6 +1063,30 @@ mod tests {
             kind: TargetKind::Library,
         })
         .collect()
+    }
+
+    /// Builds a binary entrypoint through parsing, inventory, and exhaustive
+    /// selection rather than manufacturing parser authority in a test.
+    #[expect(
+        clippy::redundant_pub_crate,
+        reason = "the crate-visible re-export shares one parser-owned fixture without exposing the test module"
+    )]
+    pub(crate) fn binary_entrypoint(package: &str, target: &str) -> TargetFunction {
+        let (index, sources, configurations) = fixture(
+            vec![source(package, target, TargetKind::Binary, "src/main.rs")],
+            &[("src/main.rs", "fn main() {}")],
+        );
+        let current = inventory(&index, &sources, &configurations)
+            .expect("the binary entrypoint must inventory");
+        let default_targets =
+            once(source(package, target, TargetKind::Binary, "src/main.rs").target).collect();
+        current
+            .select_all(&default_targets)
+            .expect("the parser-confirmed binary entrypoint must select")
+            .selected
+            .into_iter()
+            .next()
+            .expect("one binary entrypoint must be selected")
     }
 
     /// Parses one non-empty exact query set.
@@ -1538,6 +1571,55 @@ mod tests {
     mod current_functions {
         mod select_all {
             use super::super::*;
+            use crate::model::function::Visibility;
+
+            #[test]
+            fn admits_only_the_parser_confirmed_binary_entrypoint() {
+                let (index, sources, configurations) = fixture(
+                    vec![source("alpha", "alpha", TargetKind::Binary, "src/main.rs")],
+                    &[("src/main.rs", "fn main() {}")],
+                );
+                let current = inventory(&index, &sources, &configurations)
+                    .expect("the binary entrypoint must inventory");
+                let default_targets =
+                    BTreeSet::from([
+                        source("alpha", "alpha", TargetKind::Binary, "src/main.rs").target
+                    ]);
+
+                let selection = current
+                    .select_all(&default_targets)
+                    .expect("the parser-confirmed entrypoint must select");
+                let selected = selection
+                    .selected
+                    .first()
+                    .expect("one entrypoint must be selected");
+
+                assert_eq!(selection.selected.len(), 1);
+                assert_eq!(selected.key().qualified(), "main");
+                assert_eq!(selected.visibility(), Visibility::BinaryEntrypoint);
+                assert_eq!(selected.explicit_inputs(), ExplicitInputs::None);
+            }
+
+            #[test]
+            fn refuses_an_input_bearing_binary_entrypoint() {
+                let (index, sources, configurations) = fixture(
+                    vec![source("alpha", "alpha", TargetKind::Binary, "src/main.rs")],
+                    &[("src/main.rs", "fn main(input: String) { drop(input); }")],
+                );
+                let current = inventory(&index, &sources, &configurations)
+                    .expect("the unsupported entrypoint must inventory explicitly");
+                let default_targets =
+                    BTreeSet::from([
+                        source("alpha", "alpha", TargetKind::Binary, "src/main.rs").target
+                    ]);
+
+                let error = current
+                    .select_all(&default_targets)
+                    .expect_err("an input-bearing entrypoint must refuse exhaustive selection");
+
+                assert!(matches!(&error, Error::UnsupportedFunction { detail, .. }
+                    if detail.contains("accepts an explicit runtime input")));
+            }
 
             #[test]
             fn partitions_active_and_inactive_current_definitions() {
@@ -2169,6 +2251,9 @@ mod tests {
 }
 
 #[cfg(test)]
+pub(crate) use tests::binary_entrypoint as test_binary_entrypoint;
+
+#[cfg(test)]
 /// Generated exact-query witnesses for the current catalog.
 #[expect(
     clippy::expect_used,
@@ -2673,8 +2758,8 @@ mod proptests {
 
     mod current_functions {
         mod select_all {
-            use super::super::{fixture, inventory, source};
-            use crate::model::function::{TargetKind, Visibility};
+            use super::super::{Error, fixture, inventory, source};
+            use crate::model::function::{ExplicitInputs, TargetKind, Visibility};
             use alloc::collections::BTreeSet;
             use proptest::prelude::*;
 
@@ -2715,6 +2800,59 @@ mod proptests {
                         },
                     );
                     prop_assert!(selection.excluded.is_empty());
+                }
+
+                #[test]
+                fn selects_each_generated_parser_confirmed_entrypoint(prefix in "\\n{0,8}") {
+                    let source_text = format!("{prefix}fn main() {{}}\n");
+                    let (index, sources, configurations) = fixture(
+                        vec![source("alpha", "alpha", TargetKind::Binary, "src/main.rs")],
+                        &[("src/main.rs", &source_text)],
+                    );
+                    let current = inventory(&index, &sources, &configurations)
+                        .expect("the generated entrypoint must inventory");
+
+                    let default_targets = BTreeSet::from([
+                        source("alpha", "alpha", TargetKind::Binary, "src/main.rs").target,
+                    ]);
+                    let selection = current
+                        .select_all(&default_targets)
+                        .expect("the generated entrypoint must select");
+                    let selected = selection
+                        .selected
+                        .first()
+                        .expect("one generated entrypoint must be selected");
+
+                    prop_assert_eq!(selection.selected.len(), 1);
+                    prop_assert_eq!(selected.key().qualified(), "main");
+                    prop_assert_eq!(selected.visibility(), Visibility::BinaryEntrypoint);
+                    prop_assert_eq!(selected.explicit_inputs(), ExplicitInputs::None);
+                }
+
+                #[test]
+                fn refuses_each_generated_input_bearing_entrypoint(
+                    name in "input_[a-z][a-z0-9_]{0,15}",
+                ) {
+                    let source_text = format!("fn main({name}: String) {{ drop({name}); }}\n");
+                    let (index, sources, configurations) = fixture(
+                        vec![source("alpha", "alpha", TargetKind::Binary, "src/main.rs")],
+                        &[("src/main.rs", &source_text)],
+                    );
+                    let current = inventory(&index, &sources, &configurations)
+                        .expect("the generated unsupported entrypoint must inventory explicitly");
+
+                    let default_targets = BTreeSet::from([
+                        source("alpha", "alpha", TargetKind::Binary, "src/main.rs").target,
+                    ]);
+                    let error = current
+                        .select_all(&default_targets)
+                        .expect_err("a generated input-bearing entrypoint must refuse");
+
+                    prop_assert!(
+                        matches!(error, Error::UnsupportedFunction { detail, .. }
+                            if detail.contains("accepts an explicit runtime input")),
+                        "the generated entrypoint must remain an unsupported function",
+                    );
                 }
             }
         }
