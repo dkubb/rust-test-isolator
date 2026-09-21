@@ -77,7 +77,9 @@ mod tests {
             assert!(events.contains("\"prefix\":\"tests::main\""));
             assert!(events.contains("\"prefix\":\"proptests::main\""));
             if mode.is_none() {
-                assert!(events.contains("tests::main::observes_process"));
+                assert!(events.contains("tests::main::accepts_the_named_argument"));
+                assert!(events.contains("tests::main::refuses_an_unknown_argument"));
+                assert!(events.contains("tests::main::refuses_a_missing_argument"));
                 assert!(events.contains("proptests::main::observes_generated_arguments"));
             }
             assert!(events.contains("\"verdict\":\"passed\""));
