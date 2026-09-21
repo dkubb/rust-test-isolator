@@ -689,6 +689,7 @@ mod tests {
     mod map_all {
         use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
         use crate::contracts::map::map_all;
+        use crate::discover::current::test_binary_entrypoint;
         use crate::failure::FailureClass;
         use crate::model::function::{
             CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
@@ -763,13 +764,18 @@ mod tests {
 
         /// A target carrying the given visibility and key.
         fn target(key: FunctionKey, visibility: Visibility) -> TargetFunction {
-            let id = FunctionId {
-                key,
-                file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
-                span: SourceRange::new(0, 32).expect("the span must build"),
-            };
+            if visibility == Visibility::BinaryEntrypoint {
+                let parsed =
+                    test_binary_entrypoint(key.target.package.text(), key.target.name.text());
+                assert_eq!(parsed.key(), &key);
+                return parsed;
+            }
             TargetFunction::new(
-                id,
+                FunctionId {
+                    key,
+                    file: RepositoryPath::parse("src/lib.rs").expect("the path must parse"),
+                    span: SourceRange::new(0, 32).expect("the span must build"),
+                },
                 visibility,
                 ExplicitInputs::Present,
                 &CfgActivity::Active,
@@ -1067,6 +1073,7 @@ mod tests {
 )]
 mod proptests {
     use crate::contracts::inventory::{SUPPORTED_RUNNER, TestInventory, parse};
+    use crate::discover::current::test_binary_entrypoint;
     use crate::model::function::{
         CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier, ModulePath,
         Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
@@ -1098,6 +1105,11 @@ mod proptests {
     }
 
     fn target(key: FunctionKey, visibility: Visibility) -> TargetFunction {
+        if visibility == Visibility::BinaryEntrypoint {
+            let parsed = test_binary_entrypoint(key.target.package.text(), key.target.name.text());
+            assert_eq!(parsed.key(), &key);
+            return parsed;
+        }
         TargetFunction::new(
             FunctionId {
                 key,
@@ -1121,7 +1133,7 @@ mod proptests {
             #[test]
             fn dispatches_generated_binary_process_contracts(ignored in any::<bool>()) {
                 use crate::contracts::inventory::{SUPPORTED_RUNNER, parse};
-                use crate::model::function::{CfgActivity, TargetFunction, TargetKind};
+                use crate::model::function::TargetKind;
                 use crate::model::repository::Version;
 
                 let mut function = key("beta", "main");
@@ -1140,11 +1152,7 @@ mod proptests {
                     }}
                 }).to_string();
                 let inventory = parse(&document, &Version::parse(SUPPORTED_RUNNER).expect("the pin must parse")).expect("the generated inventory must validate");
-                let selected = TargetFunction::new(
-                    target(function.clone(), Visibility::BinaryEntrypoint).id().clone(),
-                    Visibility::BinaryEntrypoint, ExplicitInputs::None,
-                    &CfgActivity::Active,
-                ).expect("the entrypoint must validate without explicit Rust inputs");
+                let selected = target(function.clone(), Visibility::BinaryEntrypoint);
                 let mapped = map_all(&[selected], &[(function.clone(), Visibility::BinaryEntrypoint, ExplicitInputs::None)], &inventory);
                 if ignored {
                     let error = mapped.expect_err("the ignored required provider must refuse");

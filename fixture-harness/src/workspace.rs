@@ -102,8 +102,8 @@ const BINARY_ENTRYPOINT_FILES: [(&str, &str); 3] = [
         include_str!("../fixtures/binary-entrypoint/src/main.rs"),
     ),
     (
-        "tests/entrypoint.rs",
-        include_str!("../fixtures/binary-entrypoint/tests/entrypoint.rs"),
+        "tests/process-contract.rs",
+        include_str!("../fixtures/binary-entrypoint/tests/process-contract.rs"),
     ),
 ];
 

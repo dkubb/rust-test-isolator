@@ -104,10 +104,10 @@ functions alone directly select those current functions; and the combination
 intersects the Git targets with the resolved function identities. At least one
 selector or function is required unless `--all-functions` is present. The
 exhaustive flag conflicts with both narrowing forms. It inventories the same
-canonical current functions, selects every active supported function in the
-default workspace members, and carries cfg-inactive and non-default-member
-functions as explicit exclusions. Unsupported identity or activity, duplicate
-active identity, malformed default-member metadata, and unusable contracts
+canonical current functions, selects every active supported function in every
+production workspace member, and carries cfg-inactive functions as explicit
+exclusions. Unsupported identity or activity, duplicate active identity,
+malformed Cargo metadata, and unusable contracts
 refuse before planning. The conventional `--` delimiter before the selector
 is accepted but has no semantic effect.
 
@@ -153,7 +153,8 @@ API.
 - `FunctionQuery`: bounded original projection plus an optional exact Cargo
   target qualifier.
 - `FunctionQueries`: a non-empty canonically ordered query set.
-- `TargetSelection`: exactly one of change, functions, or changed functions.
+- `TargetSelection`: exactly one of change, functions, changed functions, or
+  exhaustive current functions.
 - `ResolvedFunction`: original query, canonical `FunctionKey`, and selected or
   outside-change disposition.
 - `SourceSnapshot`: empty tree, commit tree, or captured current checkout.
@@ -173,7 +174,8 @@ API.
 - `FunctionKind`: free function, inherent method, or supported trait method.
 - `ExplicitInputs`: no receiver or value parameter, or at least one such
   runtime input; type and const generics do not count.
-- `Visibility`: public-contract surface or private implementation detail.
+- `Visibility`: binary-entrypoint process contract, public-contract surface,
+  or private implementation detail.
 - `CfgActivity`: active, inactive, or unsupported under the effective build
   configuration, with the evaluated predicate evidence.
 - `FunctionChange`: current identity, contributing hunks, and
@@ -960,9 +962,10 @@ Schema V13 adds `all-functions` to the closed selection kind. Its planned
 selection contains separate canonically ordered `functions` and `exclusions`
 arrays. Selected entries retain complete structured function identity and an
 explicit selected disposition. Exclusions retain the same identity, an
-excluded disposition, and either `cfg-inactive` with its predicate or
-`non-default-workspace-member`. The taskless form records only the exhaustive
-kind and does not fabricate queries. V1 through V12 rendering remains frozen.
+excluded disposition, and `cfg-inactive` with its predicate. The taskless form
+records only the exhaustive kind for valid requests and retains every
+contradictory raw selector or query on an invalid request. V1 through V12
+rendering remains frozen.
 
 Schema V12 adds the `binary-entrypoint` contract visibility for admitted
 standard root binary entrypoints. Both unit and property contracts are required

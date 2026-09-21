@@ -81,7 +81,7 @@ use crate::git::normalize::{self, resolved_change};
 use crate::git::postflight;
 use crate::git::resolve::{after_tree, snapshot_tree};
 use crate::git::snapshot::{self, RecordedInputs};
-use crate::model::function::{CargoTarget, PackageName, TargetFunction, TargetKind};
+use crate::model::function::{PackageName, TargetFunction, TargetKind};
 use crate::model::repository::{
     AbsolutePath, BuildConfiguration, CargoExecutionInputs, Error as RepositoryError,
     FeatureSelection, ObjectId, Profile, RepositoryPath, RepositorySnapshot, Subdirectory,
@@ -3774,8 +3774,6 @@ fn discovered_for_run<'runner>(
 struct AcquiredDiscoveryInputs {
     /// Every supported production Cargo target in metadata order.
     targets: Vec<SourceTarget>,
-    /// Cargo targets belonging to default workspace members.
-    default_targets: BTreeSet<CargoTarget>,
     /// Exact package compiler configurations under the run axes.
     configurations: Configurations,
 }
@@ -3826,11 +3824,6 @@ fn acquire_discovery_inputs(
         }
     };
     let targets: Vec<SourceTarget> = workspace_context.index.targets().cloned().collect();
-    let default_targets = workspace_context
-        .default_targets
-        .iter()
-        .map(|target| target.target.clone())
-        .collect();
     configurations(
         executor,
         directory,
@@ -3842,7 +3835,6 @@ fn acquire_discovery_inputs(
     .map_err(before_report_probe)
     .map(|configurations| AcquiredDiscoveryInputs {
         targets,
-        default_targets,
         configurations,
     })
 }
@@ -3928,6 +3920,10 @@ fn current_inventory_from_inputs<'runner>(
 }
 
 /// Acquires one final discovery and its normalized schema-V9 selection.
+#[expect(
+    clippy::return_and_then,
+    reason = "selection arms compose their own fallible discovery without an intermediate partial state"
+)]
 fn selected_discovery_for_run<'runner>(
     git: &'runner dyn Runner,
     executor: &dyn Executor,
@@ -3940,77 +3936,73 @@ fn selected_discovery_for_run<'runner>(
     let inputs = acquire_discovery_inputs(executor, directory, context, cancellation)?;
     match resolved_selection {
         ResolvedTargetSelection::AllFunctions => {
-            let (current, snapshot) = current_inventory_from_inputs(
-                git,
-                checkout,
-                &inputs.targets,
-                &inputs.configurations,
-            )?;
-            let all = current
-                .select_all(&inputs.default_targets)
-                .map_err(before_report_current_projection)?;
-            let evidence = RunSelection::AllFunctions {
-                selected: all.selected.clone(),
-                excluded: all.excluded.clone(),
-            };
-            Ok((
-                CapturedDiscovery {
-                    discovery: all.discovery,
-                    snapshot,
-                },
-                evidence,
-            ))
+            current_inventory_from_inputs(git, checkout, &inputs.targets, &inputs.configurations)
+                .and_then(|(current, snapshot)| {
+                    current
+                        .select_all()
+                        .map_err(before_report_current_projection)
+                        .map(|all| {
+                            let evidence = RunSelection::AllFunctions {
+                                selected: all.selected.clone(),
+                                excluded: all.excluded.clone(),
+                            };
+                            (
+                                CapturedDiscovery {
+                                    discovery: all.discovery,
+                                    snapshot,
+                                },
+                                evidence,
+                            )
+                        })
+                })
         }
         ResolvedTargetSelection::Change { selector, change } => {
             changed_discovery_from_inputs(git, &change, &inputs.targets, &inputs.configurations)
                 .map(|captured| (captured, RunSelection::change(selector)))
         }
-        ResolvedTargetSelection::Functions { functions } => {
-            let (current, resolved, snapshot) = current_functions_from_inputs(
-                git,
-                checkout,
-                &inputs.targets,
-                &inputs.configurations,
-                &functions,
-            )?;
+        ResolvedTargetSelection::Functions { functions } => current_functions_from_inputs(
+            git,
+            checkout,
+            &inputs.targets,
+            &inputs.configurations,
+            &functions,
+        )
+        .map(|(current, resolved, snapshot)| {
             let function_selection = select_current(&current, resolved);
             let evidence = RunSelection::functions(&function_selection);
-            Ok((
+            (
                 CapturedDiscovery {
                     discovery: function_selection.discovery().clone(),
                     snapshot,
                 },
                 evidence,
-            ))
-        }
+            )
+        }),
         ResolvedTargetSelection::ChangedFunctions {
             selector,
             functions,
             change,
-        } => {
-            let (_current, resolved, _current_snapshot) = current_functions_from_inputs(
-                git,
-                checkout,
-                &inputs.targets,
-                &inputs.configurations,
-                &functions,
-            )?;
-            let changed = changed_discovery_from_inputs(
-                git,
-                &change,
-                &inputs.targets,
-                &inputs.configurations,
-            )?;
-            let function_selection = intersect_changed(changed.discovery(), resolved);
-            let evidence = RunSelection::changed_functions(selector, &function_selection);
-            Ok((
-                CapturedDiscovery {
-                    discovery: function_selection.discovery().clone(),
-                    snapshot: changed.snapshot,
-                },
-                evidence,
-            ))
-        }
+        } => current_functions_from_inputs(
+            git,
+            checkout,
+            &inputs.targets,
+            &inputs.configurations,
+            &functions,
+        )
+        .and_then(|(_current, resolved, _current_snapshot)| {
+            changed_discovery_from_inputs(git, &change, &inputs.targets, &inputs.configurations)
+                .map(|changed| {
+                    let function_selection = intersect_changed(changed.discovery(), resolved);
+                    let evidence = RunSelection::changed_functions(selector, &function_selection);
+                    (
+                        CapturedDiscovery {
+                            discovery: function_selection.discovery().clone(),
+                            snapshot: changed.snapshot,
+                        },
+                        evidence,
+                    )
+                })
+        }),
     }
 }
 
@@ -15555,7 +15547,7 @@ fn main() {
         }
 
         /// A scratch repository holding the given committed package.
-        fn packaged(manifest: &str, library: &str) -> Repo {
+        pub(super) fn packaged(manifest: &str, library: &str) -> Repo {
             packaged_at(manifest, "src/lib.rs", library)
         }
 
@@ -18311,6 +18303,7 @@ fn main() {
     }
 
     use crate::model::task::JobLimit;
+    use crate::pipeline::Request;
     use core::num::NonZeroUsize;
 
     /// Runs one generated full-pipeline contract through the real public API.
@@ -18357,6 +18350,42 @@ fn main() {
         let combined = run::run(&combined_request, combined_repo.path())
             .expect("the generated changed-function run must complete");
         [direct, combined]
+    }
+
+    /// Runs exhaustive success and every selection-specific discovery refusal.
+    pub(super) fn property_selection_runs(
+        fail_fast: bool,
+        verbose: bool,
+    ) -> (super::Report, super::Error) {
+        let configured = |mut request: Request| {
+            request.fail_fast = fail_fast;
+            request.verbose = verbose;
+            request
+        };
+
+        let exhaustive_repo = run::witness();
+        let exhaustive = run::run(
+            &configured(Request {
+                selector: None,
+                all_functions: true,
+                ..run::request()
+            }),
+            exhaustive_repo.path(),
+        )
+        .expect("the generated exhaustive run must complete");
+
+        let unsupported_repo = run::packaged(MANIFEST, "pub fn caf\u{e9}() {}\n");
+        let unsupported = run::run(
+            &configured(Request {
+                selector: None,
+                all_functions: true,
+                ..run::request()
+            }),
+            unsupported_repo.path(),
+        )
+        .expect_err("unsupported exhaustive current discovery must refuse");
+
+        (exhaustive, unsupported)
     }
 }
 
@@ -18572,8 +18601,9 @@ mod proptests {
             listing_failure_witness, mutation_request_with_jobs, run as stable_run,
         };
         use crate::pipeline::tests::{
-            property_function_runs, property_run, run::exercise_listing_presentations,
-            run::exercise_private_render_contract, run::property_contract_scenario_matrix,
+            property_function_runs, property_run, property_selection_runs,
+            run::exercise_listing_presentations, run::exercise_private_render_contract,
+            run::property_contract_scenario_matrix,
         };
         use crate::pipeline::{Error, Request, configuration_from, run, run_with_cleanup_and_root};
         use crate::process::{Cancellation, ProcessExecutor};
@@ -18642,6 +18672,22 @@ mod proptests {
                 prop_assert_eq!(report.status, ExitStatus::Success);
                 prop_assert!(report.events.contains("\"verdict\":\"passed\""));
                 prop_assert!(report.events.contains("\"termination\":\"completed\""));
+            }
+
+            #[test]
+            fn preserves_exhaustive_and_refused_selection_paths(
+                fail_fast in any::<bool>(),
+                verbose in any::<bool>(),
+            ) {
+                let (exhaustive, refusal) = property_selection_runs(fail_fast, verbose);
+
+                prop_assert_eq!(exhaustive.status, ExitStatus::Success);
+                prop_assert!(exhaustive.events.contains("\"kind\":\"all-functions\""));
+                prop_assert!(refusal.to_string().contains("unsupported production function"));
+                let report = refusal
+                    .terminal_report()
+                    .expect("the generated exhaustive refusal must retain evidence");
+                prop_assert!(report.events.contains("\"kind\":\"all-functions\""));
             }
 
             #[test]

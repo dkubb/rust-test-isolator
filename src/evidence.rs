@@ -50,9 +50,7 @@
 pub mod json;
 
 use crate::cli::Mode;
-use crate::discover::current::{
-    ExcludedFunction, ExclusionReason, FunctionDisposition, FunctionSelection,
-};
+use crate::discover::current::{ExcludedFunction, FunctionDisposition, FunctionSelection};
 use crate::evidence::json::{Key, KnownKey, Object, Value};
 use crate::failure::FailureClass;
 use crate::model::contract::{
@@ -61,7 +59,7 @@ use crate::model::contract::{
 };
 use crate::model::digest::{Digest, Encoder};
 use crate::model::function::{
-    CfgActivity, FunctionId, FunctionKey, Owner, TargetFunction, TraitPath, Visibility,
+    FunctionId, FunctionKey, Owner, TargetFunction, TraitPath, Visibility,
 };
 use crate::model::mutation::MutationCandidate;
 use crate::model::repository::{AbsolutePath, Error as RepositoryError, RepositorySnapshot};
@@ -167,6 +165,11 @@ impl fmt::Display for LegacyContractPrefixWidening {
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
+    /// An older schema cannot express exhaustive current-function selection.
+    LegacyAllFunctions {
+        /// The requested incompatible schema.
+        schema_version: SchemaVersion,
+    },
     /// An older schema cannot express a process contract.
     LegacyBinaryEntrypoint {
         /// The requested incompatible schema.
@@ -283,6 +286,10 @@ impl fmt::Display for Error {
     )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::LegacyAllFunctions { schema_version } => write!(
+                f,
+                "evidence schema {schema_version} cannot represent all-functions selection"
+            ),
             Self::LegacyBinaryEntrypoint { schema_version } => write!(
                 f,
                 "evidence schema {schema_version} cannot represent binary-entrypoint contracts"
@@ -330,7 +337,8 @@ impl error::Error for Error {
         match self {
             Self::Json { source } => Some(source),
             Self::ArtifactPath { source } => Some(source),
-            Self::LegacyBinaryEntrypoint { .. }
+            Self::LegacyAllFunctions { .. }
+            | Self::LegacyBinaryEntrypoint { .. }
             | Self::UnsupportedSchemaVersion { .. }
             | Self::IntegerOutOfRange { .. }
             | Self::LegacyTaskIdentityCollision { .. }
@@ -381,9 +389,9 @@ pub enum SchemaVersion {
     V10,
     /// Retains supported generic trait arguments in structured owner identity.
     V11,
-    /// Adds exhaustive current-function selection and inventory evidence.
-    V12,
     /// Adds standard binary-entrypoint process contracts.
+    V12,
+    /// Adds exhaustive current-function selection and inventory evidence.
     V13,
 }
 
@@ -1842,14 +1850,34 @@ impl InvocationFailure {
     /// canonical JSON.
     #[inline]
     pub fn event(&self) -> Result<Event, Error> {
+        if self.schema_version < SchemaVersion::V13 && self.all_functions {
+            return Err(Error::LegacyAllFunctions {
+                schema_version: self.schema_version,
+            });
+        }
         let cause = self.failure.cause();
         let selection = if self.schema_version >= SchemaVersion::V13 && self.all_functions {
+            let mut fields = vec![(
+                KnownKey::Kind.into(),
+                Value::Text("all-functions".to_owned()),
+            )];
+            if !self.functions.is_empty() {
+                fields.push((
+                    KnownKey::Queries.into(),
+                    Value::Array(
+                        self.functions
+                            .iter()
+                            .map(|query| Value::Text(query.clone()))
+                            .collect(),
+                    ),
+                ));
+            }
+            if let Some(selector) = &self.selector {
+                fields.push((KnownKey::Selector.into(), Value::Text(selector.clone())));
+            }
             (
                 KnownKey::Selection.into(),
-                Value::Object(Object::from_known(vec![(
-                    KnownKey::Kind.into(),
-                    Value::Text("all-functions".to_owned()),
-                )])),
+                Value::Object(Object::from_known(fields)),
             )
         } else if self.schema_version >= SchemaVersion::V9 {
             let kind = match (self.selector.is_some(), self.functions.is_empty()) {
@@ -2097,18 +2125,11 @@ impl RunSelection {
                         &wire_function_key(schema_version, &function.id.key),
                     );
                     encoder.field("excluded");
-                    encoder.field(match exclusion.reason {
-                        ExclusionReason::NonDefaultWorkspaceMember => {
-                            "non-default-workspace-member"
-                        }
-                        ExclusionReason::InactiveConfiguration => "cfg-inactive",
-                    });
+                    encoder.field("cfg-inactive");
                     encoder.field(&function.id.file.to_string());
                     encoder.field(&function.id.span.start().to_string());
                     encoder.field(&function.id.span.end().to_string());
-                    if let CfgActivity::Inactive { predicate } = &function.activity {
-                        encoder.field(predicate.text());
-                    }
+                    encoder.field(exclusion.predicate.text());
                     encoder.field("");
                 }
             }
@@ -2506,6 +2527,8 @@ impl Run {
                 self.options,
                 schema_version,
             )
+        } else if matches!(self.selection, RunSelection::AllFunctions { .. }) {
+            self.run_id
         } else {
             let selector = self
                 .selection
@@ -2574,6 +2597,13 @@ impl Run {
 
     /// Every outcome in one injective selected-schema task order.
     fn wire_outcomes(&self) -> Result<Vec<&TaskOutcome>, Error> {
+        if self.schema_version < SchemaVersion::V13
+            && matches!(&self.selection, RunSelection::AllFunctions { .. })
+        {
+            return Err(Error::LegacyAllFunctions {
+                schema_version: self.schema_version,
+            });
+        }
         let mut outcomes = self.summary.outcomes().collect::<Vec<_>>();
         if self.schema_version < SchemaVersion::V12
             && (outcomes
@@ -3743,27 +3773,17 @@ fn all_function_selection_fields(
                     ),
                     (
                         KnownKey::Reason.into(),
-                        Value::Text(
-                            match exclusion.reason {
-                                ExclusionReason::NonDefaultWorkspaceMember => {
-                                    "non-default-workspace-member"
-                                }
-                                ExclusionReason::InactiveConfiguration => "cfg-inactive",
-                            }
-                            .to_owned(),
-                        ),
+                        Value::Text("cfg-inactive".to_owned()),
                     ),
                     (
                         KnownKey::Target.into(),
                         function_detail(schema_version, &function.id, function.visibility),
                     ),
                 ];
-                if let CfgActivity::Inactive { predicate } = &function.activity {
-                    fields.push((
-                        KnownKey::Predicate.into(),
-                        Value::Text(predicate.text().to_owned()),
-                    ));
-                }
+                fields.push((
+                    KnownKey::Predicate.into(),
+                    Value::Text(exclusion.predicate.text().to_owned()),
+                ));
                 Value::Object(Object::from_known(fields))
             })
             .collect(),
@@ -4844,6 +4864,7 @@ mod tests {
             match error {
                 Error::LegacyTaskIdentityCollision { collision } => Ok(collision),
                 other @ (Error::Json { .. }
+                | Error::LegacyAllFunctions { .. }
                 | Error::LegacyBinaryEntrypoint { .. }
                 | Error::UnsupportedSchemaVersion { .. }
                 | Error::IntegerOutOfRange { .. }
@@ -6169,6 +6190,13 @@ mod tests {
                             "evidence schema version \"14\" is not supported by this build"
                         );
                         assert_eq!(
+                            Error::LegacyAllFunctions {
+                                schema_version: SchemaVersion::V12
+                            }
+                            .to_string(),
+                            "evidence schema 12 cannot represent all-functions selection"
+                        );
+                        assert_eq!(
                             Error::LegacyBinaryEntrypoint {
                                 schema_version: SchemaVersion::V11
                             }
@@ -6477,6 +6505,8 @@ mod tests {
         }
 
         mod event {
+            use crate::evidence::{Error, SchemaVersion};
+
             #[test]
             fn composes_the_exact_exhaustive_taskless_selection() {
                 let event = super::failure(true)
@@ -6486,6 +6516,21 @@ mod tests {
 
                 assert!(event.contains("\"selection\":{\"kind\":\"all-functions\"}"));
                 assert!(!event.contains("\"queries\""));
+            }
+
+            #[test]
+            fn refuses_exhaustive_selection_in_every_older_schema() {
+                for number in 1..SchemaVersion::V13.number() {
+                    let schema_version = SchemaVersion::parse(&number.to_string())
+                        .expect("the legacy schema must parse");
+                    let evidence =
+                        super::failure(true).with_schema_version_for_test(schema_version);
+
+                    assert_eq!(
+                        evidence.event(),
+                        Err(Error::LegacyAllFunctions { schema_version })
+                    );
+                }
             }
         }
     }
@@ -6563,9 +6608,7 @@ mod tests {
             FunctionDisposition, Mode, Run, RunOptions, function_selection, inherent_owner,
             options, snapshot, target, task_with_owner, trait_owner,
         };
-        use crate::discover::current::{
-            AllFunctionSelection, ExcludedFunction, ExclusionReason, FunctionSelection,
-        };
+        use crate::discover::current::{AllFunctionSelection, ExcludedFunction, FunctionSelection};
         use crate::discover::spans::IndexedFunction;
         use crate::discover::targets::Discovery;
         use crate::evidence::json::{Key, KnownKey, Value};
@@ -6654,29 +6697,20 @@ mod tests {
         }
 
         #[test]
-        fn renders_exact_inactive_and_non_default_exclusions() {
+        fn renders_an_exact_inactive_exclusion() {
             let active = target("active");
             let inactive_target = target("inactive");
-            let helper_target = target("helper");
-            let inactive = IndexedFunction {
-                id: inactive_target.id().clone(),
-                visibility: Visibility::PrivateImplementation,
-                activity: CfgActivity::Inactive {
+            let inactive = IndexedFunction::for_test(
+                inactive_target.id().clone(),
+                Visibility::PrivateImplementation,
+                CfgActivity::Inactive {
                     predicate: PredicateEvidence::new("#[cfg(windows)]")
                         .expect("the predicate must build"),
                 },
-                span: 0..32,
-                line: 1,
-                explicit_inputs: ExplicitInputs::Present,
-            };
-            let helper = IndexedFunction {
-                id: helper_target.id().clone(),
-                visibility: Visibility::PublicContract,
-                activity: CfgActivity::Active,
-                span: 0..32,
-                line: 1,
-                explicit_inputs: ExplicitInputs::Present,
-            };
+                0..32,
+                1,
+                ExplicitInputs::Present,
+            );
             let discovery = Discovery::from_current(
                 TargetSet::new(vec![active.clone()]).expect("the target must build"),
                 Vec::new(),
@@ -6684,10 +6718,10 @@ mod tests {
             let all = AllFunctionSelection::for_test(
                 discovery,
                 vec![active],
-                vec![
-                    ExcludedFunction::for_test(inactive, ExclusionReason::InactiveConfiguration),
-                    ExcludedFunction::for_test(helper, ExclusionReason::NonDefaultWorkspaceMember),
-                ],
+                vec![ExcludedFunction::for_test(
+                    inactive,
+                    PredicateEvidence::new("#[cfg(windows)]").expect("the predicate must build"),
+                )],
             );
 
             let rendered = rendered(RunSelection::AllFunctions {
@@ -6701,11 +6735,10 @@ mod tests {
                 .and_then(serde_json::Value::as_array)
                 .expect("the exclusions must exist");
 
-            assert_eq!(exclusions.len(), 2);
+            assert_eq!(exclusions.len(), 1);
             let inactive_exclusion = exclusions
                 .first()
                 .expect("the inactive exclusion must exist");
-            let helper_exclusion = exclusions.get(1).expect("the helper exclusion must exist");
             assert_eq!(
                 inactive_exclusion
                     .pointer("/reason")
@@ -6718,13 +6751,6 @@ mod tests {
                     .and_then(serde_json::Value::as_str),
                 Some("#[cfg(windows)]")
             );
-            assert_eq!(
-                helper_exclusion
-                    .pointer("/reason")
-                    .and_then(serde_json::Value::as_str),
-                Some("non-default-workspace-member")
-            );
-            assert!(helper_exclusion.get("predicate").is_none());
         }
 
         #[test]
@@ -8037,8 +8063,43 @@ mod tests {
             .render()
             .expect("the exhaustive taskless request must render");
 
-            assert!(evidence.contains("\"selection\":{\"kind\":\"all-functions\"}"));
-            assert!(!evidence.contains("\"queries\""));
+            let event: serde_json::Value =
+                serde_json::from_str(&evidence).expect("the evidence must be valid JSON");
+            let expected: serde_json::Value = serde_json::from_str(r#"{"kind":"all-functions"}"#)
+                .expect("the static expected selection must be valid JSON");
+
+            assert_eq!(event.pointer("/selection"), Some(&expected));
+        }
+
+        #[test]
+        fn preserves_conflicting_all_functions_operands_before_planning() {
+            let query = "pipeline::run".to_owned();
+            let evidence = InvocationFailure::new_selection(
+                Some("HEAD"),
+                &[query],
+                true,
+                Mode::Test,
+                JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                false,
+                false,
+                PlanlessFailure::refusal(
+                    PlanlessStage::Selector,
+                    FailureClass::Contract,
+                    "selection refused",
+                ),
+                Vec::new(),
+            )
+            .render()
+            .expect("the conflicting request must render truthfully");
+
+            let event: serde_json::Value =
+                serde_json::from_str(&evidence).expect("the evidence must be valid JSON");
+            let expected: serde_json::Value = serde_json::from_str(
+                r#"{"kind":"all-functions","queries":["pipeline::run"],"selector":"HEAD"}"#,
+            )
+            .expect("the static expected selection must be valid JSON");
+
+            assert_eq!(event.pointer("/selection"), Some(&expected));
         }
 
         #[test]
@@ -8907,27 +8968,17 @@ mod tests {
 
             /// A process contract whose evidence requires schema V12.
             fn binary_entrypoint_run() -> Run {
-                use crate::model::function::SourceRange;
-                use crate::model::function::{
-                    CfgActivity, ExplicitInputs, FunctionId, ModulePath, TargetFunction,
-                    TargetKind, Visibility,
-                };
+                use crate::discover::current::test_binary_entrypoint;
+                use crate::model::function::{ModulePath, TargetKind};
 
                 let mut function = key("main");
                 function.target.kind = TargetKind::Binary;
                 function.module_path = ModulePath::parse("").expect("the root module must parse");
-                let target = TargetFunction::new(
-                    FunctionId {
-                        key: function.clone(),
-                        file: RepositoryPath::parse("src/main.rs")
-                            .expect("the binary path must parse"),
-                        span: SourceRange::new(0, 32).expect("the binary span must build"),
-                    },
-                    Visibility::BinaryEntrypoint,
-                    ExplicitInputs::None,
-                    &CfgActivity::Active,
-                )
-                .expect("a standard main must be admitted");
+                let target = test_binary_entrypoint(
+                    function.target.package.text(),
+                    function.target.name.text(),
+                );
+                assert_eq!(target.key(), &function);
                 let task = Task::new(
                     target,
                     TaskScope::TestUnitAndProperty {
@@ -8949,6 +9000,30 @@ mod tests {
                     )
                     .expect("the process outcome must record"),
                 )
+            }
+
+            #[test]
+            fn refuses_exhaustive_selection_in_every_older_schema() {
+                use crate::evidence::RunSelection;
+                for number in 1..SchemaVersion::V13.number() {
+                    let schema_version = SchemaVersion::parse(&number.to_string())
+                        .expect("the legacy schema must parse");
+                    let run = Run::selected(
+                        RunSelection::AllFunctions {
+                            selected: Vec::new(),
+                            excluded: Vec::new(),
+                        },
+                        options(),
+                        RunSummary::from_outcomes(snapshot('a'), Mode::Test, Vec::new())
+                            .expect("the empty summary must compose"),
+                    )
+                    .with_schema_version_for_test(schema_version);
+
+                    assert_eq!(
+                        run.events(),
+                        Err(Error::LegacyAllFunctions { schema_version })
+                    );
+                }
             }
 
             #[test]
@@ -10824,6 +10899,7 @@ mod tests {
     reason = "property contracts stay inline with the production function they verify"
 )]
 mod proptests {
+
     #[expect(
         clippy::expect_used,
         reason = "the generated accessor witnesses require one valid checked collision"
@@ -10849,6 +10925,7 @@ mod proptests {
             match error {
                 Error::LegacyTaskIdentityCollision { collision } => Ok(collision),
                 other @ (Error::Json { .. }
+                | Error::LegacyAllFunctions { .. }
                 | Error::LegacyBinaryEntrypoint { .. }
                 | Error::UnsupportedSchemaVersion { .. }
                 | Error::IntegerOutOfRange { .. }
@@ -11128,7 +11205,9 @@ mod proptests {
     )]
     mod invocation_failure {
         use crate::cli::Mode;
-        use crate::evidence::{InvocationFailure, PlanlessFailure, PlanlessStage};
+        use crate::evidence::{
+            Error, InvocationFailure, PlanlessFailure, PlanlessStage, SchemaVersion,
+        };
         use crate::failure::FailureClass;
         use crate::model::task::JobLimit;
         use core::num::NonZeroUsize;
@@ -11167,6 +11246,21 @@ mod proptests {
             use super::*;
 
             proptest! {
+                #[test]
+                fn refuses_exhaustive_selection_in_each_generated_legacy_schema(
+                    number in 1..SchemaVersion::V13.number(),
+                ) {
+                    let schema_version = SchemaVersion::parse(&number.to_string())
+                        .expect("the generated legacy schema must parse");
+                    let evidence = super::failure(true, "inventory refused")
+                        .with_schema_version_for_test(schema_version);
+
+                    prop_assert_eq!(
+                        evidence.event(),
+                        Err(Error::LegacyAllFunctions { schema_version }),
+                    );
+                }
+
                 #[test]
                 fn renders_each_generated_refusal_detail(detail in "[a-z]{1,24}") {
                     let rendered = super::failure(true, &detail)
@@ -11425,7 +11519,7 @@ mod proptests {
                 task_with_owner,
             };
             use crate::cli::Mode;
-            use crate::evidence::{Error, Run, SchemaVersion, coverage_claim};
+            use crate::evidence::{Error, Run, RunSelection, SchemaVersion, coverage_claim};
             use crate::failure::FailureClass;
             use crate::model::contract::{TestClass, Unit};
             use crate::model::function::{Owner, TraitPath, TypePath};
@@ -11484,6 +11578,29 @@ mod proptests {
             }
 
             proptest! {
+                #[test]
+                fn refuses_exhaustive_selection_in_each_generated_legacy_schema(
+                    number in 1..SchemaVersion::V13.number(),
+                ) {
+                    let schema_version = SchemaVersion::parse(&number.to_string())
+                        .expect("the generated legacy schema must parse");
+                    let run = Run::selected(
+                        RunSelection::AllFunctions {
+                            selected: Vec::new(),
+                            excluded: Vec::new(),
+                        },
+                        options(),
+                        RunSummary::from_outcomes(snapshot('a'), Mode::Test, Vec::new())
+                            .expect("the empty summary must compose"),
+                    )
+                    .with_schema_version_for_test(schema_version);
+
+                    prop_assert_eq!(
+                        run.events(),
+                        Err(Error::LegacyAllFunctions { schema_version }),
+                    );
+                }
+
                 #[test]
                 fn refuses_every_generated_distinct_legacy_owner_pair(
                     first_leaf in "[A-Z][A-Za-z0-9_]{0,7}",

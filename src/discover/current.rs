@@ -37,7 +37,8 @@ use crate::discover::targets::{Configurations, Discovery, SourceReadError, Sourc
 use crate::failure::FailureClass;
 use crate::git::blob::{AcquiredSource, AcquiredSources, SourceProjectionFailure};
 use crate::model::function::{
-    CargoTarget, CfgActivity, ExplicitInputs, FunctionKey, TargetFunction, TargetSet, Visibility,
+    CargoTarget, CfgActivity, Error as FunctionError, ExplicitInputs, FunctionKey,
+    PredicateEvidence, TargetFunction, TargetSet, Visibility,
 };
 use crate::model::repository::RepositoryPath;
 use crate::model::selection::{FunctionQueries, FunctionQuery};
@@ -333,18 +334,8 @@ struct UnsupportedCurrentFunction {
 pub(crate) struct ExcludedFunction {
     /// The exact parser-confirmed definition.
     pub function: IndexedFunction,
-    /// Why it is outside the production denominator.
-    pub reason: ExclusionReason,
-}
-
-/// Why one exactly inventoried definition is outside the production
-/// denominator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExclusionReason {
-    /// Cargo does not build the function's workspace member by default.
-    NonDefaultWorkspaceMember,
-    /// The production definition is inactive under the effective cfg.
-    InactiveConfiguration,
+    /// The exact inactive configuration predicate.
+    pub predicate: PredicateEvidence,
 }
 
 impl ExcludedFunction {
@@ -352,8 +343,11 @@ impl ExcludedFunction {
     #[cfg(test)]
     #[inline]
     #[must_use]
-    pub(crate) const fn for_test(function: IndexedFunction, reason: ExclusionReason) -> Self {
-        Self { function, reason }
+    pub(crate) const fn for_test(function: IndexedFunction, predicate: PredicateEvidence) -> Self {
+        Self {
+            function,
+            predicate,
+        }
     }
 }
 
@@ -394,10 +388,7 @@ impl CurrentFunctions {
     ///
     /// Refuses unsupported identities, undecidable activity, or multiple
     /// active definitions of one canonical identity.
-    pub(crate) fn select_all(
-        &self,
-        default_targets: &BTreeSet<CargoTarget>,
-    ) -> Result<AllFunctionSelection, Error> {
+    pub(crate) fn select_all(&self) -> Result<AllFunctionSelection, Error> {
         if let Some(function) = self.unsupported.first() {
             return Err(Error::UnsupportedFunction {
                 target: Box::new(function.target.clone()),
@@ -410,25 +401,13 @@ impl CurrentFunctions {
         let mut selected = BTreeMap::new();
         let mut excluded = Vec::new();
         for (key, definitions) in &self.functions {
-            if !default_targets.contains(&key.target) {
-                excluded.extend(
-                    definitions
-                        .iter()
-                        .cloned()
-                        .map(|function| ExcludedFunction {
-                            function,
-                            reason: ExclusionReason::NonDefaultWorkspaceMember,
-                        }),
-                );
-                continue;
-            }
             let mut active = Vec::new();
             for definition in definitions {
                 match &definition.activity {
                     CfgActivity::Active => active.push(definition),
-                    CfgActivity::Inactive { .. } => excluded.push(ExcludedFunction {
+                    CfgActivity::Inactive { predicate } => excluded.push(ExcludedFunction {
                         function: definition.clone(),
-                        reason: ExclusionReason::InactiveConfiguration,
+                        predicate: predicate.clone(),
                     }),
                     CfgActivity::Unsupported { predicate } => {
                         return Err(Error::UnsupportedActivity {
@@ -448,17 +427,12 @@ impl CurrentFunctions {
                     });
                 }
             };
-            let target = TargetFunction::new(
-                definition.id.clone(),
-                definition.visibility,
-                definition.explicit_inputs,
-                &definition.activity,
-            )
-            .map_err(|_source| Error::UnavailableQuery {
-                query: qualified(key),
-                function: qualified(key),
-                activity: definition.activity.clone(),
-            })?;
+            let target =
+                target_function(definition).map_err(|_source| Error::UnavailableQuery {
+                    query: qualified(key),
+                    function: qualified(key),
+                    activity: definition.activity.clone(),
+                })?;
             selected.insert(key.clone(), target);
         }
         excluded.sort_by(|left, right| {
@@ -565,13 +539,7 @@ impl CurrentFunctions {
                     });
                 }
             };
-            let target = TargetFunction::new(
-                candidate.id.clone(),
-                candidate.visibility,
-                candidate.explicit_inputs,
-                &candidate.activity,
-            )
-            .map_err(|_source| Error::UnavailableQuery {
+            let target = target_function(candidate).map_err(|_source| Error::UnavailableQuery {
                 query: query.original().to_owned(),
                 function: qualified(&candidate.id.key),
                 activity: candidate.activity.clone(),
@@ -586,6 +554,25 @@ impl CurrentFunctions {
             targets: TargetSet::from_keyed(targets),
             mappings,
         })
+    }
+}
+
+/// Converts one source-indexed definition into an admitted verification target.
+fn target_function(function: &IndexedFunction) -> Result<TargetFunction, FunctionError> {
+    if function.visibility == Visibility::BinaryEntrypoint {
+        let proof = function
+            .entrypoint()
+            .ok_or_else(|| FunctionError::InvalidEntrypoint {
+                function: function.id.key.qualified(),
+            })?;
+        Ok(TargetFunction::binary_entrypoint(proof))
+    } else {
+        TargetFunction::new(
+            function.id.clone(),
+            function.visibility,
+            function.explicit_inputs,
+            &function.activity,
+        )
     }
 }
 
@@ -945,22 +932,21 @@ fn source_refusal(acquisition: &AcquiredSource, cause: Error) -> Error {
     reason = "tests fail by panicking; the harness reports the message"
 )]
 mod tests {
-    use super::{CurrentFunctions, Error, ExclusionReason, inventory};
+    use super::{CurrentFunctions, Error, inventory};
     use crate::cargo::{Error as CargoError, ModuleIndex, SourceTarget};
     use crate::discover::spans::Error as SpansError;
     use crate::discover::targets::{Configurations, SourceReadError, Sources};
     use crate::failure::FailureClass;
     use crate::git::blob::{AcquiredSource, AcquiredSourceCalls};
     use crate::model::function::{
-        CargoTarget, CfgActivity, ExplicitInputs, PackageName, PredicateEvidence, TargetKind,
-        TargetName,
+        CargoTarget, CfgActivity, ExplicitInputs, PackageName, PredicateEvidence, TargetFunction,
+        TargetKind, TargetName,
     };
     use crate::model::repository::RepositoryPath;
     use crate::model::selection::FunctionQueries;
     use crate::source::config::Configuration;
-    use alloc::collections::{BTreeMap, BTreeSet};
+    use alloc::collections::BTreeMap;
     use core::error::Error as _;
-    use core::iter::once;
 
     /// One source seam with independently replaceable current bytes.
     #[derive(Debug, Clone, Default)]
@@ -1046,14 +1032,26 @@ mod tests {
         inventory(&index, &sources, &configurations).expect("the current functions must inventory")
     }
 
-    /// The default production target of the library fixture.
-    fn default_targets() -> BTreeSet<CargoTarget> {
-        once(CargoTarget {
-            package: PackageName::parse("alpha").expect("the package must parse"),
-            name: TargetName::parse("alpha").expect("the target must parse"),
-            kind: TargetKind::Library,
-        })
-        .collect()
+    /// Builds a binary entrypoint through parsing, inventory, and exhaustive
+    /// selection rather than manufacturing parser authority in a test.
+    #[expect(
+        clippy::redundant_pub_crate,
+        reason = "the crate-visible re-export shares one parser-owned fixture without exposing the test module"
+    )]
+    pub(crate) fn binary_entrypoint(package: &str, target: &str) -> TargetFunction {
+        let (index, sources, configurations) = fixture(
+            vec![source(package, target, TargetKind::Binary, "src/main.rs")],
+            &[("src/main.rs", "fn main() {}")],
+        );
+        let current = inventory(&index, &sources, &configurations)
+            .expect("the binary entrypoint must inventory");
+        current
+            .select_all()
+            .expect("the parser-confirmed binary entrypoint must select")
+            .selected
+            .into_iter()
+            .next()
+            .expect("one binary entrypoint must be selected")
     }
 
     /// Parses one non-empty exact query set.
@@ -1538,13 +1536,54 @@ mod tests {
     mod current_functions {
         mod select_all {
             use super::super::*;
+            use crate::model::function::Visibility;
+
+            #[test]
+            fn admits_only_the_parser_confirmed_binary_entrypoint() {
+                let (index, sources, configurations) = fixture(
+                    vec![source("alpha", "alpha", TargetKind::Binary, "src/main.rs")],
+                    &[("src/main.rs", "fn main() {}")],
+                );
+                let current = inventory(&index, &sources, &configurations)
+                    .expect("the binary entrypoint must inventory");
+
+                let selection = current
+                    .select_all()
+                    .expect("the parser-confirmed entrypoint must select");
+                let selected = selection
+                    .selected
+                    .first()
+                    .expect("one entrypoint must be selected");
+
+                assert_eq!(selection.selected.len(), 1);
+                assert_eq!(selected.key().qualified(), "main");
+                assert_eq!(selected.visibility(), Visibility::BinaryEntrypoint);
+                assert_eq!(selected.explicit_inputs(), ExplicitInputs::None);
+            }
+
+            #[test]
+            fn refuses_an_input_bearing_binary_entrypoint() {
+                let (index, sources, configurations) = fixture(
+                    vec![source("alpha", "alpha", TargetKind::Binary, "src/main.rs")],
+                    &[("src/main.rs", "fn main(input: String) { drop(input); }")],
+                );
+                let current = inventory(&index, &sources, &configurations)
+                    .expect("the unsupported entrypoint must inventory explicitly");
+
+                let error = current
+                    .select_all()
+                    .expect_err("an input-bearing entrypoint must refuse exhaustive selection");
+
+                assert!(matches!(&error, Error::UnsupportedFunction { detail, .. }
+                    if detail.contains("accepts an explicit runtime input")));
+            }
 
             #[test]
             fn partitions_active_and_inactive_current_definitions() {
                 let current = library("pub fn active() {}\n#[cfg(windows)] fn inactive() {}\n");
 
                 let selection = current
-                    .select_all(&default_targets())
+                    .select_all()
                     .expect("the complete supported inventory must select");
                 let selected = selection
                     .selected
@@ -1559,7 +1598,7 @@ mod tests {
                 assert_eq!(selected.key().qualified(), "active");
                 assert_eq!(selection.excluded.len(), 1);
                 assert_eq!(excluded.function.id.key.qualified(), "inactive");
-                assert_eq!(excluded.reason, ExclusionReason::InactiveConfiguration);
+                assert_eq!(excluded.predicate.text(), "#[cfg(windows)]");
             }
         }
 
@@ -1929,7 +1968,7 @@ mod tests {
                 library("pub fn public() {}\nfn private() {}\n#[cfg(windows)] fn disabled() {}\n");
 
             let all = current
-                .select_all(&default_targets())
+                .select_all()
                 .expect("the complete supported inventory must select");
             let selected = all
                 .selected
@@ -1962,19 +2001,6 @@ mod tests {
         }
 
         #[test]
-        fn records_non_default_workspace_members_as_exclusions() {
-            let current = library("pub fn public() {}\n");
-
-            let all = current
-                .select_all(&BTreeSet::new())
-                .expect("the non-default member must be accounted for");
-            let excluded = all.excluded.first().expect("one function must be excluded");
-
-            assert!(all.selected.is_empty());
-            assert_eq!(excluded.reason, ExclusionReason::NonDefaultWorkspaceMember);
-        }
-
-        #[test]
         fn orders_repeated_inactive_definitions_by_source_span() {
             let current = library(
                 "#[cfg(windows)] fn repeated() {}\n\
@@ -1982,7 +2008,7 @@ mod tests {
             );
 
             let all = current
-                .select_all(&default_targets())
+                .select_all()
                 .expect("inactive definitions must be accounted for");
             let starts = all
                 .excluded
@@ -2000,7 +2026,7 @@ mod tests {
         #[test]
         fn refuses_a_parser_confirmed_unsupported_identity() {
             let error = library("pub fn caf\u{e9}() {}\npub fn r\u{e9}sum\u{e9}() {}\n")
-                .select_all(&default_targets())
+                .select_all()
                 .expect_err("an unsupported production identity must refuse exhaustive selection");
 
             assert!(matches!(&error, Error::UnsupportedFunction { .. }));
@@ -2014,7 +2040,7 @@ mod tests {
         #[test]
         fn refuses_undecidable_activity() {
             let error = library("#[cfg(has_vendored_ssl)] pub fn optional() {}\n")
-                .select_all(&default_targets())
+                .select_all()
                 .expect_err("undecidable activity must refuse exhaustive selection");
 
             assert!(matches!(
@@ -2029,7 +2055,7 @@ mod tests {
         #[test]
         fn refuses_multiple_active_definitions_of_one_identity() {
             let error = library("pub fn repeated() {}\npub fn repeated() {}\n")
-                .select_all(&default_targets())
+                .select_all()
                 .expect_err("one current identity must not have two active definitions");
 
             assert!(matches!(
@@ -2052,14 +2078,14 @@ mod tests {
             definition.visibility = Visibility::BinaryEntrypoint;
 
             let error = current
-                .select_all(&default_targets())
+                .select_all()
                 .expect_err("an invalid target projection must refuse");
 
             assert!(matches!(error, Error::UnavailableQuery { .. }));
         }
 
         #[test]
-        fn excludes_functions_outside_default_workspace_members() {
+        fn selects_functions_outside_default_workspace_members() {
             let (index, sources, configurations) = fixture(
                 vec![
                     source("alpha", "alpha", TargetKind::Library, "src/lib.rs"),
@@ -2074,16 +2100,26 @@ mod tests {
                 .expect("both workspace members must inventory");
 
             let all = current
-                .select_all(&default_targets())
-                .expect("the production subset must select");
+                .select_all()
+                .expect("the complete production inventory must select");
+            let selected = all
+                .selected
+                .iter()
+                .map(|target| target.key().qualified())
+                .collect::<Vec<_>>();
 
-            assert_eq!(all.selected.len(), 1);
-            let selected = all.selected.first().expect("product must be selected");
-            let excluded = all.excluded.first().expect("fixture must be excluded");
-            assert_eq!(selected.key().qualified(), "product");
-            assert_eq!(all.excluded.len(), 1);
-            assert_eq!(excluded.reason, ExclusionReason::NonDefaultWorkspaceMember);
-            assert_eq!(excluded.function.id.key.qualified(), "fixture");
+            assert_eq!(selected, ["product", "fixture"]);
+            assert_eq!(
+                all.selected
+                    .get(1)
+                    .expect("the helper target must be selected")
+                    .key()
+                    .target
+                    .package
+                    .text(),
+                "helper"
+            );
+            assert!(all.excluded.is_empty());
         }
     }
 
@@ -2167,6 +2203,9 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::binary_entrypoint as test_binary_entrypoint;
 
 #[cfg(test)]
 /// Generated exact-query witnesses for the current catalog.
@@ -2673,9 +2712,8 @@ mod proptests {
 
     mod current_functions {
         mod select_all {
-            use super::super::{fixture, inventory, source};
-            use crate::model::function::{TargetKind, Visibility};
-            use alloc::collections::BTreeSet;
+            use super::super::{Error, fixture, inventory, source};
+            use crate::model::function::{ExplicitInputs, TargetKind, Visibility};
             use proptest::prelude::*;
 
             proptest! {
@@ -2692,12 +2730,8 @@ mod proptests {
                     );
                     let current = inventory(&index, &sources, &configurations)
                         .expect("the generated supported identity must inventory");
-                    let default_targets = BTreeSet::from([
-                        source("alpha", "alpha", TargetKind::Library, "src/lib.rs").target,
-                    ]);
-
                     let selection = current
-                        .select_all(&default_targets)
+                        .select_all()
                         .expect("the generated active identity must select");
                     let selected = selection
                         .selected
@@ -2715,6 +2749,53 @@ mod proptests {
                         },
                     );
                     prop_assert!(selection.excluded.is_empty());
+                }
+
+                #[test]
+                fn selects_each_generated_parser_confirmed_entrypoint(prefix in "\\n{0,8}") {
+                    let source_text = format!("{prefix}fn main() {{}}\n");
+                    let (index, sources, configurations) = fixture(
+                        vec![source("alpha", "alpha", TargetKind::Binary, "src/main.rs")],
+                        &[("src/main.rs", &source_text)],
+                    );
+                    let current = inventory(&index, &sources, &configurations)
+                        .expect("the generated entrypoint must inventory");
+
+                    let selection = current
+                        .select_all()
+                        .expect("the generated entrypoint must select");
+                    let selected = selection
+                        .selected
+                        .first()
+                        .expect("one generated entrypoint must be selected");
+
+                    prop_assert_eq!(selection.selected.len(), 1);
+                    prop_assert_eq!(selected.key().qualified(), "main");
+                    prop_assert_eq!(selected.visibility(), Visibility::BinaryEntrypoint);
+                    prop_assert_eq!(selected.explicit_inputs(), ExplicitInputs::None);
+                }
+
+                #[test]
+                fn refuses_each_generated_input_bearing_entrypoint(
+                    name in "input_[a-z][a-z0-9_]{0,15}",
+                ) {
+                    let source_text = format!("fn main({name}: String) {{ drop({name}); }}\n");
+                    let (index, sources, configurations) = fixture(
+                        vec![source("alpha", "alpha", TargetKind::Binary, "src/main.rs")],
+                        &[("src/main.rs", &source_text)],
+                    );
+                    let current = inventory(&index, &sources, &configurations)
+                        .expect("the generated unsupported entrypoint must inventory explicitly");
+
+                    let error = current
+                        .select_all()
+                        .expect_err("a generated input-bearing entrypoint must refuse");
+
+                    prop_assert!(
+                        matches!(error, Error::UnsupportedFunction { detail, .. }
+                            if detail.contains("accepts an explicit runtime input")),
+                        "the generated entrypoint must remain an unsupported function",
+                    );
                 }
             }
         }
