@@ -9,10 +9,6 @@ name = "process-contract"
 path = "src/main.rs"
 test = false
 
-[[test]]
-name = "process-contract"
-path = "tests/entrypoint.rs"
-
 [dev-dependencies]
 proptest = "1.11.0"
 

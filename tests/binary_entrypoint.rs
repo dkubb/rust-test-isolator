@@ -34,7 +34,7 @@ mod tests {
         let fixture =
             Workspace::materialize_binary_entrypoint().expect("the fixture must materialize");
         let repo = Repo::init().expect("the fixture repository must initialize");
-        for relative in ["Cargo.toml", "src/main.rs", "tests/entrypoint.rs"] {
+        for relative in ["Cargo.toml", "src/main.rs", "tests/process-contract.rs"] {
             let contents = fs::read_to_string(fixture.path().join(relative))
                 .expect("the fixture source must read");
             repo.write_file(relative, &contents)
