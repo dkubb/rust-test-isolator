@@ -167,6 +167,11 @@ impl fmt::Display for LegacyContractPrefixWidening {
 )]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
+    /// An older schema cannot express exhaustive current-function selection.
+    LegacyAllFunctions {
+        /// The requested incompatible schema.
+        schema_version: SchemaVersion,
+    },
     /// An older schema cannot express a process contract.
     LegacyBinaryEntrypoint {
         /// The requested incompatible schema.
@@ -283,6 +288,10 @@ impl fmt::Display for Error {
     )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::LegacyAllFunctions { schema_version } => write!(
+                f,
+                "evidence schema {schema_version} cannot represent all-functions selection"
+            ),
             Self::LegacyBinaryEntrypoint { schema_version } => write!(
                 f,
                 "evidence schema {schema_version} cannot represent binary-entrypoint contracts"
@@ -330,7 +339,8 @@ impl error::Error for Error {
         match self {
             Self::Json { source } => Some(source),
             Self::ArtifactPath { source } => Some(source),
-            Self::LegacyBinaryEntrypoint { .. }
+            Self::LegacyAllFunctions { .. }
+            | Self::LegacyBinaryEntrypoint { .. }
             | Self::UnsupportedSchemaVersion { .. }
             | Self::IntegerOutOfRange { .. }
             | Self::LegacyTaskIdentityCollision { .. }
@@ -381,9 +391,9 @@ pub enum SchemaVersion {
     V10,
     /// Retains supported generic trait arguments in structured owner identity.
     V11,
-    /// Adds exhaustive current-function selection and inventory evidence.
-    V12,
     /// Adds standard binary-entrypoint process contracts.
+    V12,
+    /// Adds exhaustive current-function selection and inventory evidence.
     V13,
 }
 
@@ -1842,6 +1852,11 @@ impl InvocationFailure {
     /// canonical JSON.
     #[inline]
     pub fn event(&self) -> Result<Event, Error> {
+        if self.schema_version < SchemaVersion::V13 && self.all_functions {
+            return Err(Error::LegacyAllFunctions {
+                schema_version: self.schema_version,
+            });
+        }
         let cause = self.failure.cause();
         let selection = if self.schema_version >= SchemaVersion::V13 && self.all_functions {
             (
@@ -2506,6 +2521,8 @@ impl Run {
                 self.options,
                 schema_version,
             )
+        } else if matches!(self.selection, RunSelection::AllFunctions { .. }) {
+            self.run_id
         } else {
             let selector = self
                 .selection
@@ -2574,6 +2591,13 @@ impl Run {
 
     /// Every outcome in one injective selected-schema task order.
     fn wire_outcomes(&self) -> Result<Vec<&TaskOutcome>, Error> {
+        if self.schema_version < SchemaVersion::V13
+            && matches!(&self.selection, RunSelection::AllFunctions { .. })
+        {
+            return Err(Error::LegacyAllFunctions {
+                schema_version: self.schema_version,
+            });
+        }
         let mut outcomes = self.summary.outcomes().collect::<Vec<_>>();
         if self.schema_version < SchemaVersion::V12
             && (outcomes
@@ -4844,6 +4868,7 @@ mod tests {
             match error {
                 Error::LegacyTaskIdentityCollision { collision } => Ok(collision),
                 other @ (Error::Json { .. }
+                | Error::LegacyAllFunctions { .. }
                 | Error::LegacyBinaryEntrypoint { .. }
                 | Error::UnsupportedSchemaVersion { .. }
                 | Error::IntegerOutOfRange { .. }
@@ -6169,6 +6194,13 @@ mod tests {
                             "evidence schema version \"14\" is not supported by this build"
                         );
                         assert_eq!(
+                            Error::LegacyAllFunctions {
+                                schema_version: SchemaVersion::V12
+                            }
+                            .to_string(),
+                            "evidence schema 12 cannot represent all-functions selection"
+                        );
+                        assert_eq!(
                             Error::LegacyBinaryEntrypoint {
                                 schema_version: SchemaVersion::V11
                             }
@@ -6477,6 +6509,8 @@ mod tests {
         }
 
         mod event {
+            use crate::evidence::{Error, SchemaVersion};
+
             #[test]
             fn composes_the_exact_exhaustive_taskless_selection() {
                 let event = super::failure(true)
@@ -6486,6 +6520,21 @@ mod tests {
 
                 assert!(event.contains("\"selection\":{\"kind\":\"all-functions\"}"));
                 assert!(!event.contains("\"queries\""));
+            }
+
+            #[test]
+            fn refuses_exhaustive_selection_in_every_older_schema() {
+                for number in 1..SchemaVersion::V13.number() {
+                    let schema_version = SchemaVersion::parse(&number.to_string())
+                        .expect("the legacy schema must parse");
+                    let evidence =
+                        super::failure(true).with_schema_version_for_test(schema_version);
+
+                    assert_eq!(
+                        evidence.event(),
+                        Err(Error::LegacyAllFunctions { schema_version })
+                    );
+                }
             }
         }
     }
@@ -8942,6 +8991,30 @@ mod tests {
             }
 
             #[test]
+            fn refuses_exhaustive_selection_in_every_older_schema() {
+                use crate::evidence::RunSelection;
+                for number in 1..SchemaVersion::V13.number() {
+                    let schema_version = SchemaVersion::parse(&number.to_string())
+                        .expect("the legacy schema must parse");
+                    let run = Run::selected(
+                        RunSelection::AllFunctions {
+                            selected: Vec::new(),
+                            excluded: Vec::new(),
+                        },
+                        options(),
+                        RunSummary::from_outcomes(snapshot('a'), Mode::Test, Vec::new())
+                            .expect("the empty summary must compose"),
+                    )
+                    .with_schema_version_for_test(schema_version);
+
+                    assert_eq!(
+                        run.events(),
+                        Err(Error::LegacyAllFunctions { schema_version })
+                    );
+                }
+            }
+
+            #[test]
             fn refuses_binary_entrypoints_in_every_older_schema() {
                 use core::ops::Range;
                 let versions: Range<u64> = 1..12;
@@ -10814,6 +10887,7 @@ mod tests {
     reason = "property contracts stay inline with the production function they verify"
 )]
 mod proptests {
+
     #[expect(
         clippy::expect_used,
         reason = "the generated accessor witnesses require one valid checked collision"
@@ -10839,6 +10913,7 @@ mod proptests {
             match error {
                 Error::LegacyTaskIdentityCollision { collision } => Ok(collision),
                 other @ (Error::Json { .. }
+                | Error::LegacyAllFunctions { .. }
                 | Error::LegacyBinaryEntrypoint { .. }
                 | Error::UnsupportedSchemaVersion { .. }
                 | Error::IntegerOutOfRange { .. }
@@ -11118,7 +11193,9 @@ mod proptests {
     )]
     mod invocation_failure {
         use crate::cli::Mode;
-        use crate::evidence::{InvocationFailure, PlanlessFailure, PlanlessStage};
+        use crate::evidence::{
+            Error, InvocationFailure, PlanlessFailure, PlanlessStage, SchemaVersion,
+        };
         use crate::failure::FailureClass;
         use crate::model::task::JobLimit;
         use core::num::NonZeroUsize;
@@ -11157,6 +11234,21 @@ mod proptests {
             use super::*;
 
             proptest! {
+                #[test]
+                fn refuses_exhaustive_selection_in_each_generated_legacy_schema(
+                    number in 1..SchemaVersion::V13.number(),
+                ) {
+                    let schema_version = SchemaVersion::parse(&number.to_string())
+                        .expect("the generated legacy schema must parse");
+                    let evidence = super::failure(true, "inventory refused")
+                        .with_schema_version_for_test(schema_version);
+
+                    prop_assert_eq!(
+                        evidence.event(),
+                        Err(Error::LegacyAllFunctions { schema_version }),
+                    );
+                }
+
                 #[test]
                 fn renders_each_generated_refusal_detail(detail in "[a-z]{1,24}") {
                     let rendered = super::failure(true, &detail)
@@ -11415,7 +11507,7 @@ mod proptests {
                 task_with_owner,
             };
             use crate::cli::Mode;
-            use crate::evidence::{Error, Run, SchemaVersion, coverage_claim};
+            use crate::evidence::{Error, Run, RunSelection, SchemaVersion, coverage_claim};
             use crate::failure::FailureClass;
             use crate::model::contract::{TestClass, Unit};
             use crate::model::function::{Owner, TraitPath, TypePath};
@@ -11474,6 +11566,29 @@ mod proptests {
             }
 
             proptest! {
+                #[test]
+                fn refuses_exhaustive_selection_in_each_generated_legacy_schema(
+                    number in 1..SchemaVersion::V13.number(),
+                ) {
+                    let schema_version = SchemaVersion::parse(&number.to_string())
+                        .expect("the generated legacy schema must parse");
+                    let run = Run::selected(
+                        RunSelection::AllFunctions {
+                            selected: Vec::new(),
+                            excluded: Vec::new(),
+                        },
+                        options(),
+                        RunSummary::from_outcomes(snapshot('a'), Mode::Test, Vec::new())
+                            .expect("the empty summary must compose"),
+                    )
+                    .with_schema_version_for_test(schema_version);
+
+                    prop_assert_eq!(
+                        run.events(),
+                        Err(Error::LegacyAllFunctions { schema_version }),
+                    );
+                }
+
                 #[test]
                 fn refuses_every_generated_distinct_legacy_owner_pair(
                     first_leaf in "[A-Z][A-Za-z0-9_]{0,7}",
