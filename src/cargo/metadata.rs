@@ -38,12 +38,9 @@
     clippy::pattern_type_mismatch,
     reason = "enum patterns bind by reference; the paired ref-patterns lint forbids the alternative"
 )]
-#![cfg_attr(
-    not(test),
-    expect(
-        clippy::single_call_fn,
-        reason = "each acquisition step is one named single-call helper so the rules stay reviewable"
-    )
+#![expect(
+    clippy::single_call_fn,
+    reason = "each acquisition step is one named single-call helper so the rules stay reviewable"
 )]
 use crate::cargo::{self, ModuleIndex, SourceTarget};
 use crate::failure::FailureClass;
@@ -358,17 +355,11 @@ impl From<cargo::Error> for Error {
 struct RawMetadata {
     /// The workspace's packages; `--no-deps` limits this to members.
     packages: Vec<RawPackage>,
-    /// The package IDs Cargo builds by default from the workspace root.
-    #[serde(default)]
-    workspace_default_members: Option<Vec<String>>,
 }
 
 /// One raw package.
 #[derive(Debug, Deserialize)]
 struct RawPackage {
-    /// Cargo's opaque package identity used by workspace membership lists.
-    #[serde(default)]
-    id: Option<String>,
     /// The package name.
     name: String,
     /// The package's compilation targets.
@@ -414,8 +405,6 @@ pub fn arguments() -> Vec<String> {
 pub struct WorkspaceContext {
     /// The relation from source paths to targets and modules.
     pub index: ModuleIndex,
-    /// Production targets belonging to Cargo's default workspace members.
-    pub default_targets: Vec<SourceTarget>,
 }
 
 /// Acquires the workspace's module index.
@@ -493,7 +482,6 @@ fn project(result: &ChildResult, root: &Path) -> Result<WorkspaceContext, Error>
     let _effective_features = features(document)?;
     Ok(WorkspaceContext {
         index: ModuleIndex::new(parse(document, root)?)?,
-        default_targets: parse_default_targets(document, root)?,
     })
 }
 
@@ -581,57 +569,6 @@ pub fn parse(document: &str, root: &Path) -> Result<Vec<SourceTarget>, Error> {
                 root: relative(&target.src_path, root)?,
             });
         }
-    }
-    Ok(targets)
-}
-
-/// The production targets belonging to Cargo's default workspace members.
-fn parse_default_targets(document: &str, root: &Path) -> Result<Vec<SourceTarget>, Error> {
-    let raw: RawMetadata = serde_json::from_str(document).map_err(|source| Error::Schema {
-        detail: source.to_string(),
-    })?;
-    let Some(workspace_default_members) = &raw.workspace_default_members else {
-        return parse(document, root);
-    };
-    let default_members = workspace_default_members.iter().collect::<BTreeSet<_>>();
-    let mut resolved_members = BTreeSet::new();
-    let mut targets = Vec::new();
-    for package in &raw.packages {
-        let id = package.id.as_ref().ok_or_else(|| Error::Schema {
-            detail: format!(
-                "package {} has no id beside workspace_default_members",
-                package.name
-            ),
-        })?;
-        if !default_members.contains(id) {
-            continue;
-        }
-        resolved_members.insert(id);
-        let enabled: BTreeSet<String> = enabled(package)?.into_iter().collect();
-        for target in &package.targets {
-            let Some(kind) = supported_kind(&target.kind) else {
-                continue;
-            };
-            if target
-                .required_features
-                .iter()
-                .all(|feature| enabled.contains(feature))
-            {
-                targets.push(SourceTarget {
-                    target: CargoTarget {
-                        package: package_name(&package.name)?,
-                        name: target_name(&target.name)?,
-                        kind,
-                    },
-                    root: relative(&target.src_path, root)?,
-                });
-            }
-        }
-    }
-    if let Some(unresolved) = default_members.difference(&resolved_members).next() {
-        return Err(Error::Schema {
-            detail: format!("workspace default member {unresolved} names no package"),
-        });
     }
     Ok(targets)
 }
@@ -746,7 +683,7 @@ mod tests {
     }
 
     mod parse {
-        use crate::cargo::metadata::{Error, parse, parse_default_targets};
+        use crate::cargo::metadata::{Error, parse};
         use crate::model::function::TargetKind;
         use std::path::Path;
 
@@ -802,159 +739,6 @@ mod tests {
                 .find(|found| found.target.name.text() == "suite");
 
             assert!(suite.is_none(), "a test target declares no contract");
-        }
-
-        #[test]
-        fn identifies_only_default_workspace_member_targets_as_production() {
-            let document = r#"{
-                "workspace_default_members":["root-id"],
-                "packages":[
-                  {"id":"root-id","name":"alpha","targets":[
-                    {"name":"alpha","kind":["lib"],"src_path":"/repo/src/lib.rs"}]},
-                  {"id":"helper-id","name":"helper","targets":[
-                    {"name":"helper","kind":["lib"],"src_path":"/repo/helper/src/lib.rs"}]}
-                ]}"#;
-
-            let all = parse(document, Path::new("/repo")).expect("all targets must parse");
-            let defaults = parse_default_targets(document, Path::new("/repo"))
-                .expect("default targets must parse");
-
-            assert_eq!(all.len(), 2);
-            assert_eq!(defaults.len(), 1);
-            assert_eq!(
-                defaults
-                    .first()
-                    .expect("one default target must exist")
-                    .target
-                    .package
-                    .text(),
-                "alpha"
-            );
-        }
-
-        #[test]
-        fn treats_every_target_as_default_when_cargo_omits_default_members() {
-            let defaults = parse_default_targets(WORKSPACE, Path::new("/repo"))
-                .expect("all targets must be default without an explicit subset");
-
-            assert_eq!(
-                defaults,
-                parse(WORKSPACE, Path::new("/repo")).expect("all targets must parse")
-            );
-        }
-
-        #[test]
-        fn refuses_malformed_default_member_metadata() {
-            let error = parse_default_targets("{}", Path::new("/repo"))
-                .expect_err("a malformed metadata document must refuse");
-
-            assert!(matches!(error, Error::Schema { .. }));
-        }
-
-        #[test]
-        fn skips_unsupported_and_feature_disabled_default_targets() {
-            let document = r#"{
-                "workspace_default_members":["root-id"],
-                "packages":[{"id":"root-id","name":"alpha","targets":[
-                    {"name":"suite","kind":["test"],"src_path":"/repo/tests/suite.rs"},
-                    {"name":"tool","kind":["bin"],"src_path":"/repo/src/main.rs",
-                     "required-features":["extra"]}]}]
-            }"#;
-
-            let defaults = parse_default_targets(document, Path::new("/repo"))
-                .expect("unsupported and disabled targets must be skipped");
-
-            assert!(defaults.is_empty());
-        }
-
-        #[test]
-        fn refuses_an_unresolvable_default_member_feature() {
-            let document = r#"{
-                "workspace_default_members":["root-id"],
-                "packages":[{"id":"root-id","name":"alpha","features":{"default":["absent"]},
-                    "targets":[]}]
-            }"#;
-
-            let error = parse_default_targets(document, Path::new("/repo"))
-                .expect_err("an unresolvable feature must refuse");
-
-            assert!(matches!(error, Error::UnresolvableFeature { .. }));
-        }
-
-        #[test]
-        fn refuses_an_invalid_default_member_package_name() {
-            let document = r#"{
-                "workspace_default_members":["root-id"],
-                "packages":[{"id":"root-id","name":"9alpha","targets":[
-                    {"name":"alpha","kind":["lib"],"src_path":"/repo/src/lib.rs"}]}]
-            }"#;
-
-            let error = parse_default_targets(document, Path::new("/repo"))
-                .expect_err("an invalid package name must refuse");
-
-            assert!(matches!(error, Error::Identity { .. }));
-        }
-
-        #[test]
-        fn refuses_an_invalid_default_member_target_name() {
-            let document = r#"{
-                "workspace_default_members":["root-id"],
-                "packages":[{"id":"root-id","name":"alpha","targets":[
-                    {"name":"9alpha","kind":["lib"],"src_path":"/repo/src/lib.rs"}]}]
-            }"#;
-
-            let error = parse_default_targets(document, Path::new("/repo"))
-                .expect_err("an invalid target name must refuse");
-
-            assert!(matches!(error, Error::Identity { .. }));
-        }
-
-        #[test]
-        fn refuses_a_default_member_target_outside_the_repository() {
-            let document = r#"{
-                "workspace_default_members":["root-id"],
-                "packages":[{"id":"root-id","name":"alpha","targets":[
-                    {"name":"alpha","kind":["lib"],"src_path":"/elsewhere/src/lib.rs"}]}]
-            }"#;
-
-            let error = parse_default_targets(document, Path::new("/repo"))
-                .expect_err("a foreign target root must refuse");
-
-            assert!(matches!(error, Error::ForeignRoot { .. }));
-        }
-
-        #[test]
-        fn refuses_a_package_without_an_id_beside_default_members() {
-            let document = r#"{
-                "workspace_default_members":["root-id"],
-                "packages":[{"name":"alpha","targets":[
-                    {"name":"alpha","kind":["lib"],"src_path":"/repo/src/lib.rs"}]}]
-            }"#;
-
-            let error = parse_default_targets(document, Path::new("/repo"))
-                .expect_err("default-member filtering requires exact package identities");
-
-            assert_eq!(
-                error.to_string(),
-                "cargo metadata returned an unusable document: package alpha has no id beside workspace_default_members"
-            );
-        }
-
-        #[test]
-        fn refuses_a_default_member_that_names_no_package() {
-            let document = r#"{
-                "workspace_default_members":["missing-id"],
-                "packages":[{"id":"root-id","name":"alpha","targets":[
-                    {"name":"alpha","kind":["lib"],"src_path":"/repo/src/lib.rs"}]}]
-            }"#;
-
-            let error = parse_default_targets(document, Path::new("/repo"))
-                .expect_err("every default-member identity must resolve");
-
-            assert_eq!(
-                error.to_string(),
-                "cargo metadata returned an unusable document: workspace default member missing-id names no package"
-            );
         }
 
         #[test]
@@ -1316,36 +1100,6 @@ mod tests {
                 .expect("the path must locate")
                 .expect("the library must claim its root");
             assert!(located.module.is_root());
-        }
-
-        #[test]
-        fn retains_the_default_target_inventory() {
-            let document = r#"{
-                "workspace_default_members":["root-id"],
-                "packages":[{"id":"root-id","name":"alpha","targets":[
-                    {"name":"alpha","kind":["lib"],"src_path":"/repo/src/lib.rs"}]}]
-            }"#;
-            let executor = Fixed::successful(document);
-
-            let context = acquire(&executor, Path::new("/repo"), Path::new("/repo"))
-                .expect("the metadata must build a context");
-
-            assert_eq!(context.default_targets.len(), 1);
-        }
-
-        #[test]
-        fn refuses_an_invalid_default_target_inventory() {
-            let document = r#"{
-                "workspace_default_members":["root-id"],
-                "packages":[{"name":"alpha","targets":[
-                    {"name":"alpha","kind":["lib"],"src_path":"/repo/src/lib.rs"}]}]
-            }"#;
-            let executor = Fixed::successful(document);
-
-            let error = acquire(&executor, Path::new("/repo"), Path::new("/repo"))
-                .expect_err("an unbound default member must refuse");
-
-            assert!(matches!(error, MetadataError::Observed { .. }));
         }
 
         #[test]
