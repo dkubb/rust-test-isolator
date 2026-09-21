@@ -2261,8 +2261,33 @@ mod tests {
     }
 
     /// One mutation task in the given class.
-    fn mutation_task(unit: bool) -> Task {
+    pub(in crate::adapters::coverage) fn mutation_task(unit: bool) -> Task {
         task_for_class(unit, true)
+    }
+
+    /// One default-mode task with only units or with both contract classes.
+    #[expect(
+        clippy::unreachable,
+        reason = "the focused fixture combines known coverage contract sets into a default scope"
+    )]
+    pub(in crate::adapters::coverage) fn test_task(with_property: bool) -> Task {
+        let unit_task = task(true);
+        let TaskScope::CoverageUnit { unit } = unit_task.scope() else {
+            unreachable!("the fixture is a unit coverage task")
+        };
+        let scope = if with_property {
+            let property_task = task(false);
+            let TaskScope::CoverageProperty { property } = property_task.scope() else {
+                unreachable!("the fixture is a property coverage task")
+            };
+            TaskScope::TestUnitAndProperty {
+                unit: unit.clone(),
+                property: property.clone(),
+            }
+        } else {
+            TaskScope::TestUnit { unit: unit.clone() }
+        };
+        Task::new(unit_task.target().clone(), scope).expect("the default task must build")
     }
 
     /// One task in the requested class and mode.
@@ -4407,8 +4432,19 @@ mod tests {
 
     mod class_tests {
         use super::super::{Error, class_tests};
-        use super::{mutation_task, task};
+        use super::{mutation_task, task, test_task};
         use crate::model::contract::TestId;
+
+        #[test]
+        fn selects_the_unit_class_of_a_unit_task() {
+            let unit = task(true);
+
+            let selected = class_tests(&unit).expect("a coverage task selects one class");
+
+            let names: Vec<String> = selected.into_iter().map(TestId::to_string).collect();
+
+            assert_eq!(names, vec!["alpha::tests::double::doubles_two".to_owned()]);
+        }
 
         #[test]
         fn selects_the_property_class_of_a_property_task() {
@@ -4438,6 +4474,24 @@ mod tests {
 
             assert_eq!(result, Err(Error::ForeignScope { mode: "mutation" }));
         }
+
+        #[test]
+        fn refuses_a_unit_test_task() {
+            let default = test_task(false);
+
+            let result = class_tests(&default);
+
+            assert_eq!(result, Err(Error::ForeignScope { mode: "test" }));
+        }
+
+        #[test]
+        fn refuses_a_combined_test_task() {
+            let default = test_task(true);
+
+            let result = class_tests(&default);
+
+            assert_eq!(result, Err(Error::ForeignScope { mode: "test" }));
+        }
     }
 }
 
@@ -4448,6 +4502,65 @@ mod tests {
     reason = "property tests fail by panicking; the harness reports the message"
 )]
 mod proptests {
+    mod class_tests {
+        use super::super::class_tests;
+        use super::super::tests::{mutation_task, task, test_task};
+        use crate::adapters::coverage::Error;
+        use crate::model::contract::TestId;
+        use proptest::prelude::{Just, prop_assert_eq, prop_oneof, proptest};
+
+        #[derive(Debug, Clone, Copy)]
+        enum Scope {
+            CoverageUnit,
+            CoverageProperty,
+            TestUnit,
+            TestUnitAndProperty,
+            MutationUnit,
+            MutationProperty,
+        }
+
+        proptest! {
+            #[test]
+            fn classifies_every_task_scope(scope in prop_oneof![
+                Just(Scope::CoverageUnit),
+                Just(Scope::CoverageProperty),
+                Just(Scope::TestUnit),
+                Just(Scope::TestUnitAndProperty),
+                Just(Scope::MutationUnit),
+                Just(Scope::MutationProperty),
+            ]) {
+                let task = match scope {
+                    Scope::CoverageUnit => task(true),
+                    Scope::CoverageProperty => task(false),
+                    Scope::TestUnit => test_task(false),
+                    Scope::TestUnitAndProperty => test_task(true),
+                    Scope::MutationUnit => mutation_task(true),
+                    Scope::MutationProperty => mutation_task(false),
+                };
+                let expected = match scope {
+                    Scope::CoverageUnit => {
+                        Ok(vec!["alpha::tests::double::doubles_two".to_owned()])
+                    }
+                    Scope::CoverageProperty => {
+                        Ok(vec!["alpha::proptests::double::holds".to_owned()])
+                    }
+                    Scope::TestUnit | Scope::TestUnitAndProperty => {
+                        Err(Error::ForeignScope { mode: "test" })
+                    }
+                    Scope::MutationUnit | Scope::MutationProperty => {
+                        Err(Error::ForeignScope { mode: "mutation" })
+                    }
+                };
+
+                let result = class_tests(&task).map(|tests| {
+                    tests.into_iter().map(TestId::to_string).collect::<Vec<_>>()
+                });
+
+                prop_assert_eq!(result, expected);
+            }
+        }
+    }
+
     pub(super) mod coverage_execution {
         /// The `from_snapshot` contract over every captured-input scenario.
         mod from_snapshot {
