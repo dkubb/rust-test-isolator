@@ -197,6 +197,41 @@ impl Mode {
     reason = "property contracts stay inline with their CLI semantic owners"
 )]
 mod proptests {
+    mod cli {
+        #[expect(
+            clippy::expect_used,
+            reason = "all generated flag states with HEAD are valid CLI inputs"
+        )]
+        mod workflow {
+            use crate::cli::{Cli, Workflow};
+            use clap::Parser as _;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn flags_select_exactly_one_workflow(coverage in any::<bool>(), mutate in any::<bool>()) {
+                    let mut arguments = vec!["rust-test-isolator", "HEAD"];
+                    if coverage {
+                        arguments.push("--coverage");
+                    }
+                    if mutate {
+                        arguments.push("--mutate");
+                    }
+                    let cli = Cli::try_parse_from(arguments)
+                        .expect("every generated flag combination must parse");
+                    let expected = match (coverage, mutate) {
+                        (false, false) => Workflow::Test,
+                        (true, false) => Workflow::Coverage,
+                        (false, true) => Workflow::Mutation,
+                        (true, true) => Workflow::CoverageMutation,
+                    };
+
+                    prop_assert_eq!(cli.workflow(), expected);
+                }
+            }
+        }
+    }
+
     mod workflow {
         mod from {
             mod mode {
@@ -249,6 +284,28 @@ mod tests {
                     assert_eq!(Workflow::from(Mode::Test), Workflow::Test);
                     assert_eq!(Workflow::from(Mode::Coverage), Workflow::Coverage);
                     assert_eq!(Workflow::from(Mode::Mutation), Workflow::Mutation);
+                }
+            }
+        }
+    }
+
+    mod cli {
+        mod workflow {
+            use super::super::parse;
+            use crate::cli::Workflow;
+
+            #[test]
+            fn selects_each_closed_flag_state() {
+                for (flags, expected) in [
+                    (&[][..], Workflow::Test),
+                    (&["--coverage"][..], Workflow::Coverage),
+                    (&["--mutate"][..], Workflow::Mutation),
+                    (&["--coverage", "--mutate"][..], Workflow::CoverageMutation),
+                ] {
+                    let mut arguments = flags.to_vec();
+                    arguments.push("HEAD");
+                    let cli = parse(&arguments).expect("each closed flag state must parse");
+                    assert_eq!(cli.workflow(), expected);
                 }
             }
         }
