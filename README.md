@@ -68,6 +68,9 @@ rust-test-isolator --all-functions
 # Verify the aggregate change from main through the current HEAD with mutation.
 rust-test-isolator --mutate main..
 
+# Resolve once, then run Coverage before Mutation over the same change.
+rust-test-isolator --coverage --mutate HEAD^1..HEAD
+
 # Select the committed endpoint as additions under ordinary discovery rules.
 empty_tree=$(git mktree </dev/null)
 rust-test-isolator --coverage "$empty_tree..HEAD"
@@ -210,19 +213,43 @@ from mutation success. An all-non-applicable mutation run exits zero when its
 repository inputs remain stable; a mix of passed and non-applicable tasks has
 aggregate verdict `passed`.
 
+### Coverage then Mutation
+
+`--coverage --mutate` resolves the selection and records the repository and
+tool inputs once. RTI runs the complete Coverage phase first. It starts no
+Mutation listing or task child unless Coverage passes and the recorded inputs
+remain stable at the phase boundary. Interruption or input drift also stops
+Mutation. Both phases share one invocation-owned artifact root and one final
+process exit status.
+
+A successful combined run prints one concise human summary to standard error.
+Failure output retains the phase and task diagnostics and explicitly records
+why Mutation was skipped: `coverage_failed`, `interrupted`, or `input_drift`.
+Empty selections and proven Mutation non-applicability retain their distinct
+meanings and can complete the workflow successfully.
+
 ## Output, Interruption, and Exit Status
 
 After command-line parsing succeeds, standard output is reserved for JSONL.
 Human progress, summaries, skipped-construct diagnostics, and refusal details
 go to standard error.
 
-This release emits JSONL schema version `13`. The schema number, event names,
-field meanings, and exit-status table are compatibility surface. Consumers
-must inspect `schema_version` and reject any version they do not implement;
-they must not guess that a newer document preserves an older meaning. Schema
-V13 has two document shapes: planned reports contain `task_observation` events
-followed by `run_summary`, while a source-proven refusal before planning emits
-one `invocation_failure` event.
+Standalone workflows emit JSONL schema version `13`. A combined planned run
+emits the existing V13 Coverage and Mutation phase documents, followed by one
+V14 `workflow_summary` with ordered phase status, phase-tagged terminal tasks,
+the workflow verdict, and cleanup state. When Mutation is skipped, its phase
+entry names the reason and has no fabricated Mutation run or task outcomes.
+A combined refusal before planning emits one V14 `invocation_failure` with
+`workflow: coverage-mutation` rather than a standalone mode.
+If Mutation setup refuses after Coverage passed, the document retains the V13
+Coverage phase, adds the source-authored Mutation refusal when available, and
+ends with a failed V14 workflow summary; no Mutation task is fabricated.
+The schema number,
+event names, field meanings, and exit-status table are compatibility surface.
+Consumers must inspect `schema_version` and reject versions they do not
+implement. Standalone V13 planned reports contain `task_observation` events
+followed by `run_summary`; a source-proven refusal before planning emits one
+`invocation_failure` event.
 
 Every planned V13 event retains V5's `cargo_execution_inputs`: independent
 non-secret fingerprints for the complete captured Cargo configuration graph,
@@ -313,8 +340,8 @@ V1 through V11 refuse reports containing such targets before emitting events.
 Schema V13 adds exhaustive current-function selection and exclusion evidence
 without changing any V1-through-V12 compatibility rendering.
 
-Production emits only V13; consumers that implement only older versions must
-reject it.
+Production standalone runs emit V13; combined runs end with V14. Consumers
+must reject every version they do not implement.
 
 Every non-colliding schema-sensitive identity, task, and contract-scope set is
 canonically ordered after that projection. Legacy run IDs and task arrays
@@ -478,14 +505,14 @@ rti_gate_parent=$(git rev-parse HEAD^1)
 rti_gate_selector="$rti_gate_parent..HEAD"
 # Run default mode here only when the retry rule above requires it.
 just assert-inline-tests fmt-check lint
-target/release/rust-test-isolator "$rti_gate_selector" --coverage --jobs 4 --fail-fast
-target/release/rust-test-isolator "$rti_gate_selector" --mutate --jobs 4 --fail-fast
+target/release/rust-test-isolator "$rti_gate_selector" --coverage --mutate --jobs 4 --fail-fast
 just test deny docs-lint assert-clean
 ```
 
 Execute each command only after the preceding command succeeds. Reuse a proven
-exact-tree verifier instead of rebuilding it. Keep coverage and mutation as
-separate invocations on frozen bytes; use `--mutate`, not `--mutation`.
+exact-tree verifier instead of rebuilding it. The combined invocation runs
+Coverage before Mutation on the same selected snapshot; use `--mutate`, not
+`--mutation`.
 Do not add successive focused, cumulative, or whole-tree campaigns to each
 atom. Function queries are useful for failure diagnosis; a successful subset
 does not qualify the complete change. Dirty `HEAD` selects working bytes;
@@ -510,11 +537,12 @@ nextest run; they do not replace isolated branch coverage. The complete
 gate must pass from a clean clone and leave it clean.
 
 Keep an external gate ledger with exact commands, input identities, start/end
-times, exits, receipt hashes, and accepted/failed/not-run status. Save separate
-JSONL and stderr for each RTI mode. Acceptance requires successful exit, one
-terminal summary, exact planned/terminal task reconciliation, stable postflight,
-and successful cleanup. Account for coverage reports and every applicable
-mutant; preserve failures and state justified non-applicability explicitly.
+times, exits, receipt hashes, and accepted/failed/not-run status. Save JSONL
+and stderr for each RTI invocation. Combined acceptance requires successful
+exit, one final workflow summary, exact phase/task reconciliation, stable
+postflight, and successful cleanup. Account for coverage reports and every
+applicable mutant; preserve failures, skipped Mutation, and justified
+non-applicability explicitly.
 
 Reuse evidence only when revision or snapshot, selection, mode, relevant
 configuration, environment, toolchain, verifier provenance, exit, and terminal

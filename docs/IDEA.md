@@ -173,7 +173,7 @@ The adopted test convention is:
 - a private function is tested only through public contracts in its source
   module, never through a direct private-function test surface.
 
-The tool has three mutually exclusive verification modes:
+The tool has three verification task modes and four invocation workflows:
 
 - default mode: run the scoped unit tests and any applicable property tests for
   each target function;
@@ -183,9 +183,14 @@ The tool has three mutually exclusive verification modes:
 - mutation mode: run target-scoped mutation testing in separate isolated unit
   and, when applicable, property tasks for each target function.
 
-Coverage mode and mutation mode MUST NOT be selected together. This is a
-command-surface simplification, not a claim that mutation results logically
-imply every coverage metric.
+Selecting both `--coverage` and `--mutate` MUST resolve the target selection
+once, run Coverage before Mutation, and admit Mutation only after Coverage
+passes and the recorded inputs remain stable. Default test mode MUST NOT run
+in this workflow. An interruption, Coverage failure, or input drift MUST
+prevent every Mutation child from starting. The final result MUST have one
+process exit status and explicit evidence when Mutation was skipped. Proven
+Mutation non-applicability can satisfy the Mutation phase; it makes no
+Coverage claim of its own.
 
 ## 4. Product Model
 

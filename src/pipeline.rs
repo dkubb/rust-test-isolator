@@ -56,7 +56,7 @@ use crate::adapters::mutation::{
 };
 use crate::adapters::nextest::{self, Context};
 use crate::cargo::{Error as CargoError, ModuleIndex, SourceTarget, configuration, metadata};
-use crate::cli::Mode;
+use crate::cli::{Mode, Workflow};
 use crate::contracts::inventory::{self, TestInventory};
 use crate::contracts::map::{
     self, ContractMap, map_all, preflight as contract_namespace_preflight,
@@ -106,7 +106,7 @@ use crate::scheduler::{RunnerFailure, TaskRunner, run_all_with_cancellation};
 use crate::source::config::{BUILTIN_KEYS, BUILTIN_NAMES, Configuration, FEATURE_KEY};
 use core::cell::RefCell;
 use core::error;
-use core::fmt;
+use core::fmt::{self, Write as _};
 use core::iter::once;
 use core::num::NonZeroU64;
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
@@ -335,6 +335,30 @@ impl From<Error> for RunFailure {
 }
 
 impl RunFailure {
+    /// The primary refusal, independent of its optional source evidence.
+    fn primary(&self) -> &Error {
+        match self {
+            Self::Ordinary(primary) => primary,
+            Self::BeforeReport(failure) => &failure.primary,
+        }
+    }
+
+    /// Source-authored taskless evidence, when the refusing stage captured it.
+    fn source_evidence(&self) -> Option<&BeforeReportFailure> {
+        match self {
+            Self::Ordinary(_) => None,
+            Self::BeforeReport(failure) => Some(failure),
+        }
+    }
+
+    /// Narrows the refusing phase after its taskless evidence was rendered.
+    fn into_primary_failure(self) -> Result<PrimaryFailure, Error> {
+        PrimaryFailure::from_error(match self {
+            Self::Ordinary(primary) => primary,
+            Self::BeforeReport(failure) => failure.primary,
+        })
+    }
+
     /// Removes the private source proof for owner-local phase tests.
     #[cfg(test)]
     fn into_primary(self) -> Error {
@@ -1795,6 +1819,18 @@ impl ModeSummary {
             Self::Test(summary) | Self::Refused { summary } => (summary, String::new()),
         }
     }
+
+    /// The canonical summary shared by every mode-specific presentation.
+    #[inline]
+    #[must_use]
+    const fn summary(&self) -> &RunSummary {
+        match self {
+            Self::Test(summary)
+            | Self::Coverage { summary, .. }
+            | Self::Mutation { summary, .. }
+            | Self::Refused { summary } => summary,
+        }
+    }
 }
 
 /// One validated planned summary with an optional execution refusal.
@@ -1815,6 +1851,64 @@ impl ModeAttempt {
         };
         ModeSummary::new(snapshot, attempt.dispatch).map(|summary| Self { summary, failure })
     }
+
+    /// Whether this phase completed with a successful aggregate verdict.
+    #[inline]
+    #[must_use]
+    fn passed(&self) -> bool {
+        self.failure.is_none()
+            && matches!(
+                self.summary.summary().verdict(),
+                task::AggregateVerdict::Passed
+                    | task::AggregateVerdict::EmptySelection
+                    | task::AggregateVerdict::NotApplicable
+            )
+    }
+}
+
+/// Why a combined invocation did not start its mutation phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MutationSkip {
+    /// Coverage did not complete successfully.
+    CoverageFailed,
+    /// Caller interruption closed child admission after coverage.
+    Interrupted,
+    /// Recorded inputs changed between phases.
+    InputDrift,
+    /// Mutation setup refused after Coverage completed.
+    SetupRefused,
+}
+
+impl MutationSkip {
+    /// The stable machine-readable reason.
+    #[inline]
+    #[must_use]
+    const fn name(self) -> &'static str {
+        match self {
+            Self::CoverageFailed => "coverage_failed",
+            Self::Interrupted => "interrupted",
+            Self::InputDrift => "input_drift",
+            Self::SetupRefused => "mutation_refused",
+        }
+    }
+}
+
+/// The execution evidence for one invocation workflow.
+#[derive(Debug)]
+enum InvocationAttempt {
+    /// One existing standalone verification mode.
+    Single(ModeAttempt),
+    /// Coverage followed conditionally by Mutation.
+    Combined {
+        /// The always-attempted Coverage phase.
+        coverage: ModeAttempt,
+        /// Mutation evidence when the phase was admitted.
+        mutation: Option<Box<ModeAttempt>>,
+        /// A pre-plan Mutation refusal after successful Coverage.
+        mutation_failure: Option<RunFailure>,
+        /// The exact reason Mutation was not admitted.
+        skipped: Option<MutationSkip>,
+    },
 }
 
 /// Retains one mutation dispatch beside its independently validated summary.
@@ -1842,8 +1936,8 @@ pub struct Request {
     pub functions: Vec<String>,
     /// Whether every active current production function is selected.
     pub all_functions: bool,
-    /// The requested verification mode.
-    pub mode: Mode,
+    /// The requested verification workflow.
+    pub mode: Workflow,
     /// The maximum number of outer tasks in flight.
     pub jobs: JobLimit,
     /// Whether scheduling stops after the first decisive failure.
@@ -2243,21 +2337,30 @@ where
                     ),
                 )
                 .and_then(|(discovery, run_selection)| {
-                    mode_attempt_for_run(
+                    invocation_attempt_for_run(
                         executor,
                         &discovery,
                         &versions,
                         &workspace.absolute,
                         &owned_root,
                         snapshot,
-                        RunControl::new(request, cancellation),
+                        request,
+                        cancellation,
+                        &git,
+                        inputs,
+                        &cargo_inputs,
                     )
-                    .map(|attempt| {
-                        let stability = stability_for_run(
-                            &git,
-                            inputs,
-                            &cargo_inputs.configuration,
-                            &cargo_inputs.environment,
+                    .map(|(attempt, boundary_refusal)| {
+                        let stability = boundary_refusal.map_or_else(
+                            || {
+                                stability_for_run(
+                                    &git,
+                                    inputs,
+                                    &cargo_inputs.configuration,
+                                    &cargo_inputs.environment,
+                                )
+                            },
+                            Err,
                         );
                         (run_selection, discovery, attempt, stability)
                     })
@@ -2272,15 +2375,34 @@ where
                 cleanup,
                 termination,
             } = terminalized;
-            let report = render(
-                &selection,
-                request,
-                discovery.discovery(),
-                attempt,
-                stability,
-                &cleanup,
-                termination,
-            );
+            let report = match attempt {
+                InvocationAttempt::Single(single_attempt) => render(
+                    &selection,
+                    request,
+                    discovery.discovery(),
+                    single_attempt,
+                    stability,
+                    &cleanup,
+                    termination,
+                ),
+                InvocationAttempt::Combined {
+                    coverage,
+                    mutation,
+                    mutation_failure,
+                    skipped,
+                } => render_combined(
+                    &selection,
+                    request,
+                    discovery.discovery(),
+                    coverage,
+                    mutation,
+                    mutation_failure,
+                    skipped,
+                    stability,
+                    &cleanup,
+                    termination,
+                ),
+            };
             finalize_terminal_report(cleanup, report)
         })
 }
@@ -3477,7 +3599,7 @@ fn before_report(
     failure: &BeforeReportFailure,
     retained: Vec<AbsolutePath>,
 ) -> Result<Report, evidence::Error> {
-    InvocationFailure::new_selection(
+    InvocationFailure::new_workflow_selection(
         request.selector.as_deref(),
         &request.functions,
         request.all_functions,
@@ -4456,6 +4578,10 @@ fn mutation_run(run: Result<MutationRun, MutationRunFailure>) -> Result<Mutation
 
 /// Dispatches one mode from already captured and preflighted inputs.
 #[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "the private test seam is called only with a standalone task mode"
+)]
 fn dispatch_mode<E>(
     executor: E,
     captured: &CapturedDiscovery<'_>,
@@ -4468,7 +4594,12 @@ fn dispatch_mode<E>(
 where
     E: Executor + Sync,
 {
-    match control.request.mode {
+    match control
+        .request
+        .mode
+        .single_mode()
+        .expect("single-mode test dispatch cannot receive the combined workflow")
+    {
         Mode::Test => verified_test(
             executor,
             Path::new(&workspace.to_string()),
@@ -4567,6 +4698,10 @@ fn artifact_executor_error(source: ArtifactCause) -> Error {
 
 /// Prepares one mode summary from captured and preflighted inputs.
 #[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "the mode-summary test seam requires a standalone workflow"
+)]
 fn mode_summary<E>(
     executor: E,
     captured: &CapturedDiscovery<'_>,
@@ -4579,14 +4714,23 @@ fn mode_summary<E>(
 where
     E: Executor + Sync,
 {
+    let mode = control
+        .request
+        .mode
+        .single_mode()
+        .expect("mode-summary tests require a standalone workflow");
     mode_attempt_for_run(
-        executor, captured, versions, workspace, owned, snapshot, control,
+        executor, captured, versions, workspace, owned, snapshot, mode, control,
     )
     .map(|attempt| attempt.summary)
     .map_err(RunFailure::into_primary)
 }
 
 /// Prepares one planned attempt while retaining every post-plan refusal.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the sealed task mode and captured execution inputs are distinct authorities"
+)]
 fn mode_attempt_for_run<E>(
     executor: E,
     captured: &CapturedDiscovery<'_>,
@@ -4594,6 +4738,7 @@ fn mode_attempt_for_run<E>(
     workspace: &AbsolutePath,
     owned: &AbsolutePath,
     snapshot: RepositorySnapshot,
+    mode: Mode,
     control: RunControl<'_>,
 ) -> Result<ModeAttempt, RunFailure>
 where
@@ -4614,7 +4759,7 @@ where
     let workspace_directory = Path::new(&workspace_path);
     let owned_path = owned.to_string();
     let owned_directory = Path::new(&owned_path);
-    match control.request.mode {
+    match mode {
         Mode::Test => {
             let outcomes = verified_for_run(
                 executor,
@@ -4668,6 +4813,122 @@ where
             control.cancellation,
         ),
     }
+}
+
+/// Executes one invocation workflow from a single resolved discovery snapshot.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the workflow barrier binds one captured repository, Cargo, selection, and cancellation authority"
+)]
+fn invocation_attempt_for_run<E>(
+    executor: E,
+    captured: &CapturedDiscovery<'_>,
+    versions: &ToolVersions,
+    workspace: &AbsolutePath,
+    owned: &AbsolutePath,
+    snapshot: RepositorySnapshot,
+    request: &Request,
+    cancellation: &Cancellation,
+    git: &dyn Runner,
+    inputs: RecordedInputs,
+    cargo_inputs: &CapturedCargoInputs,
+) -> Result<(InvocationAttempt, Option<postflight::Error>), RunFailure>
+where
+    E: Executor + Sync,
+{
+    if let Some(mode) = request.mode.single_mode() {
+        return mode_attempt_for_run(
+            executor,
+            captured,
+            versions,
+            workspace,
+            owned,
+            snapshot,
+            mode,
+            RunControl::new(request, cancellation),
+        )
+        .map(InvocationAttempt::Single)
+        .map(|attempt| (attempt, None));
+    }
+
+    let coverage_request = Request {
+        mode: Workflow::Coverage,
+        ..request.clone()
+    };
+    let coverage = mode_attempt_for_run(
+        executor,
+        captured,
+        versions,
+        workspace,
+        owned,
+        snapshot.clone(),
+        Mode::Coverage,
+        RunControl::new(&coverage_request, cancellation),
+    )?;
+    if !coverage.passed() {
+        return Ok((
+            InvocationAttempt::Combined {
+                coverage,
+                mutation: None,
+                mutation_failure: None,
+                skipped: Some(MutationSkip::CoverageFailed),
+            },
+            None,
+        ));
+    }
+    if cancellation.interrupted() {
+        return Ok((
+            InvocationAttempt::Combined {
+                coverage,
+                mutation: None,
+                mutation_failure: None,
+                skipped: Some(MutationSkip::Interrupted),
+            },
+            None,
+        ));
+    }
+    if let Err(source) = stability_for_run(
+        git,
+        inputs,
+        &cargo_inputs.configuration,
+        &cargo_inputs.environment,
+    ) {
+        return Ok((
+            InvocationAttempt::Combined {
+                coverage,
+                mutation: None,
+                mutation_failure: None,
+                skipped: Some(MutationSkip::InputDrift),
+            },
+            Some(source),
+        ));
+    }
+
+    let configuration = snapshot.build_configuration().clone();
+    let mutation_result = mutation_attempt_for_run(
+        captured,
+        CargoExecutionContext::new(versions, &configuration),
+        workspace,
+        owned,
+        snapshot,
+        request,
+        cancellation,
+    );
+    let attempt = match mutation_result {
+        Ok(mutation) => InvocationAttempt::Combined {
+            coverage,
+            mutation: Some(Box::new(mutation)),
+            mutation_failure: None,
+            skipped: None,
+        },
+        Err(failure) => InvocationAttempt::Combined {
+            coverage,
+            mutation: None,
+            mutation_failure: Some(failure),
+            skipped: Some(MutationSkip::SetupRefused),
+        },
+    };
+    Ok((attempt, None))
 }
 
 /// The terminal states of every planned task.
@@ -5320,25 +5581,38 @@ const fn status_after_termination(status: ExitStatus, termination: RunTerminatio
     }
 }
 
-/// The rendered report of one planned invocation.
-#[expect(
-    clippy::expect_used,
-    reason = "known evidence keys make JSON document composition infallible"
-)]
-fn render(
+/// One mode's terminal evidence before stream-specific presentation.
+struct ComposedPhase {
+    /// The complete structured phase evidence.
+    evidence: Run,
+    /// Mode-specific actionable human evidence.
+    human: String,
+    /// The aggregate task verdict.
+    verdict: task::AggregateVerdict,
+    /// The number of planned tasks.
+    count: usize,
+    /// The phase's process-status contribution.
+    status: ExitStatus,
+    /// An optional execution or report-collection refusal.
+    execution: Option<PrimaryFailure>,
+    /// An optional input-stability refusal.
+    postflight: Option<postflight::Error>,
+}
+
+/// Composes one existing verification mode under invocation-final evidence.
+fn compose_phase(
     selection: &RunSelection,
     request: &Request,
-    discovery: &Discovery,
     attempt: ModeAttempt,
     stability: Result<InputStability, postflight::Error>,
     cleanup: &CleanupEvidence,
     termination: RunTermination,
-) -> RenderedRun {
+) -> ComposedPhase {
     let ModeAttempt {
         summary: mode_summary,
         failure: execution,
     } = attempt;
-    let (summary, mode_human) = mode_summary.into_render_parts();
+    let (summary, human) = mode_summary.into_render_parts();
     let (input_stability, postflight) = match stability {
         Ok(stable) => (stable, None),
         Err(source) => (InputStability::Drifted, Some(source)),
@@ -5355,7 +5629,7 @@ fn render(
         |source| ExitStatus::Failed(source.class()),
     );
     let status = status_after_termination(base_status, termination);
-    let mut run_evidence = Run::selected(
+    let mut evidence = Run::selected(
         selection.clone(),
         RunOptions {
             jobs: request.jobs,
@@ -5364,23 +5638,54 @@ fn render(
         summary,
     );
     if let Some(primary) = &execution {
-        run_evidence = run_evidence.after_execution_refusal(primary.class(), &primary.to_string());
+        evidence = evidence.after_execution_refusal(primary.class(), &primary.to_string());
     }
     if let Some(source) = &postflight {
-        run_evidence = run_evidence.after_postflight_refusal(source.class(), &source.to_string());
+        evidence = evidence.after_postflight_refusal(source.class(), &source.to_string());
     }
-    let terminal_evidence = match cleanup {
-        CleanupEvidence::Removed { .. } => run_evidence.after_cleanup(termination),
+    evidence = match cleanup {
+        CleanupEvidence::Removed { .. } => evidence.after_cleanup(termination),
         CleanupEvidence::Retained(refusal) => {
-            run_evidence.after_cleanup_refusal(termination, refusal.retained.clone())
+            evidence.after_cleanup_refusal(termination, refusal.retained.clone())
         }
         CleanupEvidence::Unverified { refusal, reason } => {
-            run_evidence.after_unverified_cleanup(termination, &format!("{refusal}, but {reason}"))
+            evidence.after_unverified_cleanup(termination, &format!("{refusal}, but {reason}"))
         }
     };
-    let events = terminal_evidence
+    ComposedPhase {
+        evidence,
+        human,
+        verdict,
+        count,
+        status,
+        execution,
+        postflight,
+    }
+}
+
+/// The rendered report of one planned invocation.
+#[expect(
+    clippy::expect_used,
+    reason = "known evidence keys make JSON document composition infallible"
+)]
+fn render(
+    selection: &RunSelection,
+    request: &Request,
+    discovery: &Discovery,
+    attempt: ModeAttempt,
+    stability: Result<InputStability, postflight::Error>,
+    cleanup: &CleanupEvidence,
+    termination: RunTermination,
+) -> RenderedRun {
+    let phase = compose_phase(selection, request, attempt, stability, cleanup, termination);
+    let events = phase
+        .evidence
         .render()
         .expect("known evidence keys compose an infallible JSON document");
+    let mode_human = phase.human;
+    let verdict = phase.verdict;
+    let count = phase.count;
+    let status = phase.status;
     let selection_human = if matches!(selection, RunSelection::AllFunctions { .. }) {
         "all current production functions".to_owned()
     } else {
@@ -5406,18 +5711,166 @@ fn render(
         human.push('\n');
     }
     if request.verbose {
-        for construct in discovery.skipped() {
-            human.push_str("rust-test-isolator: skipped ");
-            human.push_str(construct.side.name());
-            human.push(' ');
-            human.push_str(&construct.path.to_string());
-            human.push_str(" bytes ");
-            human.push_str(&construct.span.start.to_string());
-            human.push_str("..");
-            human.push_str(&construct.span.end.to_string());
-            human.push_str(": ");
-            human.push_str(&construct.description);
+        append_skipped_diagnostics(&mut human, discovery);
+    }
+    RenderedRun {
+        report: Report {
+            events,
+            summary: human,
+            status,
+        },
+        execution: phase.execution,
+        postflight: phase.postflight,
+    }
+}
+
+/// Appends the existing deterministic skipped-construct diagnostics.
+fn append_skipped_diagnostics(human: &mut String, discovery: &Discovery) {
+    for construct in discovery.skipped() {
+        human.push_str("rust-test-isolator: skipped ");
+        human.push_str(construct.side.name());
+        human.push(' ');
+        human.push_str(&construct.path.to_string());
+        human.push_str(" bytes ");
+        human.push_str(&construct.span.start.to_string());
+        human.push_str("..");
+        human.push_str(&construct.span.end.to_string());
+        human.push_str(": ");
+        human.push_str(&construct.description);
+        human.push('\n');
+    }
+}
+
+/// Names the raw combined selection in its concise terminal summary.
+fn combined_selection_label(request: &Request) -> String {
+    request.selector.as_deref().map_or_else(
+        || {
+            if request.all_functions {
+                "all current production functions".to_owned()
+            } else {
+                format!("{} function query(s)", request.functions.len())
+            }
+        },
+        str::to_owned,
+    )
+}
+
+/// Renders one Coverage then Mutation workflow with one terminal status.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::expect_used,
+    clippy::needless_pass_by_value,
+    clippy::too_many_lines,
+    reason = "the combined renderer keeps the two ordered phase inputs and one invocation finalization explicit"
+)]
+fn render_combined(
+    selection: &RunSelection,
+    request: &Request,
+    discovery: &Discovery,
+    coverage: ModeAttempt,
+    mutation: Option<Box<ModeAttempt>>,
+    mutation_failure: Option<RunFailure>,
+    skipped: Option<MutationSkip>,
+    stability: Result<InputStability, postflight::Error>,
+    cleanup: &CleanupEvidence,
+    termination: RunTermination,
+) -> RenderedRun {
+    let refusal_detail = mutation_failure
+        .as_ref()
+        .map(|failure| failure.primary().to_string());
+    let refusal_class = mutation_failure
+        .as_ref()
+        .map(|failure| failure.primary().class());
+    let refusal_event = mutation_failure
+        .as_ref()
+        .and_then(RunFailure::source_evidence)
+        .and_then(|source| before_report(request, source, Vec::new()).ok());
+    let coverage_phase = compose_phase(
+        selection,
+        request,
+        coverage,
+        stability.clone(),
+        cleanup,
+        termination,
+    );
+    let mutation_phase = mutation.map(|attempt| {
+        compose_phase(
+            selection,
+            request,
+            *attempt,
+            stability.clone(),
+            cleanup,
+            termination,
+        )
+    });
+    let refusal = refusal_class
+        .zip(refusal_detail.as_deref())
+        .map(|(class, detail)| {
+            evidence::CombinedMutationRefusal::new(
+                refusal_event.as_ref().map(|report| report.events.as_str()),
+                class,
+                detail,
+            )
+        });
+    let events = evidence::combined_document(
+        &coverage_phase.evidence,
+        mutation_phase.as_ref().map(|phase| &phase.evidence),
+        skipped.map(MutationSkip::name),
+        refusal.as_ref(),
+    )
+    .expect("known combined evidence keys compose an infallible JSON document");
+    let status = if !matches!(cleanup, CleanupEvidence::Removed { .. }) {
+        ExitStatus::Failed(FailureClass::Repository)
+    } else if let Some(class) = refusal_class {
+        ExitStatus::Failed(class)
+    } else if coverage_phase.status == ExitStatus::Success {
+        mutation_phase
+            .as_ref()
+            .map_or(coverage_phase.status, |phase| phase.status)
+    } else {
+        coverage_phase.status
+    };
+    let selected_functions = discovery.targets().targets().count();
+    let coverage_tasks = coverage_phase.count;
+    let mutation_tasks = mutation_phase.as_ref().map_or(0, |phase| phase.count);
+    let selected = combined_selection_label(request);
+    let mut human = if status == ExitStatus::Success {
+        format!(
+            "rust-test-isolator: {selected} passed coverage then mutation for \
+             {selected_functions} function(s), {coverage_tasks} coverage task(s), and \
+             {mutation_tasks} mutation task(s)\n"
+        )
+    } else {
+        let mut detail = coverage_phase.human.clone();
+        if let Some(phase) = &mutation_phase {
+            detail.push_str(&phase.human);
+        }
+        if let Some(detail_text) = &refusal_detail {
+            detail.push_str("rust-test-isolator: mutation setup refused: ");
+            detail.push_str(detail_text);
+            detail.push('\n');
+        }
+        if let Some(reason) = skipped {
+            detail.push_str("rust-test-isolator: mutation not run because ");
+            detail.push_str(reason.name());
+            detail.push('\n');
+        }
+        writeln!(
+            detail,
+            "rust-test-isolator: combined workflow for {selected} failed after \
+             {coverage_tasks} coverage task(s) and {mutation_tasks} mutation task(s)"
+        )
+        .expect("writing to a String cannot fail");
+        detail
+    };
+    if status != ExitStatus::Success {
+        if let CleanupEvidence::Removed { path } = cleanup {
+            human.push_str("rust-test-isolator: invocation-owned artifacts removed from ");
+            human.push_str(&path.display().to_string());
             human.push('\n');
+        }
+        if request.verbose {
+            append_skipped_diagnostics(&mut human, discovery);
         }
     }
     RenderedRun {
@@ -5426,8 +5879,18 @@ fn render(
             summary: human,
             status,
         },
-        execution,
-        postflight,
+        execution: mutation_failure
+            .map(|failure| {
+                failure
+                    .into_primary_failure()
+                    .expect("a pre-plan Mutation refusal is a primary failure")
+            })
+            .or_else(|| {
+                let phase = mutation_phase?;
+                phase.execution
+            })
+            .or(coverage_phase.execution),
+        postflight: coverage_phase.postflight,
     }
 }
 
@@ -5718,6 +6181,17 @@ fn coverage_tool_versions(
     cargo_environment: &[(String, String)],
     cancellation: &Cancellation,
 ) -> Result<ToolVersions, Error> {
+    let probes = coverage_tool_probes(executor, directory, cargo_environment, cancellation)?;
+    exact_tool_versions(probes, "coverage")
+}
+
+/// The shared exact probes required by Coverage alone or before Mutation.
+fn coverage_tool_probes(
+    executor: &dyn Executor,
+    directory: &Path,
+    cargo_environment: &[(String, String)],
+    cancellation: &Cancellation,
+) -> Result<Vec<ToolProbe>, Error> {
     let mut coverage_environment = cargo_environment.to_vec();
     coverage_environment.push((
         coverage_adapter::TOOLCHAIN_VARIABLE.to_owned(),
@@ -5790,7 +6264,7 @@ fn coverage_tool_versions(
             cancellation,
         )?,
     ];
-    exact_tool_versions(probes, "coverage")
+    Ok(probes)
 }
 
 /// Builds one exact tool table while retaining its verification mode.
@@ -5881,21 +6355,45 @@ fn mutation_tool_versions(
     exact_tool_versions(probes, "mutation")
 }
 
-/// Selects the complete tool preflight for one verification mode.
-fn preflight_tool_versions(
-    mode: Mode,
+/// The exact raw tool evidence a combined coverage-mutation workflow requires.
+fn combined_tool_versions(
     executor: &dyn Executor,
     directory: &Path,
     cargo_environment: &[(String, String)],
     cancellation: &Cancellation,
 ) -> Result<ToolVersions, Error> {
-    match mode {
-        Mode::Test => tool_versions(executor, directory, cargo_environment, cancellation),
-        Mode::Coverage => {
+    let mut probes = coverage_tool_probes(executor, directory, cargo_environment, cancellation)?;
+    probes.push(exact_tool_probe(
+        executor,
+        directory,
+        "cargo",
+        vec!["mutants".to_owned(), "--version".to_owned()],
+        ToolName::CargoMutants,
+        plan::SUPPORTED_MUTATION_DRIVER,
+        cargo_environment,
+        cancellation,
+    )?);
+    exact_tool_versions(probes, "coverage-mutation")
+}
+
+/// Selects the complete tool preflight for one verification mode.
+fn preflight_tool_versions(
+    workflow: Workflow,
+    executor: &dyn Executor,
+    directory: &Path,
+    cargo_environment: &[(String, String)],
+    cancellation: &Cancellation,
+) -> Result<ToolVersions, Error> {
+    match workflow {
+        Workflow::Test => tool_versions(executor, directory, cargo_environment, cancellation),
+        Workflow::Coverage => {
             coverage_tool_versions(executor, directory, cargo_environment, cancellation)
         }
-        Mode::Mutation => {
+        Workflow::Mutation => {
             mutation_tool_versions(executor, directory, cargo_environment, cancellation)
+        }
+        Workflow::CoverageMutation => {
+            combined_tool_versions(executor, directory, cargo_environment, cancellation)
         }
     }
 }
@@ -6129,6 +6627,28 @@ fn completed_children_refusal(primary: Error, children: CompletedChildren) -> Er
     reason = "unit tests live inline with the code under test"
 )]
 mod tests {
+    mod run_failure {
+        use crate::failure::FailureClass;
+        use crate::pipeline::{Error, RunFailure};
+
+        #[test]
+        fn retains_an_ordinary_mutation_setup_refusal() {
+            let failure = RunFailure::Ordinary(Error::Tooling {
+                detail: "mutation setup refused".to_owned(),
+            });
+
+            assert_eq!(failure.primary().class(), FailureClass::Tooling);
+            assert!(failure.source_evidence().is_none());
+            assert_eq!(
+                failure
+                    .into_primary_failure()
+                    .expect("the tooling refusal must be a primary failure")
+                    .class(),
+                FailureClass::Tooling
+            );
+        }
+    }
+
     mod cleanup_retention_reason {
         mod from {
             mod owned_root_retention_error {
@@ -6207,7 +6727,7 @@ mod tests {
                 selector: None,
                 functions,
                 all_functions: false,
-                mode: Mode::Test,
+                mode: Mode::Test.into(),
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
                 verbose: false,
@@ -6414,7 +6934,7 @@ mod tests {
                 selector: Some("HEAD".to_owned()),
                 functions: Vec::new(),
                 all_functions: false,
-                mode: Mode::Test,
+                mode: Mode::Test.into(),
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
                 verbose: false,
@@ -7318,7 +7838,10 @@ mod tests {
                     .selector
                     .as_deref()
                     .expect("the frozen V7 request must retain its selector"),
-                invocation_request.mode,
+                invocation_request
+                    .mode
+                    .single_mode()
+                    .expect("the frozen V7 fixture uses one verification mode"),
                 invocation_request.jobs,
                 invocation_request.fail_fast,
                 invocation_request.verbose,
@@ -7700,7 +8223,7 @@ mod tests {
             exact_tool_versions, inventory_request, mutation_tool_versions,
             nextest_configuration_error, preflight_tool_versions, probe_with_capture,
         };
-        use crate::cli::Mode;
+        use crate::cli::{Mode, Workflow};
         use crate::model::repository::{AbsolutePath, ToolName, ToolProbe};
         use crate::model::task::{Capture, JobLimit, Observation};
         use crate::process::{
@@ -7947,7 +8470,7 @@ mod tests {
             ];
 
             let versions = preflight_tool_versions(
-                Mode::Coverage,
+                Mode::Coverage.into(),
                 &executor,
                 &directory,
                 &[],
@@ -8020,7 +8543,7 @@ mod tests {
             ];
 
             let versions = preflight_tool_versions(
-                Mode::Test,
+                Mode::Test.into(),
                 &executor,
                 &directory,
                 &[],
@@ -8031,6 +8554,65 @@ mod tests {
             assert_eq!(executor.requests.into_inner(), expected_requests);
             assert!(versions.exact(ToolName::Rustc).is_some());
             assert!(versions.exact(ToolName::CargoNextest).is_some());
+        }
+
+        #[test]
+        fn combined_preflight_probes_the_union_once_in_phase_order() {
+            let directory = PathBuf::from("/workspace");
+            let executor = Probes {
+                requests: RefCell::new(Vec::new()),
+                rustc: "rustc 1.98.1 (48a229cea 2026-09-01)\n",
+                refuses: None,
+            };
+            let mut expected_requests = mode_probe_requests(Mode::Coverage, &directory);
+            expected_requests.push(probe_request(
+                &directory,
+                "cargo",
+                &["mutants", "--version"],
+                Vec::new(),
+            ));
+
+            let versions = preflight_tool_versions(
+                Workflow::CoverageMutation,
+                &executor,
+                &directory,
+                &[],
+                &Cancellation::new(),
+            )
+            .expect("the combined probe union must build one table");
+
+            assert_eq!(executor.requests.into_inner(), expected_requests);
+            assert!(versions.exact(ToolName::CargoLlvmCov).is_some());
+            assert!(versions.exact(ToolName::CargoBranchCoverage).is_some());
+            assert!(versions.exact(ToolName::RustcBranchCoverage).is_some());
+            assert!(versions.exact(ToolName::CargoMutants).is_some());
+        }
+
+        #[test]
+        fn combined_preflight_stops_at_a_coverage_or_mutation_probe() {
+            let directory = PathBuf::from("/workspace");
+            for (drift_index, drifted) in [
+                (0, "cargo 1.97.0 (797e8a9bc 2026-08-05)\n"),
+                (6, "cargo-mutants 27.0.0\n"),
+            ] {
+                let executor = DriftedProbes {
+                    requests: RefCell::new(Vec::new()),
+                    drift_index,
+                    drifted,
+                };
+
+                let error = preflight_tool_versions(
+                    Workflow::CoverageMutation,
+                    &executor,
+                    &directory,
+                    &[],
+                    &Cancellation::new(),
+                )
+                .expect_err("the drifted combined probe must refuse");
+
+                assert!(matches!(error, Error::CompletedChild { .. }));
+                assert_eq!(executor.requests.into_inner().len(), drift_index + 1);
+            }
         }
 
         #[test]
@@ -8102,10 +8684,15 @@ mod tests {
                     .clone();
                 let later_inventory_or_listing_started = Cell::new(false);
 
-                let error =
-                    preflight_tool_versions(mode, &executor, &directory, &[], &Cancellation::new())
-                        .inspect(|_versions| later_inventory_or_listing_started.set(true))
-                        .expect_err("a drifted exact identity must refuse before mode acquisition");
+                let error = preflight_tool_versions(
+                    mode.into(),
+                    &executor,
+                    &directory,
+                    &[],
+                    &Cancellation::new(),
+                )
+                .inspect(|_versions| later_inventory_or_listing_started.set(true))
+                .expect_err("a drifted exact identity must refuse before mode acquisition");
 
                 assert!(!later_inventory_or_listing_started.get());
                 let Error::CompletedChild { failure } = &error else {
@@ -8135,7 +8722,7 @@ mod tests {
                         selector: Some("HEAD".to_owned()),
                         functions: Vec::new(),
                         all_functions: false,
-                        mode,
+                        mode: mode.into(),
                         jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                         fail_fast: false,
                         verbose: false,
@@ -8258,7 +8845,7 @@ mod tests {
             ];
 
             let versions = preflight_tool_versions(
-                Mode::Mutation,
+                Mode::Mutation.into(),
                 &executor,
                 &directory,
                 &[],
@@ -8282,7 +8869,7 @@ mod tests {
             };
 
             let error = preflight_tool_versions(
-                Mode::Coverage,
+                Mode::Coverage.into(),
                 &executor,
                 &directory,
                 &[],
@@ -8329,7 +8916,7 @@ mod tests {
                 };
 
                 let error = preflight_tool_versions(
-                    Mode::Coverage,
+                    Mode::Coverage.into(),
                     &executor,
                     &PathBuf::from("/workspace"),
                     &[],
@@ -8485,7 +9072,7 @@ mod tests {
                 cancellation.interrupt();
                 let result = match case {
                     ProbeFamily::ToolVersions => preflight_tool_versions(
-                        Mode::Test,
+                        Mode::Test.into(),
                         &executor,
                         &directory,
                         &[],
@@ -8565,7 +9152,7 @@ mod tests {
                 };
 
                 let error = preflight_tool_versions(
-                    Mode::Test,
+                    Mode::Test.into(),
                     &executor,
                     &PathBuf::from("/workspace"),
                     &[],
@@ -9598,7 +10185,7 @@ mod tests {
                 selector: Some("HEAD".to_owned()),
                 functions: Vec::new(),
                 all_functions: false,
-                mode,
+                mode: mode.into(),
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
                 verbose: false,
@@ -9858,6 +10445,7 @@ mod tests {
                     root,
                     &owned,
                     summary_snapshot(root, captured.snapshot().after_tree(), &owned),
+                    Mode::Coverage,
                     RunControl::new(&request(Mode::Coverage), &Cancellation::new()),
                 )
                 .expect_err("an unmapped target must retain its coverage inventory child");
@@ -10033,6 +10621,65 @@ mod tests {
                     detail: "a completed coverage attempt carried the wrong mode".to_owned()
                 }
             );
+        }
+
+        #[test]
+        fn preserves_a_combined_mutation_execution_refusal_after_cleanup() {
+            use super::super::{CoverageDispatch, finalize_terminal_report, render_combined};
+
+            with_empty_discovery(|captured, root| {
+                let owned = AbsolutePath::parse("/owned").expect("the owned root must parse");
+                let snapshot = summary_snapshot(root, captured.snapshot().after_tree(), &owned);
+                let coverage = ModeAttempt::new(
+                    snapshot.clone(),
+                    DispatchAttempt::completed(ModeDispatch::Coverage(CoverageDispatch {
+                        after_tree: captured.snapshot().after_tree(),
+                        tasks: Vec::new(),
+                        outcomes: Vec::new(),
+                        reports: Vec::new(),
+                    })),
+                )
+                .expect("the completed coverage phase must summarize");
+                let mutation = ModeAttempt::new(
+                    snapshot,
+                    DispatchAttempt::refused(
+                        Mode::Mutation,
+                        Vec::new(),
+                        Error::MutationReports {
+                            source: RunnerFailure::new(
+                                FailureClass::Internal,
+                                "mutation report collection refused",
+                            ),
+                        },
+                    ),
+                )
+                .expect("the refused mutation phase must summarize");
+                let expected = mutation.failure.clone();
+                let selector = Selector::parse("HEAD").expect("the selector must parse");
+                let removed = CleanupEvidence::Removed {
+                    path: PathBuf::from("/removed"),
+                };
+
+                let rendered = render_combined(
+                    &RunSelection::change(selector),
+                    &request(Mode::Coverage),
+                    captured.discovery(),
+                    coverage,
+                    Some(Box::new(mutation)),
+                    None,
+                    None,
+                    Ok(InputStability::Stable),
+                    &removed,
+                    RunTermination::Completed,
+                );
+                let error = finalize_terminal_report(removed, rendered)
+                    .expect_err("the mutation execution refusal must survive successful cleanup");
+
+                assert!(matches!(error, Error::ReportedRunFailure { failure }
+                    if failure.execution == expected
+                        && failure.postflight.is_none()
+                        && failure.report.status == ExitStatus::Failed(FailureClass::Internal)));
+            });
         }
 
         #[test]
@@ -10678,7 +11325,7 @@ fn main() {
                 selector: Some("HEAD".to_owned()),
                 functions: Vec::new(),
                 all_functions: false,
-                mode: Mode::Mutation,
+                mode: Mode::Mutation.into(),
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
                 verbose: false,
@@ -11707,7 +12354,7 @@ fn main() {
                     selector: Some("HEAD".to_owned()),
                     functions: Vec::new(),
                     all_functions: false,
-                    mode: Mode::Test,
+                    mode: Mode::Test.into(),
                     jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                     fail_fast: false,
                     verbose: false,
@@ -11839,6 +12486,8 @@ fn main() {
                 )
                 .expect("an empty refused dispatch must summarize");
 
+                assert_eq!(test.summary().mode(), Mode::Test);
+                assert_eq!(refused.summary().mode(), Mode::Test);
                 assert_eq!(test.into_render_parts().0.mode(), Mode::Test);
                 assert_eq!(refused.into_render_parts().0.mode(), Mode::Test);
             });
@@ -11961,6 +12610,7 @@ fn main() {
 
                 let summarized = summarize_mutation(snapshot, dispatch)
                     .expect("the empty mutation projection must summarize");
+                assert_eq!(summarized.summary().mode(), Mode::Mutation);
                 let (summary, human) = summarized.into_render_parts();
 
                 assert_eq!(summary.mode(), Mode::Mutation);
@@ -12035,7 +12685,7 @@ fn main() {
                     selector: Some("HEAD".to_owned()),
                     functions: Vec::new(),
                     all_functions: false,
-                    mode: Mode::Test,
+                    mode: Mode::Test.into(),
                     jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job is valid"),
                     fail_fast: false,
                     verbose: false,
@@ -12938,7 +13588,7 @@ fn main() {
                 selector: Some("HEAD".to_owned()),
                 functions: Vec::new(),
                 all_functions: false,
-                mode: Mode::Test,
+                mode: Mode::Test.into(),
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
                 verbose: false,
@@ -12973,7 +13623,7 @@ fn main() {
                 selector: Some("HEAD".to_owned()),
                 functions: Vec::new(),
                 all_functions: false,
-                mode: Mode::Test,
+                mode: Mode::Test.into(),
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
                 verbose: false,
@@ -13145,7 +13795,7 @@ fn main() {
                     selector: Some("HEAD".to_owned()),
                     functions: Vec::new(),
                     all_functions: false,
-                    mode: Mode::Test,
+                    mode: Mode::Test.into(),
                     jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                     fail_fast: false,
                     verbose: false,
@@ -13383,7 +14033,7 @@ fn main() {
                     selector: Some("HEAD".to_owned()),
                     functions: Vec::new(),
                     all_functions: false,
-                    mode: Mode::Test,
+                    mode: Mode::Test.into(),
                     jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                     fail_fast: false,
                     verbose: false,
@@ -13450,7 +14100,7 @@ fn main() {
                         selector: Some("HEAD".to_owned()),
                         functions: Vec::new(),
                         all_functions: false,
-                        mode: Mode::Test,
+                        mode: Mode::Test.into(),
                         jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                         fail_fast: false,
                         verbose: false,
@@ -13599,7 +14249,7 @@ fn main() {
                         selector: Some("HEAD".to_owned()),
                         functions: Vec::new(),
                         all_functions: false,
-                        mode: Mode::Test,
+                        mode: Mode::Test.into(),
                         jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                         fail_fast: false,
                         verbose: false,
@@ -13636,7 +14286,7 @@ fn main() {
                         selector: Some("HEAD".to_owned()),
                         functions: Vec::new(),
                         all_functions: false,
-                        mode: Mode::Test,
+                        mode: Mode::Test.into(),
                         jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                         fail_fast: false,
                         verbose: false,
@@ -14042,7 +14692,7 @@ fn main() {
             ZERO_INPUT_LIBRARY,
         };
         use crate::adapters::mutation::ListingKind;
-        use crate::cli::Mode;
+        use crate::cli::{Mode, Workflow};
         use crate::evidence::ListingKindPresentation;
         use crate::failure::{ExitStatus, FailureClass};
         use crate::model::repository::{
@@ -14064,6 +14714,7 @@ fn main() {
         use core::cell::Cell;
         use core::num::NonZeroUsize;
         use core::slice;
+        use core::sync::atomic::{AtomicBool, Ordering};
         use fixture_harness::scratch::Repo;
         use std::fs;
         use std::io;
@@ -14417,6 +15068,101 @@ fn main() {
             }
         }
 
+        /// Refuses the Coverage inventory after combined tool preflight.
+        #[derive(Debug)]
+        struct MalformedInventory;
+
+        impl Executor for MalformedInventory {
+            fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                if request.program == "cargo"
+                    && request.arguments.first().map(String::as_str) == Some("nextest")
+                    && request.arguments.get(1).map(String::as_str) == Some("list")
+                {
+                    return Ok(success("{"));
+                }
+                PublicCoverage::default().execute(request)
+            }
+
+            fn execute_cancellable(
+                &self,
+                request: &ChildRequest,
+                cancellation: &Cancellation,
+            ) -> Result<CancellableChildExecution, ProcessError> {
+                default_execute_cancellable(self, request, cancellation)
+            }
+        }
+
+        /// A phase-boundary seam that acts exactly once after a real
+        /// coverage task has completed.
+        #[derive(Debug)]
+        struct AfterCoverage {
+            coverage: PublicCoverage,
+            action: AfterCoverageAction,
+            fired: AtomicBool,
+        }
+
+        /// The externally observable event injected at the phase boundary.
+        #[derive(Debug)]
+        enum AfterCoverageAction {
+            /// Requests caller interruption before Mutation admission.
+            Interrupt,
+            /// Changes a recorded source input before Mutation admission.
+            Drift(PathBuf),
+        }
+
+        impl AfterCoverage {
+            /// Builds one single-use phase-boundary seam.
+            fn new(action: AfterCoverageAction) -> Self {
+                Self {
+                    coverage: PublicCoverage::default(),
+                    action,
+                    fired: AtomicBool::new(false),
+                }
+            }
+
+            /// Whether this request is an admitted coverage task rather than
+            /// the coverage-version probe.
+            fn is_coverage_task(request: &ChildRequest) -> bool {
+                request.program == "cargo"
+                    && request.arguments.first().map(String::as_str) == Some("llvm-cov")
+                    && request
+                        .arguments
+                        .iter()
+                        .any(|argument| argument == "--locked")
+            }
+        }
+
+        impl Executor for AfterCoverage {
+            fn execute(&self, request: &ChildRequest) -> Result<ChildResult, ProcessError> {
+                self.coverage.execute(request)
+            }
+
+            #[expect(
+                clippy::unwrap_in_result,
+                reason = "the strict fixture must reject unreadable or unwritable drift inputs"
+            )]
+            fn execute_cancellable(
+                &self,
+                request: &ChildRequest,
+                cancellation: &Cancellation,
+            ) -> Result<CancellableChildExecution, ProcessError> {
+                let result = self.coverage.execute_cancellable(request, cancellation);
+                if Self::is_coverage_task(request) && !self.fired.swap(true, Ordering::SeqCst) {
+                    match &self.action {
+                        AfterCoverageAction::Interrupt => cancellation.interrupt(),
+                        AfterCoverageAction::Drift(path) => {
+                            let mut source = fs::read_to_string(path)
+                                .expect("the drift witness must remain readable");
+                            source.push_str("\n// changed between phases\n");
+                            fs::write(path, source)
+                                .expect("the drift witness must remain writable");
+                        }
+                    }
+                }
+                result
+            }
+        }
+
         #[derive(Debug)]
         struct RefusingPreflight;
 
@@ -14508,7 +15254,7 @@ fn main() {
                 build_configuration(&StableProcess, repo.path(), &Cancellation::new())
                     .expect("the build configuration must be independently probed");
             let tools = preflight_tool_versions(
-                Mode::Mutation,
+                Mode::Mutation.into(),
                 &StableProcess,
                 repo.path(),
                 &[],
@@ -15615,7 +16361,7 @@ fn main() {
                 selector: Some("HEAD".to_owned()),
                 functions: Vec::new(),
                 all_functions: false,
-                mode: Mode::Test,
+                mode: Mode::Test.into(),
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job is valid"),
                 fail_fast: false,
                 verbose: false,
@@ -15625,9 +16371,19 @@ fn main() {
         /// The coverage-mode request used by the public wiring witness.
         fn coverage_request() -> Request {
             Request {
-                mode: Mode::Coverage,
+                mode: Mode::Coverage.into(),
                 jobs: JobLimit::new(NonZeroUsize::new(2).expect("two coverage jobs must be valid"))
                     .expect("two coverage jobs must fit the scheduler"),
+                ..request()
+            }
+        }
+
+        /// The combined coverage-mutation request used by workflow witnesses.
+        fn combined_request() -> Request {
+            Request {
+                mode: Workflow::CoverageMutation,
+                jobs: JobLimit::new(NonZeroUsize::new(2).expect("two jobs must be valid"))
+                    .expect("two jobs must fit the scheduler"),
                 ..request()
             }
         }
@@ -15642,7 +16398,7 @@ fn main() {
         #[cfg(unix)]
         pub(in crate::pipeline) fn mutation_request_with_jobs(jobs: usize) -> Request {
             Request {
-                mode: Mode::Mutation,
+                mode: Mode::Mutation.into(),
                 jobs: JobLimit::new(
                     NonZeroUsize::new(jobs).expect("the mutation jobs must be non-zero"),
                 )
@@ -15684,6 +16440,335 @@ fn main() {
                 "the passing witness must exit zero: {}",
                 report.events
             );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn runs_coverage_before_mutation_and_emits_one_workflow_summary() {
+            let repo = mutation_witness();
+            write(&repo, &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE));
+            let executor = PublicCoverage::default();
+
+            let report = run_with(executor, &combined_request(), repo.path())
+                .expect("the combined workflow must complete");
+            let events = report
+                .events
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).expect("event must parse"))
+                .collect::<Vec<_>>();
+            let workflow = events.last().expect("workflow summary must be last");
+            let phases = workflow
+                .pointer("/phases")
+                .and_then(Value::as_array)
+                .expect("ordered phases must be present");
+
+            assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+            let schema_version: i32 = 14;
+            assert_eq!(
+                workflow.pointer("/schema_version"),
+                Some(&Value::from(schema_version))
+            );
+            assert_eq!(
+                workflow.pointer("/event"),
+                Some(&Value::from("workflow_summary"))
+            );
+            assert_eq!(workflow.pointer("/verdict"), Some(&Value::from("passed")));
+            assert_eq!(
+                phases.first().and_then(|phase| phase.pointer("/phase")),
+                Some(&Value::from("coverage"))
+            );
+            assert_eq!(
+                phases.get(1).and_then(|phase| phase.pointer("/phase")),
+                Some(&Value::from("mutation"))
+            );
+            assert_eq!(
+                phases.first().and_then(|phase| phase.pointer("/state")),
+                Some(&Value::from("completed"))
+            );
+            assert_eq!(
+                phases.get(1).and_then(|phase| phase.pointer("/state")),
+                Some(&Value::from("completed"))
+            );
+            assert_eq!(
+                workflow.pointer("/cleanup/state"),
+                Some(&Value::from("removed"))
+            );
+            let root = outcome_root_evidence(&repo);
+            assert!(!root.path.exists());
+            assert!(report.summary.contains("passed coverage then mutation"));
+            assert!(!report.summary.contains("coverage task double"));
+            assert_eq!(
+                fs::read(repo.path().join(".cargo/listing-runs"))
+                    .expect("mutation listing must run after coverage"),
+                b"run\nrun\nrun\n"
+            );
+        }
+
+        #[test]
+        fn combined_summary_names_every_selection_shape() {
+            let mut request = combined_request();
+            assert_eq!(super::super::combined_selection_label(&request), "HEAD");
+            request.selector = None;
+            request.functions = vec!["double".to_owned()];
+            assert_eq!(
+                super::super::combined_selection_label(&request),
+                "1 function query(s)"
+            );
+            request.functions.clear();
+            request.all_functions = true;
+            assert_eq!(
+                super::super::combined_selection_label(&request),
+                "all current production functions"
+            );
+        }
+
+        #[test]
+        fn coverage_failure_skips_every_mutation_child() {
+            let repo = witness();
+            write(&repo, &LIBRARY.replace(ORIGINAL_BODY, UNCOVERED_CHANGE));
+            let executor = PublicCoverage::default();
+
+            let mut request = combined_request();
+            request.verbose = true;
+            let report = run_with(executor, &request, repo.path())
+                .expect("a planned coverage failure must retain a report");
+            let workflow: Value = serde_json::from_str(
+                report
+                    .events
+                    .lines()
+                    .last()
+                    .expect("workflow summary must be last"),
+            )
+            .expect("workflow summary must parse");
+
+            assert_eq!(
+                report.status,
+                ExitStatus::Failed(FailureClass::Verification)
+            );
+            assert_eq!(workflow.pointer("/verdict"), Some(&Value::from("failed")));
+            assert_eq!(
+                workflow.pointer("/phases/1/state"),
+                Some(&Value::from("skipped"))
+            );
+            assert_eq!(
+                workflow.pointer("/phases/1/reason"),
+                Some(&Value::from("coverage_failed"))
+            );
+            assert!(
+                report
+                    .summary
+                    .contains("mutation not run because coverage_failed")
+            );
+            assert!(!repo.path().join(".cargo/listing-runs").exists());
+            assert!(!repo.path().join(".cargo/outcome-runs").exists());
+        }
+
+        #[test]
+        fn combined_coverage_inventory_refusal_stops_before_mutation() {
+            let repo = witness();
+            write(&repo, &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE));
+
+            let error = run_with(MalformedInventory, &combined_request(), repo.path())
+                .expect_err("the malformed Coverage inventory must refuse");
+            let report = error
+                .terminal_report()
+                .expect("the combined refusal must retain taskless evidence");
+
+            assert_ne!(report.status, ExitStatus::Success);
+            assert!(report.events.contains("\"workflow\":\"coverage-mutation\""));
+            assert!(!repo.path().join(".cargo/listing-runs").exists());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn combined_mutation_listing_refusal_retains_a_nonzero_status() {
+            let (repo, _expected) = listing_failure_witness(1);
+
+            let error = run_with(PublicCoverage::default(), &combined_request(), repo.path())
+                .expect_err("the malformed Mutation listing must refuse");
+            let report = error
+                .terminal_report()
+                .expect("the combined refusal must retain terminal evidence");
+
+            assert_ne!(report.status, ExitStatus::Success);
+            assert!(report.events.contains("\"workflow\":\"coverage-mutation\""));
+            assert!(report.events.contains("\"listing\""), "{}", report.events);
+            assert!(report.events.contains("\"phase\":\"coverage\""));
+            assert!(report.events.contains("\"event\":\"workflow_summary\""));
+            assert!(report.events.contains("\"reason\":\"mutation_refused\""));
+            let coverage_end = report
+                .events
+                .find("\"event\":\"run_summary\"")
+                .expect("Coverage phase evidence must be present");
+            let refusal = report
+                .events
+                .find("\"event\":\"invocation_failure\"")
+                .expect("the source-authored Mutation refusal must be present");
+            let workflow_end = report
+                .events
+                .rfind("\"event\":\"workflow_summary\"")
+                .expect("the final workflow summary must be present");
+            assert!(coverage_end < refusal && refusal < workflow_end);
+            assert!(report.summary.contains("mutation setup refused"));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn mutation_failure_controls_the_combined_exit_status() {
+            let repo = mutation_witness();
+            write(&repo, &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE));
+            let surviving = fs::read_to_string(repo.path().join(".cargo/outcomes.json"))
+                .expect("the caught-mutant fixture must be readable")
+                .replace("\"caught\":1", "\"caught\":0")
+                .replace("\"missed\":0", "\"missed\":1")
+                .replace(
+                    "\"summary\":\"CaughtMutant\"",
+                    "\"summary\":\"MissedMutant\"",
+                );
+            fs::write(repo.path().join(".cargo/outcomes.json"), surviving)
+                .expect("the surviving-mutant fixture must be writable");
+
+            let report = run_with(PublicCoverage::default(), &combined_request(), repo.path())
+                .expect("a planned mutation failure must retain a report");
+
+            assert_eq!(
+                report.status,
+                ExitStatus::Failed(FailureClass::Verification)
+            );
+            assert!(report.events.contains("\"phase\":\"mutation\""));
+            assert!(report.events.contains("\"verdict\":\"failed\""));
+            assert!(report.summary.contains("surviving 1"));
+            assert!(report.summary.contains("mutation task double"));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn combined_empty_selection_runs_neither_phase_children() {
+            let repo = mutation_witness();
+            repo.write_file("README.md", "fixture documentation\n")
+                .expect("the non-Rust change must be written");
+            repo.commit_all("Document the mutation fixture")
+                .expect("the non-Rust change must commit");
+
+            let report = run_with(PublicCoverage::default(), &combined_request(), repo.path())
+                .expect("the empty combined workflow must complete");
+
+            assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+            assert!(report.events.contains("\"verdict\":\"empty_selection\""));
+            assert!(
+                report
+                    .summary
+                    .contains("passed coverage then mutation for 0 function(s)")
+            );
+            assert!(!repo.path().join(".cargo/listing-runs").exists());
+            assert!(!repo.path().join(".cargo/outcome-runs").exists());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn mutation_non_applicability_is_a_combined_success() {
+            let repo = zero_input_mutation_witness();
+            write(
+                &repo,
+                &ZERO_INPUT_LIBRARY.replace(ZERO_INPUT_BODY, ZERO_INPUT_CHANGE),
+            );
+            fs::write(repo.path().join(".cargo/listing.json"), "[]")
+                .expect("the empty mutation listing must be writable");
+
+            let report = run_with(PublicCoverage::default(), &combined_request(), repo.path())
+                .expect("mutation non-applicability must complete the workflow");
+
+            assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+            assert!(report.events.contains("\"state\":\"not_applicable\""));
+            assert!(report.events.contains("\"verdict\":\"not_applicable\""));
+            assert!(report.summary.contains("passed coverage then mutation"));
+            assert!(!repo.path().join(".cargo/outcome-runs").exists());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn combined_cleanup_refusal_is_a_nonzero_workflow_failure() {
+            let repo = mutation_witness();
+            write(&repo, &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE));
+            let cancellation = Cancellation::new();
+
+            let error = run_with_cleanup(
+                PublicCoverage::default(),
+                &combined_request(),
+                repo.path(),
+                &cancellation,
+                Box::new(retain_owned_root),
+            )
+            .expect_err("retained cleanup must fail the combined workflow");
+            let report = error
+                .terminal_report()
+                .expect("the cleanup refusal must retain terminal evidence");
+            let root = outcome_root_evidence(&repo);
+
+            assert_eq!(report.status, ExitStatus::Failed(FailureClass::Repository));
+            assert!(report.events.contains("\"state\":\"retained\""));
+            assert!(report.summary.contains("combined workflow for HEAD failed"));
+            assert!(root.path.exists());
+            fs::remove_dir_all(&root.path).expect("the retained fixture root must be removable");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn interruption_between_phases_prevents_mutation_admission() {
+            let repo = zero_input_mutation_witness();
+            write(
+                &repo,
+                &ZERO_INPUT_LIBRARY.replace(ZERO_INPUT_BODY, ZERO_INPUT_CHANGE),
+            );
+            let executor = AfterCoverage::new(AfterCoverageAction::Interrupt);
+
+            let result = run_with(executor, &combined_request(), repo.path());
+            let report = match &result {
+                Ok(report) => report,
+                Err(error) => error
+                    .terminal_report()
+                    .expect("interruption must retain terminal evidence"),
+            };
+
+            assert_ne!(report.status, ExitStatus::Success);
+            assert!(report.events.contains("\"reason\":\"interrupted\""));
+            assert!(
+                report
+                    .summary
+                    .contains("mutation not run because interrupted")
+            );
+            assert!(!repo.path().join(".cargo/listing-runs").exists());
+            assert!(!repo.path().join(".cargo/outcome-runs").exists());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn input_drift_between_phases_prevents_mutation_admission() {
+            let repo = zero_input_mutation_witness();
+            write(
+                &repo,
+                &ZERO_INPUT_LIBRARY.replace(ZERO_INPUT_BODY, ZERO_INPUT_CHANGE),
+            );
+            let executor =
+                AfterCoverage::new(AfterCoverageAction::Drift(repo.path().join("src/lib.rs")));
+
+            let result = run_with(executor, &combined_request(), repo.path());
+            let report = match &result {
+                Ok(report) => report,
+                Err(error) => error
+                    .terminal_report()
+                    .expect("input drift must retain terminal evidence"),
+            };
+
+            assert_eq!(report.status, ExitStatus::Failed(FailureClass::Repository));
+            assert!(report.events.contains("\"reason\":\"input_drift\""));
+            assert!(
+                report
+                    .summary
+                    .contains("mutation not run because input_drift")
+            );
+            assert!(!repo.path().join(".cargo/listing-runs").exists());
+            assert!(!repo.path().join(".cargo/outcome-runs").exists());
         }
 
         #[test]
@@ -16151,7 +17236,7 @@ fn main() {
         #[test]
         fn coverage_reaches_repository_preflight() {
             let mut coverage = request();
-            coverage.mode = Mode::Coverage;
+            coverage.mode = Mode::Coverage.into();
 
             let error = run(&coverage, Path::new("/absent/repository"))
                 .expect_err("an absent repository must refuse coverage preflight");
@@ -16164,6 +17249,34 @@ fn main() {
                     .events
                     .contains("\"stage\":\"preflight\"")
             );
+        }
+
+        #[test]
+        fn combined_preplan_failure_names_the_workflow() {
+            let error = run(&combined_request(), Path::new("/absent/repository"))
+                .expect_err("an absent repository must refuse combined preflight");
+            let report = error
+                .terminal_report()
+                .expect("combined preflight refusal must be reported");
+            let event: Value = serde_json::from_str(
+                report
+                    .events
+                    .lines()
+                    .next()
+                    .expect("taskless evidence must contain one event"),
+            )
+            .expect("taskless evidence must parse");
+
+            let schema_version: i32 = 14;
+            assert_eq!(
+                event.pointer("/schema_version"),
+                Some(&Value::from(schema_version))
+            );
+            assert_eq!(
+                event.pointer("/workflow"),
+                Some(&Value::from("coverage-mutation"))
+            );
+            assert!(event.get("mode").is_none());
         }
 
         #[test]
@@ -17147,7 +18260,7 @@ fn main() {
                 selector: Some("HEAD".to_owned()),
                 functions: Vec::new(),
                 all_functions: false,
-                mode: Mode::Mutation,
+                mode: Mode::Mutation.into(),
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
                 verbose: false,
@@ -18513,7 +19626,7 @@ mod proptests {
                 selector: None,
                 functions,
                 all_functions: false,
-                mode: Mode::Test,
+                mode: Mode::Test.into(),
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
                 verbose: false,
@@ -18629,7 +19742,7 @@ mod proptests {
                 selector: Some("HEAD".to_owned()),
                 functions,
                 all_functions: false,
-                mode: Mode::Test,
+                mode: Mode::Test.into(),
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
                 verbose: false,

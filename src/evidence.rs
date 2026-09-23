@@ -49,7 +49,7 @@
 #[path = "evidence/json.rs"]
 pub mod json;
 
-use crate::cli::Mode;
+use crate::cli::{Mode, Workflow};
 use crate::discover::current::{ExcludedFunction, FunctionDisposition, FunctionSelection};
 use crate::evidence::json::{Key, KnownKey, Object, Value};
 use crate::failure::FailureClass;
@@ -393,6 +393,8 @@ pub enum SchemaVersion {
     V12,
     /// Adds exhaustive current-function selection and inventory evidence.
     V13,
+    /// Adds combined coverage-mutation workflow evidence.
+    V14,
 }
 
 impl SchemaVersion {
@@ -417,6 +419,7 @@ impl SchemaVersion {
             Self::V11 => 11,
             Self::V12 => 12,
             Self::V13 => 13,
+            Self::V14 => 14,
         }
     }
 
@@ -444,6 +447,7 @@ impl SchemaVersion {
             "11" => Ok(Self::V11),
             "12" => Ok(Self::V12),
             "13" => Ok(Self::V13),
+            "14" => Ok(Self::V14),
             unsupported => Err(Error::UnsupportedSchemaVersion {
                 version: unsupported.to_owned(),
             }),
@@ -1733,8 +1737,8 @@ pub struct InvocationFailure {
     functions: Vec<String>,
     /// Whether the caller requested exhaustive current-function selection.
     all_functions: bool,
-    /// The requested verification mode.
-    mode: Mode,
+    /// The requested verification workflow.
+    workflow: Workflow,
     /// The requested outer job bound.
     jobs: JobLimit,
     /// Whether the caller enabled fail-fast scheduling.
@@ -1777,6 +1781,7 @@ impl InvocationFailure {
     /// Constructs one taskless failure from the complete raw target request.
     #[inline]
     #[must_use]
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "taskless evidence binds the complete raw request and terminal refusal"
@@ -1792,12 +1797,47 @@ impl InvocationFailure {
         failure: PlanlessFailure,
         retained_artifacts: Vec<AbsolutePath>,
     ) -> Self {
+        Self::new_workflow_selection(
+            selector,
+            functions,
+            all_functions,
+            mode.into(),
+            jobs,
+            fail_fast,
+            verbose,
+            failure,
+            retained_artifacts,
+        )
+    }
+
+    /// Constructs one taskless failure from a complete workflow request.
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "taskless evidence binds the complete raw request and terminal refusal"
+    )]
+    pub(crate) fn new_workflow_selection(
+        selector: Option<&str>,
+        functions: &[String],
+        all_functions: bool,
+        workflow: Workflow,
+        jobs: JobLimit,
+        fail_fast: bool,
+        verbose: bool,
+        failure: PlanlessFailure,
+        retained_artifacts: Vec<AbsolutePath>,
+    ) -> Self {
         Self {
-            schema_version: SchemaVersion::CURRENT,
+            schema_version: if workflow == Workflow::CoverageMutation {
+                SchemaVersion::V14
+            } else {
+                SchemaVersion::CURRENT
+            },
             selector: selector.map(str::to_owned),
             functions: functions.to_vec(),
             all_functions,
-            mode,
+            workflow,
             jobs,
             fail_fast,
             verbose,
@@ -1849,6 +1889,10 @@ impl InvocationFailure {
     /// Returns an error if a bounded presentation cannot be composed as
     /// canonical JSON.
     #[inline]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the taskless event keeps its complete versioned field set together"
+    )]
     pub fn event(&self) -> Result<Event, Error> {
         if self.schema_version < SchemaVersion::V13 && self.all_functions {
             return Err(Error::LegacyAllFunctions {
@@ -1911,6 +1955,15 @@ impl InvocationFailure {
                 Value::Text(self.selector.clone().unwrap_or_default()),
             )
         };
+        let workflow = self.workflow.single_mode().map_or_else(
+            || {
+                (
+                    KnownKey::Workflow.into(),
+                    Value::Text(self.workflow.name().to_owned()),
+                )
+            },
+            |mode| (KnownKey::Mode.into(), Value::Text(mode.name().to_owned())),
+        );
         Ok(Event(Object::from_known(vec![
             (
                 KnownKey::SchemaVersion.into(),
@@ -1922,10 +1975,7 @@ impl InvocationFailure {
             ),
             (KnownKey::Phase.into(), Value::Text("pre_plan".to_owned())),
             selection,
-            (
-                KnownKey::Mode.into(),
-                Value::Text(self.mode.name().to_owned()),
-            ),
+            workflow,
             (
                 KnownKey::Jobs.into(),
                 Value::Number(u64::from(self.jobs.get())),
@@ -2874,7 +2924,8 @@ impl Run {
             | SchemaVersion::V10
             | SchemaVersion::V11
             | SchemaVersion::V12
-            | SchemaVersion::V13 => {
+            | SchemaVersion::V13
+            | SchemaVersion::V14 => {
                 entries.push((
                     KnownKey::Execution.into(),
                     run_execution(&self.finalization.execution),
@@ -2944,6 +2995,231 @@ impl Run {
         entries.push((KnownKey::Tasks.into(), Value::Array(tasks)));
         Ok(Event(Object::from_known(entries)))
     }
+}
+
+/// One Mutation setup refusal retained in the combined evidence.
+pub(crate) struct CombinedMutationRefusal<'report> {
+    /// Source-authored taskless evidence, when composition succeeded.
+    event: Option<&'report str>,
+    /// The failure class controlling the combined exit status.
+    class: FailureClass,
+    /// The actionable refusal detail.
+    detail: &'report str,
+}
+
+impl<'report> CombinedMutationRefusal<'report> {
+    /// Binds one failed Mutation setup to the final workflow evidence.
+    pub(crate) const fn new(
+        event: Option<&'report str>,
+        class: FailureClass,
+        detail: &'report str,
+    ) -> Self {
+        Self {
+            event,
+            class,
+            detail,
+        }
+    }
+}
+
+/// Renders two existing phase documents followed by one schema-V14 workflow
+/// summary. Standalone documents remain byte-compatible schema V13.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the V14 summary keeps its complete versioned field set together"
+)]
+pub(crate) fn combined_document(
+    coverage: &Run,
+    mutation: Option<&Run>,
+    skipped_reason: Option<&str>,
+    refusal: Option<&CombinedMutationRefusal<'_>>,
+) -> Result<String, Error> {
+    debug_assert_eq!(
+        coverage.summary.mode(),
+        Mode::Coverage,
+        "the first combined phase must be Coverage"
+    );
+    debug_assert!(
+        mutation.is_none_or(|run| run.summary.mode() == Mode::Mutation),
+        "a completed second phase must be Mutation"
+    );
+    debug_assert_eq!(
+        mutation.is_none(),
+        skipped_reason.is_some(),
+        "exactly one Mutation result or skip reason must exist"
+    );
+
+    let mut rendered = coverage.render()?;
+    if let Some(run) = mutation {
+        rendered.push_str(&run.render()?);
+    }
+    if let Some(event) = refusal.and_then(|failure| failure.event) {
+        rendered.push_str(event);
+    }
+    let snapshot = coverage.summary.snapshot();
+    let mut identity = Encoder::new();
+    identity.field("rust-test-isolator/workflow-id");
+    identity.field(&coverage.run_id.to_string());
+    match mutation {
+        Some(run) => identity.field(&run.run_id.to_string()),
+        None => identity.field(skipped_reason.unwrap_or("mutation_not_run")),
+    };
+    let workflow_id = identity.finish();
+
+    let mut phases = vec![workflow_phase(coverage)];
+    phases.push(mutation.map_or_else(
+        || {
+            Value::Object(Object::from_known(vec![
+                (KnownKey::Phase.into(), Value::Text("mutation".to_owned())),
+                (KnownKey::State.into(), Value::Text("skipped".to_owned())),
+                (
+                    KnownKey::Reason.into(),
+                    Value::Text(skipped_reason.unwrap_or("mutation_not_run").to_owned()),
+                ),
+            ]))
+        },
+        workflow_phase,
+    ));
+
+    let mut tasks = workflow_tasks(coverage);
+    if let Some(run) = mutation {
+        tasks.extend(workflow_tasks(run));
+    }
+    let overall_verdict = if mutation.is_none()
+        || coverage.summary.verdict() == AggregateVerdict::Failed
+        || mutation.is_some_and(|run| run.summary.verdict() == AggregateVerdict::Failed)
+    {
+        "failed"
+    } else if coverage.summary.verdict() == AggregateVerdict::EmptySelection
+        && mutation.is_some_and(|run| run.summary.verdict() == AggregateVerdict::EmptySelection)
+    {
+        "empty_selection"
+    } else {
+        "passed"
+    };
+    let refused_execution = refusal
+        .map(|failure| RunExecution::Refused(PhaseFailure::new(failure.class, failure.detail)));
+    let execution = refused_execution
+        .as_ref()
+        .or_else(|| {
+            mutation
+                .map(|run| &run.finalization.execution)
+                .filter(|execution| matches!(execution, RunExecution::Refused(_)))
+        })
+        .unwrap_or(&coverage.finalization.execution);
+    let event = Event(Object::from_known(vec![
+        (KnownKey::SchemaVersion.into(), Value::Number(14)),
+        (
+            KnownKey::Event.into(),
+            Value::Text("workflow_summary".to_owned()),
+        ),
+        (
+            KnownKey::WorkflowId.into(),
+            Value::Text(workflow_id.to_string()),
+        ),
+        (
+            KnownKey::Workflow.into(),
+            Value::Text("coverage-mutation".to_owned()),
+        ),
+        (
+            KnownKey::Head.into(),
+            Value::Text(snapshot.head().to_string()),
+        ),
+        (
+            KnownKey::Checkout.into(),
+            Value::Text(snapshot.checkout().to_string()),
+        ),
+        (
+            KnownKey::CargoExecutionInputs.into(),
+            cargo_execution_inputs(snapshot),
+        ),
+        (
+            KnownKey::Selection.into(),
+            selection_value(SchemaVersion::V13, &coverage.selection),
+        ),
+        (
+            KnownKey::Jobs.into(),
+            Value::Number(u64::from(coverage.options.jobs.get())),
+        ),
+        (
+            KnownKey::FailFast.into(),
+            Value::Bool(coverage.options.fail_fast),
+        ),
+        (KnownKey::Tools.into(), tools(snapshot)),
+        (KnownKey::Phases.into(), Value::Array(phases)),
+        (
+            KnownKey::TaskCount.into(),
+            Value::Number(u64::try_from(tasks.len()).unwrap_or(u64::MAX)),
+        ),
+        (KnownKey::Tasks.into(), Value::Array(tasks)),
+        (
+            KnownKey::Verdict.into(),
+            Value::Text(overall_verdict.to_owned()),
+        ),
+        (KnownKey::Execution.into(), run_execution(execution)),
+        (
+            KnownKey::Postflight.into(),
+            run_postflight(&coverage.finalization.postflight),
+        ),
+        (
+            KnownKey::Cleanup.into(),
+            run_cleanup(&coverage.finalization.cleanup),
+        ),
+        (
+            KnownKey::Termination.into(),
+            Value::Text(coverage.finalization.termination.name().to_owned()),
+        ),
+    ]));
+    rendered.push_str(&event.render());
+    rendered.push('\n');
+    Ok(rendered)
+}
+
+/// One ordered phase entry in a combined workflow summary.
+fn workflow_phase(run: &Run) -> Value {
+    Value::Object(Object::from_known(vec![
+        (
+            KnownKey::Phase.into(),
+            Value::Text(run.summary.mode().name().to_owned()),
+        ),
+        (KnownKey::State.into(), Value::Text("completed".to_owned())),
+        (KnownKey::RunId.into(), Value::Text(run.run_id.to_string())),
+        (
+            KnownKey::Verdict.into(),
+            Value::Text(run.summary.verdict().verdict_name().to_owned()),
+        ),
+        (
+            KnownKey::TaskCount.into(),
+            Value::Number(u64::try_from(run.summary.count()).unwrap_or(u64::MAX)),
+        ),
+    ]))
+}
+
+/// Every phase-qualified task in canonical per-phase order.
+fn workflow_tasks(run: &Run) -> Vec<Value> {
+    run.summary
+        .outcomes()
+        .map(|outcome| {
+            Value::Object(Object::from_known(vec![
+                (
+                    KnownKey::Phase.into(),
+                    Value::Text(run.summary.mode().name().to_owned()),
+                ),
+                (
+                    KnownKey::TaskId.into(),
+                    Value::Text(wire_task_id(SchemaVersion::V13, &outcome.task)),
+                ),
+                (
+                    KnownKey::TaskKind.into(),
+                    Value::Text(outcome.task.id().discriminator.name().to_owned()),
+                ),
+                (
+                    KnownKey::State.into(),
+                    Value::Text(outcome.state.state_name().to_owned()),
+                ),
+            ]))
+        })
+        .collect()
 }
 
 /// The task-state vocabulary exposed by one schema version.
@@ -6070,10 +6346,10 @@ mod tests {
 
         #[test]
         fn an_unsupported_version_has_no_source() {
-            let error = SchemaVersion::parse("14").expect_err("version fourteen is unsupported");
+            let error = SchemaVersion::parse("15").expect_err("version fifteen is unsupported");
             assert_eq!(
                 error.to_string(),
-                "evidence schema version \"14\" is not supported by this build"
+                "evidence schema version \"15\" is not supported by this build"
             );
             assert!(error.source().is_none());
         }
@@ -6184,10 +6460,10 @@ mod tests {
                         );
                         assert_eq!(
                             Error::UnsupportedSchemaVersion {
-                                version: "14".to_owned(),
+                                version: "15".to_owned(),
                             }
                             .to_string(),
-                            "evidence schema version \"14\" is not supported by this build"
+                            "evidence schema version \"15\" is not supported by this build"
                         );
                         assert_eq!(
                             Error::LegacyAllFunctions {
@@ -6293,7 +6569,7 @@ mod tests {
                                 },
                             },
                             Error::UnsupportedSchemaVersion {
-                                version: "14".to_owned(),
+                                version: "15".to_owned(),
                             },
                             Error::IntegerOutOfRange {
                                 domain: "generated function count",
@@ -6383,13 +6659,18 @@ mod tests {
             }
 
             #[test]
-            fn accepts_the_exhaustive_inventory_version() {
+            fn accepts_the_binary_entrypoint_version() {
                 assert_eq!(SchemaVersion::parse("12"), Ok(SchemaVersion::V12));
             }
 
             #[test]
-            fn accepts_the_binary_entrypoint_version() {
+            fn accepts_the_exhaustive_inventory_version() {
                 assert_eq!(SchemaVersion::parse("13"), Ok(SchemaVersion::V13));
+            }
+
+            #[test]
+            fn accepts_the_combined_workflow_version() {
+                assert_eq!(SchemaVersion::parse("14"), Ok(SchemaVersion::V14));
             }
 
             #[test]
@@ -6401,9 +6682,9 @@ mod tests {
             #[test]
             fn fails_closed_on_a_newer_version() {
                 assert_eq!(
-                    SchemaVersion::parse("14"),
+                    SchemaVersion::parse("15"),
                     Err(Error::UnsupportedSchemaVersion {
-                        version: "14".to_owned()
+                        version: "15".to_owned()
                     })
                 );
             }
@@ -6493,6 +6774,8 @@ mod tests {
         }
 
         mod new_selection {
+            use crate::cli::Workflow;
+
             #[test]
             fn retains_the_complete_raw_target_request() {
                 let evidence = super::failure(true);
@@ -6500,7 +6783,7 @@ mod tests {
                 assert!(evidence.selector.is_none());
                 assert!(evidence.functions.is_empty());
                 assert!(evidence.all_functions);
-                assert_eq!(evidence.mode, super::super::Mode::Test);
+                assert_eq!(evidence.workflow, Workflow::Test);
             }
         }
 
@@ -9024,6 +9307,41 @@ mod tests {
                         Err(Error::LegacyAllFunctions { schema_version })
                     );
                 }
+            }
+
+            #[test]
+            fn combined_document_preserves_either_phase_render_refusal() {
+                use crate::evidence::{RunSelection, combined_document};
+
+                let phase = |mode| {
+                    Run::selected(
+                        RunSelection::AllFunctions {
+                            selected: Vec::new(),
+                            excluded: Vec::new(),
+                        },
+                        options(),
+                        RunSummary::from_outcomes(snapshot('a'), mode, Vec::new())
+                            .expect("the empty phase summary must compose"),
+                    )
+                };
+                let legacy_coverage =
+                    phase(Mode::Coverage).with_schema_version_for_test(SchemaVersion::V12);
+                let coverage = phase(Mode::Coverage);
+                let legacy_mutation =
+                    phase(Mode::Mutation).with_schema_version_for_test(SchemaVersion::V12);
+
+                assert_eq!(
+                    combined_document(&legacy_coverage, None, Some("coverage_failed"), None),
+                    Err(Error::LegacyAllFunctions {
+                        schema_version: SchemaVersion::V12
+                    })
+                );
+                assert_eq!(
+                    combined_document(&coverage, Some(&legacy_mutation), None, None),
+                    Err(Error::LegacyAllFunctions {
+                        schema_version: SchemaVersion::V12
+                    })
+                );
             }
 
             #[test]
@@ -12289,6 +12607,7 @@ mod proptests {
             const VERSION_11: u64 = 11;
             const VERSION_12: u64 = 12;
             const VERSION_13: u64 = 13;
+            const VERSION_14: u64 = 14;
 
             proptest! {
                 #[test]
@@ -12307,6 +12626,7 @@ mod proptests {
                         Just((SchemaVersion::V11, VERSION_11)),
                         Just((SchemaVersion::V12, VERSION_12)),
                         Just((SchemaVersion::V13, VERSION_13)),
+                        Just((SchemaVersion::V14, VERSION_14)),
                     ],
                 ) {
                     prop_assert_eq!(version.number(), number);
@@ -12335,6 +12655,7 @@ mod proptests {
                         Just(("11", SchemaVersion::V11)),
                         Just(("12", SchemaVersion::V12)),
                         Just(("13", SchemaVersion::V13)),
+                        Just(("14", SchemaVersion::V14)),
                     ],
                 ) {
                     prop_assert_eq!(SchemaVersion::parse(wire), Ok(expected));
@@ -12344,7 +12665,7 @@ mod proptests {
                 fn rejects_every_generated_unsupported_wire_number(wire in "[0-9a-z.]{0,8}") {
                     prop_assume!(!matches!(
                         wire.as_str(),
-                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13"
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14"
                     ));
                     let expected = Error::UnsupportedSchemaVersion {
                         version: wire.clone(),

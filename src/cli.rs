@@ -3,8 +3,8 @@
 //! One positional `SELECTOR`, one or more exact `--function` queries,
 //! their intersection, or `--all-functions` is required. Selector meaning belongs to the Git adapter,
 //! so clap preserves the value without interpreting it.
-//! `--coverage` and `--mutate` conflict; with neither present the mode
-//! is the default test mode. `--jobs` is a non-zero integer and
+//! `--coverage` and `--mutate` select one of four closed workflows;
+//! with neither present the workflow is the default test mode. `--jobs` is a non-zero integer and
 //! `--fail-fast` changes scheduling, not the definition of a passing
 //! task. `--verbose` renders skipped-construct diagnostics without
 //! changing structured output or the verdict.
@@ -52,11 +52,13 @@ pub struct Cli {
 
     /// Run each applicable test class in a separate isolated coverage
     /// task and require zero uncovered target functions, lines,
-    /// regions, and branches.
-    #[arg(long, conflicts_with = "mutate")]
+    /// regions, and branches. Combine with `--mutate` to gate mutation
+    /// behind successful coverage.
+    #[arg(long)]
     pub coverage: bool,
 
     /// Run target-scoped mutation testing in separate applicable-class tasks.
+    /// Combine with `--coverage` to run it only after coverage passes.
     #[arg(long)]
     pub mutate: bool,
 
@@ -93,16 +95,69 @@ pub struct Cli {
 }
 
 impl Cli {
-    /// The mutually exclusive verification mode the flags select.
+    /// The closed verification workflow the flags select.
     #[inline]
     #[must_use]
-    pub const fn mode(&self) -> Mode {
-        if self.coverage {
-            Mode::Coverage
-        } else if self.mutate {
-            Mode::Mutation
-        } else {
-            Mode::Test
+    pub const fn workflow(&self) -> Workflow {
+        match (self.coverage, self.mutate) {
+            (false, false) => Workflow::Test,
+            (true, false) => Workflow::Coverage,
+            (false, true) => Workflow::Mutation,
+            (true, true) => Workflow::CoverageMutation,
+        }
+    }
+}
+
+/// One of the four closed invocation workflows selected by the CLI.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the workflow set is closed by IDEA Section 3: adding one must break every match"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Workflow {
+    /// Run only the default isolated test phase.
+    Test,
+    /// Run only the isolated coverage phase.
+    Coverage,
+    /// Run only the target-scoped mutation phase.
+    Mutation,
+    /// Run coverage, then mutation only after coverage passes.
+    CoverageMutation,
+}
+
+impl Workflow {
+    /// The single task mode for a non-combined workflow.
+    #[inline]
+    #[must_use]
+    pub const fn single_mode(self) -> Option<Mode> {
+        match self {
+            Self::Test => Some(Mode::Test),
+            Self::Coverage => Some(Mode::Coverage),
+            Self::Mutation => Some(Mode::Mutation),
+            Self::CoverageMutation => None,
+        }
+    }
+
+    /// The stable lowercase name used in diagnostics and evidence.
+    #[inline]
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Test => "test",
+            Self::Coverage => "coverage",
+            Self::Mutation => "mutation",
+            Self::CoverageMutation => "coverage-mutation",
+        }
+    }
+}
+
+impl From<Mode> for Workflow {
+    #[inline]
+    fn from(mode: Mode) -> Self {
+        match mode {
+            Mode::Test => Self::Test,
+            Mode::Coverage => Self::Coverage,
+            Mode::Mutation => Self::Mutation,
         }
     }
 }
@@ -199,15 +254,24 @@ mod tests {
             clippy::too_many_lines,
             reason = "the exact published schema text is one snapshot assertion"
         )]
-        fn documents_constructive_v13_terminal_reports_after_planning() {
+        fn documents_constructive_terminal_reports_after_planning() {
             let expected = concat!(
-                "This release emits JSONL schema version `13`. The schema number, event names,\n",
-                "field meanings, and exit-status table are compatibility surface. Consumers\n",
-                "must inspect `schema_version` and reject any version they do not implement;\n",
-                "they must not guess that a newer document preserves an older meaning. Schema\n",
-                "V13 has two document shapes: planned reports contain `task_observation` events\n",
-                "followed by `run_summary`, while a source-proven refusal before planning emits\n",
-                "one `invocation_failure` event.\n\n",
+                "Standalone workflows emit JSONL schema version `13`. A combined planned run\n",
+                "emits the existing V13 Coverage and Mutation phase documents, followed by one\n",
+                "V14 `workflow_summary` with ordered phase status, phase-tagged terminal tasks,\n",
+                "the workflow verdict, and cleanup state. When Mutation is skipped, its phase\n",
+                "entry names the reason and has no fabricated Mutation run or task outcomes.\n",
+                "A combined refusal before planning emits one V14 `invocation_failure` with\n",
+                "`workflow: coverage-mutation` rather than a standalone mode.\n",
+                "If Mutation setup refuses after Coverage passed, the document retains the V13\n",
+                "Coverage phase, adds the source-authored Mutation refusal when available, and\n",
+                "ends with a failed V14 workflow summary; no Mutation task is fabricated.\n",
+                "The schema number,\n",
+                "event names, field meanings, and exit-status table are compatibility surface.\n",
+                "Consumers must inspect `schema_version` and reject versions they do not\n",
+                "implement. Standalone V13 planned reports contain `task_observation` events\n",
+                "followed by `run_summary`; a source-proven refusal before planning emits one\n",
+                "`invocation_failure` event.\n\n",
                 "Every planned V13 event retains V5's `cargo_execution_inputs`: independent\n",
                 "non-secret fingerprints for the complete captured Cargo configuration graph,\n",
                 "selected workspace lock state and bytes, and inherited child environment after\n",
@@ -294,8 +358,8 @@ mod tests {
                 "Schema V13 adds exhaustive current-function selection and exclusion evidence\n",
                 "without changing any V1-through-V12 compatibility rendering.\n",
                 "\n",
-                "Production emits only V13; consumers that implement only older versions must\n",
-                "reject it.\n",
+                "Production standalone runs emit V13; combined runs end with V14. Consumers\n",
+                "must reject every version they do not implement.\n",
                 "\n",
                 "Every non-colliding schema-sensitive identity, task, and contract-scope set is\n",
                 "canonically ordered after that projection. Legacy run IDs and task arrays\n",
@@ -596,10 +660,12 @@ mod tests {
         }
 
         #[test]
-        fn refuses_coverage_with_mutate() {
-            let error =
-                parse(&["--coverage", "--mutate", "HEAD"]).expect_err("the modes must conflict");
-            assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+        fn accepts_coverage_with_mutate_and_one_selector() {
+            let cli = parse(&["--coverage", "--mutate", "HEAD"])
+                .expect("the combined workflow must parse");
+            assert_eq!(cli.selector.as_deref(), Some("HEAD"));
+            assert!(cli.coverage);
+            assert!(cli.mutate);
         }
 
         #[test]
@@ -622,9 +688,10 @@ mod tests {
                 "      --all-functions        Select every supported production function active in ",
                 "the current checkout\n",
                 "      --coverage             Run each applicable test class in a separate isolated coverage ",
-                "task and require zero uncovered target functions, lines, regions, and branches\n",
+                "task and require zero uncovered target functions, lines, regions, and branches. Combine with ",
+                "`--mutate` to gate mutation behind successful coverage\n",
                 "      --mutate               Run target-scoped mutation testing in separate ",
-                "applicable-class tasks\n",
+                "applicable-class tasks. Combine with `--coverage` to run it only after coverage passes\n",
                 "      --jobs <N>             Maximum concurrent verification tasks; defaults to the ",
                 "platform's available CPU count\n",
                 "      --fail-fast            Cancel outstanding tasks after the first failing task\n",
@@ -643,30 +710,36 @@ mod tests {
     }
 
     mod mode {
-        use super::super::Mode;
+        use super::super::Workflow;
         use super::parse;
 
         #[test]
         fn defaults_to_test() {
             let cli = parse(&["HEAD"]).expect("the flags must parse");
-            assert_eq!(cli.mode(), Mode::Test);
+            assert_eq!(cli.workflow(), Workflow::Test);
         }
 
         #[test]
         fn selects_coverage() {
             let cli = parse(&["--coverage", "HEAD"]).expect("the flags must parse");
-            assert_eq!(cli.mode(), Mode::Coverage);
+            assert_eq!(cli.workflow(), Workflow::Coverage);
         }
 
         #[test]
         fn selects_mutation() {
             let cli = parse(&["--mutate", "HEAD"]).expect("the flags must parse");
-            assert_eq!(cli.mode(), Mode::Mutation);
+            assert_eq!(cli.workflow(), Workflow::Mutation);
+        }
+
+        #[test]
+        fn selects_coverage_then_mutation() {
+            let cli = parse(&["--coverage", "--mutate", "HEAD"]).expect("the flags must parse");
+            assert_eq!(cli.workflow(), Workflow::CoverageMutation);
         }
     }
 
     mod name {
-        use super::super::Mode;
+        use super::super::{Mode, Workflow};
 
         #[test]
         fn every_mode_carries_its_stable_lowercase_name() {
@@ -677,6 +750,19 @@ mod tests {
             ];
             for (mode, name) in expected {
                 assert_eq!(mode.name(), name, "name mismatch for {mode:?}");
+            }
+        }
+
+        #[test]
+        fn every_workflow_carries_its_stable_lowercase_name() {
+            let expected = [
+                (Workflow::Test, "test"),
+                (Workflow::Coverage, "coverage"),
+                (Workflow::Mutation, "mutation"),
+                (Workflow::CoverageMutation, "coverage-mutation"),
+            ];
+            for (workflow, name) in expected {
+                assert_eq!(workflow.name(), name, "name mismatch for {workflow:?}");
             }
         }
     }

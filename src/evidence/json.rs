@@ -243,6 +243,12 @@ pub(super) enum KnownKey {
     Location,
     /// The verification mode.
     Mode,
+    /// The invocation workflow.
+    Workflow,
+    /// The deterministic workflow identity.
+    WorkflowId,
+    /// The ordered workflow phases.
+    Phases,
     /// One module path.
     ModulePath,
     /// One normalized selector projection.
@@ -433,6 +439,9 @@ impl From<KnownKey> for Key {
             KnownKey::Line => "line",
             KnownKey::Location => "location",
             KnownKey::Mode => "mode",
+            KnownKey::Workflow => "workflow",
+            KnownKey::WorkflowId => "workflow_id",
+            KnownKey::Phases => "phases",
             KnownKey::ModulePath => "module_path",
             KnownKey::Normalized => "normalized",
             KnownKey::MutationSpan => "mutation_span",
