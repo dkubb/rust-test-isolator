@@ -1,8 +1,9 @@
 //! The command-line surface of ARCHITECTURE Section 3.
 //!
-//! One positional `SELECTOR`, one or more exact `--function` queries,
-//! their intersection, or `--all-functions` is required. Selector meaning belongs to the Git adapter,
-//! so clap preserves the value without interpreting it.
+//! With no selection, the CLI uses `HEAD`. Explicit positional selectors,
+//! exact `--function` queries, their intersection, and `--all-functions`
+//! retain their existing meanings. Selector meaning belongs to the Git
+//! adapter, so clap preserves the value without interpreting it.
 //! `--coverage` and `--mutate` select one of four closed workflows;
 //! with neither present the workflow is the default test mode. `--jobs` is a non-zero integer and
 //! `--fail-fast` changes scheduling, not the definition of a passing
@@ -39,7 +40,6 @@ use core::num::NonZeroUsize;
     disable_help_subcommand = true,
     group(
         ArgGroup::new("selection")
-            .required(true)
             .multiple(true)
             .args(["selector", "functions", "all_functions"])
     )
@@ -89,12 +89,23 @@ pub struct Cli {
     pub functions: Vec<String>,
 
     /// An optional change selector: `HEAD`, `<start>..<end>`, or
-    /// `<start>..`. Selector meaning belongs to the Git adapter, not the shell.
+    /// `<start>..`. Defaults to `HEAD` without another selection. Selector
+    /// meaning belongs to the Git adapter, not the shell.
     #[arg(value_name = "SELECTOR")]
     pub selector: Option<String>,
 }
 
 impl Cli {
+    /// An omitted selection means the current `HEAD` change, except when an
+    /// explicit function or all-functions selection owns the invocation.
+    #[inline]
+    #[must_use]
+    pub fn effective_selector(&self) -> Option<String> {
+        self.selector.clone().or_else(|| {
+            (self.functions.is_empty() && !self.all_functions).then(|| "HEAD".to_owned())
+        })
+    }
+
     /// The closed verification workflow the flags select.
     #[inline]
     #[must_use]
@@ -198,6 +209,72 @@ impl Mode {
 )]
 mod proptests {
     mod cli {
+        #[expect(
+            clippy::expect_used,
+            reason = "generated bounded selector and function names are valid CLI inputs"
+        )]
+        mod effective_selector {
+            use crate::cli::Cli;
+            use clap::Parser as _;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn defaults_generated_workflows_without_selection(
+                    coverage in any::<bool>(),
+                    mutate in any::<bool>(),
+                ) {
+                    let mut arguments = vec!["rust-test-isolator"];
+                    if coverage {
+                        arguments.push("--coverage");
+                    }
+                    if mutate {
+                        arguments.push("--mutate");
+                    }
+                    let cli = Cli::try_parse_from(arguments)
+                        .expect("every generated workflow must parse without selection");
+                    prop_assert_eq!(cli.effective_selector(), Some("HEAD".to_owned()));
+                }
+
+                #[test]
+                fn preserves_generated_all_functions_workflows(
+                    coverage in any::<bool>(),
+                    mutate in any::<bool>(),
+                ) {
+                    let mut arguments = vec!["rust-test-isolator", "--all-functions"];
+                    if coverage {
+                        arguments.push("--coverage");
+                    }
+                    if mutate {
+                        arguments.push("--mutate");
+                    }
+                    let cli = Cli::try_parse_from(arguments)
+                        .expect("every generated exhaustive workflow must parse");
+                    prop_assert_eq!(cli.effective_selector(), None);
+                }
+
+                #[test]
+                fn preserves_generated_explicit_ranges(
+                    start in "[a-z][a-z0-9]{0,12}",
+                ) {
+                    let range = format!("{start}..HEAD");
+                    let cli = Cli::try_parse_from(["rust-test-isolator", range.as_str()])
+                        .expect("a generated range must parse");
+                    let effective = cli.effective_selector();
+                    prop_assert_eq!(effective.as_deref(), Some(range.as_str()));
+                }
+
+                #[test]
+                fn omits_head_for_generated_function_queries(
+                    name in "[a-z][a-z0-9_]{0,12}",
+                ) {
+                    let cli = Cli::try_parse_from(["rust-test-isolator", "--function", name.as_str()])
+                        .expect("a generated function query must parse");
+                    prop_assert_eq!(cli.effective_selector(), None);
+                }
+            }
+        }
+
         #[expect(
             clippy::expect_used,
             reason = "all generated flag states with HEAD are valid CLI inputs"
@@ -352,6 +429,35 @@ mod tests {
     }
 
     mod cli {
+        mod effective_selector {
+            use super::super::parse;
+
+            #[test]
+            fn uses_head_only_for_an_omitted_selection() {
+                for flags in [
+                    &[][..],
+                    &["--coverage"][..],
+                    &["--mutate"][..],
+                    &["--coverage", "--mutate"][..],
+                ] {
+                    let cli = parse(flags).expect("a workflow needs no explicit selector");
+                    assert_eq!(cli.effective_selector().as_deref(), Some("HEAD"));
+                }
+                assert_eq!(
+                    parse(&["--function", "evidence::render"])
+                        .expect("function-only selection must parse")
+                        .effective_selector(),
+                    None
+                );
+                assert_eq!(
+                    parse(&["--all-functions"])
+                        .expect("all-functions selection must parse")
+                        .effective_selector(),
+                    None
+                );
+            }
+        }
+
         mod workflow {
             use super::super::parse;
             use crate::cli::Workflow;
@@ -817,9 +923,33 @@ mod tests {
         }
 
         #[test]
-        fn requires_a_selector_or_function_query() {
-            let error = parse(&[]).expect_err("a missing target selection must refuse");
-            assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        fn defaults_each_workflow_to_head_without_an_explicit_selection() {
+            for flags in [
+                &[][..],
+                &["--coverage"][..],
+                &["--mutate"][..],
+                &["--coverage", "--mutate"][..],
+            ] {
+                let implicit = parse(flags).expect("a missing selection must parse");
+                let mut explicit_arguments = flags.to_vec();
+                explicit_arguments.push("HEAD");
+                let explicit = parse(&explicit_arguments).expect("an explicit HEAD must parse");
+
+                assert_eq!(implicit.effective_selector(), explicit.effective_selector());
+                assert_eq!(implicit.workflow(), explicit.workflow());
+            }
+        }
+
+        #[test]
+        fn preserves_explicit_function_and_all_functions_selection() {
+            let range = parse(&["main..HEAD"]).expect("a range must parse");
+            let functions = parse(&["--function", "evidence::render"])
+                .expect("a function-only selection must parse");
+            let all = parse(&["--all-functions"]).expect("all-functions selection must parse");
+
+            assert_eq!(range.effective_selector().as_deref(), Some("main..HEAD"));
+            assert_eq!(functions.effective_selector(), None);
+            assert_eq!(all.effective_selector(), None);
         }
 
         #[test]
@@ -843,10 +973,11 @@ mod tests {
             let rendered = error.to_string();
             let expected = concat!(
                 "The raw command surface clap collects\n\n",
-                "Usage: rust-test-isolator [OPTIONS] <SELECTOR|--function <FUNCTION>|--all-functions>\n\n",
+                "Usage: rust-test-isolator [OPTIONS] [SELECTOR]\n\n",
                 "Arguments:\n",
                 "  [SELECTOR]  An optional change selector: `HEAD`, `<start>..<end>`, or ",
-                "`<start>..`. Selector meaning belongs to the Git adapter, not the shell\n\n",
+                "`<start>..`. Defaults to `HEAD` without another selection. Selector meaning ",
+                "belongs to the Git adapter, not the shell\n\n",
                 "Options:\n",
                 "      --all-functions        Select every supported production function active in ",
                 "the current checkout\n",

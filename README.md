@@ -82,8 +82,9 @@ rust-test-isolator --jobs 1 --fail-fast HEAD
 rust-test-isolator --verbose HEAD
 ```
 
-Exactly one unnarrowed `--all-functions` flag or at least one positional
-selector or `--function FUNCTION` query is required.
+With no positional selector, `--function`, or `--all-functions`, the CLI uses
+`HEAD` in every workflow, including `--coverage --mutate`. An explicit
+function-only or all-functions selection does not acquire an implicit range.
 The selector accepts only `HEAD`, `<start>..<end>`, or `<start>..`. An omitted
 end means `HEAD`; an explicit end must resolve to the current `HEAD`; and the
 start must be a strict ancestor commit or Git's exact canonical empty-tree

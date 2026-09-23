@@ -70,7 +70,9 @@ subject or a passing unit test.
 ## Stage 15: Combined Coverage then Mutation
 
 The agent-facing fast-feedback command is
-`rust-test-isolator --coverage --mutate <range>`. One invocation resolves and
+`rust-test-isolator --coverage --mutate [<range>]`. With no selection, every
+workflow uses `HEAD`; function-only and all-functions selections remain
+unchanged. One invocation resolves and
 validates the selection once, captures one input snapshot, runs Coverage, and
 starts Mutation only after Coverage passes and the phase barrier confirms the
 inputs remain stable. Default mode is not part of this workflow. The final

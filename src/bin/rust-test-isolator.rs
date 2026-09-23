@@ -127,7 +127,7 @@ fn main() -> ExitCode {
         return ExitCode::from(USAGE_EXIT_CODE);
     };
     let request = Request {
-        selector: cli.selector.clone(),
+        selector: cli.effective_selector(),
         functions: cli.functions.clone(),
         all_functions: cli.all_functions,
         mode: cli.workflow(),

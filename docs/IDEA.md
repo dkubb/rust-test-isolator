@@ -88,7 +88,10 @@ exist. These states are not preflight errors. The caller chooses to verify the
 checkout as invoked, and verification always runs against its current bytes.
 The tool MUST NOT clean, stash, reset, or check out another tree.
 
-The initial selector forms are `HEAD` and one two-dot range. `HEAD` means the
+The initial selector forms are `HEAD` and one two-dot range. When the CLI
+receives no selector, function query, or all-functions flag, it selects `HEAD`
+in every workflow. Explicit function-only and all-functions selections do not
+gain an implicit range. `HEAD` means the
 current change:
 
 - when tracked working-tree bytes differ from `HEAD` or a non-ignored untracked

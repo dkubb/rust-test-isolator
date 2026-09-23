@@ -81,7 +81,7 @@ The proposed initial command is:
 ```text
 rust-test-isolator [--coverage] [--mutate] [--jobs N] [--fail-fast]
                    [--verbose]
-                   <SELECTOR | --function FUNCTION... | --all-functions>
+                   [SELECTOR | --function FUNCTION... | --all-functions]
 ```
 
 `SELECTOR` is at most one positional value. Its forms are `HEAD`,
@@ -101,8 +101,9 @@ check before root creation or evidence retention. Every query resolves against
 the captured current checkout before any change filtering. A selector alone
 keeps the existing change behavior;
 functions alone directly select those current functions; and the combination
-intersects the Git targets with the resolved function identities. At least one
-selector or function is required unless `--all-functions` is present. The
+intersects the Git targets with the resolved function identities. With none of
+these selection forms, the CLI supplies `HEAD` to every workflow. It does not
+add `HEAD` to an explicit function-only or all-functions selection. The
 exhaustive flag conflicts with both narrowing forms. It inventories the same
 canonical current functions, selects every active supported function in every
 production workspace member, and carries cfg-inactive functions as explicit
