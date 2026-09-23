@@ -192,6 +192,35 @@ impl Mode {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::inline_modules,
+    reason = "property contracts stay inline with their CLI semantic owners"
+)]
+mod proptests {
+    mod workflow {
+        mod from {
+            mod mode {
+                use crate::cli::{Mode, Workflow};
+                use proptest::prelude::*;
+
+                proptest! {
+                    #[test]
+                    fn maps_every_generated_standalone_mode(mode in prop_oneof![
+                        Just(Mode::Test),
+                        Just(Mode::Coverage),
+                        Just(Mode::Mutation),
+                    ]) {
+                        let workflow = Workflow::from(mode);
+                        prop_assert_eq!(workflow.single_mode(), Some(mode));
+                        prop_assert_ne!(workflow, Workflow::CoverageMutation);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 /// Command-surface tests: the happy path per flag plus the
 /// design-defining refusals, grouped by the function under test.
 #[expect(
@@ -209,6 +238,21 @@ impl Mode {
 mod tests {
     use super::Cli;
     use clap::Parser as _;
+
+    mod workflow {
+        mod from {
+            mod mode {
+                use crate::cli::{Mode, Workflow};
+
+                #[test]
+                fn converts_every_standalone_mode() {
+                    assert_eq!(Workflow::from(Mode::Test), Workflow::Test);
+                    assert_eq!(Workflow::from(Mode::Coverage), Workflow::Coverage);
+                    assert_eq!(Workflow::from(Mode::Mutation), Workflow::Mutation);
+                }
+            }
+        }
+    }
 
     mod readme {
         const README: &str = include_str!("../README.md");
