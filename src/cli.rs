@@ -233,6 +233,25 @@ mod proptests {
     }
 
     mod workflow {
+        mod name {
+            use crate::cli::Workflow;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn names_every_generated_phase_choice(coverage in any::<bool>(), mutate in any::<bool>()) {
+                    let (workflow, expected) = match (coverage, mutate) {
+                        (false, false) => (Workflow::Test, "test"),
+                        (true, false) => (Workflow::Coverage, "coverage"),
+                        (false, true) => (Workflow::Mutation, "mutation"),
+                        (true, true) => (Workflow::CoverageMutation, "coverage-mutation"),
+                    };
+
+                    prop_assert_eq!(workflow.name(), expected);
+                }
+            }
+        }
+
         mod from {
             mod mode {
                 use crate::cli::{Mode, Workflow};
@@ -275,6 +294,18 @@ mod tests {
     use clap::Parser as _;
 
     mod workflow {
+        mod name {
+            use crate::cli::Workflow;
+
+            #[test]
+            fn names_every_workflow_for_evidence() {
+                assert_eq!(Workflow::Test.name(), "test");
+                assert_eq!(Workflow::Coverage.name(), "coverage");
+                assert_eq!(Workflow::Mutation.name(), "mutation");
+                assert_eq!(Workflow::CoverageMutation.name(), "coverage-mutation");
+            }
+        }
+
         mod from {
             mod mode {
                 use crate::cli::{Mode, Workflow};
