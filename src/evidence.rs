@@ -4826,6 +4826,26 @@ mod tests {
     use std::collections::BTreeSet;
     use std::panic::panic_any;
 
+    mod combined_mutation_refusal {
+        mod new {
+            use crate::evidence::CombinedMutationRefusal;
+            use crate::failure::FailureClass;
+
+            #[test]
+            fn retains_the_source_event_and_refusal() {
+                let refusal = CombinedMutationRefusal::new(
+                    Some("{\"event\":\"invocation_failure\"}\n"),
+                    FailureClass::Tooling,
+                    "mutation listing refused",
+                );
+
+                assert_eq!(refusal.event, Some("{\"event\":\"invocation_failure\"}\n"));
+                assert_eq!(refusal.class, FailureClass::Tooling);
+                assert_eq!(refusal.detail, "mutation listing refused");
+            }
+        }
+    }
+
     /// Every legacy schema that erases supported generic trait arguments.
     pub(super) const LEGACY_SCHEMAS: [SchemaVersion; 10] = [
         SchemaVersion::V1,
@@ -11253,6 +11273,30 @@ mod tests {
     reason = "property contracts stay inline with the production function they verify"
 )]
 mod proptests {
+    mod combined_mutation_refusal {
+        mod new {
+            use crate::evidence::CombinedMutationRefusal;
+            use crate::failure::FailureClass;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn retains_generated_refusal_details(detail in ".{0,48}", has_event in any::<bool>(), tooling in any::<bool>()) {
+                    let event = has_event.then_some("{\"event\":\"invocation_failure\"}\n");
+                    let class = if tooling {
+                        FailureClass::Tooling
+                    } else {
+                        FailureClass::Verification
+                    };
+                    let refusal = CombinedMutationRefusal::new(event, class, &detail);
+
+                    prop_assert_eq!(refusal.event, event);
+                    prop_assert_eq!(refusal.class, class);
+                    prop_assert_eq!(refusal.detail, detail.as_str());
+                }
+            }
+        }
+    }
 
     #[expect(
         clippy::expect_used,
