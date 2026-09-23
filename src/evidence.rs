@@ -5140,6 +5140,65 @@ mod tests {
         }
     }
 
+    mod workflow_tasks {
+        use super::{options, snapshot};
+        use crate::cli::Mode;
+        use crate::evidence::tests::combined_document::phase_with_state;
+        use crate::evidence::{Run, RunSelection, workflow_tasks};
+        use crate::failure::FailureClass;
+        use crate::model::selector::Selector;
+        use crate::model::task::{Diagnostic, RunSummary, TerminalState};
+
+        #[test]
+        fn retains_phase_task_identity_and_terminal_state() {
+            let empty = Run::selected(
+                RunSelection::change(Selector::parse("HEAD").expect("the selector must parse")),
+                options(),
+                RunSummary::from_outcomes(snapshot('a'), Mode::Coverage, Vec::new())
+                    .expect("the empty phase must summarize"),
+            );
+            assert!(workflow_tasks(&empty).is_empty());
+
+            for (mutation, phase, kind) in [
+                (false, "coverage", "coverage-unit"),
+                (true, "mutation", "mutation-unit"),
+            ] {
+                let run = phase_with_state(
+                    mutation,
+                    TerminalState::Refused {
+                        class: FailureClass::Verification,
+                        detail: Diagnostic::bounded("fixture task refused"),
+                    },
+                );
+                let tasks = workflow_tasks(&run);
+                let task: serde_json::Value = serde_json::from_str(
+                    &tasks.first().expect("one phase task must exist").render(),
+                )
+                .expect("the task entry must parse");
+
+                assert_eq!(tasks.len(), 1);
+                assert_eq!(
+                    task.pointer("/phase").and_then(serde_json::Value::as_str),
+                    Some(phase)
+                );
+                assert_eq!(
+                    task.pointer("/task_kind")
+                        .and_then(serde_json::Value::as_str),
+                    Some(kind)
+                );
+                assert_eq!(
+                    task.pointer("/state").and_then(serde_json::Value::as_str),
+                    Some("refused")
+                );
+                assert!(
+                    task.pointer("/task_id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some()
+                );
+            }
+        }
+    }
+
     /// Every legacy schema that erases supported generic trait arguments.
     pub(super) const LEGACY_SCHEMAS: [SchemaVersion; 10] = [
         SchemaVersion::V1,
@@ -11567,6 +11626,62 @@ mod tests {
     reason = "property contracts stay inline with the production function they verify"
 )]
 mod proptests {
+    #[expect(
+        clippy::expect_used,
+        reason = "generated closed phase states must compose valid task evidence"
+    )]
+    mod workflow_tasks {
+        use crate::evidence::tests::combined_document::phase_with_state;
+        use crate::evidence::workflow_tasks;
+        use crate::failure::FailureClass;
+        use crate::model::task::{
+            CoverageClaim, Diagnostic, MutationApplicability, Observation, TerminalState,
+        };
+        use core::num::NonZeroUsize;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn retains_generated_phase_and_state(mutation in any::<bool>(), refused in any::<bool>()) {
+                let state = if refused {
+                    TerminalState::Refused {
+                        class: FailureClass::Verification,
+                        detail: Diagnostic::bounded("generated task refused"),
+                    }
+                } else if mutation {
+                    TerminalState::NotApplicable {
+                        reason: MutationApplicability::NoGeneratedMutants,
+                    }
+                } else {
+                    TerminalState::Passed {
+                        observation: Observation::blank().with_coverage_claim(
+                            CoverageClaim::source_level_union(NonZeroUsize::MIN),
+                        ),
+                    }
+                };
+                let run = phase_with_state(mutation, state);
+                let tasks = workflow_tasks(&run);
+                let task: serde_json::Value = serde_json::from_str(
+                    &tasks.first().expect("one generated task must exist").render(),
+                ).expect("the generated task entry must parse");
+
+                prop_assert_eq!(tasks.len(), 1);
+                prop_assert_eq!(
+                    task.pointer("/phase").and_then(serde_json::Value::as_str),
+                    Some(if mutation { "mutation" } else { "coverage" }),
+                );
+                prop_assert_eq!(
+                    task.pointer("/task_kind").and_then(serde_json::Value::as_str),
+                    Some(if mutation { "mutation-unit" } else { "coverage-unit" }),
+                );
+                prop_assert_eq!(
+                    task.pointer("/state").and_then(serde_json::Value::as_str),
+                    Some(if refused { "refused" } else if mutation { "not_applicable" } else { "passed" }),
+                );
+            }
+        }
+    }
+
     #[expect(
         clippy::expect_used,
         reason = "generated closed workflow states must compose valid evidence"
