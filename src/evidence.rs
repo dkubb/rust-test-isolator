@@ -7197,7 +7197,9 @@ mod tests {
         }
 
         mod event {
+            use crate::cli::Workflow;
             use crate::evidence::{Error, SchemaVersion};
+            use crate::model::repository::AbsolutePath;
 
             #[test]
             fn composes_the_exact_exhaustive_taskless_selection() {
@@ -7223,6 +7225,102 @@ mod tests {
                         Err(Error::LegacyAllFunctions { schema_version })
                     );
                 }
+            }
+
+            #[test]
+            fn preserves_queries_and_selector_in_exhaustive_selection() {
+                let mut evidence = super::failure(true);
+                evidence.functions = vec!["alpha".to_owned(), "beta".to_owned()];
+                evidence.selector = Some("HEAD".to_owned());
+
+                let event: serde_json::Value =
+                    serde_json::from_str(&evidence.event().expect("event must compose").render())
+                        .expect("event must parse");
+
+                let expected: serde_json::Value = serde_json::from_str(
+                    r#"{"kind":"all-functions","queries":["alpha","beta"],"selector":"HEAD"}"#,
+                )
+                .expect("the fixed selection must parse");
+                assert_eq!(event.get("selection"), Some(&expected));
+            }
+
+            #[test]
+            fn preserves_each_legacy_selection_shape() {
+                for (selector, functions, kind) in [
+                    (Some("HEAD"), vec![], "change"),
+                    (None, vec!["alpha"], "functions"),
+                    (Some("HEAD"), vec!["alpha"], "changed-functions"),
+                    (None, vec![], "missing"),
+                ] {
+                    let mut evidence =
+                        super::failure(false).with_schema_version_for_test(SchemaVersion::V9);
+                    evidence.selector = selector.map(str::to_owned);
+                    evidence.functions = functions.iter().map(ToString::to_string).collect();
+
+                    let event: serde_json::Value = serde_json::from_str(
+                        &evidence.event().expect("event must compose").render(),
+                    )
+                    .expect("event must parse");
+                    let selection = event.get("selection").expect("selection must exist");
+                    assert_eq!(
+                        selection.get("kind").and_then(serde_json::Value::as_str),
+                        Some(kind)
+                    );
+                    assert_eq!(
+                        selection.get("queries"),
+                        Some(&serde_json::to_value(functions).expect("queries must serialize"))
+                    );
+                    assert_eq!(
+                        selection
+                            .get("selector")
+                            .and_then(serde_json::Value::as_str),
+                        selector
+                    );
+                }
+            }
+
+            #[test]
+            fn uses_the_top_level_selector_before_schema_nine() {
+                for selector in [None, Some("HEAD")] {
+                    let mut evidence =
+                        super::failure(false).with_schema_version_for_test(SchemaVersion::V8);
+                    evidence.selector = selector.map(str::to_owned);
+
+                    let event: serde_json::Value = serde_json::from_str(
+                        &evidence.event().expect("event must compose").render(),
+                    )
+                    .expect("event must parse");
+
+                    assert_eq!(
+                        event.get("selector").and_then(serde_json::Value::as_str),
+                        Some(selector.unwrap_or_default())
+                    );
+                    assert!(event.get("selection").is_none());
+                }
+            }
+
+            #[test]
+            fn preserves_combined_workflow_and_retained_paths() {
+                let mut evidence = super::failure(false);
+                evidence.workflow = Workflow::CoverageMutation;
+                evidence.retained_artifacts = [
+                    AbsolutePath::parse("/tmp/z").expect("the path must parse"),
+                    AbsolutePath::parse("/tmp/a").expect("the path must parse"),
+                ]
+                .into();
+
+                let event: serde_json::Value =
+                    serde_json::from_str(&evidence.event().expect("event must compose").render())
+                        .expect("event must parse");
+                let expected: serde_json::Value = serde_json::from_str(r#"["/tmp/a","/tmp/z"]"#)
+                    .expect("the fixed paths must parse");
+
+                assert_eq!(
+                    event.get("workflow").and_then(serde_json::Value::as_str),
+                    Some("coverage-mutation")
+                );
+                assert!(event.get("mode").is_none());
+                assert_eq!(event.get("retained_artifacts"), Some(&expected));
             }
         }
     }
@@ -12323,6 +12421,9 @@ mod proptests {
 
         mod event {
             use super::*;
+            use crate::cli::Workflow;
+            use crate::model::repository::AbsolutePath;
+            use proptest::collection::vec;
 
             proptest! {
                 #[test]
@@ -12350,6 +12451,110 @@ mod proptests {
 
                     prop_assert!(rendered.contains(&detail_field));
                     prop_assert!(rendered.contains("\"kind\":\"all-functions\""));
+                }
+
+                #[test]
+                fn preserves_generated_selection_and_workflow(
+                    schema_number in 1..=SchemaVersion::V14.number(),
+                    selector in any::<bool>(),
+                    functions in vec("[a-z]{1,8}", 0..3),
+                    all_functions in any::<bool>(),
+                    combined in any::<bool>(),
+                    artifact in "[a-z]{1,8}",
+                ) {
+                    let selector_text = selector.then_some("HEAD");
+                    let workflow = if combined {
+                        Workflow::CoverageMutation
+                    } else {
+                        Workflow::Test
+                    };
+                    let schema = SchemaVersion::parse(&schema_number.to_string())
+                        .expect("the generated schema must parse");
+                    let evidence = InvocationFailure::new_workflow_selection(
+                        selector_text,
+                        &functions,
+                        all_functions,
+                        workflow,
+                        JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                        false,
+                        false,
+                        PlanlessFailure::refusal(
+                            PlanlessStage::Discovery,
+                            FailureClass::Contract,
+                            "inventory refused",
+                        ),
+                        vec![AbsolutePath::parse(&format!("/tmp/{artifact}"))
+                            .expect("the generated absolute path must parse")],
+                    )
+                    .with_schema_version_for_test(schema);
+
+                    if schema < SchemaVersion::V13 && all_functions {
+                        prop_assert_eq!(
+                            evidence.event(),
+                            Err(Error::LegacyAllFunctions { schema_version: schema }),
+                        );
+                        return Ok(());
+                    }
+
+                    let event: serde_json::Value = serde_json::from_str(
+                        &evidence.event().expect("event must compose").render(),
+                    )
+                    .expect("event must parse");
+                    if schema < SchemaVersion::V9 {
+                        prop_assert_eq!(
+                            event.get("selector").and_then(serde_json::Value::as_str),
+                            Some(selector_text.unwrap_or_default())
+                        );
+                        prop_assert!(event.get("selection").is_none());
+                    } else {
+                        let selection = event.get("selection").expect("selection must exist");
+                        let kind = if all_functions {
+                            "all-functions"
+                        } else {
+                            match (selector, functions.is_empty()) {
+                                (true, true) => "change",
+                                (false, false) => "functions",
+                                (true, false) => "changed-functions",
+                                (false, true) => "missing",
+                            }
+                        };
+                        prop_assert_eq!(
+                            selection.get("kind").and_then(serde_json::Value::as_str),
+                            Some(kind)
+                        );
+                        if all_functions && functions.is_empty() {
+                            prop_assert!(selection.get("queries").is_none());
+                        } else {
+                            prop_assert_eq!(
+                                selection.get("queries"),
+                                Some(&serde_json::to_value(&functions).expect("queries must serialize"))
+                            );
+                        }
+                        prop_assert_eq!(
+                            selection.get("selector").and_then(serde_json::Value::as_str),
+                            selector_text
+                        );
+                    }
+                    if combined {
+                        prop_assert_eq!(
+                            event.get("workflow").and_then(serde_json::Value::as_str),
+                            Some("coverage-mutation")
+                        );
+                        prop_assert!(event.get("mode").is_none());
+                    } else {
+                        prop_assert_eq!(
+                            event.get("mode").and_then(serde_json::Value::as_str),
+                            Some("test")
+                        );
+                        prop_assert!(event.get("workflow").is_none());
+                    }
+                    let retained = event.get("retained_artifacts")
+                        .and_then(serde_json::Value::as_array)
+                        .expect("retained paths must be an array");
+                    let expected_path = format!("/tmp/{artifact}");
+                    prop_assert_eq!(retained.len(), 1);
+                    prop_assert_eq!(retained.first().and_then(serde_json::Value::as_str),
+                        Some(expected_path.as_str()));
                 }
             }
         }
