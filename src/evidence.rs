@@ -4846,6 +4846,95 @@ mod tests {
         }
     }
 
+    mod combined_document {
+        use super::{options, snapshot};
+        use crate::cli::Mode;
+        use crate::evidence::{Run, RunSelection, combined_document};
+        use crate::model::selector::Selector;
+        use crate::model::task::RunSummary;
+
+        #[test]
+        fn orders_both_phase_summaries_before_the_workflow_verdict() {
+            let selection =
+                RunSelection::change(Selector::parse("HEAD").expect("the selector must parse"));
+            let phase = |mode| {
+                Run::selected(
+                    selection.clone(),
+                    options(),
+                    RunSummary::from_outcomes(snapshot('a'), mode, Vec::new())
+                        .expect("the empty phase must compose"),
+                )
+            };
+            let coverage = phase(Mode::Coverage);
+            let mutation = phase(Mode::Mutation);
+
+            let document = combined_document(&coverage, Some(&mutation), None, None)
+                .expect("both completed phases must compose");
+            let mut events = document.lines().map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).expect("each event must parse")
+            });
+            let coverage_event = events
+                .next()
+                .expect("Coverage summary must precede Mutation");
+            let mutation_event = events
+                .next()
+                .expect("Mutation summary must follow Coverage");
+            let workflow_event = events
+                .next()
+                .expect("the workflow summary must end the run");
+
+            assert!(events.next().is_none());
+            assert_eq!(
+                coverage_event
+                    .pointer("/event")
+                    .and_then(serde_json::Value::as_str),
+                Some("run_summary")
+            );
+            assert_eq!(
+                coverage_event
+                    .pointer("/mode")
+                    .and_then(serde_json::Value::as_str),
+                Some("coverage")
+            );
+            assert_eq!(
+                mutation_event
+                    .pointer("/event")
+                    .and_then(serde_json::Value::as_str),
+                Some("run_summary")
+            );
+            assert_eq!(
+                mutation_event
+                    .pointer("/mode")
+                    .and_then(serde_json::Value::as_str),
+                Some("mutation")
+            );
+            assert_eq!(
+                workflow_event
+                    .pointer("/schema_version")
+                    .and_then(serde_json::Value::as_u64),
+                Some(14)
+            );
+            assert_eq!(
+                workflow_event
+                    .pointer("/event")
+                    .and_then(serde_json::Value::as_str),
+                Some("workflow_summary")
+            );
+            assert_eq!(
+                workflow_event
+                    .pointer("/phases/0/phase")
+                    .and_then(serde_json::Value::as_str),
+                Some("coverage")
+            );
+            assert_eq!(
+                workflow_event
+                    .pointer("/phases/1/phase")
+                    .and_then(serde_json::Value::as_str),
+                Some("mutation")
+            );
+        }
+    }
+
     /// Every legacy schema that erases supported generic trait arguments.
     pub(super) const LEGACY_SCHEMAS: [SchemaVersion; 10] = [
         SchemaVersion::V1,
@@ -11273,6 +11362,90 @@ mod tests {
     reason = "property contracts stay inline with the production function they verify"
 )]
 mod proptests {
+    #[expect(
+        clippy::expect_used,
+        reason = "generated closed workflow states must compose valid evidence"
+    )]
+    mod combined_document {
+        use crate::cli::Mode;
+        use crate::evidence::{Run, RunSelection, combined_document};
+        use crate::model::selector::Selector;
+        use crate::model::task::RunSummary;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn keeps_generated_mutation_state_after_coverage(mutation_runs in any::<bool>(), drift in any::<bool>()) {
+                let selection = RunSelection::change(
+                    Selector::parse("HEAD").expect("the selector must parse"),
+                );
+                let phase = |mode| {
+                    Run::selected(
+                        selection.clone(),
+                        super::super::tests::options(),
+                        RunSummary::from_outcomes(
+                            super::super::tests::snapshot('a'),
+                            mode,
+                            Vec::new(),
+                        )
+                        .expect("the empty phase must compose"),
+                    )
+                };
+                let coverage = phase(Mode::Coverage);
+                let mutation = mutation_runs.then(|| phase(Mode::Mutation));
+                let reason = if mutation_runs {
+                    None
+                } else if drift {
+                    Some("input_drift")
+                } else {
+                    Some("coverage_failed")
+                };
+                let document = combined_document(&coverage, mutation.as_ref(), reason, None)
+                    .expect("each closed phase state must compose");
+                let mut events = document.lines().map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line)
+                        .expect("each event must parse")
+                });
+                let coverage_event = events.next().expect("Coverage must be first");
+                let second = events.next().expect("the workflow must end with a summary");
+                let final_event = if mutation_runs {
+                    events.next().expect("Mutation must precede the workflow summary")
+                } else {
+                    second.clone()
+                };
+
+                prop_assert!(events.next().is_none());
+                prop_assert_eq!(
+                    coverage_event.pointer("/mode").and_then(serde_json::Value::as_str),
+                    Some("coverage")
+                );
+                prop_assert_eq!(
+                    final_event.pointer("/event").and_then(serde_json::Value::as_str),
+                    Some("workflow_summary")
+                );
+                if mutation_runs {
+                    prop_assert_eq!(
+                        second.pointer("/mode").and_then(serde_json::Value::as_str),
+                        Some("mutation")
+                    );
+                    prop_assert_eq!(
+                        final_event.pointer("/phases/1/state").and_then(serde_json::Value::as_str),
+                        Some("completed")
+                    );
+                } else {
+                    prop_assert_eq!(
+                        final_event.pointer("/phases/1/state").and_then(serde_json::Value::as_str),
+                        Some("skipped")
+                    );
+                    prop_assert_eq!(
+                        final_event.pointer("/phases/1/reason").and_then(serde_json::Value::as_str),
+                        reason
+                    );
+                }
+            }
+        }
+    }
+
     mod combined_mutation_refusal {
         mod new {
             use crate::evidence::CombinedMutationRefusal;
