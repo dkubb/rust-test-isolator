@@ -2244,3 +2244,64 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "generated valid source and model identities must remain constructible"
+)]
+mod proptests {
+    mod discover {
+        use super::super::{Side, record};
+        use crate::cargo::Location;
+        use crate::discover::spans::FileIndex;
+        use crate::model::function::{
+            CargoTarget, ModulePath, PackageName, TargetKind, TargetName, Visibility,
+        };
+        use crate::model::repository::RepositoryPath;
+        use crate::model::selector::{ChangeKind, FileChange, Hunk, LineSpan};
+        use crate::source::config::Configuration;
+        use core::num::NonZeroU32;
+        use proptest::prelude::*;
+        use std::collections::BTreeMap;
+
+        proptest! {
+            #[test]
+            fn changed_root_main_keeps_its_parser_proof(value in any::<u8>()) {
+                let file = RepositoryPath::parse("src/main.rs")
+                    .expect("the root binary path must parse");
+                let source = format!("fn main() {{ let value = {value}; }}\n");
+                let location = Location {
+                    target: CargoTarget {
+                        package: PackageName::parse("alpha").expect("the package must parse"),
+                        name: TargetName::parse("alpha").expect("the target must parse"),
+                        kind: TargetKind::Binary,
+                    },
+                    module: ModulePath::default().into(),
+                };
+                let configuration = Configuration::new(&["unix"], &[], &[])
+                    .expect("the configuration must build");
+                let index = FileIndex::parse(&source, file.clone(), location, &configuration)
+                    .expect("the root binary must index");
+                let function = index.functions().first().expect("main must be indexed");
+                let line = LineSpan::Present {
+                    start: NonZeroU32::MIN,
+                    count: NonZeroU32::MIN,
+                };
+                let hunk = Hunk::new(line, line).expect("the changed line must be valid");
+                let change = FileChange::new(ChangeKind::Modified(file), vec![hunk])
+                    .expect("the binary change must be valid");
+                let mut collected = BTreeMap::new();
+
+                record(&mut collected, function, &change, Side::Current)
+                    .expect("parser-proven root main must be admitted");
+
+                let target = collected
+                    .get(&function.id.key)
+                    .expect("the changed function must be collected")
+                    .target();
+                prop_assert_eq!(target.visibility(), Visibility::BinaryEntrypoint);
+            }
+        }
+    }
+}
