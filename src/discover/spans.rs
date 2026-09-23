@@ -1977,7 +1977,7 @@ mod proptests {
     mod indexed_function {
         mod target {
             use crate::discover::spans::tests::binary;
-            use crate::model::function::Visibility;
+            use crate::model::function::{Error, Visibility};
             use proptest::prelude::*;
 
             proptest! {
@@ -1995,6 +1995,13 @@ mod proptests {
                     };
 
                     prop_assert_eq!(target.visibility(), expected);
+
+                    if as_main {
+                        let mut unproved = function.clone();
+                        unproved.entrypoint = None;
+                        let refused = matches!(unproved.target(), Err(Error::InvalidEntrypoint { .. }));
+                        prop_assert!(refused);
+                    }
                 }
             }
         }
