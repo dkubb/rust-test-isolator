@@ -6787,6 +6787,42 @@ mod tests {
             }
         }
 
+        mod new_workflow_selection {
+            use crate::cli::Workflow;
+            use crate::evidence::{InvocationFailure, PlanlessFailure, PlanlessStage};
+            use crate::failure::FailureClass;
+            use crate::model::task::JobLimit;
+            use core::num::NonZeroUsize;
+
+            #[test]
+            fn retains_combined_workflow_without_a_fabricated_run() {
+                let failure = InvocationFailure::new_workflow_selection(
+                    Some("HEAD"),
+                    &[],
+                    false,
+                    Workflow::CoverageMutation,
+                    JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                    false,
+                    false,
+                    PlanlessFailure::refusal(
+                        PlanlessStage::Preflight,
+                        FailureClass::Tooling,
+                        "required probe refused",
+                    ),
+                    Vec::new(),
+                );
+
+                let event = failure
+                    .event()
+                    .expect("taskless evidence must compose")
+                    .render();
+                assert_eq!(failure.workflow, Workflow::CoverageMutation);
+                assert!(event.contains("\"schema_version\":14"));
+                assert!(event.contains("\"workflow\":\"coverage-mutation\""));
+                assert!(!event.contains("\"run_id\""));
+            }
+        }
+
         mod event {
             use crate::evidence::{Error, SchemaVersion};
 
@@ -11556,6 +11592,42 @@ mod proptests {
                     prop_assert_eq!(evidence.all_functions, all_functions);
                     prop_assert!(evidence.selector.is_none());
                     prop_assert!(evidence.functions.is_empty());
+                }
+            }
+        }
+
+        mod new_workflow_selection {
+            use super::*;
+            use crate::cli::Workflow;
+
+            proptest! {
+                #[test]
+                fn retains_generated_combined_refusal_options(all_functions in any::<bool>(), fail_fast in any::<bool>(), verbose in any::<bool>(), detail in ".{0,32}") {
+                    let selector = (!all_functions).then_some("HEAD");
+                    let failure = InvocationFailure::new_workflow_selection(
+                        selector,
+                        &[],
+                        all_functions,
+                        Workflow::CoverageMutation,
+                        JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                        fail_fast,
+                        verbose,
+                        PlanlessFailure::refusal(
+                            PlanlessStage::Preflight,
+                            FailureClass::Tooling,
+                            &detail,
+                        ),
+                        Vec::new(),
+                    );
+                    let event = failure.event().expect("the generated refusal must compose").render();
+
+                    prop_assert_eq!(failure.workflow, Workflow::CoverageMutation);
+                    prop_assert_eq!(failure.selector, selector.map(str::to_owned));
+                    prop_assert_eq!(failure.all_functions, all_functions);
+                    prop_assert_eq!(failure.fail_fast, fail_fast);
+                    prop_assert_eq!(failure.verbose, verbose);
+                    prop_assert!(event.contains("\"workflow\":\"coverage-mutation\""));
+                    prop_assert!(event.contains("\"schema_version\":14"));
                 }
             }
         }
