@@ -43,7 +43,7 @@ use crate::discover::activity::{self, cfg_activity};
 use crate::failure::FailureClass;
 use crate::model::function::{
     self, CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier,
-    ModulePath, Owner, SourceRange, TraitPath, TypePath, Visibility,
+    ModulePath, Owner, SourceRange, TargetFunction, TraitPath, TypePath, Visibility,
 };
 use crate::model::repository::RepositoryPath;
 use crate::source::config::Configuration;
@@ -211,6 +211,25 @@ impl BinaryEntrypointProof {
 }
 
 impl IndexedFunction {
+    /// Admits a parsed definition without discarding binary-entrypoint proof.
+    pub(crate) fn target(&self) -> Result<TargetFunction, function::Error> {
+        if self.visibility == Visibility::BinaryEntrypoint {
+            let proof = self
+                .entrypoint()
+                .ok_or_else(|| function::Error::InvalidEntrypoint {
+                    function: self.id.key.qualified(),
+                })?;
+            Ok(TargetFunction::binary_entrypoint(proof))
+        } else {
+            TargetFunction::new(
+                self.id.clone(),
+                self.visibility,
+                self.explicit_inputs,
+                &self.activity,
+            )
+        }
+    }
+
     /// Returns parser-owned entrypoint proof when source established it.
     pub(crate) const fn entrypoint(&self) -> Option<&BinaryEntrypointProof> {
         self.entrypoint.as_ref()

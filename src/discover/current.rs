@@ -37,8 +37,8 @@ use crate::discover::targets::{Configurations, Discovery, SourceReadError, Sourc
 use crate::failure::FailureClass;
 use crate::git::blob::{AcquiredSource, AcquiredSources, SourceProjectionFailure};
 use crate::model::function::{
-    CargoTarget, CfgActivity, Error as FunctionError, ExplicitInputs, FunctionKey,
-    PredicateEvidence, TargetFunction, TargetSet, Visibility,
+    CargoTarget, CfgActivity, ExplicitInputs, FunctionKey, PredicateEvidence, TargetFunction,
+    TargetSet, Visibility,
 };
 use crate::model::repository::RepositoryPath;
 use crate::model::selection::{FunctionQueries, FunctionQuery};
@@ -427,8 +427,9 @@ impl CurrentFunctions {
                     });
                 }
             };
-            let target =
-                target_function(definition).map_err(|_source| Error::UnavailableQuery {
+            let target = definition
+                .target()
+                .map_err(|_source| Error::UnavailableQuery {
                     query: qualified(key),
                     function: qualified(key),
                     activity: definition.activity.clone(),
@@ -539,11 +540,13 @@ impl CurrentFunctions {
                     });
                 }
             };
-            let target = target_function(candidate).map_err(|_source| Error::UnavailableQuery {
-                query: query.original().to_owned(),
-                function: qualified(&candidate.id.key),
-                activity: candidate.activity.clone(),
-            })?;
+            let target = candidate
+                .target()
+                .map_err(|_source| Error::UnavailableQuery {
+                    query: query.original().to_owned(),
+                    function: qualified(&candidate.id.key),
+                    activity: candidate.activity.clone(),
+                })?;
             targets.insert(target.key().clone(), target.clone());
             mappings.push(ResolvedFunction {
                 query: query.clone(),
@@ -554,25 +557,6 @@ impl CurrentFunctions {
             targets: TargetSet::from_keyed(targets),
             mappings,
         })
-    }
-}
-
-/// Converts one source-indexed definition into an admitted verification target.
-fn target_function(function: &IndexedFunction) -> Result<TargetFunction, FunctionError> {
-    if function.visibility == Visibility::BinaryEntrypoint {
-        let proof = function
-            .entrypoint()
-            .ok_or_else(|| FunctionError::InvalidEntrypoint {
-                function: function.id.key.qualified(),
-            })?;
-        Ok(TargetFunction::binary_entrypoint(proof))
-    } else {
-        TargetFunction::new(
-            function.id.clone(),
-            function.visibility,
-            function.explicit_inputs,
-            &function.activity,
-        )
     }
 }
 

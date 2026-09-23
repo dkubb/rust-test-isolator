@@ -832,12 +832,7 @@ fn record(
         }
         return Ok(());
     }
-    let target = TargetFunction::new(
-        function.id.clone(),
-        function.visibility,
-        function.explicit_inputs,
-        &function.activity,
-    )?;
+    let target = function.target()?;
     collected.insert(
         function.id.key.clone(),
         FunctionChange {
@@ -1929,6 +1924,35 @@ mod tests {
                 .map(|entry| entry.0.qualified())
                 .collect::<Vec<String>>();
             assert_eq!(private, vec!["model::Alpha::helper".to_owned()]);
+        }
+
+        #[test]
+        fn admits_a_changed_root_binary_entrypoint() {
+            let text = "fn main() {\n    let changed = 1;\n}\n";
+            let file = "src/main.rs";
+            let source =
+                |path: &RepositoryPath| (path.to_string() == file).then(|| text.to_owned());
+            let effective = effective_configuration();
+            let configured = |_package: &PackageName| Some(&effective);
+            let index = ModuleIndex::from_sources(
+                vec![target("alpha", "alpha", file)],
+                &source,
+                &source,
+                &configured,
+            )
+            .expect("the binary graph must resolve");
+            let changes = ChangeSet::new(vec![modified(file, vec![hunk(2, 1)])])
+                .expect("the changed body must be valid");
+
+            let discovery = discover(&changes, &index, &both(file, text), &configuration())
+                .expect("a changed root main must retain its parser proof");
+
+            let selected = discovery.targets().targets().collect::<Vec<_>>();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(
+                selected.first().map(|target| target.visibility()),
+                Some(Visibility::BinaryEntrypoint)
+            );
         }
 
         #[test]
