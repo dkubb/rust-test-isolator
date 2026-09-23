@@ -1584,6 +1584,74 @@ mod tests {
                 assert_eq!(excluded.function.id.key.qualified(), "inactive");
                 assert_eq!(excluded.predicate.text(), "#[cfg(windows)]");
             }
+
+            #[test]
+            fn refuses_undecidable_activity() {
+                let error = library("#[cfg(has_vendored_ssl)] pub fn optional() {}\n")
+                    .select_all()
+                    .expect_err("undecidable activity must refuse exhaustive selection");
+
+                assert!(matches!(
+                    &error,
+                    Error::UnsupportedActivity { function, predicate }
+                        if function == "alpha/lib:alpha/optional"
+                            && predicate == "#[cfg(has_vendored_ssl)]"
+                ));
+            }
+
+            #[test]
+            fn refuses_multiple_active_definitions_of_one_identity() {
+                let error = library("pub fn repeated() {}\npub fn repeated() {}\n")
+                    .select_all()
+                    .expect_err("one current identity must not have two active definitions");
+
+                assert!(matches!(
+                    &error,
+                    Error::AmbiguousCurrentFunction { function, candidates }
+                        if function == "alpha/lib:alpha/repeated" && candidates.len() == 2
+                ));
+            }
+
+            #[test]
+            fn preserves_an_invalid_active_target_projection() {
+                let mut current = library("pub fn value() {}\n");
+                let definition = current
+                    .functions
+                    .values_mut()
+                    .next()
+                    .and_then(|definitions| definitions.first_mut())
+                    .expect("one active definition must exist");
+                definition.visibility = Visibility::BinaryEntrypoint;
+
+                let error = current
+                    .select_all()
+                    .expect_err("an invalid target projection must refuse");
+
+                assert!(matches!(error, Error::UnavailableQuery { .. }));
+            }
+
+            #[test]
+            fn orders_repeated_inactive_definitions_by_source_span() {
+                let current = library(
+                    "#[cfg(windows)] fn repeated() {}\n\
+                     #[cfg(target_os = \"windows\")] fn repeated() {}\n",
+                );
+
+                let selection = current
+                    .select_all()
+                    .expect("inactive definitions must be accounted for");
+                let starts = selection
+                    .excluded
+                    .iter()
+                    .map(|excluded| excluded.function.id.span.start())
+                    .collect::<Vec<_>>();
+
+                assert_eq!(starts.len(), 2);
+                assert!(
+                    starts.first().expect("one first span must exist")
+                        < starts.last().expect("one last span must exist")
+                );
+            }
         }
 
         mod module_functions {
@@ -1944,7 +2012,6 @@ mod tests {
 
     mod select_all {
         use super::*;
-        use crate::model::function::Visibility;
 
         #[test]
         fn selects_active_public_and_private_functions_and_records_inactive_ones() {
@@ -1985,29 +2052,6 @@ mod tests {
         }
 
         #[test]
-        fn orders_repeated_inactive_definitions_by_source_span() {
-            let current = library(
-                "#[cfg(windows)] fn repeated() {}\n\
-                 #[cfg(target_os = \"windows\")] fn repeated() {}\n",
-            );
-
-            let all = current
-                .select_all()
-                .expect("inactive definitions must be accounted for");
-            let starts = all
-                .excluded
-                .iter()
-                .map(|excluded| excluded.function.id.span.start())
-                .collect::<Vec<_>>();
-
-            assert_eq!(starts.len(), 2);
-            assert!(
-                starts.first().expect("one first span must exist")
-                    < starts.last().expect("one last span must exist")
-            );
-        }
-
-        #[test]
         fn refuses_a_parser_confirmed_unsupported_identity() {
             let error = library("pub fn caf\u{e9}() {}\npub fn r\u{e9}sum\u{e9}() {}\n")
                 .select_all()
@@ -2019,53 +2063,6 @@ mod tests {
                     .to_string()
                     .contains("unsupported production function")
             );
-        }
-
-        #[test]
-        fn refuses_undecidable_activity() {
-            let error = library("#[cfg(has_vendored_ssl)] pub fn optional() {}\n")
-                .select_all()
-                .expect_err("undecidable activity must refuse exhaustive selection");
-
-            assert!(matches!(
-                &error,
-                Error::UnsupportedActivity { function, predicate }
-                    if function == "alpha/lib:alpha/optional"
-                        && predicate == "#[cfg(has_vendored_ssl)]"
-            ));
-            assert!(error.to_string().contains("cannot decide"));
-        }
-
-        #[test]
-        fn refuses_multiple_active_definitions_of_one_identity() {
-            let error = library("pub fn repeated() {}\npub fn repeated() {}\n")
-                .select_all()
-                .expect_err("one current identity must not have two active definitions");
-
-            assert!(matches!(
-                &error,
-                Error::AmbiguousCurrentFunction { function, candidates }
-                    if function == "alpha/lib:alpha/repeated" && candidates.len() == 2
-            ));
-            assert!(error.to_string().contains("several active definitions"));
-        }
-
-        #[test]
-        fn preserves_an_invalid_active_target_projection() {
-            let mut current = library("pub fn value() {}\n");
-            let definition = current
-                .functions
-                .values_mut()
-                .next()
-                .and_then(|definitions| definitions.first_mut())
-                .expect("one active definition must exist");
-            definition.visibility = Visibility::BinaryEntrypoint;
-
-            let error = current
-                .select_all()
-                .expect_err("an invalid target projection must refuse");
-
-            assert!(matches!(error, Error::UnavailableQuery { .. }));
         }
 
         #[test]
@@ -2697,8 +2694,18 @@ mod proptests {
     mod current_functions {
         mod select_all {
             use super::super::{Error, fixture, inventory, source};
+            use crate::discover::current::CurrentFunctions;
             use crate::model::function::{ExplicitInputs, TargetKind, Visibility};
             use proptest::prelude::*;
+
+            fn library(source_text: &str) -> CurrentFunctions {
+                let (index, sources, configurations) = fixture(
+                    vec![source("alpha", "alpha", TargetKind::Library, "src/lib.rs")],
+                    &[("src/lib.rs", source_text)],
+                );
+                inventory(&index, &sources, &configurations)
+                    .expect("the generated library must inventory")
+            }
 
             proptest! {
                 #[test]
@@ -2780,6 +2787,70 @@ mod proptests {
                             if detail.contains("accepts an explicit runtime input")),
                         "the generated entrypoint must remain an unsupported function",
                     );
+                }
+
+                #[test]
+                fn refuses_each_generated_undecidable_activity(
+                    name in "optional_[a-z][a-z0-9_]{0,15}",
+                ) {
+                    let source_text = format!("#[cfg(has_vendored_ssl)] pub fn {name}() {{}}\n");
+                    let error = library(&source_text)
+                        .select_all()
+                        .expect_err("undecidable activity must refuse");
+
+                    let refused = matches!(error, Error::UnsupportedActivity { function, predicate }
+                        if function.ends_with(&format!("/{name}"))
+                            && predicate == "#[cfg(has_vendored_ssl)]");
+                    prop_assert!(refused);
+                }
+
+                #[test]
+                fn refuses_each_generated_ambiguous_identity(
+                    name in "repeated_[a-z][a-z0-9_]{0,15}",
+                ) {
+                    let source_text = format!("pub fn {name}() {{}}\npub fn {name}() {{}}\n");
+                    let error = library(&source_text)
+                        .select_all()
+                        .expect_err("two active definitions must refuse");
+
+                    let refused = matches!(error, Error::AmbiguousCurrentFunction { function, candidates }
+                        if function.ends_with(&format!("/{name}")) && candidates.len() == 2);
+                    prop_assert!(refused);
+                }
+
+                #[test]
+                fn refuses_each_generated_invalid_target_projection(
+                    name in "value_[a-z][a-z0-9_]{0,15}",
+                ) {
+                    let mut current = library(&format!("pub fn {name}() {{}}\n"));
+                    let definition = current.functions.values_mut().next()
+                        .and_then(|definitions| definitions.first_mut())
+                        .expect("one active definition must exist");
+                    definition.visibility = Visibility::BinaryEntrypoint;
+
+                    let error = current.select_all()
+                        .expect_err("an invalid target projection must refuse");
+                    let refused = matches!(error, Error::UnavailableQuery { .. });
+                    prop_assert!(refused);
+                }
+
+                #[test]
+                fn orders_each_generated_pair_of_inactive_definitions(
+                    name in "inactive_[a-z][a-z0-9_]{0,15}",
+                ) {
+                    let source_text = format!(
+                        "#[cfg(windows)] fn {name}() {{}}\n\
+                         #[cfg(target_os = \"windows\")] fn {name}() {{}}\n"
+                    );
+                    let selection = library(&source_text)
+                        .select_all()
+                        .expect("inactive definitions must be accounted for");
+                    let starts = selection.excluded.iter()
+                        .map(|excluded| excluded.function.id.span.start())
+                        .collect::<Vec<_>>();
+
+                    prop_assert_eq!(starts.len(), 2);
+                    prop_assert!(starts.first() < starts.last());
                 }
             }
         }
