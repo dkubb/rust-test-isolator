@@ -2252,7 +2252,7 @@ mod tests {
 )]
 mod proptests {
     mod discover {
-        use super::super::{Side, record};
+        use super::super::{Error, Side, record};
         use crate::cargo::Location;
         use crate::discover::spans::FileIndex;
         use crate::model::function::{
@@ -2281,7 +2281,7 @@ mod proptests {
                 };
                 let configuration = Configuration::new(&["unix"], &[], &[])
                     .expect("the configuration must build");
-                let index = FileIndex::parse(&source, file.clone(), location, &configuration)
+                let index = FileIndex::parse(&source, file.clone(), location.clone(), &configuration)
                     .expect("the root binary must index");
                 let function = index.functions().first().expect("main must be indexed");
                 let line = LineSpan::Present {
@@ -2295,12 +2295,38 @@ mod proptests {
 
                 record(&mut collected, function, &change, Side::Current)
                     .expect("parser-proven root main must be admitted");
+                record(&mut collected, function, &change, Side::Current)
+                    .expect("the repeated contribution must deduplicate");
+                record(&mut collected, function, &change, Side::Historical)
+                    .expect("the other side must retain distinct provenance");
 
                 let target = collected
                     .get(&function.id.key)
                     .expect("the changed function must be collected")
                     .target();
                 prop_assert_eq!(target.visibility(), Visibility::BinaryEntrypoint);
+                prop_assert_eq!(
+                    collected.get(&function.id.key)
+                        .expect("the changed function must remain collected")
+                        .contributions().len(),
+                    2,
+                );
+
+                let inactive_source = format!(
+                    "#[cfg(windows)] fn helper() {{ let value = {value}; }}\n"
+                );
+                let inactive_index = FileIndex::parse(
+                    &inactive_source,
+                    RepositoryPath::parse("src/main.rs").expect("the path must parse"),
+                    location,
+                    &configuration,
+                ).expect("the inactive function must index");
+                let inactive = inactive_index.functions().first()
+                    .expect("the inactive function must be indexed");
+                let error = record(&mut BTreeMap::new(), inactive, &change, Side::Current)
+                    .expect_err("an inactive target must refuse");
+                let refused = matches!(error, Error::Target { .. });
+                prop_assert!(refused);
             }
         }
     }
