@@ -34,6 +34,7 @@ use toml as _;
 mod tests {
     use fixture_harness::scratch::Repo;
     use fixture_harness::workspace::Workspace;
+    use rust_test_isolator::failure::USAGE_EXIT_CODE;
     use std::fs;
     use std::path::Path;
     use std::process::{Command, Output};
@@ -80,6 +81,35 @@ mod tests {
         use super::*;
 
         #[test]
+        fn covers_default_and_invalid_job_limit_paths() {
+            let directory =
+                tempfile::tempdir().expect("the non-repository fixture directory must exist");
+            let default = Command::new(env!("CARGO_BIN_EXE_rust-test-isolator"))
+                .current_dir(directory.path())
+                .arg("HEAD")
+                .output()
+                .expect("the default-job process must run");
+            let invalid = Command::new(env!("CARGO_BIN_EXE_rust-test-isolator"))
+                .current_dir(directory.path())
+                .args(["HEAD", "--jobs", "1025"])
+                .output()
+                .expect("the invalid-job process must run");
+
+            assert!(!default.status.success());
+            assert!(
+                String::from_utf8(default.stdout)
+                    .expect("taskless evidence must be UTF-8")
+                    .contains("\"event\":\"invocation_failure\"")
+            );
+            let expected_usage_status = Some(i32::from(USAGE_EXIT_CODE));
+            assert_eq!(invalid.status.code(), expected_usage_status);
+            assert_eq!(
+                String::from_utf8(invalid.stderr).expect("diagnostics must be UTF-8"),
+                "rust-test-isolator: --jobs 1025 is outside the supported range\n"
+            );
+        }
+
+        #[test]
         #[expect(
             clippy::cognitive_complexity,
             clippy::default_numeric_fallback,
@@ -99,12 +129,18 @@ mod tests {
 
             let output = Command::new(env!("CARGO_BIN_EXE_rust-test-isolator"))
                 .current_dir(repo.path())
+                .env_remove("RUSTUP_TOOLCHAIN")
                 .args(["--all-functions", "--jobs", "2"])
                 .output()
                 .expect("the verifier process must run");
 
             let expected_status: Option<i32> = Some(0);
-            assert_eq!(output.status.code(), expected_status);
+            assert_eq!(
+                output.status.code(),
+                expected_status,
+                "nested RTI stderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             let stdout = String::from_utf8(output.stdout).expect("evidence must be UTF-8");
             let events = stdout
                 .lines()
@@ -291,6 +327,7 @@ mod tests {
 
             let output = Command::new(env!("CARGO_BIN_EXE_rust-test-isolator"))
                 .current_dir(repo.path())
+                .env_remove("RUSTUP_TOOLCHAIN")
                 .args(["--function", "main", "--jobs", "2"])
                 .output()
                 .expect("the exact verifier process must run");
@@ -464,6 +501,7 @@ mod tests {
 
             let output = Command::new(env!("CARGO_BIN_EXE_rust-test-isolator"))
                 .current_dir(repo.path())
+                .env_remove("RUSTUP_TOOLCHAIN")
                 .args(["--function", "main", "--coverage", "--jobs", "2"])
                 .output()
                 .expect("the coverage verifier process must run");
@@ -759,6 +797,7 @@ mod tests {
 
             let output = Command::new(env!("CARGO_BIN_EXE_rust-test-isolator"))
                 .current_dir(repo.path())
+                .env_remove("RUSTUP_TOOLCHAIN")
                 .args(["--function", "main", "--mutate", "--jobs", "2"])
                 .output()
                 .expect("the mutation verifier process must run");
@@ -1053,7 +1092,41 @@ mod proptests {
         use std::process::Command;
 
         const FIRST_UNSUPPORTED_JOB_LIMIT: u16 = 1_025;
+        const FIRST_SUPPORTED_JOB_LIMIT: u16 = 1;
+        const LAST_SAMPLED_JOB_LIMIT: u16 = 8;
         const USAGE: i32 = 2;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn valid_job_limits_reach_terminal_reporting(
+                jobs in FIRST_SUPPORTED_JOB_LIMIT..=LAST_SAMPLED_JOB_LIMIT,
+            ) {
+                let directory = tempfile::tempdir()
+                    .expect("the non-repository fixture directory must exist");
+                let job_text = jobs.to_string();
+                for explicit_jobs in [false, true] {
+                    let mut arguments = vec!["HEAD"];
+                    if explicit_jobs {
+                        arguments.extend(["--jobs", job_text.as_str()]);
+                    }
+                    let output = Command::new(env!("CARGO_BIN_EXE_rust-test-isolator"))
+                        .current_dir(directory.path())
+                        .args(arguments)
+                        .output()
+                        .expect("the verifier process must run");
+                    let stdout = String::from_utf8(output.stdout)
+                        .expect("taskless evidence must be UTF-8");
+                    let stderr = String::from_utf8(output.stderr)
+                        .expect("diagnostics must be UTF-8");
+
+                    prop_assert!(!output.status.success());
+                    prop_assert!(stdout.contains("\"event\":\"invocation_failure\""));
+                    prop_assert!(stderr.contains("rust-test-isolator:"));
+                }
+            }
+        }
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(32))]
