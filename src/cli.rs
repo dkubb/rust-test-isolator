@@ -233,6 +233,25 @@ mod proptests {
     }
 
     mod workflow {
+        mod single_mode {
+            use crate::cli::{Mode, Workflow};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn narrows_only_generated_standalone_choices(coverage in any::<bool>(), mutate in any::<bool>()) {
+                    let (workflow, expected) = match (coverage, mutate) {
+                        (false, false) => (Workflow::Test, Some(Mode::Test)),
+                        (true, false) => (Workflow::Coverage, Some(Mode::Coverage)),
+                        (false, true) => (Workflow::Mutation, Some(Mode::Mutation)),
+                        (true, true) => (Workflow::CoverageMutation, None),
+                    };
+
+                    prop_assert_eq!(workflow.single_mode(), expected);
+                }
+            }
+        }
+
         mod name {
             use crate::cli::Workflow;
             use proptest::prelude::*;
@@ -294,6 +313,18 @@ mod tests {
     use clap::Parser as _;
 
     mod workflow {
+        mod single_mode {
+            use crate::cli::{Mode, Workflow};
+
+            #[test]
+            fn narrows_only_standalone_workflows() {
+                assert_eq!(Workflow::Test.single_mode(), Some(Mode::Test));
+                assert_eq!(Workflow::Coverage.single_mode(), Some(Mode::Coverage));
+                assert_eq!(Workflow::Mutation.single_mode(), Some(Mode::Mutation));
+                assert_eq!(Workflow::CoverageMutation.single_mode(), None);
+            }
+        }
+
         mod name {
             use crate::cli::Workflow;
 
