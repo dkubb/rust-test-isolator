@@ -1100,6 +1100,46 @@ mod tests {
     }
 
     mod indexed_function {
+        mod target {
+            use super::super::binary;
+            use crate::model::function::{Error, Visibility};
+
+            #[test]
+            fn preserves_parser_proof_only_for_root_main() {
+                let main_index = binary("fn main() {}");
+                let main = main_index
+                    .functions()
+                    .first()
+                    .expect("main must be indexed");
+                assert_eq!(
+                    main.target()
+                        .expect("parser-owned root main must be admitted")
+                        .visibility(),
+                    Visibility::BinaryEntrypoint
+                );
+
+                let mut unproved = main.clone();
+                unproved.entrypoint = None;
+                assert!(matches!(
+                    unproved.target(),
+                    Err(Error::InvalidEntrypoint { .. })
+                ));
+
+                let helper_index = binary("fn helper() {}");
+                let helper = helper_index
+                    .functions()
+                    .first()
+                    .expect("helper must be indexed");
+                assert_eq!(
+                    helper
+                        .target()
+                        .expect("ordinary helper must be admitted")
+                        .visibility(),
+                    Visibility::PrivateImplementation
+                );
+            }
+        }
+
         mod entrypoint {
             use super::super::binary;
 
@@ -1935,6 +1975,30 @@ mod proptests {
     }
 
     mod indexed_function {
+        mod target {
+            use crate::discover::spans::tests::binary;
+            use crate::model::function::Visibility;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn admits_only_generated_root_main_as_entrypoint(as_main in any::<bool>(), value in any::<u8>()) {
+                    let name = if as_main { "main" } else { "helper" };
+                    let source = format!("fn {name}() {{ let value = {value}; }}");
+                    let index = binary(&source);
+                    let function = index.functions().first().expect("the function must index");
+                    let target = function.target().expect("the parsed function must be admitted");
+                    let expected = if as_main {
+                        Visibility::BinaryEntrypoint
+                    } else {
+                        Visibility::PrivateImplementation
+                    };
+
+                    prop_assert_eq!(target.visibility(), expected);
+                }
+            }
+        }
+
         mod entrypoint {
             use crate::discover::spans::tests::binary;
             use proptest::prelude::*;
