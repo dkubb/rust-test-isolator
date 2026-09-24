@@ -364,6 +364,40 @@ mod tests {
     }
 
     pub(super) mod workspace {
+        mod remove_file {
+            use super::super::Workspace;
+            use crate::workspace::Error;
+            use std::io;
+
+            #[test]
+            fn removes_only_the_named_file() {
+                let fixture = Workspace::materialize().expect("the workspace must materialize");
+                fixture
+                    .write_file("nested/keep", "keep")
+                    .expect("the retained file must be writable");
+                fixture
+                    .write_file("nested/remove", "remove")
+                    .expect("the selected file must be writable");
+
+                fixture
+                    .remove_file("nested/remove")
+                    .expect("the selected file must be removable");
+                assert!(!fixture.path().join("nested/remove").exists());
+                assert!(fixture.path().join("nested/keep").is_file());
+            }
+
+            #[test]
+            fn reports_missing_files_and_directories() {
+                let fixture = Workspace::materialize().expect("the workspace must materialize");
+                let missing = fixture.remove_file("no-such-file");
+                assert!(
+                    matches!(missing, Err(Error::Io { source }) if source.kind() == io::ErrorKind::NotFound)
+                );
+                assert!(fixture.remove_file("alpha").is_err());
+                assert!(fixture.path().join("alpha").is_dir());
+            }
+        }
+
         mod write_file {
             use super::super::{Workspace, fs};
             #[cfg(unix)]
@@ -561,6 +595,30 @@ mod tests {
 )]
 mod proptests {
     mod workspace {
+        mod remove_file {
+            use crate::workspace::{Error, Workspace};
+            use proptest::prelude::*;
+            use std::io;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn removes_generated_files_once(name in "[a-z]{1,8}", contents in "[a-z0-9]{0,16}") {
+                    let fixture = Workspace::materialize_files("remove-file", &[])
+                        .expect("the generated workspace must materialize");
+                    let relative = format!("nested/{name}");
+                    prop_assert!(fixture.write_file(&relative, &contents).is_ok());
+                    prop_assert!(fixture.path().join(&relative).is_file());
+                    prop_assert!(fixture.remove_file(&relative).is_ok());
+                    prop_assert!(!fixture.path().join(&relative).exists());
+                    let again = fixture.remove_file(&relative);
+                    let missing = matches!(again, Err(Error::Io { source }) if source.kind() == io::ErrorKind::NotFound);
+                    prop_assert!(missing);
+                }
+            }
+        }
+
         mod write_file {
             #[cfg(unix)]
             use crate::workspace::Error;
