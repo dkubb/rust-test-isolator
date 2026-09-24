@@ -8941,6 +8941,11 @@ mod tests {
 
         #[test]
         fn preserves_each_coverage_probe_process_refusal() {
+            exercise_coverage_probe_refusals("/workspace");
+        }
+
+        /// Refuses each Coverage probe at its own process boundary.
+        pub(in crate::pipeline) fn exercise_coverage_probe_refusals(directory: &str) {
             let probes = [
                 ("cargo --version", None),
                 ("rustc --version", None),
@@ -8960,14 +8965,17 @@ mod tests {
                 let error = preflight_tool_versions(
                     Mode::Coverage.into(),
                     &executor,
-                    &PathBuf::from("/workspace"),
+                    &PathBuf::from(directory),
                     &[],
                     &Cancellation::new(),
                 )
                 .expect_err("the arranged process refusal must stop preflight");
 
                 assert!(matches!(error, Error::Tooling { .. }));
-                assert_eq!(executor.requests.into_inner().len(), index + 1);
+                assert_eq!(
+                    executor.requests.into_inner().len(),
+                    index.checked_add(1).expect("six probes cannot overflow")
+                );
             }
         }
 
@@ -14724,7 +14732,9 @@ fn main() {
             clippy::disallowed_methods,
             reason = "serde_json's test-only json macro internally unwraps infallible literals"
         )]
-        use super::coverage_tool_versions::exercise_combined_probe;
+        use super::coverage_tool_versions::{
+            exercise_combined_probe, exercise_coverage_probe_refusals,
+        };
         use super::{
             BROKEN_CHANGE, CDYLIB_MANIFEST, CFG_TWIN_PRIVATE_LIBRARY, COLLIDING_BODY,
             COLLIDING_CHANGE, COLLIDING_LIBRARY, CORRECT_CHANGE, FEATURE_LIBRARY, FEATURE_MANIFEST,
@@ -16569,6 +16579,11 @@ fn main() {
         fn combined_preflight_retains_coverage_and_mutants_probe_refusals() {
             exercise_combined_probe("/workspace", Some("cargo --version"));
             exercise_combined_probe("/workspace", Some("cargo mutants --version"));
+        }
+
+        #[test]
+        fn coverage_preflight_retains_each_probe_refusal() {
+            exercise_coverage_probe_refusals("/workspace");
         }
 
         #[test]
@@ -19763,9 +19778,11 @@ mod proptests {
             listing_failure_witness, mutation_request_with_jobs, run as stable_run,
         };
         use crate::pipeline::tests::{
-            coverage_tool_versions::exercise_combined_probe, property_function_runs, property_run,
-            property_selection_runs, run::exercise_listing_presentations,
-            run::exercise_private_render_contract, run::property_contract_scenario_matrix,
+            coverage_tool_versions::{exercise_combined_probe, exercise_coverage_probe_refusals},
+            property_function_runs, property_run, property_selection_runs,
+            run::exercise_listing_presentations,
+            run::exercise_private_render_contract,
+            run::property_contract_scenario_matrix,
         };
         use crate::pipeline::{
             Error, Request, combined_selection_label, configuration_from, run,
@@ -19832,6 +19849,11 @@ mod proptests {
                 exercise_combined_probe(&path, None);
                 exercise_combined_probe(&path, Some("cargo --version"));
                 exercise_combined_probe(&path, Some("cargo mutants --version"));
+            }
+
+            #[test]
+            fn preserves_each_generated_coverage_probe_refusal(directory in "[a-z]{1,12}") {
+                exercise_coverage_probe_refusals(&format!("/workspace/{directory}"));
             }
         }
 
