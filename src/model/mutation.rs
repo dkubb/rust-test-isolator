@@ -152,11 +152,39 @@ mod fixture {
             "-> u64".to_owned(),
         )
     }
+
+    pub(super) fn candidate_with_span(
+        name: &str,
+        mutation_span: SourceLocation,
+    ) -> MutationCandidate {
+        let mut candidate = candidate(name);
+        candidate.mutation_span = mutation_span;
+        candidate
+    }
 }
 
 #[cfg(test)]
 mod tests {
     mod mutation_candidate {
+        mod mutation_span {
+            use crate::model::mutation::fixture::candidate_with_span;
+            use crate::model::task::{SourceLocation, SourcePosition};
+
+            #[test]
+            #[expect(
+                clippy::expect_used,
+                reason = "the fixture uses valid source positions"
+            )]
+            fn returns_the_exact_mutated_span_not_the_function_span() {
+                let start = SourcePosition::new(5, 3).expect("start must build");
+                let end = SourcePosition::new(5, 7).expect("end must build");
+                let span = SourceLocation::new(start, end).expect("span must build");
+                let mutation = candidate_with_span("replace double", span);
+                assert_eq!(mutation.mutation_span(), span);
+                assert_ne!(mutation.mutation_span(), mutation.attribution().3);
+            }
+        }
+
         mod name {
             use crate::model::mutation::fixture::candidate;
 
@@ -174,6 +202,32 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     mod mutation_candidate {
+        mod mutation_span {
+            use crate::model::mutation::fixture::candidate_with_span;
+            use crate::model::task::{SourceLocation, SourcePosition};
+            use proptest::prelude::*;
+
+            const FIRST_LINE: u64 = 2;
+            const LAST_LINE: u64 = 8;
+            const FIRST_COLUMN: u64 = 1;
+            const LAST_COLUMN: u64 = 20;
+
+            proptest! {
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated positions are valid")]
+                fn preserves_generated_mutation_spans(
+                    line in FIRST_LINE..LAST_LINE,
+                    column in FIRST_COLUMN..LAST_COLUMN,
+                ) {
+                    let start = SourcePosition::new(line, column).expect("start must build");
+                    let end = SourcePosition::new(line, 20).expect("end must build");
+                    let span = SourceLocation::new(start, end).expect("span must build");
+                    let mutation = candidate_with_span("replace double", span);
+                    prop_assert_eq!(mutation.mutation_span(), span);
+                }
+            }
+        }
+
         mod name {
             use crate::model::mutation::fixture::candidate;
             use proptest::prelude::*;
