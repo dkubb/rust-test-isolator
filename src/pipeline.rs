@@ -16636,6 +16636,26 @@ fn main() {
         }
 
         #[test]
+        fn run_failure_into_primary_failure_preserves_both_origins() {
+            for source_proven in [false, true] {
+                let primary = Error::Tooling {
+                    detail: "probe refused".to_owned(),
+                };
+                let failure = if source_proven {
+                    before_report_preflight(primary)
+                } else {
+                    RunFailure::Ordinary(primary)
+                };
+                let converted = failure
+                    .into_primary_failure()
+                    .expect("a tooling refusal must remain a primary failure");
+
+                assert_eq!(converted.class(), FailureClass::Tooling);
+                assert!(converted.to_string().contains("probe refused"));
+            }
+        }
+
+        #[test]
         fn coverage_failure_skips_every_mutation_child() {
             let repo = witness();
             write(&repo, &LIBRARY.replace(ORIGINAL_BODY, UNCOVERED_CHANGE));
@@ -19814,7 +19834,7 @@ mod proptests {
     )]
     mod run {
         use crate::cli::{Mode, Workflow};
-        use crate::failure::ExitStatus;
+        use crate::failure::{ExitStatus, FailureClass};
         use crate::model::selection::{Error as SelectionError, MAX_FUNCTION_QUERY_BYTES};
         use crate::model::task::JobLimit;
         #[cfg(unix)]
@@ -19930,6 +19950,23 @@ mod proptests {
 
                 prop_assert!(ordinary.source_evidence().is_none());
                 prop_assert!(sourced.source_evidence().is_some());
+            }
+
+            #[test]
+            fn run_failure_into_primary_failure_preserves_generated_details(detail in "[a-z]{1,12}") {
+                for source_proven in [false, true] {
+                    let primary = Error::Tooling { detail: detail.clone() };
+                    let failure = if source_proven {
+                        before_report_preflight(primary)
+                    } else {
+                        RunFailure::Ordinary(primary)
+                    };
+                    let converted = failure.into_primary_failure()
+                        .expect("generated tooling refusals must remain primary failures");
+
+                    prop_assert_eq!(converted.class(), FailureClass::Tooling);
+                    prop_assert!(converted.to_string().contains(&detail));
+                }
             }
         }
 
