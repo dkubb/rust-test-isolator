@@ -2431,6 +2431,30 @@ mod tests {
 
     /// The `ContractSet` contracts added after construction.
     mod contract_set {
+        mod scope {
+            use super::super::{key, prefix, test};
+            use crate::model::contract::{ContractSet, Unit};
+
+            #[test]
+            fn renders_distinct_prefixes_in_canonical_order() {
+                let set = ContractSet::union(
+                    key("model", "helper"),
+                    vec![
+                        prefix::<Unit>("model", "zeta"),
+                        prefix::<Unit>("model", "alpha"),
+                        prefix::<Unit>("model", "alpha"),
+                    ],
+                    vec![
+                        test("model::tests::alpha::works"),
+                        test("model::tests::zeta::works"),
+                    ],
+                )
+                .expect("the scoped contract set must build");
+
+                assert_eq!(set.scope(), "model::tests::alpha, model::tests::zeta");
+            }
+        }
+
         mod prefixes {
             use super::super::{key, prefix, test};
             use crate::model::contract::{ContractSet, Unit};
@@ -3489,6 +3513,66 @@ mod proptests {
     }
 
     mod contract_set {
+        mod scope {
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
+                TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+                TargetName,
+            };
+            use proptest::prelude::*;
+
+            const FIRST_SIZE: usize = 1;
+            const LAST_SIZE: usize = 12;
+
+            proptest! {
+                #[test]
+                fn renders_generated_prefixes_in_canonical_order(
+                    names in prop::collection::btree_set("[a-z]{1,8}", FIRST_SIZE..LAST_SIZE),
+                ) {
+                    let cargo_target = CargoTarget {
+                        package: PackageName::parse("witness").expect("package must parse"),
+                        name: TargetName::parse("witness").expect("target must parse"),
+                        kind: TargetKind::Library,
+                    };
+                    let function = FunctionKey {
+                        target: cargo_target.clone(),
+                        module_path: ModulePath::default(),
+                        owner: Owner::Free,
+                        name: Identifier::parse("helper").expect("function must parse"),
+                    };
+                    let binary = TestBinaryId {
+                        package: cargo_target.package,
+                        target: cargo_target.name,
+                        kind: BinaryKind::Library,
+                        runner_id: RunnerBinaryId::parse("witness")
+                            .expect("runner ID must parse"),
+                    };
+                    let prefixes = names.iter().map(|name| {
+                        ContractPrefix::<Unit>::new(
+                            ModulePath::default(),
+                            Identifier::parse(name).expect("contract must parse"),
+                        )
+                    }).collect::<Vec<_>>();
+                    let tests = names.iter().map(|name| TestId {
+                        binary: binary.clone(),
+                        name: TestName::parse(&format!("tests::{name}::works"))
+                            .expect("test name must parse"),
+                    }).collect();
+                    let mut reversed = prefixes.clone();
+                    reversed.reverse();
+                    let set = ContractSet::union(function, reversed, tests)
+                        .expect("generated scoped set must build");
+                    let expected = prefixes.iter().map(ToString::to_string)
+                        .collect::<Vec<_>>().join(", ");
+
+                    prop_assert_eq!(set.scope(), expected);
+                }
+            }
+        }
+
         mod prefixes {
             use crate::model::contract::{
                 BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
