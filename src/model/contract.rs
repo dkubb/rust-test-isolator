@@ -2431,6 +2431,25 @@ mod tests {
 
     /// The `ContractSet` contracts added after construction.
     mod contract_set {
+        mod count {
+            use super::super::{key, prefix, test};
+            use crate::model::contract::{ContractSet, Unit};
+
+            #[test]
+            fn counts_distinct_selected_tests_after_duplicate_collapse() {
+                let first = test("model::tests::verify::first");
+                let second = test("model::tests::verify::second");
+                let set = ContractSet::new(
+                    key("model", "verify"),
+                    prefix::<Unit>("model", "verify"),
+                    vec![first.clone(), second, first],
+                )
+                .expect("the non-empty contract set must build");
+
+                assert_eq!(set.count(), 2);
+            }
+        }
+
         mod class {
             use super::super::{key, prefix, test};
             use crate::model::contract::{ContractSet, Property, TestClass, Unit};
@@ -3448,6 +3467,60 @@ mod proptests {
     }
 
     mod contract_set {
+        mod count {
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
+                TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+                TargetName,
+            };
+            use proptest::prelude::*;
+
+            const FIRST_SIZE: usize = 1;
+            const LAST_SIZE: usize = 12;
+
+            proptest! {
+                #[test]
+                fn counts_generated_distinct_test_names(
+                    names in prop::collection::btree_set("[a-z]{1,8}", FIRST_SIZE..LAST_SIZE),
+                ) {
+                    let cargo_target = CargoTarget {
+                        package: PackageName::parse("witness").expect("package must parse"),
+                        name: TargetName::parse("witness").expect("target must parse"),
+                        kind: TargetKind::Library,
+                    };
+                    let function = FunctionKey {
+                        target: cargo_target.clone(),
+                        module_path: ModulePath::default(),
+                        owner: Owner::Free,
+                        name: Identifier::parse("verify").expect("function must parse"),
+                    };
+                    let prefix = ContractPrefix::<Unit>::new(
+                        ModulePath::default(),
+                        Identifier::parse("verify").expect("function must parse"),
+                    );
+                    let binary = TestBinaryId {
+                        package: cargo_target.package,
+                        target: cargo_target.name,
+                        kind: BinaryKind::Library,
+                        runner_id: RunnerBinaryId::parse("witness")
+                            .expect("runner ID must parse"),
+                    };
+                    let tests = names.iter().map(|name| TestId {
+                        binary: binary.clone(),
+                        name: TestName::parse(&format!("tests::verify::{name}"))
+                            .expect("test name must parse"),
+                    }).collect();
+                    let set = ContractSet::new(function, prefix, tests)
+                        .expect("generated contract set must build");
+
+                    prop_assert_eq!(set.count(), names.len());
+                }
+            }
+        }
+
         mod class {
             use crate::model::contract::{
                 BinaryKind, ClassTag, ContractPrefix, ContractSet, Property, RunnerBinaryId,
