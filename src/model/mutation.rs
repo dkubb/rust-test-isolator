@@ -161,11 +161,33 @@ mod fixture {
         candidate.mutation_span = mutation_span;
         candidate
     }
+
+    pub(super) fn candidate_with_evidence(
+        return_type: &str,
+        replacement: &str,
+        genre: &str,
+    ) -> MutationCandidate {
+        let mut candidate = candidate("replace double");
+        candidate.return_type = return_type.to_owned();
+        candidate.replacement = replacement.to_owned();
+        candidate.genre = genre.to_owned();
+        candidate
+    }
 }
 
 #[cfg(test)]
 mod tests {
     mod mutation_candidate {
+        mod evidence {
+            use crate::model::mutation::fixture::candidate_with_evidence;
+
+            #[test]
+            fn returns_each_non_identity_evidence_field_in_schema_order() {
+                let mutation = candidate_with_evidence("-> bool", "true", "FnValue");
+                assert_eq!(mutation.evidence(), ("-> bool", "true", "FnValue"));
+            }
+        }
+
         mod mutation_span {
             use crate::model::mutation::fixture::candidate_with_span;
             use crate::model::task::{SourceLocation, SourcePosition};
@@ -202,6 +224,30 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     mod mutation_candidate {
+        mod evidence {
+            use crate::model::mutation::fixture::candidate_with_evidence;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_evidence_fields(
+                    return_type in "[a-z]{0,16}",
+                    replacement in "[0-9]{0,16}",
+                    genre in "[A-Z]{0,16}",
+                ) {
+                    let mutation = candidate_with_evidence(
+                        &return_type,
+                        &replacement,
+                        &genre,
+                    );
+                    prop_assert_eq!(
+                        mutation.evidence(),
+                        (return_type.as_str(), replacement.as_str(), genre.as_str()),
+                    );
+                }
+            }
+        }
+
         mod mutation_span {
             use crate::model::mutation::fixture::candidate_with_span;
             use crate::model::task::{SourceLocation, SourcePosition};
