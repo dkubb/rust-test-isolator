@@ -4013,6 +4013,85 @@ mod tests {
         }
     }
 
+    mod completed_listing_refusal {
+        mod partial_eq {
+            #[expect(
+                clippy::panic,
+                reason = "the fixture rejects every foreign completed-evidence variant"
+            )]
+            mod eq {
+                use super::super::super::{Fake, MutationError, list};
+                use crate::adapters::mutation::{CompletedListingRefusal, ListingKind};
+                use crate::process::ArtifactRequest;
+                use std::path::{Path, PathBuf};
+
+                fn completed_parse_failure() -> CompletedListingRefusal {
+                    let error = list(&Fake::new("{"), Path::new("/workspace"))
+                        .expect_err("the malformed completed listing must refuse");
+                    let MutationError::CompletedListing { failure } = error else {
+                        panic!("the parse refusal must retain completed listing evidence");
+                    };
+                    failure
+                }
+
+                #[test]
+                fn preserves_reflexivity() {
+                    let failure = completed_parse_failure();
+
+                    assert_eq!(failure, failure.clone());
+                }
+
+                #[test]
+                fn distinguishes_the_listing_phase() {
+                    let failure = completed_parse_failure();
+
+                    let mut changed_kind = failure.clone();
+                    changed_kind.kind = ListingKind::Global;
+
+                    assert_ne!(failure, changed_kind);
+                }
+
+                #[test]
+                fn distinguishes_the_request() {
+                    let failure = completed_parse_failure();
+
+                    let mut changed_request = failure.clone();
+                    let mut child = failure.request().child().clone();
+                    child.directory = PathBuf::from("/other-workspace");
+                    *changed_request.request = ArtifactRequest::new(
+                        child,
+                        failure.request().stdout().clone(),
+                        failure.request().limit(),
+                    );
+
+                    assert_ne!(failure, changed_request);
+                }
+
+                #[test]
+                fn distinguishes_the_source() {
+                    let failure = completed_parse_failure();
+
+                    let mut changed_source = failure.clone();
+                    *changed_source.source = MutationError::Parse {
+                        detail: "another schema refusal".to_owned(),
+                    };
+
+                    assert_ne!(failure, changed_source);
+                }
+
+                #[test]
+                fn distinguishes_shared_result_identity() {
+                    let failure = completed_parse_failure();
+
+                    let mut changed_result = failure.clone();
+                    changed_result.result = completed_parse_failure().result;
+
+                    assert_ne!(failure, changed_result);
+                }
+            }
+        }
+    }
+
     pub(in crate::adapters::mutation) mod error_display {
         use super::{Fake, MutationError, attributed, list, retained_observation};
         use crate::adapters::mutation::{
@@ -13873,6 +13952,106 @@ fn main() {
 #[cfg(test)]
 /// Generated cargo-mutants listing contracts, grouped by public function.
 mod proptests {
+    mod completed_listing_refusal {
+        mod partial_eq {
+            #[expect(
+                clippy::expect_used,
+                clippy::panic,
+                reason = "the fixture input is fixed and rejects foreign completed evidence"
+            )]
+            mod eq {
+                use crate::adapters::mutation::tests::{Fake, configuration};
+                use crate::adapters::mutation::{
+                    CompletedListingRefusal, Error as MutationError, ListingKind, list_with,
+                };
+                use crate::process::ArtifactRequest;
+                use proptest::prelude::*;
+                use std::path::Path;
+
+                fn completed_parse_failure() -> CompletedListingRefusal {
+                    let error =
+                        list_with(&Fake::new("{"), Path::new("/workspace"), &configuration())
+                            .expect_err("the malformed completed listing must refuse");
+                    let MutationError::CompletedListing { failure } = error else {
+                        panic!("the parse refusal must retain completed listing evidence");
+                    };
+                    failure
+                }
+
+                fn failure_with_detail(detail: &str) -> CompletedListingRefusal {
+                    let mut failure = completed_parse_failure();
+                    *failure.source = MutationError::Parse {
+                        detail: detail.to_owned(),
+                    };
+                    failure
+                }
+
+                proptest! {
+                    #[test]
+                    fn preserves_reflexivity_for_every_generated_source(detail in "[a-z]{1,16}") {
+                        let failure = failure_with_detail(&detail);
+
+                        prop_assert_eq!(&failure, &failure.clone());
+                    }
+
+                    #[test]
+                    fn distinguishes_the_phase_for_every_generated_source(
+                        detail in "[a-z]{1,16}",
+                    ) {
+                        let failure = failure_with_detail(&detail);
+
+                        let mut changed_kind = failure.clone();
+                        changed_kind.kind = ListingKind::Global;
+
+                        prop_assert_ne!(&failure, &changed_kind);
+                    }
+
+                    #[test]
+                    fn distinguishes_every_generated_request_directory(
+                        segment in "[a-z]{1,8}",
+                    ) {
+                        let failure = completed_parse_failure();
+
+                        let mut changed_request = failure.clone();
+                        let mut child = failure.request().child().clone();
+                        child.directory = child.directory.join(segment);
+                        *changed_request.request = ArtifactRequest::new(
+                            child,
+                            failure.request().stdout().clone(),
+                            failure.request().limit(),
+                        );
+
+                        prop_assert_ne!(&failure, &changed_request);
+                    }
+
+                    #[test]
+                    fn distinguishes_every_generated_source(detail in "[a-z]{1,16}") {
+                        let failure = completed_parse_failure();
+
+                        let mut changed_source = failure.clone();
+                        *changed_source.source = MutationError::Parse {
+                            detail: format!("{} {detail}", failure.source()),
+                        };
+
+                        prop_assert_ne!(&failure, &changed_source);
+                    }
+
+                    #[test]
+                    fn distinguishes_result_identity_for_every_generated_source(
+                        detail in "[a-z]{1,16}",
+                    ) {
+                        let failure = failure_with_detail(&detail);
+
+                        let mut changed_result = failure.clone();
+                        changed_result.result = completed_parse_failure().result;
+
+                        prop_assert_ne!(&failure, &changed_result);
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(unix)]
     mod process_artifact_executor {
         mod listing_executor {
