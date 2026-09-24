@@ -5502,6 +5502,106 @@ mod tests {
     #[cfg(unix)]
     mod process_artifact_executor {
         mod listing_executor {
+            mod execute_listing_cancellable {
+                use crate::adapters::mutation::ListingExecutor as _;
+                use crate::adapters::mutation::tests::artifact_executor;
+                use crate::model::repository::RepositoryPath;
+                use crate::process::{
+                    ArtifactCancellationEvidence, ArtifactRequest, Cancellation, ChildExecution,
+                    ChildRequest, Completion, ProcessArtifactExecutor, StdoutCapture,
+                };
+                use core::num::NonZeroU64;
+                use std::fs;
+                use std::path::PathBuf;
+
+                fn request(
+                    executor: &ProcessArtifactExecutor,
+                    program: &str,
+                    arguments: Vec<String>,
+                    directory: PathBuf,
+                ) -> ArtifactRequest {
+                    let relative = RepositoryPath::parse("listing.json")
+                        .expect("the artifact path must parse");
+                    let child = ChildRequest {
+                        program: program.to_owned(),
+                        arguments,
+                        directory,
+                        environment: Vec::new(),
+                        stdout_capture: StdoutCapture::Diagnostic,
+                    };
+                    executor.request(
+                        child,
+                        relative,
+                        NonZeroU64::new(16).expect("16 is non-zero"),
+                    )
+                }
+
+                #[test]
+                fn preserves_a_pre_start_cancellation_without_spawning() {
+                    let (directory, executor) = artifact_executor(16);
+                    let request = request(
+                        &executor,
+                        "must-not-run",
+                        vec!["--unused".to_owned()],
+                        directory.path().to_path_buf(),
+                    );
+                    let cancellation = Cancellation::new();
+                    cancellation.request();
+
+                    let outcome = executor
+                        .execute_listing_cancellable(&request, &cancellation)
+                        .map(|execution| match execution {
+                            ChildExecution::Completed(_result) => None,
+                            ChildExecution::Cancelled(evidence) => Some((
+                                evidence.request().clone(),
+                                matches!(
+                                    evidence.evidence(),
+                                    ArtifactCancellationEvidence::BeforeStart
+                                ),
+                                evidence.belongs_to(&executor),
+                                evidence.aggregate_used_bytes(),
+                            )),
+                        })
+                        .map_err(|error| error.to_string());
+                    let state = (
+                        executor.used_bytes(),
+                        directory.path().join("listing.json").exists(),
+                    );
+
+                    assert_eq!(outcome, Ok(Some((request, true, true, 0))));
+                    assert_eq!(state, (0, false));
+                }
+
+                #[test]
+                fn preserves_a_completed_artifact_execution() {
+                    let (directory, executor) = artifact_executor(16);
+                    let request = request(
+                        &executor,
+                        "/usr/bin/printf",
+                        vec!["%s".to_owned(), "listing".to_owned()],
+                        directory.path().to_path_buf(),
+                    );
+
+                    let outcome = executor
+                        .execute_listing_cancellable(&request, &Cancellation::new())
+                        .map(|execution| match execution {
+                            ChildExecution::Completed(result) => {
+                                Some((result.child().completion, result.stdout().total_bytes()))
+                            }
+                            ChildExecution::Cancelled(_evidence) => None,
+                        })
+                        .map_err(|error| error.to_string());
+                    let state = (
+                        executor.used_bytes(),
+                        fs::read(directory.path().join("listing.json"))
+                            .map_err(|error| error.to_string()),
+                    );
+
+                    assert_eq!(outcome, Ok(Some((Completion::Succeeded, 7))));
+                    assert_eq!(state, (7, Ok(b"listing".to_vec())));
+                }
+            }
+
             mod write_projection {
                 use crate::adapters::mutation::ListingExecutor as _;
                 use crate::adapters::mutation::tests::artifact_executor;
@@ -13712,6 +13812,69 @@ mod proptests {
     #[cfg(unix)]
     mod process_artifact_executor {
         mod listing_executor {
+            #[expect(
+                clippy::expect_used,
+                reason = "generated paths, payloads, and positive limits are valid by construction"
+            )]
+            mod execute_listing_cancellable {
+                use crate::adapters::mutation::ListingExecutor as _;
+                use crate::adapters::mutation::tests::artifact_executor;
+                use crate::model::repository::RepositoryPath;
+                use crate::process::{
+                    Cancellation, ChildExecution, ChildRequest, Completion, StdoutCapture,
+                };
+                use core::num::NonZeroU64;
+                use proptest::prelude::*;
+                use std::fs;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig::with_cases(16))]
+
+                    #[test]
+                    fn preserves_every_generated_completed_artifact(
+                        leaf in "[a-z][a-z0-9]{0,8}\\.json",
+                        payload in "[a-z]{1,16}",
+                    ) {
+                        let (directory, executor) = artifact_executor(16);
+                        let relative = RepositoryPath::parse(&leaf)
+                            .expect("the artifact path must parse");
+                        let child = ChildRequest {
+                            program: "/usr/bin/printf".to_owned(),
+                            arguments: vec!["%s".to_owned(), payload.clone()],
+                            directory: directory.path().to_path_buf(),
+                            environment: Vec::new(),
+                            stdout_capture: StdoutCapture::Diagnostic,
+                        };
+                        let request = executor.request(
+                            child,
+                            relative,
+                            NonZeroU64::new(16).expect("16 is non-zero"),
+                        );
+                        let expected_bytes = u64::try_from(payload.len())
+                            .expect("the payload length must fit");
+
+                        let outcome = executor
+                            .execute_listing_cancellable(&request, &Cancellation::new())
+                            .map(|execution| match execution {
+                                ChildExecution::Completed(result) => Some((
+                                    result.child().completion,
+                                    result.stdout().total_bytes(),
+                                )),
+                                ChildExecution::Cancelled(_evidence) => None,
+                            })
+                            .map_err(|error| error.to_string());
+                        let state = (
+                            executor.used_bytes(),
+                            fs::read(directory.path().join(leaf))
+                                .map_err(|error| error.to_string()),
+                        );
+
+                        prop_assert_eq!(outcome, Ok(Some((Completion::Succeeded, expected_bytes))));
+                        prop_assert_eq!(state, (expected_bytes, Ok(payload.into_bytes())));
+                    }
+                }
+            }
+
             #[expect(
                 clippy::expect_used,
                 reason = "filesystem fixtures must fail rather than discard unexpected states"
