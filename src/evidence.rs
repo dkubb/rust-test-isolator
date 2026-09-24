@@ -7162,7 +7162,9 @@ mod tests {
 
         mod new_workflow_selection {
             use crate::cli::Workflow;
-            use crate::evidence::{InvocationFailure, PlanlessFailure, PlanlessStage};
+            use crate::evidence::{
+                InvocationFailure, PlanlessFailure, PlanlessStage, SchemaVersion,
+            };
             use crate::failure::FailureClass;
             use crate::model::task::JobLimit;
             use core::num::NonZeroUsize;
@@ -7193,6 +7195,52 @@ mod tests {
                 assert!(event.contains("\"schema_version\":14"));
                 assert!(event.contains("\"workflow\":\"coverage-mutation\""));
                 assert!(!event.contains("\"run_id\""));
+            }
+
+            #[test]
+            fn uses_the_current_schema_for_each_single_mode() {
+                for (workflow, mode) in [
+                    (Workflow::Test, "test"),
+                    (Workflow::Coverage, "coverage"),
+                    (Workflow::Mutation, "mutation"),
+                ] {
+                    let failure = InvocationFailure::new_workflow_selection(
+                        Some("HEAD"),
+                        &[],
+                        false,
+                        workflow,
+                        JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
+                        false,
+                        false,
+                        PlanlessFailure::refusal(
+                            PlanlessStage::Preflight,
+                            FailureClass::Tooling,
+                            "required probe refused",
+                        ),
+                        Vec::new(),
+                    );
+                    let event: serde_json::Value = serde_json::from_str(
+                        &failure
+                            .event()
+                            .expect("taskless evidence must compose")
+                            .render(),
+                    )
+                    .expect("the event must parse");
+
+                    assert_eq!(failure.schema_version, SchemaVersion::CURRENT);
+                    assert_eq!(failure.workflow, workflow);
+                    assert_eq!(
+                        event
+                            .get("schema_version")
+                            .and_then(serde_json::Value::as_u64),
+                        Some(SchemaVersion::CURRENT.number())
+                    );
+                    assert_eq!(
+                        event.get("mode").and_then(serde_json::Value::as_str),
+                        Some(mode)
+                    );
+                    assert!(event.get("workflow").is_none());
+                }
             }
         }
 
@@ -12389,13 +12437,24 @@ mod proptests {
 
             proptest! {
                 #[test]
-                fn retains_generated_combined_refusal_options(all_functions in any::<bool>(), fail_fast in any::<bool>(), verbose in any::<bool>(), detail in ".{0,32}") {
+                fn retains_generated_workflow_refusal_options(
+                    workflow in prop_oneof![
+                        Just(Workflow::Test),
+                        Just(Workflow::Coverage),
+                        Just(Workflow::Mutation),
+                        Just(Workflow::CoverageMutation),
+                    ],
+                    all_functions in any::<bool>(),
+                    fail_fast in any::<bool>(),
+                    verbose in any::<bool>(),
+                    detail in ".{0,32}",
+                ) {
                     let selector = (!all_functions).then_some("HEAD");
                     let failure = InvocationFailure::new_workflow_selection(
                         selector,
                         &[],
                         all_functions,
-                        Workflow::CoverageMutation,
+                        workflow,
                         JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                         fail_fast,
                         verbose,
@@ -12406,15 +12465,38 @@ mod proptests {
                         ),
                         Vec::new(),
                     );
-                    let event = failure.event().expect("the generated refusal must compose").render();
+                    let event: serde_json::Value = serde_json::from_str(
+                        &failure.event().expect("the generated refusal must compose").render()
+                    ).expect("the event must parse");
+                    let schema = if workflow == Workflow::CoverageMutation {
+                        SchemaVersion::V14
+                    } else {
+                        SchemaVersion::CURRENT
+                    };
 
-                    prop_assert_eq!(failure.workflow, Workflow::CoverageMutation);
+                    prop_assert_eq!(failure.workflow, workflow);
+                    prop_assert_eq!(failure.schema_version, schema);
                     prop_assert_eq!(failure.selector, selector.map(str::to_owned));
                     prop_assert_eq!(failure.all_functions, all_functions);
                     prop_assert_eq!(failure.fail_fast, fail_fast);
                     prop_assert_eq!(failure.verbose, verbose);
-                    prop_assert!(event.contains("\"workflow\":\"coverage-mutation\""));
-                    prop_assert!(event.contains("\"schema_version\":14"));
+                    prop_assert_eq!(
+                        event.get("schema_version").and_then(serde_json::Value::as_u64),
+                        Some(schema.number())
+                    );
+                    if workflow == Workflow::CoverageMutation {
+                        prop_assert_eq!(
+                            event.get("workflow").and_then(serde_json::Value::as_str),
+                            Some("coverage-mutation")
+                        );
+                        prop_assert!(event.get("mode").is_none());
+                    } else {
+                        prop_assert_eq!(
+                            event.get("mode").and_then(serde_json::Value::as_str),
+                            Some(workflow.name())
+                        );
+                        prop_assert!(event.get("workflow").is_none());
+                    }
                 }
             }
         }
