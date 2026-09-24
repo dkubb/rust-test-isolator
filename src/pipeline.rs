@@ -17001,6 +17001,102 @@ fn main() {
             assert!(!repo.path().join(".cargo/outcome-runs").exists());
         }
 
+        /// Checks every combined admission refusal under generated run options.
+        #[cfg(unix)]
+        pub(in crate::pipeline) fn property_combined_attempt_branches(
+            fail_fast: bool,
+            verbose: bool,
+        ) {
+            let configured = || {
+                let mut request = combined_request();
+                request.fail_fast = fail_fast;
+                request.verbose = verbose;
+                request
+            };
+
+            let uncovered = witness();
+            write(
+                &uncovered,
+                &LIBRARY.replace(ORIGINAL_BODY, UNCOVERED_CHANGE),
+            );
+            let coverage_result =
+                run_with(PublicCoverage::default(), &configured(), uncovered.path());
+            let coverage_report = match &coverage_result {
+                Ok(completed) => completed,
+                Err(refusal) => refusal
+                    .terminal_report()
+                    .expect("a Coverage failure must retain a combined report"),
+            };
+            assert!(
+                coverage_report
+                    .events
+                    .contains("\"reason\":\"coverage_failed\"")
+            );
+            assert!(!uncovered.path().join(".cargo/listing-runs").exists());
+
+            let malformed = witness();
+            write(&malformed, &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE));
+            let inventory_error = run_with(MalformedInventory, &configured(), malformed.path())
+                .expect_err("a malformed Coverage inventory must refuse");
+            assert!(inventory_error.terminal_report().is_some());
+
+            let interrupted = zero_input_mutation_witness();
+            write(
+                &interrupted,
+                &ZERO_INPUT_LIBRARY.replace(ZERO_INPUT_BODY, ZERO_INPUT_CHANGE),
+            );
+            let interruption_result = run_with(
+                AfterCoverage::new(AfterCoverageAction::Interrupt),
+                &configured(),
+                interrupted.path(),
+            );
+            let interruption_report = match &interruption_result {
+                Ok(completed) => completed,
+                Err(refusal) => refusal
+                    .terminal_report()
+                    .expect("interruption must retain a combined report"),
+            };
+            assert!(
+                interruption_report
+                    .events
+                    .contains("\"reason\":\"interrupted\"")
+            );
+            assert!(!interrupted.path().join(".cargo/listing-runs").exists());
+
+            let drifted = zero_input_mutation_witness();
+            write(
+                &drifted,
+                &ZERO_INPUT_LIBRARY.replace(ZERO_INPUT_BODY, ZERO_INPUT_CHANGE),
+            );
+            let drift_result = run_with(
+                AfterCoverage::new(AfterCoverageAction::Drift(
+                    drifted.path().join("src/lib.rs"),
+                )),
+                &configured(),
+                drifted.path(),
+            );
+            let drift_report = match &drift_result {
+                Ok(completed) => completed,
+                Err(refusal) => refusal
+                    .terminal_report()
+                    .expect("input drift must retain a combined report"),
+            };
+            assert!(drift_report.events.contains("\"reason\":\"input_drift\""));
+            assert!(!drifted.path().join(".cargo/listing-runs").exists());
+
+            let (listing, _expected) = listing_failure_witness(1);
+            let listing_error = run_with(PublicCoverage::default(), &configured(), listing.path())
+                .expect_err("Mutation listing refusal must retain a combined report");
+            let listing_report = listing_error
+                .terminal_report()
+                .expect("Mutation listing refusal must retain terminal evidence");
+            assert!(
+                listing_report
+                    .events
+                    .contains("\"reason\":\"mutation_refused\"")
+            );
+        }
+
         #[test]
         fn verifies_one_exact_unchanged_current_function_without_a_git_selector() {
             let repo = witness();
@@ -19939,6 +20035,8 @@ mod proptests {
         use crate::model::selection::{Error as SelectionError, MAX_FUNCTION_QUERY_BYTES};
         use crate::model::task::JobLimit;
         #[cfg(unix)]
+        use crate::pipeline::tests::run::property_combined_attempt_branches;
+        #[cfg(unix)]
         use crate::pipeline::tests::run::property_combined_empty_selection;
         #[cfg(unix)]
         use crate::pipeline::tests::run::{
@@ -20009,6 +20107,19 @@ mod proptests {
             #[test]
             fn renders_a_generated_empty_combined_run(documentation in "[a-z]{1,16}") {
                 property_combined_empty_selection(&documentation);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(1))]
+
+            #[test]
+            fn preserves_generated_combined_attempt_refusals(
+                fail_fast in any::<bool>(),
+                verbose in any::<bool>(),
+            ) {
+                property_combined_attempt_branches(fail_fast, verbose);
             }
         }
 
