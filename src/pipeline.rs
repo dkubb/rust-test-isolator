@@ -8215,12 +8215,12 @@ mod tests {
         clippy::panic,
         reason = "the strict fake refuses every unarranged probe"
     )]
-    mod coverage_tool_versions {
+    pub(in crate::pipeline) mod coverage_tool_versions {
         use super::super::{
             Error, PrePlanCancellation, PrePlanCancellationCause, PrimaryFailure, Request,
             RunFailure, before_report, before_report_probe, build_configuration,
-            completed_probe_with_capture_environment, configurations, exact_tool_probe,
-            exact_tool_versions, inventory_request, mutation_tool_versions,
+            combined_tool_versions, completed_probe_with_capture_environment, configurations,
+            exact_tool_probe, exact_tool_versions, inventory_request, mutation_tool_versions,
             nextest_configuration_error, preflight_tool_versions, probe_with_capture,
         };
         use crate::cli::{Mode, Workflow};
@@ -8376,6 +8376,48 @@ mod tests {
             ) -> Result<CancellableChildExecution, ProcessError> {
                 default_execute_cancellable(self, request, cancellation)
             }
+        }
+
+        /// Exercises success and refusals at both ends of combined preflight.
+        pub(in crate::pipeline) fn exercise_combined_probe(
+            directory: &str,
+            refused_command: Option<&'static str>,
+        ) {
+            let executor = Probes {
+                requests: RefCell::new(Vec::new()),
+                rustc: "rustc 1.98.1 (48a229cea 2026-09-01)\n",
+                refuses: refused_command.map(|command| (command, None)),
+            };
+            let path = PathBuf::from(directory);
+            let outcome = combined_tool_versions(&executor, &path, &[], &Cancellation::new());
+
+            if refused_command.is_some() {
+                assert!(matches!(outcome, Err(Error::Tooling { .. })));
+            } else {
+                let versions = outcome.expect("the exact combined probes must succeed");
+                assert!(versions.exact(ToolName::CargoLlvmCov).is_some());
+                assert!(versions.exact(ToolName::CargoMutants).is_some());
+            }
+            let requests = executor.requests.into_inner();
+            let expected_count = if refused_command == Some("cargo --version") {
+                1
+            } else {
+                7
+            };
+            assert_eq!(requests.len(), expected_count);
+            assert_eq!(
+                requests.last().map(ChildRequest::rendered),
+                Some(
+                    refused_command
+                        .unwrap_or("cargo mutants --version")
+                        .to_owned()
+                )
+            );
+        }
+
+        #[test]
+        fn combined_preflight_retains_the_mutants_process_refusal() {
+            exercise_combined_probe("/workspace", Some("cargo mutants --version"));
         }
 
         impl Executor for DriftedProbes {
@@ -14682,6 +14724,7 @@ fn main() {
             clippy::disallowed_methods,
             reason = "serde_json's test-only json macro internally unwraps infallible literals"
         )]
+        use super::coverage_tool_versions::exercise_combined_probe;
         use super::{
             BROKEN_CHANGE, CDYLIB_MANIFEST, CFG_TWIN_PRIVATE_LIBRARY, COLLIDING_BODY,
             COLLIDING_CHANGE, COLLIDING_LIBRARY, CORRECT_CHANGE, FEATURE_LIBRARY, FEATURE_MANIFEST,
@@ -16520,6 +16563,12 @@ fn main() {
                 super::super::combined_selection_label(&request),
                 "all current production functions"
             );
+        }
+
+        #[test]
+        fn combined_preflight_retains_coverage_and_mutants_probe_refusals() {
+            exercise_combined_probe("/workspace", Some("cargo --version"));
+            exercise_combined_probe("/workspace", Some("cargo mutants --version"));
         }
 
         #[test]
@@ -19714,9 +19763,9 @@ mod proptests {
             listing_failure_witness, mutation_request_with_jobs, run as stable_run,
         };
         use crate::pipeline::tests::{
-            property_function_runs, property_run, property_selection_runs,
-            run::exercise_listing_presentations, run::exercise_private_render_contract,
-            run::property_contract_scenario_matrix,
+            coverage_tool_versions::exercise_combined_probe, property_function_runs, property_run,
+            property_selection_runs, run::exercise_listing_presentations,
+            run::exercise_private_render_contract, run::property_contract_scenario_matrix,
         };
         use crate::pipeline::{
             Error, Request, combined_selection_label, configuration_from, run,
@@ -19775,6 +19824,14 @@ mod proptests {
                     combined_selection_label(&request),
                     "all current production functions"
                 );
+            }
+
+            #[test]
+            fn preserves_generated_combined_probe_outcomes(directory in "[a-z]{1,12}") {
+                let path = format!("/workspace/{directory}");
+                exercise_combined_probe(&path, None);
+                exercise_combined_probe(&path, Some("cargo --version"));
+                exercise_combined_probe(&path, Some("cargo mutants --version"));
             }
         }
 
