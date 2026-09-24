@@ -16875,6 +16875,25 @@ fn main() {
             assert!(!repo.path().join(".cargo/outcome-runs").exists());
         }
 
+        /// Exercises the combined terminal report with a generated non-code change.
+        #[cfg(unix)]
+        pub(in crate::pipeline) fn property_combined_empty_selection(documentation: &str) {
+            let repo = mutation_witness();
+            repo.write_file("README.md", documentation)
+                .expect("the generated documentation must be writable");
+            repo.commit_all("Document the mutation fixture")
+                .expect("the generated documentation must commit");
+
+            let report = run_with(PublicCoverage::default(), &combined_request(), repo.path())
+                .expect("the generated empty combined workflow must complete");
+
+            assert_eq!(report.status, ExitStatus::Success, "{}", report.events);
+            assert!(report.events.contains("\"event\":\"workflow_summary\""));
+            assert!(report.events.contains("\"verdict\":\"empty_selection\""));
+            assert!(!repo.path().join(".cargo/listing-runs").exists());
+            assert!(!repo.path().join(".cargo/outcome-runs").exists());
+        }
+
         #[cfg(unix)]
         #[test]
         fn mutation_non_applicability_is_a_combined_success() {
@@ -19920,6 +19939,8 @@ mod proptests {
         use crate::model::selection::{Error as SelectionError, MAX_FUNCTION_QUERY_BYTES};
         use crate::model::task::JobLimit;
         #[cfg(unix)]
+        use crate::pipeline::tests::run::property_combined_empty_selection;
+        #[cfg(unix)]
         use crate::pipeline::tests::run::{
             exercise_completed_listing_path_refusal, exercise_listing_cancellation_causes,
             exercise_listing_cancellation_path_refusal, exercise_started_listing_cancellation,
@@ -19978,6 +19999,16 @@ mod proptests {
             #[test]
             fn mode_attempt_passed_preserves_generated_refusals(detail in "[a-z]{1,12}") {
                 exercise_mode_attempt_passed(&detail);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(1))]
+
+            #[test]
+            fn renders_a_generated_empty_combined_run(documentation in "[a-z]{1,16}") {
+                property_combined_empty_selection(&documentation);
             }
         }
 
