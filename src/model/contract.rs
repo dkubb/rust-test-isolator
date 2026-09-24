@@ -1333,6 +1333,19 @@ mod tests {
 
     /// Owner-qualified `ContractPrefix` contracts.
     mod contract_prefix {
+        mod module_path {
+            use super::super::{module_path, prefix};
+            use crate::model::contract::Unit;
+
+            #[test]
+            fn returns_the_exact_source_module_at_root_and_nested_depth() {
+                let root = prefix::<Unit>("", "verify");
+                let nested = prefix::<Unit>("model::contract", "verify");
+                assert_eq!(root.module_path(), &module_path(""));
+                assert_eq!(nested.module_path(), &module_path("model::contract"));
+            }
+        }
+
         mod contract {
             use super::super::prefix;
             use crate::model::contract::Unit;
@@ -2649,6 +2662,29 @@ mod proptests {
 
     /// Properties of `ContractPrefix::for_function`.
     mod contract_prefix {
+        mod module_path {
+            use crate::model::contract::{ContractPrefix, Property, Unit};
+            use crate::model::function::{Identifier, ModulePath};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_nested_module_paths(
+                    parent in "[a-z]{1,8}",
+                    child in "[a-z]{1,8}",
+                    function_name in "[a-z]{1,12}",
+                ) {
+                    let module = ModulePath::parse(&format!("{parent}::{child}"))
+                        .expect("module must parse");
+                    let function = Identifier::parse(&function_name).expect("function must parse");
+                    let unit = ContractPrefix::<Unit>::new(module.clone(), function.clone());
+                    let property = ContractPrefix::<Property>::new(module.clone(), function);
+                    prop_assert_eq!(unit.module_path(), &module);
+                    prop_assert_eq!(property.module_path(), &module);
+                }
+            }
+        }
+
         mod contract {
             use crate::model::contract::{ContractPrefix, Property, Unit};
             use crate::model::function::{Identifier, ModulePath};
