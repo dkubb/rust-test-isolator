@@ -343,6 +343,39 @@ mod tests {
     ];
 
     mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::versions::Error;
+
+                    #[test]
+                    fn renders_each_version_failure_with_its_context() {
+                        let probe = Error::Probe {
+                            detail: "process exited 7".to_owned(),
+                        };
+                        assert_eq!(probe.to_string(), "version probe failed: process exited 7");
+
+                        let parse = Error::Parse {
+                            line: "bad\nline".to_owned(),
+                        };
+                        assert_eq!(
+                            parse.to_string(),
+                            "version line \"bad\\nline\" has no tool name and version"
+                        );
+
+                        let unsupported = Error::Unsupported {
+                            expected: "cargo 1".to_owned(),
+                            found: "cargo 2".to_owned(),
+                        };
+                        assert_eq!(
+                            unsupported.to_string(),
+                            "unsupported tool version: expected cargo 1, found cargo 2"
+                        );
+                    }
+                }
+            }
+        }
+
         mod error {
             mod error {
                 mod source {
@@ -549,6 +582,42 @@ mod proptests {
     use super::parse_first_line;
 
     mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::versions::Error;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_failure_payloads(
+                            detail in "[a-z\\n]{0,16}",
+                            expected in "[a-z]{0,16}",
+                            found in "[a-z]{0,16}",
+                        ) {
+                            let probe = Error::Probe { detail: detail.clone() };
+                            prop_assert_eq!(probe.to_string(), format!("version probe failed: {detail}"));
+
+                            let parse = Error::Parse { line: detail.clone() };
+                            prop_assert_eq!(
+                                parse.to_string(),
+                                format!("version line {detail:?} has no tool name and version")
+                            );
+
+                            let unsupported = Error::Unsupported {
+                                expected: expected.clone(),
+                                found: found.clone(),
+                            };
+                            prop_assert_eq!(
+                                unsupported.to_string(),
+                                format!("unsupported tool version: expected {expected}, found {found}")
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         mod error {
             mod error {
                 mod source {
