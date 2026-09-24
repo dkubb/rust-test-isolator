@@ -1246,6 +1246,16 @@ mod tests {
                 assert_eq!(TestClass::Property.module_name(), "proptests");
             }
         }
+
+        mod name {
+            use crate::model::contract::TestClass;
+
+            #[test]
+            fn names_both_test_classes() {
+                assert_eq!(TestClass::Unit.name(), "unit");
+                assert_eq!(TestClass::Property.name(), "property");
+            }
+        }
     }
 
     mod binary_kind {
@@ -2738,6 +2748,23 @@ mod proptests {
                     ]),
                 ) {
                     prop_assert_eq!(class.module_name(), expected);
+                }
+            }
+        }
+
+        mod name {
+            use crate::model::contract::TestClass;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_the_name_for_each_selected_class(
+                    (class, expected) in prop::sample::select(&[
+                        (TestClass::Unit, "unit"),
+                        (TestClass::Property, "property"),
+                    ]),
+                ) {
+                    prop_assert_eq!(class.name(), expected);
                 }
             }
         }
