@@ -1597,6 +1597,10 @@ mod tests {
                         if function == "alpha/lib:alpha/optional"
                             && predicate == "#[cfg(has_vendored_ssl)]"
                 ));
+                assert_eq!(
+                    error.to_string(),
+                    "all-functions selection cannot decide whether alpha/lib:alpha/optional is active: #[cfg(has_vendored_ssl)]"
+                );
             }
 
             #[test]
@@ -1609,6 +1613,9 @@ mod tests {
                     &error,
                     Error::AmbiguousCurrentFunction { function, candidates }
                         if function == "alpha/lib:alpha/repeated" && candidates.len() == 2
+                ));
+                assert!(error.to_string().starts_with(
+                    "all-functions selection found several active definitions of alpha/lib:alpha/repeated: "
                 ));
             }
 
@@ -2798,6 +2805,13 @@ mod proptests {
                         .select_all()
                         .expect_err("undecidable activity must refuse");
 
+                    prop_assert_eq!(
+                        error.to_string(),
+                        format!(
+                            "all-functions selection cannot decide whether alpha/lib:alpha/{name} is active: #[cfg(has_vendored_ssl)]"
+                        ),
+                    );
+
                     let refused = matches!(error, Error::UnsupportedActivity { function, predicate }
                         if function.ends_with(&format!("/{name}"))
                             && predicate == "#[cfg(has_vendored_ssl)]");
@@ -2812,6 +2826,12 @@ mod proptests {
                     let error = library(&source_text)
                         .select_all()
                         .expect_err("two active definitions must refuse");
+
+                    let rendered = error.to_string();
+                    let prefix = format!(
+                        "all-functions selection found several active definitions of alpha/lib:alpha/{name}: "
+                    );
+                    prop_assert!(rendered.starts_with(&prefix));
 
                     let refused = matches!(error, Error::AmbiguousCurrentFunction { function, candidates }
                         if function.ends_with(&format!("/{name}")) && candidates.len() == 2);
