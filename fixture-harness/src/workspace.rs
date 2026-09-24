@@ -581,6 +581,12 @@ mod tests {
             assert!(name.starts_with("spike-owned"));
             assert!(!owned.path().starts_with(env!("CARGO_MANIFEST_DIR")));
         }
+
+        #[test]
+        fn reports_a_prefix_with_a_missing_parent() {
+            let failure = owned_dir("rust-test-isolator-no-such-prefix-parent/child");
+            failure.expect_err("a missing prefix parent must be refused");
+        }
     }
 }
 
@@ -594,6 +600,27 @@ mod tests {
     reason = "property tests live inline with the code under test"
 )]
 mod proptests {
+    mod owned_dir {
+        use crate::workspace::owned_dir;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(8))]
+
+            #[test]
+            fn creates_generated_prefixes_and_reports_missing_parents(prefix in "[a-z]{1,8}") {
+                let owned = owned_dir(&prefix).expect("the generated directory must create");
+                prop_assert!(owned.path().is_dir());
+                let name = owned.path().file_name().expect("the directory must have a name");
+                prop_assert!(name.to_string_lossy().starts_with(&prefix));
+                prop_assert!(!owned.path().starts_with(env!("CARGO_MANIFEST_DIR")));
+
+                let invalid = format!("rust-test-isolator-no-such-prefix-parent/{prefix}");
+                prop_assert!(owned_dir(&invalid).is_err());
+            }
+        }
+    }
+
     mod workspace {
         mod remove_file {
             use crate::workspace::{Error, Workspace};
