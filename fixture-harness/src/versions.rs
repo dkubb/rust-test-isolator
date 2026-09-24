@@ -307,6 +307,10 @@ impl Pin {
     clippy::inline_modules,
     reason = "unit tests live inline with the code under test"
 )]
+#[expect(
+    clippy::module_inception,
+    reason = "RTI's exact Error trait contract repeats the trait and type names"
+)]
 mod tests {
     use super::{Pin, SUPPORTED, parse_first_line};
 
@@ -337,6 +341,36 @@ mod tests {
         RUSTC_STABLE_VERSION,
         RUSTC_NIGHTLY_VERSION,
     ];
+
+    mod error {
+        mod error {
+            mod error {
+                mod source {
+                    use crate::versions::Error;
+                    use core::error::Error as _;
+
+                    #[test]
+                    fn none_of_the_version_errors_has_a_nested_source() {
+                        let failures = [
+                            Error::Probe {
+                                detail: "could not run".to_owned(),
+                            },
+                            Error::Parse {
+                                line: "cargo".to_owned(),
+                            },
+                            Error::Unsupported {
+                                expected: "cargo 1".to_owned(),
+                                found: "cargo 2".to_owned(),
+                            },
+                        ];
+                        for failure in failures {
+                            assert!(failure.source().is_none());
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     mod parse_first_line {
         use super::{NEXTEST_VERSION, RUSTC_NIGHTLY_VERSION, parse_first_line};
@@ -507,8 +541,41 @@ mod tests {
     clippy::inline_modules,
     reason = "property tests live inline with the code under test"
 )]
+#[expect(
+    clippy::module_inception,
+    reason = "RTI's exact Error trait contract repeats the trait and type names"
+)]
 mod proptests {
     use super::parse_first_line;
+
+    mod error {
+        mod error {
+            mod error {
+                mod source {
+                    use crate::versions::Error;
+                    use core::error::Error as _;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn generated_version_errors_have_no_nested_source(detail in "[a-z]{0,16}") {
+                            let failures = [
+                                Error::Probe { detail: detail.clone() },
+                                Error::Parse { line: detail.clone() },
+                                Error::Unsupported {
+                                    expected: detail.clone(),
+                                    found: detail,
+                                },
+                            ];
+                            for failure in failures {
+                                prop_assert!(failure.source().is_none());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     mod pin {
         mod verify {
