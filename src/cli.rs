@@ -208,6 +208,29 @@ impl Mode {
     reason = "property contracts stay inline with their CLI semantic owners"
 )]
 mod proptests {
+    mod mode {
+        mod name {
+            use crate::cli::Mode;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn names_each_generated_verification_mode(mode in prop_oneof![
+                    Just(Mode::Test),
+                    Just(Mode::Coverage),
+                    Just(Mode::Mutation),
+                ]) {
+                    let expected = match mode {
+                        Mode::Test => "test",
+                        Mode::Coverage => "coverage",
+                        Mode::Mutation => "mutation",
+                    };
+                    prop_assert_eq!(mode.name(), expected);
+                }
+            }
+        }
+    }
+
     mod cli {
         #[expect(
             clippy::expect_used,
@@ -1007,6 +1030,22 @@ mod tests {
         use super::super::Workflow;
         use super::parse;
 
+        mod name {
+            use crate::cli::Mode;
+
+            #[test]
+            fn every_mode_carries_its_stable_lowercase_name() {
+                let expected = [
+                    (Mode::Test, "test"),
+                    (Mode::Coverage, "coverage"),
+                    (Mode::Mutation, "mutation"),
+                ];
+                for (mode, name) in expected {
+                    assert_eq!(mode.name(), name, "name mismatch for {mode:?}");
+                }
+            }
+        }
+
         #[test]
         fn defaults_to_test() {
             let cli = parse(&["HEAD"]).expect("the flags must parse");
@@ -1033,19 +1072,7 @@ mod tests {
     }
 
     mod name {
-        use super::super::{Mode, Workflow};
-
-        #[test]
-        fn every_mode_carries_its_stable_lowercase_name() {
-            let expected = [
-                (Mode::Test, "test"),
-                (Mode::Coverage, "coverage"),
-                (Mode::Mutation, "mutation"),
-            ];
-            for (mode, name) in expected {
-                assert_eq!(mode.name(), name, "name mismatch for {mode:?}");
-            }
-        }
+        use super::super::Workflow;
 
         #[test]
         fn every_workflow_carries_its_stable_lowercase_name() {
