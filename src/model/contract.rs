@@ -1236,16 +1236,19 @@ mod tests {
         }
     }
 
-    /// The `BinaryKind::name` contract.
-    mod binary_kind_name {
-        use crate::model::contract::BinaryKind;
+    mod binary_kind {
+        /// The `BinaryKind::name` contract.
+        mod name {
+            use crate::model::contract::BinaryKind;
 
-        #[test]
-        fn names_every_binary_kind() {
-            assert_eq!(
-                [BinaryKind::Library, BinaryKind::Binary, BinaryKind::Test].map(BinaryKind::name),
-                ["lib", "bin", "test"]
-            );
+            #[test]
+            fn names_every_binary_kind() {
+                assert_eq!(
+                    [BinaryKind::Library, BinaryKind::Binary, BinaryKind::Test]
+                        .map(BinaryKind::name),
+                    ["lib", "bin", "test"]
+                );
+            }
         }
     }
 
@@ -2462,6 +2465,26 @@ mod proptests {
         TargetName, TraitPath, TypePath,
     };
     use core::iter::once;
+
+    mod binary_kind {
+        mod name {
+            use crate::model::contract::BinaryKind;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_the_stable_name_for_each_selected_kind(
+                    (kind, expected) in prop::sample::select(&[
+                        (BinaryKind::Library, "lib"),
+                        (BinaryKind::Binary, "bin"),
+                        (BinaryKind::Test, "test"),
+                    ]),
+                ) {
+                    prop_assert_eq!(kind.name(), expected);
+                }
+            }
+        }
+    }
 
     fn legacy_prefix(owner: Owner, name: &str) -> ContractPrefix<Unit> {
         let function = FunctionKey {
