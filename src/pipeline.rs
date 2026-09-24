@@ -12660,6 +12660,7 @@ fn main() {
 
                 let summarized = ModeSummary::new(snapshot, ModeDispatch::Coverage(dispatch))
                     .expect("a covered task and its report must summarize");
+                assert_eq!(summarized.summary().mode(), Mode::Coverage);
                 let (summary, human) = summarized.into_render_parts();
 
                 assert_eq!(summary.count(), 1);
