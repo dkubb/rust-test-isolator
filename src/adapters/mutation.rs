@@ -5502,6 +5502,21 @@ mod tests {
     #[cfg(unix)]
     mod process_artifact_executor {
         mod listing_executor {
+            mod listing_aggregate_limit {
+                use crate::adapters::mutation::ListingExecutor as _;
+                use crate::adapters::mutation::tests::artifact_executor;
+                use core::num::NonZeroU64;
+
+                #[test]
+                fn returns_the_executor_aggregate_limit() {
+                    let (_directory, executor) = artifact_executor(16);
+
+                    let limit = executor.listing_aggregate_limit();
+
+                    assert_eq!(limit, NonZeroU64::new(16).expect("16 is non-zero"));
+                }
+            }
+
             mod execute_listing_cancellable {
                 use crate::adapters::mutation::ListingExecutor as _;
                 use crate::adapters::mutation::tests::artifact_executor;
@@ -13812,6 +13827,34 @@ mod proptests {
     #[cfg(unix)]
     mod process_artifact_executor {
         mod listing_executor {
+            #[expect(
+                clippy::expect_used,
+                reason = "generated positive limits are valid by construction"
+            )]
+            mod listing_aggregate_limit {
+                use crate::adapters::mutation::ListingExecutor as _;
+                use crate::adapters::mutation::tests::artifact_executor;
+                use core::num::NonZeroU64;
+                use proptest::prelude::*;
+
+                fn positive_limits() -> impl Strategy<Value = u64> {
+                    prop_oneof![Just(1), Just(u64::MAX), 1..=u64::MAX]
+                }
+
+                proptest! {
+                    #[test]
+                    fn returns_every_generated_executor_limit(limit in positive_limits()) {
+                        let (_directory, executor) = artifact_executor(limit);
+
+                        let result = executor.listing_aggregate_limit();
+                        let expected = NonZeroU64::new(limit)
+                            .expect("the generated limit must be non-zero");
+
+                        prop_assert_eq!(result, expected);
+                    }
+                }
+            }
+
             #[expect(
                 clippy::expect_used,
                 reason = "generated paths, payloads, and positive limits are valid by construction"
