@@ -1331,21 +1331,10 @@ mod tests {
         }
     }
 
-    /// The `ContractPrefix::class` contract.
-    mod contract_prefix_class {
+    /// The `ContractPrefix::contract` contract.
+    mod contract_prefix_contract {
         use super::prefix;
-        use crate::model::contract::{Property, TestClass, Unit};
-
-        #[test]
-        fn reports_the_class_its_marker_names() {
-            assert_eq!(
-                [
-                    prefix::<Unit>("model", "try_new").class(),
-                    prefix::<Property>("model", "try_new").class(),
-                ],
-                [TestClass::Unit, TestClass::Property]
-            );
-        }
+        use crate::model::contract::Unit;
 
         #[test]
         fn reports_the_public_contract_name() {
@@ -1358,6 +1347,22 @@ mod tests {
 
     /// Owner-qualified `ContractPrefix` contracts.
     mod contract_prefix {
+        mod class {
+            use super::super::prefix;
+            use crate::model::contract::{Property, TestClass, Unit};
+
+            #[test]
+            fn reports_the_class_its_marker_names() {
+                assert_eq!(
+                    [
+                        prefix::<Unit>("model", "try_new").class(),
+                        prefix::<Property>("model", "try_new").class(),
+                    ],
+                    [TestClass::Unit, TestClass::Property]
+                );
+            }
+        }
+
         /// The `ContractPrefix::new` contract.
         mod new {
             use super::super::{module_path, test_name};
@@ -2645,6 +2650,27 @@ mod proptests {
 
     /// Properties of `ContractPrefix::for_function`.
     mod contract_prefix {
+        mod class {
+            use crate::model::contract::{ContractPrefix, Property, TestClass, Unit};
+            use crate::model::function::{Identifier, ModulePath};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn class_is_independent_of_the_namespace(
+                    module_name in "[a-z]{1,8}",
+                    function_name in "[a-z]{1,12}",
+                ) {
+                    let module = ModulePath::parse(&module_name).expect("module must parse");
+                    let function = Identifier::parse(&function_name).expect("function must parse");
+                    let unit = ContractPrefix::<Unit>::new(module.clone(), function.clone());
+                    let property = ContractPrefix::<Property>::new(module, function);
+                    prop_assert_eq!(unit.class(), TestClass::Unit);
+                    prop_assert_eq!(property.class(), TestClass::Property);
+                }
+            }
+        }
+
         mod new {
             use crate::model::contract::{ContractPrefix, TestName, Unit};
             use crate::model::function::{Identifier, ModulePath};
