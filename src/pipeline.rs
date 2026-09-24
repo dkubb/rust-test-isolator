@@ -16623,6 +16623,19 @@ fn main() {
         }
 
         #[test]
+        fn run_failure_source_evidence_tracks_its_origin() {
+            let ordinary = RunFailure::Ordinary(Error::Tooling {
+                detail: "ordinary refusal".to_owned(),
+            });
+            let sourced = before_report_preflight(Error::Tooling {
+                detail: "preflight refusal".to_owned(),
+            });
+
+            assert!(ordinary.source_evidence().is_none());
+            assert!(sourced.source_evidence().is_some());
+        }
+
+        #[test]
         fn coverage_failure_skips_every_mutation_child() {
             let repo = witness();
             write(&repo, &LIBRARY.replace(ORIGINAL_BODY, UNCOVERED_CHANGE));
@@ -19906,6 +19919,17 @@ mod proptests {
                         Error::Tooling { detail: found } if found == &detail
                     ), "the refusal must retain its generated detail");
                 }
+            }
+
+            #[test]
+            fn run_failure_source_evidence_preserves_generated_origins(detail in "[a-z]{1,12}") {
+                let ordinary = RunFailure::Ordinary(Error::Tooling {
+                    detail: detail.clone(),
+                });
+                let sourced = before_report_preflight(Error::Tooling { detail });
+
+                prop_assert!(ordinary.source_evidence().is_none());
+                prop_assert!(sourced.source_evidence().is_some());
             }
         }
 
