@@ -2414,6 +2414,30 @@ mod tests {
 
     /// The `ContractSet` contracts added after construction.
     mod contract_set {
+        mod class {
+            use super::super::{key, prefix, test};
+            use crate::model::contract::{ContractSet, Property, TestClass, Unit};
+
+            #[test]
+            fn reports_the_class_selected_by_the_type_parameter() {
+                let unit = ContractSet::new(
+                    key("model", "verify"),
+                    prefix::<Unit>("model", "verify"),
+                    vec![test("model::tests::verify::works")],
+                )
+                .expect("unit contract must build");
+                let property = ContractSet::new(
+                    key("model", "verify"),
+                    prefix::<Property>("model", "verify"),
+                    vec![test("model::proptests::verify::works")],
+                )
+                .expect("property contract must build");
+
+                assert_eq!(unit.class(), TestClass::Unit);
+                assert_eq!(property.class(), TestClass::Property);
+            }
+        }
+
         /// The `ContractSet::legacy_scope` contract.
         mod legacy_scope {
             use super::super::{key, test};
@@ -3342,6 +3366,59 @@ mod proptests {
     }
 
     mod contract_set {
+        mod class {
+            use crate::model::contract::{
+                BinaryKind, ClassTag, ContractPrefix, ContractSet, Property, RunnerBinaryId,
+                TestBinaryId, TestClass, TestId, TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+                TargetName,
+            };
+            use proptest::prelude::*;
+
+            fn set<Class>(name: &str) -> ContractSet<Class>
+            where
+                Class: ClassTag,
+            {
+                let target = CargoTarget {
+                    package: PackageName::parse("witness").expect("package must parse"),
+                    name: TargetName::parse("witness").expect("target must parse"),
+                    kind: TargetKind::Library,
+                };
+                let function = FunctionKey {
+                    target: target.clone(),
+                    module_path: ModulePath::default(),
+                    owner: Owner::Free,
+                    name: Identifier::parse(name).expect("function must parse"),
+                };
+                let prefix = ContractPrefix::<Class>::new(
+                    ModulePath::default(),
+                    Identifier::parse(name).expect("function must parse"),
+                );
+                let test = TestId {
+                    binary: TestBinaryId {
+                        package: target.package,
+                        target: target.name,
+                        kind: BinaryKind::Library,
+                        runner_id: RunnerBinaryId::parse("witness").expect("runner ID must parse"),
+                    },
+                    name: TestName::parse(&format!("{prefix}::works"))
+                        .expect("test name must parse"),
+                };
+                ContractSet::new(function, prefix, vec![test])
+                    .expect("generated contract set must build")
+            }
+
+            proptest! {
+                #[test]
+                fn class_is_independent_of_the_function_name(name in "[a-z]{1,12}") {
+                    prop_assert_eq!(set::<Unit>(&name).class(), TestClass::Unit);
+                    prop_assert_eq!(set::<Property>(&name).class(), TestClass::Property);
+                }
+            }
+        }
+
         mod legacy_scope {
             use crate::model::contract::{
                 BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
