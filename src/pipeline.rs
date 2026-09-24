@@ -19700,7 +19700,7 @@ mod proptests {
         reason = "the property fixture materializes a statically valid one-job limit"
     )]
     mod run {
-        use crate::cli::Mode;
+        use crate::cli::{Mode, Workflow};
         use crate::failure::ExitStatus;
         use crate::model::selection::{Error as SelectionError, MAX_FUNCTION_QUERY_BYTES};
         use crate::model::task::JobLimit;
@@ -19718,12 +19718,16 @@ mod proptests {
             run::exercise_listing_presentations, run::exercise_private_render_contract,
             run::property_contract_scenario_matrix,
         };
-        use crate::pipeline::{Error, Request, configuration_from, run, run_with_cleanup_and_root};
+        use crate::pipeline::{
+            Error, Request, combined_selection_label, configuration_from, run,
+            run_with_cleanup_and_root,
+        };
         use crate::process::{Cancellation, ProcessExecutor};
         use crate::source::config::Activity;
         use crate::source::index::Index;
         use core::cell::Cell;
         use core::num::NonZeroUsize;
+        use proptest::collection::vec;
         use proptest::prelude::*;
         use std::path::Path;
 
@@ -19746,6 +19750,31 @@ mod proptests {
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
                 verbose: false,
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn preserves_generated_combined_selection_labels(
+                selector in "[a-z]{1,16}",
+                functions in vec("[a-z]{1,8}", 0..4),
+            ) {
+                let mut request = request(functions.clone());
+                request.mode = Workflow::CoverageMutation;
+                request.selector = Some(selector.clone());
+                prop_assert_eq!(combined_selection_label(&request), selector);
+
+                request.selector = None;
+                prop_assert_eq!(
+                    combined_selection_label(&request),
+                    format!("{} function query(s)", functions.len())
+                );
+
+                request.all_functions = true;
+                prop_assert_eq!(
+                    combined_selection_label(&request),
+                    "all current production functions"
+                );
             }
         }
 
