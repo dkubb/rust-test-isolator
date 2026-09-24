@@ -1236,6 +1236,18 @@ mod tests {
         }
     }
 
+    mod test_class {
+        mod module_name {
+            use crate::model::contract::TestClass;
+
+            #[test]
+            fn names_both_class_modules() {
+                assert_eq!(TestClass::Unit.module_name(), "tests");
+                assert_eq!(TestClass::Property.module_name(), "proptests");
+            }
+        }
+    }
+
     mod binary_kind {
         /// The `BinaryKind::name` contract.
         mod name {
@@ -2707,6 +2719,25 @@ mod proptests {
                     ]),
                 ) {
                     prop_assert_eq!(kind.name(), expected);
+                }
+            }
+        }
+    }
+
+    mod test_class {
+        mod module_name {
+            use crate::model::contract::TestClass;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_the_module_for_each_selected_class(
+                    (class, expected) in prop::sample::select(&[
+                        (TestClass::Unit, "tests"),
+                        (TestClass::Property, "proptests"),
+                    ]),
+                ) {
+                    prop_assert_eq!(class.module_name(), expected);
                 }
             }
         }
