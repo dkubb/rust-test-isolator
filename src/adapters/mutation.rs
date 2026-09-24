@@ -4092,6 +4092,68 @@ mod tests {
         }
     }
 
+    mod listing_cancellation {
+        mod partial_eq {
+            mod eq {
+                use super::super::super::cancelled_listing;
+                use crate::adapters::mutation::{ListingCancellationCause, ListingKind};
+
+                #[test]
+                fn preserves_reflexivity() {
+                    let failure = cancelled_listing(ListingCancellationCause::FailFast);
+
+                    assert_eq!(failure, failure.clone());
+                }
+
+                #[test]
+                fn distinguishes_the_listing_phase() {
+                    let failure = cancelled_listing(ListingCancellationCause::FailFast);
+
+                    let mut changed_kind = failure.clone();
+                    changed_kind.kind = ListingKind::Global;
+
+                    assert_ne!(failure, changed_kind);
+                }
+
+                #[test]
+                fn constructs_every_cause() {
+                    let expected = [
+                        ListingCancellationCause::FailFast,
+                        ListingCancellationCause::Interrupt,
+                        ListingCancellationCause::Poisoned,
+                    ];
+
+                    let found = expected
+                        .map(cancelled_listing)
+                        .map(|failure| failure.cause());
+
+                    assert_eq!(found, expected);
+                }
+
+                #[test]
+                fn distinguishes_the_cause() {
+                    let failure = cancelled_listing(ListingCancellationCause::FailFast);
+
+                    let mut changed_cause = failure.clone();
+                    changed_cause.cause = ListingCancellationCause::Interrupt;
+
+                    assert_ne!(failure, changed_cause);
+                }
+
+                #[test]
+                fn distinguishes_shared_evidence_identity() {
+                    let failure = cancelled_listing(ListingCancellationCause::FailFast);
+
+                    let mut changed_evidence = failure.clone();
+                    changed_evidence.evidence =
+                        cancelled_listing(ListingCancellationCause::FailFast).evidence;
+
+                    assert_ne!(failure, changed_evidence);
+                }
+            }
+        }
+    }
+
     pub(in crate::adapters::mutation) mod error_display {
         use super::{Fake, MutationError, attributed, list, retained_observation};
         use crate::adapters::mutation::{
@@ -6347,7 +6409,9 @@ mod tests {
         clippy::panic,
         reason = "the strict cancellation witness must reject every foreign error variant"
     )]
-    fn cancelled_listing(expected: super::ListingCancellationCause) -> super::ListingCancellation {
+    pub(super) fn cancelled_listing(
+        expected: super::ListingCancellationCause,
+    ) -> super::ListingCancellation {
         let cancellation = Cancellation::new();
         match expected {
             super::ListingCancellationCause::FailFast => cancellation.request(),
@@ -14007,6 +14071,74 @@ mod proptests {
                         changed_result.result = completed_parse_failure().result;
 
                         prop_assert_ne!(&failure, &changed_result);
+                    }
+                }
+            }
+        }
+    }
+
+    mod listing_cancellation {
+        mod partial_eq {
+            mod eq {
+                use crate::adapters::mutation::tests::cancelled_listing;
+                use crate::adapters::mutation::{ListingCancellationCause, ListingKind};
+                use proptest::prelude::*;
+                use proptest::sample::select;
+
+                fn causes() -> impl Strategy<Value = ListingCancellationCause> {
+                    select(vec![
+                        ListingCancellationCause::FailFast,
+                        ListingCancellationCause::Interrupt,
+                        ListingCancellationCause::Poisoned,
+                    ])
+                }
+
+                fn other_cause(cause: ListingCancellationCause) -> ListingCancellationCause {
+                    match cause {
+                        ListingCancellationCause::FailFast => ListingCancellationCause::Interrupt,
+                        ListingCancellationCause::Interrupt
+                        | ListingCancellationCause::Poisoned => ListingCancellationCause::FailFast,
+                    }
+                }
+
+                proptest! {
+                    #![proptest_config(ProptestConfig::with_cases(16))]
+
+                    #[test]
+                    fn preserves_reflexivity_for_every_cause(expected in causes()) {
+                        let failure = cancelled_listing(expected);
+
+                        prop_assert_eq!(&failure, &failure.clone());
+                    }
+
+                    #[test]
+                    fn distinguishes_the_phase_for_every_cause(expected in causes()) {
+                        let failure = cancelled_listing(expected);
+
+                        let mut changed_kind = failure.clone();
+                        changed_kind.kind = ListingKind::Global;
+
+                        prop_assert_ne!(&failure, &changed_kind);
+                    }
+
+                    #[test]
+                    fn distinguishes_every_generated_cause(expected in causes()) {
+                        let failure = cancelled_listing(expected);
+
+                        let mut changed_cause = failure.clone();
+                        changed_cause.cause = other_cause(expected);
+
+                        prop_assert_ne!(&failure, &changed_cause);
+                    }
+
+                    #[test]
+                    fn distinguishes_every_generated_evidence_identity(expected in causes()) {
+                        let failure = cancelled_listing(expected);
+
+                        let mut changed_evidence = failure.clone();
+                        changed_evidence.evidence = cancelled_listing(expected).evidence;
+
+                        prop_assert_ne!(&failure, &changed_evidence);
                     }
                 }
             }
