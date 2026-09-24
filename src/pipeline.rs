@@ -16942,6 +16942,65 @@ fn main() {
             fs::remove_dir_all(&root.path).expect("the retained fixture root must be removable");
         }
 
+        /// Exercises failed Mutation rendering and retained cleanup under a run option.
+        #[cfg(unix)]
+        pub(in crate::pipeline) fn property_combined_render_failures(fail_fast: bool) {
+            let mutation_repo = mutation_witness();
+            write(
+                &mutation_repo,
+                &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE),
+            );
+            let surviving = fs::read_to_string(mutation_repo.path().join(".cargo/outcomes.json"))
+                .expect("the caught-mutant fixture must be readable")
+                .replace("\"caught\":1", "\"caught\":0")
+                .replace("\"missed\":0", "\"missed\":1")
+                .replace(
+                    "\"summary\":\"CaughtMutant\"",
+                    "\"summary\":\"MissedMutant\"",
+                );
+            fs::write(mutation_repo.path().join(".cargo/outcomes.json"), surviving)
+                .expect("the surviving-mutant fixture must be writable");
+            let mut mutation_request = combined_request();
+            mutation_request.verbose = true;
+            let mutation_report = run_with(
+                PublicCoverage::default(),
+                &mutation_request,
+                mutation_repo.path(),
+            )
+            .expect("a failed Mutation task must retain a combined report");
+            assert_eq!(
+                mutation_report.status,
+                ExitStatus::Failed(FailureClass::Verification)
+            );
+            assert!(mutation_report.summary.contains("mutation task double"));
+
+            let cleanup_repo = mutation_witness();
+            write(
+                &cleanup_repo,
+                &LIBRARY.replace(ORIGINAL_BODY, CORRECT_CHANGE),
+            );
+            let mut cleanup_request = combined_request();
+            cleanup_request.fail_fast = fail_fast;
+            let cleanup_error = run_with_cleanup(
+                PublicCoverage::default(),
+                &cleanup_request,
+                cleanup_repo.path(),
+                &Cancellation::new(),
+                Box::new(retain_owned_root),
+            )
+            .expect_err("retained cleanup must fail the generated combined run");
+            let cleanup_report = cleanup_error
+                .terminal_report()
+                .expect("retained cleanup must retain terminal evidence");
+            let owned = outcome_root_evidence(&cleanup_repo);
+            assert_eq!(
+                cleanup_report.status,
+                ExitStatus::Failed(FailureClass::Repository)
+            );
+            assert!(cleanup_report.events.contains("\"state\":\"retained\""));
+            fs::remove_dir_all(&owned.path).expect("the retained fixture root must be removable");
+        }
+
         #[cfg(unix)]
         #[test]
         fn interruption_between_phases_prevents_mutation_admission() {
@@ -20039,6 +20098,8 @@ mod proptests {
         #[cfg(unix)]
         use crate::pipeline::tests::run::property_combined_empty_selection;
         #[cfg(unix)]
+        use crate::pipeline::tests::run::property_combined_render_failures;
+        #[cfg(unix)]
         use crate::pipeline::tests::run::{
             exercise_completed_listing_path_refusal, exercise_listing_cancellation_causes,
             exercise_listing_cancellation_path_refusal, exercise_started_listing_cancellation,
@@ -20107,6 +20168,16 @@ mod proptests {
             #[test]
             fn renders_a_generated_empty_combined_run(documentation in "[a-z]{1,16}") {
                 property_combined_empty_selection(&documentation);
+            }
+        }
+
+        #[cfg(unix)]
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(1))]
+
+            #[test]
+            fn renders_generated_combined_failures(fail_fast in any::<bool>()) {
+                property_combined_render_failures(fail_fast);
             }
         }
 
