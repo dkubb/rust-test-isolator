@@ -1856,13 +1856,7 @@ impl ModeAttempt {
     #[inline]
     #[must_use]
     fn passed(&self) -> bool {
-        self.failure.is_none()
-            && matches!(
-                self.summary.summary().verdict(),
-                task::AggregateVerdict::Passed
-                    | task::AggregateVerdict::EmptySelection
-                    | task::AggregateVerdict::NotApplicable
-            )
+        self.failure.is_none() && self.summary.summary().verdict() != task::AggregateVerdict::Failed
     }
 }
 
@@ -12460,7 +12454,7 @@ fn main() {
     pub(super) mod from_dispatch {
         use super::super::{
             CoverageDispatch, DispatchAttempt, Error, ModeAttempt, ModeDispatch, ModeSummary,
-            MutationDispatch, Report, mutation_mode_summary, summarize_mutation,
+            MutationDispatch, PrimaryFailure, Report, mutation_mode_summary, summarize_mutation,
         };
         use super::coverage_dispatch::versions;
         use super::verified_coverage::{
@@ -12472,7 +12466,8 @@ fn main() {
         use crate::failure::ExitStatus;
         use crate::model::repository::{AbsolutePath, RepositorySnapshot};
         use crate::model::task::{
-            self, CoverageClaim, JobLimit, Observation, Task, TaskOutcome, TerminalState, Withheld,
+            self, CoverageClaim, JobLimit, Observation, Task, TaskFailure, TaskOutcome,
+            TerminalState, Withheld,
         };
         use crate::plan::{self, plan_coverage, plan_default};
         use core::num::NonZeroUsize;
@@ -12564,6 +12559,76 @@ fn main() {
                 assert_eq!(test.into_render_parts().0.mode(), Mode::Test);
                 assert_eq!(refused.into_render_parts().0.mode(), Mode::Test);
             });
+        }
+
+        /// A successful empty selection and an execution refusal cannot share a verdict.
+        pub(in crate::pipeline) fn exercise_mode_attempt_passed(detail: &str) {
+            with_tasks(|test, _coverage, snapshot| {
+                let completed = ModeSummary::new(
+                    snapshot.clone(),
+                    ModeDispatch::Test(vec![TaskOutcome {
+                        task: test.clone(),
+                        state: TerminalState::Passed {
+                            observation: Observation::blank(),
+                        },
+                    }]),
+                )
+                .expect("a completed test dispatch must summarize");
+                assert_eq!(
+                    completed.summary().verdict(),
+                    task::AggregateVerdict::Passed
+                );
+                assert!(
+                    ModeAttempt {
+                        summary: completed,
+                        failure: None,
+                    }
+                    .passed()
+                );
+
+                let failed_summary = ModeSummary::new(
+                    snapshot.clone(),
+                    ModeDispatch::Test(vec![TaskOutcome {
+                        task: test,
+                        state: TerminalState::Failed {
+                            observation: Observation::blank(),
+                            failure: TaskFailure::ZeroTestsSelected,
+                        },
+                    }]),
+                )
+                .expect("a failed test dispatch must summarize");
+                assert!(
+                    !ModeAttempt {
+                        summary: failed_summary,
+                        failure: None,
+                    }
+                    .passed()
+                );
+
+                let summary = ModeSummary::new(snapshot, ModeDispatch::Test(Vec::new()))
+                    .expect("an empty test dispatch must summarize");
+                let successful = ModeAttempt {
+                    summary,
+                    failure: None,
+                };
+                assert!(successful.passed());
+
+                let failed = ModeAttempt {
+                    summary: successful.summary,
+                    failure: Some(
+                        PrimaryFailure::from_error(Error::Tooling {
+                            detail: detail.to_owned(),
+                        })
+                        .expect("a tooling refusal must be a primary failure"),
+                    ),
+                };
+                assert!(!failed.passed());
+            });
+        }
+
+        #[test]
+        fn mode_attempt_passed_requires_no_primary_failure() {
+            exercise_mode_attempt_passed("injected refusal");
         }
 
         #[test]
@@ -14759,6 +14824,7 @@ fn main() {
         use super::coverage_tool_versions::{
             exercise_combined_probe, exercise_coverage_probe_outcomes,
         };
+        use super::from_dispatch::exercise_mode_attempt_passed;
         use super::{
             BROKEN_CHANGE, CDYLIB_MANIFEST, CFG_TWIN_PRIVATE_LIBRARY, COLLIDING_BODY,
             COLLIDING_CHANGE, COLLIDING_LIBRARY, CORRECT_CHANGE, FEATURE_LIBRARY, FEATURE_MANIFEST,
@@ -16660,6 +16726,11 @@ fn main() {
                 assert_eq!(converted.class(), FailureClass::Tooling);
                 assert!(converted.to_string().contains("probe refused"));
             }
+        }
+
+        #[test]
+        fn mode_attempt_passed_distinguishes_a_primary_failure() {
+            exercise_mode_attempt_passed("selected unit refusal");
         }
 
         #[test]
@@ -19732,15 +19803,19 @@ mod proptests {
     }
 
     mod from_dispatch {
-        use crate::pipeline::tests::from_dispatch::exercise;
+        use crate::pipeline::tests::from_dispatch::{exercise, exercise_mode_attempt_passed};
         use proptest::prelude::*;
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(1))]
 
             #[test]
-            fn composes_every_dispatch_shape_for_every_generated_rotation(_rotate in any::<bool>()) {
+            fn composes_every_dispatch_shape_for_every_generated_rotation(
+                _rotate in any::<bool>(),
+                detail in "[a-z]{1,8}",
+            ) {
                 exercise();
+                exercise_mode_attempt_passed(&detail);
             }
         }
     }
@@ -19855,6 +19930,7 @@ mod proptests {
         };
         use crate::pipeline::tests::{
             coverage_tool_versions::{exercise_combined_probe, exercise_coverage_probe_outcomes},
+            from_dispatch::exercise_mode_attempt_passed,
             property_function_runs, property_run, property_selection_runs,
             run::exercise_listing_presentations,
             run::exercise_private_render_contract,
@@ -19893,6 +19969,15 @@ mod proptests {
                 jobs: JobLimit::new(NonZeroUsize::MIN).expect("one job must be valid"),
                 fail_fast: false,
                 verbose: false,
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(1))]
+
+            #[test]
+            fn mode_attempt_passed_preserves_generated_refusals(detail in "[a-z]{1,12}") {
+                exercise_mode_attempt_passed(&detail);
             }
         }
 
