@@ -2431,6 +2431,24 @@ mod tests {
 
     /// The `ContractSet` contracts added after construction.
     mod contract_set {
+        mod target {
+            use super::super::{key, prefix, test};
+            use crate::model::contract::{ContractSet, Unit};
+
+            #[test]
+            fn returns_the_owned_target_independently_of_its_contract_name() {
+                let target = key("model", "helper");
+                let set = ContractSet::new(
+                    target.clone(),
+                    prefix::<Unit>("model", "verify"),
+                    vec![test("model::tests::verify::works")],
+                )
+                .expect("the scoped contract set must build");
+
+                assert_eq!(set.target(), &target);
+            }
+        }
+
         mod scope {
             use super::super::{key, prefix, test};
             use crate::model::contract::{ContractSet, Unit};
@@ -3513,6 +3531,56 @@ mod proptests {
     }
 
     mod contract_set {
+        mod target {
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
+                TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+                TargetName,
+            };
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn retains_generated_targets_independently_of_the_contract(
+                    name in "[a-z]{1,8}",
+                ) {
+                    let cargo_target = CargoTarget {
+                        package: PackageName::parse("witness").expect("package must parse"),
+                        name: TargetName::parse("witness").expect("target must parse"),
+                        kind: TargetKind::Library,
+                    };
+                    let target = FunctionKey {
+                        target: cargo_target.clone(),
+                        module_path: ModulePath::default(),
+                        owner: Owner::Free,
+                        name: Identifier::parse(&name).expect("function must parse"),
+                    };
+                    let prefix = ContractPrefix::<Unit>::new(
+                        ModulePath::default(),
+                        Identifier::parse("verify").expect("contract must parse"),
+                    );
+                    let test = TestId {
+                        binary: TestBinaryId {
+                            package: cargo_target.package,
+                            target: cargo_target.name,
+                            kind: BinaryKind::Library,
+                            runner_id: RunnerBinaryId::parse("witness")
+                                .expect("runner ID must parse"),
+                        },
+                        name: TestName::parse("tests::verify::works")
+                            .expect("test name must parse"),
+                    };
+                    let set = ContractSet::new(target.clone(), prefix, vec![test])
+                        .expect("generated scoped set must build");
+
+                    prop_assert_eq!(set.target(), &target);
+                }
+            }
+        }
+
         mod scope {
             use crate::model::contract::{
                 BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
