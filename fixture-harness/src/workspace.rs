@@ -362,6 +362,17 @@ mod tests {
     }
 
     pub(super) mod workspace {
+        mod manifest_path {
+            use super::super::Workspace;
+
+            #[test]
+            fn points_to_the_manifest_in_the_owned_root() {
+                let fixture = Workspace::materialize().expect("the workspace must materialize");
+                assert_eq!(fixture.manifest_path(), fixture.path().join("Cargo.toml"));
+                assert!(fixture.manifest_path().is_file());
+            }
+        }
+
         mod path {
             use super::super::Workspace;
 
@@ -496,6 +507,25 @@ mod tests {
 )]
 mod proptests {
     mod workspace {
+        mod manifest_path {
+            use crate::workspace::Workspace;
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn points_to_the_generated_manifest(prefix in "[a-z]{1,8}") {
+                    let fixture = Workspace::materialize_files(
+                        &prefix,
+                        &[("Cargo.toml", "[workspace]\n")],
+                    ).expect("the generated workspace must materialize");
+                    prop_assert_eq!(fixture.manifest_path(), fixture.path().join("Cargo.toml"));
+                    prop_assert!(fixture.manifest_path().is_file());
+                }
+            }
+        }
+
         mod path {
             use crate::workspace::Workspace;
             use proptest::prelude::*;
