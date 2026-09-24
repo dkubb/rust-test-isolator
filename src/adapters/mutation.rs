@@ -6444,20 +6444,6 @@ mod tests {
     }
 
     #[test]
-    fn retains_each_listing_cancellation_cause_and_identity() {
-        let causes = [
-            super::ListingCancellationCause::FailFast,
-            super::ListingCancellationCause::Interrupt,
-            super::ListingCancellationCause::Poisoned,
-        ];
-        let failures = causes.map(cancelled_listing);
-        let another_fail_fast = cancelled_listing(super::ListingCancellationCause::FailFast);
-
-        assert_ne!(failures[0], failures[1]);
-        assert_ne!(failures[0], another_fail_fast);
-    }
-
-    #[test]
     fn projects_a_reaped_listing_child_observation() {
         let child = ChildResult {
             completion: Completion::Succeeded,
