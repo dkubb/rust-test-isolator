@@ -321,6 +321,29 @@ mod tests {
     use std::fs;
 
     mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::workspace::Error;
+                    use std::io;
+
+                    #[test]
+                    fn renders_the_underlying_filesystem_failure() {
+                        let failure = Error::Io {
+                            source: io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "fixture is read-only",
+                            ),
+                        };
+                        assert_eq!(
+                            failure.to_string(),
+                            "fixture workspace filesystem operation failed: fixture is read-only"
+                        );
+                    }
+                }
+            }
+        }
+
         mod error {
             mod error {
                 mod source {
@@ -636,6 +659,29 @@ mod tests {
 )]
 mod proptests {
     mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::workspace::Error;
+                    use proptest::prelude::*;
+                    use std::io;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_filesystem_failures(detail in "[a-z]{0,16}") {
+                            let failure = Error::Io {
+                                source: io::Error::new(io::ErrorKind::NotFound, detail.clone()),
+                            };
+                            prop_assert_eq!(
+                                failure.to_string(),
+                                format!("fixture workspace filesystem operation failed: {detail}")
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         mod error {
             mod error {
                 mod source {
