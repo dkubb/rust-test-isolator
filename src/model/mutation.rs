@@ -121,3 +121,70 @@ impl MutationCandidate {
             && self.function_span == location
     }
 }
+
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "the fixture must fail loudly if its valid source identity stops parsing"
+)]
+mod fixture {
+    use super::MutationCandidate;
+    use crate::model::function::{Identifier, PackageName};
+    use crate::model::repository::RepositoryPath;
+    use crate::model::task::{SourceLocation, SourcePosition};
+
+    pub(super) fn candidate(name: &str) -> MutationCandidate {
+        let function_start = SourcePosition::new(1, 1).expect("function start must build");
+        let function_end = SourcePosition::new(8, 1).expect("function end must build");
+        let mutation_start = SourcePosition::new(4, 5).expect("mutation start must build");
+        let mutation_end = SourcePosition::new(4, 6).expect("mutation end must build");
+        MutationCandidate::new(
+            RepositoryPath::parse("src/lib.rs").expect("candidate path must parse"),
+            Identifier::parse("double").expect("candidate function must parse"),
+            SourceLocation::new(function_start, function_end)
+                .expect("function location must build"),
+            "FnValue".to_owned(),
+            SourceLocation::new(mutation_start, mutation_end)
+                .expect("mutation location must build"),
+            name.to_owned(),
+            PackageName::parse("rust-test-isolator").expect("candidate package must parse"),
+            "0".to_owned(),
+            "-> u64".to_owned(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    mod mutation_candidate {
+        mod name {
+            use crate::model::mutation::fixture::candidate;
+
+            #[test]
+            fn returns_the_exact_checked_selector_name() {
+                let first = candidate("src/lib.rs:4: replace double with 0");
+                let second = candidate("src/lib.rs:4: replace double with 1");
+                assert_eq!(first.name(), "src/lib.rs:4: replace double with 0");
+                assert_eq!(second.name(), "src/lib.rs:4: replace double with 1");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod proptests {
+    mod mutation_candidate {
+        mod name {
+            use crate::model::mutation::fixture::candidate;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_checked_names(name in "[a-z0-9 :./-]{0,32}") {
+                    let mutation = candidate(&name);
+                    prop_assert_eq!(mutation.name(), name);
+                }
+            }
+        }
+    }
+}
