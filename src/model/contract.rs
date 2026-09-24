@@ -1331,22 +1331,21 @@ mod tests {
         }
     }
 
-    /// The `ContractPrefix::contract` contract.
-    mod contract_prefix_contract {
-        use super::prefix;
-        use crate::model::contract::Unit;
-
-        #[test]
-        fn reports_the_public_contract_name() {
-            assert_eq!(
-                prefix::<Unit>("model", "try_new").contract().text(),
-                "try_new"
-            );
-        }
-    }
-
     /// Owner-qualified `ContractPrefix` contracts.
     mod contract_prefix {
+        mod contract {
+            use super::super::prefix;
+            use crate::model::contract::Unit;
+
+            #[test]
+            fn reports_the_public_contract_name() {
+                assert_eq!(
+                    prefix::<Unit>("model", "try_new").contract().text(),
+                    "try_new"
+                );
+            }
+        }
+
         mod class {
             use super::super::prefix;
             use crate::model::contract::{Property, TestClass, Unit};
@@ -2650,6 +2649,27 @@ mod proptests {
 
     /// Properties of `ContractPrefix::for_function`.
     mod contract_prefix {
+        mod contract {
+            use crate::model::contract::{ContractPrefix, Property, Unit};
+            use crate::model::function::{Identifier, ModulePath};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_contract_names(
+                    module_name in "[a-z]{1,8}",
+                    function_name in "[a-z]{1,12}",
+                ) {
+                    let module = ModulePath::parse(&module_name).expect("module must parse");
+                    let function = Identifier::parse(&function_name).expect("function must parse");
+                    let unit = ContractPrefix::<Unit>::new(module.clone(), function.clone());
+                    let property = ContractPrefix::<Property>::new(module, function.clone());
+                    prop_assert_eq!(unit.contract(), &function);
+                    prop_assert_eq!(property.contract(), &function);
+                }
+            }
+        }
+
         mod class {
             use crate::model::contract::{ContractPrefix, Property, TestClass, Unit};
             use crate::model::function::{Identifier, ModulePath};
