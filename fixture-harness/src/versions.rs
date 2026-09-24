@@ -342,6 +342,16 @@ mod tests {
         use super::{NEXTEST_VERSION, RUSTC_NIGHTLY_VERSION, parse_first_line};
 
         #[test]
+        fn parses_a_version_without_build_metadata() {
+            let report = parse_first_line("cargo 1.98.1")
+                .expect("a tool and version must form a complete report");
+
+            assert_eq!(report.tool, "cargo");
+            assert_eq!(report.version, "1.98.1");
+            assert_eq!(report.build, None);
+        }
+
+        #[test]
         fn parses_a_multi_line_output_from_its_first_line() {
             let report = parse_first_line(NEXTEST_VERSION).expect("the capture must parse");
             assert_eq!(report.tool, "cargo-nextest");
@@ -451,7 +461,7 @@ mod tests {
 mod proptests {
     use super::parse_first_line;
 
-    mod parse_first_line_properties {
+    mod parse_first_line {
         use super::parse_first_line;
 
         #[test]
