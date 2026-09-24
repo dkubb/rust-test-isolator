@@ -1311,6 +1311,20 @@ mod tests {
         }
     }
 
+    mod runner_binary_id {
+        mod text {
+            use crate::model::contract::RunnerBinaryId;
+
+            #[test]
+            fn returns_the_exact_runner_owned_spelling() {
+                let spelling = "package::target/path-01_A";
+                let id = RunnerBinaryId::parse(spelling).expect("runner ID must parse");
+
+                assert_eq!(id.text(), spelling);
+            }
+        }
+    }
+
     /// The `TestName` rendering contract.
     mod test_name_display {
         use super::{RefusingWriter, test_name};
@@ -2692,6 +2706,22 @@ mod proptests {
                     ]),
                 ) {
                     prop_assert_eq!(kind.name(), expected);
+                }
+            }
+        }
+    }
+
+    mod runner_binary_id {
+        mod text {
+            use crate::model::contract::RunnerBinaryId;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_runner_spellings(spelling in "[A-Za-z0-9_:/-]{1,32}") {
+                    let id = RunnerBinaryId::parse(&spelling).expect("runner ID must parse");
+
+                    prop_assert_eq!(id.text(), spelling);
                 }
             }
         }
