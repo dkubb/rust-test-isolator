@@ -7113,11 +7113,12 @@ mod tests {
                     SchemaVersion::V11,
                     SchemaVersion::V12,
                     SchemaVersion::V13,
+                    SchemaVersion::V14,
                 ];
 
                 let numbers = versions.map(SchemaVersion::number);
 
-                assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+                assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
             }
         }
     }
