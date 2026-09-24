@@ -173,11 +173,51 @@ mod fixture {
         candidate.genre = genre.to_owned();
         candidate
     }
+
+    pub(super) fn candidate_with_attribution(
+        package: PackageName,
+        file: RepositoryPath,
+        function: Identifier,
+        function_span: SourceLocation,
+    ) -> MutationCandidate {
+        let mut candidate = candidate("replace double");
+        candidate.package = package;
+        candidate.file = file;
+        candidate.function = function;
+        candidate.function_span = function_span;
+        candidate
+    }
 }
 
 #[cfg(test)]
 mod tests {
     mod mutation_candidate {
+        mod attribution {
+            use crate::model::function::{Identifier, PackageName};
+            use crate::model::mutation::fixture::candidate_with_attribution;
+            use crate::model::repository::RepositoryPath;
+            use crate::model::task::{SourceLocation, SourcePosition};
+
+            #[test]
+            #[expect(clippy::expect_used, reason = "the fixture fields are valid")]
+            fn returns_the_owning_identity_and_full_function_span() {
+                let package = PackageName::parse("example-core").expect("package must parse");
+                let file = RepositoryPath::parse("src/example.rs").expect("path must parse");
+                let function = Identifier::parse("calculate").expect("function must parse");
+                let start = SourcePosition::new(2, 1).expect("start must build");
+                let end = SourcePosition::new(9, 1).expect("end must build");
+                let span = SourceLocation::new(start, end).expect("span must build");
+                let mutation = candidate_with_attribution(
+                    package.clone(),
+                    file.clone(),
+                    function.clone(),
+                    span,
+                );
+                assert_eq!(mutation.attribution(), (&package, &file, &function, span));
+                assert_ne!(mutation.attribution().3, mutation.mutation_span());
+            }
+        }
+
         mod evidence {
             use crate::model::mutation::fixture::candidate_with_evidence;
 
@@ -224,6 +264,43 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     mod mutation_candidate {
+        mod attribution {
+            use crate::model::function::{Identifier, PackageName};
+            use crate::model::mutation::fixture::candidate_with_attribution;
+            use crate::model::repository::RepositoryPath;
+            use crate::model::task::{SourceLocation, SourcePosition};
+            use proptest::prelude::*;
+
+            const FIRST_LINE: u64 = 1;
+            const LAST_LINE: u64 = 9;
+
+            proptest! {
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated identity fields are valid")]
+                fn preserves_generated_attribution(
+                    package_name in "[a-z]{1,12}",
+                    file_stem in "[a-z]{1,12}",
+                    function_name in "[a-z]{1,12}",
+                    line in FIRST_LINE..LAST_LINE,
+                ) {
+                    let package = PackageName::parse(&package_name).expect("package must parse");
+                    let file = RepositoryPath::parse(&format!("src/{file_stem}.rs"))
+                        .expect("path must parse");
+                    let function = Identifier::parse(&function_name).expect("function must parse");
+                    let start = SourcePosition::new(line, 1).expect("start must build");
+                    let end = SourcePosition::new(9, 1).expect("end must build");
+                    let span = SourceLocation::new(start, end).expect("span must build");
+                    let mutation = candidate_with_attribution(
+                        package.clone(),
+                        file.clone(),
+                        function.clone(),
+                        span,
+                    );
+                    prop_assert_eq!(mutation.attribution(), (&package, &file, &function, span));
+                }
+            }
+        }
+
         mod evidence {
             use crate::model::mutation::fixture::candidate_with_evidence;
             use proptest::prelude::*;
