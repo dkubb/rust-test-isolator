@@ -312,9 +312,40 @@ pub fn owned_dir(prefix: &str) -> Result<TempDir, Error> {
     clippy::inline_modules,
     reason = "unit tests live inline with the code under test"
 )]
+#[expect(
+    clippy::module_inception,
+    reason = "RTI's Error trait contract repeats the trait and type names"
+)]
 mod tests {
     use super::{FILES, MEMBER_FILES, REMOVED_VARIABLES, Workspace, owned_dir};
     use std::fs;
+
+    mod error {
+        mod error {
+            mod error {
+                mod source {
+                    use crate::workspace::Error;
+                    use core::error::Error as _;
+                    use std::io;
+
+                    #[test]
+                    fn exposes_the_underlying_filesystem_error() {
+                        let failure = Error::Io {
+                            source: io::Error::new(io::ErrorKind::NotFound, "missing fixture"),
+                        };
+                        let source = failure
+                            .source()
+                            .expect("the filesystem error must be exposed");
+                        let io_error = source
+                            .downcast_ref::<io::Error>()
+                            .expect("the source must retain its concrete error type");
+                        assert_eq!(io_error.kind(), io::ErrorKind::NotFound);
+                        assert_eq!(io_error.to_string(), "missing fixture");
+                    }
+                }
+            }
+        }
+    }
 
     mod files {
         use super::FILES;
@@ -599,7 +630,46 @@ mod tests {
     clippy::inline_modules,
     reason = "property tests live inline with the code under test"
 )]
+#[expect(
+    clippy::module_inception,
+    reason = "RTI's Error trait contract repeats the trait and type names"
+)]
 mod proptests {
+    mod error {
+        mod error {
+            mod error {
+                mod source {
+                    use crate::workspace::Error;
+                    use core::error::Error as _;
+                    use proptest::prelude::*;
+                    use std::io;
+
+                    proptest! {
+                        #[test]
+                        fn preserves_generated_io_error_sources(
+                            detail in "[a-z]{0,16}",
+                            missing in any::<bool>(),
+                        ) {
+                            let kind = if missing {
+                                io::ErrorKind::NotFound
+                            } else {
+                                io::ErrorKind::PermissionDenied
+                            };
+                            let failure = Error::Io {
+                                source: io::Error::new(kind, detail.clone()),
+                            };
+                            let source = failure.source().expect("the source must exist");
+                            let io_error = source.downcast_ref::<io::Error>()
+                                .expect("the source must remain an I/O error");
+                            prop_assert_eq!(io_error.kind(), kind);
+                            prop_assert_eq!(io_error.to_string(), detail);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     mod owned_dir {
         use crate::workspace::owned_dir;
         use proptest::prelude::*;
