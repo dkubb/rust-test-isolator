@@ -5502,6 +5502,55 @@ mod tests {
     #[cfg(unix)]
     mod process_artifact_executor {
         mod listing_executor {
+            mod listing_request {
+                use crate::adapters::mutation::ListingExecutor as _;
+                use crate::adapters::mutation::tests::artifact_executor;
+                use crate::model::repository::RepositoryPath;
+                use crate::process::{ChildRequest, StdoutCapture};
+                use core::num::NonZeroU64;
+                use std::path::PathBuf;
+
+                #[test]
+                fn binds_the_child_to_the_executor_environment_and_root() {
+                    let (directory, executor) = artifact_executor(16);
+                    let relative = RepositoryPath::parse("listing.json")
+                        .expect("the artifact path must parse");
+                    let child = ChildRequest {
+                        program: "cargo".to_owned(),
+                        arguments: vec!["mutants".to_owned()],
+                        directory: PathBuf::from("/workspace"),
+                        environment: vec![("FOREIGN".to_owned(), "value".to_owned())],
+                        stdout_capture: StdoutCapture::Diagnostic,
+                    };
+                    let limit = NonZeroU64::new(8).expect("8 is non-zero");
+
+                    let request = executor.listing_request(child.clone(), relative.clone(), limit);
+
+                    let mut expected_child = child;
+                    expected_child.environment = vec![
+                        (
+                            "CARGO_TARGET_DIR".to_owned(),
+                            directory
+                                .path()
+                                .join("target")
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
+                        (
+                            "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
+                            directory
+                                .path()
+                                .join("Cargo.lock")
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
+                    ];
+                    let expected = executor.request(expected_child, relative, limit);
+
+                    assert_eq!(request, expected);
+                }
+            }
+
             mod listing_aggregate_limit {
                 use crate::adapters::mutation::ListingExecutor as _;
                 use crate::adapters::mutation::tests::artifact_executor;
@@ -13827,6 +13876,68 @@ mod proptests {
     #[cfg(unix)]
     mod process_artifact_executor {
         mod listing_executor {
+            #[expect(
+                clippy::expect_used,
+                reason = "generated paths and positive limits are valid by construction"
+            )]
+            mod listing_request {
+                use crate::adapters::mutation::ListingExecutor as _;
+                use crate::adapters::mutation::tests::artifact_executor;
+                use crate::model::repository::RepositoryPath;
+                use crate::process::{ChildRequest, StdoutCapture};
+                use core::num::NonZeroU64;
+                use proptest::prelude::*;
+                use std::path::PathBuf;
+
+                fn positive_limits() -> impl Strategy<Value = u64> {
+                    prop_oneof![Just(1), Just(u64::MAX), 1..=u64::MAX]
+                }
+
+                proptest! {
+                    #[test]
+                    fn binds_every_generated_request_to_the_executor(
+                        leaf in "[a-z][a-z0-9]{0,8}\\.json",
+                        limit in positive_limits(),
+                        foreign_name in "[A-Z]{1,8}",
+                        foreign_value in "[a-z]{0,8}",
+                    ) {
+                        let (directory, executor) = artifact_executor(u64::MAX);
+                        let relative = RepositoryPath::parse(&leaf)
+                            .expect("the artifact path must parse");
+                        let child = ChildRequest {
+                            program: "cargo".to_owned(),
+                            arguments: vec!["mutants".to_owned()],
+                            directory: PathBuf::from("/workspace"),
+                            environment: vec![(foreign_name, foreign_value)],
+                            stdout_capture: StdoutCapture::Diagnostic,
+                        };
+                        let local_limit = NonZeroU64::new(limit)
+                            .expect("the generated limit must be non-zero");
+
+                        let request = executor.listing_request(
+                            child.clone(),
+                            relative.clone(),
+                            local_limit,
+                        );
+
+                        let mut expected_child = child;
+                        expected_child.environment = vec![
+                            (
+                                "CARGO_TARGET_DIR".to_owned(),
+                                directory.path().join("target").to_string_lossy().into_owned(),
+                            ),
+                            (
+                                "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
+                                directory.path().join("Cargo.lock").to_string_lossy().into_owned(),
+                            ),
+                        ];
+                        let expected = executor.request(expected_child, relative, local_limit);
+
+                        prop_assert_eq!(request, expected);
+                    }
+                }
+            }
+
             #[expect(
                 clippy::expect_used,
                 reason = "generated positive limits are valid by construction"
