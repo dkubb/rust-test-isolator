@@ -14771,11 +14771,11 @@ fn main() {
         use crate::model::selection::{Error as SelectionError, MAX_FUNCTION_QUERY_BYTES};
         use crate::model::task::{Capture, JobLimit, Observation};
         use crate::pipeline::{
-            Error, PrePlanCancellationCause, PrimaryFailureKind, Report, Request,
-            cargo_configuration_inputs, configuration_from, finalize_owned_result,
-            listing_presentation, owned_root, prepare_cargo_lockfile, prepared_run_inputs,
-            run_cancellable, run_with, run_with_cancellation, run_with_cleanup,
-            run_with_cleanup_and_root,
+            Error, PrePlanCancellationCause, PrimaryFailureKind, Report, Request, RunFailure,
+            before_report_preflight, cargo_configuration_inputs, configuration_from,
+            finalize_owned_result, listing_presentation, owned_root, prepare_cargo_lockfile,
+            prepared_run_inputs, run_cancellable, run_with, run_with_cancellation,
+            run_with_cleanup, run_with_cleanup_and_root,
         };
         use crate::process::{
             CancellableChildExecution, Cancellation, ChildRequest, ChildResult, Completion,
@@ -16601,6 +16601,25 @@ fn main() {
         #[test]
         fn coverage_preflight_retains_each_probe_refusal() {
             exercise_coverage_probe_outcomes("/workspace");
+        }
+
+        #[test]
+        fn run_failure_primary_preserves_both_refusal_origins() {
+            for source_proven in [false, true] {
+                let primary = Error::Tooling {
+                    detail: "probe refused".to_owned(),
+                };
+                let failure = if source_proven {
+                    before_report_preflight(primary)
+                } else {
+                    RunFailure::Ordinary(primary)
+                };
+
+                assert!(matches!(
+                    failure.primary(),
+                    Error::Tooling { detail } if detail == "probe refused"
+                ));
+            }
         }
 
         #[test]
@@ -19802,8 +19821,8 @@ mod proptests {
             run::property_contract_scenario_matrix,
         };
         use crate::pipeline::{
-            Error, Request, combined_selection_label, configuration_from, run,
-            run_with_cleanup_and_root,
+            Error, Request, RunFailure, before_report_preflight, combined_selection_label,
+            configuration_from, run, run_with_cleanup_and_root,
         };
         use crate::process::{Cancellation, ProcessExecutor};
         use crate::source::config::Activity;
@@ -19871,6 +19890,22 @@ mod proptests {
             #[test]
             fn preserves_each_generated_coverage_probe_refusal(directory in "[a-z]{1,12}") {
                 exercise_coverage_probe_outcomes(&format!("/workspace/{directory}"));
+            }
+
+            #[test]
+            fn run_failure_primary_preserves_generated_refusal_details(detail in "[a-z]{1,12}") {
+                for source_proven in [false, true] {
+                    let primary = Error::Tooling { detail: detail.clone() };
+                    let failure = if source_proven {
+                        before_report_preflight(primary)
+                    } else {
+                        RunFailure::Ordinary(primary)
+                    };
+                    prop_assert!(matches!(
+                        failure.primary(),
+                        Error::Tooling { detail: found } if found == &detail
+                    ), "the refusal must retain its generated detail");
+                }
             }
         }
 
