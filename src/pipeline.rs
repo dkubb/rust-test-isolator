@@ -19854,14 +19854,15 @@ mod proptests {
             run::property_contract_scenario_matrix,
         };
         use crate::pipeline::{
-            Error, Request, RunFailure, before_report_preflight, combined_selection_label,
-            configuration_from, run, run_with_cleanup_and_root,
+            Error, MutationSkip, Request, RunFailure, before_report_preflight,
+            combined_selection_label, configuration_from, run, run_with_cleanup_and_root,
         };
         use crate::process::{Cancellation, ProcessExecutor};
         use crate::source::config::Activity;
         use crate::source::index::Index;
         use core::cell::Cell;
         use core::num::NonZeroUsize;
+        use core::ops::Range;
         use proptest::collection::vec;
         use proptest::prelude::*;
         use std::path::Path;
@@ -19966,6 +19967,23 @@ mod proptests {
 
                     prop_assert_eq!(converted.class(), FailureClass::Tooling);
                     prop_assert!(converted.to_string().contains(&detail));
+                }
+            }
+
+            #[test]
+            fn mutation_skip_names_every_generated_order(
+                rotate in Range::<usize> { start: 0, end: 4 }
+            ) {
+                let mut cases = [
+                    (MutationSkip::CoverageFailed, "coverage_failed"),
+                    (MutationSkip::Interrupted, "interrupted"),
+                    (MutationSkip::InputDrift, "input_drift"),
+                    (MutationSkip::SetupRefused, "mutation_refused"),
+                ];
+                cases.rotate_left(rotate);
+
+                for (reason, expected) in cases {
+                    prop_assert_eq!(reason.name(), expected);
                 }
             }
         }
