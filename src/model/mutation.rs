@@ -129,7 +129,10 @@ impl MutationCandidate {
 )]
 mod fixture {
     use super::MutationCandidate;
-    use crate::model::function::{Identifier, PackageName};
+    use crate::model::function::{
+        CargoTarget, CfgActivity, ExplicitInputs, FunctionId, FunctionKey, Identifier, ModulePath,
+        Owner, PackageName, SourceRange, TargetFunction, TargetKind, TargetName, Visibility,
+    };
     use crate::model::repository::RepositoryPath;
     use crate::model::task::{SourceLocation, SourcePosition};
 
@@ -187,11 +190,63 @@ mod fixture {
         candidate.function_span = function_span;
         candidate
     }
+
+    pub(super) fn target(package: &str, file: &str, function: &str) -> TargetFunction {
+        let key = FunctionKey {
+            target: CargoTarget {
+                package: PackageName::parse(package).expect("package must parse"),
+                name: TargetName::parse("example").expect("target name must parse"),
+                kind: TargetKind::Library,
+            },
+            module_path: ModulePath::default(),
+            owner: Owner::Free,
+            name: Identifier::parse(function).expect("function must parse"),
+        };
+        let id = FunctionId {
+            key,
+            file: RepositoryPath::parse(file).expect("path must parse"),
+            span: SourceRange::new(0, 32).expect("source range must build"),
+        };
+        TargetFunction::new(
+            id,
+            Visibility::PublicContract,
+            ExplicitInputs::Present,
+            &CfgActivity::Active,
+        )
+        .expect("active function must be a target")
+    }
 }
 
 #[cfg(test)]
 mod tests {
     mod mutation_candidate {
+        mod matches {
+            use crate::model::mutation::fixture::{candidate, target};
+            use crate::model::task::{SourceLocation, SourcePosition};
+
+            #[test]
+            #[expect(clippy::expect_used, reason = "the differing span is valid")]
+            fn requires_every_structured_attribution_field_to_match() {
+                let candidate = candidate("replace double");
+                let location = candidate.attribution().3;
+                let same = target("rust-test-isolator", "src/lib.rs", "double");
+                assert!(candidate.matches(&same, location));
+                assert!(!candidate.matches(&target("other", "src/lib.rs", "double"), location));
+                assert!(!candidate.matches(
+                    &target("rust-test-isolator", "src/other.rs", "double"),
+                    location,
+                ));
+                assert!(!candidate.matches(
+                    &target("rust-test-isolator", "src/lib.rs", "other"),
+                    location,
+                ));
+                let start = SourcePosition::new(2, 1).expect("start must build");
+                let end = SourcePosition::new(9, 1).expect("end must build");
+                let different = SourceLocation::new(start, end).expect("span must build");
+                assert!(!candidate.matches(&same, different));
+            }
+        }
+
         mod new {
             use crate::model::function::{Identifier, PackageName};
             use crate::model::mutation::MutationCandidate;
@@ -305,6 +360,49 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     mod mutation_candidate {
+        mod matches {
+            use crate::model::function::{Identifier, PackageName};
+            use crate::model::mutation::fixture::{candidate, candidate_with_attribution, target};
+            use crate::model::repository::RepositoryPath;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated identity fields are valid")]
+                fn accepts_only_the_generated_identity(
+                    package_name in "[a-z]{1,8}",
+                    file_stem in "[a-z]{1,8}",
+                    function_name in "[a-z]{1,8}",
+                ) {
+                    let file_name = format!("src/{file_stem}.rs");
+                    let location = candidate("baseline").attribution().3;
+                    let mutation = candidate_with_attribution(
+                        PackageName::parse(&package_name).expect("package must parse"),
+                        RepositoryPath::parse(&file_name).expect("path must parse"),
+                        Identifier::parse(&function_name).expect("function must parse"),
+                        location,
+                    );
+                    let same = target(&package_name, &file_name, &function_name);
+                    let other_package = format!("{package_name}x");
+                    let other_file = format!("src/{file_stem}x.rs");
+                    let other_function = format!("{function_name}x");
+                    prop_assert!(mutation.matches(&same, location));
+                    prop_assert!(!mutation.matches(
+                        &target(&other_package, &file_name, &function_name),
+                        location,
+                    ));
+                    prop_assert!(!mutation.matches(
+                        &target(&package_name, &other_file, &function_name),
+                        location,
+                    ));
+                    prop_assert!(!mutation.matches(
+                        &target(&package_name, &file_name, &other_function),
+                        location,
+                    ));
+                }
+            }
+        }
+
         mod new {
             use crate::model::mutation::{MutationCandidate, fixture::candidate};
             use proptest::prelude::*;
