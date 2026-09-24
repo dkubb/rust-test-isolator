@@ -1252,66 +1252,67 @@ mod tests {
         }
     }
 
-    /// The `RunnerBinaryId::parse` contract.
-    mod runner_binary_id_parse {
-        use crate::model::contract::{Error, MAX_BINARY_ID_BYTES, RunnerBinaryId};
-
-        #[test]
-        fn accepts_a_separated_identifier() {
-            let id = RunnerBinaryId::parse("rust-test-isolator::bin_main")
-                .expect("a separated ID must parse");
-            assert_eq!(id.text(), "rust-test-isolator::bin_main");
-        }
-
-        #[test]
-        fn renders_back_to_the_parsed_text() {
-            let id = RunnerBinaryId::parse("rust-test-isolator").expect("the fixture ID parses");
-            assert_eq!(id.to_string(), "rust-test-isolator");
-        }
-
-        #[test]
-        fn accepts_the_longest_identifier() {
-            let longest = "a".repeat(MAX_BINARY_ID_BYTES);
-            let id = RunnerBinaryId::parse(&longest).expect("the longest ID must parse");
-            assert_eq!(id.text(), longest);
-        }
-
-        #[test]
-        fn rejects_one_byte_past_the_longest_identifier() {
-            let length = MAX_BINARY_ID_BYTES.wrapping_add(1);
-            assert_eq!(
-                RunnerBinaryId::parse(&"a".repeat(length)),
-                Err(Error::TooLong {
-                    domain: "runner binary ID length",
-                    limit: MAX_BINARY_ID_BYTES,
-                    length,
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_an_empty_identifier() {
-            assert_eq!(
-                RunnerBinaryId::parse(""),
-                Err(Error::Empty {
-                    domain: "runner binary ID"
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_a_character_outside_the_grammar() {
-            assert_eq!(
-                RunnerBinaryId::parse("rust test isolator"),
-                Err(Error::Malformed {
-                    domain: "runner binary ID",
-                    detail: "character ' ' is not allowed in a binary ID".to_owned(),
-                })
-            );
-        }
-    }
-
     mod runner_binary_id {
+        /// The `RunnerBinaryId::parse` contract.
+        mod parse {
+            use crate::model::contract::{Error, MAX_BINARY_ID_BYTES, RunnerBinaryId};
+
+            #[test]
+            fn accepts_a_separated_identifier() {
+                let id = RunnerBinaryId::parse("rust-test-isolator::bin_main")
+                    .expect("a separated ID must parse");
+                assert_eq!(id.text(), "rust-test-isolator::bin_main");
+            }
+
+            #[test]
+            fn renders_back_to_the_parsed_text() {
+                let id =
+                    RunnerBinaryId::parse("rust-test-isolator").expect("the fixture ID parses");
+                assert_eq!(id.to_string(), "rust-test-isolator");
+            }
+
+            #[test]
+            fn accepts_the_longest_identifier() {
+                let longest = "a".repeat(MAX_BINARY_ID_BYTES);
+                let id = RunnerBinaryId::parse(&longest).expect("the longest ID must parse");
+                assert_eq!(id.text(), longest);
+            }
+
+            #[test]
+            fn rejects_one_byte_past_the_longest_identifier() {
+                let length = MAX_BINARY_ID_BYTES.wrapping_add(1);
+                assert_eq!(
+                    RunnerBinaryId::parse(&"a".repeat(length)),
+                    Err(Error::TooLong {
+                        domain: "runner binary ID length",
+                        limit: MAX_BINARY_ID_BYTES,
+                        length,
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_an_empty_identifier() {
+                assert_eq!(
+                    RunnerBinaryId::parse(""),
+                    Err(Error::Empty {
+                        domain: "runner binary ID"
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_a_character_outside_the_grammar() {
+                assert_eq!(
+                    RunnerBinaryId::parse("rust test isolator"),
+                    Err(Error::Malformed {
+                        domain: "runner binary ID",
+                        detail: "character ' ' is not allowed in a binary ID".to_owned(),
+                    })
+                );
+            }
+        }
+
         mod text {
             use crate::model::contract::RunnerBinaryId;
 
@@ -2712,6 +2713,43 @@ mod proptests {
     }
 
     mod runner_binary_id {
+        mod parse {
+            use crate::model::contract::{Error, MAX_BINARY_ID_BYTES, RunnerBinaryId};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn accepts_generated_ids_and_rejects_each_invalid_shape(
+                    spelling in "[A-Za-z0-9_:/-]{1,32}",
+                ) {
+                    let parsed = RunnerBinaryId::parse(&spelling)
+                        .expect("the generated runner ID must parse");
+                    prop_assert_eq!(parsed.text(), spelling.as_str());
+
+                    prop_assert_eq!(
+                        RunnerBinaryId::parse(""),
+                        Err(Error::Empty { domain: "runner binary ID" }),
+                    );
+                    let length = MAX_BINARY_ID_BYTES.wrapping_add(1);
+                    prop_assert_eq!(
+                        RunnerBinaryId::parse(&"a".repeat(length)),
+                        Err(Error::TooLong {
+                            domain: "runner binary ID length",
+                            limit: MAX_BINARY_ID_BYTES,
+                            length,
+                        }),
+                    );
+                    prop_assert_eq!(
+                        RunnerBinaryId::parse(&format!("{spelling} ")),
+                        Err(Error::Malformed {
+                            domain: "runner binary ID",
+                            detail: "character ' ' is not allowed in a binary ID".to_owned(),
+                        }),
+                    );
+                }
+            }
+        }
+
         mod text {
             use crate::model::contract::RunnerBinaryId;
             use proptest::prelude::*;
