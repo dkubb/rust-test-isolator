@@ -243,13 +243,15 @@ impl Workspace {
     ///
     /// # Errors
     ///
-    /// Returns an error when a directory or the file cannot be written.
+    /// Returns an error when the path has no parent or when a directory
+    /// or the file cannot be written.
     #[inline]
     pub fn write_file(&self, relative: &str, contents: &str) -> Result<(), Error> {
         let path = self.root.path().join(relative);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|source| Error::Io { source })?;
-        }
+        let parent = path.parent().ok_or_else(|| Error::Io {
+            source: io::ErrorKind::InvalidInput.into(),
+        })?;
+        fs::create_dir_all(parent).map_err(|source| Error::Io { source })?;
         fs::write(path, contents).map_err(|source| Error::Io { source })
     }
 
@@ -362,6 +364,55 @@ mod tests {
     }
 
     pub(super) mod workspace {
+        mod write_file {
+            use super::super::{Workspace, fs};
+            #[cfg(unix)]
+            use crate::workspace::Error;
+            #[cfg(unix)]
+            use std::io;
+
+            #[test]
+            fn creates_nested_files_and_replaces_their_contents() {
+                let fixture = Workspace::materialize().expect("the workspace must materialize");
+                fixture
+                    .write_file("nested/config.toml", "first")
+                    .expect("the first write must succeed");
+                assert_eq!(
+                    fs::read_to_string(fixture.path().join("nested/config.toml"))
+                        .expect("the new file must be readable"),
+                    "first"
+                );
+                fixture
+                    .write_file("nested/config.toml", "second")
+                    .expect("the replacement must succeed");
+                assert_eq!(
+                    fs::read_to_string(fixture.path().join("nested/config.toml"))
+                        .expect("the replacement must be readable"),
+                    "second"
+                );
+            }
+
+            #[test]
+            fn reports_parent_creation_and_file_write_failures() {
+                let fixture = Workspace::materialize().expect("the workspace must materialize");
+                fixture
+                    .write_file("blocker", "contents")
+                    .expect("the blocker file must be writable");
+                assert!(fixture.write_file("blocker/child", "contents").is_err());
+                assert!(fixture.write_file("alpha", "contents").is_err());
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn rejects_a_path_without_a_parent_before_writing() {
+                let fixture = Workspace::materialize().expect("the workspace must materialize");
+                let failure = fixture.write_file("/", "contents");
+                assert!(
+                    matches!(failure, Err(Error::Io { source }) if source.kind() == io::ErrorKind::InvalidInput)
+                );
+            }
+        }
+
         mod cargo {
             use super::super::{REMOVED_VARIABLES, Workspace};
 
@@ -510,6 +561,47 @@ mod tests {
 )]
 mod proptests {
     mod workspace {
+        mod write_file {
+            #[cfg(unix)]
+            use crate::workspace::Error;
+            use crate::workspace::Workspace;
+            use proptest::prelude::*;
+            use std::fs;
+            #[cfg(unix)]
+            use std::io;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn writes_generated_nested_contents_and_rejects_blocked_paths(
+                    name in "[a-z]{1,8}",
+                    contents in "[a-z0-9]{0,16}",
+                ) {
+                    let fixture = Workspace::materialize_files("write-file", &[])
+                        .expect("the generated workspace must materialize");
+                    let relative = format!("nested/{name}");
+                    prop_assert!(fixture.write_file(&relative, &contents).is_ok());
+                    let observed = fs::read_to_string(fixture.path().join(&relative))
+                        .expect("the generated file must be readable");
+                    prop_assert_eq!(observed, contents.as_str());
+
+                    prop_assert!(fixture.write_file("blocker", "file").is_ok());
+                    prop_assert!(fixture.write_file("blocker/child", "file").is_err());
+                    fs::create_dir_all(fixture.path().join("directory"))
+                        .expect("the blocking directory must be creatable");
+                    prop_assert!(fixture.write_file("directory", "file").is_err());
+
+                    #[cfg(unix)]
+                    {
+                        let no_parent = fixture.write_file("/", &contents);
+                        let refused = matches!(no_parent, Err(Error::Io { source }) if source.kind() == io::ErrorKind::InvalidInput);
+                        prop_assert!(refused);
+                    }
+                }
+            }
+        }
+
         mod cargo {
             use crate::workspace::{REMOVED_VARIABLES, Workspace};
             use proptest::prelude::*;
