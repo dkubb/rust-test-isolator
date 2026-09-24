@@ -362,6 +362,33 @@ mod tests {
     }
 
     pub(super) mod workspace {
+        mod cargo {
+            use super::super::{REMOVED_VARIABLES, Workspace};
+
+            #[test]
+            fn scrubs_the_inherited_tool_environment() {
+                let fixture =
+                    Workspace::materialize().expect("the fixture workspace must materialize");
+                let command = fixture.cargo("1.98.1");
+                assert_eq!(command.get_program(), "cargo");
+                assert_eq!(command.get_current_dir(), Some(fixture.path()));
+                let removed: Vec<&str> = command
+                    .get_envs()
+                    .filter(|&(_, value)| value.is_none())
+                    .map(|(key, _)| key.to_str().expect("keys are UTF-8"))
+                    .collect();
+                for variable in REMOVED_VARIABLES {
+                    assert!(removed.contains(&variable), "{variable} must be removed");
+                }
+                let pinned = command
+                    .get_envs()
+                    .find(|&(key, _)| key == "RUSTUP_TOOLCHAIN")
+                    .and_then(|(_, value)| value)
+                    .expect("the toolchain must be pinned");
+                assert_eq!(pinned, "1.98.1");
+            }
+        }
+
         mod manifest_path {
             use super::super::Workspace;
 
@@ -453,30 +480,6 @@ mod tests {
         }
     }
 
-    mod cargo {
-        use super::{REMOVED_VARIABLES, Workspace};
-
-        #[test]
-        fn scrubs_the_inherited_tool_environment() {
-            let fixture = Workspace::materialize().expect("the fixture workspace must materialize");
-            let command = fixture.cargo("1.98.1");
-            let removed: Vec<&str> = command
-                .get_envs()
-                .filter(|&(_, value)| value.is_none())
-                .map(|(key, _)| key.to_str().expect("keys are UTF-8"))
-                .collect();
-            for variable in REMOVED_VARIABLES {
-                assert!(removed.contains(&variable), "{variable} must be removed");
-            }
-            let pinned = command
-                .get_envs()
-                .find(|&(key, _)| key == "RUSTUP_TOOLCHAIN")
-                .and_then(|(_, value)| value)
-                .expect("the toolchain must be pinned");
-            assert_eq!(pinned, "1.98.1");
-        }
-    }
-
     mod owned_dir {
         use super::owned_dir;
 
@@ -507,6 +510,32 @@ mod tests {
 )]
 mod proptests {
     mod workspace {
+        mod cargo {
+            use crate::workspace::{REMOVED_VARIABLES, Workspace};
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn pins_generated_toolchains_in_a_scrubbed_workspace(toolchain in "[a-z0-9.-]{1,12}") {
+                    let fixture = Workspace::materialize().expect("the workspace must materialize");
+                    let command = fixture.cargo(&toolchain);
+                    prop_assert_eq!(command.get_program(), "cargo");
+                    prop_assert_eq!(command.get_current_dir(), Some(fixture.path()));
+                    let pinned = command.get_envs()
+                        .find(|&(key, _)| key == "RUSTUP_TOOLCHAIN")
+                        .and_then(|(_, value)| value);
+                    prop_assert_eq!(pinned, Some(toolchain.as_ref()));
+                    for variable in REMOVED_VARIABLES {
+                        let removed = command.get_envs()
+                            .any(|(key, value)| key == variable && value.is_none());
+                        prop_assert!(removed);
+                    }
+                }
+            }
+        }
+
         mod manifest_path {
             use crate::workspace::Workspace;
             use proptest::prelude::*;
