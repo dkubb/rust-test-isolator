@@ -426,23 +426,63 @@ mod tests {
         }
     }
 
-    mod probe {
-        use super::{Pin, SUPPORTED};
+    mod pin {
+        mod probe {
+            use super::super::{Pin, SUPPORTED};
+            use crate::versions::Error;
 
-        #[test]
-        fn every_installed_tool_matches_the_supported_table() {
-            for pin in &SUPPORTED {
-                pin.probe().expect("the installed tool must match its pin");
+            #[test]
+            fn every_installed_tool_matches_the_supported_table() {
+                for pin in &SUPPORTED {
+                    pin.probe().expect("the installed tool must match its pin");
+                }
             }
-        }
 
-        #[test]
-        fn a_missing_program_is_a_probe_failure() {
-            let pin = Pin {
-                program: "rust-test-isolator-no-such-probe",
-                ..*SUPPORTED.first().expect("the table is non-empty")
-            };
-            assert!(pin.probe().is_err());
+            #[test]
+            fn a_missing_program_is_a_probe_failure() {
+                let pin = Pin {
+                    program: "rust-test-isolator-no-such-probe",
+                    ..*SUPPORTED.first().expect("the table is non-empty")
+                };
+                assert!(pin.probe().is_err());
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn a_nonzero_exit_is_a_probe_failure() {
+                let pin = Pin {
+                    program: "sh",
+                    arguments: &["-c", "exit 7"],
+                    ..SUPPORTED[0]
+                };
+                assert!(
+                    matches!(pin.probe(), Err(Error::Probe { detail }) if detail.contains("exited"))
+                );
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn non_utf8_output_is_a_probe_failure() {
+                let pin = Pin {
+                    program: "sh",
+                    arguments: &["-c", "printf '\\377'"],
+                    ..SUPPORTED[0]
+                };
+                assert!(
+                    matches!(pin.probe(), Err(Error::Probe { detail }) if detail.contains("non-UTF-8"))
+                );
+            }
+
+            #[cfg(unix)]
+            #[test]
+            fn a_successful_process_still_must_match_its_pin() {
+                let pin = Pin {
+                    program: "sh",
+                    arguments: &["-c", "printf 'cargo 0.0.0'"],
+                    ..SUPPORTED[0]
+                };
+                assert!(matches!(pin.probe(), Err(Error::Unsupported { .. })));
+            }
         }
     }
 }
@@ -460,6 +500,71 @@ mod tests {
 )]
 mod proptests {
     use super::parse_first_line;
+
+    mod pin {
+        mod probe {
+            use super::super::super::{Error, Pin, SUPPORTED};
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(2))]
+
+                #[test]
+                fn verifies_all_supported_probes_in_generated_order(reverse in any::<bool>()) {
+                    let mut pins = SUPPORTED;
+                    if reverse {
+                        pins.reverse();
+                    }
+                    for pin in pins {
+                        prop_assert!(pin.probe().is_ok());
+                    }
+                }
+            }
+
+            #[cfg(unix)]
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(2))]
+
+                #[test]
+                fn distinguishes_generated_probe_failures(use_alternate_missing in any::<bool>()) {
+                    let missing = Pin {
+                        program: if use_alternate_missing {
+                            "rust-test-isolator-no-such-probe-a"
+                        } else {
+                            "rust-test-isolator-no-such-probe-b"
+                        },
+                        ..SUPPORTED[0]
+                    };
+                    let missing_refused = matches!(missing.probe(), Err(Error::Probe { .. }));
+                    prop_assert!(missing_refused);
+
+                    let nonzero = Pin {
+                        program: "sh",
+                        arguments: &["-c", "exit 7"],
+                        ..SUPPORTED[0]
+                    };
+                    let nonzero_refused = matches!(nonzero.probe(), Err(Error::Probe { detail }) if detail.contains("exited"));
+                    prop_assert!(nonzero_refused);
+
+                    let invalid_utf8 = Pin {
+                        program: "sh",
+                        arguments: &["-c", "printf '\\377'"],
+                        ..SUPPORTED[0]
+                    };
+                    let invalid_utf8_refused = matches!(invalid_utf8.probe(), Err(Error::Probe { detail }) if detail.contains("non-UTF-8"));
+                    prop_assert!(invalid_utf8_refused);
+
+                    let unsupported = Pin {
+                        program: "sh",
+                        arguments: &["-c", "printf 'cargo 0.0.0'"],
+                        ..SUPPORTED[0]
+                    };
+                    let unsupported_refused = matches!(unsupported.probe(), Err(Error::Unsupported { .. }));
+                    prop_assert!(unsupported_refused);
+                }
+            }
+        }
+    }
 
     mod parse_first_line {
         use super::parse_first_line;
