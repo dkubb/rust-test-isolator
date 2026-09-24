@@ -379,54 +379,63 @@ mod tests {
         }
     }
 
-    mod verify {
-        use super::{CAPTURES, SUPPORTED};
+    mod pin {
+        mod verify {
+            use super::super::{CAPTURES, SUPPORTED};
+            use crate::versions::Error;
 
-        #[test]
-        fn accepts_every_captured_output_against_its_pin() {
-            for (pin, capture) in SUPPORTED.iter().zip(CAPTURES) {
-                pin.verify(capture)
-                    .expect("every captured output must satisfy its pin");
+            #[test]
+            fn accepts_every_captured_output_against_its_pin() {
+                for (pin, capture) in SUPPORTED.iter().zip(CAPTURES) {
+                    pin.verify(capture)
+                        .expect("every captured output must satisfy its pin");
+                }
+            }
+
+            #[test]
+            fn rejects_a_patch_version_drift() {
+                let (pin, capture) = (
+                    SUPPORTED.first().expect("the table is non-empty"),
+                    CAPTURES.first().expect("the captures are non-empty"),
+                );
+                let drifted = capture.replace("1.98.1", "1.97.0");
+                assert!(pin.verify(&drifted).is_err());
+            }
+
+            #[test]
+            fn rejects_a_build_metadata_drift_on_the_pinned_nightly() {
+                let pin = SUPPORTED.last().expect("the table is non-empty");
+                assert!(
+                    pin.verify("rustc 1.100.0-nightly (aaaaaaaaa 2026-05-01)")
+                        .is_err(),
+                    "a different nightly of the same semver must be refused"
+                );
+            }
+
+            #[test]
+            fn rejects_a_different_tool_name() {
+                let pin = SUPPORTED.first().expect("the table is non-empty");
+                assert!(
+                    pin.verify("cargo-nextest-fork 0.9.122 (14513ce84 2026-01-14)")
+                        .is_err()
+                );
+            }
+
+            #[test]
+            fn rejects_unexpected_build_metadata_when_none_is_pinned() {
+                let llvm_cov = SUPPORTED.get(2).expect("the table has the coverage pin");
+                assert!(llvm_cov.verify("cargo-llvm-cov 0.8.7 (deadbeef)").is_err());
+            }
+
+            #[test]
+            fn rejects_an_output_without_a_version() {
+                assert!(matches!(
+                    SUPPORTED[0].verify("cargo"),
+                    Err(Error::Parse { .. })
+                ));
             }
         }
 
-        #[test]
-        fn rejects_a_patch_version_drift() {
-            let (pin, capture) = (
-                SUPPORTED.first().expect("the table is non-empty"),
-                CAPTURES.first().expect("the captures are non-empty"),
-            );
-            let drifted = capture.replace("1.98.1", "1.97.0");
-            assert!(pin.verify(&drifted).is_err());
-        }
-
-        #[test]
-        fn rejects_a_build_metadata_drift_on_the_pinned_nightly() {
-            let pin = SUPPORTED.last().expect("the table is non-empty");
-            assert!(
-                pin.verify("rustc 1.100.0-nightly (aaaaaaaaa 2026-05-01)")
-                    .is_err(),
-                "a different nightly of the same semver must be refused"
-            );
-        }
-
-        #[test]
-        fn rejects_a_different_tool_name() {
-            let pin = SUPPORTED.first().expect("the table is non-empty");
-            assert!(
-                pin.verify("cargo-nextest-fork 0.9.122 (14513ce84 2026-01-14)")
-                    .is_err()
-            );
-        }
-
-        #[test]
-        fn rejects_unexpected_build_metadata_when_none_is_pinned() {
-            let llvm_cov = SUPPORTED.get(2).expect("the table has the coverage pin");
-            assert!(llvm_cov.verify("cargo-llvm-cov 0.8.7 (deadbeef)").is_err());
-        }
-    }
-
-    mod pin {
         mod probe {
             use super::super::{Pin, SUPPORTED};
             use crate::versions::Error;
@@ -502,6 +511,38 @@ mod proptests {
     use super::parse_first_line;
 
     mod pin {
+        mod verify {
+            use super::super::super::{Error, SUPPORTED};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn accepts_each_pin_with_generated_trailing_lines(index in 0..SUPPORTED.len(), tail in "[a-z]{0,12}") {
+                    let pin = SUPPORTED.get(index).expect("generated index is in bounds");
+                    let build = pin.build.map(|value| format!(" {value}")).unwrap_or_default();
+                    let output = format!("{} {}{build}\n{tail}", pin.tool, pin.version);
+                    prop_assert!(pin.verify(&output).is_ok());
+                }
+
+                #[test]
+                fn rejects_a_generated_component_mismatch(index in 0..SUPPORTED.len(), change_tool in any::<bool>(), change_version in any::<bool>()) {
+                    let pin = SUPPORTED.get(index).expect("generated index is in bounds");
+                    let tool = if change_tool { "other-tool" } else { pin.tool };
+                    let version = if !change_tool && change_version { "0.0.0" } else { pin.version };
+                    let build = if !change_tool && !change_version { "other-build" } else { pin.build.unwrap_or("") };
+                    let output = format!("{tool} {version} {build}");
+                    let refused = matches!(pin.verify(&output), Err(Error::Unsupported { .. }));
+                    prop_assert!(refused);
+                }
+
+                #[test]
+                fn rejects_generated_missing_version(tool in "[a-z]{0,12}") {
+                    let refused = matches!(SUPPORTED[0].verify(&tool), Err(Error::Parse { .. }));
+                    prop_assert!(refused);
+                }
+            }
+        }
+
         mod probe {
             use super::super::super::{Error, Pin, SUPPORTED};
             use proptest::prelude::*;
