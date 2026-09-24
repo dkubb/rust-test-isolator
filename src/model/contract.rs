@@ -2495,6 +2495,25 @@ mod tests {
             }
         }
 
+        mod tests {
+            use super::super::{key, prefix, test};
+            use crate::model::contract::{ContractSet, Unit};
+
+            #[test]
+            fn returns_distinct_tests_in_canonical_order() {
+                let alpha = test("model::tests::verify::alpha");
+                let zeta = test("model::tests::verify::zeta");
+                let set = ContractSet::new(
+                    key("model", "verify"),
+                    prefix::<Unit>("model", "verify"),
+                    vec![zeta.clone(), alpha.clone(), alpha.clone()],
+                )
+                .expect("the non-empty contract set must build");
+
+                assert_eq!(set.tests().collect::<Vec<_>>(), vec![&alpha, &zeta]);
+            }
+        }
+
         mod count {
             use super::super::{key, prefix, test};
             use crate::model::contract::{ContractSet, Unit};
@@ -3695,6 +3714,62 @@ mod proptests {
                         .expect("generated scoped set must build");
 
                     prop_assert_eq!(set.prefixes().cloned().collect::<Vec<_>>(), prefixes);
+                }
+            }
+        }
+
+        mod tests {
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
+                TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+                TargetName,
+            };
+            use proptest::prelude::*;
+
+            const FIRST_SIZE: usize = 1;
+            const LAST_SIZE: usize = 12;
+
+            proptest! {
+                #[test]
+                fn returns_generated_tests_in_canonical_order(
+                    names in prop::collection::btree_set("[a-z]{1,8}", FIRST_SIZE..LAST_SIZE),
+                ) {
+                    let cargo_target = CargoTarget {
+                        package: PackageName::parse("witness").expect("package must parse"),
+                        name: TargetName::parse("witness").expect("target must parse"),
+                        kind: TargetKind::Library,
+                    };
+                    let function = FunctionKey {
+                        target: cargo_target.clone(),
+                        module_path: ModulePath::default(),
+                        owner: Owner::Free,
+                        name: Identifier::parse("verify").expect("function must parse"),
+                    };
+                    let prefix = ContractPrefix::<Unit>::new(
+                        ModulePath::default(),
+                        Identifier::parse("verify").expect("contract must parse"),
+                    );
+                    let binary = TestBinaryId {
+                        package: cargo_target.package,
+                        target: cargo_target.name,
+                        kind: BinaryKind::Library,
+                        runner_id: RunnerBinaryId::parse("witness")
+                            .expect("runner ID must parse"),
+                    };
+                    let tests = names.iter().map(|name| TestId {
+                        binary: binary.clone(),
+                        name: TestName::parse(&format!("tests::verify::{name}"))
+                            .expect("test name must parse"),
+                    }).collect::<Vec<_>>();
+                    let mut reversed = tests.clone();
+                    reversed.reverse();
+                    let set = ContractSet::new(function, prefix, reversed)
+                        .expect("generated contract set must build");
+
+                    prop_assert_eq!(set.tests().cloned().collect::<Vec<_>>(), tests);
                 }
             }
         }
