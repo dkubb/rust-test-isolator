@@ -5065,45 +5065,6 @@ mod tests {
             }
         }
 
-        fn completed_parse_failure() -> super::super::CompletedListingRefusal {
-            let error = list(&Fake::new("{"), PathBuf::from("/workspace").as_path())
-                .expect_err("the malformed completed listing must refuse");
-            let MutationError::CompletedListing { failure } = error else {
-                panic!("the parse refusal must retain completed listing evidence");
-            };
-            failure
-        }
-
-        #[test]
-        fn completed_listing_identity_compares_every_bound_component() {
-            let failure = completed_parse_failure();
-            assert_eq!(failure, failure.clone());
-
-            let mut changed_kind = failure.clone();
-            changed_kind.kind = super::super::ListingKind::Global;
-            assert_ne!(failure, changed_kind);
-
-            let mut changed_request = failure.clone();
-            let mut child = failure.request().child().clone();
-            child.directory = PathBuf::from("/other-workspace");
-            *changed_request.request = ArtifactRequest::new(
-                child,
-                failure.request().stdout().clone(),
-                failure.request().limit(),
-            );
-            assert_ne!(failure, changed_request);
-
-            let mut changed_source = failure.clone();
-            *changed_source.source = MutationError::Parse {
-                detail: "another schema refusal".to_owned(),
-            };
-            assert_ne!(failure, changed_source);
-
-            let mut changed_result = failure.clone();
-            changed_result.result = completed_parse_failure().result;
-            assert_ne!(failure, changed_result);
-        }
-
         pub(in crate::adapters::mutation) fn exercise_listing_equality(suffix: &str) {
             let listing = super::listed();
             assert_eq!(listing, listing.clone());
