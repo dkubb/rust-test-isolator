@@ -2257,44 +2257,6 @@ mod tests {
         }
 
         #[test]
-        fn reports_its_prefixes_in_canonical_order() {
-            let set = ContractSet::union(
-                key("model", "private"),
-                vec![
-                    prefix::<Unit>("model", "zeta"),
-                    prefix::<Unit>("model", "alpha"),
-                ],
-                vec![
-                    test("model::tests::zeta::works"),
-                    test("model::tests::alpha::works"),
-                ],
-            )
-            .expect("the union must build");
-
-            assert_eq!(
-                set.prefixes().map(ToString::to_string).collect::<Vec<_>>(),
-                vec![
-                    "model::tests::alpha".to_owned(),
-                    "model::tests::zeta".to_owned()
-                ]
-            );
-        }
-
-        #[test]
-        fn rejects_an_empty_contract_scope() {
-            assert_eq!(
-                ContractSet::<Unit>::union(
-                    key("model", "private"),
-                    Vec::new(),
-                    vec![test("model::tests::try_new::works")],
-                ),
-                Err(Error::Empty {
-                    domain: "contract scope"
-                })
-            );
-        }
-
-        #[test]
         fn orders_tests_canonically_regardless_of_input_order() {
             let build = |tests: Vec<TestId>| {
                 ContractSet::new(
@@ -2405,6 +2367,107 @@ mod tests {
 
     /// The `ContractSet` contracts added after construction.
     mod contract_set {
+        mod union {
+            use super::super::{key, prefix, test};
+            use crate::model::contract::{ContractSet, Error, MAX_CONTRACT_TESTS, Unit};
+
+            #[test]
+            fn canonicalizes_multiple_prefixes_and_tests() {
+                let alpha = prefix::<Unit>("model", "alpha");
+                let zeta = prefix::<Unit>("model", "zeta");
+                let alpha_test = test("model::tests::alpha::works");
+                let zeta_test = test("model::tests::zeta::works");
+                let set = ContractSet::union(
+                    key("model", "private"),
+                    vec![zeta.clone(), alpha.clone(), alpha.clone()],
+                    vec![zeta_test.clone(), alpha_test.clone(), alpha_test.clone()],
+                )
+                .expect("the union must build");
+
+                assert_eq!(set.prefixes().collect::<Vec<_>>(), vec![&alpha, &zeta]);
+                assert_eq!(
+                    set.tests().collect::<Vec<_>>(),
+                    vec![&alpha_test, &zeta_test]
+                );
+            }
+
+            #[test]
+            fn rejects_an_empty_contract_scope() {
+                assert_eq!(
+                    ContractSet::<Unit>::union(
+                        key("model", "private"),
+                        Vec::new(),
+                        vec![test("model::tests::alpha::works")],
+                    ),
+                    Err(Error::Empty {
+                        domain: "contract scope"
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_a_prefix_from_another_module() {
+                assert_eq!(
+                    ContractSet::union(
+                        key("model", "private"),
+                        vec![prefix::<Unit>("other", "alpha")],
+                        vec![test("other::tests::alpha::works")],
+                    ),
+                    Err(Error::ForeignModule {
+                        target_module: "model".to_owned(),
+                        prefix_module: "other".to_owned(),
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_input_past_the_test_limit() {
+                let length = MAX_CONTRACT_TESTS.wrapping_add(1);
+                assert_eq!(
+                    ContractSet::union(
+                        key("model", "private"),
+                        vec![prefix::<Unit>("model", "alpha")],
+                        vec![test("model::tests::alpha::works"); length],
+                    ),
+                    Err(Error::TooLong {
+                        domain: "contract set size",
+                        limit: MAX_CONTRACT_TESTS,
+                        length,
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_a_test_outside_every_prefix() {
+                let outside = test("model::tests::zeta::works");
+                assert_eq!(
+                    ContractSet::union(
+                        key("model", "private"),
+                        vec![prefix::<Unit>("model", "alpha")],
+                        vec![outside.clone()],
+                    ),
+                    Err(Error::OutsidePrefix {
+                        prefix: "model::tests::alpha".to_owned(),
+                        test: outside.to_string(),
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_an_empty_test_set() {
+                assert_eq!(
+                    ContractSet::union(
+                        key("model", "private"),
+                        vec![prefix::<Unit>("model", "alpha")],
+                        Vec::new(),
+                    ),
+                    Err(Error::Empty {
+                        domain: "contract set"
+                    })
+                );
+            }
+        }
+
         mod new {
             use super::super::{key, prefix, test};
             use crate::model::contract::{ContractSet, Error, Unit};
@@ -3555,6 +3618,116 @@ mod proptests {
     }
 
     mod contract_set {
+        mod union {
+            use crate::model::contract::{
+                BinaryKind, ContractPrefix, ContractSet, Error, MAX_CONTRACT_TESTS, RunnerBinaryId,
+                TestBinaryId, TestId, TestName, Unit,
+            };
+            use crate::model::function::{
+                CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName, TargetKind,
+                TargetName,
+            };
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(16))]
+
+                #[test]
+                fn preserves_generated_union_and_refusal_contracts(
+                    name in "[a-m][a-z]{0,7}",
+                ) {
+                    let cargo_target = CargoTarget {
+                        package: PackageName::parse("witness").expect("package must parse"),
+                        name: TargetName::parse("witness").expect("target must parse"),
+                        kind: TargetKind::Library,
+                    };
+                    let module = ModulePath::parse("model").expect("module must parse");
+                    let target = FunctionKey {
+                        target: cargo_target.clone(),
+                        module_path: module.clone(),
+                        owner: Owner::Free,
+                        name: Identifier::parse("private").expect("function must parse"),
+                    };
+                    let prefix = ContractPrefix::<Unit>::new(
+                        module.clone(),
+                        Identifier::parse(&name).expect("contract must parse"),
+                    );
+                    let zeta = ContractPrefix::<Unit>::new(
+                        module,
+                        Identifier::parse("zeta").expect("contract must parse"),
+                    );
+                    let binary = TestBinaryId {
+                        package: cargo_target.package,
+                        target: cargo_target.name,
+                        kind: BinaryKind::Library,
+                        runner_id: RunnerBinaryId::parse("witness")
+                            .expect("runner ID must parse"),
+                    };
+                    let covered = TestId {
+                        binary: binary.clone(),
+                        name: TestName::parse(&format!("model::tests::{name}::works"))
+                            .expect("test name must parse"),
+                    };
+                    let zeta_test = TestId {
+                        binary,
+                        name: TestName::parse("model::tests::zeta::works")
+                            .expect("test name must parse"),
+                    };
+                    let set = ContractSet::union(
+                        target.clone(),
+                        vec![zeta.clone(), prefix.clone(), prefix.clone()],
+                        vec![zeta_test.clone(), covered.clone(), covered.clone()],
+                    ).expect("generated union must build");
+
+                    prop_assert_eq!(set.target(), &target);
+                    prop_assert_eq!(set.prefixes().cloned().collect::<Vec<_>>(),
+                        vec![prefix.clone(), zeta]);
+                    prop_assert_eq!(set.tests().cloned().collect::<Vec<_>>(),
+                        vec![covered.clone(), zeta_test.clone()]);
+
+                    let foreign = ContractPrefix::<Unit>::new(
+                        ModulePath::parse("other").expect("foreign module must parse"),
+                        Identifier::parse(&name).expect("contract must parse"),
+                    );
+                    prop_assert_eq!(
+                        ContractSet::union(target.clone(), vec![foreign], vec![covered.clone()]),
+                        Err(Error::ForeignModule {
+                            target_module: "model".to_owned(),
+                            prefix_module: "other".to_owned(),
+                        }),
+                    );
+                    prop_assert_eq!(
+                        ContractSet::<Unit>::union(target.clone(), Vec::new(),
+                            vec![covered.clone()]),
+                        Err(Error::Empty { domain: "contract scope" }),
+                    );
+
+                    let length = MAX_CONTRACT_TESTS.wrapping_add(1);
+                    prop_assert_eq!(
+                        ContractSet::union(target.clone(), vec![prefix.clone()],
+                            vec![covered; length]),
+                        Err(Error::TooLong {
+                            domain: "contract set size",
+                            limit: MAX_CONTRACT_TESTS,
+                            length,
+                        }),
+                    );
+                    prop_assert_eq!(
+                        ContractSet::union(target.clone(), vec![prefix.clone()],
+                            vec![zeta_test.clone()]),
+                        Err(Error::OutsidePrefix {
+                            prefix: prefix.to_string(),
+                            test: zeta_test.to_string(),
+                        }),
+                    );
+                    prop_assert_eq!(
+                        ContractSet::union(target, vec![prefix], Vec::new()),
+                        Err(Error::Empty { domain: "contract set" }),
+                    );
+                }
+            }
+        }
+
         mod new {
             use crate::model::contract::{
                 BinaryKind, ContractPrefix, ContractSet, RunnerBinaryId, TestBinaryId, TestId,
