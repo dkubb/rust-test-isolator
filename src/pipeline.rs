@@ -8219,8 +8219,8 @@ mod tests {
         use super::super::{
             Error, PrePlanCancellation, PrePlanCancellationCause, PrimaryFailure, Request,
             RunFailure, before_report, before_report_probe, build_configuration,
-            combined_tool_versions, completed_probe_with_capture_environment, configurations,
-            exact_tool_probe, exact_tool_versions, inventory_request, mutation_tool_versions,
+            completed_probe_with_capture_environment, configurations, exact_tool_probe,
+            exact_tool_versions, inventory_request, mutation_tool_versions,
             nextest_configuration_error, preflight_tool_versions, probe_with_capture,
         };
         use crate::cli::{Mode, Workflow};
@@ -8389,7 +8389,13 @@ mod tests {
                 refuses: refused_command.map(|command| (command, None)),
             };
             let path = PathBuf::from(directory);
-            let outcome = combined_tool_versions(&executor, &path, &[], &Cancellation::new());
+            let outcome = preflight_tool_versions(
+                Workflow::CoverageMutation,
+                &executor,
+                &path,
+                &[],
+                &Cancellation::new(),
+            );
 
             if refused_command.is_some() {
                 assert!(matches!(outcome, Err(Error::Tooling { .. })));
