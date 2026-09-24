@@ -362,6 +362,23 @@ mod tests {
     }
 
     pub(super) mod workspace {
+        mod path {
+            use super::super::Workspace;
+
+            #[test]
+            fn returns_the_owned_root_for_each_workspace() {
+                let first = Workspace::materialize().expect("the first workspace must materialize");
+                let second =
+                    Workspace::materialize().expect("the second workspace must materialize");
+
+                assert_eq!(first.path(), first.root.path());
+                assert_eq!(second.path(), second.root.path());
+                assert_ne!(first.path(), second.path());
+                assert!(first.path().is_dir());
+                assert!(second.path().is_dir());
+            }
+        }
+
         mod materialize_binary_entrypoint {
             use super::super::{Workspace, fs};
 
@@ -464,6 +481,38 @@ mod tests {
                 .into_owned();
             assert!(name.starts_with("spike-owned"));
             assert!(!owned.path().starts_with(env!("CARGO_MANIFEST_DIR")));
+        }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "tests fail by panicking; the harness reports the message"
+)]
+#[expect(
+    clippy::inline_modules,
+    reason = "property tests live inline with the code under test"
+)]
+mod proptests {
+    mod workspace {
+        mod path {
+            use crate::workspace::Workspace;
+            use proptest::prelude::*;
+
+            proptest! {
+                #![proptest_config(ProptestConfig::with_cases(8))]
+
+                #[test]
+                fn returns_the_generated_workspace_root(prefix in "[a-z]{1,8}") {
+                    let fixture = Workspace::materialize_files(&prefix, &[])
+                        .expect("the generated workspace must materialize");
+                    prop_assert_eq!(fixture.path(), fixture.root.path());
+                    prop_assert!(fixture.path().is_dir());
+                    let name = fixture.path().file_name().expect("the root must have a name");
+                    prop_assert!(name.to_string_lossy().starts_with(&prefix));
+                }
+            }
         }
     }
 }
