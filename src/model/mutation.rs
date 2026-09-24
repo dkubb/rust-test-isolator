@@ -192,6 +192,47 @@ mod fixture {
 #[cfg(test)]
 mod tests {
     mod mutation_candidate {
+        mod new {
+            use crate::model::function::{Identifier, PackageName};
+            use crate::model::mutation::MutationCandidate;
+            use crate::model::repository::RepositoryPath;
+            use crate::model::task::{SourceLocation, SourcePosition};
+
+            #[test]
+            #[expect(clippy::expect_used, reason = "all constructor fields are valid")]
+            fn stores_every_structured_identity_and_evidence_field() {
+                let file = RepositoryPath::parse("src/lib.rs").expect("path must parse");
+                let function = Identifier::parse("double").expect("function must parse");
+                let package = PackageName::parse("example-core").expect("package must parse");
+                let function_start = SourcePosition::new(1, 1).expect("start must build");
+                let function_end = SourcePosition::new(8, 1).expect("end must build");
+                let function_span = SourceLocation::new(function_start, function_end)
+                    .expect("function span must build");
+                let mutation_start = SourcePosition::new(4, 5).expect("start must build");
+                let mutation_end = SourcePosition::new(4, 6).expect("end must build");
+                let mutation_span = SourceLocation::new(mutation_start, mutation_end)
+                    .expect("mutation span must build");
+                let candidate = MutationCandidate::new(
+                    file.clone(),
+                    function.clone(),
+                    function_span,
+                    "FnValue".to_owned(),
+                    mutation_span,
+                    "checked mutant name".to_owned(),
+                    package.clone(),
+                    "0".to_owned(),
+                    "-> u64".to_owned(),
+                );
+                assert_eq!(
+                    candidate.attribution(),
+                    (&package, &file, &function, function_span)
+                );
+                assert_eq!(candidate.mutation_span(), mutation_span);
+                assert_eq!(candidate.name(), "checked mutant name");
+                assert_eq!(candidate.evidence(), ("-> u64", "0", "FnValue"));
+            }
+        }
+
         mod attribution {
             use crate::model::function::{Identifier, PackageName};
             use crate::model::mutation::fixture::candidate_with_attribution;
@@ -264,6 +305,42 @@ mod tests {
 #[cfg(test)]
 mod proptests {
     mod mutation_candidate {
+        mod new {
+            use crate::model::mutation::{MutationCandidate, fixture::candidate};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_name_and_evidence(
+                    name in "[a-z]{0,16}",
+                    genre in "[A-Z]{0,16}",
+                    replacement in "[0-9]{0,16}",
+                    return_type in "[a-z]{0,16}",
+                ) {
+                    let baseline = candidate("baseline");
+                    let mutation = MutationCandidate::new(
+                        baseline.file.clone(),
+                        baseline.function.clone(),
+                        baseline.function_span,
+                        genre.clone(),
+                        baseline.mutation_span,
+                        name.clone(),
+                        baseline.package.clone(),
+                        replacement.clone(),
+                        return_type.clone(),
+                    );
+                    prop_assert_eq!(mutation.attribution(), baseline.attribution());
+                    prop_assert_eq!(mutation.mutation_span(), baseline.mutation_span());
+                    prop_assert_eq!(mutation.name(), name);
+                    prop_assert_eq!(mutation.evidence(), (
+                        return_type.as_str(),
+                        replacement.as_str(),
+                        genre.as_str(),
+                    ));
+                }
+            }
+        }
+
         mod attribution {
             use crate::model::function::{Identifier, PackageName};
             use crate::model::mutation::fixture::candidate_with_attribution;
