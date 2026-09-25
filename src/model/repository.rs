@@ -2479,6 +2479,23 @@ mod tests {
 
     /// The `AbsolutePath` contracts.
     mod absolute_path {
+        mod starts_with {
+            use crate::model::repository::AbsolutePath;
+
+            fn path(text: &str) -> AbsolutePath {
+                AbsolutePath::parse(text).expect("the fixture path must parse")
+            }
+
+            #[test]
+            fn compares_whole_components_below_the_root() {
+                let absolute = path("/src/model/repository.rs");
+                assert!(absolute.starts_with(&path("/src/model")));
+                assert!(absolute.starts_with(&absolute));
+                assert!(!absolute.starts_with(&path("/src/mod")));
+                assert!(!path("/src").starts_with(&absolute));
+            }
+        }
+
         mod relative {
             use crate::model::repository::{AbsolutePath, RepositoryPath};
 
@@ -5008,6 +5025,34 @@ mod proptests {
 
     /// The `AbsolutePath` contracts.
     mod absolute_path {
+        mod starts_with {
+            use crate::model::repository::AbsolutePath;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn accepts_generated_component_prefixes_only(
+                    first in "[a-z]{1,8}",
+                    second in "[a-z]{1,8}",
+                    third in "[a-z]{1,8}",
+                ) {
+                    let path = AbsolutePath::parse(&format!("/{first}/{second}/{third}"))
+                        .expect("generated components must form an absolute path");
+                    let prefix = AbsolutePath::parse(&format!("/{first}/{second}"))
+                        .expect("generated components must form a prefix");
+                    let near_prefix = AbsolutePath::parse(&format!("/{first}/{second}x"))
+                        .expect("generated components must form a near-prefix");
+                    let longer = AbsolutePath::parse(&format!("/{first}/{second}/{third}/extra"))
+                        .expect("generated components must form a longer path");
+
+                    prop_assert!(path.starts_with(&prefix));
+                    prop_assert!(path.starts_with(&path));
+                    prop_assert!(!path.starts_with(&near_prefix));
+                    prop_assert!(!path.starts_with(&longer));
+                }
+            }
+        }
+
         mod relative {
             use crate::model::repository::{AbsolutePath, RepositoryPath};
             use proptest::prelude::*;
