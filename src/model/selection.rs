@@ -1107,6 +1107,29 @@ mod tests {
     }
 
     mod function_queries {
+        mod queries {
+            use super::super::{FunctionQueries, FunctionQuery};
+
+            #[test]
+            fn exposes_the_canonical_query_slice() {
+                let texts = vec![
+                    "zeta::run".to_owned(),
+                    "alpha::run".to_owned(),
+                    "zeta::run".to_owned(),
+                ];
+                let queries =
+                    FunctionQueries::parse_queries(&texts).expect("the fixture queries must parse");
+
+                let observed: Vec<&str> = queries
+                    .queries()
+                    .iter()
+                    .map(FunctionQuery::original)
+                    .collect();
+
+                assert_eq!(observed, ["alpha::run", "zeta::run"]);
+            }
+        }
+
         mod parse_queries {
             use super::super::{
                 Error, FunctionQueries, MAX_FUNCTION_QUERIES, MAX_FUNCTION_QUERY_TOTAL_BYTES,
@@ -1895,6 +1918,33 @@ mod proptests {
     }
 
     mod function_queries {
+        mod queries {
+            use super::super::FunctionQueries;
+            use alloc::collections::BTreeSet;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn exposes_every_generated_distinct_query_in_order(
+                    names in prop::collection::vec("[a-z][a-z0-9_]{0,15}", 1..=8),
+                ) {
+                    let texts = names
+                        .iter()
+                        .map(|name| format!("module::{name}"))
+                        .collect::<Vec<_>>();
+                    let expected = texts.iter().cloned().collect::<BTreeSet<_>>()
+                        .into_iter().collect::<Vec<_>>();
+                    let queries = FunctionQueries::parse_queries(&texts)
+                        .expect("generated exact queries must parse");
+                    let observed = queries.queries().iter()
+                        .map(|query| query.original().to_owned())
+                        .collect::<Vec<_>>();
+
+                    prop_assert_eq!(observed, expected);
+                }
+            }
+        }
+
         mod parse_queries {
             use super::super::*;
             use alloc::collections::BTreeSet;
