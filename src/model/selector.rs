@@ -1432,6 +1432,22 @@ mod tests {
         }
     }
 
+    mod file_change {
+        mod kind {
+            use super::super::path;
+            use crate::model::selector::{ChangeKind, FileChange};
+
+            #[test]
+            fn returns_the_change_kind_and_its_path() {
+                let kind = ChangeKind::Modified(path("src/lib.rs"));
+                let change = FileChange::new(kind.clone(), Vec::new())
+                    .expect("the fixture modification must build");
+
+                assert_eq!(change.kind(), &kind);
+            }
+        }
+    }
+
     /// The `FileChange::new` contract.
     mod file_change_new {
         use super::path;
@@ -2617,6 +2633,42 @@ mod proptests {
                     SelectorKind::CurrentChange => String::new(),
                 };
                 prop_assert_eq!(parsed, start);
+            }
+        }
+    }
+
+    mod file_change {
+        mod kind {
+            use crate::model::repository::RepositoryPath;
+            use crate::model::selector::{
+                ChangeKind, FileChange, PURE_RENAME_SCORE, Rename, SimilarityScore,
+            };
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn retains_generated_change_kinds(name in "[a-z]{1,8}") {
+                    let old = RepositoryPath::parse(&format!("{name}-old"))
+                        .expect("generated old paths must parse");
+                    let new = RepositoryPath::parse(&format!("{name}-new"))
+                        .expect("generated new paths must parse");
+                    let score = SimilarityScore::new(PURE_RENAME_SCORE)
+                        .expect("the exact score must build");
+                    let rename = Rename::new(old.clone(), new.clone(), score)
+                        .expect("generated distinct paths must form a rename");
+                    let kinds = [
+                        ChangeKind::Added(new.clone()),
+                        ChangeKind::Deleted(old),
+                        ChangeKind::Modified(new),
+                        ChangeKind::Renamed(rename),
+                    ];
+
+                    for kind in kinds {
+                        let change = FileChange::new(kind.clone(), Vec::new())
+                            .expect("each generated kind must build without hunks");
+                        prop_assert_eq!(change.kind(), &kind);
+                    }
+                }
             }
         }
     }
