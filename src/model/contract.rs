@@ -1359,6 +1359,33 @@ mod tests {
                 assert_eq!(id.text(), spelling);
             }
         }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::RefusingWriter;
+                    use crate::model::contract::RunnerBinaryId;
+                    use core::fmt::{self, Write as _};
+
+                    #[test]
+                    fn renders_the_exact_runner_spelling() {
+                        for spelling in ["runner", "package::target/path-01_A"] {
+                            let id = RunnerBinaryId::parse(spelling).expect("runner ID must parse");
+                            assert_eq!(id.to_string(), spelling);
+                        }
+                    }
+
+                    #[test]
+                    fn propagates_a_writer_refusal() {
+                        let id =
+                            RunnerBinaryId::parse("package::target").expect("runner ID must parse");
+                        let mut sink = RefusingWriter { accepted: 0 };
+
+                        assert_eq!(write!(sink, "{id}"), Err(fmt::Error));
+                    }
+                }
+            }
+        }
     }
 
     /// Owner-qualified `ContractPrefix` contracts.
@@ -2892,6 +2919,25 @@ mod proptests {
                     let id = RunnerBinaryId::parse(&spelling).expect("runner ID must parse");
 
                     prop_assert_eq!(id.text(), spelling);
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::contract::RunnerBinaryId;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_runner_spellings(spelling in "[A-Za-z0-9_:/-]{1,32}") {
+                            let id = RunnerBinaryId::parse(&spelling)
+                                .expect("the generated runner ID must parse");
+
+                            prop_assert_eq!(id.to_string(), spelling);
+                        }
+                    }
                 }
             }
         }
