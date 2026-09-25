@@ -1002,10 +1002,6 @@ where
     clippy::expect_used,
     reason = "tests fail by panicking; the harness reports the message"
 )]
-#[expect(
-    clippy::single_call_fn,
-    reason = "each fixture helper names one contract component so the group bodies read as their contract"
-)]
 mod tests {
     use crate::model::contract::{
         BinaryKind, ClassTag, ContractPrefix, RunnerBinaryId, TestBinaryId, TestId, TestName,
@@ -1382,6 +1378,40 @@ mod tests {
                         let mut sink = RefusingWriter { accepted: 0 };
 
                         assert_eq!(write!(sink, "{id}"), Err(fmt::Error));
+                    }
+                }
+            }
+        }
+    }
+
+    mod test_binary_id {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::{RefusingWriter, binary};
+                    use crate::model::contract::{BinaryKind, RunnerBinaryId};
+                    use crate::model::function::{PackageName, TargetName};
+                    use core::fmt::{self, Write as _};
+
+                    #[test]
+                    fn renders_only_the_runner_owned_id() {
+                        let mut id = binary();
+                        id.package = PackageName::parse("different-package")
+                            .expect("the package name must parse");
+                        id.target = TargetName::parse("different-target")
+                            .expect("the target name must parse");
+                        id.kind = BinaryKind::Test;
+                        id.runner_id = RunnerBinaryId::parse("runner::bin/path-01")
+                            .expect("the runner ID must parse");
+
+                        assert_eq!(id.to_string(), "runner::bin/path-01");
+                    }
+
+                    #[test]
+                    fn propagates_a_writer_refusal() {
+                        let mut sink = RefusingWriter { accepted: 0 };
+
+                        assert_eq!(write!(sink, "{}", binary()), Err(fmt::Error));
                     }
                 }
             }
@@ -2936,6 +2966,44 @@ mod proptests {
                                 .expect("the generated runner ID must parse");
 
                             prop_assert_eq!(id.to_string(), spelling);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod test_binary_id {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::contract::{BinaryKind, RunnerBinaryId, TestBinaryId};
+                    use crate::model::function::{PackageName, TargetName};
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_the_generated_runner_id_independently_of_other_fields(
+                            package in "[a-z][a-z0-9_-]{0,7}",
+                            target in "[a-z][a-z0-9_-]{0,7}",
+                            kind in prop::sample::select(&[
+                                BinaryKind::Library,
+                                BinaryKind::Binary,
+                                BinaryKind::Test,
+                            ]),
+                            runner in "[A-Za-z0-9_:/-]{1,32}",
+                        ) {
+                            let id = TestBinaryId {
+                                package: PackageName::parse(&package)
+                                    .expect("the generated package must parse"),
+                                target: TargetName::parse(&target)
+                                    .expect("the generated target must parse"),
+                                kind,
+                                runner_id: RunnerBinaryId::parse(&runner)
+                                    .expect("the generated runner ID must parse"),
+                            };
+
+                            prop_assert_eq!(id.to_string(), runner);
                         }
                     }
                 }
