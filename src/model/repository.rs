@@ -2789,6 +2789,23 @@ mod tests {
                 assert_ne!(stable.tool(), branch.tool());
             }
         }
+
+        mod version {
+            use crate::model::repository::{ToolName, ToolProbe, Version};
+
+            #[test]
+            fn returns_the_parsed_pre_release_version() {
+                let probe = ToolProbe::parse(
+                    ToolName::RustcBranchCoverage,
+                    "rustc 1.100.0-nightly (2e2b193f8 2026-09-02)",
+                )
+                .expect("the nightly compiler report must parse");
+                let expected =
+                    Version::parse("1.100.0-nightly").expect("the fixture version must parse");
+
+                assert_eq!(probe.version(), &expected);
+            }
+        }
     }
 
     /// The `ToolVersions::new` contract.
@@ -3256,6 +3273,28 @@ mod proptests {
                         .expect("the selected tool report must parse");
 
                     prop_assert_eq!(probe.reported_name(), expected);
+                }
+            }
+        }
+
+        mod version {
+            use crate::model::repository::{ToolName, ToolProbe};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated u16 versions are valid")]
+                fn returns_generated_version_components(
+                    major in any::<u16>(),
+                    minor in any::<u16>(),
+                    patch in any::<u16>(),
+                ) {
+                    let expected = format!("{major}.{minor}.{patch}");
+                    let output = format!("cargo-llvm-cov {expected}");
+                    let probe = ToolProbe::parse(ToolName::CargoLlvmCov, &output)
+                        .expect("generated version reports must parse");
+
+                    prop_assert_eq!(probe.version().to_string(), expected);
                 }
             }
         }
