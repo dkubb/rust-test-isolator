@@ -1271,126 +1271,126 @@ mod tests {
                 );
             }
         }
-    }
 
-    /// The `Selector::parse` contract.
-    #[expect(
-        clippy::single_call_fn,
-        reason = "the fixture helper names the normal form the group asserts against"
-    )]
-    mod selector_parse {
-        use crate::model::selector::{
-            Error, MAX_SELECTOR_BYTES, RevisionExpression, Selector, SelectorKind,
-        };
+        /// The `Selector::parse` contract.
+        #[expect(
+            clippy::single_call_fn,
+            reason = "the fixture helper names the normal form the group asserts against"
+        )]
+        mod parse {
+            use crate::model::selector::{
+                Error, MAX_SELECTOR_BYTES, RevisionExpression, Selector, SelectorKind,
+            };
 
-        /// The normal form of a range starting at `main`.
-        fn from_main() -> SelectorKind {
-            SelectorKind::BaseToHead {
-                start: RevisionExpression::parse("main").expect("the fixture start parses"),
+            /// The normal form of a range starting at `main`.
+            fn from_main() -> SelectorKind {
+                SelectorKind::BaseToHead {
+                    start: RevisionExpression::parse("main").expect("the fixture start parses"),
+                }
             }
-        }
 
-        #[test]
-        fn parses_the_head_shorthand() {
-            let selector = Selector::parse("HEAD").expect("the shorthand parses");
-            assert_eq!(*selector.kind(), SelectorKind::CurrentChange);
-        }
+            #[test]
+            fn parses_the_head_shorthand() {
+                let selector = Selector::parse("HEAD").expect("the shorthand parses");
+                assert_eq!(*selector.kind(), SelectorKind::CurrentChange);
+            }
 
-        #[test]
-        fn retains_the_original_text_as_evidence() {
-            let selector = Selector::parse("main..HEAD").expect("an explicit end parses");
-            assert_eq!(selector.original(), "main..HEAD");
-        }
+            #[test]
+            fn retains_the_original_text_as_evidence() {
+                let selector = Selector::parse("main..HEAD").expect("an explicit end parses");
+                assert_eq!(selector.original(), "main..HEAD");
+            }
 
-        #[test]
-        fn normalizes_an_omitted_end_and_an_explicit_head_end_alike() {
-            let omitted = Selector::parse("main..").expect("an omitted end parses");
-            let explicit = Selector::parse("main..HEAD").expect("an explicit end parses");
-            assert_eq!(omitted.kind(), explicit.kind());
-        }
+            #[test]
+            fn normalizes_an_omitted_end_and_an_explicit_head_end_alike() {
+                let omitted = Selector::parse("main..").expect("an omitted end parses");
+                let explicit = Selector::parse("main..HEAD").expect("an explicit end parses");
+                assert_eq!(omitted.kind(), explicit.kind());
+            }
 
-        #[test]
-        fn normalizes_a_range_to_its_start_alone() {
-            let selector = Selector::parse("main..").expect("an omitted end parses");
-            assert_eq!(*selector.kind(), from_main());
-        }
+            #[test]
+            fn normalizes_a_range_to_its_start_alone() {
+                let selector = Selector::parse("main..").expect("an omitted end parses");
+                assert_eq!(*selector.kind(), from_main());
+            }
 
-        #[test]
-        fn rejects_an_end_that_is_not_head() {
-            assert_eq!(
-                Selector::parse("main..topic"),
-                Err(Error::UnsupportedForm {
-                    selector: "main..topic".to_owned(),
-                    reason: "a range ends at HEAD; a spelling Git must resolve is refused here",
-                })
-            );
-        }
+            #[test]
+            fn rejects_an_end_that_is_not_head() {
+                assert_eq!(
+                    Selector::parse("main..topic"),
+                    Err(Error::UnsupportedForm {
+                        selector: "main..topic".to_owned(),
+                        reason: "a range ends at HEAD; a spelling Git must resolve is refused here",
+                    })
+                );
+            }
 
-        #[test]
-        fn rejects_a_three_dot_range() {
-            assert_eq!(
-                Selector::parse("main...HEAD"),
-                Err(Error::UnsupportedForm {
-                    selector: "main...HEAD".to_owned(),
-                    reason: "three-dot ranges are outside the initial selector language",
-                })
-            );
-        }
+            #[test]
+            fn rejects_a_three_dot_range() {
+                assert_eq!(
+                    Selector::parse("main...HEAD"),
+                    Err(Error::UnsupportedForm {
+                        selector: "main...HEAD".to_owned(),
+                        reason: "three-dot ranges are outside the initial selector language",
+                    })
+                );
+            }
 
-        #[test]
-        fn rejects_a_standalone_revision() {
-            assert_eq!(
-                Selector::parse("main"),
-                Err(Error::UnsupportedForm {
-                    selector: "main".to_owned(),
-                    reason: "standalone revisions are outside the initial selector language",
-                })
-            );
-        }
+            #[test]
+            fn rejects_a_standalone_revision() {
+                assert_eq!(
+                    Selector::parse("main"),
+                    Err(Error::UnsupportedForm {
+                        selector: "main".to_owned(),
+                        reason: "standalone revisions are outside the initial selector language",
+                    })
+                );
+            }
 
-        #[test]
-        fn rejects_a_missing_start() {
-            assert_eq!(
-                Selector::parse("..HEAD"),
-                Err(Error::MissingStart {
-                    selector: "..HEAD".to_owned(),
-                })
-            );
-        }
+            #[test]
+            fn rejects_a_missing_start() {
+                assert_eq!(
+                    Selector::parse("..HEAD"),
+                    Err(Error::MissingStart {
+                        selector: "..HEAD".to_owned(),
+                    })
+                );
+            }
 
-        #[test]
-        fn rejects_two_ranges() {
-            assert_eq!(
-                Selector::parse("a..b..c"),
-                Err(Error::UnsupportedForm {
-                    selector: "a..b..c".to_owned(),
-                    reason: "a selector holds exactly one two-dot range",
-                })
-            );
-        }
+            #[test]
+            fn rejects_two_ranges() {
+                assert_eq!(
+                    Selector::parse("a..b..c"),
+                    Err(Error::UnsupportedForm {
+                        selector: "a..b..c".to_owned(),
+                        reason: "a selector holds exactly one two-dot range",
+                    })
+                );
+            }
 
-        #[test]
-        fn rejects_whitespace_in_the_start() {
-            assert_eq!(
-                Selector::parse("ma in..HEAD"),
-                Err(Error::Malformed {
-                    domain: "revision expression",
-                    detail: "character ' ' is not allowed in an expression".to_owned(),
-                })
-            );
-        }
+            #[test]
+            fn rejects_whitespace_in_the_start() {
+                assert_eq!(
+                    Selector::parse("ma in..HEAD"),
+                    Err(Error::Malformed {
+                        domain: "revision expression",
+                        detail: "character ' ' is not allowed in an expression".to_owned(),
+                    })
+                );
+            }
 
-        #[test]
-        fn rejects_one_byte_past_the_longest_selector() {
-            let length = MAX_SELECTOR_BYTES.wrapping_add(1);
-            assert_eq!(
-                Selector::parse(&"a".repeat(length)),
-                Err(Error::TooLong {
-                    domain: "selector",
-                    limit: MAX_SELECTOR_BYTES,
-                    length,
-                })
-            );
+            #[test]
+            fn rejects_one_byte_past_the_longest_selector() {
+                let length = MAX_SELECTOR_BYTES.wrapping_add(1);
+                assert_eq!(
+                    Selector::parse(&"a".repeat(length)),
+                    Err(Error::TooLong {
+                        domain: "selector",
+                        limit: MAX_SELECTOR_BYTES,
+                        length,
+                    })
+                );
+            }
         }
     }
 
@@ -3060,37 +3060,67 @@ mod proptests {
                 }
             }
         }
-    }
 
-    /// The `Selector::parse` contract.
-    mod selector_parse {
-        use crate::model::selector::{Selector, SelectorKind};
-        use proptest::prelude::{prop_assert_eq, proptest};
-        use proptest::string::string_regex;
+        /// The `Selector::parse` contract.
+        mod parse {
+            use crate::model::selector::{Error, MAX_SELECTOR_BYTES, Selector, SelectorKind};
+            use proptest::prelude::{prop_assert_eq, proptest};
+            use proptest::string::string_regex;
 
-        proptest! {
-            #[test]
-            fn equivalent_end_spellings_share_one_normal_form(
-                start in string_regex("[a-z][a-z0-9]{0,15}").expect("the pattern must compile")
-            ) {
-                let omitted = Selector::parse(&format!("{start}.."))
-                    .expect("an omitted end must parse");
-                let explicit = Selector::parse(&format!("{start}..HEAD"))
-                    .expect("an explicit end must parse");
-                prop_assert_eq!(omitted.kind(), explicit.kind());
-            }
+            proptest! {
+                #[test]
+                fn equivalent_end_spellings_share_one_normal_form(
+                    start in string_regex("[a-z][a-z0-9]{0,15}").expect("the pattern must compile")
+                ) {
+                    let omitted = Selector::parse(&format!("{start}.."))
+                        .expect("an omitted end must parse");
+                    let explicit = Selector::parse(&format!("{start}..HEAD"))
+                        .expect("an explicit end must parse");
+                    prop_assert_eq!(omitted.kind(), explicit.kind());
+                }
 
-            #[test]
-            fn the_normal_form_keeps_only_the_start(
-                start in string_regex("[a-z][a-z0-9]{0,15}").expect("the pattern must compile")
-            ) {
-                let selector = Selector::parse(&format!("{start}.."))
-                    .expect("an omitted end must parse");
-                let parsed = match selector.kind().clone() {
-                    SelectorKind::BaseToHead { start: expression } => expression.text().to_owned(),
-                    SelectorKind::CurrentChange => String::new(),
-                };
-                prop_assert_eq!(parsed, start);
+                #[test]
+                fn the_normal_form_keeps_only_the_start(
+                    start in string_regex("[a-z][a-z0-9]{0,15}").expect("the pattern must compile")
+                ) {
+                    let selector = Selector::parse(&format!("{start}.."))
+                        .expect("an omitted end must parse");
+                    let parsed = match selector.kind().clone() {
+                        SelectorKind::BaseToHead { start: expression } => expression.text().to_owned(),
+                        SelectorKind::CurrentChange => String::new(),
+                    };
+                    prop_assert_eq!(parsed, start);
+                }
+
+                #[test]
+                fn rejects_generated_overlong_selectors(
+                    suffix in "[a-z]{1,32}",
+                ) {
+                    let length = MAX_SELECTOR_BYTES.wrapping_add(suffix.len());
+                    let selector = format!("{}{suffix}", "a".repeat(MAX_SELECTOR_BYTES));
+
+                    prop_assert_eq!(
+                        Selector::parse(&selector),
+                        Err(Error::TooLong {
+                            domain: "selector",
+                            limit: MAX_SELECTOR_BYTES,
+                            length,
+                        })
+                    );
+                }
+
+                #[test]
+                fn rejects_generated_standalone_revisions(
+                    revision in "[a-z]{1,16}",
+                ) {
+                    prop_assert_eq!(
+                        Selector::parse(&revision),
+                        Err(Error::UnsupportedForm {
+                            selector: revision,
+                            reason: "standalone revisions are outside the initial selector language",
+                        })
+                    );
+                }
             }
         }
     }
