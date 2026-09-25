@@ -1433,6 +1433,40 @@ mod tests {
     }
 
     mod file_change {
+        mod hunks {
+            use super::super::path;
+            use crate::model::selector::{ChangeKind, FileChange, Hunk, LineSpan};
+            use core::num::NonZeroU32;
+
+            fn hunk(line: u32) -> Hunk {
+                let positive_line = NonZeroU32::new(line).expect("fixture lines are positive");
+                Hunk::new(
+                    LineSpan::Present {
+                        start: positive_line,
+                        count: positive_line,
+                    },
+                    LineSpan::Present {
+                        start: positive_line,
+                        count: positive_line,
+                    },
+                )
+                .expect("the fixture hunk must build")
+            }
+
+            #[test]
+            fn preserves_empty_and_ordered_hunk_sequences() {
+                let empty = FileChange::new(ChangeKind::Modified(path("logo.png")), Vec::new())
+                    .expect("a binary modification must build");
+                let hunks = vec![hunk(2), hunk(1)];
+                let nonempty =
+                    FileChange::new(ChangeKind::Modified(path("src/lib.rs")), hunks.clone())
+                        .expect("a modification with hunks must build");
+
+                assert!(empty.hunks().is_empty());
+                assert_eq!(nonempty.hunks(), hunks);
+            }
+        }
+
         mod kind {
             use super::super::path;
             use crate::model::selector::{ChangeKind, FileChange};
@@ -2638,6 +2672,37 @@ mod proptests {
     }
 
     mod file_change {
+        mod hunks {
+            use crate::model::repository::RepositoryPath;
+            use crate::model::selector::{ChangeKind, FileChange, Hunk, LineSpan};
+            use core::num::NonZeroU32;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_hunk_sequences(
+                    lines in prop::collection::vec(any::<u8>(), 0..8),
+                ) {
+                    let hunks = lines.into_iter().map(|byte| {
+                        let line = NonZeroU32::new(u32::from(byte) + 1)
+                            .expect("generated lines are positive");
+                        Hunk::new(
+                            LineSpan::Present { start: line, count: line },
+                            LineSpan::Present { start: line, count: line },
+                        ).expect("generated hunks must build")
+                    }).collect::<Vec<_>>();
+                    let path = RepositoryPath::parse("src/lib.rs")
+                        .expect("the fixture path must parse");
+                    let change = FileChange::new(
+                        ChangeKind::Modified(path),
+                        hunks.clone(),
+                    ).expect("a modification with generated hunks must build");
+
+                    prop_assert_eq!(change.hunks(), hunks);
+                }
+            }
+        }
+
         mod kind {
             use crate::model::repository::RepositoryPath;
             use crate::model::selector::{
