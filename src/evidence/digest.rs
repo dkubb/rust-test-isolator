@@ -194,6 +194,20 @@ mod tests {
     }
 
     mod encoder {
+        mod bytes {
+            use crate::model::digest::Encoder;
+
+            #[test]
+            fn returns_the_current_framed_bytes_without_consuming_them() {
+                let mut encoder = Encoder::new();
+                assert_eq!(encoder.bytes(), b"");
+
+                encoder.field_bytes(b"ab");
+                assert_eq!(encoder.bytes(), b"2:ab");
+                assert_eq!(encoder.bytes(), b"2:ab");
+            }
+        }
+
         mod new {
             use crate::model::digest::Encoder;
 
@@ -325,6 +339,34 @@ mod proptests {
     }
 
     mod encoder {
+        mod bytes {
+            use crate::model::digest::Encoder;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn reads_back_each_generated_field_sequence(
+                    fields in prop::collection::vec(
+                        prop::collection::vec(any::<u8>(), 0..32),
+                        0..8,
+                    ),
+                ) {
+                    let mut encoder = Encoder::new();
+                    let mut expected = Vec::new();
+
+                    for field in fields {
+                        encoder.field_bytes(&field);
+                        expected.extend_from_slice(field.len().to_string().as_bytes());
+                        expected.push(b':');
+                        expected.extend_from_slice(&field);
+                        prop_assert_eq!(encoder.bytes(), expected.as_slice());
+                    }
+
+                    prop_assert_eq!(encoder.bytes(), expected.as_slice());
+                }
+            }
+        }
+
         mod new {
             use crate::model::digest::Encoder;
             use proptest::prelude::*;
