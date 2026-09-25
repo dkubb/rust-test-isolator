@@ -1398,40 +1398,6 @@ mod tests {
         }
     }
 
-    /// The `SimilarityScore::new` contract.
-    mod similarity_score_new {
-        use crate::model::selector::{Error, PURE_RENAME_SCORE, SimilarityScore};
-
-        #[test]
-        fn accepts_the_least_score() {
-            let score = SimilarityScore::new(1).expect("the least score builds");
-            assert_eq!(score.get(), 1);
-        }
-
-        #[test]
-        fn accepts_the_exact_rename_score() {
-            let score = SimilarityScore::new(PURE_RENAME_SCORE).expect("the ceiling builds");
-            assert!(score.is_exact());
-        }
-
-        #[test]
-        fn reports_a_lower_score_as_inexact() {
-            let score = SimilarityScore::new(99).expect("a lower score builds");
-            assert!(!score.is_exact());
-        }
-
-        #[test]
-        fn rejects_zero() {
-            assert_eq!(SimilarityScore::new(0), Err(Error::Score { score: 0 }));
-        }
-
-        #[test]
-        fn rejects_one_past_the_exact_rename_score() {
-            let score = PURE_RENAME_SCORE.wrapping_add(1);
-            assert_eq!(SimilarityScore::new(score), Err(Error::Score { score }));
-        }
-    }
-
     /// The `Rename::new` contract.
     mod rename_new {
         use super::path;
@@ -1831,6 +1797,39 @@ mod tests {
     }
 
     mod similarity_score {
+        mod new {
+            use crate::model::selector::{Error, PURE_RENAME_SCORE, SimilarityScore};
+
+            #[test]
+            fn accepts_the_least_score() {
+                let score = SimilarityScore::new(1).expect("the least score builds");
+                assert_eq!(score.get(), 1);
+            }
+
+            #[test]
+            fn accepts_the_exact_rename_score() {
+                let score = SimilarityScore::new(PURE_RENAME_SCORE).expect("the ceiling builds");
+                assert!(score.is_exact());
+            }
+
+            #[test]
+            fn reports_a_lower_score_as_inexact() {
+                let score = SimilarityScore::new(99).expect("a lower score builds");
+                assert!(!score.is_exact());
+            }
+
+            #[test]
+            fn rejects_zero() {
+                assert_eq!(SimilarityScore::new(0), Err(Error::Score { score: 0 }));
+            }
+
+            #[test]
+            fn rejects_one_past_the_exact_rename_score() {
+                let score = PURE_RENAME_SCORE.wrapping_add(1);
+                assert_eq!(SimilarityScore::new(score), Err(Error::Score { score }));
+            }
+        }
+
         mod is_exact {
             use crate::model::selector::{PURE_RENAME_SCORE, SimilarityScore};
 
@@ -2112,6 +2111,24 @@ mod proptests {
     }
 
     mod similarity_score {
+        mod new {
+            use crate::model::selector::{Error, PURE_RENAME_SCORE, SimilarityScore};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn accepts_exactly_the_valid_score_range(score in any::<u8>()) {
+                    let observed = SimilarityScore::new(score).map(SimilarityScore::get);
+                    let expected = if (1..=PURE_RENAME_SCORE).contains(&score) {
+                        Ok(score)
+                    } else {
+                        Err(Error::Score { score })
+                    };
+                    prop_assert_eq!(observed, expected);
+                }
+            }
+        }
+
         mod is_exact {
             use crate::model::selector::{PURE_RENAME_SCORE, SimilarityScore};
             use proptest::prelude::*;
