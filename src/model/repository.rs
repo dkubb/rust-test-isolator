@@ -3029,6 +3029,51 @@ mod tests {
                 assert_eq!(exact.exact(ToolName::CargoMutants), None);
             }
         }
+
+        mod pins {
+            use crate::model::repository::{ToolName, ToolProbe, ToolVersions, Version};
+
+            #[test]
+            fn yields_declared_and_probed_pins_in_canonical_order() {
+                let declared = ToolVersions::new(vec![
+                    (
+                        ToolName::CargoLlvmCov,
+                        Version::parse("0.8.7").expect("the coverage version must parse"),
+                    ),
+                    (
+                        ToolName::Rustc,
+                        Version::parse("1.98.1").expect("the compiler version must parse"),
+                    ),
+                ])
+                .expect("the declared pins must build");
+                let probed = ToolVersions::from_probes(vec![
+                    ToolProbe::parse(ToolName::CargoLlvmCov, "cargo-llvm-cov 0.8.7")
+                        .expect("the coverage report must parse"),
+                    ToolProbe::parse(ToolName::Rustc, "rustc 1.98.1")
+                        .expect("the compiler report must parse"),
+                ])
+                .expect("the exact pins must build");
+                let expected = vec![
+                    (ToolName::Rustc, "1.98.1".to_owned()),
+                    (ToolName::CargoLlvmCov, "0.8.7".to_owned()),
+                ];
+
+                assert_eq!(
+                    declared
+                        .pins()
+                        .map(|(tool, version)| (tool, version.to_string()))
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+                assert_eq!(
+                    probed
+                        .pins()
+                        .map(|(tool, version)| (tool, version.to_string()))
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        }
     }
 
     /// The `RepositorySnapshot::new` contract.
@@ -3408,6 +3453,71 @@ mod proptests {
                     prop_assert_eq!(exact.exact(ToolName::Rustc), Some(&probe));
                     prop_assert_eq!(declared.exact(ToolName::Rustc), None);
                     prop_assert_eq!(exact.exact(ToolName::CargoMutants), None);
+                }
+            }
+        }
+
+        mod pins {
+            use crate::model::repository::{ToolName, ToolProbe, ToolVersions, Version};
+            use proptest::prelude::*;
+
+            const OPTIONAL_TOOLS: [ToolName; 6] = [
+                ToolName::Cargo,
+                ToolName::CargoBranchCoverage,
+                ToolName::RustcBranchCoverage,
+                ToolName::CargoNextest,
+                ToolName::CargoLlvmCov,
+                ToolName::CargoMutants,
+            ];
+
+            proptest! {
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated pins are valid")]
+                fn yields_generated_declared_and_probed_pins_in_order(
+                    tool in prop::sample::select(&OPTIONAL_TOOLS),
+                    compiler_major in any::<u16>(),
+                    other_major in any::<u16>(),
+                ) {
+                    let compiler_text = format!("{compiler_major}.0.0");
+                    let other_text = format!("{other_major}.0.0");
+                    let declared = ToolVersions::new(vec![
+                        (tool, Version::parse(&other_text)
+                            .expect("the generated optional version must parse")),
+                        (ToolName::Rustc, Version::parse(&compiler_text)
+                            .expect("the generated compiler version must parse")),
+                    ])
+                    .expect("the generated declared pins must build");
+                    let probed = ToolVersions::from_probes(vec![
+                        ToolProbe::parse(
+                            tool,
+                            &format!("{} {other_text}", tool.reported_name()),
+                        )
+                        .expect("the generated optional report must parse"),
+                        ToolProbe::parse(
+                            ToolName::Rustc,
+                            &format!("rustc {compiler_text}"),
+                        )
+                        .expect("the generated compiler report must parse"),
+                    ])
+                    .expect("the generated exact pins must build");
+                    let mut expected = vec![
+                        (ToolName::Rustc, compiler_text),
+                        (tool, other_text),
+                    ];
+                    expected.sort_by_key(|(pin_tool, _)| *pin_tool);
+
+                    prop_assert_eq!(
+                        declared.pins()
+                            .map(|(pin_tool, version)| (pin_tool, version.to_string()))
+                            .collect::<Vec<_>>(),
+                        expected.clone()
+                    );
+                    prop_assert_eq!(
+                        probed.pins()
+                            .map(|(pin_tool, version)| (pin_tool, version.to_string()))
+                            .collect::<Vec<_>>(),
+                        expected
+                    );
                 }
             }
         }
