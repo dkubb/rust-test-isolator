@@ -1956,6 +1956,21 @@ mod tests {
     }
 
     mod pre_release {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::repository::PreRelease;
+
+                    #[test]
+                    fn renders_back_to_the_parsed_text() {
+                        let token =
+                            PreRelease::parse("nightly").expect("the fixture token must parse");
+                        assert_eq!(token.to_string(), "nightly");
+                    }
+                }
+            }
+        }
+
         /// The `PreRelease::parse` contract.
         mod parse {
             use crate::model::repository::{Error, MAX_PRE_RELEASE_BYTES, PreRelease};
@@ -2005,12 +2020,6 @@ mod tests {
                         domain: "pre-release",
                     })
                 );
-            }
-
-            #[test]
-            fn renders_back_to_the_parsed_text() {
-                let token = PreRelease::parse("nightly").expect("the fixture token must parse");
-                assert_eq!(token.to_string(), "nightly");
             }
         }
 
@@ -3361,6 +3370,24 @@ mod proptests {
     }
 
     mod pre_release {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::repository::PreRelease;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_valid_tokens(text in "[A-Za-z0-9.-]{1,32}") {
+                            let token = PreRelease::parse(&text)
+                                .expect("generated token text must parse");
+                            prop_assert_eq!(token.to_string(), text);
+                        }
+                    }
+                }
+            }
+        }
+
         mod parse {
             use crate::model::repository::{Error, MAX_PRE_RELEASE_BYTES, PreRelease};
             use proptest::prelude::*;
