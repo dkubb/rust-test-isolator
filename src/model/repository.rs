@@ -2038,6 +2038,21 @@ mod tests {
 
     /// The `PathSegment::parse` contract.
     mod path_segment {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::repository::PathSegment;
+
+                    #[test]
+                    fn renders_the_exact_parsed_component() {
+                        let segment = PathSegment::parse("r\u{e9}sum\u{e9}.txt")
+                            .expect("the fixture component must parse");
+                        assert_eq!(segment.to_string(), "r\u{e9}sum\u{e9}.txt");
+                    }
+                }
+            }
+        }
+
         mod parse {
             use crate::model::repository::{Error, MAX_SEGMENT_BYTES, PathSegment};
 
@@ -4454,6 +4469,26 @@ mod proptests {
     }
 
     mod path_segment {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::repository::PathSegment;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_valid_components(
+                            text in "[a-z][a-z0-9._-]{0,31}",
+                        ) {
+                            let segment = PathSegment::parse(&text)
+                                .expect("generated component must parse");
+                            prop_assert_eq!(segment.to_string(), text);
+                        }
+                    }
+                }
+            }
+        }
+
         mod parse {
             use crate::model::repository::{Error, MAX_SEGMENT_BYTES, PathSegment};
             use proptest::prelude::*;
