@@ -1545,6 +1545,29 @@ mod tests {
     }
 
     mod object_id {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::{RefusingWriter, SAMPLE_OID};
+                    use crate::model::repository::ObjectId;
+                    use core::fmt::{self, Write as _};
+
+                    #[test]
+                    fn renders_a_canonical_digest() {
+                        let id = ObjectId::parse(SAMPLE_OID).expect("a canonical ID must parse");
+                        assert_eq!(id.to_string(), SAMPLE_OID);
+                    }
+
+                    #[test]
+                    fn refuses_to_render_past_a_refused_write() {
+                        let id = ObjectId::parse(SAMPLE_OID).expect("a canonical ID must parse");
+                        let mut sink = RefusingWriter { accepted: 0 };
+                        assert_eq!(write!(sink, "{id}"), Err(fmt::Error));
+                    }
+                }
+            }
+        }
+
         mod from_bytes {
             use crate::model::repository::{OBJECT_ID_BYTES, ObjectId};
 
@@ -1762,20 +1785,6 @@ mod tests {
                 .to_string(),
                 "tool cargo-nextest is not pinned"
             );
-        }
-    }
-
-    /// The `ObjectId` rendering contract.
-    mod object_id_display {
-        use super::{RefusingWriter, SAMPLE_OID};
-        use crate::model::repository::ObjectId;
-        use core::fmt::{self, Write as _};
-
-        #[test]
-        fn refuses_to_render_past_a_refused_write() {
-            let id = ObjectId::parse(SAMPLE_OID).expect("a canonical ID must parse");
-            let mut sink = RefusingWriter { accepted: 0 };
-            assert_eq!(write!(sink, "{id}"), Err(fmt::Error));
         }
     }
 
@@ -4402,6 +4411,52 @@ mod proptests {
     }
 
     mod object_id {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::repository::{OBJECT_ID_BYTES, ObjectId};
+                    use core::fmt::{self, Write as _};
+                    use proptest::prelude::*;
+
+                    struct RefusingWriter;
+
+                    #[expect(
+                        clippy::missing_trait_methods,
+                        reason = "the provided defaults route through the refusing write_str"
+                    )]
+                    impl fmt::Write for RefusingWriter {
+                        fn write_str(&mut self, _: &str) -> fmt::Result {
+                            Err(fmt::Error)
+                        }
+                    }
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_digest_bytes(
+                            digest in any::<[u8; OBJECT_ID_BYTES]>(),
+                        ) {
+                            let id = ObjectId::from_bytes(digest);
+                            let mut expected = String::new();
+                            for byte in digest {
+                                write!(expected, "{byte:02x}")
+                                    .expect("writing to a string must succeed");
+                            }
+                            prop_assert_eq!(id.to_string(), expected);
+                        }
+
+                        #[test]
+                        fn propagates_generated_writer_failures(
+                            digest in any::<[u8; OBJECT_ID_BYTES]>(),
+                        ) {
+                            let id = ObjectId::from_bytes(digest);
+                            let mut sink = RefusingWriter;
+                            prop_assert_eq!(write!(sink, "{id}"), Err(fmt::Error));
+                        }
+                    }
+                }
+            }
+        }
+
         mod from_bytes {
             use crate::model::repository::{OBJECT_ID_BYTES, ObjectId};
             use proptest::prelude::*;
