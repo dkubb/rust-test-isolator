@@ -1219,6 +1219,37 @@ mod tests {
         }
     }
 
+    mod error {
+        mod from {
+            mod function_error {
+                use crate::model::contract::Error;
+                use crate::model::function::Error as FunctionError;
+
+                #[test]
+                fn retains_each_underlying_identity_failure() {
+                    let sources = [
+                        FunctionError::Empty {
+                            domain: "identifier",
+                        },
+                        FunctionError::TooLong {
+                            domain: "identifier length",
+                            limit: 255,
+                            length: 256,
+                        },
+                        FunctionError::Malformed {
+                            domain: "identifier",
+                            detail: "space is not allowed".to_owned(),
+                        },
+                    ];
+
+                    for source in sources {
+                        assert_eq!(Error::from(source.clone()), Error::Identity { source });
+                    }
+                }
+            }
+        }
+    }
+
     mod test_class {
         mod module_name {
             use crate::model::contract::TestClass;
@@ -2853,6 +2884,44 @@ mod proptests {
         TargetName, TraitPath, TypePath,
     };
     use core::iter::once;
+
+    mod error {
+        mod from {
+            mod function_error {
+                use crate::model::contract::Error;
+                use crate::model::function::Error as FunctionError;
+                use proptest::prelude::*;
+
+                proptest! {
+                    #[test]
+                    fn preserves_generated_identity_failures(
+                        detail in "[a-zA-Z0-9 ]{0,16}",
+                        limit in any::<usize>(),
+                        length in any::<usize>(),
+                    ) {
+                        let sources = [
+                            FunctionError::Malformed {
+                                domain: "identifier",
+                                detail,
+                            },
+                            FunctionError::TooLong {
+                                domain: "identifier length",
+                                limit,
+                                length,
+                            },
+                        ];
+
+                        for source in sources {
+                            prop_assert_eq!(
+                                Error::from(source.clone()),
+                                Error::Identity { source },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     mod binary_kind {
         mod name {
