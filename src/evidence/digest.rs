@@ -208,6 +208,20 @@ mod tests {
             }
         }
 
+        mod field {
+            use crate::model::digest::Encoder;
+
+            #[test]
+            fn frames_text_by_utf8_byte_length() {
+                let mut encoder = Encoder::new();
+                assert_eq!(encoder.field("\u{e9}").bytes(), "2:\u{e9}".as_bytes());
+                assert_eq!(
+                    encoder.field("\u{1f642}").bytes(),
+                    "2:\u{e9}4:\u{1f642}".as_bytes(),
+                );
+            }
+        }
+
         mod field_bytes {
             use crate::model::digest::Encoder;
 
@@ -374,6 +388,28 @@ mod proptests {
                     }
 
                     prop_assert_eq!(encoder.bytes(), expected.as_slice());
+                }
+            }
+        }
+
+        mod field {
+            use crate::model::digest::Encoder;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn frames_generated_text_by_encoded_byte_length(
+                    first in any::<String>(),
+                    second in any::<String>(),
+                ) {
+                    let mut encoder = Encoder::new();
+                    encoder.field(&first).field(&second);
+
+                    let expected = format!(
+                        "{}:{}{}:{}",
+                        first.len(), first, second.len(), second,
+                    );
+                    prop_assert_eq!(encoder.bytes(), expected.as_bytes());
                 }
             }
         }
