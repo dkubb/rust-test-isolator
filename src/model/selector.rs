@@ -1125,92 +1125,91 @@ mod tests {
         }
     }
 
-    /// The `RevisionExpression::parse` contract.
-    mod revision_expression_parse {
-        use crate::model::selector::{Error, MAX_REVISION_BYTES, RevisionExpression};
-
-        #[test]
-        fn accepts_an_ordinary_expression() {
-            let expression = RevisionExpression::parse("HEAD~3").expect("a suffix form parses");
-            assert_eq!(expression.text(), "HEAD~3");
-        }
-
-        #[test]
-        fn accepts_the_longest_expression() {
-            let longest = "a".repeat(MAX_REVISION_BYTES);
-            let expression = RevisionExpression::parse(&longest).expect("the bound parses");
-            assert_eq!(expression.text(), longest);
-        }
-
-        #[test]
-        fn rejects_one_byte_past_the_longest_expression() {
-            let length = MAX_REVISION_BYTES.wrapping_add(1);
-            assert_eq!(
-                RevisionExpression::parse(&"a".repeat(length)),
-                Err(Error::TooLong {
-                    domain: "revision expression",
-                    limit: MAX_REVISION_BYTES,
-                    length,
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_an_empty_expression() {
-            assert_eq!(
-                RevisionExpression::parse(""),
-                Err(Error::Empty {
-                    domain: "revision expression"
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_a_leading_dash_that_would_reach_git_as_an_option() {
-            assert_eq!(
-                RevisionExpression::parse("--all"),
-                Err(Error::Malformed {
-                    domain: "revision expression",
-                    detail: "a leading dash would reach Git as an option".to_owned(),
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_an_embedded_range_separator() {
-            assert_eq!(
-                RevisionExpression::parse("a..b"),
-                Err(Error::Malformed {
-                    domain: "revision expression",
-                    detail: "a range separator is not part of one expression".to_owned(),
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_embedded_whitespace() {
-            assert_eq!(
-                RevisionExpression::parse("HEAD 1"),
-                Err(Error::Malformed {
-                    domain: "revision expression",
-                    detail: "character ' ' is not allowed in an expression".to_owned(),
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_an_embedded_newline() {
-            assert_eq!(
-                RevisionExpression::parse("HEAD\n"),
-                Err(Error::Malformed {
-                    domain: "revision expression",
-                    detail: "character '\\n' is not allowed in an expression".to_owned(),
-                })
-            );
-        }
-    }
-
     mod revision_expression {
+        mod parse {
+            use crate::model::selector::{Error, MAX_REVISION_BYTES, RevisionExpression};
+
+            #[test]
+            fn accepts_an_ordinary_expression() {
+                let expression = RevisionExpression::parse("HEAD~3").expect("a suffix form parses");
+                assert_eq!(expression.text(), "HEAD~3");
+            }
+
+            #[test]
+            fn accepts_the_longest_expression() {
+                let longest = "a".repeat(MAX_REVISION_BYTES);
+                let expression = RevisionExpression::parse(&longest).expect("the bound parses");
+                assert_eq!(expression.text(), longest);
+            }
+
+            #[test]
+            fn rejects_one_byte_past_the_longest_expression() {
+                let length = MAX_REVISION_BYTES.wrapping_add(1);
+                assert_eq!(
+                    RevisionExpression::parse(&"a".repeat(length)),
+                    Err(Error::TooLong {
+                        domain: "revision expression",
+                        limit: MAX_REVISION_BYTES,
+                        length,
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_an_empty_expression() {
+                assert_eq!(
+                    RevisionExpression::parse(""),
+                    Err(Error::Empty {
+                        domain: "revision expression"
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_a_leading_dash_that_would_reach_git_as_an_option() {
+                assert_eq!(
+                    RevisionExpression::parse("--all"),
+                    Err(Error::Malformed {
+                        domain: "revision expression",
+                        detail: "a leading dash would reach Git as an option".to_owned(),
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_an_embedded_range_separator() {
+                assert_eq!(
+                    RevisionExpression::parse("a..b"),
+                    Err(Error::Malformed {
+                        domain: "revision expression",
+                        detail: "a range separator is not part of one expression".to_owned(),
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_embedded_whitespace() {
+                assert_eq!(
+                    RevisionExpression::parse("HEAD 1"),
+                    Err(Error::Malformed {
+                        domain: "revision expression",
+                        detail: "character ' ' is not allowed in an expression".to_owned(),
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_an_embedded_newline() {
+                assert_eq!(
+                    RevisionExpression::parse("HEAD\n"),
+                    Err(Error::Malformed {
+                        domain: "revision expression",
+                        detail: "character '\\n' is not allowed in an expression".to_owned(),
+                    })
+                );
+            }
+        }
+
         mod text {
             use crate::model::selector::RevisionExpression;
 
@@ -2468,6 +2467,67 @@ mod proptests {
     }
 
     mod revision_expression {
+        mod parse {
+            use crate::model::selector::{Error, MAX_REVISION_BYTES, RevisionExpression};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn accepts_generated_revision_spellings(
+                    text in "[a-z][a-z0-9_/-]{0,31}",
+                ) {
+                    let expression = RevisionExpression::parse(&text)
+                        .expect("the generated expression must parse");
+                    prop_assert_eq!(expression.text(), text);
+                }
+
+                #[test]
+                fn rejects_generated_leading_options_and_range_separators(
+                    text in "[a-z]{1,16}",
+                ) {
+                    let leading_option = matches!(
+                        RevisionExpression::parse(&format!("-{text}")),
+                        Err(Error::Malformed { domain: "revision expression", .. })
+                    );
+                    let range_separator = matches!(
+                        RevisionExpression::parse(&format!("{text}..HEAD")),
+                        Err(Error::Malformed { domain: "revision expression", .. })
+                    );
+                    prop_assert!(leading_option);
+                    prop_assert!(range_separator);
+                }
+
+                #[test]
+                fn rejects_generated_empty_and_overlong_expressions(
+                    suffix in "[a-z]{1,32}",
+                ) {
+                    let empty = RevisionExpression::parse("");
+                    prop_assert_eq!(empty, Err(Error::Empty {
+                        domain: "revision expression",
+                    }));
+                    let length = MAX_REVISION_BYTES.wrapping_add(suffix.len());
+                    let overlong = RevisionExpression::parse(&"a".repeat(length));
+                    prop_assert_eq!(overlong, Err(Error::TooLong {
+                        domain: "revision expression",
+                        limit: MAX_REVISION_BYTES,
+                        length,
+                    }));
+                }
+
+                #[test]
+                fn rejects_generated_whitespace_and_control_characters(
+                    text in "[a-z]{1,16}",
+                ) {
+                    let whitespace = RevisionExpression::parse(&format!("{text} {text}"));
+                    let control = RevisionExpression::parse(&format!("{text}\0"));
+                    let whitespace_rejected = matches!(whitespace, Err(Error::Malformed { .. }));
+                    let control_rejected = matches!(control, Err(Error::Malformed { .. }));
+                    prop_assert!(whitespace_rejected);
+                    prop_assert!(control_rejected);
+                }
+            }
+        }
+
         mod text {
             use crate::model::selector::RevisionExpression;
             use proptest::prelude::*;
