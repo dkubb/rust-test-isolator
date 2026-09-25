@@ -2161,6 +2161,32 @@ mod tests {
     }
 
     mod resolved_change {
+        mod changes {
+            use super::super::{path, range_dispatch};
+            use crate::model::selector::{
+                ChangeKind, ChangeSet, FileChange, ResolvedChange, Selector,
+            };
+
+            #[test]
+            fn returns_the_composed_canonical_change_set() {
+                let changes = ["b.rs", "a.rs"]
+                    .into_iter()
+                    .map(|name| {
+                        FileChange::new(ChangeKind::Modified(path(name)), Vec::new())
+                            .expect("the fixture change must build")
+                    })
+                    .collect();
+                let expected =
+                    ChangeSet::new(changes).expect("distinct fixture changes must build");
+                let selector = Selector::parse("main..").expect("the range selector must parse");
+                let resolved =
+                    ResolvedChange::compose(selector, range_dispatch(), expected.clone())
+                        .expect("the range selector and dispatch must compose");
+
+                assert_eq!(resolved.changes(), &expected);
+            }
+        }
+
         /// The `ResolvedChange::compose` contract.
         mod compose {
             use super::super::{commit_tree, object_id, range_dispatch};
@@ -2670,6 +2696,44 @@ mod proptests {
     }
 
     mod resolved_change {
+        mod changes {
+            use super::super::commit_tree;
+            use crate::model::repository::RepositoryPath;
+            use crate::model::selector::{
+                ChangeKind, ChangeSet, Dispatch, FileChange, ResolvedChange, Selector,
+            };
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_composed_change_sets(
+                    head in commit_tree(),
+                    names in prop::collection::vec("[a-z]{1,8}", 0..6),
+                ) {
+                    let mut unique = names;
+                    unique.sort();
+                    unique.dedup();
+                    let changes = unique.iter().map(|name| {
+                        let path = RepositoryPath::parse(name)
+                            .expect("generated names must form paths");
+                        FileChange::new(ChangeKind::Modified(path), Vec::new())
+                            .expect("generated modifications must build")
+                    }).collect();
+                    let expected = ChangeSet::new(changes)
+                        .expect("generated distinct changes must build");
+                    let selector = Selector::parse("HEAD")
+                        .expect("the shorthand selector must parse");
+                    let resolved = ResolvedChange::compose(
+                        selector,
+                        Dispatch::Root { head },
+                        expected.clone(),
+                    ).expect("the shorthand and root dispatch must compose");
+
+                    prop_assert_eq!(resolved.changes(), &expected);
+                }
+            }
+        }
+
         /// The `ResolvedChange::compose` contract.
         mod compose {
             use super::super::dispatch;
