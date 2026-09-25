@@ -1853,6 +1853,17 @@ mod tests {
         }
     }
 
+    mod feature_selection {
+        mod name {
+            use crate::model::repository::FeatureSelection;
+
+            #[test]
+            fn names_the_only_allowed_feature_selection() {
+                assert_eq!(FeatureSelection::Default.name(), "default");
+            }
+        }
+    }
+
     /// The `FeatureSelection` rendering contract.
     mod feature_selection_display {
         use crate::model::repository::FeatureSelection;
@@ -3245,6 +3256,22 @@ mod tests {
     reason = "property tests fail by panicking; the harness reports the message"
 )]
 mod proptests {
+    mod feature_selection {
+        mod name {
+            use crate::model::repository::FeatureSelection;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_the_singleton_selection_name(
+                    selection in Just(FeatureSelection::Default),
+                ) {
+                    prop_assert_eq!(selection.name(), "default");
+                }
+            }
+        }
+    }
+
     mod pre_release {
         mod parse {
             use crate::model::repository::{Error, MAX_PRE_RELEASE_BYTES, PreRelease};
