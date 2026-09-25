@@ -1427,6 +1427,21 @@ mod tests {
         }
     }
 
+    mod source_lock_fingerprint {
+        mod new {
+            use crate::model::digest::Digest;
+            use crate::model::repository::SourceLockFingerprint;
+
+            #[test]
+            fn retains_the_supplied_source_lock_digest() {
+                let digest = Digest::of_bytes(b"source lock");
+                let fingerprint = SourceLockFingerprint::new(digest);
+
+                assert_eq!(fingerprint.to_string(), digest.to_string());
+            }
+        }
+    }
+
     mod object_id {
         mod from_bytes {
             use crate::model::repository::{OBJECT_ID_BYTES, ObjectId};
@@ -2940,6 +2955,26 @@ mod proptests {
                 ) {
                     let digest = Digest::of_bytes(&bytes);
                     let fingerprint = ConfigurationGraphFingerprint::new(digest);
+
+                    prop_assert_eq!(fingerprint.to_string(), digest.to_string());
+                }
+            }
+        }
+    }
+
+    mod source_lock_fingerprint {
+        mod new {
+            use crate::model::digest::Digest;
+            use crate::model::repository::SourceLockFingerprint;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn retains_generated_source_lock_digests(
+                    bytes in any::<[u8; 16]>(),
+                ) {
+                    let digest = Digest::of_bytes(&bytes);
+                    let fingerprint = SourceLockFingerprint::new(digest);
 
                     prop_assert_eq!(fingerprint.to_string(), digest.to_string());
                 }
