@@ -1092,86 +1092,6 @@ mod tests {
         }
     }
 
-    /// The `Error` rendering contract.
-    mod error_display {
-        use crate::model::contract::Error;
-        use crate::model::function::Error as FunctionError;
-
-        #[test]
-        fn renders_an_underlying_identity_failure() {
-            assert_eq!(
-                Error::Identity {
-                    source: FunctionError::Empty {
-                        domain: "identifier",
-                    },
-                }
-                .to_string(),
-                "contract identity is malformed: identifier must not be empty"
-            );
-        }
-
-        #[test]
-        fn renders_an_empty_value() {
-            assert_eq!(
-                Error::Empty {
-                    domain: "contract set",
-                }
-                .to_string(),
-                "contract set must not be empty"
-            );
-        }
-
-        #[test]
-        fn renders_a_value_above_its_bound() {
-            assert_eq!(
-                Error::TooLong {
-                    domain: "contract set size",
-                    limit: 4096,
-                    length: 4097,
-                }
-                .to_string(),
-                "contract set size is 4097, above the limit of 4096"
-            );
-        }
-
-        #[test]
-        fn renders_a_value_outside_its_grammar() {
-            assert_eq!(
-                Error::Malformed {
-                    domain: "runner binary ID",
-                    detail: "character '/' is not allowed in a binary ID".to_owned(),
-                }
-                .to_string(),
-                "runner binary ID is malformed: character '/' is not allowed in a binary ID"
-            );
-        }
-
-        #[test]
-        fn renders_a_test_outside_the_contract_prefix() {
-            assert_eq!(
-                Error::OutsidePrefix {
-                    prefix: "model::tests::try_new".to_owned(),
-                    test: "model::tests::parse::rejects_empty".to_owned(),
-                }
-                .to_string(),
-                "test model::tests::parse::rejects_empty does not lie below \
-                 the contract prefix model::tests::try_new"
-            );
-        }
-
-        #[test]
-        fn renders_a_prefix_in_a_foreign_module() {
-            assert_eq!(
-                Error::ForeignModule {
-                    target_module: "model".to_owned(),
-                    prefix_module: "other".to_owned(),
-                }
-                .to_string(),
-                "a contract in module other cannot scope a target in module model"
-            );
-        }
-    }
-
     mod error {
         mod from {
             mod function_error {
@@ -1197,6 +1117,127 @@ mod tests {
 
                     for source in sources {
                         assert_eq!(Error::from(source.clone()), Error::Identity { source });
+                    }
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::RefusingWriter;
+                    use crate::model::contract::Error;
+                    use crate::model::function::Error as FunctionError;
+                    use core::fmt::{self, Write as _};
+
+                    #[test]
+                    fn renders_an_underlying_identity_failure() {
+                        assert_eq!(
+                            Error::Identity {
+                                source: FunctionError::Empty {
+                                    domain: "identifier",
+                                },
+                            }
+                            .to_string(),
+                            "contract identity is malformed: identifier must not be empty"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_an_empty_value() {
+                        assert_eq!(
+                            Error::Empty {
+                                domain: "contract set",
+                            }
+                            .to_string(),
+                            "contract set must not be empty"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_a_value_above_its_bound() {
+                        assert_eq!(
+                            Error::TooLong {
+                                domain: "contract set size",
+                                limit: 4096,
+                                length: 4097,
+                            }
+                            .to_string(),
+                            "contract set size is 4097, above the limit of 4096"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_a_value_outside_its_grammar() {
+                        assert_eq!(
+                            Error::Malformed {
+                                domain: "runner binary ID",
+                                detail: "character '/' is not allowed in a binary ID".to_owned(),
+                            }
+                            .to_string(),
+                            "runner binary ID is malformed: character '/' is not allowed in a binary ID"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_a_test_outside_the_contract_prefix() {
+                        assert_eq!(
+                            Error::OutsidePrefix {
+                                prefix: "model::tests::try_new".to_owned(),
+                                test: "model::tests::parse::rejects_empty".to_owned(),
+                            }
+                            .to_string(),
+                            "test model::tests::parse::rejects_empty does not lie below \
+                             the contract prefix model::tests::try_new"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_a_prefix_in_a_foreign_module() {
+                        assert_eq!(
+                            Error::ForeignModule {
+                                target_module: "model".to_owned(),
+                                prefix_module: "other".to_owned(),
+                            }
+                            .to_string(),
+                            "a contract in module other cannot scope a target in module model"
+                        );
+                    }
+
+                    #[test]
+                    fn propagates_a_writer_refusal_for_every_variant() {
+                        let refusals = [
+                            Error::Identity {
+                                source: FunctionError::Empty {
+                                    domain: "identifier",
+                                },
+                            },
+                            Error::Empty {
+                                domain: "contract set",
+                            },
+                            Error::TooLong {
+                                domain: "contract set size",
+                                limit: 4,
+                                length: 5,
+                            },
+                            Error::Malformed {
+                                domain: "runner binary ID",
+                                detail: "space".to_owned(),
+                            },
+                            Error::OutsidePrefix {
+                                prefix: "model::tests::parse".to_owned(),
+                                test: "other::case".to_owned(),
+                            },
+                            Error::ForeignModule {
+                                target_module: "model".to_owned(),
+                                prefix_module: "other".to_owned(),
+                            },
+                        ];
+
+                        for refusal in refusals {
+                            let mut sink = RefusingWriter { accepted: 0 };
+                            assert_eq!(write!(sink, "{refusal}"), Err(fmt::Error));
+                        }
                     }
                 }
             }
@@ -2927,6 +2968,86 @@ mod proptests {
                                 Error::from(source.clone()),
                                 Error::Identity { source },
                             );
+                        }
+                    }
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::contract::Error;
+                    use crate::model::function::Error as FunctionError;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_every_generated_refusal_variant(
+                            detail in "[a-zA-Z0-9 ]{0,16}",
+                            prefix in "[a-z]{1,8}",
+                            test in "[a-z]{1,8}",
+                            target_module in "[a-z]{1,8}",
+                            prefix_module in "[a-z]{1,8}",
+                            limit in any::<usize>(),
+                            length in any::<usize>(),
+                        ) {
+                            let cases = [
+                                (
+                                    Error::Identity {
+                                        source: FunctionError::Malformed {
+                                            domain: "identifier",
+                                            detail: detail.clone(),
+                                        },
+                                    },
+                                    format!(
+                                        "contract identity is malformed: identifier is malformed: {detail}"
+                                    ),
+                                ),
+                                (
+                                    Error::Empty { domain: "contract set" },
+                                    "contract set must not be empty".to_owned(),
+                                ),
+                                (
+                                    Error::TooLong {
+                                        domain: "contract set size",
+                                        limit,
+                                        length,
+                                    },
+                                    format!(
+                                        "contract set size is {length}, above the limit of {limit}"
+                                    ),
+                                ),
+                                (
+                                    Error::Malformed {
+                                        domain: "runner binary ID",
+                                        detail: detail.clone(),
+                                    },
+                                    format!("runner binary ID is malformed: {detail}"),
+                                ),
+                                (
+                                    Error::OutsidePrefix {
+                                        prefix: prefix.clone(),
+                                        test: test.clone(),
+                                    },
+                                    format!(
+                                        "test {test} does not lie below the contract prefix {prefix}"
+                                    ),
+                                ),
+                                (
+                                    Error::ForeignModule {
+                                        target_module: target_module.clone(),
+                                        prefix_module: prefix_module.clone(),
+                                    },
+                                    format!(
+                                        "a contract in module {prefix_module} cannot scope a target in module {target_module}"
+                                    ),
+                                ),
+                            ];
+
+                            for (refusal, expected) in cases {
+                                prop_assert_eq!(refusal.to_string(), expected);
+                            }
                         }
                     }
                 }
