@@ -1896,6 +1896,22 @@ mod tests {
     use core::num::NonZeroUsize;
     use std::collections::BTreeSet;
 
+    mod branch_side {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::BranchSide;
+
+                    #[test]
+                    fn renders_both_branch_sides() {
+                        assert_eq!(BranchSide::Taken.to_string(), "taken");
+                        assert_eq!(BranchSide::NotTaken.to_string(), "not-taken");
+                    }
+                }
+            }
+        }
+    }
+
     /// The fixture Cargo target.
     fn cargo_target() -> CargoTarget {
         CargoTarget {
@@ -3877,6 +3893,35 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
+    mod branch_side {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::BranchSide;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_both_sides_for_generated_order(reverse in any::<bool>()) {
+                            let sides = if reverse {
+                                [BranchSide::NotTaken, BranchSide::Taken]
+                            } else {
+                                [BranchSide::Taken, BranchSide::NotTaken]
+                            };
+                            for side in sides {
+                                let expected = match side {
+                                    BranchSide::Taken => "taken",
+                                    BranchSide::NotTaken => "not-taken",
+                                };
+                                prop_assert_eq!(side.to_string(), expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     mod terminal_state {
         mod state_name {
             use crate::model::task::tests::terminal_state::state_name::exercise;
