@@ -2806,6 +2806,24 @@ mod tests {
                 assert_eq!(probe.version(), &expected);
             }
         }
+
+        mod build {
+            use crate::model::repository::{ToolName, ToolProbe};
+
+            #[test]
+            fn distinguishes_absent_from_normalized_build_metadata() {
+                let without = ToolProbe::parse(ToolName::CargoLlvmCov, "cargo-llvm-cov 0.8.7")
+                    .expect("a report without build metadata must parse");
+                let with = ToolProbe::parse(
+                    ToolName::CargoLlvmCov,
+                    "cargo-llvm-cov 0.8.7 (custom   build)",
+                )
+                .expect("a report with build metadata must parse");
+
+                assert_eq!(without.build(), None);
+                assert_eq!(with.build(), Some("(custom build)"));
+            }
+        }
     }
 
     /// The `ToolVersions::new` contract.
@@ -3295,6 +3313,38 @@ mod proptests {
                         .expect("generated version reports must parse");
 
                     prop_assert_eq!(probe.version().to_string(), expected);
+                }
+            }
+        }
+
+        mod build {
+            use crate::model::repository::{ToolName, ToolProbe};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated build reports are valid")]
+                fn returns_generated_normalized_build_metadata(
+                    build in "[a-z]{1,16}( +[a-z]{1,16}){0,3}",
+                ) {
+                    let output = format!("cargo-llvm-cov 0.8.7 {build}");
+                    let probe = ToolProbe::parse(ToolName::CargoLlvmCov, &output)
+                        .expect("generated build reports must parse");
+                    let expected = build.split_whitespace().collect::<Vec<&str>>().join(" ");
+
+                    prop_assert_eq!(probe.build(), Some(expected.as_str()));
+                }
+
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated versions are valid")]
+                fn preserves_absent_build_metadata(
+                    major in any::<u16>(),
+                ) {
+                    let output = format!("cargo-llvm-cov {major}.0.0");
+                    let probe = ToolProbe::parse(ToolName::CargoLlvmCov, &output)
+                        .expect("generated version reports must parse");
+
+                    prop_assert_eq!(probe.build(), None);
                 }
             }
         }
