@@ -1521,6 +1521,27 @@ mod tests {
                 assert_eq!(inputs.source_lock(), lock);
             }
         }
+
+        mod inherited_environment {
+            use crate::model::digest::Digest;
+            use crate::model::repository::{
+                CargoExecutionInputs, ConfigurationGraphFingerprint,
+                InheritedEnvironmentFingerprint, SourceLockFingerprint,
+            };
+
+            #[test]
+            fn returns_the_environment_identity() {
+                let environment =
+                    InheritedEnvironmentFingerprint::new(Digest::of_bytes(b"environment"));
+                let inputs = CargoExecutionInputs::new(
+                    ConfigurationGraphFingerprint::new(Digest::of_bytes(b"configuration")),
+                    SourceLockFingerprint::new(Digest::of_bytes(b"lock")),
+                    environment,
+                );
+
+                assert_eq!(inputs.inherited_environment(), environment);
+            }
+        }
     }
 
     mod object_id {
@@ -3164,6 +3185,33 @@ mod proptests {
                     );
 
                     prop_assert_eq!(inputs.source_lock(), lock);
+                }
+            }
+        }
+
+        mod inherited_environment {
+            use crate::model::digest::Digest;
+            use crate::model::repository::{
+                CargoExecutionInputs, ConfigurationGraphFingerprint,
+                InheritedEnvironmentFingerprint, SourceLockFingerprint,
+            };
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_environment_identities(
+                    bytes in any::<[u8; 16]>(),
+                ) {
+                    let environment = InheritedEnvironmentFingerprint::new(
+                        Digest::of_bytes(&bytes)
+                    );
+                    let inputs = CargoExecutionInputs::new(
+                        ConfigurationGraphFingerprint::new(Digest::of_bytes(b"configuration")),
+                        SourceLockFingerprint::new(Digest::of_bytes(b"lock")),
+                        environment,
+                    );
+
+                    prop_assert_eq!(inputs.inherited_environment(), environment);
                 }
             }
         }
