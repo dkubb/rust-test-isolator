@@ -882,6 +882,27 @@ mod tests {
     }
 
     mod function_query {
+        mod projection {
+            use super::super::FunctionQuery;
+
+            #[test]
+            fn returns_only_the_function_from_a_qualified_query() {
+                let query =
+                    FunctionQuery::parse_query("rust-test-isolator/bin:rti/evidence::render")
+                        .expect("the exact qualified query must parse");
+
+                assert_eq!(query.projection(), "evidence::render");
+            }
+
+            #[test]
+            fn preserves_an_unqualified_function_projection() {
+                let query = FunctionQuery::parse_query("evidence::render")
+                    .expect("the exact function query must parse");
+
+                assert_eq!(query.projection(), "evidence::render");
+            }
+        }
+
         mod original {
             use super::super::FunctionQuery;
 
@@ -1700,6 +1721,28 @@ mod proptests {
     }
 
     mod function_query {
+        mod projection {
+            use super::super::FunctionQuery;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn extracts_generated_qualified_function_projections(
+                    package in "[a-z][a-z0-9_-]{0,15}",
+                    target in "[a-z][a-z0-9_-]{0,15}",
+                    module in "[a-z][a-z0-9_]{0,15}",
+                    function in "[a-z][a-z0-9_]{0,15}",
+                ) {
+                    let projection = format!("{module}::{function}");
+                    let text = format!("{package}/bin:{target}/{projection}");
+                    let query = FunctionQuery::parse_query(&text)
+                        .expect("generated qualified queries must parse");
+
+                    prop_assert_eq!(query.projection(), projection);
+                }
+            }
+        }
+
         mod original {
             use super::super::FunctionQuery;
             use proptest::prelude::*;
