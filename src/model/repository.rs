@@ -2492,23 +2492,22 @@ mod tests {
         }
     }
 
-    /// The `AbsolutePath::from_relative` contract.
-    mod absolute_path_from_relative {
-        use crate::model::repository::{AbsolutePath, RepositoryPath};
-
-        #[test]
-        fn roots_a_validated_relative_path() {
-            let relative =
-                RepositoryPath::parse("home/user/repo").expect("the relative path must parse");
-
-            let path = AbsolutePath::from_relative(relative);
-
-            assert_eq!(path.to_string(), "/home/user/repo");
-        }
-    }
-
     /// The `AbsolutePath` contracts.
     mod absolute_path {
+        mod from_relative {
+            use crate::model::repository::{AbsolutePath, RepositoryPath};
+
+            #[test]
+            fn roots_a_validated_relative_path() {
+                let relative =
+                    RepositoryPath::parse("home/user/repo").expect("the relative path must parse");
+
+                let path = AbsolutePath::from_relative(relative);
+
+                assert_eq!(path.to_string(), "/home/user/repo");
+            }
+        }
+
         mod parse {
             use crate::model::repository::{AbsolutePath, Error};
 
@@ -5010,6 +5009,25 @@ mod proptests {
 
     /// The `AbsolutePath` contracts.
     mod absolute_path {
+        mod from_relative {
+            use crate::model::repository::{AbsolutePath, RepositoryPath};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn roots_every_generated_relative_path(
+                    relative in "[a-z]{1,8}(/[a-z]{1,8}){0,3}",
+                ) {
+                    let path = RepositoryPath::parse(&relative)
+                        .expect("generated components must form a relative path");
+                    let absolute = AbsolutePath::from_relative(path.clone());
+
+                    prop_assert_eq!(absolute.relative(), &path);
+                    prop_assert_eq!(absolute.to_string(), format!("/{relative}"));
+                }
+            }
+        }
+
         mod parse {
             use crate::model::repository::{AbsolutePath, Error};
             use proptest::prelude::*;
