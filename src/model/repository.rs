@@ -1959,6 +1959,18 @@ mod tests {
 
     /// Contracts owned by `RepositoryPath`.
     mod repository_path {
+        mod segments {
+            use crate::model::repository::{PathSegment, RepositoryPath};
+
+            #[test]
+            fn yields_every_component_in_order() {
+                let path = RepositoryPath::parse("src/model/repository.rs")
+                    .expect("the fixture path must parse");
+                let segments: Vec<&str> = path.segments().map(PathSegment::text).collect();
+                assert_eq!(segments, ["src", "model", "repository.rs"]);
+            }
+        }
+
         /// The `RepositoryPath::invocation_artifact` contract.
         mod invocation_artifact {
             use crate::model::digest::Digest;
@@ -2885,6 +2897,24 @@ mod proptests {
 
     /// Contracts owned by `RepositoryPath`.
     mod repository_path {
+        mod segments {
+            use crate::model::repository::{PathSegment, RepositoryPath};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated paths are valid")]
+                fn yields_generated_components_in_order(
+                    components in prop::collection::vec("[a-z]{1,8}", 1..8),
+                ) {
+                    let path = RepositoryPath::parse(&components.join("/"))
+                        .expect("generated components must form a path");
+                    let observed: Vec<&str> = path.segments().map(PathSegment::text).collect();
+                    prop_assert_eq!(observed, components);
+                }
+            }
+        }
+
         /// The `RepositoryPath::invocation_artifact` contract.
         mod invocation_artifact {
             use crate::model::digest::Digest;
