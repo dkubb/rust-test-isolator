@@ -127,6 +127,26 @@ mod tests {
                 assert_ne!(Digest::of_bytes(b"a").get(), OFFSET_BASIS);
             }
         }
+
+        mod of_bytes {
+            use crate::model::digest::Digest;
+
+            #[test]
+            fn matches_known_fnv_vectors() {
+                assert_eq!(
+                    Digest::of_bytes(&[]).get(),
+                    0x6c62_272e_07bb_0142_62b8_2175_6295_c58d
+                );
+                assert_eq!(
+                    Digest::of_bytes(b"a").get(),
+                    0xd228_cb69_6f1a_8caf_7891_2b70_4e4a_8964
+                );
+                assert_eq!(
+                    Digest::of_bytes(b"abc").get(),
+                    0xa68d_622c_ec8b_5822_836d_bc79_77af_7f3b
+                );
+            }
+        }
     }
 
     /// The `Encoder::field` contract.
@@ -216,6 +236,24 @@ mod proptests {
             proptest! {
                 #[test]
                 fn returns_the_reference_value_for_generated_bytes(
+                    bytes in prop::collection::vec(any::<u8>(), 0..128),
+                ) {
+                    let expected = bytes.iter().fold(OFFSET_BASIS, |state, byte| {
+                        (state ^ u128::from(*byte)).wrapping_mul(PRIME)
+                    });
+
+                    prop_assert_eq!(Digest::of_bytes(&bytes).get(), expected);
+                }
+            }
+        }
+
+        mod of_bytes {
+            use crate::model::digest::{Digest, OFFSET_BASIS, PRIME};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn matches_the_reference_fold_for_generated_bytes(
                     bytes in prop::collection::vec(any::<u8>(), 0..128),
                 ) {
                     let expected = bytes.iter().fold(OFFSET_BASIS, |state, byte| {
