@@ -1457,6 +1457,31 @@ mod tests {
         }
     }
 
+    mod cargo_execution_inputs {
+        mod new {
+            use crate::model::digest::Digest;
+            use crate::model::repository::{
+                CargoExecutionInputs, ConfigurationGraphFingerprint,
+                InheritedEnvironmentFingerprint, SourceLockFingerprint,
+            };
+
+            #[test]
+            fn preserves_each_distinct_input_identity() {
+                let configuration =
+                    ConfigurationGraphFingerprint::new(Digest::of_bytes(b"configuration"));
+                let lock = SourceLockFingerprint::new(Digest::of_bytes(b"lock"));
+                let environment =
+                    InheritedEnvironmentFingerprint::new(Digest::of_bytes(b"environment"));
+
+                let inputs = CargoExecutionInputs::new(configuration, lock, environment);
+
+                assert_eq!(inputs.configuration_graph(), configuration);
+                assert_eq!(inputs.source_lock(), lock);
+                assert_eq!(inputs.inherited_environment(), environment);
+            }
+        }
+    }
+
     mod object_id {
         mod from_bytes {
             use crate::model::repository::{OBJECT_ID_BYTES, ObjectId};
@@ -3012,6 +3037,40 @@ mod proptests {
                     let fingerprint = InheritedEnvironmentFingerprint::new(digest);
 
                     prop_assert_eq!(fingerprint.to_string(), digest.to_string());
+                }
+            }
+        }
+    }
+
+    mod cargo_execution_inputs {
+        mod new {
+            use crate::model::digest::Digest;
+            use crate::model::repository::{
+                CargoExecutionInputs, ConfigurationGraphFingerprint,
+                InheritedEnvironmentFingerprint, SourceLockFingerprint,
+            };
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_independent_identities(
+                    configuration_bytes in any::<[u8; 16]>(),
+                    lock_bytes in any::<[u8; 16]>(),
+                    environment_bytes in any::<[u8; 16]>(),
+                ) {
+                    let configuration = ConfigurationGraphFingerprint::new(
+                        Digest::of_bytes(&configuration_bytes)
+                    );
+                    let lock = SourceLockFingerprint::new(Digest::of_bytes(&lock_bytes));
+                    let environment = InheritedEnvironmentFingerprint::new(
+                        Digest::of_bytes(&environment_bytes)
+                    );
+
+                    let inputs = CargoExecutionInputs::new(configuration, lock, environment);
+
+                    prop_assert_eq!(inputs.configuration_graph(), configuration);
+                    prop_assert_eq!(inputs.source_lock(), lock);
+                    prop_assert_eq!(inputs.inherited_environment(), environment);
                 }
             }
         }
