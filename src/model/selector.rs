@@ -1912,28 +1912,29 @@ mod tests {
         }
     }
 
-    /// The `ChangeKind::name` contract.
-    mod change_kind_name {
-        use super::path;
-        use crate::model::selector::{ChangeKind, PURE_RENAME_SCORE, Rename, SimilarityScore};
+    mod change_kind {
+        mod name {
+            use super::super::path;
+            use crate::model::selector::{ChangeKind, PURE_RENAME_SCORE, Rename, SimilarityScore};
 
-        #[test]
-        fn names_every_change_kind() {
-            let rename = Rename::new(
-                path("src/old.rs"),
-                path("src/new.rs"),
-                SimilarityScore::new(PURE_RENAME_SCORE).expect("the fixture score builds"),
-            )
-            .expect("the fixture rename builds");
-            assert_eq!(
-                [
-                    ChangeKind::Added(path("src/new.rs")).name(),
-                    ChangeKind::Deleted(path("src/old.rs")).name(),
-                    ChangeKind::Modified(path("src/lib.rs")).name(),
-                    ChangeKind::Renamed(rename).name(),
-                ],
-                ["added", "deleted", "modified", "renamed"]
-            );
+            #[test]
+            fn names_every_change_kind() {
+                let rename = Rename::new(
+                    path("src/old.rs"),
+                    path("src/new.rs"),
+                    SimilarityScore::new(PURE_RENAME_SCORE).expect("the fixture score builds"),
+                )
+                .expect("the fixture rename builds");
+                assert_eq!(
+                    [
+                        ChangeKind::Added(path("src/new.rs")).name(),
+                        ChangeKind::Deleted(path("src/old.rs")).name(),
+                        ChangeKind::Modified(path("src/lib.rs")).name(),
+                        ChangeKind::Renamed(rename).name(),
+                    ],
+                    ["added", "deleted", "modified", "renamed"]
+                );
+            }
         }
     }
 
@@ -2171,6 +2172,33 @@ mod proptests {
                             prop_assert_eq!(value.to_string(), score.to_string());
                         }
                     }
+                }
+            }
+        }
+    }
+
+    mod change_kind {
+        mod name {
+            use crate::model::repository::RepositoryPath;
+            use crate::model::selector::{ChangeKind, PURE_RENAME_SCORE, Rename, SimilarityScore};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn names_every_kind_with_generated_paths(name in "[a-z]{1,8}") {
+                    let old = RepositoryPath::parse(&format!("{name}-old"))
+                        .expect("generated old paths must parse");
+                    let new = RepositoryPath::parse(&format!("{name}-new"))
+                        .expect("generated new paths must parse");
+                    let score = SimilarityScore::new(PURE_RENAME_SCORE)
+                        .expect("the exact score must build");
+                    let rename = Rename::new(old.clone(), new.clone(), score)
+                        .expect("generated distinct paths must form a rename");
+
+                    prop_assert_eq!(ChangeKind::Added(new.clone()).name(), "added");
+                    prop_assert_eq!(ChangeKind::Deleted(old).name(), "deleted");
+                    prop_assert_eq!(ChangeKind::Modified(new).name(), "modified");
+                    prop_assert_eq!(ChangeKind::Renamed(rename).name(), "renamed");
                 }
             }
         }
