@@ -1521,6 +1521,22 @@ mod tests {
     }
 
     mod change_set {
+        mod is_empty {
+            use super::super::path;
+            use crate::model::selector::{ChangeKind, ChangeSet, FileChange};
+
+            #[test]
+            fn distinguishes_empty_and_nonempty_sets() {
+                let empty = ChangeSet::new(Vec::new()).expect("an empty set must build");
+                let change = FileChange::new(ChangeKind::Modified(path("src/lib.rs")), Vec::new())
+                    .expect("the fixture change must build");
+                let nonempty = ChangeSet::new(vec![change]).expect("one change must build");
+
+                assert!(empty.is_empty());
+                assert!(!nonempty.is_empty());
+            }
+        }
+
         mod changes {
             use super::super::path;
             use crate::model::selector::{ChangeKind, ChangeSet, FileChange};
@@ -2586,6 +2602,34 @@ mod proptests {
     }
 
     mod change_set {
+        mod is_empty {
+            use crate::model::repository::RepositoryPath;
+            use crate::model::selector::{ChangeKind, ChangeSet, FileChange};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn agrees_with_generated_set_emptiness(
+                    names in prop::collection::vec("[a-z]{1,8}", 0..8),
+                ) {
+                    let expected = names.is_empty();
+                    let mut unique = names;
+                    unique.sort();
+                    unique.dedup();
+                    let changes = unique.iter().map(|name| {
+                        let path = RepositoryPath::parse(name)
+                            .expect("generated names must form paths");
+                        FileChange::new(ChangeKind::Modified(path), Vec::new())
+                            .expect("generated modifications must build")
+                    }).collect();
+                    let set = ChangeSet::new(changes)
+                        .expect("generated distinct changes must build");
+
+                    prop_assert_eq!(set.is_empty(), expected);
+                }
+            }
+        }
+
         mod changes {
             use crate::model::repository::RepositoryPath;
             use crate::model::selector::{ChangeKind, ChangeSet, FileChange};
