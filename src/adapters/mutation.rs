@@ -4013,6 +4013,147 @@ mod tests {
         }
     }
 
+    mod completed_listing_refusal {
+        mod partial_eq {
+            #[expect(
+                clippy::panic,
+                reason = "the fixture rejects every foreign completed-evidence variant"
+            )]
+            mod eq {
+                use super::super::super::{Fake, MutationError, list};
+                use crate::adapters::mutation::{CompletedListingRefusal, ListingKind};
+                use crate::process::ArtifactRequest;
+                use std::path::{Path, PathBuf};
+
+                fn completed_parse_failure() -> CompletedListingRefusal {
+                    let error = list(&Fake::new("{"), Path::new("/workspace"))
+                        .expect_err("the malformed completed listing must refuse");
+                    let MutationError::CompletedListing { failure } = error else {
+                        panic!("the parse refusal must retain completed listing evidence");
+                    };
+                    failure
+                }
+
+                #[test]
+                fn preserves_reflexivity() {
+                    let failure = completed_parse_failure();
+
+                    assert_eq!(failure, failure.clone());
+                }
+
+                #[test]
+                fn distinguishes_the_listing_phase() {
+                    let failure = completed_parse_failure();
+
+                    let mut changed_kind = failure.clone();
+                    changed_kind.kind = ListingKind::Global;
+
+                    assert_ne!(failure, changed_kind);
+                }
+
+                #[test]
+                fn distinguishes_the_request() {
+                    let failure = completed_parse_failure();
+
+                    let mut changed_request = failure.clone();
+                    let mut child = failure.request().child().clone();
+                    child.directory = PathBuf::from("/other-workspace");
+                    *changed_request.request = ArtifactRequest::new(
+                        child,
+                        failure.request().stdout().clone(),
+                        failure.request().limit(),
+                    );
+
+                    assert_ne!(failure, changed_request);
+                }
+
+                #[test]
+                fn distinguishes_the_source() {
+                    let failure = completed_parse_failure();
+
+                    let mut changed_source = failure.clone();
+                    *changed_source.source = MutationError::Parse {
+                        detail: "another schema refusal".to_owned(),
+                    };
+
+                    assert_ne!(failure, changed_source);
+                }
+
+                #[test]
+                fn distinguishes_shared_result_identity() {
+                    let failure = completed_parse_failure();
+
+                    let mut changed_result = failure.clone();
+                    changed_result.result = completed_parse_failure().result;
+
+                    assert_ne!(failure, changed_result);
+                }
+            }
+        }
+    }
+
+    mod listing_cancellation {
+        mod partial_eq {
+            mod eq {
+                use super::super::super::cancelled_listing;
+                use crate::adapters::mutation::{ListingCancellationCause, ListingKind};
+
+                #[test]
+                fn preserves_reflexivity() {
+                    let failure = cancelled_listing(ListingCancellationCause::FailFast);
+
+                    assert_eq!(failure, failure.clone());
+                }
+
+                #[test]
+                fn distinguishes_the_listing_phase() {
+                    let failure = cancelled_listing(ListingCancellationCause::FailFast);
+
+                    let mut changed_kind = failure.clone();
+                    changed_kind.kind = ListingKind::Global;
+
+                    assert_ne!(failure, changed_kind);
+                }
+
+                #[test]
+                fn constructs_every_cause() {
+                    let expected = [
+                        ListingCancellationCause::FailFast,
+                        ListingCancellationCause::Interrupt,
+                        ListingCancellationCause::Poisoned,
+                    ];
+
+                    let found = expected
+                        .map(cancelled_listing)
+                        .map(|failure| failure.cause());
+
+                    assert_eq!(found, expected);
+                }
+
+                #[test]
+                fn distinguishes_the_cause() {
+                    let failure = cancelled_listing(ListingCancellationCause::FailFast);
+
+                    let mut changed_cause = failure.clone();
+                    changed_cause.cause = ListingCancellationCause::Interrupt;
+
+                    assert_ne!(failure, changed_cause);
+                }
+
+                #[test]
+                fn distinguishes_shared_evidence_identity() {
+                    let failure = cancelled_listing(ListingCancellationCause::FailFast);
+
+                    let mut changed_evidence = failure.clone();
+                    changed_evidence.evidence =
+                        cancelled_listing(ListingCancellationCause::FailFast).evidence;
+
+                    assert_ne!(failure, changed_evidence);
+                }
+            }
+        }
+    }
+
     pub(in crate::adapters::mutation) mod error_display {
         use super::{Fake, MutationError, attributed, list, retained_observation};
         use crate::adapters::mutation::{
@@ -4986,45 +5127,6 @@ mod tests {
             }
         }
 
-        fn completed_parse_failure() -> super::super::CompletedListingRefusal {
-            let error = list(&Fake::new("{"), PathBuf::from("/workspace").as_path())
-                .expect_err("the malformed completed listing must refuse");
-            let MutationError::CompletedListing { failure } = error else {
-                panic!("the parse refusal must retain completed listing evidence");
-            };
-            failure
-        }
-
-        #[test]
-        fn completed_listing_identity_compares_every_bound_component() {
-            let failure = completed_parse_failure();
-            assert_eq!(failure, failure.clone());
-
-            let mut changed_kind = failure.clone();
-            changed_kind.kind = super::super::ListingKind::Global;
-            assert_ne!(failure, changed_kind);
-
-            let mut changed_request = failure.clone();
-            let mut child = failure.request().child().clone();
-            child.directory = PathBuf::from("/other-workspace");
-            *changed_request.request = ArtifactRequest::new(
-                child,
-                failure.request().stdout().clone(),
-                failure.request().limit(),
-            );
-            assert_ne!(failure, changed_request);
-
-            let mut changed_source = failure.clone();
-            *changed_source.source = MutationError::Parse {
-                detail: "another schema refusal".to_owned(),
-            };
-            assert_ne!(failure, changed_source);
-
-            let mut changed_result = failure.clone();
-            changed_result.result = completed_parse_failure().result;
-            assert_ne!(failure, changed_result);
-        }
-
         pub(in crate::adapters::mutation) fn exercise_listing_equality(suffix: &str) {
             let listing = super::listed();
             assert_eq!(listing, listing.clone());
@@ -5502,6 +5604,170 @@ mod tests {
     #[cfg(unix)]
     mod process_artifact_executor {
         mod listing_executor {
+            mod listing_request {
+                use crate::adapters::mutation::ListingExecutor as _;
+                use crate::adapters::mutation::tests::artifact_executor;
+                use crate::model::repository::RepositoryPath;
+                use crate::process::{ChildRequest, StdoutCapture};
+                use core::num::NonZeroU64;
+                use std::path::PathBuf;
+
+                #[test]
+                fn binds_the_child_to_the_executor_environment_and_root() {
+                    let (directory, executor) = artifact_executor(16);
+                    let relative = RepositoryPath::parse("listing.json")
+                        .expect("the artifact path must parse");
+                    let child = ChildRequest {
+                        program: "cargo".to_owned(),
+                        arguments: vec!["mutants".to_owned()],
+                        directory: PathBuf::from("/workspace"),
+                        environment: vec![("FOREIGN".to_owned(), "value".to_owned())],
+                        stdout_capture: StdoutCapture::Diagnostic,
+                    };
+                    let limit = NonZeroU64::new(8).expect("8 is non-zero");
+
+                    let request = executor.listing_request(child.clone(), relative.clone(), limit);
+
+                    let mut expected_child = child;
+                    expected_child.environment = vec![
+                        (
+                            "CARGO_TARGET_DIR".to_owned(),
+                            directory
+                                .path()
+                                .join("target")
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
+                        (
+                            "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
+                            directory
+                                .path()
+                                .join("Cargo.lock")
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
+                    ];
+                    let expected = executor.request(expected_child, relative, limit);
+
+                    assert_eq!(request, expected);
+                }
+            }
+
+            mod listing_aggregate_limit {
+                use crate::adapters::mutation::ListingExecutor as _;
+                use crate::adapters::mutation::tests::artifact_executor;
+                use core::num::NonZeroU64;
+
+                #[test]
+                fn returns_the_executor_aggregate_limit() {
+                    let (_directory, executor) = artifact_executor(16);
+
+                    let limit = executor.listing_aggregate_limit();
+
+                    assert_eq!(limit, NonZeroU64::new(16).expect("16 is non-zero"));
+                }
+            }
+
+            mod execute_listing_cancellable {
+                use crate::adapters::mutation::ListingExecutor as _;
+                use crate::adapters::mutation::tests::artifact_executor;
+                use crate::model::repository::RepositoryPath;
+                use crate::process::{
+                    ArtifactCancellationEvidence, ArtifactRequest, Cancellation, ChildExecution,
+                    ChildRequest, Completion, ProcessArtifactExecutor, StdoutCapture,
+                };
+                use core::num::NonZeroU64;
+                use std::fs;
+                use std::path::PathBuf;
+
+                fn request(
+                    executor: &ProcessArtifactExecutor,
+                    program: &str,
+                    arguments: Vec<String>,
+                    directory: PathBuf,
+                ) -> ArtifactRequest {
+                    let relative = RepositoryPath::parse("listing.json")
+                        .expect("the artifact path must parse");
+                    let child = ChildRequest {
+                        program: program.to_owned(),
+                        arguments,
+                        directory,
+                        environment: Vec::new(),
+                        stdout_capture: StdoutCapture::Diagnostic,
+                    };
+                    executor.request(
+                        child,
+                        relative,
+                        NonZeroU64::new(16).expect("16 is non-zero"),
+                    )
+                }
+
+                #[test]
+                fn preserves_a_pre_start_cancellation_without_spawning() {
+                    let (directory, executor) = artifact_executor(16);
+                    let request = request(
+                        &executor,
+                        "must-not-run",
+                        vec!["--unused".to_owned()],
+                        directory.path().to_path_buf(),
+                    );
+                    let cancellation = Cancellation::new();
+                    cancellation.request();
+
+                    let outcome = executor
+                        .execute_listing_cancellable(&request, &cancellation)
+                        .map(|execution| match execution {
+                            ChildExecution::Completed(_result) => None,
+                            ChildExecution::Cancelled(evidence) => Some((
+                                evidence.request().clone(),
+                                matches!(
+                                    evidence.evidence(),
+                                    ArtifactCancellationEvidence::BeforeStart
+                                ),
+                                evidence.belongs_to(&executor),
+                                evidence.aggregate_used_bytes(),
+                            )),
+                        })
+                        .map_err(|error| error.to_string());
+                    let state = (
+                        executor.used_bytes(),
+                        directory.path().join("listing.json").exists(),
+                    );
+
+                    assert_eq!(outcome, Ok(Some((request, true, true, 0))));
+                    assert_eq!(state, (0, false));
+                }
+
+                #[test]
+                fn preserves_a_completed_artifact_execution() {
+                    let (directory, executor) = artifact_executor(16);
+                    let request = request(
+                        &executor,
+                        "/usr/bin/printf",
+                        vec!["%s".to_owned(), "listing".to_owned()],
+                        directory.path().to_path_buf(),
+                    );
+
+                    let outcome = executor
+                        .execute_listing_cancellable(&request, &Cancellation::new())
+                        .map(|execution| match execution {
+                            ChildExecution::Completed(result) => {
+                                Some((result.child().completion, result.stdout().total_bytes()))
+                            }
+                            ChildExecution::Cancelled(_evidence) => None,
+                        })
+                        .map_err(|error| error.to_string());
+                    let state = (
+                        executor.used_bytes(),
+                        fs::read(directory.path().join("listing.json"))
+                            .map_err(|error| error.to_string()),
+                    );
+
+                    assert_eq!(outcome, Ok(Some((Completion::Succeeded, 7))));
+                    assert_eq!(state, (7, Ok(b"listing".to_vec())));
+                }
+            }
+
             mod write_projection {
                 use crate::adapters::mutation::ListingExecutor as _;
                 use crate::adapters::mutation::tests::artifact_executor;
@@ -6143,7 +6409,9 @@ mod tests {
         clippy::panic,
         reason = "the strict cancellation witness must reject every foreign error variant"
     )]
-    fn cancelled_listing(expected: super::ListingCancellationCause) -> super::ListingCancellation {
+    pub(super) fn cancelled_listing(
+        expected: super::ListingCancellationCause,
+    ) -> super::ListingCancellation {
         let cancellation = Cancellation::new();
         match expected {
             super::ListingCancellationCause::FailFast => cancellation.request(),
@@ -6173,20 +6441,6 @@ mod tests {
         assert_eq!(failure.cause(), expected);
         assert_eq!(failure, failure.clone());
         failure
-    }
-
-    #[test]
-    fn retains_each_listing_cancellation_cause_and_identity() {
-        let causes = [
-            super::ListingCancellationCause::FailFast,
-            super::ListingCancellationCause::Interrupt,
-            super::ListingCancellationCause::Poisoned,
-        ];
-        let failures = causes.map(cancelled_listing);
-        let another_fail_fast = cancelled_listing(super::ListingCancellationCause::FailFast);
-
-        assert_ne!(failures[0], failures[1]);
-        assert_ne!(failures[0], another_fail_fast);
     }
 
     #[test]
@@ -13709,9 +13963,330 @@ fn main() {
 #[cfg(test)]
 /// Generated cargo-mutants listing contracts, grouped by public function.
 mod proptests {
+    mod completed_listing_refusal {
+        mod partial_eq {
+            #[expect(
+                clippy::expect_used,
+                clippy::panic,
+                reason = "the fixture input is fixed and rejects foreign completed evidence"
+            )]
+            mod eq {
+                use crate::adapters::mutation::tests::{Fake, configuration};
+                use crate::adapters::mutation::{
+                    CompletedListingRefusal, Error as MutationError, ListingKind, list_with,
+                };
+                use crate::process::ArtifactRequest;
+                use proptest::prelude::*;
+                use std::path::Path;
+
+                fn completed_parse_failure() -> CompletedListingRefusal {
+                    let error =
+                        list_with(&Fake::new("{"), Path::new("/workspace"), &configuration())
+                            .expect_err("the malformed completed listing must refuse");
+                    let MutationError::CompletedListing { failure } = error else {
+                        panic!("the parse refusal must retain completed listing evidence");
+                    };
+                    failure
+                }
+
+                fn failure_with_detail(detail: &str) -> CompletedListingRefusal {
+                    let mut failure = completed_parse_failure();
+                    *failure.source = MutationError::Parse {
+                        detail: detail.to_owned(),
+                    };
+                    failure
+                }
+
+                proptest! {
+                    #[test]
+                    fn preserves_reflexivity_for_every_generated_source(detail in "[a-z]{1,16}") {
+                        let failure = failure_with_detail(&detail);
+
+                        prop_assert_eq!(&failure, &failure.clone());
+                    }
+
+                    #[test]
+                    fn distinguishes_the_phase_for_every_generated_source(
+                        detail in "[a-z]{1,16}",
+                    ) {
+                        let failure = failure_with_detail(&detail);
+
+                        let mut changed_kind = failure.clone();
+                        changed_kind.kind = ListingKind::Global;
+
+                        prop_assert_ne!(&failure, &changed_kind);
+                    }
+
+                    #[test]
+                    fn distinguishes_every_generated_request_directory(
+                        segment in "[a-z]{1,8}",
+                    ) {
+                        let failure = completed_parse_failure();
+
+                        let mut changed_request = failure.clone();
+                        let mut child = failure.request().child().clone();
+                        child.directory = child.directory.join(segment);
+                        *changed_request.request = ArtifactRequest::new(
+                            child,
+                            failure.request().stdout().clone(),
+                            failure.request().limit(),
+                        );
+
+                        prop_assert_ne!(&failure, &changed_request);
+                    }
+
+                    #[test]
+                    fn distinguishes_every_generated_source(detail in "[a-z]{1,16}") {
+                        let failure = completed_parse_failure();
+
+                        let mut changed_source = failure.clone();
+                        *changed_source.source = MutationError::Parse {
+                            detail: format!("{} {detail}", failure.source()),
+                        };
+
+                        prop_assert_ne!(&failure, &changed_source);
+                    }
+
+                    #[test]
+                    fn distinguishes_result_identity_for_every_generated_source(
+                        detail in "[a-z]{1,16}",
+                    ) {
+                        let failure = failure_with_detail(&detail);
+
+                        let mut changed_result = failure.clone();
+                        changed_result.result = completed_parse_failure().result;
+
+                        prop_assert_ne!(&failure, &changed_result);
+                    }
+                }
+            }
+        }
+    }
+
+    mod listing_cancellation {
+        mod partial_eq {
+            mod eq {
+                use crate::adapters::mutation::tests::cancelled_listing;
+                use crate::adapters::mutation::{ListingCancellationCause, ListingKind};
+                use proptest::prelude::*;
+                use proptest::sample::select;
+
+                fn causes() -> impl Strategy<Value = ListingCancellationCause> {
+                    select(vec![
+                        ListingCancellationCause::FailFast,
+                        ListingCancellationCause::Interrupt,
+                        ListingCancellationCause::Poisoned,
+                    ])
+                }
+
+                fn other_cause(cause: ListingCancellationCause) -> ListingCancellationCause {
+                    match cause {
+                        ListingCancellationCause::FailFast => ListingCancellationCause::Interrupt,
+                        ListingCancellationCause::Interrupt
+                        | ListingCancellationCause::Poisoned => ListingCancellationCause::FailFast,
+                    }
+                }
+
+                proptest! {
+                    #![proptest_config(ProptestConfig::with_cases(16))]
+
+                    #[test]
+                    fn preserves_reflexivity_for_every_cause(expected in causes()) {
+                        let failure = cancelled_listing(expected);
+
+                        prop_assert_eq!(&failure, &failure.clone());
+                    }
+
+                    #[test]
+                    fn distinguishes_the_phase_for_every_cause(expected in causes()) {
+                        let failure = cancelled_listing(expected);
+
+                        let mut changed_kind = failure.clone();
+                        changed_kind.kind = ListingKind::Global;
+
+                        prop_assert_ne!(&failure, &changed_kind);
+                    }
+
+                    #[test]
+                    fn distinguishes_every_generated_cause(expected in causes()) {
+                        let failure = cancelled_listing(expected);
+
+                        let mut changed_cause = failure.clone();
+                        changed_cause.cause = other_cause(expected);
+
+                        prop_assert_ne!(&failure, &changed_cause);
+                    }
+
+                    #[test]
+                    fn distinguishes_every_generated_evidence_identity(expected in causes()) {
+                        let failure = cancelled_listing(expected);
+
+                        let mut changed_evidence = failure.clone();
+                        changed_evidence.evidence = cancelled_listing(expected).evidence;
+
+                        prop_assert_ne!(&failure, &changed_evidence);
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(unix)]
     mod process_artifact_executor {
         mod listing_executor {
+            #[expect(
+                clippy::expect_used,
+                reason = "generated paths and positive limits are valid by construction"
+            )]
+            mod listing_request {
+                use crate::adapters::mutation::ListingExecutor as _;
+                use crate::adapters::mutation::tests::artifact_executor;
+                use crate::model::repository::RepositoryPath;
+                use crate::process::{ChildRequest, StdoutCapture};
+                use core::num::NonZeroU64;
+                use proptest::prelude::*;
+                use std::path::PathBuf;
+
+                fn positive_limits() -> impl Strategy<Value = u64> {
+                    prop_oneof![Just(1), Just(u64::MAX), 1..=u64::MAX]
+                }
+
+                proptest! {
+                    #[test]
+                    fn binds_every_generated_request_to_the_executor(
+                        leaf in "[a-z][a-z0-9]{0,8}\\.json",
+                        limit in positive_limits(),
+                        foreign_name in "[A-Z]{1,8}",
+                        foreign_value in "[a-z]{0,8}",
+                    ) {
+                        let (directory, executor) = artifact_executor(u64::MAX);
+                        let relative = RepositoryPath::parse(&leaf)
+                            .expect("the artifact path must parse");
+                        let child = ChildRequest {
+                            program: "cargo".to_owned(),
+                            arguments: vec!["mutants".to_owned()],
+                            directory: PathBuf::from("/workspace"),
+                            environment: vec![(foreign_name, foreign_value)],
+                            stdout_capture: StdoutCapture::Diagnostic,
+                        };
+                        let local_limit = NonZeroU64::new(limit)
+                            .expect("the generated limit must be non-zero");
+
+                        let request = executor.listing_request(
+                            child.clone(),
+                            relative.clone(),
+                            local_limit,
+                        );
+
+                        let mut expected_child = child;
+                        expected_child.environment = vec![
+                            (
+                                "CARGO_TARGET_DIR".to_owned(),
+                                directory.path().join("target").to_string_lossy().into_owned(),
+                            ),
+                            (
+                                "CARGO_RESOLVER_LOCKFILE_PATH".to_owned(),
+                                directory.path().join("Cargo.lock").to_string_lossy().into_owned(),
+                            ),
+                        ];
+                        let expected = executor.request(expected_child, relative, local_limit);
+
+                        prop_assert_eq!(request, expected);
+                    }
+                }
+            }
+
+            #[expect(
+                clippy::expect_used,
+                reason = "generated positive limits are valid by construction"
+            )]
+            mod listing_aggregate_limit {
+                use crate::adapters::mutation::ListingExecutor as _;
+                use crate::adapters::mutation::tests::artifact_executor;
+                use core::num::NonZeroU64;
+                use proptest::prelude::*;
+
+                fn positive_limits() -> impl Strategy<Value = u64> {
+                    prop_oneof![Just(1), Just(u64::MAX), 1..=u64::MAX]
+                }
+
+                proptest! {
+                    #[test]
+                    fn returns_every_generated_executor_limit(limit in positive_limits()) {
+                        let (_directory, executor) = artifact_executor(limit);
+
+                        let result = executor.listing_aggregate_limit();
+                        let expected = NonZeroU64::new(limit)
+                            .expect("the generated limit must be non-zero");
+
+                        prop_assert_eq!(result, expected);
+                    }
+                }
+            }
+
+            #[expect(
+                clippy::expect_used,
+                reason = "generated paths, payloads, and positive limits are valid by construction"
+            )]
+            mod execute_listing_cancellable {
+                use crate::adapters::mutation::ListingExecutor as _;
+                use crate::adapters::mutation::tests::artifact_executor;
+                use crate::model::repository::RepositoryPath;
+                use crate::process::{
+                    Cancellation, ChildExecution, ChildRequest, Completion, StdoutCapture,
+                };
+                use core::num::NonZeroU64;
+                use proptest::prelude::*;
+                use std::fs;
+
+                proptest! {
+                    #![proptest_config(ProptestConfig::with_cases(16))]
+
+                    #[test]
+                    fn preserves_every_generated_completed_artifact(
+                        leaf in "[a-z][a-z0-9]{0,8}\\.json",
+                        payload in "[a-z]{1,16}",
+                    ) {
+                        let (directory, executor) = artifact_executor(16);
+                        let relative = RepositoryPath::parse(&leaf)
+                            .expect("the artifact path must parse");
+                        let child = ChildRequest {
+                            program: "/usr/bin/printf".to_owned(),
+                            arguments: vec!["%s".to_owned(), payload.clone()],
+                            directory: directory.path().to_path_buf(),
+                            environment: Vec::new(),
+                            stdout_capture: StdoutCapture::Diagnostic,
+                        };
+                        let request = executor.request(
+                            child,
+                            relative,
+                            NonZeroU64::new(16).expect("16 is non-zero"),
+                        );
+                        let expected_bytes = u64::try_from(payload.len())
+                            .expect("the payload length must fit");
+
+                        let outcome = executor
+                            .execute_listing_cancellable(&request, &Cancellation::new())
+                            .map(|execution| match execution {
+                                ChildExecution::Completed(result) => Some((
+                                    result.child().completion,
+                                    result.stdout().total_bytes(),
+                                )),
+                                ChildExecution::Cancelled(_evidence) => None,
+                            })
+                            .map_err(|error| error.to_string());
+                        let state = (
+                            executor.used_bytes(),
+                            fs::read(directory.path().join(leaf))
+                                .map_err(|error| error.to_string()),
+                        );
+
+                        prop_assert_eq!(outcome, Ok(Some((Completion::Succeeded, expected_bytes))));
+                        prop_assert_eq!(state, (expected_bytes, Ok(payload.into_bytes())));
+                    }
+                }
+            }
+
             #[expect(
                 clippy::expect_used,
                 reason = "filesystem fixtures must fail rather than discard unexpected states"
