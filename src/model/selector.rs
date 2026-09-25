@@ -1480,93 +1480,93 @@ mod tests {
                 assert_eq!(change.kind(), &kind);
             }
         }
-    }
 
-    /// The `FileChange::new` contract.
-    mod file_change_new {
-        use super::path;
-        use crate::model::selector::{
-            ChangeKind, Error, FileChange, Hunk, LineSpan, PURE_RENAME_SCORE, Rename,
-            SimilarityScore,
-        };
-        use core::num::NonZeroU32;
+        mod new {
+            use super::super::path;
+            use crate::model::selector::{
+                ChangeKind, Error, FileChange, Hunk, LineSpan, PURE_RENAME_SCORE, Rename,
+                SimilarityScore,
+            };
+            use core::num::NonZeroU32;
 
-        /// One fixture hunk.
-        fn hunk() -> Hunk {
-            let one = NonZeroU32::new(1).expect("one is positive");
-            Hunk::new(
-                LineSpan::Present {
-                    start: one,
-                    count: one,
-                },
-                LineSpan::Present {
-                    start: one,
-                    count: one,
-                },
-            )
-            .expect("the fixture hunk builds")
-        }
-
-        /// A rename with the given similarity score.
-        fn rename(score: u8) -> ChangeKind {
-            ChangeKind::Renamed(
-                Rename::new(
-                    path("src/old.rs"),
-                    path("src/new.rs"),
-                    SimilarityScore::new(score).expect("the fixture score builds"),
+            /// One fixture hunk.
+            fn hunk() -> Hunk {
+                let one = NonZeroU32::new(1).expect("one is positive");
+                Hunk::new(
+                    LineSpan::Present {
+                        start: one,
+                        count: one,
+                    },
+                    LineSpan::Present {
+                        start: one,
+                        count: one,
+                    },
                 )
-                .expect("the fixture rename builds"),
-            )
-        }
+                .expect("the fixture hunk builds")
+            }
 
-        #[test]
-        fn accepts_a_modification_with_hunks() {
-            let change = FileChange::new(ChangeKind::Modified(path("src/lib.rs")), vec![hunk()])
-                .expect("a modification builds");
-            assert_eq!(change.hunks(), [hunk()]);
-        }
+            /// A rename with the given similarity score.
+            fn rename(score: u8) -> ChangeKind {
+                ChangeKind::Renamed(
+                    Rename::new(
+                        path("src/old.rs"),
+                        path("src/new.rs"),
+                        SimilarityScore::new(score).expect("the fixture score builds"),
+                    )
+                    .expect("the fixture rename builds"),
+                )
+            }
 
-        #[test]
-        fn accepts_a_modification_without_hunks() {
-            let change = FileChange::new(ChangeKind::Modified(path("logo.png")), Vec::new())
-                .expect("a binary modification builds");
-            assert_eq!(change.hunks(), []);
-        }
+            #[test]
+            fn accepts_a_modification_with_hunks() {
+                let change =
+                    FileChange::new(ChangeKind::Modified(path("src/lib.rs")), vec![hunk()])
+                        .expect("a modification builds");
+                assert_eq!(change.hunks(), [hunk()]);
+            }
 
-        #[test]
-        fn accepts_an_exact_rename_without_hunks() {
-            let change = FileChange::new(rename(PURE_RENAME_SCORE), Vec::new())
-                .expect("an exact rename builds");
-            assert_eq!(change.hunks(), []);
-        }
+            #[test]
+            fn accepts_a_modification_without_hunks() {
+                let change = FileChange::new(ChangeKind::Modified(path("logo.png")), Vec::new())
+                    .expect("a binary modification builds");
+                assert_eq!(change.hunks(), []);
+            }
 
-        #[test]
-        fn accepts_an_inexact_rename_with_hunks() {
-            let change =
-                FileChange::new(rename(80), vec![hunk()]).expect("an inexact rename builds");
-            assert_eq!(change.hunks(), [hunk()]);
-        }
+            #[test]
+            fn accepts_an_exact_rename_without_hunks() {
+                let change = FileChange::new(rename(PURE_RENAME_SCORE), Vec::new())
+                    .expect("an exact rename builds");
+                assert_eq!(change.hunks(), []);
+            }
 
-        #[test]
-        fn rejects_an_exact_rename_with_hunks() {
-            assert_eq!(
-                FileChange::new(rename(PURE_RENAME_SCORE), vec![hunk()]),
-                Err(Error::RenameHunks {
-                    score: PURE_RENAME_SCORE,
-                    hunks: 1,
-                })
-            );
-        }
+            #[test]
+            fn accepts_an_inexact_rename_with_hunks() {
+                let change =
+                    FileChange::new(rename(80), vec![hunk()]).expect("an inexact rename builds");
+                assert_eq!(change.hunks(), [hunk()]);
+            }
 
-        #[test]
-        fn rejects_an_inexact_rename_without_hunks() {
-            assert_eq!(
-                FileChange::new(rename(80), Vec::new()),
-                Err(Error::RenameHunks {
-                    score: 80,
-                    hunks: 0,
-                })
-            );
+            #[test]
+            fn rejects_an_exact_rename_with_hunks() {
+                assert_eq!(
+                    FileChange::new(rename(PURE_RENAME_SCORE), vec![hunk()]),
+                    Err(Error::RenameHunks {
+                        score: PURE_RENAME_SCORE,
+                        hunks: 1,
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_an_inexact_rename_without_hunks() {
+                assert_eq!(
+                    FileChange::new(rename(80), Vec::new()),
+                    Err(Error::RenameHunks {
+                        score: 80,
+                        hunks: 0,
+                    })
+                );
+            }
         }
     }
 
@@ -2733,6 +2733,58 @@ mod proptests {
                             .expect("each generated kind must build without hunks");
                         prop_assert_eq!(change.kind(), &kind);
                     }
+                }
+            }
+        }
+
+        mod new {
+            use crate::model::repository::RepositoryPath;
+            use crate::model::selector::{
+                ChangeKind, Error, FileChange, Hunk, LineSpan, PURE_RENAME_SCORE, Rename,
+                SimilarityScore,
+            };
+            use core::num::NonZeroU32;
+            use proptest::prelude::*;
+
+            const MAX_GENERATED_HUNKS: u8 = 4;
+
+            proptest! {
+                #[test]
+                fn accepts_exactly_compatible_generated_rename_hunks(
+                    score in 1..=PURE_RENAME_SCORE,
+                    count_byte in 0..MAX_GENERATED_HUNKS,
+                ) {
+                    let count = usize::from(count_byte);
+                    let old = RepositoryPath::parse("src/old.rs")
+                        .expect("the fixture old path must parse");
+                    let new = RepositoryPath::parse("src/new.rs")
+                        .expect("the fixture new path must parse");
+                    let rename_score = SimilarityScore::new(score)
+                        .expect("generated scores are valid");
+                    let rename = Rename::new(old.clone(), new, rename_score)
+                        .expect("distinct fixture paths must form a rename");
+                    let one = NonZeroU32::new(1).expect("one is positive");
+                    let hunk = Hunk::new(
+                        LineSpan::Present { start: one, count: one },
+                        LineSpan::Present { start: one, count: one },
+                    ).expect("the fixture hunk must build");
+                    let hunks = vec![hunk; count];
+                    let observed = FileChange::new(
+                        ChangeKind::Renamed(rename),
+                        hunks.clone(),
+                    ).map(|change| change.hunks().len());
+                    let expected = if (score == PURE_RENAME_SCORE) == hunks.is_empty() {
+                        Ok(count)
+                    } else {
+                        Err(Error::RenameHunks { score, hunks: count })
+                    };
+
+                    prop_assert_eq!(observed, expected);
+                    prop_assert_eq!(
+                        FileChange::new(ChangeKind::Modified(old), hunks)
+                            .map(|change| change.hunks().len()),
+                        Ok(count),
+                    );
                 }
             }
         }
