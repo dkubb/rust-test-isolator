@@ -1206,6 +1206,18 @@ mod tests {
     }
 
     mod revision_expression {
+        mod text {
+            use crate::model::selector::RevisionExpression;
+
+            #[test]
+            fn returns_the_parsed_revision_spelling() {
+                let expression =
+                    RevisionExpression::parse("HEAD~3").expect("the fixture expression must parse");
+
+                assert_eq!(expression.text(), "HEAD~3");
+            }
+        }
+
         mod fmt {
             mod display {
                 mod fmt {
@@ -2036,6 +2048,22 @@ mod proptests {
     }
 
     mod revision_expression {
+        mod text {
+            use crate::model::selector::RevisionExpression;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_each_generated_revision_spelling(
+                    text in "[a-z][a-z0-9_/-]{0,31}",
+                ) {
+                    let expression = RevisionExpression::parse(&text)
+                        .expect("generated revision text must parse");
+                    prop_assert_eq!(expression.text(), text);
+                }
+            }
+        }
+
         mod fmt {
             mod display {
                 mod fmt {
