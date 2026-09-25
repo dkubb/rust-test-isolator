@@ -1959,6 +1959,24 @@ mod tests {
 
     /// Contracts owned by `RepositoryPath`.
     mod repository_path {
+        mod last_segment {
+            use crate::model::repository::RepositoryPath;
+
+            #[test]
+            fn returns_the_head_for_a_single_component() {
+                let path =
+                    RepositoryPath::parse("Cargo.toml").expect("the fixture path must parse");
+                assert_eq!(path.last_segment().text(), "Cargo.toml");
+            }
+
+            #[test]
+            fn returns_the_final_component_of_a_nested_path() {
+                let path = RepositoryPath::parse("src/model/repository.rs")
+                    .expect("the fixture path must parse");
+                assert_eq!(path.last_segment().text(), "repository.rs");
+            }
+        }
+
         mod segments {
             use crate::model::repository::{PathSegment, RepositoryPath};
 
@@ -2897,6 +2915,26 @@ mod proptests {
 
     /// Contracts owned by `RepositoryPath`.
     mod repository_path {
+        mod last_segment {
+            use crate::model::repository::RepositoryPath;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated paths are valid")]
+                fn returns_the_last_generated_component(
+                    components in prop::collection::vec("[a-z]{1,8}", 1..8),
+                ) {
+                    let path = RepositoryPath::parse(&components.join("/"))
+                        .expect("generated components must form a path");
+                    prop_assert_eq!(
+                        path.last_segment().text(),
+                        components.last().expect("the strategy generates nonempty paths"),
+                    );
+                }
+            }
+        }
+
         mod segments {
             use crate::model::repository::{PathSegment, RepositoryPath};
             use proptest::prelude::*;
