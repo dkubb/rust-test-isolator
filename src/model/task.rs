@@ -1897,6 +1897,51 @@ mod tests {
     use std::collections::BTreeSet;
 
     mod capture {
+        mod new {
+            use crate::model::task::{Capture, Error, MAX_CAPTURE_BYTES};
+
+            #[test]
+            fn records_complete_truncated_and_empty_streams() {
+                let complete = Capture::new("output", 6).expect("a complete capture records");
+                let truncated = Capture::new("out", 4096).expect("a truncated capture records");
+                let empty = Capture::new("", 0).expect("an empty capture records");
+
+                assert_eq!(
+                    (complete.retained(), complete.is_truncated()),
+                    ("output", false)
+                );
+                assert_eq!(
+                    (truncated.total_bytes(), truncated.is_truncated()),
+                    (4096, true)
+                );
+                assert_eq!((empty.retained(), empty.is_truncated()), ("", false));
+            }
+
+            #[test]
+            fn refuses_claimed_totals_smaller_than_retained_text() {
+                assert_eq!(
+                    Capture::new("output", 3),
+                    Err(Error::CaptureShrank {
+                        retained: 6,
+                        total: 3,
+                    })
+                );
+            }
+
+            #[test]
+            fn refuses_text_past_the_retention_bound() {
+                let length = MAX_CAPTURE_BYTES.wrapping_add(1);
+                assert_eq!(
+                    Capture::new(&"a".repeat(length), u64::MAX),
+                    Err(Error::TooLong {
+                        domain: "capture length",
+                        limit: MAX_CAPTURE_BYTES,
+                        length,
+                    })
+                );
+            }
+        }
+
         mod is_truncated {
             use crate::model::task::Capture;
 
@@ -3062,54 +3107,9 @@ mod tests {
         }
     }
 
-    /// The `Capture::new` contract.
+    /// The `Capture::structured` contract.
     mod capture_new {
-        use crate::model::task::{Capture, Error, MAX_CAPTURE_BYTES};
-
-        #[test]
-        fn records_a_complete_capture_as_untruncated() {
-            let capture = Capture::new("output", 6).expect("a complete capture records");
-            assert!(!capture.is_truncated());
-            assert_eq!(capture.retained(), "output");
-        }
-
-        #[test]
-        fn records_a_dropped_tail_as_truncated() {
-            let capture = Capture::new("out", 4096).expect("a truncated capture records");
-            assert!(capture.is_truncated());
-            assert_eq!(capture.total_bytes(), 4096);
-        }
-
-        #[test]
-        fn records_an_empty_stream() {
-            let capture = Capture::new("", 0).expect("an empty capture records");
-            assert!(!capture.is_truncated());
-        }
-
-        #[test]
-        fn rejects_a_total_below_what_was_retained() {
-            assert_eq!(
-                Capture::new("output", 3),
-                Err(Error::CaptureShrank {
-                    retained: 6,
-                    total: 3
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_one_byte_past_the_retention_bound() {
-            let length = MAX_CAPTURE_BYTES.wrapping_add(1);
-            let over = "a".repeat(length);
-            assert_eq!(
-                Capture::new(&over, u64::MAX),
-                Err(Error::TooLong {
-                    domain: "capture length",
-                    limit: MAX_CAPTURE_BYTES,
-                    length,
-                })
-            );
-        }
+        use crate::model::task::{Capture, MAX_CAPTURE_BYTES};
 
         #[test]
         fn gives_structured_documents_a_separate_larger_bound() {
@@ -4118,6 +4118,48 @@ mod tests {
 )]
 mod proptests {
     mod capture {
+        mod new {
+            use crate::model::task::{Capture, Error, MAX_CAPTURE_BYTES};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn admits_generated_captures_and_refuses_both_invalid_bounds(
+                    text in "[a-z]{1,64}",
+                    tail in "[a-z]{1,16}",
+                ) {
+                    let retained = u64::try_from(text.len())
+                        .expect("the generated retained length must fit");
+                    let extra = u64::try_from(tail.len())
+                        .expect("the generated tail length must fit");
+                    let total = retained.wrapping_add(extra);
+                    let capture = Capture::new(&text, total)
+                        .expect("the generated capture must build");
+                    prop_assert_eq!(capture.retained(), text.as_str());
+                    prop_assert_eq!(capture.total_bytes(), total);
+
+                    prop_assert_eq!(
+                        Capture::new(&text, retained.wrapping_sub(1)),
+                        Err(Error::CaptureShrank {
+                            retained: text.len(),
+                            total: retained.wrapping_sub(1),
+                        })
+                    );
+
+                    let length = MAX_CAPTURE_BYTES.wrapping_add(tail.len());
+                    let overlong = format!("{}{tail}", "a".repeat(MAX_CAPTURE_BYTES));
+                    prop_assert_eq!(
+                        Capture::new(&overlong, u64::MAX),
+                        Err(Error::TooLong {
+                            domain: "capture length",
+                            limit: MAX_CAPTURE_BYTES,
+                            length,
+                        })
+                    );
+                }
+            }
+        }
+
         mod is_truncated {
             use crate::model::task::Capture;
             use proptest::prelude::*;
