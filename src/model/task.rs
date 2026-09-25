@@ -1897,6 +1897,22 @@ mod tests {
     use std::collections::BTreeSet;
 
     mod capture {
+        mod is_truncated {
+            use crate::model::task::Capture;
+
+            #[test]
+            fn distinguishes_complete_empty_and_dropped_tail_captures() {
+                let complete = Capture::new("output", 6).expect("the complete fixture must build");
+                let empty = Capture::empty();
+                let truncated =
+                    Capture::new("out", 4096).expect("the truncated fixture must build");
+
+                assert!(!complete.is_truncated());
+                assert!(!empty.is_truncated());
+                assert!(truncated.is_truncated());
+            }
+        }
+
         mod empty {
             use crate::model::task::Capture;
 
@@ -4102,6 +4118,31 @@ mod tests {
 )]
 mod proptests {
     mod capture {
+        mod is_truncated {
+            use crate::model::task::Capture;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn distinguishes_generated_complete_and_dropped_tail_captures(
+                    text in "[a-z]{0,32}",
+                    dropped in "[a-z]{1,16}",
+                ) {
+                    let retained = u64::try_from(text.len())
+                        .expect("the generated retained length must fit");
+                    let extra = u64::try_from(dropped.len())
+                        .expect("the generated dropped length must fit");
+                    let complete = Capture::new(&text, retained)
+                        .expect("the complete capture must build");
+                    let truncated = Capture::new(&text, retained.wrapping_add(extra))
+                        .expect("the truncated capture must build");
+
+                    prop_assert!(!complete.is_truncated());
+                    prop_assert!(truncated.is_truncated());
+                }
+            }
+        }
+
         mod empty {
             use crate::model::task::Capture;
             use proptest::prelude::*;
