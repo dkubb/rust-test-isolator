@@ -208,6 +208,24 @@ mod tests {
             }
         }
 
+        mod field_bytes {
+            use crate::model::digest::Encoder;
+
+            #[test]
+            fn frames_non_utf8_bytes_without_loss() {
+                let mut encoder = Encoder::new();
+                encoder.field_bytes(&[0xff, 0x00]);
+                assert_eq!(encoder.bytes(), b"2:\xff\0");
+            }
+
+            #[test]
+            fn distinguishes_empty_fields_from_no_fields() {
+                let mut encoder = Encoder::new();
+                assert_eq!(encoder.field_bytes(b"").bytes(), b"0:");
+                assert_eq!(encoder.field_bytes(b"").bytes(), b"0:0:");
+            }
+        }
+
         mod new {
             use crate::model::digest::Encoder;
 
@@ -246,13 +264,6 @@ mod tests {
             let mut encoder = Encoder::new();
             encoder.field("");
             assert_eq!(encoder.bytes(), b"0:");
-        }
-
-        #[test]
-        fn frames_non_utf8_bytes_without_loss() {
-            let mut encoder = Encoder::new();
-            encoder.field_bytes(&[0xff, 0x00]);
-            assert_eq!(encoder.bytes(), b"2:\xff\0");
         }
 
         #[test]
@@ -363,6 +374,28 @@ mod proptests {
                     }
 
                     prop_assert_eq!(encoder.bytes(), expected.as_slice());
+                }
+            }
+        }
+
+        mod field_bytes {
+            use crate::model::digest::Encoder;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn frames_generated_arbitrary_bytes_without_loss(
+                    first in prop::collection::vec(any::<u8>(), 0..128),
+                    second in prop::collection::vec(any::<u8>(), 0..128),
+                ) {
+                    let mut encoder = Encoder::new();
+                    encoder.field_bytes(&first).field_bytes(&second);
+
+                    let mut expected = format!("{}:", first.len()).into_bytes();
+                    expected.extend_from_slice(&first);
+                    expected.extend_from_slice(format!("{}:", second.len()).as_bytes());
+                    expected.extend_from_slice(&second);
+                    prop_assert_eq!(encoder.bytes(), expected);
                 }
             }
         }
