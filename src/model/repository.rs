@@ -179,9 +179,12 @@ impl ObjectId {
     ///
     /// Every twenty-byte digest is a valid SHA-1 object ID; only its
     /// textual rendering needs boundary validation.
-    #[expect(
-        clippy::single_call_fn,
-        reason = "the trusted-byte seam keeps the private carrier closed while one pinned Git constant uses it"
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::single_call_fn,
+            reason = "the trusted-byte seam keeps the private carrier closed while one pinned Git constant uses it"
+        )
     )]
     #[inline]
     #[must_use]
@@ -1410,6 +1413,28 @@ mod tests {
     use core::fmt;
 
     mod object_id {
+        mod from_bytes {
+            use crate::model::repository::{OBJECT_ID_BYTES, ObjectId};
+
+            #[test]
+            fn admits_the_all_zero_digest() {
+                let digest = [0; OBJECT_ID_BYTES];
+
+                let object = ObjectId::from_bytes(digest);
+
+                assert_eq!(object.bytes(), &digest);
+            }
+
+            #[test]
+            fn admits_the_all_one_digest() {
+                let digest = [u8::MAX; OBJECT_ID_BYTES];
+
+                let object = ObjectId::from_bytes(digest);
+
+                assert_eq!(object.bytes(), &digest);
+            }
+        }
+
         mod bytes {
             use crate::model::repository::ObjectId;
 
@@ -2865,6 +2890,22 @@ mod tests {
 )]
 mod proptests {
     mod object_id {
+        mod from_bytes {
+            use crate::model::repository::{OBJECT_ID_BYTES, ObjectId};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_every_generated_digest(
+                    digest in any::<[u8; OBJECT_ID_BYTES]>(),
+                ) {
+                    let object = ObjectId::from_bytes(digest);
+
+                    prop_assert_eq!(object.bytes(), &digest);
+                }
+            }
+        }
+
         mod bytes {
             use crate::model::repository::{OBJECT_ID_BYTES, ObjectId};
             use core::fmt::Write as _;
