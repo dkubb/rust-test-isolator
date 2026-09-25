@@ -1892,6 +1892,39 @@ mod tests {
     }
 
     mod tool_name {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::repository::ToolName;
+
+                    #[test]
+                    fn renders_every_pinned_tool_as_its_name() {
+                        assert_eq!(
+                            [
+                                ToolName::Cargo,
+                                ToolName::CargoBranchCoverage,
+                                ToolName::Rustc,
+                                ToolName::RustcBranchCoverage,
+                                ToolName::CargoNextest,
+                                ToolName::CargoLlvmCov,
+                                ToolName::CargoMutants,
+                            ]
+                            .map(|tool| tool.to_string()),
+                            [
+                                "cargo",
+                                "cargo-branch-coverage",
+                                "rustc",
+                                "rustc-branch-coverage",
+                                "cargo-nextest",
+                                "cargo-llvm-cov",
+                                "cargo-mutants",
+                            ]
+                        );
+                    }
+                }
+            }
+        }
+
         mod name {
             use crate::model::repository::ToolName;
 
@@ -1919,16 +1952,6 @@ mod tests {
                     ]
                 );
             }
-        }
-    }
-
-    /// The `ToolName` rendering contract.
-    mod tool_name_name {
-        use crate::model::repository::ToolName;
-
-        #[test]
-        fn renders_a_tool_as_its_name() {
-            assert_eq!(ToolName::CargoLlvmCov.to_string(), "cargo-llvm-cov");
         }
     }
 
@@ -4126,6 +4149,34 @@ mod proptests {
     }
 
     mod tool_name {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::repository::ToolName;
+                    use proptest::prelude::*;
+
+                    const CASES: [(ToolName, &str); 7] = [
+                        (ToolName::Cargo, "cargo"),
+                        (ToolName::CargoBranchCoverage, "cargo-branch-coverage"),
+                        (ToolName::Rustc, "rustc"),
+                        (ToolName::RustcBranchCoverage, "rustc-branch-coverage"),
+                        (ToolName::CargoNextest, "cargo-nextest"),
+                        (ToolName::CargoLlvmCov, "cargo-llvm-cov"),
+                        (ToolName::CargoMutants, "cargo-mutants"),
+                    ];
+
+                    proptest! {
+                        #[test]
+                        fn renders_selected_tool_exactly(
+                            (tool, expected) in prop::sample::select(&CASES),
+                        ) {
+                            prop_assert_eq!(tool.to_string(), expected);
+                        }
+                    }
+                }
+            }
+        }
+
         mod name {
             use crate::model::repository::ToolName;
             use proptest::prelude::*;
