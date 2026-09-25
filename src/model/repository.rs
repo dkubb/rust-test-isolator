@@ -1480,6 +1480,27 @@ mod tests {
                 assert_eq!(inputs.inherited_environment(), environment);
             }
         }
+
+        mod configuration_graph {
+            use crate::model::digest::Digest;
+            use crate::model::repository::{
+                CargoExecutionInputs, ConfigurationGraphFingerprint,
+                InheritedEnvironmentFingerprint, SourceLockFingerprint,
+            };
+
+            #[test]
+            fn returns_the_configuration_identity() {
+                let configuration =
+                    ConfigurationGraphFingerprint::new(Digest::of_bytes(b"configuration"));
+                let inputs = CargoExecutionInputs::new(
+                    configuration,
+                    SourceLockFingerprint::new(Digest::of_bytes(b"lock")),
+                    InheritedEnvironmentFingerprint::new(Digest::of_bytes(b"environment")),
+                );
+
+                assert_eq!(inputs.configuration_graph(), configuration);
+            }
+        }
     }
 
     mod object_id {
@@ -3071,6 +3092,33 @@ mod proptests {
                     prop_assert_eq!(inputs.configuration_graph(), configuration);
                     prop_assert_eq!(inputs.source_lock(), lock);
                     prop_assert_eq!(inputs.inherited_environment(), environment);
+                }
+            }
+        }
+
+        mod configuration_graph {
+            use crate::model::digest::Digest;
+            use crate::model::repository::{
+                CargoExecutionInputs, ConfigurationGraphFingerprint,
+                InheritedEnvironmentFingerprint, SourceLockFingerprint,
+            };
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_configuration_identities(
+                    bytes in any::<[u8; 16]>(),
+                ) {
+                    let configuration = ConfigurationGraphFingerprint::new(
+                        Digest::of_bytes(&bytes)
+                    );
+                    let inputs = CargoExecutionInputs::new(
+                        configuration,
+                        SourceLockFingerprint::new(Digest::of_bytes(b"lock")),
+                        InheritedEnvironmentFingerprint::new(Digest::of_bytes(b"environment")),
+                    );
+
+                    prop_assert_eq!(inputs.configuration_graph(), configuration);
                 }
             }
         }
