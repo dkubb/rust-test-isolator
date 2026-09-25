@@ -2901,88 +2901,88 @@ mod tests {
                 );
             }
         }
-    }
 
-    /// The `ToolVersions::from_probes` contract.
-    mod tool_versions_from_probes {
-        use crate::model::repository::{Error, ToolName, ToolProbe, ToolVersions, Version};
+        /// The `ToolVersions::from_probes` contract.
+        mod from_probes {
+            use crate::model::repository::{Error, ToolName, ToolProbe, ToolVersions, Version};
 
-        /// Parses one exact report the fixture requires to be valid.
-        fn probe(tool: ToolName, report: &str) -> ToolProbe {
-            ToolProbe::parse(tool, report).expect("the fixture report must parse")
-        }
+            /// Parses one exact report the fixture requires to be valid.
+            fn probe(tool: ToolName, report: &str) -> ToolProbe {
+                ToolProbe::parse(tool, report).expect("the fixture report must parse")
+            }
 
-        /// The exact stable compiler report required by every table.
-        fn compiler() -> ToolProbe {
-            probe(ToolName::Rustc, "rustc 1.98.1 (48a229cea 2026-09-01)")
-        }
+            /// The exact stable compiler report required by every table.
+            fn compiler() -> ToolProbe {
+                probe(ToolName::Rustc, "rustc 1.98.1 (48a229cea 2026-09-01)")
+            }
 
-        #[test]
-        fn exposes_only_raw_line_probes_as_exact() {
-            let exact = ToolVersions::from_probes(vec![compiler()])
-                .expect("the exact compiler table must build");
-            let declared = ToolVersions::new(vec![(
-                ToolName::Rustc,
-                Version::parse("1.98.1").expect("the version must parse"),
-            )])
-            .expect("the declared compiler table must build");
-
-            assert!(exact.exact(ToolName::Rustc).is_some());
-            assert_eq!(
-                declared.version(ToolName::Rustc),
-                exact.version(ToolName::Rustc)
-            );
-            assert_eq!(
-                exact.pins().collect::<Vec<(ToolName, &Version)>>(),
-                vec![(
+            #[test]
+            fn exposes_only_raw_line_probes_as_exact() {
+                let exact = ToolVersions::from_probes(vec![compiler()])
+                    .expect("the exact compiler table must build");
+                let declared = ToolVersions::new(vec![(
                     ToolName::Rustc,
-                    exact
-                        .version(ToolName::Rustc)
-                        .expect("the exact table must contain rustc"),
-                )]
-            );
-            assert_eq!(declared.exact(ToolName::Rustc), None);
-        }
+                    Version::parse("1.98.1").expect("the version must parse"),
+                )])
+                .expect("the declared compiler table must build");
 
-        #[test]
-        fn keeps_stable_and_branch_compilers_distinct() {
-            let pins = ToolVersions::from_probes(vec![
-                compiler(),
-                probe(
-                    ToolName::RustcBranchCoverage,
-                    "rustc 1.100.0-nightly (2e2b193f8 2026-09-02)",
-                ),
-            ])
-            .expect("two logical rustc probes must coexist");
+                assert!(exact.exact(ToolName::Rustc).is_some());
+                assert_eq!(
+                    declared.version(ToolName::Rustc),
+                    exact.version(ToolName::Rustc)
+                );
+                assert_eq!(
+                    exact.pins().collect::<Vec<(ToolName, &Version)>>(),
+                    vec![(
+                        ToolName::Rustc,
+                        exact
+                            .version(ToolName::Rustc)
+                            .expect("the exact table must contain rustc"),
+                    )]
+                );
+                assert_eq!(declared.exact(ToolName::Rustc), None);
+            }
 
-            assert!(pins.exact(ToolName::Rustc).is_some());
-            assert!(pins.exact(ToolName::RustcBranchCoverage).is_some());
-        }
-
-        #[test]
-        fn rejects_contradictory_probes_for_one_logical_tool() {
-            assert_eq!(
-                ToolVersions::from_probes(vec![
+            #[test]
+            fn keeps_stable_and_branch_compilers_distinct() {
+                let pins = ToolVersions::from_probes(vec![
                     compiler(),
-                    probe(ToolName::Rustc, "rustc 1.98.1 (aaaaaaaaa 2026-08-01)"),
-                ]),
-                Err(Error::DuplicateTool {
-                    tool: ToolName::Rustc
-                })
-            );
-        }
+                    probe(
+                        ToolName::RustcBranchCoverage,
+                        "rustc 1.100.0-nightly (2e2b193f8 2026-09-02)",
+                    ),
+                ])
+                .expect("two logical rustc probes must coexist");
 
-        #[test]
-        fn rejects_an_exact_table_without_the_stable_compiler() {
-            assert_eq!(
-                ToolVersions::from_probes(vec![probe(
-                    ToolName::CargoLlvmCov,
-                    "cargo-llvm-cov 0.8.7",
-                )]),
-                Err(Error::MissingTool {
-                    tool: ToolName::Rustc
-                })
-            );
+                assert!(pins.exact(ToolName::Rustc).is_some());
+                assert!(pins.exact(ToolName::RustcBranchCoverage).is_some());
+            }
+
+            #[test]
+            fn rejects_contradictory_probes_for_one_logical_tool() {
+                assert_eq!(
+                    ToolVersions::from_probes(vec![
+                        compiler(),
+                        probe(ToolName::Rustc, "rustc 1.98.1 (aaaaaaaaa 2026-08-01)"),
+                    ]),
+                    Err(Error::DuplicateTool {
+                        tool: ToolName::Rustc
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_an_exact_table_without_the_stable_compiler() {
+                assert_eq!(
+                    ToolVersions::from_probes(vec![probe(
+                        ToolName::CargoLlvmCov,
+                        "cargo-llvm-cov 0.8.7",
+                    )]),
+                    Err(Error::MissingTool {
+                        tool: ToolName::Rustc
+                    })
+                );
+            }
         }
     }
 
@@ -3204,6 +3204,88 @@ mod proptests {
                 ) {
                     prop_assert_eq!(
                         ToolVersions::new(vec![(tool, version(major))]),
+                        Err(Error::MissingTool {
+                            tool: ToolName::Rustc,
+                        })
+                    );
+                }
+            }
+        }
+
+        mod from_probes {
+            use crate::model::repository::{Error, ToolName, ToolProbe, ToolVersions};
+            use proptest::prelude::*;
+
+            const OPTIONAL_TOOLS: [ToolName; 6] = [
+                ToolName::Cargo,
+                ToolName::CargoBranchCoverage,
+                ToolName::RustcBranchCoverage,
+                ToolName::CargoNextest,
+                ToolName::CargoLlvmCov,
+                ToolName::CargoMutants,
+            ];
+            const ALL_TOOLS: [ToolName; 7] = [
+                ToolName::Cargo,
+                ToolName::CargoBranchCoverage,
+                ToolName::Rustc,
+                ToolName::RustcBranchCoverage,
+                ToolName::CargoNextest,
+                ToolName::CargoLlvmCov,
+                ToolName::CargoMutants,
+            ];
+
+            fn probe(tool: ToolName, major: u16) -> ToolProbe {
+                let output = format!("{} {major}.0.0", tool.reported_name());
+                ToolProbe::parse(tool, &output).expect("generated tool reports must parse")
+            }
+
+            proptest! {
+                #[test]
+                fn preserves_generated_exact_probes_in_canonical_order(
+                    tool in prop::sample::select(&OPTIONAL_TOOLS),
+                    compiler_major in any::<u16>(),
+                    other_major in any::<u16>(),
+                ) {
+                    let compiler = probe(ToolName::Rustc, compiler_major);
+                    let other = probe(tool, other_major);
+                    let ordered = ToolVersions::from_probes(vec![
+                        compiler.clone(),
+                        other.clone(),
+                    ])
+                    .expect("the generated distinct probes must build");
+                    let reversed = ToolVersions::from_probes(vec![other, compiler])
+                        .expect("reversing distinct probes must build");
+
+                    prop_assert_eq!(
+                        ordered.pins().collect::<Vec<_>>(),
+                        reversed.pins().collect::<Vec<_>>()
+                    );
+                    prop_assert!(ordered.exact(ToolName::Rustc).is_some());
+                    prop_assert!(ordered.exact(tool).is_some());
+                }
+
+                #[test]
+                fn rejects_generated_duplicate_probes(
+                    tool in prop::sample::select(&ALL_TOOLS),
+                    first_major in any::<u16>(),
+                    second_major in any::<u16>(),
+                ) {
+                    prop_assert_eq!(
+                        ToolVersions::from_probes(vec![
+                            probe(tool, first_major),
+                            probe(tool, second_major),
+                        ]),
+                        Err(Error::DuplicateTool { tool })
+                    );
+                }
+
+                #[test]
+                fn rejects_generated_probe_tables_without_rustc(
+                    tool in prop::sample::select(&OPTIONAL_TOOLS),
+                    major in any::<u16>(),
+                ) {
+                    prop_assert_eq!(
+                        ToolVersions::from_probes(vec![probe(tool, major)]),
                         Err(Error::MissingTool {
                             tool: ToolName::Rustc,
                         })
