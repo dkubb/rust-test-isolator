@@ -2330,16 +2330,21 @@ mod tests {
         }
     }
 
-    /// The `JobLimit` rendering contract.
-    mod job_limit_display {
-        use crate::model::task::JobLimit;
-        use core::num::NonZeroUsize;
+    mod job_limit {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::JobLimit;
+                    use core::num::NonZeroUsize;
 
-        #[test]
-        fn renders_the_limit_as_its_number() {
-            let limit = JobLimit::new(NonZeroUsize::new(8).expect("eight is positive"))
-                .expect("a parallel limit builds");
-            assert_eq!(limit.to_string(), "8");
+                    #[test]
+                    fn renders_the_limit_as_its_number() {
+                        let limit = JobLimit::new(NonZeroUsize::new(8).expect("eight is positive"))
+                            .expect("a parallel limit builds");
+                        assert_eq!(limit.to_string(), "8");
+                    }
+                }
+            }
         }
     }
 
@@ -3965,6 +3970,30 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
+    mod job_limit {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::{JobLimit, MAX_JOBS};
+                    use core::num::NonZeroUsize;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_each_generated_valid_limit(jobs in 1..=MAX_JOBS) {
+                            let nonzero = NonZeroUsize::new(usize::from(jobs))
+                                .expect("the generated job count is positive");
+                            let limit = JobLimit::new(nonzero)
+                                .expect("the generated limit is within the ceiling");
+
+                            prop_assert_eq!(limit.to_string(), jobs.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     mod failed_exit {
         mod fmt {
             mod display {
