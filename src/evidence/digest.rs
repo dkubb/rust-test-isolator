@@ -113,6 +113,22 @@ impl Encoder {
 /// Digest tests grouped by contract function.
 #[cfg(test)]
 mod tests {
+    mod digest {
+        mod get {
+            use crate::model::digest::{Digest, OFFSET_BASIS};
+
+            #[test]
+            fn returns_the_digest_value_of_empty_bytes() {
+                assert_eq!(Digest::of_bytes(&[]).get(), OFFSET_BASIS);
+            }
+
+            #[test]
+            fn distinguishes_nonempty_bytes_from_the_empty_digest() {
+                assert_ne!(Digest::of_bytes(b"a").get(), OFFSET_BASIS);
+            }
+        }
+    }
+
     /// The `Encoder::field` contract.
     mod encoder_field {
         use crate::model::digest::Encoder;
@@ -192,6 +208,26 @@ mod tests {
 /// Property tests for the digest, grouped by contract function.
 #[cfg(test)]
 mod proptests {
+    mod digest {
+        mod get {
+            use crate::model::digest::{Digest, OFFSET_BASIS, PRIME};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_the_reference_value_for_generated_bytes(
+                    bytes in prop::collection::vec(any::<u8>(), 0..128),
+                ) {
+                    let expected = bytes.iter().fold(OFFSET_BASIS, |state, byte| {
+                        (state ^ u128::from(*byte)).wrapping_mul(PRIME)
+                    });
+
+                    prop_assert_eq!(Digest::of_bytes(&bytes).get(), expected);
+                }
+            }
+        }
+    }
+
     /// The `Encoder::field` contract.
     mod encoder_field {
         use crate::model::digest::Encoder;
