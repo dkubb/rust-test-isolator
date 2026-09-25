@@ -1238,6 +1238,27 @@ mod tests {
         }
     }
 
+    mod selector {
+        mod kind {
+            use crate::model::selector::{RevisionExpression, Selector, SelectorKind};
+
+            #[test]
+            fn returns_the_parsed_normal_form() {
+                let current = Selector::parse("HEAD").expect("the shorthand must parse");
+                let range = Selector::parse("main..HEAD").expect("the range must parse");
+
+                assert_eq!(current.kind(), &SelectorKind::CurrentChange);
+                assert_eq!(
+                    range.kind(),
+                    &SelectorKind::BaseToHead {
+                        start: RevisionExpression::parse("main")
+                            .expect("the range start must parse"),
+                    }
+                );
+            }
+        }
+    }
+
     /// The `Selector::parse` contract.
     #[expect(
         clippy::single_call_fn,
@@ -2970,6 +2991,36 @@ mod proptests {
                     Err(error) => prop_assert!(false, "unexpected composition refusal: {error}"),
                 }
             }
+            }
+        }
+    }
+
+    mod selector {
+        mod kind {
+            use crate::model::selector::{Selector, SelectorKind};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_shorthand_and_range_normal_forms(
+                    start in "[a-z][a-z0-9]{0,15}",
+                ) {
+                    let current = Selector::parse("HEAD")
+                        .expect("the shorthand must parse");
+                    let range = Selector::parse(&format!("{start}..HEAD"))
+                        .expect("the generated range must parse");
+                    let expected_start = start.as_str();
+
+                    prop_assert_eq!(current.kind(), &SelectorKind::CurrentChange);
+                    match range.kind() {
+                        SelectorKind::BaseToHead { start: expression } => {
+                            prop_assert_eq!(expression.text(), expected_start);
+                        }
+                        SelectorKind::CurrentChange => {
+                            prop_assert!(false, "a range cannot normalize to current change");
+                        }
+                    }
+                }
             }
         }
     }
