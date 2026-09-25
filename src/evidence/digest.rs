@@ -240,6 +240,23 @@ mod tests {
             }
         }
 
+        mod finish {
+            use crate::model::digest::{Digest, Encoder};
+
+            #[test]
+            fn digests_the_current_framed_bytes_without_consuming_them() {
+                let mut encoder = Encoder::new();
+                assert_eq!(encoder.finish(), Digest::of_bytes(b""));
+
+                encoder.field("a");
+                assert_eq!(encoder.finish(), Digest::of_bytes(b"1:a"));
+                assert_eq!(encoder.finish(), Digest::of_bytes(b"1:a"));
+
+                encoder.field("b");
+                assert_eq!(encoder.finish(), Digest::of_bytes(b"1:a1:b"));
+            }
+        }
+
         mod new {
             use crate::model::digest::Encoder;
 
@@ -432,6 +449,35 @@ mod proptests {
                     expected.extend_from_slice(format!("{}:", second.len()).as_bytes());
                     expected.extend_from_slice(&second);
                     prop_assert_eq!(encoder.bytes(), expected);
+                }
+            }
+        }
+
+        mod finish {
+            use crate::model::digest::{Encoder, OFFSET_BASIS, PRIME};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn digests_generated_framed_fields(
+                    fields in prop::collection::vec(
+                        prop::collection::vec(any::<u8>(), 0..32),
+                        0..8,
+                    ),
+                ) {
+                    let mut encoder = Encoder::new();
+                    let mut framed = Vec::new();
+                    for field in fields {
+                        encoder.field_bytes(&field);
+                        framed.extend_from_slice(field.len().to_string().as_bytes());
+                        framed.push(b':');
+                        framed.extend_from_slice(&field);
+                    }
+
+                    let expected = framed.iter().fold(OFFSET_BASIS, |state, byte| {
+                        (state ^ u128::from(*byte)).wrapping_mul(PRIME)
+                    });
+                    prop_assert_eq!(encoder.finish().get(), expected);
                 }
             }
         }
