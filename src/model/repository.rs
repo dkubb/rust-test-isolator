@@ -1409,6 +1409,24 @@ pub(crate) fn fixture_cargo_execution_inputs() -> CargoExecutionInputs {
 mod tests {
     use core::fmt;
 
+    mod object_id {
+        mod bytes {
+            use crate::model::repository::ObjectId;
+
+            #[test]
+            fn exposes_the_exact_decoded_sha1_bytes() {
+                let object = ObjectId::parse("0123456789abcdef0123456789abcdef01234567")
+                    .expect("the fixture object ID must parse");
+                let expected = [
+                    0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89,
+                    0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67,
+                ];
+
+                assert_eq!(object.bytes(), &expected);
+            }
+        }
+    }
+
     mod path_segment {
         mod text {
             use crate::model::repository::PathSegment;
@@ -2846,6 +2864,30 @@ mod tests {
     reason = "property tests fail by panicking; the harness reports the message"
 )]
 mod proptests {
+    mod object_id {
+        mod bytes {
+            use crate::model::repository::{OBJECT_ID_BYTES, ObjectId};
+            use core::fmt::Write as _;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_every_generated_digest_byte(
+                    digest in any::<[u8; OBJECT_ID_BYTES]>(),
+                ) {
+                    let mut rendered = String::new();
+                    for byte in digest {
+                        write!(rendered, "{byte:02x}")
+                            .expect("writing to a string must succeed");
+                    }
+                    let object = ObjectId::parse(&rendered)
+                        .expect("generated SHA-1 bytes must render as a valid object ID");
+                    prop_assert_eq!(object.bytes(), &digest);
+                }
+            }
+        }
+    }
+
     mod path_segment {
         mod text {
             use crate::model::repository::PathSegment;
