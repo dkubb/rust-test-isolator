@@ -1521,6 +1521,51 @@ mod tests {
     }
 
     mod change_set {
+        mod new {
+            use super::super::path;
+            use crate::model::selector::{ChangeKind, ChangeSet, Error, FileChange};
+
+            /// A modification of one path with no hunks.
+            fn modified(text: &str) -> FileChange {
+                FileChange::new(ChangeKind::Modified(path(text)), Vec::new())
+                    .expect("the fixture change builds")
+            }
+
+            #[test]
+            fn accepts_an_empty_set() {
+                let set = ChangeSet::new(Vec::new()).expect("an empty set builds");
+                assert!(set.is_empty());
+            }
+
+            #[test]
+            fn orders_changes_canonically_regardless_of_input_order() {
+                let forward = ChangeSet::new(vec![modified("a.rs"), modified("b.rs")])
+                    .expect("two changes build");
+                let reversed = ChangeSet::new(vec![modified("b.rs"), modified("a.rs")])
+                    .expect("two changes build");
+                assert_eq!(
+                    forward.changes().collect::<Vec<&FileChange>>(),
+                    reversed.changes().collect::<Vec<&FileChange>>()
+                );
+            }
+
+            #[test]
+            fn accepts_one_change() {
+                let set = ChangeSet::new(vec![modified("src/lib.rs")]).expect("one change builds");
+                assert_eq!(set.len(), 1);
+            }
+
+            #[test]
+            fn rejects_two_changes_for_one_path() {
+                assert_eq!(
+                    ChangeSet::new(vec![modified("src/lib.rs"), modified("src/lib.rs")]),
+                    Err(Error::DuplicatePath {
+                        path: path("src/lib.rs")
+                    })
+                );
+            }
+        }
+
         mod len {
             use super::super::path;
             use crate::model::selector::{ChangeKind, ChangeSet, FileChange};
@@ -1586,52 +1631,6 @@ mod tests {
 
                 assert_eq!(set.changes().count(), 0);
             }
-        }
-    }
-
-    /// The `ChangeSet::new` contract.
-    mod change_set_new {
-        use super::path;
-        use crate::model::selector::{ChangeKind, ChangeSet, Error, FileChange};
-
-        /// A modification of one path with no hunks.
-        fn modified(text: &str) -> FileChange {
-            FileChange::new(ChangeKind::Modified(path(text)), Vec::new())
-                .expect("the fixture change builds")
-        }
-
-        #[test]
-        fn accepts_an_empty_set() {
-            let set = ChangeSet::new(Vec::new()).expect("an empty set builds");
-            assert!(set.is_empty());
-        }
-
-        #[test]
-        fn orders_changes_canonically_regardless_of_input_order() {
-            let forward = ChangeSet::new(vec![modified("a.rs"), modified("b.rs")])
-                .expect("two changes build");
-            let reversed = ChangeSet::new(vec![modified("b.rs"), modified("a.rs")])
-                .expect("two changes build");
-            assert_eq!(
-                forward.changes().collect::<Vec<&FileChange>>(),
-                reversed.changes().collect::<Vec<&FileChange>>()
-            );
-        }
-
-        #[test]
-        fn keys_a_rename_by_its_after_side_path() {
-            let set = ChangeSet::new(vec![modified("src/lib.rs")]).expect("one change builds");
-            assert_eq!(set.len(), 1);
-        }
-
-        #[test]
-        fn rejects_two_changes_for_one_path() {
-            assert_eq!(
-                ChangeSet::new(vec![modified("src/lib.rs"), modified("src/lib.rs")]),
-                Err(Error::DuplicatePath {
-                    path: path("src/lib.rs")
-                })
-            );
         }
     }
 
@@ -2623,6 +2622,61 @@ mod proptests {
     }
 
     mod change_set {
+        mod new {
+            use crate::model::repository::RepositoryPath;
+            use crate::model::selector::{ChangeKind, ChangeSet, Error, FileChange};
+            use proptest::collection::vec;
+            use proptest::prelude::{prop_assert, prop_assert_eq, proptest};
+            use proptest::string::string_regex;
+
+            proptest! {
+                #[test]
+                fn reversing_the_input_never_changes_the_canonical_order(
+                    names in vec(
+                        string_regex("[a-z]{1,6}").expect("the pattern must compile"),
+                        0..6,
+                    ),
+                ) {
+                    let mut unique: Vec<String> = names;
+                    unique.sort();
+                    unique.dedup();
+                    let build = |order: &[String]| -> ChangeSet {
+                        let changes: Vec<FileChange> = order
+                            .iter()
+                            .map(|name| {
+                                let path = RepositoryPath::parse(name)
+                                    .expect("a generated name must parse");
+                                FileChange::new(ChangeKind::Modified(path), Vec::new())
+                                    .expect("a modification must build")
+                            })
+                            .collect();
+                        ChangeSet::new(changes).expect("distinct paths must build")
+                    };
+                    let forward = build(&unique);
+                    let mut backward = unique.clone();
+                    backward.reverse();
+                    let permuted = build(&backward);
+                    prop_assert_eq!(forward.len(), unique.len());
+                    prop_assert!(forward == permuted);
+                }
+
+                #[test]
+                fn rejects_generated_duplicate_paths(name in "[a-z]{1,8}") {
+                    let path = RepositoryPath::parse(&name)
+                        .expect("generated names must form paths");
+                    let change = FileChange::new(
+                        ChangeKind::Modified(path.clone()),
+                        Vec::new(),
+                    ).expect("generated modifications must build");
+
+                    prop_assert_eq!(
+                        ChangeSet::new(vec![change.clone(), change]),
+                        Err(Error::DuplicatePath { path }),
+                    );
+                }
+            }
+        }
+
         mod len {
             use crate::model::repository::RepositoryPath;
             use crate::model::selector::{ChangeKind, ChangeSet, FileChange};
@@ -2705,47 +2759,6 @@ mod proptests {
 
                     prop_assert_eq!(observed, expected);
                 }
-            }
-        }
-    }
-
-    /// The `ChangeSet::new` contract.
-    mod change_set_new {
-        use crate::model::repository::RepositoryPath;
-        use crate::model::selector::{ChangeKind, ChangeSet, FileChange};
-        use proptest::collection::vec;
-        use proptest::prelude::{prop_assert, prop_assert_eq, proptest};
-        use proptest::string::string_regex;
-
-        proptest! {
-            #[test]
-            fn reversing_the_input_never_changes_the_canonical_order(
-                names in vec(
-                    string_regex("[a-z]{1,6}").expect("the pattern must compile"),
-                    0..6,
-                ),
-            ) {
-                let mut unique: Vec<String> = names;
-                unique.sort();
-                unique.dedup();
-                let build = |order: &[String]| -> ChangeSet {
-                    let changes: Vec<FileChange> = order
-                        .iter()
-                        .map(|name| {
-                            let path = RepositoryPath::parse(name)
-                                .expect("a generated name must parse");
-                            FileChange::new(ChangeKind::Modified(path), Vec::new())
-                                .expect("a modification must build")
-                        })
-                        .collect();
-                    ChangeSet::new(changes).expect("distinct paths must build")
-                };
-                let forward = build(&unique);
-                let mut backward = unique.clone();
-                backward.reverse();
-                let permuted = build(&backward);
-                prop_assert_eq!(forward.len(), unique.len());
-                prop_assert!(forward == permuted);
             }
         }
     }
