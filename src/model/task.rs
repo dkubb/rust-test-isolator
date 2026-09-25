@@ -3088,6 +3088,27 @@ mod tests {
         }
     }
 
+    mod source_location {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::{SourceLocation, SourcePosition};
+
+                    #[test]
+                    fn renders_both_half_open_endpoints() {
+                        let start =
+                            SourcePosition::new(2, 3).expect("the fixture start must build");
+                        let end = SourcePosition::new(4, 5).expect("the fixture end must build");
+                        let location = SourceLocation::new(start, end)
+                            .expect("the forward location must build");
+
+                        assert_eq!(location.to_string(), "2:3-4:5");
+                    }
+                }
+            }
+        }
+    }
+
     /// The `SourceLocation::new` contract.
     mod source_location_new {
         use crate::model::task::{Error, SourceLocation, SourcePosition};
@@ -4410,6 +4431,41 @@ mod proptests {
                     .expect_err("every coordinate outside non-zero u32 must be refused");
 
                 prop_assert_eq!(error, Error::InvalidSourcePosition { line, column });
+            }
+        }
+    }
+
+    mod source_location {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::{SourceLocation, SourcePosition};
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_forward_locations(
+                            line in 1..=u32::from(u16::MAX),
+                            start_column in 1..=u32::from(u16::MAX),
+                            width in 1..=u32::from(u16::MAX),
+                        ) {
+                            let end_column = start_column.wrapping_add(width);
+                            let start = SourcePosition::new(
+                                u64::from(line), u64::from(start_column)
+                            ).expect("the generated start must build");
+                            let end = SourcePosition::new(
+                                u64::from(line), u64::from(end_column)
+                            ).expect("the generated end must build");
+                            let location = SourceLocation::new(start, end)
+                                .expect("the generated forward location must build");
+
+                            prop_assert_eq!(
+                                location.to_string(),
+                                format!("{line}:{start_column}-{line}:{end_column}")
+                            );
+                        }
+                    }
+                }
             }
         }
     }
