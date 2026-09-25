@@ -2332,6 +2332,17 @@ mod tests {
                 );
             }
         }
+
+        mod text {
+            use crate::model::repository::TargetTriple;
+
+            #[test]
+            fn returns_the_exact_parsed_triple() {
+                let triple = TargetTriple::parse("x86_64-unknown.linux-gnu")
+                    .expect("the fixture triple must parse");
+                assert_eq!(triple.text(), "x86_64-unknown.linux-gnu");
+            }
+        }
     }
 
     /// The `Version::parse` contract.
@@ -2972,6 +2983,25 @@ mod proptests {
                             length,
                         })
                     );
+                }
+            }
+        }
+
+        mod text {
+            use crate::model::repository::TargetTriple;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated triples are valid")]
+                fn preserves_generated_triple_text(
+                    first in "[a-z0-9_.]{1,12}",
+                    second in "[a-z0-9_.]{1,12}",
+                ) {
+                    let text = format!("{first}-{second}");
+                    let triple = TargetTriple::parse(&text)
+                        .expect("generated components must form a triple");
+                    prop_assert_eq!(triple.text(), text);
                 }
             }
         }
