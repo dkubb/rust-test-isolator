@@ -1409,6 +1409,22 @@ pub(crate) fn fixture_cargo_execution_inputs() -> CargoExecutionInputs {
 mod tests {
     use core::fmt;
 
+    mod path_segment {
+        mod text {
+            use crate::model::repository::PathSegment;
+
+            #[test]
+            fn returns_the_exact_parsed_component() {
+                let ordinary =
+                    PathSegment::parse("lib.rs").expect("the fixture component must parse");
+                let unicode = PathSegment::parse("r\u{e9}sum\u{e9}.txt")
+                    .expect("the fixture component must parse");
+                assert_eq!(ordinary.text(), "lib.rs");
+                assert_eq!(unicode.text(), "r\u{e9}sum\u{e9}.txt");
+            }
+        }
+    }
+
     /// A valid object ID rendering used across the groups.
     const SAMPLE_OID: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -2830,6 +2846,25 @@ mod tests {
     reason = "property tests fail by panicking; the harness reports the message"
 )]
 mod proptests {
+    mod path_segment {
+        mod text {
+            use crate::model::repository::PathSegment;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated components are valid")]
+                fn preserves_generated_valid_component_text(
+                    text in "[a-z][a-z0-9._-]{0,31}",
+                ) {
+                    let segment = PathSegment::parse(&text)
+                        .expect("generated text must be a valid component");
+                    prop_assert_eq!(segment.text(), text);
+                }
+            }
+        }
+    }
+
     /// The `AbsolutePath` contracts.
     mod absolute_path {
         /// The `AbsolutePath::join` contract.
