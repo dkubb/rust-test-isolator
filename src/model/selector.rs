@@ -1410,48 +1410,47 @@ mod tests {
                 assert_eq!(absent_after.after(), absent);
             }
         }
-    }
 
-    /// The `Hunk::new` contract.
-    mod hunk_new {
-        use crate::model::selector::{Error, Hunk, LineSpan};
-        use core::num::NonZeroU32;
+        mod new {
+            use crate::model::selector::{Error, Hunk, LineSpan};
+            use core::num::NonZeroU32;
 
-        /// A present span of `count` lines starting at `start`.
-        fn present(start: u32, count: u32) -> LineSpan {
-            LineSpan::Present {
-                start: NonZeroU32::new(start).expect("the fixture start must be positive"),
-                count: NonZeroU32::new(count).expect("the fixture count must be positive"),
+            /// A present span of `count` lines starting at `start`.
+            fn present(start: u32, count: u32) -> LineSpan {
+                LineSpan::Present {
+                    start: NonZeroU32::new(start).expect("the fixture start must be positive"),
+                    count: NonZeroU32::new(count).expect("the fixture count must be positive"),
+                }
             }
-        }
 
-        #[test]
-        fn accepts_a_modification_present_on_both_sides() {
-            let hunk = Hunk::new(present(3, 2), present(3, 4)).expect("a modification builds");
-            assert_eq!(hunk.before(), present(3, 2));
-            assert_eq!(hunk.after(), present(3, 4));
-        }
+            #[test]
+            fn accepts_a_modification_present_on_both_sides() {
+                let hunk = Hunk::new(present(3, 2), present(3, 4)).expect("a modification builds");
+                assert_eq!(hunk.before(), present(3, 2));
+                assert_eq!(hunk.after(), present(3, 4));
+            }
 
-        #[test]
-        fn accepts_an_insertion_absent_on_the_before_side() {
-            let hunk = Hunk::new(LineSpan::Absent { after: 0 }, present(1, 3))
-                .expect("an insertion builds");
-            assert_eq!(hunk.before(), LineSpan::Absent { after: 0 });
-        }
+            #[test]
+            fn accepts_an_insertion_absent_on_the_before_side() {
+                let hunk = Hunk::new(LineSpan::Absent { after: 0 }, present(1, 3))
+                    .expect("an insertion builds");
+                assert_eq!(hunk.before(), LineSpan::Absent { after: 0 });
+            }
 
-        #[test]
-        fn accepts_a_deletion_absent_on_the_after_side() {
-            let hunk =
-                Hunk::new(present(7, 2), LineSpan::Absent { after: 6 }).expect("a deletion builds");
-            assert_eq!(hunk.after(), LineSpan::Absent { after: 6 });
-        }
+            #[test]
+            fn accepts_a_deletion_absent_on_the_after_side() {
+                let hunk = Hunk::new(present(7, 2), LineSpan::Absent { after: 6 })
+                    .expect("a deletion builds");
+                assert_eq!(hunk.after(), LineSpan::Absent { after: 6 });
+            }
 
-        #[test]
-        fn rejects_a_hunk_absent_on_both_sides() {
-            assert_eq!(
-                Hunk::new(LineSpan::Absent { after: 0 }, LineSpan::Absent { after: 0 }),
-                Err(Error::EmptyHunk)
-            );
+            #[test]
+            fn rejects_a_hunk_absent_on_both_sides() {
+                assert_eq!(
+                    Hunk::new(LineSpan::Absent { after: 0 }, LineSpan::Absent { after: 0 }),
+                    Err(Error::EmptyHunk)
+                );
+            }
         }
     }
 
@@ -2796,6 +2795,51 @@ mod proptests {
                         .expect("a present before-side makes a valid hunk");
 
                     prop_assert_eq!(hunk.after(), after);
+                }
+            }
+        }
+
+        mod new {
+            use crate::model::selector::{Error, Hunk, LineSpan};
+            use core::num::NonZeroU32;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn refuses_only_two_generated_absent_sides(
+                    before_line in any::<u16>(),
+                    after_line in any::<u16>(),
+                    before_absent in any::<bool>(),
+                    after_absent in any::<bool>(),
+                ) {
+                    let one = NonZeroU32::new(1).expect("one is positive");
+                    let before = if before_absent {
+                        LineSpan::Absent { after: u32::from(before_line) }
+                    } else {
+                        LineSpan::Present {
+                            start: NonZeroU32::new(u32::from(before_line) + 1)
+                                .expect("generated starts are positive"),
+                            count: one,
+                        }
+                    };
+                    let after = if after_absent {
+                        LineSpan::Absent { after: u32::from(after_line) }
+                    } else {
+                        LineSpan::Present {
+                            start: NonZeroU32::new(u32::from(after_line) + 1)
+                                .expect("generated starts are positive"),
+                            count: one,
+                        }
+                    };
+                    let observed = Hunk::new(before, after)
+                        .map(|hunk| (hunk.before(), hunk.after()));
+                    let expected = if before_absent && after_absent {
+                        Err(Error::EmptyHunk)
+                    } else {
+                        Ok((before, after))
+                    };
+
+                    prop_assert_eq!(observed, expected);
                 }
             }
         }
