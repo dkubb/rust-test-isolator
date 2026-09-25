@@ -1912,6 +1912,24 @@ mod tests {
         }
     }
 
+    mod diagnostic {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::Diagnostic;
+
+                    #[test]
+                    fn renders_the_recorded_text_without_changes() {
+                        let diagnostic = Diagnostic::new("unexpected end of JSON: \u{3bb}")
+                            .expect("the fixture diagnostic must build");
+
+                        assert_eq!(diagnostic.to_string(), "unexpected end of JSON: \u{3bb}");
+                    }
+                }
+            }
+        }
+    }
+
     /// The fixture Cargo target.
     fn cargo_target() -> CargoTarget {
         CargoTarget {
@@ -3969,6 +3987,29 @@ mod proptests {
                                 };
                                 prop_assert_eq!(side.to_string(), expected);
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mod diagnostic {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::Diagnostic;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_each_generated_diagnostic_unchanged(
+                            text in "[a-z][a-z0-9 ]{0,63}",
+                        ) {
+                            let diagnostic = Diagnostic::new(&text)
+                                .expect("the generated diagnostic must build");
+
+                            prop_assert_eq!(diagnostic.to_string(), text);
                         }
                     }
                 }
