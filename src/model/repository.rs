@@ -1533,22 +1533,6 @@ mod tests {
         }
     }
 
-    mod path_segment {
-        mod text {
-            use crate::model::repository::PathSegment;
-
-            #[test]
-            fn returns_the_exact_parsed_component() {
-                let ordinary =
-                    PathSegment::parse("lib.rs").expect("the fixture component must parse");
-                let unicode = PathSegment::parse("r\u{e9}sum\u{e9}.txt")
-                    .expect("the fixture component must parse");
-                assert_eq!(ordinary.text(), "lib.rs");
-                assert_eq!(unicode.text(), "r\u{e9}sum\u{e9}.txt");
-            }
-        }
-    }
-
     /// A valid object ID rendering used across the groups.
     const SAMPLE_OID: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -1851,99 +1835,117 @@ mod tests {
     }
 
     /// The `PathSegment::parse` contract.
-    mod path_segment_parse {
-        use crate::model::repository::{Error, MAX_SEGMENT_BYTES, PathSegment};
+    mod path_segment {
+        mod parse {
+            use crate::model::repository::{Error, MAX_SEGMENT_BYTES, PathSegment};
 
-        /// The refusal a character outside the grammar carries.
-        fn refused(character: char) -> Error {
-            Error::Malformed {
-                domain: "path segment",
-                detail: format!("character {character:?} is not allowed in a component"),
+            /// The refusal a character outside the grammar carries.
+            fn refused(character: char) -> Error {
+                Error::Malformed {
+                    domain: "path segment",
+                    detail: format!("character {character:?} is not allowed in a component"),
+                }
+            }
+
+            #[test]
+            fn accepts_an_ordinary_component() {
+                let segment =
+                    PathSegment::parse("lib.rs").expect("an ordinary component must parse");
+                assert_eq!(segment.text(), "lib.rs");
+            }
+
+            #[test]
+            fn accepts_a_leading_dot_that_is_not_a_traversal() {
+                let segment = PathSegment::parse(".gitignore").expect("a dotfile must parse");
+                assert_eq!(segment.text(), ".gitignore");
+            }
+
+            #[test]
+            fn accepts_the_longest_component() {
+                let longest = "a".repeat(MAX_SEGMENT_BYTES);
+                let segment =
+                    PathSegment::parse(&longest).expect("the longest component must parse");
+                assert_eq!(segment.text(), longest);
+            }
+
+            #[test]
+            fn rejects_one_byte_past_the_longest_component() {
+                let length = MAX_SEGMENT_BYTES.wrapping_add(1);
+                assert_eq!(
+                    PathSegment::parse(&"a".repeat(length)),
+                    Err(Error::TooLong {
+                        domain: "path segment",
+                        limit: MAX_SEGMENT_BYTES,
+                        length,
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_an_empty_component() {
+                assert_eq!(
+                    PathSegment::parse(""),
+                    Err(Error::Empty {
+                        domain: "path segment"
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_the_current_directory_component() {
+                assert_eq!(
+                    PathSegment::parse("."),
+                    Err(Error::Malformed {
+                        domain: "path segment",
+                        detail: "traversal components are not part of a canonical path".to_owned(),
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_the_parent_directory_component() {
+                assert_eq!(
+                    PathSegment::parse(".."),
+                    Err(Error::Malformed {
+                        domain: "path segment",
+                        detail: "traversal components are not part of a canonical path".to_owned(),
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_an_embedded_separator() {
+                assert_eq!(PathSegment::parse("src/lib.rs"), Err(refused('/')));
+            }
+
+            #[test]
+            fn rejects_an_embedded_backslash() {
+                assert_eq!(PathSegment::parse("src\\lib.rs"), Err(refused('\\')));
+            }
+
+            #[test]
+            fn rejects_an_embedded_null_byte() {
+                assert_eq!(PathSegment::parse("lib\u{0}.rs"), Err(refused('\u{0}')));
+            }
+
+            #[test]
+            fn rejects_an_embedded_newline() {
+                assert_eq!(PathSegment::parse("lib\n.rs"), Err(refused('\n')));
             }
         }
 
-        #[test]
-        fn accepts_an_ordinary_component() {
-            let segment = PathSegment::parse("lib.rs").expect("an ordinary component must parse");
-            assert_eq!(segment.text(), "lib.rs");
-        }
+        mod text {
+            use crate::model::repository::PathSegment;
 
-        #[test]
-        fn accepts_a_leading_dot_that_is_not_a_traversal() {
-            let segment = PathSegment::parse(".gitignore").expect("a dotfile must parse");
-            assert_eq!(segment.text(), ".gitignore");
-        }
-
-        #[test]
-        fn accepts_the_longest_component() {
-            let longest = "a".repeat(MAX_SEGMENT_BYTES);
-            let segment = PathSegment::parse(&longest).expect("the longest component must parse");
-            assert_eq!(segment.text(), longest);
-        }
-
-        #[test]
-        fn rejects_one_byte_past_the_longest_component() {
-            let length = MAX_SEGMENT_BYTES.wrapping_add(1);
-            assert_eq!(
-                PathSegment::parse(&"a".repeat(length)),
-                Err(Error::TooLong {
-                    domain: "path segment",
-                    limit: MAX_SEGMENT_BYTES,
-                    length,
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_an_empty_component() {
-            assert_eq!(
-                PathSegment::parse(""),
-                Err(Error::Empty {
-                    domain: "path segment"
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_the_current_directory_component() {
-            assert_eq!(
-                PathSegment::parse("."),
-                Err(Error::Malformed {
-                    domain: "path segment",
-                    detail: "traversal components are not part of a canonical path".to_owned(),
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_the_parent_directory_component() {
-            assert_eq!(
-                PathSegment::parse(".."),
-                Err(Error::Malformed {
-                    domain: "path segment",
-                    detail: "traversal components are not part of a canonical path".to_owned(),
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_an_embedded_separator() {
-            assert_eq!(PathSegment::parse("src/lib.rs"), Err(refused('/')));
-        }
-
-        #[test]
-        fn rejects_an_embedded_backslash() {
-            assert_eq!(PathSegment::parse("src\\lib.rs"), Err(refused('\\')));
-        }
-
-        #[test]
-        fn rejects_an_embedded_null_byte() {
-            assert_eq!(PathSegment::parse("lib\u{0}.rs"), Err(refused('\u{0}')));
-        }
-
-        #[test]
-        fn rejects_an_embedded_newline() {
-            assert_eq!(PathSegment::parse("lib\n.rs"), Err(refused('\n')));
+            #[test]
+            fn returns_the_exact_parsed_component() {
+                let ordinary =
+                    PathSegment::parse("lib.rs").expect("the fixture component must parse");
+                let unicode = PathSegment::parse("r\u{e9}sum\u{e9}.txt")
+                    .expect("the fixture component must parse");
+                assert_eq!(ordinary.text(), "lib.rs");
+                assert_eq!(unicode.text(), "r\u{e9}sum\u{e9}.txt");
+            }
         }
     }
 
@@ -2998,6 +3000,79 @@ mod proptests {
     }
 
     mod path_segment {
+        mod parse {
+            use crate::model::repository::{Error, MAX_SEGMENT_BYTES, PathSegment};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated components are valid")]
+                fn accepts_generated_valid_components(
+                    text in "[a-z][a-z0-9._-]{0,31}",
+                ) {
+                    let segment = PathSegment::parse(&text)
+                        .expect("generated text must be a valid component");
+                    prop_assert_eq!(segment.text(), text);
+                }
+
+                #[test]
+                fn rejects_empty_and_traversal_components(
+                    text in prop_oneof![Just(""), Just("."), Just("..")],
+                ) {
+                    let expected = if text.is_empty() {
+                        Error::Empty {
+                            domain: "path segment",
+                        }
+                    } else {
+                        Error::Malformed {
+                            domain: "path segment",
+                            detail: "traversal components are not part of a canonical path"
+                                .to_owned(),
+                        }
+                    };
+                    prop_assert_eq!(PathSegment::parse(text), Err(expected));
+                }
+
+                #[test]
+                fn rejects_generated_forbidden_characters(
+                    prefix in "[a-z]{0,16}",
+                    suffix in "[a-z]{0,16}",
+                    forbidden in prop_oneof![Just('/'), Just('\\'), Just('\0'), Just('\n')],
+                ) {
+                    let text = format!("{prefix}{forbidden}{suffix}");
+                    prop_assert_eq!(
+                        PathSegment::parse(&text),
+                        Err(Error::Malformed {
+                            domain: "path segment",
+                            detail: format!(
+                                "character {forbidden:?} is not allowed in a component"
+                            ),
+                        })
+                    );
+                }
+
+                #[test]
+                #[expect(
+                    clippy::separated_literal_suffix,
+                    reason = "the generated range needs a usize strategy"
+                )]
+                fn rejects_generated_overlong_components(
+                    extra in 1_usize..=32,
+                ) {
+                    let length = MAX_SEGMENT_BYTES.wrapping_add(extra);
+                    let text = "a".repeat(length);
+                    prop_assert_eq!(
+                        PathSegment::parse(&text),
+                        Err(Error::TooLong {
+                            domain: "path segment",
+                            limit: MAX_SEGMENT_BYTES,
+                            length,
+                        })
+                    );
+                }
+            }
+        }
+
         mod text {
             use crate::model::repository::PathSegment;
             use proptest::prelude::*;
