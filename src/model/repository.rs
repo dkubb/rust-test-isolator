@@ -2643,106 +2643,120 @@ mod tests {
         }
     }
 
-    /// The `ToolProbe::parse` contract.
-    mod tool_probe_parse {
-        use crate::model::repository::{Error, MAX_TOOL_BUILD_BYTES, ToolName, ToolProbe};
+    mod tool_probe {
+        /// The `ToolProbe::parse` contract.
+        mod parse {
+            use crate::model::repository::{Error, MAX_TOOL_BUILD_BYTES, ToolName, ToolProbe};
 
-        #[test]
-        fn accepts_the_nextest_reported_name() {
-            let probe = ToolProbe::parse(ToolName::CargoNextest, "cargo-nextest 0.9.122")
-                .expect("the pinned test-runner report must parse");
+            #[test]
+            fn accepts_the_nextest_reported_name() {
+                let probe = ToolProbe::parse(ToolName::CargoNextest, "cargo-nextest 0.9.122")
+                    .expect("the pinned test-runner report must parse");
 
-            assert_eq!(probe.tool(), ToolName::CargoNextest);
-        }
+                assert_eq!(probe.tool(), ToolName::CargoNextest);
+            }
 
-        #[test]
-        fn accepts_the_mutation_driver_reported_name() {
-            let probe = ToolProbe::parse(ToolName::CargoMutants, "cargo-mutants 25.3.1")
-                .expect("the pinned mutation-driver report must parse");
+            #[test]
+            fn accepts_the_mutation_driver_reported_name() {
+                let probe = ToolProbe::parse(ToolName::CargoMutants, "cargo-mutants 25.3.1")
+                    .expect("the pinned mutation-driver report must parse");
 
-            assert_eq!(probe.tool(), ToolName::CargoMutants);
-        }
+                assert_eq!(probe.tool(), ToolName::CargoMutants);
+            }
 
-        #[test]
-        fn retains_the_exact_branch_nightly_identity() {
-            let probe = ToolProbe::parse(
-                ToolName::RustcBranchCoverage,
-                "rustc 1.100.0-nightly (2e2b193f8 2026-09-02)",
-            )
-            .expect("the pinned nightly report must parse");
+            #[test]
+            fn retains_the_exact_branch_nightly_identity() {
+                let probe = ToolProbe::parse(
+                    ToolName::RustcBranchCoverage,
+                    "rustc 1.100.0-nightly (2e2b193f8 2026-09-02)",
+                )
+                .expect("the pinned nightly report must parse");
 
-            assert_eq!(probe.tool(), ToolName::RustcBranchCoverage);
-            assert_eq!(probe.version().to_string(), "1.100.0-nightly");
-            assert_eq!(probe.build(), Some("(2e2b193f8 2026-09-02)"));
-        }
+                assert_eq!(probe.tool(), ToolName::RustcBranchCoverage);
+                assert_eq!(probe.version().to_string(), "1.100.0-nightly");
+                assert_eq!(probe.build(), Some("(2e2b193f8 2026-09-02)"));
+            }
 
-        #[test]
-        fn retains_an_absent_build_as_a_distinct_state() {
-            let probe = ToolProbe::parse(ToolName::CargoLlvmCov, "cargo-llvm-cov 0.8.7")
-                .expect("the pinned coverage-driver report must parse");
+            #[test]
+            fn retains_an_absent_build_as_a_distinct_state() {
+                let probe = ToolProbe::parse(ToolName::CargoLlvmCov, "cargo-llvm-cov 0.8.7")
+                    .expect("the pinned coverage-driver report must parse");
 
-            assert_eq!(probe.version().to_string(), "0.8.7");
-            assert_eq!(probe.build(), None);
-        }
+                assert_eq!(probe.version().to_string(), "0.8.7");
+                assert_eq!(probe.build(), None);
+            }
 
-        #[test]
-        fn retains_unexpected_build_metadata_for_policy_to_refuse() {
-            let probe = ToolProbe::parse(
-                ToolName::CargoLlvmCov,
-                "cargo-llvm-cov 0.8.7 (unexpected build)",
-            )
-            .expect("a well-shaped report remains inspectable");
+            #[test]
+            fn retains_unexpected_build_metadata_for_policy_to_refuse() {
+                let probe = ToolProbe::parse(
+                    ToolName::CargoLlvmCov,
+                    "cargo-llvm-cov 0.8.7 (unexpected build)",
+                )
+                .expect("a well-shaped report remains inspectable");
 
-            assert_eq!(probe.build(), Some("(unexpected build)"));
-        }
+                assert_eq!(probe.build(), Some("(unexpected build)"));
+            }
 
-        #[test]
-        fn rejects_a_different_reported_tool_name() {
-            let error = ToolProbe::parse(ToolName::CargoLlvmCov, "cargo-llvm-cov-fork 0.8.7")
-                .expect_err("a differently named executable must be refused");
+            #[test]
+            fn rejects_a_different_reported_tool_name() {
+                let error = ToolProbe::parse(ToolName::CargoLlvmCov, "cargo-llvm-cov-fork 0.8.7")
+                    .expect_err("a differently named executable must be refused");
 
-            assert_eq!(
-                error,
-                Error::Malformed {
-                    domain: "tool version probe",
-                    detail: concat!(
-                        "expected cargo-llvm-cov to report name ",
-                        "\"cargo-llvm-cov\", found \"cargo-llvm-cov-fork\""
-                    )
-                    .to_owned(),
-                }
-            );
-        }
+                assert_eq!(
+                    error,
+                    Error::Malformed {
+                        domain: "tool version probe",
+                        detail: concat!(
+                            "expected cargo-llvm-cov to report name ",
+                            "\"cargo-llvm-cov\", found \"cargo-llvm-cov-fork\""
+                        )
+                        .to_owned(),
+                    }
+                );
+            }
 
-        #[test]
-        fn rejects_a_line_without_a_version_token() {
-            assert!(
-                ToolProbe::parse(ToolName::CargoLlvmCov, "cargo-llvm-cov").is_err(),
-                "a name alone does not prove a version"
-            );
-        }
+            #[test]
+            fn rejects_a_line_without_a_version_token() {
+                assert!(
+                    ToolProbe::parse(ToolName::CargoLlvmCov, "cargo-llvm-cov").is_err(),
+                    "a name alone does not prove a version"
+                );
+            }
 
-        #[test]
-        fn rejects_build_metadata_above_the_bound() {
-            let build = "x".repeat(MAX_TOOL_BUILD_BYTES + 1);
-            let report = format!("cargo-llvm-cov 0.8.7 {build}");
+            #[test]
+            fn rejects_an_empty_report() {
+                assert_eq!(
+                    ToolProbe::parse(ToolName::CargoLlvmCov, ""),
+                    Err(Error::Malformed {
+                        domain: "tool version probe",
+                        detail: "\"\" has no tool name and version".to_owned(),
+                    })
+                );
+            }
 
-            assert_eq!(
-                ToolProbe::parse(ToolName::CargoLlvmCov, &report),
-                Err(Error::TooLong {
-                    domain: "tool build metadata",
-                    limit: MAX_TOOL_BUILD_BYTES,
-                    length: MAX_TOOL_BUILD_BYTES + 1,
-                })
-            );
-        }
+            #[test]
+            fn rejects_build_metadata_above_the_bound() {
+                let build = "x".repeat(MAX_TOOL_BUILD_BYTES + 1);
+                let report = format!("cargo-llvm-cov 0.8.7 {build}");
 
-        #[test]
-        fn rejects_a_malformed_version() {
-            assert!(
-                ToolProbe::parse(ToolName::CargoLlvmCov, "cargo-llvm-cov not-a-version").is_err(),
-                "a tool report must carry a semantic version"
-            );
+                assert_eq!(
+                    ToolProbe::parse(ToolName::CargoLlvmCov, &report),
+                    Err(Error::TooLong {
+                        domain: "tool build metadata",
+                        limit: MAX_TOOL_BUILD_BYTES,
+                        length: MAX_TOOL_BUILD_BYTES + 1,
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_a_malformed_version() {
+                assert!(
+                    ToolProbe::parse(ToolName::CargoLlvmCov, "cargo-llvm-cov not-a-version")
+                        .is_err(),
+                    "a tool report must carry a semantic version"
+                );
+            }
         }
     }
 
@@ -3044,6 +3058,120 @@ mod tests {
     reason = "property tests fail by panicking; the harness reports the message"
 )]
 mod proptests {
+    mod tool_probe {
+        mod parse {
+            use crate::model::repository::{Error, MAX_TOOL_BUILD_BYTES, ToolName, ToolProbe};
+            use proptest::prelude::*;
+
+            const MIN_VERSION_COMPONENT: u8 = 0;
+            const MAX_VERSION_COMPONENT: u8 = 100;
+
+            proptest! {
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated versions are valid")]
+                fn accepts_generated_versions_without_build(
+                    major in MIN_VERSION_COMPONENT..=MAX_VERSION_COMPONENT,
+                    minor in MIN_VERSION_COMPONENT..=MAX_VERSION_COMPONENT,
+                    patch in MIN_VERSION_COMPONENT..=MAX_VERSION_COMPONENT,
+                ) {
+                    let version = format!("{major}.{minor}.{patch}");
+                    let output = format!("cargo-llvm-cov {version}");
+                    let probe = ToolProbe::parse(ToolName::CargoLlvmCov, &output)
+                        .expect("generated version reports must parse");
+
+                    prop_assert_eq!(probe.tool(), ToolName::CargoLlvmCov);
+                    prop_assert_eq!(probe.version().to_string(), version);
+                    prop_assert_eq!(probe.build(), None);
+                }
+
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated build metadata is valid")]
+                fn normalizes_generated_build_metadata(
+                    build in "[a-z]{1,16}( +[a-z]{1,16}){0,2}",
+                ) {
+                    let output = format!("cargo-llvm-cov 0.8.7 {build}");
+                    let probe = ToolProbe::parse(ToolName::CargoLlvmCov, &output)
+                        .expect("generated build metadata must parse");
+                    let normalized = build.split_whitespace().collect::<Vec<&str>>().join(" ");
+
+                    prop_assert_eq!(probe.build(), Some(normalized.as_str()));
+                }
+
+                #[test]
+                fn rejects_generated_missing_versions(
+                    name in "[a-z]{1,8}",
+                ) {
+                    prop_assert_eq!(
+                        ToolProbe::parse(ToolName::CargoLlvmCov, &name),
+                        Err(Error::Malformed {
+                            domain: "tool version probe",
+                            detail: format!("{name:?} has no tool name and version"),
+                        })
+                    );
+                    prop_assert_eq!(
+                        ToolProbe::parse(ToolName::CargoLlvmCov, ""),
+                        Err(Error::Malformed {
+                            domain: "tool version probe",
+                            detail: "\"\" has no tool name and version".to_owned(),
+                        })
+                    );
+                }
+
+                #[test]
+                fn rejects_generated_wrong_names(
+                    name in "[a-z]{1,8}",
+                ) {
+                    let output = format!("{name} 0.8.7");
+                    prop_assert_eq!(
+                        ToolProbe::parse(ToolName::CargoLlvmCov, &output),
+                        Err(Error::Malformed {
+                            domain: "tool version probe",
+                            detail: format!(
+                                "expected cargo-llvm-cov to report name \
+                                 \"cargo-llvm-cov\", found {name:?}"
+                            ),
+                        })
+                    );
+                }
+
+                #[test]
+                fn rejects_generated_malformed_versions(
+                    invalid in "[a-z]{1,8}",
+                ) {
+                    let output = format!("cargo-llvm-cov {invalid}");
+                    prop_assert_eq!(
+                        ToolProbe::parse(ToolName::CargoLlvmCov, &output),
+                        Err(Error::Malformed {
+                            domain: "version",
+                            detail: "a version carries exactly three dot-separated release numbers"
+                                .to_owned(),
+                        })
+                    );
+                }
+
+                #[test]
+                #[expect(
+                    clippy::separated_literal_suffix,
+                    reason = "the generated range needs a usize strategy"
+                )]
+                fn rejects_generated_overlong_build_metadata(
+                    extra in 1_usize..=16,
+                ) {
+                    let length = MAX_TOOL_BUILD_BYTES.wrapping_add(extra);
+                    let output = format!("cargo-llvm-cov 0.8.7 {}", "x".repeat(length));
+                    prop_assert_eq!(
+                        ToolProbe::parse(ToolName::CargoLlvmCov, &output),
+                        Err(Error::TooLong {
+                            domain: "tool build metadata",
+                            limit: MAX_TOOL_BUILD_BYTES,
+                            length,
+                        })
+                    );
+                }
+            }
+        }
+    }
+
     mod configuration_graph_fingerprint {
         mod new {
             use crate::model::digest::Digest;
