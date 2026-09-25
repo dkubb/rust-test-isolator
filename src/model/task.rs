@@ -2112,141 +2112,178 @@ mod tests {
         .expect("the fixture snapshot must record")
     }
 
-    /// The `Error` rendering contract.
-    mod error_display {
-        use crate::cli::Mode;
-        use crate::model::contract::TestClass;
-        use crate::model::task::{CoverageClaimMismatch, Error, SourceLocation, SourcePosition};
+    mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::cli::Mode;
+                    use crate::model::contract::TestClass;
+                    use crate::model::task::{
+                        CoverageClaimMismatch, Error, MutationEvidenceMismatch, SourceLocation,
+                        SourcePosition,
+                    };
 
-        #[test]
-        fn renders_a_job_limit_outside_the_ceiling() {
-            assert_eq!(
-                Error::JobLimit { limit: 2048 }.to_string(),
-                "job limit 2048 is outside 1 through 1024"
-            );
-        }
-
-        #[test]
-        fn renders_a_value_above_its_bound() {
-            assert_eq!(
-                Error::TooLong {
-                    domain: "diagnostic length",
-                    limit: 1024,
-                    length: 1025,
-                }
-                .to_string(),
-                "diagnostic length is 1025, above the limit of 1024"
-            );
-        }
-
-        #[test]
-        fn renders_an_empty_value() {
-            assert_eq!(
-                Error::Empty {
-                    domain: "diagnostic",
-                }
-                .to_string(),
-                "diagnostic must not be empty"
-            );
-        }
-
-        #[test]
-        fn renders_invalid_source_coordinates() {
-            let start = SourcePosition::new(2, 1).expect("the start must build");
-            let end = SourcePosition::new(1, 1).expect("the end must build");
-
-            assert_eq!(
-                Error::InvalidSourcePosition { line: 0, column: 1 }.to_string(),
-                "source position 0:1 is outside one through 4294967295"
-            );
-            assert_eq!(
-                SourceLocation::new(start, end)
-                    .expect_err("a reversed location must fail")
-                    .to_string(),
-                "source location 2:1-1:1 must have its start before its end"
-            );
-        }
-
-        #[test]
-        fn renders_each_coverage_claim_mismatch() {
-            let cases = [
-                (
-                    CoverageClaimMismatch::NonCoverageTask { mode: Mode::Test },
-                    "the test task model::double#test cannot carry a coverage claim",
-                ),
-                (
-                    CoverageClaimMismatch::MissingFromPassed,
-                    "the passing coverage task model::double#test has no coverage claim",
-                ),
-                (
-                    CoverageClaimMismatch::MissingFromUncoveredItems,
-                    "the uncovered coverage task model::double#test has no coverage claim",
-                ),
-                (
-                    CoverageClaimMismatch::UnexpectedForRefusal,
-                    "the coverage task model::double#test carried a claim without a coverage verdict",
-                ),
-            ];
-
-            for (mismatch, expected) in cases {
-                assert_eq!(
-                    Error::CoverageClaim {
-                        task: "model::double#test".to_owned(),
-                        mismatch,
+                    #[test]
+                    fn renders_a_job_limit_outside_the_ceiling() {
+                        assert_eq!(
+                            Error::JobLimit { limit: 2048 }.to_string(),
+                            "job limit 2048 is outside 1 through 1024"
+                        );
                     }
-                    .to_string(),
-                    expected
-                );
-            }
-        }
 
-        #[test]
-        fn renders_a_capture_that_claims_fewer_bytes_than_it_kept() {
-            assert_eq!(
-                Error::CaptureShrank {
-                    retained: 64,
-                    total: 32,
-                }
-                .to_string(),
-                "a capture retained 64 bytes but claims a total of 32"
-            );
-        }
+                    #[test]
+                    fn renders_a_value_above_its_bound() {
+                        assert_eq!(
+                            Error::TooLong {
+                                domain: "diagnostic length",
+                                limit: 1024,
+                                length: 1025,
+                            }
+                            .to_string(),
+                            "diagnostic length is 1025, above the limit of 1024"
+                        );
+                    }
 
-        #[test]
-        fn renders_a_contract_set_that_names_another_target() {
-            assert_eq!(
-                Error::ForeignContract {
-                    target: "model::double".to_owned(),
-                    contract: "model::triple".to_owned(),
-                    class: TestClass::Unit,
-                }
-                .to_string(),
-                "the unit contract set for model::triple cannot scope a task \
+                    #[test]
+                    fn renders_an_empty_value() {
+                        assert_eq!(
+                            Error::Empty {
+                                domain: "diagnostic",
+                            }
+                            .to_string(),
+                            "diagnostic must not be empty"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_invalid_source_coordinates() {
+                        let start = SourcePosition::new(2, 1).expect("the start must build");
+                        let end = SourcePosition::new(1, 1).expect("the end must build");
+
+                        assert_eq!(
+                            Error::InvalidSourcePosition { line: 0, column: 1 }.to_string(),
+                            "source position 0:1 is outside one through 4294967295"
+                        );
+                        assert_eq!(
+                            SourceLocation::new(start, end)
+                                .expect_err("a reversed location must fail")
+                                .to_string(),
+                            "source location 2:1-1:1 must have its start before its end"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_each_coverage_claim_mismatch() {
+                        let cases = [
+                            (
+                                CoverageClaimMismatch::NonCoverageTask { mode: Mode::Test },
+                                "the test task model::double#test cannot carry a coverage claim",
+                            ),
+                            (
+                                CoverageClaimMismatch::MissingFromPassed,
+                                "the passing coverage task model::double#test has no coverage claim",
+                            ),
+                            (
+                                CoverageClaimMismatch::MissingFromUncoveredItems,
+                                "the uncovered coverage task model::double#test has no coverage claim",
+                            ),
+                            (
+                                CoverageClaimMismatch::UnexpectedForRefusal,
+                                "the coverage task model::double#test carried a claim without a coverage verdict",
+                            ),
+                        ];
+
+                        for (mismatch, expected) in cases {
+                            assert_eq!(
+                                Error::CoverageClaim {
+                                    task: "model::double#test".to_owned(),
+                                    mismatch,
+                                }
+                                .to_string(),
+                                expected
+                            );
+                        }
+                    }
+
+                    #[test]
+                    fn renders_a_capture_that_claims_fewer_bytes_than_it_kept() {
+                        assert_eq!(
+                            Error::CaptureShrank {
+                                retained: 64,
+                                total: 32,
+                            }
+                            .to_string(),
+                            "a capture retained 64 bytes but claims a total of 32"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_a_contract_set_that_names_another_target() {
+                        assert_eq!(
+                            Error::ForeignContract {
+                                target: "model::double".to_owned(),
+                                contract: "model::triple".to_owned(),
+                                class: TestClass::Unit,
+                            }
+                            .to_string(),
+                            "the unit contract set for model::triple cannot scope a task \
                  targeting model::double"
-            );
-        }
+                        );
+                    }
 
-        #[test]
-        fn renders_a_repeated_task_identity() {
-            assert_eq!(
-                Error::DuplicateTask {
-                    task: "model::double#test".to_owned(),
-                }
-                .to_string(),
-                "two outcomes claim the task model::double#test"
-            );
-        }
+                    #[test]
+                    fn renders_a_repeated_task_identity() {
+                        assert_eq!(
+                            Error::DuplicateTask {
+                                task: "model::double#test".to_owned(),
+                            }
+                            .to_string(),
+                            "two outcomes claim the task model::double#test"
+                        );
+                    }
 
-        #[test]
-        fn renders_a_task_planned_under_another_mode() {
-            assert_eq!(
-                Error::ForeignMode {
-                    summary: Mode::Coverage,
-                    task: Mode::Mutation,
+                    #[test]
+                    fn renders_a_task_planned_under_another_mode() {
+                        assert_eq!(
+                            Error::ForeignMode {
+                                summary: Mode::Coverage,
+                                task: Mode::Mutation,
+                            }
+                            .to_string(),
+                            "a mutation task cannot appear in a coverage run summary"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_each_mutation_evidence_mismatch() {
+                        let cases = [
+                            (
+                                MutationEvidenceMismatch::NonMutationTask { mode: Mode::Test },
+                                "the test task model::double#test cannot carry mutation evidence",
+                            ),
+                            (
+                                MutationEvidenceMismatch::MissingFromVerdict,
+                                "the mutation verdict for task model::double#test has no evidence",
+                            ),
+                            (
+                                MutationEvidenceMismatch::UnexpectedForRefusal,
+                                "the mutation task model::double#test carried evidence without a mutation verdict",
+                            ),
+                        ];
+
+                        for (mismatch, expected) in cases {
+                            assert_eq!(
+                                Error::MutationEvidence {
+                                    task: "model::double#test".to_owned(),
+                                    mismatch,
+                                }
+                                .to_string(),
+                                expected
+                            );
+                        }
+                    }
                 }
-                .to_string(),
-                "a mutation task cannot appear in a coverage run summary"
-            );
+            }
         }
     }
 
@@ -3923,6 +3960,164 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
+    mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::cli::Mode;
+                    use crate::model::contract::TestClass;
+                    use crate::model::task::{
+                        CoverageClaimMismatch, Error, MAX_JOBS, MutationEvidenceMismatch,
+                        SourcePosition,
+                    };
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_error_details(
+                            label in "[a-z]{1,16}",
+                            raw_count in any::<u16>(),
+                        ) {
+                            let count = usize::from(raw_count);
+                            let longer = count.wrapping_add(1);
+                            let task = format!("{label}#test");
+                            let start = SourcePosition::new(2, 1)
+                                .expect("the fixture start must build");
+                            let end = SourcePosition::new(1, 1)
+                                .expect("the fixture end must build");
+                            let cases = [
+                                (
+                                    Error::JobLimit { limit: count },
+                                    format!("job limit {count} is outside 1 through {MAX_JOBS}"),
+                                ),
+                                (
+                                    Error::TooLong {
+                                        domain: "diagnostic",
+                                        limit: count,
+                                        length: longer,
+                                    },
+                                    format!("diagnostic is {longer}, above the limit of {count}"),
+                                ),
+                                (
+                                    Error::Empty { domain: "diagnostic" },
+                                    "diagnostic must not be empty".to_owned(),
+                                ),
+                                (
+                                    Error::InvalidSourcePosition {
+                                        line: 0,
+                                        column: u64::from(raw_count),
+                                    },
+                                    format!(
+                                        "source position 0:{count} is outside one through {}",
+                                        u32::MAX
+                                    ),
+                                ),
+                                (
+                                    Error::InvalidSourceLocation { start, end },
+                                    "source location 2:1-1:1 must have its start before its end"
+                                        .to_owned(),
+                                ),
+                                (
+                                    Error::CaptureShrank {
+                                        retained: longer,
+                                        total: u64::from(raw_count),
+                                    },
+                                    format!(
+                                        "a capture retained {longer} bytes but claims a total of {count}"
+                                    ),
+                                ),
+                                (
+                                    Error::ForeignContract {
+                                        target: label.clone(),
+                                        contract: task.clone(),
+                                        class: TestClass::Unit,
+                                    },
+                                    format!(
+                                        "the unit contract set for {task} cannot scope a task targeting {label}"
+                                    ),
+                                ),
+                                (
+                                    Error::DuplicateTask { task: task.clone() },
+                                    format!("two outcomes claim the task {task}"),
+                                ),
+                                (
+                                    Error::ForeignMode {
+                                        summary: Mode::Coverage,
+                                        task: Mode::Mutation,
+                                    },
+                                    "a mutation task cannot appear in a coverage run summary"
+                                        .to_owned(),
+                                ),
+                            ];
+
+                            for (error, expected) in cases {
+                                prop_assert_eq!(error.to_string(), expected);
+                            }
+
+                            let coverage_cases = [
+                                (
+                                    CoverageClaimMismatch::NonCoverageTask { mode: Mode::Test },
+                                    format!("the test task {task} cannot carry a coverage claim"),
+                                ),
+                                (
+                                    CoverageClaimMismatch::MissingFromPassed,
+                                    format!("the passing coverage task {task} has no coverage claim"),
+                                ),
+                                (
+                                    CoverageClaimMismatch::MissingFromUncoveredItems,
+                                    format!("the uncovered coverage task {task} has no coverage claim"),
+                                ),
+                                (
+                                    CoverageClaimMismatch::UnexpectedForRefusal,
+                                    format!(
+                                        "the coverage task {task} carried a claim without a coverage verdict"
+                                    ),
+                                ),
+                            ];
+                            for (mismatch, expected) in coverage_cases {
+                                prop_assert_eq!(
+                                    Error::CoverageClaim {
+                                        task: task.clone(),
+                                        mismatch,
+                                    }
+                                    .to_string(),
+                                    expected
+                                );
+                            }
+
+                            let mutation_cases = [
+                                (
+                                    MutationEvidenceMismatch::NonMutationTask { mode: Mode::Test },
+                                    format!("the test task {task} cannot carry mutation evidence"),
+                                ),
+                                (
+                                    MutationEvidenceMismatch::MissingFromVerdict,
+                                    format!("the mutation verdict for task {task} has no evidence"),
+                                ),
+                                (
+                                    MutationEvidenceMismatch::UnexpectedForRefusal,
+                                    format!(
+                                        "the mutation task {task} carried evidence without a mutation verdict"
+                                    ),
+                                ),
+                            ];
+                            for (mismatch, expected) in mutation_cases {
+                                prop_assert_eq!(
+                                    Error::MutationEvidence {
+                                        task: task.clone(),
+                                        mismatch,
+                                    }
+                                    .to_string(),
+                                    expected
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     mod coverage_dimension {
         mod fmt {
             mod display {
