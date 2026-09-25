@@ -1831,6 +1831,17 @@ mod tests {
     }
 
     mod similarity_score {
+        mod get {
+            use crate::model::selector::SimilarityScore;
+
+            #[test]
+            fn returns_the_score_value() {
+                let score = SimilarityScore::new(75).expect("the fixture score builds");
+
+                assert_eq!(score.get(), 75);
+            }
+        }
+
         mod fmt {
             mod display {
                 mod fmt {
@@ -2086,6 +2097,20 @@ mod proptests {
     }
 
     mod similarity_score {
+        mod get {
+            use crate::model::selector::{PURE_RENAME_SCORE, SimilarityScore};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_every_generated_valid_score(score in 1..=PURE_RENAME_SCORE) {
+                    let value = SimilarityScore::new(score)
+                        .expect("generated scores are within the valid range");
+                    prop_assert_eq!(value.get(), score);
+                }
+            }
+        }
+
         mod fmt {
             mod display {
                 mod fmt {
