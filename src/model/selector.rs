@@ -1455,6 +1455,20 @@ mod tests {
     }
 
     mod rename {
+        mod score {
+            use super::super::path;
+            use crate::model::selector::{Rename, SimilarityScore};
+
+            #[test]
+            fn returns_the_stored_similarity_score() {
+                let score = SimilarityScore::new(75).expect("the fixture score must build");
+                let rename = Rename::new(path("src/old.rs"), path("src/new.rs"), score)
+                    .expect("distinct paths must form a rename");
+
+                assert_eq!(rename.score(), score);
+            }
+        }
+
         mod to {
             use super::super::path;
             use crate::model::selector::{PURE_RENAME_SCORE, Rename, SimilarityScore};
@@ -2882,6 +2896,30 @@ mod proptests {
     }
 
     mod rename {
+        mod score {
+            use crate::model::repository::RepositoryPath;
+            use crate::model::selector::{PURE_RENAME_SCORE, Rename, SimilarityScore};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_each_generated_valid_similarity_score(
+                    score_value in 1..=PURE_RENAME_SCORE,
+                ) {
+                    let before = RepositoryPath::parse("src/old.rs")
+                        .expect("the fixture old path must parse");
+                    let after = RepositoryPath::parse("src/new.rs")
+                        .expect("the fixture new path must parse");
+                    let score = SimilarityScore::new(score_value)
+                        .expect("generated scores are valid");
+                    let rename = Rename::new(before, after, score)
+                        .expect("distinct paths must form a rename");
+
+                    prop_assert_eq!(rename.score(), score);
+                }
+            }
+        }
+
         mod to {
             use crate::model::repository::RepositoryPath;
             use crate::model::selector::{PURE_RENAME_SCORE, Rename, SimilarityScore};
