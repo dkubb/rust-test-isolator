@@ -1413,6 +1413,33 @@ mod tests {
     use core::fmt;
 
     mod configuration_graph_fingerprint {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::RefusingWriter;
+                    use crate::model::digest::Digest;
+                    use crate::model::repository::ConfigurationGraphFingerprint;
+                    use core::fmt::{self, Write as _};
+
+                    #[test]
+                    fn renders_the_supplied_digest() {
+                        let digest = Digest::of_bytes(b"configuration graph");
+                        let fingerprint = ConfigurationGraphFingerprint::new(digest);
+                        assert_eq!(fingerprint.to_string(), digest.to_string());
+                    }
+
+                    #[test]
+                    fn propagates_a_refused_write() {
+                        let fingerprint = ConfigurationGraphFingerprint::new(Digest::of_bytes(
+                            b"configuration graph",
+                        ));
+                        let mut sink = RefusingWriter { accepted: 0 };
+                        assert_eq!(write!(sink, "{fingerprint}"), Err(fmt::Error));
+                    }
+                }
+            }
+        }
+
         mod new {
             use crate::model::digest::Digest;
             use crate::model::repository::ConfigurationGraphFingerprint;
@@ -4085,6 +4112,47 @@ mod proptests {
     }
 
     mod configuration_graph_fingerprint {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::digest::Digest;
+                    use crate::model::repository::ConfigurationGraphFingerprint;
+                    use core::fmt::{self, Write as _};
+                    use proptest::prelude::*;
+
+                    struct RefusingWriter;
+
+                    #[expect(
+                        clippy::missing_trait_methods,
+                        reason = "the provided defaults route through the refusing write_str"
+                    )]
+                    impl fmt::Write for RefusingWriter {
+                        fn write_str(&mut self, _: &str) -> fmt::Result {
+                            Err(fmt::Error)
+                        }
+                    }
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_digests(bytes in any::<[u8; 16]>()) {
+                            let digest = Digest::of_bytes(&bytes);
+                            let fingerprint = ConfigurationGraphFingerprint::new(digest);
+                            prop_assert_eq!(fingerprint.to_string(), digest.to_string());
+                        }
+
+                        #[test]
+                        fn propagates_generated_writer_failures(bytes in any::<[u8; 16]>()) {
+                            let fingerprint = ConfigurationGraphFingerprint::new(
+                                Digest::of_bytes(&bytes),
+                            );
+                            let mut sink = RefusingWriter;
+                            prop_assert_eq!(write!(sink, "{fingerprint}"), Err(fmt::Error));
+                        }
+                    }
+                }
+            }
+        }
+
         mod new {
             use crate::model::digest::Digest;
             use crate::model::repository::ConfigurationGraphFingerprint;
