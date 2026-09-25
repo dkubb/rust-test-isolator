@@ -1795,76 +1795,90 @@ mod tests {
         }
     }
 
-    /// The `Error` rendering contract.
-    mod error_display {
-        use crate::model::repository::{AbsolutePath, Error, ToolName};
+    mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::RefusingWriter;
+                    use crate::model::repository::{AbsolutePath, Error, ToolName};
+                    use core::fmt::{self, Write as _};
 
-        #[test]
-        fn renders_an_empty_value() {
-            assert_eq!(
-                Error::Empty {
-                    domain: "path segment",
+                    #[test]
+                    fn renders_an_empty_value() {
+                        assert_eq!(
+                            Error::Empty {
+                                domain: "path segment",
+                            }
+                            .to_string(),
+                            "path segment must not be empty"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_a_value_above_its_bound() {
+                        assert_eq!(
+                            Error::TooLong {
+                                domain: "path",
+                                limit: 4096,
+                                length: 4097,
+                            }
+                            .to_string(),
+                            "path is 4097 bytes, above the 4096-byte limit"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_a_value_outside_its_grammar() {
+                        assert_eq!(
+                            Error::Malformed {
+                                domain: "object ID",
+                                detail: "only lowercase hexadecimal digits are accepted".to_owned(),
+                            }
+                            .to_string(),
+                            "object ID is malformed: only lowercase hexadecimal digits are accepted"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_an_output_root_inside_the_repository() {
+                        let root = AbsolutePath::parse("/home/user/repo/target")
+                            .expect("the fixture path must parse");
+                        assert_eq!(
+                            Error::OutputRootInsideRepository { root }.to_string(),
+                            "invocation-owned output root /home/user/repo/target lies inside the repository"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_a_repeated_tool() {
+                        assert_eq!(
+                            Error::DuplicateTool {
+                                tool: ToolName::Rustc,
+                            }
+                            .to_string(),
+                            "tool rustc is pinned more than once"
+                        );
+                    }
+
+                    #[test]
+                    fn renders_an_absent_tool() {
+                        assert_eq!(
+                            Error::MissingTool {
+                                tool: ToolName::CargoNextest,
+                            }
+                            .to_string(),
+                            "tool cargo-nextest is not pinned"
+                        );
+                    }
+
+                    #[test]
+                    fn propagates_a_refused_write() {
+                        let mut sink = RefusingWriter { accepted: 0 };
+                        let error = Error::Empty { domain: "path" };
+                        assert_eq!(write!(sink, "{error}"), Err(fmt::Error));
+                    }
                 }
-                .to_string(),
-                "path segment must not be empty"
-            );
-        }
-
-        #[test]
-        fn renders_a_value_above_its_bound() {
-            assert_eq!(
-                Error::TooLong {
-                    domain: "path",
-                    limit: 4096,
-                    length: 4097,
-                }
-                .to_string(),
-                "path is 4097 bytes, above the 4096-byte limit"
-            );
-        }
-
-        #[test]
-        fn renders_a_value_outside_its_grammar() {
-            assert_eq!(
-                Error::Malformed {
-                    domain: "object ID",
-                    detail: "only lowercase hexadecimal digits are accepted".to_owned(),
-                }
-                .to_string(),
-                "object ID is malformed: only lowercase hexadecimal digits are accepted"
-            );
-        }
-
-        #[test]
-        fn renders_an_output_root_inside_the_repository() {
-            let root =
-                AbsolutePath::parse("/home/user/repo/target").expect("the fixture path must parse");
-            assert_eq!(
-                Error::OutputRootInsideRepository { root }.to_string(),
-                "invocation-owned output root /home/user/repo/target lies inside the repository"
-            );
-        }
-
-        #[test]
-        fn renders_a_repeated_tool() {
-            assert_eq!(
-                Error::DuplicateTool {
-                    tool: ToolName::Rustc,
-                }
-                .to_string(),
-                "tool rustc is pinned more than once"
-            );
-        }
-
-        #[test]
-        fn renders_an_absent_tool() {
-            assert_eq!(
-                Error::MissingTool {
-                    tool: ToolName::CargoNextest,
-                }
-                .to_string(),
-                "tool cargo-nextest is not pinned"
-            );
+            }
         }
     }
 
@@ -3463,6 +3477,106 @@ mod tests {
     reason = "property tests fail by panicking; the harness reports the message"
 )]
 mod proptests {
+    mod error {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::repository::{AbsolutePath, Error, ToolName};
+                    use proptest::prelude::*;
+
+                    const DOMAINS: [&str; 3] = ["path segment", "object ID", "version"];
+                    const TOOLS: [(ToolName, &str); 7] = [
+                        (ToolName::Cargo, "cargo"),
+                        (ToolName::CargoBranchCoverage, "cargo-branch-coverage"),
+                        (ToolName::Rustc, "rustc"),
+                        (ToolName::RustcBranchCoverage, "rustc-branch-coverage"),
+                        (ToolName::CargoNextest, "cargo-nextest"),
+                        (ToolName::CargoLlvmCov, "cargo-llvm-cov"),
+                        (ToolName::CargoMutants, "cargo-mutants"),
+                    ];
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_empty_errors(
+                            domain in prop::sample::select(&DOMAINS),
+                        ) {
+                            prop_assert_eq!(
+                                Error::Empty { domain }.to_string(),
+                                format!("{domain} must not be empty"),
+                            );
+                        }
+
+                        #[test]
+                        #[expect(
+                            clippy::separated_literal_suffix,
+                            reason = "generated length ranges require usize strategies"
+                        )]
+                        fn renders_generated_length_errors(
+                            domain in prop::sample::select(&DOMAINS),
+                            limit in 0_usize..4096,
+                            extra in 1_usize..32,
+                        ) {
+                            let length = limit.checked_add(extra)
+                                .expect("bounded generated lengths must fit");
+                            prop_assert_eq!(
+                                Error::TooLong { domain, limit, length }.to_string(),
+                                format!("{domain} is {length} bytes, above the {limit}-byte limit"),
+                            );
+                        }
+
+                        #[test]
+                        fn renders_generated_malformed_errors(
+                            domain in prop::sample::select(&DOMAINS),
+                            detail in "[a-z ]{1,16}",
+                        ) {
+                            prop_assert_eq!(
+                                Error::Malformed {
+                                    domain,
+                                    detail: detail.clone(),
+                                }.to_string(),
+                                format!("{domain} is malformed: {detail}"),
+                            );
+                        }
+
+                        #[test]
+                        fn renders_generated_output_root_errors(
+                            first in "[a-z]{1,8}",
+                            second in "[a-z]{1,8}",
+                        ) {
+                            let text = format!("/{first}/{second}");
+                            let root = AbsolutePath::parse(&text)
+                                .expect("generated components must form an absolute path");
+                            prop_assert_eq!(
+                                Error::OutputRootInsideRepository { root }.to_string(),
+                                format!("invocation-owned output root {text} lies inside the repository"),
+                            );
+                        }
+
+                        #[test]
+                        fn renders_generated_duplicate_tool_errors(
+                            (tool, expected) in prop::sample::select(&TOOLS),
+                        ) {
+                            prop_assert_eq!(
+                                Error::DuplicateTool { tool }.to_string(),
+                                format!("tool {expected} is pinned more than once"),
+                            );
+                        }
+
+                        #[test]
+                        fn renders_generated_missing_tool_errors(
+                            (tool, expected) in prop::sample::select(&TOOLS),
+                        ) {
+                            prop_assert_eq!(
+                                Error::MissingTool { tool }.to_string(),
+                                format!("tool {expected} is not pinned"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     mod subdirectory {
         mod fmt {
             mod display {
