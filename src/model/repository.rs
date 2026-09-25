@@ -1442,6 +1442,21 @@ mod tests {
         }
     }
 
+    mod inherited_environment_fingerprint {
+        mod new {
+            use crate::model::digest::Digest;
+            use crate::model::repository::InheritedEnvironmentFingerprint;
+
+            #[test]
+            fn retains_the_supplied_environment_digest() {
+                let digest = Digest::of_bytes(b"inherited environment");
+                let fingerprint = InheritedEnvironmentFingerprint::new(digest);
+
+                assert_eq!(fingerprint.to_string(), digest.to_string());
+            }
+        }
+    }
+
     mod object_id {
         mod from_bytes {
             use crate::model::repository::{OBJECT_ID_BYTES, ObjectId};
@@ -2975,6 +2990,26 @@ mod proptests {
                 ) {
                     let digest = Digest::of_bytes(&bytes);
                     let fingerprint = SourceLockFingerprint::new(digest);
+
+                    prop_assert_eq!(fingerprint.to_string(), digest.to_string());
+                }
+            }
+        }
+    }
+
+    mod inherited_environment_fingerprint {
+        mod new {
+            use crate::model::digest::Digest;
+            use crate::model::repository::InheritedEnvironmentFingerprint;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn retains_generated_environment_digests(
+                    bytes in any::<[u8; 16]>(),
+                ) {
+                    let digest = Digest::of_bytes(&bytes);
+                    let fingerprint = InheritedEnvironmentFingerprint::new(digest);
 
                     prop_assert_eq!(fingerprint.to_string(), digest.to_string());
                 }
