@@ -1949,77 +1949,77 @@ mod tests {
         }
     }
 
-    /// The `RepositoryPath::parse` contract.
-    mod repository_path_parse {
-        use crate::model::repository::{Error, MAX_PATH_BYTES, RepositoryPath};
+    /// Contracts owned by `RepositoryPath`.
+    mod repository_path {
+        /// The `RepositoryPath::parse` contract.
+        mod parse {
+            use crate::model::repository::{Error, MAX_PATH_BYTES, RepositoryPath};
 
-        /// The refusal an empty component carries.
-        fn empty_component() -> Error {
-            Error::Empty {
-                domain: "path segment",
+            /// The refusal an empty component carries.
+            fn empty_component() -> Error {
+                Error::Empty {
+                    domain: "path segment",
+                }
+            }
+
+            #[test]
+            fn accepts_a_nested_path_and_renders_it_back() {
+                let path = RepositoryPath::parse("src/model/repository.rs")
+                    .expect("a nested path must parse");
+                assert_eq!(path.to_string(), "src/model/repository.rs");
+            }
+
+            #[test]
+            fn accepts_a_single_component_path() {
+                let path = RepositoryPath::parse("Cargo.toml").expect("a root file must parse");
+                assert_eq!(path.to_string(), "Cargo.toml");
+            }
+
+            #[test]
+            fn rejects_an_empty_path() {
+                assert_eq!(RepositoryPath::parse(""), Err(empty_component()));
+            }
+
+            #[test]
+            fn rejects_an_absolute_path() {
+                assert_eq!(RepositoryPath::parse("/src/lib.rs"), Err(empty_component()));
+            }
+
+            #[test]
+            fn rejects_a_trailing_separator() {
+                assert_eq!(RepositoryPath::parse("src/"), Err(empty_component()));
+            }
+
+            #[test]
+            fn rejects_a_doubled_separator() {
+                assert_eq!(RepositoryPath::parse("src//lib.rs"), Err(empty_component()));
+            }
+
+            #[test]
+            fn rejects_a_traversal_component() {
+                assert_eq!(
+                    RepositoryPath::parse("src/../lib.rs"),
+                    Err(Error::Malformed {
+                        domain: "path segment",
+                        detail: "traversal components are not part of a canonical path".to_owned(),
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_one_byte_past_the_longest_path() {
+                let length = MAX_PATH_BYTES.wrapping_add(1);
+                assert_eq!(
+                    RepositoryPath::parse(&"a".repeat(length)),
+                    Err(Error::TooLong {
+                        domain: "path",
+                        limit: MAX_PATH_BYTES,
+                        length,
+                    })
+                );
             }
         }
 
-        #[test]
-        fn accepts_a_nested_path_and_renders_it_back() {
-            let path =
-                RepositoryPath::parse("src/model/repository.rs").expect("a nested path must parse");
-            assert_eq!(path.to_string(), "src/model/repository.rs");
-        }
-
-        #[test]
-        fn accepts_a_single_component_path() {
-            let path = RepositoryPath::parse("Cargo.toml").expect("a root file must parse");
-            assert_eq!(path.to_string(), "Cargo.toml");
-        }
-
-        #[test]
-        fn rejects_an_empty_path() {
-            assert_eq!(RepositoryPath::parse(""), Err(empty_component()));
-        }
-
-        #[test]
-        fn rejects_an_absolute_path() {
-            assert_eq!(RepositoryPath::parse("/src/lib.rs"), Err(empty_component()));
-        }
-
-        #[test]
-        fn rejects_a_trailing_separator() {
-            assert_eq!(RepositoryPath::parse("src/"), Err(empty_component()));
-        }
-
-        #[test]
-        fn rejects_a_doubled_separator() {
-            assert_eq!(RepositoryPath::parse("src//lib.rs"), Err(empty_component()));
-        }
-
-        #[test]
-        fn rejects_a_traversal_component() {
-            assert_eq!(
-                RepositoryPath::parse("src/../lib.rs"),
-                Err(Error::Malformed {
-                    domain: "path segment",
-                    detail: "traversal components are not part of a canonical path".to_owned(),
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_one_byte_past_the_longest_path() {
-            let length = MAX_PATH_BYTES.wrapping_add(1);
-            assert_eq!(
-                RepositoryPath::parse(&"a".repeat(length)),
-                Err(Error::TooLong {
-                    domain: "path",
-                    limit: MAX_PATH_BYTES,
-                    length,
-                })
-            );
-        }
-    }
-
-    /// Contracts owned by `RepositoryPath`.
-    mod repository_path {
         mod starts_with {
             use crate::model::repository::RepositoryPath;
 
@@ -3146,22 +3146,13 @@ mod proptests {
     mod repository_path_parse {
         use crate::model::repository::RepositoryPath;
         use proptest::collection::vec;
-        use proptest::prelude::{prop_assert, prop_assert_eq, proptest};
+        use proptest::prelude::{prop_assert, proptest};
         use proptest::string::string_regex;
 
         /// The greatest component count the generators build.
         const MAX_COMPONENTS: usize = 5;
 
         proptest! {
-            #[test]
-            fn rendering_inverts_parsing(
-                text in string_regex("[a-z]{1,8}(/[a-z]{1,8}){0,4}")
-                    .expect("the pattern must compile")
-            ) {
-                let parsed = RepositoryPath::parse(&text).expect("a canonical path must parse");
-                prop_assert_eq!(parsed.to_string(), text);
-            }
-
             #[test]
             fn every_component_prefix_is_a_path_prefix(
                 components in vec(
@@ -3183,6 +3174,82 @@ mod proptests {
 
     /// Contracts owned by `RepositoryPath`.
     mod repository_path {
+        mod parse {
+            use crate::model::repository::{Error, MAX_PATH_BYTES, RepositoryPath};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated paths are valid")]
+                fn round_trips_generated_single_components(
+                    text in "[a-z]{1,8}",
+                ) {
+                    let path = RepositoryPath::parse(&text)
+                        .expect("generated component must form a path");
+                    prop_assert_eq!(path.to_string(), text);
+                }
+
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated paths are valid")]
+                fn round_trips_generated_nested_paths(
+                    text in "[a-z]{1,8}(/[a-z]{1,8}){1,4}",
+                ) {
+                    let path = RepositoryPath::parse(&text)
+                        .expect("generated components must form a path");
+                    prop_assert_eq!(path.to_string(), text);
+                }
+
+                #[test]
+                fn rejects_generated_empty_components_and_traversal(
+                    component in "[a-z]{1,8}",
+                ) {
+                    let empty = Error::Empty {
+                        domain: "path segment",
+                    };
+                    prop_assert_eq!(RepositoryPath::parse(""), Err(empty.clone()));
+                    prop_assert_eq!(
+                        RepositoryPath::parse(&format!("/{component}")),
+                        Err(empty.clone())
+                    );
+                    prop_assert_eq!(
+                        RepositoryPath::parse(&format!("{component}/")),
+                        Err(empty.clone())
+                    );
+                    prop_assert_eq!(
+                        RepositoryPath::parse(&format!("{component}//{component}")),
+                        Err(empty)
+                    );
+                    prop_assert_eq!(
+                        RepositoryPath::parse(&format!("{component}/../{component}")),
+                        Err(Error::Malformed {
+                            domain: "path segment",
+                            detail: "traversal components are not part of a canonical path"
+                                .to_owned(),
+                        })
+                    );
+                }
+
+                #[test]
+                #[expect(
+                    clippy::separated_literal_suffix,
+                    reason = "the generated range needs a usize strategy"
+                )]
+                fn rejects_generated_overlong_paths(
+                    extra in 1_usize..=32,
+                ) {
+                    let length = MAX_PATH_BYTES.wrapping_add(extra);
+                    prop_assert_eq!(
+                        RepositoryPath::parse(&"a".repeat(length)),
+                        Err(Error::TooLong {
+                            domain: "path",
+                            limit: MAX_PATH_BYTES,
+                            length,
+                        })
+                    );
+                }
+            }
+        }
+
         mod starts_with {
             use crate::model::repository::RepositoryPath;
             use proptest::prelude::*;
