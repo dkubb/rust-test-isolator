@@ -1521,6 +1521,27 @@ mod tests {
     }
 
     mod change_set {
+        mod len {
+            use super::super::path;
+            use crate::model::selector::{ChangeKind, ChangeSet, FileChange};
+
+            #[test]
+            fn counts_canonical_changes() {
+                let empty = ChangeSet::new(Vec::new()).expect("an empty set must build");
+                let changes = ["b.rs", "a.rs"]
+                    .into_iter()
+                    .map(|name| {
+                        FileChange::new(ChangeKind::Modified(path(name)), Vec::new())
+                            .expect("the fixture change must build")
+                    })
+                    .collect();
+                let nonempty = ChangeSet::new(changes).expect("distinct changes must build");
+
+                assert_eq!(empty.len(), 0);
+                assert_eq!(nonempty.len(), 2);
+            }
+        }
+
         mod is_empty {
             use super::super::path;
             use crate::model::selector::{ChangeKind, ChangeSet, FileChange};
@@ -2602,6 +2623,33 @@ mod proptests {
     }
 
     mod change_set {
+        mod len {
+            use crate::model::repository::RepositoryPath;
+            use crate::model::selector::{ChangeKind, ChangeSet, FileChange};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn counts_generated_distinct_changes(
+                    names in prop::collection::vec("[a-z]{1,8}", 0..8),
+                ) {
+                    let mut unique = names;
+                    unique.sort();
+                    unique.dedup();
+                    let changes = unique.iter().map(|name| {
+                        let path = RepositoryPath::parse(name)
+                            .expect("generated names must form paths");
+                        FileChange::new(ChangeKind::Modified(path), Vec::new())
+                            .expect("generated modifications must build")
+                    }).collect();
+                    let set = ChangeSet::new(changes)
+                        .expect("generated distinct changes must build");
+
+                    prop_assert_eq!(set.len(), unique.len());
+                }
+            }
+        }
+
         mod is_empty {
             use crate::model::repository::RepositoryPath;
             use crate::model::selector::{ChangeKind, ChangeSet, FileChange};
