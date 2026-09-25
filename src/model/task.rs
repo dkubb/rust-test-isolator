@@ -1896,6 +1896,49 @@ mod tests {
     use core::num::NonZeroUsize;
     use std::collections::BTreeSet;
 
+    mod task_id {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::tests::key;
+                    use crate::model::task::{TaskDiscriminator, TaskId};
+
+                    #[test]
+                    fn renders_the_target_and_every_discriminator() {
+                        let target = key("double");
+                        let cases = [
+                            (TaskDiscriminator::Test, "model::double#test"),
+                            (
+                                TaskDiscriminator::CoverageUnit,
+                                "model::double#coverage-unit",
+                            ),
+                            (
+                                TaskDiscriminator::CoverageProperty,
+                                "model::double#coverage-property",
+                            ),
+                            (
+                                TaskDiscriminator::MutationUnit,
+                                "model::double#mutation-unit",
+                            ),
+                            (
+                                TaskDiscriminator::MutationProperty,
+                                "model::double#mutation-property",
+                            ),
+                        ];
+
+                        for (discriminator, expected) in cases {
+                            let id = TaskId {
+                                target: target.clone(),
+                                discriminator,
+                            };
+                            assert_eq!(id.to_string(), expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     mod branch_side {
         mod fmt {
             mod display {
@@ -4012,6 +4055,61 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
+    mod task_id {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::function::{
+                        CargoTarget, FunctionKey, Identifier, ModulePath, Owner, PackageName,
+                        TargetKind, TargetName,
+                    };
+                    use crate::model::task::{TaskDiscriminator, TaskId};
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_target_names_for_every_discriminator(
+                            name in "[a-z]{1,16}",
+                        ) {
+                            let target = FunctionKey {
+                                target: CargoTarget {
+                                    package: PackageName::parse("rust-test-isolator")
+                                        .expect("the fixture package must parse"),
+                                    name: TargetName::parse("rust-test-isolator")
+                                        .expect("the fixture target must parse"),
+                                    kind: TargetKind::Library,
+                                },
+                                module_path: ModulePath::parse("model")
+                                    .expect("the fixture module must parse"),
+                                owner: Owner::Free,
+                                name: Identifier::parse(&name)
+                                    .expect("the generated function name must parse"),
+                            };
+                            let cases = [
+                                (TaskDiscriminator::Test, "test"),
+                                (TaskDiscriminator::CoverageUnit, "coverage-unit"),
+                                (TaskDiscriminator::CoverageProperty, "coverage-property"),
+                                (TaskDiscriminator::MutationUnit, "mutation-unit"),
+                                (TaskDiscriminator::MutationProperty, "mutation-property"),
+                            ];
+
+                            for (discriminator, suffix) in cases {
+                                let id = TaskId {
+                                    target: target.clone(),
+                                    discriminator,
+                                };
+                                prop_assert_eq!(
+                                    id.to_string(),
+                                    format!("model::{name}#{suffix}")
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     mod job_limit {
         mod fmt {
             mod display {
