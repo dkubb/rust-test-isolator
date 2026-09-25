@@ -1412,6 +1412,21 @@ pub(crate) fn fixture_cargo_execution_inputs() -> CargoExecutionInputs {
 mod tests {
     use core::fmt;
 
+    mod configuration_graph_fingerprint {
+        mod new {
+            use crate::model::digest::Digest;
+            use crate::model::repository::ConfigurationGraphFingerprint;
+
+            #[test]
+            fn retains_the_supplied_configuration_digest() {
+                let digest = Digest::of_bytes(b"configuration graph");
+                let fingerprint = ConfigurationGraphFingerprint::new(digest);
+
+                assert_eq!(fingerprint.to_string(), digest.to_string());
+            }
+        }
+    }
+
     mod object_id {
         mod from_bytes {
             use crate::model::repository::{OBJECT_ID_BYTES, ObjectId};
@@ -2912,6 +2927,26 @@ mod tests {
     reason = "property tests fail by panicking; the harness reports the message"
 )]
 mod proptests {
+    mod configuration_graph_fingerprint {
+        mod new {
+            use crate::model::digest::Digest;
+            use crate::model::repository::ConfigurationGraphFingerprint;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn retains_generated_configuration_digests(
+                    bytes in any::<[u8; 16]>(),
+                ) {
+                    let digest = Digest::of_bytes(&bytes);
+                    let fingerprint = ConfigurationGraphFingerprint::new(digest);
+
+                    prop_assert_eq!(fingerprint.to_string(), digest.to_string());
+                }
+            }
+        }
+    }
+
     mod tool_name {
         mod name {
             use crate::model::repository::ToolName;
