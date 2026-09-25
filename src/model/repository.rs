@@ -1501,6 +1501,26 @@ mod tests {
                 assert_eq!(inputs.configuration_graph(), configuration);
             }
         }
+
+        mod source_lock {
+            use crate::model::digest::Digest;
+            use crate::model::repository::{
+                CargoExecutionInputs, ConfigurationGraphFingerprint,
+                InheritedEnvironmentFingerprint, SourceLockFingerprint,
+            };
+
+            #[test]
+            fn returns_the_source_lock_identity() {
+                let lock = SourceLockFingerprint::new(Digest::of_bytes(b"lock"));
+                let inputs = CargoExecutionInputs::new(
+                    ConfigurationGraphFingerprint::new(Digest::of_bytes(b"configuration")),
+                    lock,
+                    InheritedEnvironmentFingerprint::new(Digest::of_bytes(b"environment")),
+                );
+
+                assert_eq!(inputs.source_lock(), lock);
+            }
+        }
     }
 
     mod object_id {
@@ -3119,6 +3139,31 @@ mod proptests {
                     );
 
                     prop_assert_eq!(inputs.configuration_graph(), configuration);
+                }
+            }
+        }
+
+        mod source_lock {
+            use crate::model::digest::Digest;
+            use crate::model::repository::{
+                CargoExecutionInputs, ConfigurationGraphFingerprint,
+                InheritedEnvironmentFingerprint, SourceLockFingerprint,
+            };
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_generated_source_lock_identities(
+                    bytes in any::<[u8; 16]>(),
+                ) {
+                    let lock = SourceLockFingerprint::new(Digest::of_bytes(&bytes));
+                    let inputs = CargoExecutionInputs::new(
+                        ConfigurationGraphFingerprint::new(Digest::of_bytes(b"configuration")),
+                        lock,
+                        InheritedEnvironmentFingerprint::new(Digest::of_bytes(b"environment")),
+                    );
+
+                    prop_assert_eq!(inputs.source_lock(), lock);
                 }
             }
         }
