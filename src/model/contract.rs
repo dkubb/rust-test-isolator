@@ -1223,19 +1223,6 @@ mod tests {
         }
     }
 
-    /// The `TestClass` rendering contract.
-    mod test_class_display {
-        use crate::model::contract::TestClass;
-
-        #[test]
-        fn renders_every_class_as_its_name() {
-            assert_eq!(
-                [TestClass::Unit, TestClass::Property].map(|class| class.to_string()),
-                ["unit".to_owned(), "property".to_owned()]
-            );
-        }
-    }
-
     mod test_class {
         mod module_name {
             use crate::model::contract::TestClass;
@@ -1254,6 +1241,32 @@ mod tests {
             fn names_both_test_classes() {
                 assert_eq!(TestClass::Unit.name(), "unit");
                 assert_eq!(TestClass::Property.name(), "property");
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::RefusingWriter;
+                    use crate::model::contract::TestClass;
+                    use core::fmt::{self, Write as _};
+
+                    #[test]
+                    fn renders_every_class_as_its_name() {
+                        assert_eq!(
+                            [TestClass::Unit, TestClass::Property].map(|class| class.to_string()),
+                            ["unit".to_owned(), "property".to_owned()]
+                        );
+                    }
+
+                    #[test]
+                    fn propagates_a_writer_refusal() {
+                        for class in [TestClass::Unit, TestClass::Property] {
+                            let mut sink = RefusingWriter { accepted: 0 };
+                            assert_eq!(write!(sink, "{class}"), Err(fmt::Error));
+                        }
+                    }
+                }
             }
         }
     }
@@ -2805,6 +2818,27 @@ mod proptests {
                     ]),
                 ) {
                     prop_assert_eq!(class.name(), expected);
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::contract::TestClass;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_the_selected_class_name(
+                            (class, expected) in prop::sample::select(&[
+                                (TestClass::Unit, "unit"),
+                                (TestClass::Property, "property"),
+                            ]),
+                        ) {
+                            prop_assert_eq!(class.to_string(), expected);
+                        }
+                    }
                 }
             }
         }
