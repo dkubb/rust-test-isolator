@@ -1843,17 +1843,20 @@ mod tests {
         }
     }
 
-    /// The `Profile` rendering contract.
-    mod profile_display {
-        use crate::model::repository::Profile;
-
-        #[test]
-        fn renders_the_test_profile_as_its_name() {
-            assert_eq!(Profile::Test.to_string(), "test");
-        }
-    }
-
     mod profile {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::repository::Profile;
+
+                    #[test]
+                    fn renders_the_test_profile_as_its_name() {
+                        assert_eq!(Profile::Test.to_string(), "test");
+                    }
+                }
+            }
+        }
+
         mod name {
             use crate::model::repository::Profile;
 
@@ -3268,6 +3271,22 @@ mod tests {
 )]
 mod proptests {
     mod profile {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::repository::Profile;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_the_singleton_profile(profile in Just(Profile::Test)) {
+                            prop_assert_eq!(profile.to_string(), "test");
+                        }
+                    }
+                }
+            }
+        }
+
         mod name {
             use crate::model::repository::Profile;
             use proptest::prelude::*;
