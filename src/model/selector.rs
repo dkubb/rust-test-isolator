@@ -1205,15 +1205,20 @@ mod tests {
         }
     }
 
-    /// The `RevisionExpression` rendering contract.
-    mod revision_expression_display {
-        use crate::model::selector::RevisionExpression;
+    mod revision_expression {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::selector::RevisionExpression;
 
-        #[test]
-        fn renders_back_to_the_parsed_text() {
-            let expression =
-                RevisionExpression::parse("HEAD~3").expect("the fixture expression must parse");
-            assert_eq!(expression.to_string(), "HEAD~3");
+                    #[test]
+                    fn renders_back_to_the_parsed_text() {
+                        let expression = RevisionExpression::parse("HEAD~3")
+                            .expect("the fixture expression must parse");
+                        assert_eq!(expression.to_string(), "HEAD~3");
+                    }
+                }
+            }
         }
     }
 
@@ -2023,6 +2028,28 @@ mod proptests {
                 .prop_map(|(start, head)| Dispatch::Range { start, head }),
         ]
         .boxed()
+    }
+
+    mod revision_expression {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::selector::RevisionExpression;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_revision_text_unchanged(
+                            text in "[a-z][a-z0-9_/-]{0,31}",
+                        ) {
+                            let expression = RevisionExpression::parse(&text)
+                                .expect("generated revision text must parse");
+                            prop_assert_eq!(expression.to_string(), text);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     mod dispatch {
