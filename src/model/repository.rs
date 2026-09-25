@@ -2826,78 +2826,80 @@ mod tests {
         }
     }
 
-    /// The `ToolVersions::new` contract.
-    mod tool_versions_new {
-        use crate::model::repository::{Error, ToolName, ToolVersions, Version};
+    mod tool_versions {
+        /// The `ToolVersions::new` contract.
+        mod new {
+            use crate::model::repository::{Error, ToolName, ToolVersions, Version};
 
-        /// Parses a version the fixture requires to be valid.
-        fn version(text: &str) -> Version {
-            Version::parse(text).expect("the fixture version must parse")
-        }
+            /// Parses a version the fixture requires to be valid.
+            fn version(text: &str) -> Version {
+                Version::parse(text).expect("the fixture version must parse")
+            }
 
-        #[test]
-        fn accepts_the_compiler_pin_alone() {
-            let pins = ToolVersions::new(vec![(ToolName::Rustc, version("1.97.0"))])
-                .expect("the compiler pin alone must build");
-            assert_eq!(pins.version(ToolName::Rustc), Some(&version("1.97.0")));
-        }
+            #[test]
+            fn accepts_the_compiler_pin_alone() {
+                let pins = ToolVersions::new(vec![(ToolName::Rustc, version("1.97.0"))])
+                    .expect("the compiler pin alone must build");
+                assert_eq!(pins.version(ToolName::Rustc), Some(&version("1.97.0")));
+            }
 
-        #[test]
-        fn reports_no_version_for_an_unpinned_tool() {
-            let pins = ToolVersions::new(vec![(ToolName::Rustc, version("1.97.0"))])
-                .expect("the compiler pin alone must build");
-            assert_eq!(pins.version(ToolName::CargoMutants), None);
-        }
+            #[test]
+            fn reports_no_version_for_an_unpinned_tool() {
+                let pins = ToolVersions::new(vec![(ToolName::Rustc, version("1.97.0"))])
+                    .expect("the compiler pin alone must build");
+                assert_eq!(pins.version(ToolName::CargoMutants), None);
+            }
 
-        #[test]
-        fn orders_pins_canonically_regardless_of_input_order() {
-            let ordered = ToolVersions::new(vec![
-                (ToolName::Rustc, version("1.97.0")),
-                (ToolName::CargoNextest, version("0.9.122")),
-            ])
-            .expect("both pins must build");
-            let reversed = ToolVersions::new(vec![
-                (ToolName::CargoNextest, version("0.9.122")),
-                (ToolName::Rustc, version("1.97.0")),
-            ])
-            .expect("both pins must build");
-            assert_eq!(
-                ordered.pins().collect::<Vec<(ToolName, &Version)>>(),
-                reversed.pins().collect::<Vec<(ToolName, &Version)>>()
-            );
-        }
-
-        #[test]
-        fn rejects_a_repeated_tool() {
-            assert_eq!(
-                ToolVersions::new(vec![
+            #[test]
+            fn orders_pins_canonically_regardless_of_input_order() {
+                let ordered = ToolVersions::new(vec![
                     (ToolName::Rustc, version("1.97.0")),
-                    (ToolName::Rustc, version("1.98.1")),
-                ]),
-                Err(Error::DuplicateTool {
-                    tool: ToolName::Rustc
-                })
-            );
-        }
+                    (ToolName::CargoNextest, version("0.9.122")),
+                ])
+                .expect("both pins must build");
+                let reversed = ToolVersions::new(vec![
+                    (ToolName::CargoNextest, version("0.9.122")),
+                    (ToolName::Rustc, version("1.97.0")),
+                ])
+                .expect("both pins must build");
+                assert_eq!(
+                    ordered.pins().collect::<Vec<(ToolName, &Version)>>(),
+                    reversed.pins().collect::<Vec<(ToolName, &Version)>>()
+                );
+            }
 
-        #[test]
-        fn rejects_a_table_without_the_compiler() {
-            assert_eq!(
-                ToolVersions::new(vec![(ToolName::CargoNextest, version("0.9.122"))]),
-                Err(Error::MissingTool {
-                    tool: ToolName::Rustc
-                })
-            );
-        }
+            #[test]
+            fn rejects_a_repeated_tool() {
+                assert_eq!(
+                    ToolVersions::new(vec![
+                        (ToolName::Rustc, version("1.97.0")),
+                        (ToolName::Rustc, version("1.98.1")),
+                    ]),
+                    Err(Error::DuplicateTool {
+                        tool: ToolName::Rustc
+                    })
+                );
+            }
 
-        #[test]
-        fn rejects_an_empty_table() {
-            assert_eq!(
-                ToolVersions::new(Vec::new()),
-                Err(Error::MissingTool {
-                    tool: ToolName::Rustc
-                })
-            );
+            #[test]
+            fn rejects_a_table_without_the_compiler() {
+                assert_eq!(
+                    ToolVersions::new(vec![(ToolName::CargoNextest, version("0.9.122"))]),
+                    Err(Error::MissingTool {
+                        tool: ToolName::Rustc
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_an_empty_table() {
+                assert_eq!(
+                    ToolVersions::new(Vec::new()),
+                    Err(Error::MissingTool {
+                        tool: ToolName::Rustc
+                    })
+                );
+            }
         }
     }
 
@@ -3124,6 +3126,93 @@ mod tests {
     reason = "property tests fail by panicking; the harness reports the message"
 )]
 mod proptests {
+    mod tool_versions {
+        mod new {
+            use crate::model::repository::{Error, ToolName, ToolVersions, Version};
+            use proptest::prelude::*;
+
+            const OPTIONAL_TOOLS: [ToolName; 6] = [
+                ToolName::Cargo,
+                ToolName::CargoBranchCoverage,
+                ToolName::RustcBranchCoverage,
+                ToolName::CargoNextest,
+                ToolName::CargoLlvmCov,
+                ToolName::CargoMutants,
+            ];
+            const ALL_TOOLS: [ToolName; 7] = [
+                ToolName::Cargo,
+                ToolName::CargoBranchCoverage,
+                ToolName::Rustc,
+                ToolName::RustcBranchCoverage,
+                ToolName::CargoNextest,
+                ToolName::CargoLlvmCov,
+                ToolName::CargoMutants,
+            ];
+
+            fn version(major: u16) -> Version {
+                Version::parse(&format!("{major}.0.0"))
+                    .expect("generated release numbers must form versions")
+            }
+
+            proptest! {
+                #[test]
+                fn preserves_generated_pins_in_canonical_order(
+                    tool in prop::sample::select(&OPTIONAL_TOOLS),
+                    compiler_major in any::<u16>(),
+                    other_major in any::<u16>(),
+                ) {
+                    let compiler = version(compiler_major);
+                    let other = version(other_major);
+                    let ordered = ToolVersions::new(vec![
+                        (ToolName::Rustc, compiler.clone()),
+                        (tool, other.clone()),
+                    ])
+                    .expect("the generated distinct pins must build");
+                    let reversed = ToolVersions::new(vec![
+                        (tool, other),
+                        (ToolName::Rustc, compiler),
+                    ])
+                    .expect("reversing distinct pins must build");
+
+                    prop_assert_eq!(
+                        ordered.pins().collect::<Vec<_>>(),
+                        reversed.pins().collect::<Vec<_>>()
+                    );
+                    prop_assert!(ordered.version(ToolName::Rustc).is_some());
+                    prop_assert!(ordered.version(tool).is_some());
+                }
+
+                #[test]
+                fn rejects_generated_duplicate_tools(
+                    tool in prop::sample::select(&ALL_TOOLS),
+                    first_major in any::<u16>(),
+                    second_major in any::<u16>(),
+                ) {
+                    prop_assert_eq!(
+                        ToolVersions::new(vec![
+                            (tool, version(first_major)),
+                            (tool, version(second_major)),
+                        ]),
+                        Err(Error::DuplicateTool { tool })
+                    );
+                }
+
+                #[test]
+                fn rejects_generated_tables_without_rustc(
+                    tool in prop::sample::select(&OPTIONAL_TOOLS),
+                    major in any::<u16>(),
+                ) {
+                    prop_assert_eq!(
+                        ToolVersions::new(vec![(tool, version(major))]),
+                        Err(Error::MissingTool {
+                            tool: ToolName::Rustc,
+                        })
+                    );
+                }
+            }
+        }
+    }
+
     mod tool_probe {
         mod parse {
             use crate::model::repository::{Error, MAX_TOOL_BUILD_BYTES, ToolName, ToolProbe};
