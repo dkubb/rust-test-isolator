@@ -1348,6 +1348,34 @@ mod tests {
         }
     }
 
+    mod test_name {
+        mod components {
+            use crate::model::contract::TestName;
+            use crate::model::function::Identifier;
+
+            #[test]
+            fn returns_the_only_component_of_a_bare_name() {
+                let name = TestName::parse("smoke").expect("the bare name must parse");
+
+                assert_eq!(
+                    name.components().map(Identifier::text).collect::<Vec<_>>(),
+                    ["smoke"]
+                );
+            }
+
+            #[test]
+            fn returns_every_qualified_component_in_order() {
+                let name = TestName::parse("tests::try_new::rejects_empty")
+                    .expect("the qualified name must parse");
+
+                assert_eq!(
+                    name.components().map(Identifier::text).collect::<Vec<_>>(),
+                    ["tests", "try_new", "rejects_empty"]
+                );
+            }
+        }
+    }
+
     /// The `TestName` rendering contract.
     mod test_name_display {
         use super::{RefusingWriter, test_name};
@@ -2818,6 +2846,32 @@ mod proptests {
                     let id = RunnerBinaryId::parse(&spelling).expect("runner ID must parse");
 
                     prop_assert_eq!(id.text(), spelling);
+                }
+            }
+        }
+    }
+
+    mod test_name {
+        mod components {
+            use crate::model::contract::{MAX_NAME_COMPONENTS, TestName};
+            use crate::model::function::Identifier;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_generated_components_in_order(
+                    parts in prop::collection::vec(
+                        "[a-z][a-z0-9_]{0,7}",
+                        1..=MAX_NAME_COMPONENTS,
+                    ),
+                ) {
+                    let name = TestName::parse(&parts.join("::"))
+                        .expect("the generated name must parse");
+                    let observed = name.components().map(Identifier::text)
+                        .collect::<Vec<_>>();
+                    let expected = parts.iter().map(String::as_str).collect::<Vec<_>>();
+
+                    prop_assert_eq!(observed, expected);
                 }
             }
         }
