@@ -1853,6 +1853,17 @@ mod tests {
         }
     }
 
+    mod profile {
+        mod name {
+            use crate::model::repository::Profile;
+
+            #[test]
+            fn names_the_only_allowed_profile() {
+                assert_eq!(Profile::Test.name(), "test");
+            }
+        }
+    }
+
     mod feature_selection {
         mod name {
             use crate::model::repository::FeatureSelection;
@@ -3256,6 +3267,20 @@ mod tests {
     reason = "property tests fail by panicking; the harness reports the message"
 )]
 mod proptests {
+    mod profile {
+        mod name {
+            use crate::model::repository::Profile;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn preserves_the_singleton_profile_name(profile in Just(Profile::Test)) {
+                    prop_assert_eq!(profile.name(), "test");
+                }
+            }
+        }
+    }
+
     mod feature_selection {
         mod name {
             use crate::model::repository::FeatureSelection;
