@@ -2758,6 +2758,21 @@ mod tests {
                 );
             }
         }
+
+        mod tool {
+            use crate::model::repository::{ToolName, ToolProbe};
+
+            #[test]
+            fn returns_the_logical_tool_for_shared_reported_names() {
+                let stable = ToolProbe::parse(ToolName::Rustc, "rustc 1.98.1")
+                    .expect("the stable compiler report must parse");
+                let branch = ToolProbe::parse(ToolName::RustcBranchCoverage, "rustc 1.100.0")
+                    .expect("the branch compiler report must parse");
+
+                assert_eq!(stable.tool(), ToolName::Rustc);
+                assert_eq!(branch.tool(), ToolName::RustcBranchCoverage);
+            }
+        }
     }
 
     /// The `ToolVersions::new` contract.
@@ -3167,6 +3182,35 @@ mod proptests {
                             length,
                         })
                     );
+                }
+            }
+        }
+
+        mod tool {
+            use crate::model::repository::{ToolName, ToolProbe};
+            use proptest::prelude::*;
+
+            const TOOLS: [ToolName; 7] = [
+                ToolName::Cargo,
+                ToolName::CargoBranchCoverage,
+                ToolName::Rustc,
+                ToolName::RustcBranchCoverage,
+                ToolName::CargoNextest,
+                ToolName::CargoLlvmCov,
+                ToolName::CargoMutants,
+            ];
+
+            proptest! {
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated reports are valid")]
+                fn returns_generated_logical_tool(
+                    tool in prop::sample::select(&TOOLS),
+                ) {
+                    let output = format!("{} 1.2.3", tool.reported_name());
+                    let probe = ToolProbe::parse(tool, &output)
+                        .expect("the generated tool report must parse");
+
+                    prop_assert_eq!(probe.tool(), tool);
                 }
             }
         }
