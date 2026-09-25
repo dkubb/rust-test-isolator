@@ -882,6 +882,30 @@ mod tests {
     }
 
     mod function_query {
+        mod target {
+            use super::super::{FunctionQuery, TargetKind};
+
+            #[test]
+            fn returns_none_for_an_unqualified_query() {
+                let query = FunctionQuery::parse_query("evidence::render")
+                    .expect("the exact function query must parse");
+
+                assert!(query.target().is_none());
+            }
+
+            #[test]
+            fn exposes_all_parts_of_a_qualified_target() {
+                let query =
+                    FunctionQuery::parse_query("rust-test-isolator/bin:rti/evidence::render")
+                        .expect("the exact qualified query must parse");
+                let target = query.target().expect("the target qualifier must exist");
+
+                assert_eq!(target.package.text(), "rust-test-isolator");
+                assert_eq!(target.kind, TargetKind::Binary);
+                assert_eq!(target.name.text(), "rti");
+            }
+        }
+
         mod projection {
             use super::super::FunctionQuery;
 
@@ -1721,6 +1745,37 @@ mod proptests {
     }
 
     mod function_query {
+        mod target {
+            use super::super::FunctionQuery;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn exposes_generated_optional_target_qualifiers(
+                    package in "[a-z][a-z0-9_-]{0,15}",
+                    target_name in "[a-z][a-z0-9_-]{0,15}",
+                    module in "[a-z][a-z0-9_]{0,15}",
+                    function in "[a-z][a-z0-9_]{0,15}",
+                    library in any::<bool>(),
+                ) {
+                    let projection = format!("{module}::{function}");
+                    let short = FunctionQuery::parse_query(&projection)
+                        .expect("generated function projections must parse");
+                    prop_assert!(short.target().is_none());
+
+                    let kind = if library { "lib" } else { "bin" };
+                    let qualified = format!("{package}/{kind}:{target_name}/{projection}");
+                    let query = FunctionQuery::parse_query(&qualified)
+                        .expect("generated qualified queries must parse");
+                    let target = query.target().expect("qualified queries have a target");
+
+                    prop_assert_eq!(target.package.text(), package);
+                    prop_assert_eq!(target.kind.name(), kind);
+                    prop_assert_eq!(target.name.text(), target_name);
+                }
+            }
+        }
+
         mod projection {
             use super::super::FunctionQuery;
             use proptest::prelude::*;
