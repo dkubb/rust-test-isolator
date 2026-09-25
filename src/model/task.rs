@@ -2369,25 +2369,30 @@ mod tests {
         }
     }
 
-    /// The `FailedExit` rendering contract.
-    mod failed_exit_display {
-        use crate::model::task::FailedExit;
-        use core::num::NonZeroU8;
+    mod failed_exit {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::FailedExit;
+                    use core::num::NonZeroU8;
 
-        #[test]
-        fn renders_a_non_zero_status_code() {
-            let exit = FailedExit::Code {
-                code: NonZeroU8::new(101).expect("one hundred one is positive"),
-            };
-            assert_eq!(exit.to_string(), "exit code 101");
-        }
+                    #[test]
+                    fn renders_a_non_zero_status_code() {
+                        let exit = FailedExit::Code {
+                            code: NonZeroU8::new(101).expect("one hundred one is positive"),
+                        };
+                        assert_eq!(exit.to_string(), "exit code 101");
+                    }
 
-        #[test]
-        fn renders_a_terminating_signal() {
-            let exit = FailedExit::Signal {
-                signal: NonZeroU8::new(9).expect("nine is positive"),
-            };
-            assert_eq!(exit.to_string(), "signal 9");
+                    #[test]
+                    fn renders_a_terminating_signal() {
+                        let exit = FailedExit::Signal {
+                            signal: NonZeroU8::new(9).expect("nine is positive"),
+                        };
+                        assert_eq!(exit.to_string(), "signal 9");
+                    }
+                }
+            }
         }
     }
 
@@ -3960,6 +3965,35 @@ mod tests {
     reason = "generated fixture values are valid by construction; a panic reports generator drift"
 )]
 mod proptests {
+    mod failed_exit {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::task::FailedExit;
+                    use core::num::NonZeroU8;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_nonzero_codes_and_signals(number in 1..=u8::MAX) {
+                            let value = NonZeroU8::new(number)
+                                .expect("the generated exit value is positive");
+
+                            prop_assert_eq!(
+                                FailedExit::Code { code: value }.to_string(),
+                                format!("exit code {number}")
+                            );
+                            prop_assert_eq!(
+                                FailedExit::Signal { signal: value }.to_string(),
+                                format!("signal {number}")
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     mod error {
         mod fmt {
             mod display {
