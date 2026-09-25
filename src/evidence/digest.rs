@@ -147,6 +147,50 @@ mod tests {
                 );
             }
         }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::digest::{Digest, Encoder};
+                    use core::fmt::{self, Write as _};
+
+                    struct RefusingWriter;
+
+                    #[expect(
+                        clippy::missing_trait_methods,
+                        reason = "the provided defaults route through write_str"
+                    )]
+                    impl fmt::Write for RefusingWriter {
+                        fn write_str(&mut self, _text: &str) -> fmt::Result {
+                            Err(fmt::Error)
+                        }
+                    }
+
+                    #[test]
+                    fn renders_thirty_two_lowercase_hexadecimal_digits() {
+                        let rendered = Encoder::new().finish().to_string();
+                        assert_eq!(rendered.len(), 32);
+                        assert!(rendered.chars().all(|digit| digit.is_ascii_hexdigit()));
+                        assert!(!rendered.chars().any(|digit| digit.is_ascii_uppercase()));
+                    }
+
+                    #[test]
+                    fn pads_a_small_digest_to_the_full_width() {
+                        let digest = Digest::of_bytes(&[]);
+                        assert_eq!(digest.to_string(), "6c62272e07bb014262b821756295c58d");
+                        assert_eq!(format!("{:032x}", digest.get()), digest.to_string());
+                    }
+
+                    #[test]
+                    fn propagates_a_writer_refusal() {
+                        let digest = Digest::of_bytes(b"abc");
+                        let mut sink = RefusingWriter;
+
+                        assert_eq!(write!(sink, "{digest}"), Err(fmt::Error));
+                    }
+                }
+            }
+        }
     }
 
     /// The `Encoder::field` contract.
@@ -203,26 +247,6 @@ mod tests {
             assert_eq!(digest(&["a", "b"]), digest(&["a", "b"]));
         }
     }
-
-    /// The `Digest` rendering contract.
-    mod digest_display {
-        use crate::model::digest::{Digest, Encoder};
-
-        #[test]
-        fn renders_thirty_two_lowercase_hexadecimal_digits() {
-            let rendered = Encoder::new().finish().to_string();
-            assert_eq!(rendered.len(), 32);
-            assert!(rendered.chars().all(|digit| digit.is_ascii_hexdigit()));
-            assert!(!rendered.chars().any(|digit| digit.is_ascii_uppercase()));
-        }
-
-        #[test]
-        fn pads_a_small_digest_to_the_full_width() {
-            let digest = Digest::of_bytes(&[]);
-            assert_eq!(digest.to_string(), "6c62272e07bb014262b821756295c58d");
-            assert_eq!(format!("{:032x}", digest.get()), digest.to_string());
-        }
-    }
 }
 
 /// Property tests for the digest, grouped by contract function.
@@ -261,6 +285,26 @@ mod proptests {
                     });
 
                     prop_assert_eq!(Digest::of_bytes(&bytes).get(), expected);
+                }
+            }
+        }
+
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::digest::Digest;
+                    use proptest::prelude::*;
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_digest_values_as_fixed_lowercase_hex(
+                            bytes in prop::collection::vec(any::<u8>(), 0..128),
+                        ) {
+                            let digest = Digest::of_bytes(&bytes);
+
+                            prop_assert_eq!(digest.to_string(), format!("{:032x}", digest.get()));
+                        }
+                    }
                 }
             }
         }
