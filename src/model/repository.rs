@@ -2483,149 +2483,154 @@ mod tests {
         }
     }
 
-    /// The `Version::parse` contract.
-    mod version_parse {
-        use crate::model::repository::{Error, PreRelease, Version};
+    mod version {
+        /// The `Version::parse` contract.
+        mod parse {
+            use crate::model::repository::{Error, PreRelease, Version};
 
-        /// The refusal a wrong release-number count carries.
-        fn wrong_count() -> Error {
-            Error::Malformed {
-                domain: "version",
-                detail: "a version carries exactly three dot-separated release numbers".to_owned(),
+            /// The refusal a wrong release-number count carries.
+            fn wrong_count() -> Error {
+                Error::Malformed {
+                    domain: "version",
+                    detail: "a version carries exactly three dot-separated release numbers"
+                        .to_owned(),
+                }
             }
-        }
 
-        #[test]
-        fn accepts_a_release_version() {
-            assert_eq!(
-                Version::parse("1.97.0").expect("a release version must parse"),
-                Version {
-                    major: 1,
-                    minor: 97,
-                    patch: 0,
-                    pre_release: None,
-                }
-            );
-        }
+            #[test]
+            fn accepts_a_release_version() {
+                assert_eq!(
+                    Version::parse("1.97.0").expect("a release version must parse"),
+                    Version {
+                        major: 1,
+                        minor: 97,
+                        patch: 0,
+                        pre_release: None,
+                    }
+                );
+            }
 
-        #[test]
-        fn accepts_a_pre_release_version() {
-            assert_eq!(
-                Version::parse("1.100.0-nightly").expect("a pre-release version must parse"),
-                Version {
-                    major: 1,
-                    minor: 100,
-                    patch: 0,
-                    pre_release: Some(PreRelease::parse("nightly").expect("the token must parse")),
-                }
-            );
-        }
+            #[test]
+            fn accepts_a_pre_release_version() {
+                assert_eq!(
+                    Version::parse("1.100.0-nightly").expect("a pre-release version must parse"),
+                    Version {
+                        major: 1,
+                        minor: 100,
+                        patch: 0,
+                        pre_release: Some(
+                            PreRelease::parse("nightly").expect("the token must parse")
+                        ),
+                    }
+                );
+            }
 
-        #[test]
-        fn renders_back_to_the_parsed_text() {
-            let text = "1.100.0-nightly";
-            let version = Version::parse(text).expect("a pre-release version must parse");
-            assert_eq!(version.to_string(), text);
-        }
+            #[test]
+            fn renders_back_to_the_parsed_text() {
+                let text = "1.100.0-nightly";
+                let version = Version::parse(text).expect("a pre-release version must parse");
+                assert_eq!(version.to_string(), text);
+            }
 
-        #[test]
-        fn accepts_a_lone_zero_component() {
-            assert_eq!(
-                Version::parse("0.9.122").expect("a zero major version must parse"),
-                Version {
-                    major: 0,
-                    minor: 9,
-                    patch: 122,
-                    pre_release: None,
-                }
-            );
-        }
+            #[test]
+            fn accepts_a_lone_zero_component() {
+                assert_eq!(
+                    Version::parse("0.9.122").expect("a zero major version must parse"),
+                    Version {
+                        major: 0,
+                        minor: 9,
+                        patch: 122,
+                        pre_release: None,
+                    }
+                );
+            }
 
-        #[test]
-        fn rejects_two_release_numbers() {
-            assert_eq!(Version::parse("1.97"), Err(wrong_count()));
-        }
+            #[test]
+            fn rejects_two_release_numbers() {
+                assert_eq!(Version::parse("1.97"), Err(wrong_count()));
+            }
 
-        #[test]
-        fn rejects_four_release_numbers() {
-            assert_eq!(Version::parse("1.97.0.1"), Err(wrong_count()));
-        }
+            #[test]
+            fn rejects_four_release_numbers() {
+                assert_eq!(Version::parse("1.97.0.1"), Err(wrong_count()));
+            }
 
-        #[test]
-        fn rejects_a_redundant_leading_zero() {
-            assert_eq!(
-                Version::parse("1.07.0"),
-                Err(Error::Malformed {
-                    domain: "release number",
-                    detail: "a release number carries no redundant leading zero".to_owned(),
-                })
-            );
-        }
+            #[test]
+            fn rejects_a_redundant_leading_zero() {
+                assert_eq!(
+                    Version::parse("1.07.0"),
+                    Err(Error::Malformed {
+                        domain: "release number",
+                        detail: "a release number carries no redundant leading zero".to_owned(),
+                    })
+                );
+            }
 
-        #[test]
-        fn rejects_a_release_number_above_the_carrier() {
-            assert_eq!(
-                Version::parse("1.65536.0"),
-                Err(Error::Malformed {
-                    domain: "release number",
-                    detail: "\"65536\" is not a release number below 65536".to_owned(),
-                })
-            );
-        }
+            #[test]
+            fn rejects_a_release_number_above_the_carrier() {
+                assert_eq!(
+                    Version::parse("1.65536.0"),
+                    Err(Error::Malformed {
+                        domain: "release number",
+                        detail: "\"65536\" is not a release number below 65536".to_owned(),
+                    })
+                );
+            }
 
-        #[test]
-        fn accepts_the_greatest_release_number() {
-            assert_eq!(
-                Version::parse("1.65535.0").expect("the greatest number must parse"),
-                Version {
-                    major: 1,
-                    minor: 0xFFFF,
-                    patch: 0,
-                    pre_release: None,
-                }
-            );
-        }
+            #[test]
+            fn accepts_the_greatest_release_number() {
+                assert_eq!(
+                    Version::parse("1.65535.0").expect("the greatest number must parse"),
+                    Version {
+                        major: 1,
+                        minor: 0xFFFF,
+                        patch: 0,
+                        pre_release: None,
+                    }
+                );
+            }
 
-        #[test]
-        fn rejects_an_empty_pre_release() {
-            assert_eq!(
-                Version::parse("1.97.0-"),
-                Err(Error::Empty {
-                    domain: "pre-release"
-                })
-            );
-        }
+            #[test]
+            fn rejects_an_empty_pre_release() {
+                assert_eq!(
+                    Version::parse("1.97.0-"),
+                    Err(Error::Empty {
+                        domain: "pre-release"
+                    })
+                );
+            }
 
-        #[test]
-        fn rejects_a_malformed_major_number() {
-            assert_eq!(
-                Version::parse("01.97.0"),
-                Err(Error::Malformed {
-                    domain: "release number",
-                    detail: "a release number carries no redundant leading zero".to_owned(),
-                })
-            );
-        }
+            #[test]
+            fn rejects_a_malformed_major_number() {
+                assert_eq!(
+                    Version::parse("01.97.0"),
+                    Err(Error::Malformed {
+                        domain: "release number",
+                        detail: "a release number carries no redundant leading zero".to_owned(),
+                    })
+                );
+            }
 
-        #[test]
-        fn rejects_a_malformed_patch_number() {
-            assert_eq!(
-                Version::parse("1.97.00"),
-                Err(Error::Malformed {
-                    domain: "release number",
-                    detail: "a release number carries no redundant leading zero".to_owned(),
-                })
-            );
-        }
+            #[test]
+            fn rejects_a_malformed_patch_number() {
+                assert_eq!(
+                    Version::parse("1.97.00"),
+                    Err(Error::Malformed {
+                        domain: "release number",
+                        detail: "a release number carries no redundant leading zero".to_owned(),
+                    })
+                );
+            }
 
-        #[test]
-        fn rejects_an_empty_release_number() {
-            assert_eq!(
-                Version::parse("1..0"),
-                Err(Error::Empty {
-                    domain: "release number"
-                })
-            );
+            #[test]
+            fn rejects_an_empty_release_number() {
+                assert_eq!(
+                    Version::parse("1..0"),
+                    Err(Error::Empty {
+                        domain: "release number"
+                    })
+                );
+            }
         }
     }
 
@@ -4566,23 +4571,101 @@ mod proptests {
     }
 
     /// The `Version::parse` contract.
-    mod version_parse {
-        use crate::model::repository::Version;
-        use proptest::prelude::{prop_assert_eq, proptest};
+    mod version {
+        mod parse {
+            use crate::model::repository::{Error, Version};
+            use proptest::prelude::*;
 
-        /// The greatest release number the generators build.
-        const MAX_NUMBER: u16 = 1000;
+            /// The greatest release number the generators build.
+            const MAX_NUMBER: u16 = 1000;
 
-        proptest! {
-            #[test]
-            fn rendering_inverts_parsing(
-                major in 0..MAX_NUMBER,
-                minor in 0..MAX_NUMBER,
-                patch in 0..MAX_NUMBER,
-            ) {
-                let text = format!("{major}.{minor}.{patch}");
-                let parsed = Version::parse(&text).expect("a canonical version must parse");
-                prop_assert_eq!(parsed.to_string(), text);
+            proptest! {
+                #[test]
+                fn rendering_inverts_parsing(
+                    major in 0..MAX_NUMBER,
+                    minor in 0..MAX_NUMBER,
+                    patch in 0..MAX_NUMBER,
+                ) {
+                    let text = format!("{major}.{minor}.{patch}");
+                    let parsed = Version::parse(&text).expect("a canonical version must parse");
+                    prop_assert_eq!(parsed.to_string(), text);
+                }
+
+                #[test]
+                fn generated_pre_releases_round_trip(
+                    major in 0..MAX_NUMBER,
+                    minor in 0..MAX_NUMBER,
+                    patch in 0..MAX_NUMBER,
+                    token in "[A-Za-z0-9.-]{1,16}",
+                ) {
+                    let text = format!("{major}.{minor}.{patch}-{token}");
+                    let parsed = Version::parse(&text)
+                        .expect("a generated pre-release version must parse");
+                    prop_assert_eq!(parsed.to_string(), text);
+                }
+
+                #[test]
+                fn rejects_generated_wrong_release_counts(
+                    major in 0..MAX_NUMBER,
+                    minor in 0..MAX_NUMBER,
+                    patch in 0..MAX_NUMBER,
+                    extra in 0..MAX_NUMBER,
+                ) {
+                    let wrong = Error::Malformed {
+                        domain: "version",
+                        detail: "a version carries exactly three dot-separated release numbers"
+                            .to_owned(),
+                    };
+                    prop_assert_eq!(
+                        Version::parse(&format!("{major}.{minor}")),
+                        Err(wrong.clone())
+                    );
+                    prop_assert_eq!(
+                        Version::parse(&format!("{major}.{minor}.{patch}.{extra}")),
+                        Err(wrong)
+                    );
+                }
+
+                #[test]
+                fn rejects_generated_redundant_zeroes(
+                    redundant in "0[0-9]{1,3}",
+                    other in 0..MAX_NUMBER,
+                ) {
+                    let wrong = Error::Malformed {
+                        domain: "release number",
+                        detail: "a release number carries no redundant leading zero".to_owned(),
+                    };
+                    prop_assert_eq!(
+                        Version::parse(&format!("{redundant}.{other}.0")),
+                        Err(wrong.clone())
+                    );
+                    prop_assert_eq!(
+                        Version::parse(&format!("{other}.{redundant}.0")),
+                        Err(wrong.clone())
+                    );
+                    prop_assert_eq!(
+                        Version::parse(&format!("{other}.0.{redundant}")),
+                        Err(wrong)
+                    );
+                }
+
+                #[test]
+                fn rejects_generated_empty_components_and_pre_releases(
+                    major in 0..MAX_NUMBER,
+                ) {
+                    prop_assert_eq!(
+                        Version::parse(&format!("{major}..0")),
+                        Err(Error::Empty {
+                            domain: "release number",
+                        })
+                    );
+                    prop_assert_eq!(
+                        Version::parse(&format!("{major}.0.0-")),
+                        Err(Error::Empty {
+                            domain: "pre-release",
+                        })
+                    );
+                }
             }
         }
     }
