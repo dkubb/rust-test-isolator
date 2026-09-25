@@ -2568,6 +2568,32 @@ mod tests {
     }
 
     mod version {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use super::super::super::super::RefusingWriter;
+                    use crate::model::repository::Version;
+                    use core::fmt::{self, Write as _};
+
+                    #[test]
+                    fn renders_back_to_the_parsed_text() {
+                        let text = "1.100.0-nightly";
+                        let version =
+                            Version::parse(text).expect("a pre-release version must parse");
+                        assert_eq!(version.to_string(), text);
+                    }
+
+                    #[test]
+                    fn refuses_to_render_past_a_refused_write() {
+                        let version =
+                            Version::parse("1.97.0").expect("the fixture version must parse");
+                        let mut sink = RefusingWriter { accepted: 0 };
+                        assert_eq!(write!(sink, "{version}"), Err(fmt::Error));
+                    }
+                }
+            }
+        }
+
         /// The `Version::parse` contract.
         mod parse {
             use crate::model::repository::{Error, PreRelease, Version};
@@ -2607,13 +2633,6 @@ mod tests {
                         ),
                     }
                 );
-            }
-
-            #[test]
-            fn renders_back_to_the_parsed_text() {
-                let text = "1.100.0-nightly";
-                let version = Version::parse(text).expect("a pre-release version must parse");
-                assert_eq!(version.to_string(), text);
             }
 
             #[test]
@@ -2715,20 +2734,6 @@ mod tests {
                     })
                 );
             }
-        }
-    }
-
-    /// The `Version` rendering contract.
-    mod version_display {
-        use super::RefusingWriter;
-        use crate::model::repository::Version;
-        use core::fmt::{self, Write as _};
-
-        #[test]
-        fn refuses_to_render_past_a_refused_write() {
-            let version = Version::parse("1.97.0").expect("the fixture version must parse");
-            let mut sink = RefusingWriter { accepted: 0 };
-            assert_eq!(write!(sink, "{version}"), Err(fmt::Error));
         }
     }
 
@@ -4848,6 +4853,89 @@ mod proptests {
 
     /// The `Version::parse` contract.
     mod version {
+        mod fmt {
+            mod display {
+                mod fmt {
+                    use crate::model::repository::{PreRelease, Version};
+                    use core::fmt::{self, Write as _};
+                    use proptest::prelude::*;
+
+                    struct RefusingWriter;
+
+                    #[expect(
+                        clippy::missing_trait_methods,
+                        reason = "the provided defaults route through the refusing write_str"
+                    )]
+                    impl fmt::Write for RefusingWriter {
+                        fn write_str(&mut self, _: &str) -> fmt::Result {
+                            Err(fmt::Error)
+                        }
+                    }
+
+                    proptest! {
+                        #[test]
+                        fn renders_generated_release_numbers(
+                            major in any::<u16>(),
+                            minor in any::<u16>(),
+                            patch in any::<u16>(),
+                        ) {
+                            let version = Version {
+                                major,
+                                minor,
+                                patch,
+                                pre_release: None,
+                            };
+                            prop_assert_eq!(
+                                version.to_string(),
+                                format!("{major}.{minor}.{patch}"),
+                            );
+                        }
+
+                        #[test]
+                        fn renders_generated_pre_release_tokens(
+                            major in any::<u16>(),
+                            minor in any::<u16>(),
+                            patch in any::<u16>(),
+                            token in "[A-Za-z0-9.-]{1,16}",
+                        ) {
+                            let version = Version {
+                                major,
+                                minor,
+                                patch,
+                                pre_release: Some(
+                                    PreRelease::parse(&token)
+                                        .expect("generated token must parse"),
+                                ),
+                            };
+                            prop_assert_eq!(
+                                version.to_string(),
+                                format!("{major}.{minor}.{patch}-{token}"),
+                            );
+                        }
+
+                        #[test]
+                        fn propagates_generated_writer_failures(
+                            major in any::<u16>(),
+                            minor in any::<u16>(),
+                            patch in any::<u16>(),
+                        ) {
+                            let version = Version {
+                                major,
+                                minor,
+                                patch,
+                                pre_release: None,
+                            };
+                            let mut sink = RefusingWriter;
+                            prop_assert_eq!(
+                                write!(sink, "{version}"),
+                                Err(fmt::Error),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         mod parse {
             use crate::model::repository::{Error, Version};
             use proptest::prelude::*;
