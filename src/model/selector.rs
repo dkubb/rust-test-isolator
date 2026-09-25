@@ -1520,6 +1520,38 @@ mod tests {
         }
     }
 
+    mod change_set {
+        mod changes {
+            use super::super::path;
+            use crate::model::selector::{ChangeKind, ChangeSet, FileChange};
+
+            #[test]
+            fn iterates_in_canonical_path_order() {
+                let changes = ["b.rs", "a.rs"]
+                    .into_iter()
+                    .map(|name| {
+                        FileChange::new(ChangeKind::Modified(path(name)), Vec::new())
+                            .expect("the fixture change must build")
+                    })
+                    .collect();
+                let set = ChangeSet::new(changes).expect("distinct changes must build");
+                let observed: Vec<String> = set
+                    .changes()
+                    .map(|change| change.kind().key().to_string())
+                    .collect();
+
+                assert_eq!(observed, ["a.rs", "b.rs"]);
+            }
+
+            #[test]
+            fn yields_nothing_for_an_empty_set() {
+                let set = ChangeSet::new(Vec::new()).expect("an empty set must build");
+
+                assert_eq!(set.changes().count(), 0);
+            }
+        }
+    }
+
     /// The `ChangeSet::new` contract.
     mod change_set_new {
         use super::path;
@@ -2549,6 +2581,38 @@ mod proptests {
                     SelectorKind::CurrentChange => String::new(),
                 };
                 prop_assert_eq!(parsed, start);
+            }
+        }
+    }
+
+    mod change_set {
+        mod changes {
+            use crate::model::repository::RepositoryPath;
+            use crate::model::selector::{ChangeKind, ChangeSet, FileChange};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn iterates_generated_paths_in_canonical_order(
+                    names in prop::collection::vec("[a-z]{1,8}", 0..8),
+                ) {
+                    let mut expected = names;
+                    expected.sort();
+                    expected.dedup();
+                    let changes = expected.iter().rev().map(|name| {
+                        let path = RepositoryPath::parse(name)
+                            .expect("generated names must form paths");
+                        FileChange::new(ChangeKind::Modified(path), Vec::new())
+                            .expect("generated modifications must build")
+                    }).collect();
+                    let set = ChangeSet::new(changes)
+                        .expect("generated distinct changes must build");
+                    let observed = set.changes()
+                        .map(|change| change.kind().key().to_string())
+                        .collect::<Vec<_>>();
+
+                    prop_assert_eq!(observed, expected);
+                }
             }
         }
     }
