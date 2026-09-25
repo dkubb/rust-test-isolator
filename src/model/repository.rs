@@ -2509,6 +2509,55 @@ mod tests {
 
     /// The `AbsolutePath` contracts.
     mod absolute_path {
+        mod parse {
+            use crate::model::repository::{AbsolutePath, Error};
+
+            fn not_absolute() -> Error {
+                Error::Malformed {
+                    domain: "absolute path",
+                    detail: "an absolute path begins at the filesystem root".to_owned(),
+                }
+            }
+
+            #[test]
+            fn accepts_an_absolute_path_and_renders_it_back() {
+                let path =
+                    AbsolutePath::parse("/home/user/repo").expect("an absolute path must parse");
+                assert_eq!(path.to_string(), "/home/user/repo");
+            }
+
+            #[test]
+            fn rejects_a_relative_path() {
+                assert_eq!(AbsolutePath::parse("home/user/repo"), Err(not_absolute()));
+            }
+
+            #[test]
+            fn rejects_an_empty_path() {
+                assert_eq!(AbsolutePath::parse(""), Err(not_absolute()));
+            }
+
+            #[test]
+            fn rejects_the_filesystem_root_itself() {
+                assert_eq!(
+                    AbsolutePath::parse("/"),
+                    Err(Error::Empty {
+                        domain: "path segment"
+                    })
+                );
+            }
+
+            #[test]
+            fn rejects_a_traversal_component() {
+                assert_eq!(
+                    AbsolutePath::parse("/home/../etc"),
+                    Err(Error::Malformed {
+                        domain: "path segment",
+                        detail: "traversal components are not part of a canonical path".to_owned(),
+                    })
+                );
+            }
+        }
+
         mod fmt {
             mod display {
                 mod fmt {
@@ -2574,56 +2623,6 @@ mod tests {
                     })
                 );
             }
-        }
-    }
-
-    /// The `AbsolutePath::parse` contract.
-    mod absolute_path_parse {
-        use crate::model::repository::{AbsolutePath, Error};
-
-        /// The refusal a path that does not begin at the root carries.
-        fn not_absolute() -> Error {
-            Error::Malformed {
-                domain: "absolute path",
-                detail: "an absolute path begins at the filesystem root".to_owned(),
-            }
-        }
-
-        #[test]
-        fn accepts_an_absolute_path_and_renders_it_back() {
-            let path = AbsolutePath::parse("/home/user/repo").expect("an absolute path must parse");
-            assert_eq!(path.to_string(), "/home/user/repo");
-        }
-
-        #[test]
-        fn rejects_a_relative_path() {
-            assert_eq!(AbsolutePath::parse("home/user/repo"), Err(not_absolute()));
-        }
-
-        #[test]
-        fn rejects_an_empty_path() {
-            assert_eq!(AbsolutePath::parse(""), Err(not_absolute()));
-        }
-
-        #[test]
-        fn rejects_the_filesystem_root_itself() {
-            assert_eq!(
-                AbsolutePath::parse("/"),
-                Err(Error::Empty {
-                    domain: "path segment"
-                })
-            );
-        }
-
-        #[test]
-        fn rejects_a_traversal_component() {
-            assert_eq!(
-                AbsolutePath::parse("/home/../etc"),
-                Err(Error::Malformed {
-                    domain: "path segment",
-                    detail: "traversal components are not part of a canonical path".to_owned(),
-                })
-            );
         }
     }
 
@@ -5011,6 +5010,68 @@ mod proptests {
 
     /// The `AbsolutePath` contracts.
     mod absolute_path {
+        mod parse {
+            use crate::model::repository::{AbsolutePath, Error};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn accepts_generated_absolute_paths(
+                    first in "[a-z]{1,8}",
+                    second in "[a-z]{1,8}",
+                    third in "[a-z]{1,8}",
+                ) {
+                    let text = format!("/{first}/{second}/{third}");
+                    let path = AbsolutePath::parse(&text)
+                        .expect("generated components must form an absolute path");
+                    prop_assert_eq!(path.to_string(), text);
+                }
+
+                #[test]
+                fn rejects_generated_relative_paths(
+                    first in "[a-z]{1,8}",
+                    second in "[a-z]{1,8}",
+                ) {
+                    let text = format!("{first}/{second}");
+                    prop_assert_eq!(
+                        AbsolutePath::parse(&text),
+                        Err(Error::Malformed {
+                            domain: "absolute path",
+                            detail: "an absolute path begins at the filesystem root".to_owned(),
+                        }),
+                    );
+                }
+
+                #[test]
+                fn rejects_generated_traversal_paths(
+                    first in "[a-z]{1,8}",
+                    second in "[a-z]{1,8}",
+                ) {
+                    let text = format!("/{first}/../{second}");
+                    prop_assert_eq!(
+                        AbsolutePath::parse(&text),
+                        Err(Error::Malformed {
+                            domain: "path segment",
+                            detail: "traversal components are not part of a canonical path"
+                                .to_owned(),
+                        }),
+                    );
+                }
+
+                #[test]
+                fn rejects_the_uninhabited_root(
+                    component in "[a-z]{1,8}",
+                ) {
+                    prop_assert_eq!(
+                        AbsolutePath::parse("/"),
+                        Err(Error::Empty { domain: "path segment" }),
+                    );
+                    let text = format!("/{component}");
+                    prop_assert!(AbsolutePath::parse(&text).is_ok());
+                }
+            }
+        }
+
         mod fmt {
             mod display {
                 mod fmt {
