@@ -2773,6 +2773,22 @@ mod tests {
                 assert_eq!(branch.tool(), ToolName::RustcBranchCoverage);
             }
         }
+
+        mod reported_name {
+            use crate::model::repository::{ToolName, ToolProbe};
+
+            #[test]
+            fn returns_shared_compiler_name_for_distinct_logical_tools() {
+                let stable = ToolProbe::parse(ToolName::Rustc, "rustc 1.98.1")
+                    .expect("the stable compiler report must parse");
+                let branch = ToolProbe::parse(ToolName::RustcBranchCoverage, "rustc 1.100.0")
+                    .expect("the branch compiler report must parse");
+
+                assert_eq!(stable.reported_name(), "rustc");
+                assert_eq!(branch.reported_name(), "rustc");
+                assert_ne!(stable.tool(), branch.tool());
+            }
+        }
     }
 
     /// The `ToolVersions::new` contract.
@@ -3211,6 +3227,35 @@ mod proptests {
                         .expect("the generated tool report must parse");
 
                     prop_assert_eq!(probe.tool(), tool);
+                }
+            }
+        }
+
+        mod reported_name {
+            use crate::model::repository::{ToolName, ToolProbe};
+            use proptest::prelude::*;
+
+            const CASES: [(ToolName, &str); 7] = [
+                (ToolName::Cargo, "cargo"),
+                (ToolName::CargoBranchCoverage, "cargo"),
+                (ToolName::Rustc, "rustc"),
+                (ToolName::RustcBranchCoverage, "rustc"),
+                (ToolName::CargoNextest, "cargo-nextest"),
+                (ToolName::CargoLlvmCov, "cargo-llvm-cov"),
+                (ToolName::CargoMutants, "cargo-mutants"),
+            ];
+
+            proptest! {
+                #[test]
+                #[expect(clippy::expect_used, reason = "selected reports are valid")]
+                fn returns_the_selected_reported_name(
+                    (tool, expected) in prop::sample::select(&CASES),
+                ) {
+                    let output = format!("{expected} 1.2.3");
+                    let probe = ToolProbe::parse(tool, &output)
+                        .expect("the selected tool report must parse");
+
+                    prop_assert_eq!(probe.reported_name(), expected);
                 }
             }
         }
