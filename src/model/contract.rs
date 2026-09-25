@@ -1348,34 +1348,6 @@ mod tests {
         }
     }
 
-    mod test_name {
-        mod components {
-            use crate::model::contract::TestName;
-            use crate::model::function::Identifier;
-
-            #[test]
-            fn returns_the_only_component_of_a_bare_name() {
-                let name = TestName::parse("smoke").expect("the bare name must parse");
-
-                assert_eq!(
-                    name.components().map(Identifier::text).collect::<Vec<_>>(),
-                    ["smoke"]
-                );
-            }
-
-            #[test]
-            fn returns_every_qualified_component_in_order() {
-                let name = TestName::parse("tests::try_new::rejects_empty")
-                    .expect("the qualified name must parse");
-
-                assert_eq!(
-                    name.components().map(Identifier::text).collect::<Vec<_>>(),
-                    ["tests", "try_new", "rejects_empty"]
-                );
-            }
-        }
-    }
-
     /// The `TestName` rendering contract.
     mod test_name_display {
         use super::{RefusingWriter, test_name};
@@ -1879,80 +1851,108 @@ mod tests {
         }
     }
 
-    /// The `TestName::parse` contract.
-    mod test_name_parse {
-        use crate::model::contract::{Error, MAX_NAME_COMPONENTS, TestName};
-        use crate::model::function::Error as FunctionError;
+    mod test_name {
+        mod components {
+            use crate::model::contract::TestName;
+            use crate::model::function::Identifier;
 
-        #[test]
-        fn parses_a_qualified_name_and_renders_it_back() {
-            let parsed =
-                TestName::parse("tests::try_new::rejects_empty").expect("a qualified name parses");
-            assert_eq!(parsed.to_string(), "tests::try_new::rejects_empty");
+            #[test]
+            fn returns_the_only_component_of_a_bare_name() {
+                let name = TestName::parse("smoke").expect("the bare name must parse");
+
+                assert_eq!(
+                    name.components().map(Identifier::text).collect::<Vec<_>>(),
+                    ["smoke"]
+                );
+            }
+
+            #[test]
+            fn returns_every_qualified_component_in_order() {
+                let name = TestName::parse("tests::try_new::rejects_empty")
+                    .expect("the qualified name must parse");
+
+                assert_eq!(
+                    name.components().map(Identifier::text).collect::<Vec<_>>(),
+                    ["tests", "try_new", "rejects_empty"]
+                );
+            }
         }
 
-        #[test]
-        fn parses_a_single_component_name() {
-            let parsed = TestName::parse("smoke").expect("a bare name parses");
-            assert_eq!(parsed.to_string(), "smoke");
-        }
+        /// The `TestName::parse` contract.
+        mod parse {
+            use crate::model::contract::{Error, MAX_NAME_COMPONENTS, TestName};
+            use crate::model::function::Error as FunctionError;
 
-        #[test]
-        fn rejects_an_empty_name() {
-            assert_eq!(
-                TestName::parse(""),
-                Err(Error::Identity {
-                    source: FunctionError::Empty {
-                        domain: "identifier"
-                    }
-                })
-            );
-        }
+            #[test]
+            fn parses_a_qualified_name_and_renders_it_back() {
+                let parsed = TestName::parse("tests::try_new::rejects_empty")
+                    .expect("a qualified name parses");
+                assert_eq!(parsed.to_string(), "tests::try_new::rejects_empty");
+            }
 
-        #[test]
-        fn rejects_a_filterset_metacharacter() {
-            assert_eq!(
-                TestName::parse("tests::try_new(1)"),
-                Err(Error::Identity {
-                    source: FunctionError::Malformed {
-                        domain: "identifier",
-                        detail: "character '(' is not allowed in an identifier".to_owned(),
-                    }
-                })
-            );
-        }
+            #[test]
+            fn parses_a_single_component_name() {
+                let parsed = TestName::parse("smoke").expect("a bare name parses");
+                assert_eq!(parsed.to_string(), "smoke");
+            }
 
-        #[test]
-        fn rejects_embedded_whitespace() {
-            assert_eq!(
-                TestName::parse("tests::try new"),
-                Err(Error::Identity {
-                    source: FunctionError::Malformed {
-                        domain: "identifier",
-                        detail: "character ' ' is not allowed in an identifier".to_owned(),
-                    }
-                })
-            );
-        }
+            #[test]
+            fn rejects_an_empty_name() {
+                assert_eq!(
+                    TestName::parse(""),
+                    Err(Error::Identity {
+                        source: FunctionError::Empty {
+                            domain: "identifier"
+                        }
+                    })
+                );
+            }
 
-        #[test]
-        fn accepts_the_deepest_name() {
-            let deepest = vec!["a"; MAX_NAME_COMPONENTS].join("::");
-            let parsed = TestName::parse(&deepest).expect("the bound parses");
-            assert_eq!(parsed.components().count(), MAX_NAME_COMPONENTS);
-        }
+            #[test]
+            fn rejects_a_filterset_metacharacter() {
+                assert_eq!(
+                    TestName::parse("tests::try_new(1)"),
+                    Err(Error::Identity {
+                        source: FunctionError::Malformed {
+                            domain: "identifier",
+                            detail: "character '(' is not allowed in an identifier".to_owned(),
+                        }
+                    })
+                );
+            }
 
-        #[test]
-        fn rejects_one_component_past_the_deepest_name() {
-            let length = MAX_NAME_COMPONENTS.wrapping_add(1);
-            assert_eq!(
-                TestName::parse(&vec!["a"; length].join("::")),
-                Err(Error::TooLong {
-                    domain: "test name depth",
-                    limit: MAX_NAME_COMPONENTS,
-                    length,
-                })
-            );
+            #[test]
+            fn rejects_embedded_whitespace() {
+                assert_eq!(
+                    TestName::parse("tests::try new"),
+                    Err(Error::Identity {
+                        source: FunctionError::Malformed {
+                            domain: "identifier",
+                            detail: "character ' ' is not allowed in an identifier".to_owned(),
+                        }
+                    })
+                );
+            }
+
+            #[test]
+            fn accepts_the_deepest_name() {
+                let deepest = vec!["a"; MAX_NAME_COMPONENTS].join("::");
+                let parsed = TestName::parse(&deepest).expect("the bound parses");
+                assert_eq!(parsed.components().count(), MAX_NAME_COMPONENTS);
+            }
+
+            #[test]
+            fn rejects_one_component_past_the_deepest_name() {
+                let length = MAX_NAME_COMPONENTS.wrapping_add(1);
+                assert_eq!(
+                    TestName::parse(&vec!["a"; length].join("::")),
+                    Err(Error::TooLong {
+                        domain: "test name depth",
+                        limit: MAX_NAME_COMPONENTS,
+                        length,
+                    })
+                );
+            }
         }
     }
 
@@ -2872,6 +2872,62 @@ mod proptests {
                     let expected = parts.iter().map(String::as_str).collect::<Vec<_>>();
 
                     prop_assert_eq!(observed, expected);
+                }
+            }
+        }
+
+        mod parse {
+            use crate::model::contract::{Error, MAX_NAME_COMPONENTS, TestName};
+            use crate::model::function::Error as FunctionError;
+            use core::iter::once;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn accepts_generated_names_and_refuses_invalid_depth_or_components(
+                    head in "[a-z][a-z0-9_]{0,7}",
+                    tail in prop::collection::vec("[a-z][a-z0-9_]{0,7}", 0..MAX_NAME_COMPONENTS),
+                ) {
+                    let name = once(head.as_str())
+                        .chain(tail.iter().map(String::as_str))
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    let parsed = TestName::parse(&name).expect("the generated name must parse");
+                    prop_assert_eq!(parsed.to_string(), name);
+
+                    let single = TestName::parse(&head).expect("the head must parse alone");
+                    prop_assert_eq!(single.to_string(), head.as_str());
+
+                    prop_assert_eq!(
+                        TestName::parse(""),
+                        Err(Error::Identity {
+                            source: FunctionError::Empty { domain: "identifier" },
+                        }),
+                    );
+                    prop_assert_eq!(
+                        TestName::parse(&format!("{head}::")),
+                        Err(Error::Identity {
+                            source: FunctionError::Empty { domain: "identifier" },
+                        }),
+                    );
+                    prop_assert_eq!(
+                        TestName::parse(&format!("{head}::bad name")),
+                        Err(Error::Identity {
+                            source: FunctionError::Malformed {
+                                domain: "identifier",
+                                detail: "character ' ' is not allowed in an identifier".to_owned(),
+                            },
+                        }),
+                    );
+                    let length = MAX_NAME_COMPONENTS.wrapping_add(1);
+                    prop_assert_eq!(
+                        TestName::parse(&vec![head.as_str(); length].join("::")),
+                        Err(Error::TooLong {
+                            domain: "test name depth",
+                            limit: MAX_NAME_COMPONENTS,
+                            length,
+                        }),
+                    );
                 }
             }
         }
