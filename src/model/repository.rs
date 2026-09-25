@@ -1962,6 +1962,18 @@ mod tests {
                 assert_eq!(token.to_string(), "nightly");
             }
         }
+
+        mod text {
+            use crate::model::repository::PreRelease;
+
+            #[test]
+            fn returns_the_exact_parsed_token() {
+                let token =
+                    PreRelease::parse("rc.1-2").expect("the fixture pre-release token must parse");
+
+                assert_eq!(token.text(), "rc.1-2");
+            }
+        }
     }
 
     /// The `PathSegment::parse` contract.
@@ -3292,6 +3304,24 @@ mod proptests {
                             length,
                         })
                     );
+                }
+            }
+        }
+
+        mod text {
+            use crate::model::repository::PreRelease;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated tokens are valid")]
+                fn preserves_generated_token_text(
+                    text in "[A-Za-z0-9.-]{1,32}",
+                ) {
+                    let token = PreRelease::parse(&text)
+                        .expect("generated token text must parse");
+
+                    prop_assert_eq!(token.text(), text);
                 }
             }
         }
