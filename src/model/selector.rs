@@ -2161,6 +2161,35 @@ mod tests {
     }
 
     mod resolved_change {
+        mod dispatch {
+            use super::super::{commit_tree, range_dispatch};
+            use crate::model::selector::{ChangeSet, Dispatch, ResolvedChange, Selector};
+
+            #[test]
+            fn returns_the_recorded_range_and_root_rules() {
+                let empty = ChangeSet::new(Vec::new()).expect("an empty change set must build");
+                let range = range_dispatch();
+                let resolved_range = ResolvedChange::compose(
+                    Selector::parse("main..").expect("the range selector must parse"),
+                    range,
+                    empty.clone(),
+                )
+                .expect("the range selector and rule must compose");
+                let root = Dispatch::Root {
+                    head: commit_tree('b'),
+                };
+                let resolved_root = ResolvedChange::compose(
+                    Selector::parse("HEAD").expect("the shorthand must parse"),
+                    root,
+                    empty,
+                )
+                .expect("the shorthand and root rule must compose");
+
+                assert_eq!(resolved_range.dispatch(), range);
+                assert_eq!(resolved_root.dispatch(), root);
+            }
+        }
+
         mod changes {
             use super::super::{path, range_dispatch};
             use crate::model::selector::{
@@ -2696,6 +2725,32 @@ mod proptests {
     }
 
     mod resolved_change {
+        mod dispatch {
+            use super::super::dispatch;
+            use crate::model::selector::{ChangeSet, Dispatch, ResolvedChange, Selector};
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                fn returns_each_generated_compatible_dispatch(rule in dispatch()) {
+                    let selector_text = match rule {
+                        Dispatch::EmptyTreeRange { .. } | Dispatch::Range { .. } => "base..",
+                        Dispatch::PendingCheckout { .. }
+                        | Dispatch::FirstParent { .. }
+                        | Dispatch::Root { .. } => "HEAD",
+                    };
+                    let selector = Selector::parse(selector_text)
+                        .expect("the compatible selector must parse");
+                    let empty = ChangeSet::new(Vec::new())
+                        .expect("an empty change set must build");
+                    let resolved = ResolvedChange::compose(selector, rule, empty)
+                        .expect("the generated compatible pair must compose");
+
+                    prop_assert_eq!(resolved.dispatch(), rule);
+                }
+            }
+        }
+
         mod changes {
             use super::super::commit_tree;
             use crate::model::repository::RepositoryPath;
