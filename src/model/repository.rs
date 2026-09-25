@@ -1959,6 +1959,28 @@ mod tests {
 
     /// Contracts owned by `RepositoryPath`.
     mod repository_path {
+        mod parent {
+            use crate::model::repository::RepositoryPath;
+
+            #[test]
+            fn root_level_paths_have_no_parent() {
+                let path =
+                    RepositoryPath::parse("Cargo.toml").expect("the fixture path must parse");
+                assert_eq!(path.parent(), None);
+            }
+
+            #[test]
+            fn nested_paths_return_the_immediate_directory() {
+                let path = RepositoryPath::parse("src/model/repository.rs")
+                    .expect("the fixture path must parse");
+                assert_eq!(
+                    path.parent().map(|parent| parent.to_string()),
+                    Some("src/model".to_owned())
+                );
+                assert_eq!(path.to_string(), "src/model/repository.rs");
+            }
+        }
+
         mod last_segment {
             use crate::model::repository::RepositoryPath;
 
@@ -2915,6 +2937,26 @@ mod proptests {
 
     /// Contracts owned by `RepositoryPath`.
     mod repository_path {
+        mod parent {
+            use crate::model::repository::RepositoryPath;
+            use proptest::prelude::*;
+
+            proptest! {
+                #[test]
+                #[expect(clippy::expect_used, reason = "generated paths are valid")]
+                fn removes_exactly_the_final_generated_component(
+                    components in prop::collection::vec("[a-z]{1,8}", 1..8),
+                ) {
+                    let path = RepositoryPath::parse(&components.join("/"))
+                        .expect("generated components must form a path");
+                    let expected = components
+                        .split_last()
+                        .and_then(|(_, ancestors)| (!ancestors.is_empty()).then(|| ancestors.join("/")));
+                    prop_assert_eq!(path.parent().map(|parent| parent.to_string()), expected);
+                }
+            }
+        }
+
         mod last_segment {
             use crate::model::repository::RepositoryPath;
             use proptest::prelude::*;
